@@ -921,9 +921,9 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
             hasInexactFrames = true;
         }
         final ParquetDecoder decoder = frame.getParquetDecoder();
-        assert format != PartitionFormat.PARQUET || (decoder instanceof ParquetPartitionDecoder partition
-                ? partition.getParquetMetaSize() > 0
-                : decoder != null && decoder.getFileSize() > 0);
+        // a partition's decoder may read its data file on demand, and is open once it holds the metadata
+        assert format != PartitionFormat.PARQUET || decoder != null
+                && (decoder.getFileSize() > 0 || decoder instanceof ParquetPartitionDecoder partition && partition.getParquetMetaSize() > 0);
         final long rowIdOffset = Rows.toRowID(frame.getPartitionIndex(), frame.getPartitionLo());
         // Covered-frame stash populated in the native pass above. Single-key covered frames are
         // metadata-only at production (CoveringPageFrameCursor#finalizeFrame emits PLACEHOLDER

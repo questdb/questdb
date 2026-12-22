@@ -29,36 +29,59 @@ import io.questdb.griffin.QueryPendingException;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
+/**
+ * Hands out the morsels of a driver segment's input in scan order, one claim at a time: a claim may read a serial input
+ * or wait for a read, so the driver that claims holds the claim until its source claimed the next morsel. A driver
+ * that finds the claim held while its holder computes spins for a short while, since a claim usually takes
+ * microseconds and a park costs a round trip through the scheduler, and parks once the spin ends or at once while the
+ * holder waits with saved state. A claim that ends wakes the driver that waited longest, and the consumer wakes all of
+ * them as it takes batches, see {@link #resumeClaims}.
+ */
 final class MorselScheduler {
     static final int EXHAUSTED = -1;
     static final int WAIT = -2;
+    // the spins of a driver that finds the claim held before it parks, a few microseconds
+    private static final int CLAIM_SPIN_LIMIT = 128;
     private final ObjList<BatchDriver> claimWaiters = new ObjList<>();
     private final AsyncQueryErrorState error = new AsyncQueryErrorState("unexpected filter error");
     private final ObjList<BatchDriver> windowWaiters = new ObjList<>();
-    private boolean claiming;
+    // written under the lock; a driver that finds the claim held spins on it outside the lock
+    private volatile boolean claiming;
     private int consumed;
     private volatile int end;
     private int errorOrdinal;
     private int inFlight;
     private int next;
-    private BatchDriver pendingClaim;
+    // written under the lock; the holder of the claim while it waits with saved state
+    private volatile BatchDriver pendingClaim;
     private int window;
 
     int claim(BatchDriver driver, int maxRows) {
-        synchronized (this) {
-            if (next >= end) {
-                return EXHAUSTED;
+        int spins = 0;
+        while (true) {
+            synchronized (this) {
+                if (next >= end) {
+                    return EXHAUSTED;
+                }
+                if (next - consumed >= window) {
+                    park(windowWaiters, driver);
+                    return WAIT;
+                }
+                if (!claiming || pendingClaim == driver) {
+                    claiming = true;
+                    pendingClaim = null;
+                    break;
+                }
+                // a holder that waits with saved state holds the claim for a read or another pipeline: park at once
+                if (pendingClaim != null || spins >= CLAIM_SPIN_LIMIT) {
+                    park(claimWaiters, driver);
+                    return WAIT;
+                }
             }
-            if (next - consumed >= window) {
-                park(windowWaiters, driver);
-                return WAIT;
+            while (claiming && pendingClaim == null && spins < CLAIM_SPIN_LIMIT) {
+                Thread.onSpinWait();
+                spins++;
             }
-            if (claiming && pendingClaim != driver) {
-                park(claimWaiters, driver);
-                return WAIT;
-            }
-            claiming = true;
-            pendingClaim = null;
         }
         boolean more = false;
         Throwable failure = null;
@@ -91,9 +114,10 @@ final class MorselScheduler {
             }
             ordinal = next++;
             inFlight++;
-            waiter = next - consumed < window ? claimWaiters.getLast() : null;
+            // the driver that waited longest claims next
+            waiter = next - consumed < window && claimWaiters.size() > 0 ? claimWaiters.getQuick(0) : null;
             if (waiter != null) {
-                claimWaiters.remove(claimWaiters.size() - 1);
+                claimWaiters.remove(0);
             }
         }
         if (waiter != null) {

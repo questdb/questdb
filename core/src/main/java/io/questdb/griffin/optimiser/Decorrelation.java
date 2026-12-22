@@ -513,7 +513,8 @@ final class Decorrelation implements OptimiserPass {
                             keys.deferMapping(input, inputBase);
                         } else {
                             keys.joinMappedInput(join, input, inputBase, base);
-                            if (i > 0 && input.getJoinType().isSlaveNulling()) {
+                            if (i > 0 && (input.getJoinType().isSlaveNulling() || input.getJoinType().isFiltering())) {
+                                // the columns of a filtering step are not read after it, so they carry no outer column
                                 keys.deferMapping(input, inputBase);
                             }
                         }
@@ -564,10 +565,11 @@ final class Decorrelation implements OptimiserPass {
             final BoundExpression limitLo = limit == null ? null : limit.getLo();
             final BoundExpression limitHi = limit == null ? null : limit.getHi();
             final boolean isLeft = step.getJoinType() == JoinKind.LEFT_OUTER;
+            final boolean isFiltering = step.getJoinType().isFiltering();
             final int conditionKeyCount = step.getKeys().size();
             final boolean isTrivialCondition = conditionKeyCount == 0 && isTrue(step.getOnResidual());
             final ProjectPlan rejecting = isLeft ? null : compensation.zeroRejectingScalar(step.getInput());
-            final ProjectPlan wrapped = isLeft || !isTrivialCondition || rejecting != null || isBodyReadLater(join, step) ? null
+            final ProjectPlan wrapped = isLeft || isFiltering || !isTrivialCondition || rejecting != null || isBodyReadLater(join, step) ? null
                     : compensation.wrappedScalar(step.getInput());
             if (rejecting != null || wrapped != null) {
                 compensation.keepUncompensated(rejecting != null ? rejecting : wrapped);
@@ -576,6 +578,10 @@ final class Decorrelation implements OptimiserPass {
             final LogicalPlan body = decorrelateBlock(step.getInput(), true, base);
             step.setInput(body);
             final ProjectPlan scalarBody = wrapped != null ? compensation.wrappedBody(body, wrapped) : compensation.scalarBody(body);
+            if (isFiltering && scalarBody != null) {
+                // the body yields one row over no rows, which a key on the outer columns loses
+                throw SqlException.$(step.getPosition(), "sub-query predicate over a correlated aggregate without GROUP BY is not supported");
+            }
             if (scalarBody != null && wrapped == null) {
                 compensation.exposeCarriers(scalarBody);
                 ctx.realignAbove(body, scalarBody);

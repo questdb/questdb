@@ -69,6 +69,8 @@ final class JoinSegmentDescriptor extends SourceDescriptor<BatchSource> {
     private final boolean isCountedScanPreserved;
     private final boolean isLocal;
     private final boolean isParallel;
+    // the drivers the plan describes the segment on, which EXPLAIN shows its steps on
+    private final int shownDrivers;
     // the partial counts of the drivers of a counting last step, which count the rows its probes would join, or null
     private final @Nullable MatchCounts matchCounts;
     private final RecordMetadata metadata;
@@ -87,7 +89,7 @@ final class JoinSegmentDescriptor extends SourceDescriptor<BatchSource> {
                                   @Nullable RecordMetadata fanInMetadata, ObjList<ObjList<OperatorDescriptor<?>>> chains, ObjList<Unmatched> unmatched,
                                   @Nullable HashBuildsDescriptor builds, ObjList<HashBuildDescriptor> stepBuilds, ObjList<BlockJoinDescriptor.Copy> copies,
                                   IntList copySteps, @Nullable Handle<BatchBlockJoin.Table> countedCopy, boolean isCountedScanPreserved,
-                                  @Nullable MatchCounts matchCounts, RecordMetadata metadata, BatchDelivery delivery, boolean isLocal, boolean isParallel,
+                                  @Nullable MatchCounts matchCounts, RecordMetadata metadata, BatchDelivery delivery, boolean isLocal, int drivers,
                                   Handle<DriverSegment> probes) {
         assert (scan == null) != (fanIn == null) && chains.size() == unmatched.size() + 1 && (countedCopy == null || scan != null);
         this.configuration = configuration;
@@ -110,7 +112,8 @@ final class JoinSegmentDescriptor extends SourceDescriptor<BatchSource> {
         this.metadata = metadata;
         this.delivery = delivery;
         this.isLocal = isLocal;
-        this.isParallel = isParallel;
+        this.isParallel = drivers > 1;
+        this.shownDrivers = drivers;
         this.probes = probes;
         this.outerSteps = new IntList(unmatched.size());
         for (int i = 0, n = unmatched.size(); i < n; i++) {
@@ -129,18 +132,33 @@ final class JoinSegmentDescriptor extends SourceDescriptor<BatchSource> {
      * scan row nothing matched when {@code isCountedScanPreserved}, or null.
      * {@code matchCounts}: the partial counts of the drivers whose last step counts the rows it would join, or null. The
      * drivers' output, rows of {@code metadata}, takes {@code delivery}, or the local sinks of the drivers' last stages
-     * when {@code isLocal}. With {@code isParallel} the segment runs as many drivers as each execution, and one
-     * otherwise. The execution finds the segment of the drivers over the segment's input under {@code probes}. Takes
+     * when {@code isLocal}. On more than one of the {@code drivers} the plan describes, the segment runs as many drivers
+     * as each execution, and one otherwise. The execution finds the segment of the drivers over the segment's input under {@code probes}. Takes
      * the descriptors.
      */
     static JoinSegmentDescriptor ofJoin(CairoConfiguration configuration, @Nullable JoinScan scan, @Nullable SourceDescriptor<?> fanIn,
                                         @Nullable RecordMetadata fanInMetadata, ObjList<ObjList<OperatorDescriptor<?>>> chains, ObjList<Unmatched> unmatched,
                                         @Nullable HashBuildsDescriptor builds, ObjList<HashBuildDescriptor> stepBuilds, ObjList<BlockJoinDescriptor.Copy> copies,
                                         IntList copySteps, @Nullable Handle<BatchBlockJoin.Table> countedCopy, boolean isCountedScanPreserved,
-                                        @Nullable MatchCounts matchCounts, RecordMetadata metadata, BatchDelivery delivery, boolean isLocal, boolean isParallel,
+                                        @Nullable MatchCounts matchCounts, RecordMetadata metadata, BatchDelivery delivery, boolean isLocal, int drivers,
                                         Handle<DriverSegment> probes) {
         return new JoinSegmentDescriptor(configuration, scan, fanIn, fanInMetadata, chains, unmatched, builds, stepBuilds, copies, copySteps, countedCopy,
-                isCountedScanPreserved, matchCounts, metadata, delivery, isLocal, isParallel, probes);
+                isCountedScanPreserved, matchCounts, metadata, delivery, isLocal, drivers, probes);
+    }
+
+    /**
+     * What EXPLAIN shows of the segment: the scan of its drivers or the serial stage behind them, then the stages of the
+     * drivers' own chain in order, the steps of the join with their builds and copies, then the segment's labels. The
+     * chains of the rows nothing matched run the same steps, which EXPLAIN shows once.
+     */
+    @Override
+    ExplainNode explain() {
+        ExplainNode node = scan != null ? scan.explain() : fanIn.explain();
+        final ObjList<OperatorDescriptor<?>> stages = chains.getQuick(0);
+        for (int i = 0, n = stages.size(); i < n; i++) {
+            node = stages.getQuick(i).explain(node, shownDrivers);
+        }
+        return explainOver(node, null);
     }
 
     @Override

@@ -28,15 +28,17 @@ package io.questdb.griffin.batch;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
-import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * What a node's expressions read as they lower, besides the plan nodes themselves: the calls lowering resolves for an
- * implicit conversion, the cast of an argument or the equality of a CASE key with a value, and the scalar results the
- * drivers of one stage share, see {@link ScalarCopies}. A build lowers its expressions inside the scope it enters the
- * data with, see {@link ExecutionScope#enter}.
+ * What a node's expressions read as they lower, besides the plan nodes themselves: the facts the planner decided for
+ * them, the calls lowering resolves for an implicit conversion, the cast of an argument or the equality of a CASE key
+ * with a value, and the scalar results the drivers of one stage share, see {@link ScalarCopies}. A build lowers its
+ * expressions inside the scope it enters the data with, see {@link ExecutionScope#enter}.
+ * <p>
+ * The planner decides the facts of an expression as it constructs the node, see {@link ExecutionScope#planColumn}, and
+ * every build follows them: none changes after the node exists.
  * <p>
  * The resolved calls are a cache of the node, by the argument and type each is resolved for: whichever build lowers an
  * expression first resolves its call, and every later build, of any execution on any thread, reads the same call, so
@@ -47,7 +49,22 @@ public final class ExpressionPlanData {
     static final int CAST = 0;
     static final int EQUALITY = 1;
     // null before the first resolution: most nodes resolve none
-    private @Nullable ObjList<Resolved> calls;
+    private @Nullable ObjObjHashMap<BoundExpression, Resolved> calls;
+    // null for a node whose planner reads no fact of its expressions
+    private @Nullable ObjObjHashMap<BoundExpression, BatchExpression.Facts> facts;
+
+    /** Records {@code decided}, the facts of {@code expression}, one of the node the planner constructs, for its builds. */
+    void decide(BoundExpression expression, BatchExpression.Facts decided) {
+        if (facts == null) {
+            facts = new ObjObjHashMap<>();
+        }
+        facts.put(expression, decided);
+    }
+
+    /** The facts the planner decided for {@code expression}, or null where the node reads none. */
+    @Nullable BatchExpression.Facts factsOf(BoundExpression expression) {
+        return facts != null ? facts.get(expression) : null;
+    }
 
     /**
      * The call resolved for {@code argument} at {@code type}, of {@code kind}: the one an earlier build resolved, or the
@@ -67,12 +84,9 @@ public final class ExpressionPlanData {
     }
 
     private synchronized @Nullable FunctionExpression find(BoundExpression argument, int type, int kind) {
-        if (calls != null) {
-            for (int i = 0, n = calls.size(); i < n; i++) {
-                final Resolved resolved = calls.getQuick(i);
-                if (resolved.argument == argument && resolved.type == type && resolved.kind == kind) {
-                    return resolved.call;
-                }
+        for (Resolved resolved = calls != null ? calls.get(argument) : null; resolved != null; resolved = resolved.next) {
+            if (resolved.type == type && resolved.kind == kind) {
+                return resolved.call;
             }
         }
         return null;
@@ -84,9 +98,9 @@ public final class ExpressionPlanData {
             return known;
         }
         if (calls == null) {
-            calls = new ObjList<>();
+            calls = new ObjObjHashMap<>();
         }
-        calls.add(new Resolved(argument, type, kind, call));
+        calls.put(argument, new Resolved(type, kind, call, calls.get(argument)));
         return call;
     }
 
@@ -98,7 +112,10 @@ public final class ExpressionPlanData {
         FunctionExpression resolve() throws SqlException;
     }
 
-    private record Resolved(BoundExpression argument, int type, int kind, FunctionExpression call) {
+    /**
+     * A call resolved for an argument, and the one resolved for it before at another type or kind, or null.
+     */
+    private record Resolved(int type, int kind, FunctionExpression call, @Nullable Resolved next) {
     }
 
     /**
@@ -114,24 +131,26 @@ public final class ExpressionPlanData {
             this.driver = driver;
         }
 
-        /** The result of {@code call} that {@code cursor}, the driver's cursor of the call, shares. */
-        BatchScalarCursor.Shared share(FunctionExpression call, BatchScalarCursor cursor) {
-            BatchScalarCursor.Shared shared = results.results.get(call);
+        /** The read of the sub-query of {@code operand} that {@code cursor}, the driver's cursor of the operand, shares. */
+        BatchScalarCursor.Shared share(BoundExpression operand, BatchScalarCursor cursor) {
+            BatchScalarCursor.Shared shared = results.reads.get(operand);
             if (shared == null) {
                 shared = new BatchScalarCursor.Shared();
-                results.results.put(call, shared);
+                results.reads.put(operand, shared);
             }
-            shared.add(driver, cursor);
+            if (driver == 0) {
+                shared.readBy(cursor);
+            }
             return shared;
         }
     }
 
     /**
-     * The results of the scalar sub-queries the drivers of one stage of an execution share, keyed by the call each
+     * The reads of the scalar sub-queries the drivers of one stage of an execution share, keyed by the operand each
      * driver compiles: the cursor of the first driver, which every execution opens, reads each, whatever the order the
      * execution builds the drivers in.
      */
     public static final class ScalarResults {
-        private final ObjObjHashMap<FunctionExpression, BatchScalarCursor.Shared> results = new ObjObjHashMap<>();
+        private final ObjObjHashMap<BoundExpression, BatchScalarCursor.Shared> reads = new ObjObjHashMap<>();
     }
 }

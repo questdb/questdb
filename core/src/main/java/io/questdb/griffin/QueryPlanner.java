@@ -39,6 +39,7 @@ import io.questdb.griffin.batch.BatchExecution;
 import io.questdb.griffin.batch.BatchPlan;
 import io.questdb.griffin.batch.BatchPlanGenerator;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.SubqueryPlan;
 import io.questdb.griffin.bind.BindScopeStack;
 import io.questdb.griffin.bind.ExpiryPolicyBinder;
 import io.questdb.griffin.bind.JoinGraphBuilder;
@@ -118,6 +119,8 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private final StatementIntStep statementExpressionType = this::boundStatementExpressionType;
     private final StatementFunctionStep statementFunction = this::instantiateStatementExpression;
     private final ObjList<Subquery> subqueries = new ObjList<>();
+    // the ids of the outer columns a sub-query reads, see isCorrelated()
+    private final IntList subqueryOuterIds;
     private final CompilerTemporaries temporaries;
     private final PostOrderTreeTraversalAlgo traversalAlgo;
     private final UpdateTarget updateTarget;
@@ -165,6 +168,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         this.characterStore = characterStore;
         this.traversalAlgo = traversalAlgo;
         this.temporaries = temporaries;
+        this.subqueryOuterIds = temporaries.newIntList();
         this.functionResolver = functionParser.getFunctionResolver();
         try {
             this.planNodePools = new PlanNodePools(configuration);
@@ -202,7 +206,8 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     @Override
-    public Subquery bindSubquery(QueryModel model, int position, SqlExecutionContext executionContext) throws SqlException {
+    public Subquery bindSubquery(QueryModel model, int position, @Nullable OutputSchema correlationScope, SqlExecutionContext executionContext)
+            throws SqlException {
         final int depth = scopes.depth();
         final int subqueryDepth = depth + 1;
         boolean isWindowContextPushed = false;
@@ -210,6 +215,9 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         try {
             scopes.enter(subqueryDepth);
             scopes.clearCurrent();
+            if (correlationScope != null) {
+                scopes.addCorrelationScopes(depth, correlationScope);
+            }
             isWindowContextPushed = pushSubqueryWindowContext(executionContext);
             assert binder.getParserCallback() != null : "sub-query binds outside a statement that set the parser callback";
             subqueryRoot = binder.bind(model, binder.getParserCallback(), executionContext);
@@ -218,6 +226,9 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             popSubqueryWindowContext(executionContext, isWindowContextPushed);
         }
         nonDeterministicCalls.rejectExternalSource(subqueryRoot, position, executionContext);
+        if (correlationScope != null && isCorrelated(subqueryRoot, subqueryDepth)) {
+            return planNodePools.subqueries.next().ofCorrelated(subqueryRoot, subqueryDepth, model);
+        }
         final Subquery subquery = planNodePools.subqueries.next().of(subqueryRoot, subqueryDepth,
                 LogicalPlans.isResultStable(
                         subqueryRoot,
@@ -270,7 +281,31 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
 
     @Override
     public RecordCursorFactory generateSubquery(Subquery subquery, SqlExecutionContext executionContext) throws SqlException {
-        return generateSubquery(subquery, executionContext, false);
+        subqueryGenerationCount++;
+        final int depth = scopes.depth();
+        executionContext.pushTimestampRequiredFlag(false);
+        boolean isWindowContextPushed = false;
+        try {
+            scopes.enter(subquery.getDepth());
+            isWindowContextPushed = pushSubqueryWindowContext(executionContext);
+            final LogicalPlan plan = subquery.getRoot();
+            final RecordCursorFactory factory = executionContext.getQueryEngine() == QueryEngine.BATCH
+                    ? generateBatchSubquery(subquery, executionContext)
+                    : codeGenerator.generate(plan, executionContext);
+            try {
+                assert plan.getOutput().hasColumnTypesOf(factory.getMetadata()) : "generated sub-query metadata differs from its plan";
+                assert executionContext.allowNonDeterministicFunctions() || !factory.usesExternalDataSource()
+                        : "external sub-query passed the binding guard";
+            } catch (Throwable th) {
+                Misc.free(factory, th);
+                throw th;
+            }
+            return factory;
+        } finally {
+            popSubqueryWindowContext(executionContext, isWindowContextPushed);
+            scopes.enter(depth);
+            executionContext.popTimestampRequiredFlag();
+        }
     }
 
     @Override
@@ -401,10 +436,8 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
                         final BatchRecordCursorFactory batch = (BatchRecordCursorFactory) generateBatchPlan(generator, root, isWriterResult, isPageFrameRead,
                                 artifacts, executionContext);
                         try {
-                            batch.setPreparedPlan(new PreparedBatchPlan(
-                                    root, isWriterResult, isPageFrameRead, planTables.detach(), functionSources, compiledSubqueryModels, compiledSubqueries,
-                                    planNodePools.parameters, executionContext.getBindVariableService(), artifacts
-                            ));
+                            batch.setPreparedPlan(new PreparedBatchPlan(planTables.detach(), functionSources, compiledSubqueryModels, compiledSubqueries,
+                                    planNodePools.parameters, executionContext.getBindVariableService(), artifacts));
                             planNodePools.detachPlan();
                             factory = batch;
                         } catch (Throwable th) {
@@ -661,7 +694,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             functionSources.restore(plan.sources, parserCallback);
             compiledSubqueries.addAll(plan.subqueries);
             compiledSubqueryModels.addAll(plan.subqueryModels);
-            execution = batchGenerator(0).generateExecution(plan.root, context, plan.isTableWriterResult, plan.isPageFrameRead, plan.artifacts, descriptors);
+            execution = batchGenerator(0).instantiateExecution(context, plan.artifacts, descriptors);
             return execution;
         } catch (Throwable th) {
             failure = th;
@@ -813,21 +846,25 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
      * asked for them as it generates the sub-query, see {@link SqlExecutionContext#isPageFrameRead()}; the plans of the
      * sub-query's own sub-queries are read as rows unless their consumers ask for frames.
      */
-    private RecordCursorFactory generateBatchSubquery(Subquery subquery, SqlExecutionContext executionContext, boolean prepare) throws SqlException {
+    private RecordCursorFactory generateBatchSubquery(Subquery subquery, SqlExecutionContext executionContext) throws SqlException {
         final BatchPlanGenerator parent = batchGenerator(batchSubqueryDepth);
         final boolean isPageFrameRead = executionContext.isPageFrameRead();
         executionContext.setPageFrameRead(false);
         try {
-            final BatchPlanGenerator child = batchGenerator(++batchSubqueryDepth);
-            return prepare ? child.prepareSubquery(subquery, executionContext, parent, isPageFrameRead)
-                    : child.generate(subquery, executionContext, parent, isPageFrameRead);
+            return batchGenerator(++batchSubqueryDepth).generate(subquery, executionContext, parent, isPageFrameRead);
         } finally {
             batchSubqueryDepth--;
             executionContext.setPageFrameRead(isPageFrameRead);
         }
     }
 
-    private RecordCursorFactory generateSubquery(Subquery subquery, SqlExecutionContext executionContext, boolean prepare) throws SqlException {
+    /**
+     * The batch plan of a sub-query, which the plan that reads it prepares before it describes its consumers, see
+     * {@link BatchPlanGenerator#prepareSubquery}, generated in the sub-query's scope as {@link #generateSubquery}
+     * generates it; its consumer reads the page frames of its scan where the consumer asked for them.
+     */
+    private SubqueryPlan prepareBatchSubquery(Subquery subquery, SqlExecutionContext executionContext) throws SqlException {
+        assert executionContext.getQueryEngine() == QueryEngine.BATCH;
         subqueryGenerationCount++;
         final int depth = scopes.depth();
         executionContext.pushTimestampRequiredFlag(false);
@@ -835,28 +872,25 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         try {
             scopes.enter(subquery.getDepth());
             isWindowContextPushed = pushSubqueryWindowContext(executionContext);
-            final LogicalPlan plan = subquery.getRoot();
-            final RecordCursorFactory factory = executionContext.getQueryEngine() == QueryEngine.BATCH
-                    ? generateBatchSubquery(subquery, executionContext, prepare)
-                    : codeGenerator.generate(plan, executionContext);
+            final BatchPlanGenerator parent = batchGenerator(batchSubqueryDepth);
+            final boolean isPageFrameRead = executionContext.isPageFrameRead();
+            executionContext.setPageFrameRead(false);
+            final SubqueryPlan plan;
             try {
-                assert plan.getOutput().hasColumnTypesOf(factory.getMetadata()) : "generated sub-query metadata differs from its plan";
-                assert executionContext.allowNonDeterministicFunctions() || !factory.usesExternalDataSource()
-                        : "external sub-query passed the binding guard";
-            } catch (Throwable th) {
-                Misc.free(factory, th);
-                throw th;
+                plan = batchGenerator(++batchSubqueryDepth).prepareSubquery(subquery, executionContext, parent, isPageFrameRead);
+            } finally {
+                batchSubqueryDepth--;
+                executionContext.setPageFrameRead(isPageFrameRead);
             }
-            return factory;
+            assert subquery.getRoot().getOutput().hasColumnTypesOf(plan.getMetadata()) : "generated sub-query metadata differs from its plan";
+            assert executionContext.allowNonDeterministicFunctions() || !plan.hasExternalDataSource()
+                    : "external sub-query passed the binding guard";
+            return plan;
         } finally {
             popSubqueryWindowContext(executionContext, isWindowContextPushed);
             scopes.enter(depth);
             executionContext.popTimestampRequiredFlag();
         }
-    }
-
-    private RecordCursorFactory prepareBatchSubquery(Subquery subquery, SqlExecutionContext executionContext) throws SqlException {
-        return generateSubquery(subquery, executionContext, true);
     }
 
     /**
@@ -1053,7 +1087,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             binder.enterConsumedSubquery();
         }
         try {
-            subquery = bindSubquery(model, position, executionContext);
+            subquery = bindSubquery(model, position, null, executionContext);
         } finally {
             if (isConsumed) {
                 binder.exitConsumedSubquery();
@@ -1090,6 +1124,20 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         assert subqueries.size() == 0 : "statement expression bound a sub-query";
         assert binder.keyMark() == keyMark : "statement expression bound a key";
         return functionInstantiator.instantiate(bound, expressionScope, metadata, executionContext);
+    }
+
+    /**
+     * Whether the root of the sub-query bound at {@code depth} reads a column of a scope it could correlate with, see
+     * {@link BindScopeStack#addCorrelationScopes}.
+     */
+    private boolean isCorrelated(LogicalPlan root, int depth) {
+        final int base = subqueryOuterIds.size();
+        try {
+            planReadIds.collectSubtreeOuterIds(root, subqueryOuterIds);
+            return scopes.hasCorrelationColumn(depth, subqueryOuterIds, base);
+        } finally {
+            subqueryOuterIds.setPos(base);
+        }
     }
 
     /**

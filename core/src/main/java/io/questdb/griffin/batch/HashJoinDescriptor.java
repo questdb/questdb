@@ -45,6 +45,8 @@ final class HashJoinDescriptor extends SourceDescriptor<HashJoinStep> {
     private final boolean hasResidual;
     private final JoinKind kind;
     private final PipelineDescriptor master;
+    // the label that shows the build of the master's rows over the master, or null
+    private @Nullable ExplainNode masterBuildNode;
 
     /**
      * The step of {@code build} over the rows of {@code master}, of a join of {@code kind} that builds the input
@@ -60,6 +62,22 @@ final class HashJoinDescriptor extends SourceDescriptor<HashJoinStep> {
         this.buildSide = buildSide;
         this.hasResidual = hasResidual;
         this.gate = gate;
+    }
+
+    /**
+     * What EXPLAIN shows of the step: its labels over the master, then the build.
+     */
+    @Override
+    ExplainNode explain() {
+        final ExplainNode masterNode = master.explain();
+        return explainOver(masterBuildNode != null ? masterBuildNode.copyLabel().child(masterNode) : masterNode, build.explain());
+    }
+
+    /**
+     * Shows in EXPLAIN the build of the master's rows as {@code label}, over the master.
+     */
+    void showMasterBuild(ExplainNode label) {
+        masterBuildNode = label;
     }
 
     @Override

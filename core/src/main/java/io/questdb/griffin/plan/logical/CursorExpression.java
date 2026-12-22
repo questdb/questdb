@@ -68,20 +68,12 @@ public final class CursorExpression extends BoundExpression {
         return of(subquery, ColumnType.CURSOR, subquery.isStable() ? STABLE_WITHIN_EXECUTION : 0, position);
     }
 
-    public CursorExpression ofBoolean(CursorExpression cursor, int functionFlags) {
-        return of(cursor.subquery, ColumnType.BOOLEAN, functionFlags, cursor.getPosition());
-    }
-
     /**
-     * The value of the one column of {@code cursor}'s single row, of the column's type {@code type}: a scalar sub-query,
-     * see {@link io.questdb.griffin.FunctionResolver}.
+     * The value of the one column of {@code cursor}'s single row as a {@code type}, which is the column's type, or a
+     * timestamp type the column converts to: a scalar sub-query, see {@link io.questdb.griffin.FunctionResolver}.
      */
     public CursorExpression ofScalar(CursorExpression cursor, int type, int functionFlags) {
         return of(cursor.subquery, type, functionFlags, cursor.getPosition());
-    }
-
-    public CursorExpression ofTimestamp(CursorExpression cursor, int timestampType, int functionFlags) {
-        return of(cursor.subquery, timestampType, functionFlags, cursor.getPosition());
     }
 
     private CursorExpression of(Subquery subquery, int dataType, int functionFlags, int position) {

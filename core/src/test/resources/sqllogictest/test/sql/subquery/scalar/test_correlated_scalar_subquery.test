@@ -1,0 +1,196 @@
+# name: test/sql/subquery/scalar/test_correlated_scalar_subquery.test
+# description: a correlated scalar sub-query of WHERE reads one value per row of its block
+# group: [scalar]
+#
+# The expected rows come from DuckDB. QuestDB differs from it in one place, noted at each query it
+# changes: NULL equals NULL, so a correlated equality matches a NULL key of the block to the NULL
+# key of the sub-query, where DuckDB matches nothing.
+
+statement ok
+CREATE TABLE t (id INT, a INT, s VARCHAR);
+
+statement ok
+INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 3, 'z'), (4, NULL, NULL), (5, 1, 'x');
+
+statement ok
+CREATE TABLE u (a INT, s VARCHAR, b INT);
+
+statement ok
+INSERT INTO u VALUES (1, 'x', 10), (1, 'x', 11), (3, 'w', 99), (NULL, NULL, 0);
+
+statement ok
+CREATE TABLE w (id INT, x INT);
+
+statement ok
+INSERT INTO w VALUES (1, 5), (2, 50), (3, 50), (5, 10);
+
+statement ok
+CREATE TABLE e (a INT, b INT);
+
+query I
+SELECT id FROM t WHERE id * 5 < (SELECT max(b) FROM u WHERE u.a = t.a) ORDER BY id
+----
+1
+3
+
+# DuckDB counts no row of u for the NULL key of t, and keeps 2, 4
+query I
+SELECT id FROM t WHERE (SELECT count(*) FROM u WHERE u.a = t.a) = 0 ORDER BY id
+----
+2
+
+# DuckDB keeps 2, 4
+query I
+SELECT id FROM t WHERE (SELECT max(b) FROM u WHERE u.a = t.a) IS NULL ORDER BY id
+----
+2
+
+query I
+SELECT id FROM t WHERE a = (SELECT min(a) FROM u WHERE u.b > t.id) ORDER BY id
+----
+1
+5
+
+query I
+SELECT id FROM t WHERE id = (SELECT min(a) FROM u WHERE u.b > t.id * 3) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM t WHERE (SELECT avg(b) FROM u WHERE u.a = t.a) > 10 ORDER BY id
+----
+1
+3
+5
+
+query I
+SELECT id FROM t WHERE (SELECT sum(b) FROM u WHERE u.a = t.a) > (SELECT count(*) FROM u WHERE u.a <> t.a) ORDER BY id
+----
+1
+3
+5
+
+query I
+SELECT id FROM t WHERE id < (SELECT b FROM u WHERE u.a = t.a ORDER BY b DESC LIMIT 1) ORDER BY id
+----
+1
+3
+5
+
+query I
+SELECT id FROM t WHERE id = 2 OR id * 5 < (SELECT max(b) FROM u WHERE u.a = t.a) ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM t WHERE CASE WHEN id > 2 THEN (SELECT max(b) FROM u WHERE u.a = t.a) ELSE 0 END > 50 ORDER BY id
+----
+3
+
+query I
+SELECT id FROM t WHERE id < (SELECT max(b) FROM u WHERE u.a = t.a AND u.b < (SELECT max(b) FROM u u3 WHERE u3.a = t.a)) ORDER BY id
+----
+1
+5
+
+# DuckDB keeps 1, 3, 5, as its join matches no NULL key
+query I
+SELECT t.id FROM t, u WHERE t.a = u.a AND u.b >= (SELECT max(b) FROM u u2 WHERE u2.a = t.a) ORDER BY t.id
+----
+1
+3
+4
+5
+
+query I
+SELECT t.id FROM t JOIN w ON t.id = w.id WHERE (SELECT count(*) FROM u WHERE u.a = t.a AND u.b > w.x) >= 1 ORDER BY t.id
+----
+1
+3
+5
+
+query II
+SELECT t.id, w.x FROM t LEFT JOIN w ON t.id = w.id WHERE coalesce(w.x, 0) < (SELECT max(b) FROM u WHERE u.a = t.a) ORDER BY t.id
+----
+1	5
+3	50
+5	10
+
+query I
+SELECT id FROM t WHERE (SELECT count(*) FROM e WHERE e.a = t.a) = 0 ORDER BY id
+----
+1
+2
+3
+4
+5
+
+query I
+SELECT id FROM t WHERE (SELECT max(b) FROM e WHERE e.a = t.a) IS NULL ORDER BY id
+----
+1
+2
+3
+4
+5
+
+# DuckDB keeps 1, 5, as NULL equals no NULL there
+query I
+SELECT id FROM t WHERE s = (SELECT s FROM u WHERE u.a = t.a ORDER BY b LIMIT 1) ORDER BY id
+----
+1
+4
+5
+
+query I
+SELECT id FROM t WHERE id < (SELECT max(b) FROM u WHERE u.s = t.s) ORDER BY id
+----
+1
+5
+
+query I
+SELECT count(*) FROM t WHERE id * 5 < (SELECT max(b) FROM u WHERE u.a = t.a)
+----
+2
+
+query II
+SELECT id, row_number() OVER (ORDER BY id DESC) FROM t WHERE id * 5 < (SELECT max(b) FROM u WHERE u.a = t.a) ORDER BY id
+----
+1	2
+3	1
+
+# DuckDB adds no 104, as its count for the NULL key of t is 0
+query I
+SELECT id FROM t WHERE id * 5 < (SELECT max(b) FROM u WHERE u.a = t.a) UNION ALL SELECT id + 100 FROM t WHERE (SELECT count(*) FROM u WHERE u.a = t.a) = 1 ORDER BY 1
+----
+1
+3
+103
+104
+
+query I
+WITH c AS (SELECT id FROM t WHERE id * 5 < (SELECT max(b) FROM u WHERE u.a = t.a)) SELECT * FROM c ORDER BY id
+----
+1
+3
+
+# DuckDB keeps no NULL group
+query II
+SELECT * FROM (SELECT a, count(*) c FROM t GROUP BY a) g WHERE c <= (SELECT count(*) FROM u WHERE u.a = g.a) ORDER BY coalesce(a, -1)
+----
+NULL	1
+1	2
+3	1
+
+query I
+SELECT id FROM t WHERE id * 5 < (SELECT max(b) FROM u WHERE u.a = t.a) ORDER BY id DESC LIMIT 1
+----
+3
+
+statement error correlated scalar sub-query must return at most one row
+SELECT id FROM t WHERE id < (SELECT b FROM u WHERE u.a = t.a)
+
+statement error select must provide exactly one column
+SELECT id FROM t WHERE id < (SELECT max(b), min(b) FROM u WHERE u.a = t.a)

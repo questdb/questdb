@@ -68,6 +68,19 @@ final class HorizonDriverDescriptor extends OperatorDescriptor<BatchHorizonDrive
         }
     }
 
+    /**
+     * What EXPLAIN shows of the drivers' join: its labels over {@code input}, the master, then the scan of each slave.
+     */
+    @Override
+    ExplainNode explain(ExplainNode input, int workers) {
+        final ObjList<ExplainNode> shown = new ObjList<>(scans.size() + 1);
+        shown.add(input);
+        for (int i = 0, n = scans.size(); i < n; i++) {
+            shown.add(scans.getQuick(i).explain());
+        }
+        return explainOver(shown, workers);
+    }
+
     @Override
     public void close() {
         Misc.freeObjList(scans);

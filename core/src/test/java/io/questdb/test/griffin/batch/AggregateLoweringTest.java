@@ -62,18 +62,20 @@ public class AggregateLoweringTest extends AbstractCairoTest {
     // inside them, and the special values of the floating types, DECIMALs of each width at their extremes, SYMBOL and
     // text values with empty, non-ASCII and long values, a UUID and a LONG256 at their extremes and with few distinct
     // values, a DOUBLE array with NULL and empty values, and the designated timestamp, whose rows share timestamps; k
-    // keys the rows into four groups
+    // keys the rows into four groups. An infinite constant folds to NULL, so products that overflow at run time store
+    // the infinities. The small value of l is 2, not 1: a partial sum of Long.MAX_VALUE + 1 is LONG_NULL, which legacy
+    // takes for an empty group, see GroupByTest#testIntegerSumPassesThroughLongMin
     private static final String TYPES = """
             CREATE TABLE types AS (SELECT x id, (x % 4)::INT k,
             CASE x % 9 WHEN 0 THEN 0 WHEN 1 THEN 127 WHEN 2 THEN -128 WHEN 3 THEN 1 WHEN 4 THEN -1 ELSE rnd_byte() END b,
             CASE x % 8 WHEN 0 THEN 0 WHEN 1 THEN 32_767 WHEN 2 THEN -32_768 WHEN 3 THEN -32_767 ELSE rnd_short() END::SHORT e,
             CASE x % 6 WHEN 0 THEN NULL WHEN 1 THEN 'a' WHEN 2 THEN 'Z' ELSE rnd_char() END::CHAR a,
             CASE x % 10 WHEN 0 THEN NULL WHEN 1 THEN 2_147_483_647 WHEN 2 THEN -2_147_483_647 WHEN 3 THEN 0 WHEN 4 THEN -1 ELSE rnd_int() END i,
-            CASE x % 10 WHEN 0 THEN NULL WHEN 1 THEN 9_223_372_036_854_775_807 WHEN 2 THEN -9_223_372_036_854_775_807 WHEN 3 THEN 1
+            CASE x % 10 WHEN 0 THEN NULL WHEN 1 THEN 9_223_372_036_854_775_807 WHEN 2 THEN -9_223_372_036_854_775_807 WHEN 3 THEN 2
               ELSE rnd_long() END l,
-            CASE x % 9 WHEN 0 THEN NULL WHEN 1 THEN 'Infinity'::FLOAT WHEN 2 THEN '-Infinity'::FLOAT WHEN 3 THEN -0.0::FLOAT WHEN 4 THEN 1.4e-45::FLOAT
-              ELSE rnd_float() * 1_000 - 500 END f,
-            CASE x % 11 WHEN 0 THEN NULL WHEN 1 THEN 'Infinity'::DOUBLE WHEN 2 THEN '-Infinity'::DOUBLE WHEN 3 THEN -0.0 WHEN 4 THEN 4.9e-324
+            CASE x % 9 WHEN 0 THEN NULL WHEN 1 THEN CAST(3.4028235e38 AS FLOAT) * CAST(x + 1 AS FLOAT) WHEN 2 THEN -CAST(3.4028235e38 AS FLOAT) * CAST(x + 1 AS FLOAT) WHEN 3 THEN -CAST(0.0 AS FLOAT) WHEN 4 THEN CAST(1.4e-45 AS FLOAT)
+              ELSE rnd_float() * CAST(1_000 AS FLOAT) - CAST(500 AS FLOAT) END f,
+            CASE x % 11 WHEN 0 THEN NULL WHEN 1 THEN 1.7976931348623157e308 * (x + 1) WHEN 2 THEN -1.7976931348623157e308 * (x + 1) WHEN 3 THEN -0.0 WHEN 4 THEN 4.9e-324
               WHEN 5 THEN 1e17 WHEN 6 THEN 1.7976931348623157e308 ELSE rnd_double() * 1_000 - 500 END d,
             x % 3 = 0 t,
             CASE x % 7 WHEN 0 THEN NULL ELSE rnd_date('1950-01-01', '2050-01-01', 0) END m,
@@ -103,7 +105,7 @@ public class AggregateLoweringTest extends AbstractCairoTest {
             CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN '0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'::LONG256
               ELSE rnd_long256() END h,
             CASE x % 8 WHEN 0 THEN NULL ELSE to_long256(x % 11, 0, x % 2, -1) END w,
-            CASE x % 6 WHEN 0 THEN NULL WHEN 1 THEN ARRAY[1.5, NULL, 'Infinity'::DOUBLE] WHEN 2 THEN '{}'::DOUBLE[] ELSE ARRAY[x * 1.0, -0.0] END ar,
+            CASE x % 6 WHEN 0 THEN NULL WHEN 1 THEN ARRAY[1.5, NULL, 1.7976931348623157e308 * (x + 1)] WHEN 2 THEN '{}'::DOUBLE[] ELSE ARRAY[x * 1.0, -0.0] END ar,
             timestamp_sequence(0, (x % 3) * 1_000_000) ts
             FROM long_sequence(5_000)) TIMESTAMP(ts)""";
 

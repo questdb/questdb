@@ -471,6 +471,7 @@ public final class PlanNodePools implements Mutable {
                     && graph.getDependencies().size() == 0
                     && graph.getLateInputs().size() == 0
                     && graph.getLateralDependencies().size() == 0
+                    && graph.getOrderHint().size() == 0
                     && graph.getOrderingConstraints().size() == 0
                     && graph.getResiduals().size() == 0, "JoinGraph");
         }

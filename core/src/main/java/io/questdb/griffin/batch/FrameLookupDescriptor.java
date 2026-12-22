@@ -69,6 +69,14 @@ final class FrameLookupDescriptor extends OperatorDescriptor<BatchFrameAsof> {
         this.keys = keys;
     }
 
+    /**
+     * What EXPLAIN shows of the lookup: its labels over {@code input}, then the scan of the table it looks up.
+     */
+    @Override
+    ExplainNode explain(ExplainNode input, int workers) {
+        return explainOver(input, table.explain(), workers);
+    }
+
     @Override
     public void close() {
         Misc.free(table);

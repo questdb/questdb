@@ -57,6 +57,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Rows;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor.populatePartitionTimestamps;
 
@@ -136,10 +137,7 @@ public final class TimeFrameCursorImpl implements TimeFrameCursor {
         frameCursor = Misc.free(frameCursor);
     }
 
-    public PageFrameAddressCache getFrameAddressCache() {
-        return frameAddressCache;
-    }
-
+    @TestOnly
     public PageFrameMemoryPool getFrameMemoryPool() {
         return frameMemoryPool;
     }
@@ -245,10 +243,6 @@ public final class TimeFrameCursorImpl implements TimeFrameCursor {
             this.pageFrameMaxRows = pageFrameMaxRows;
             this.workerCount = workerCount;
             final ColumnMapping mapping = frameCursor.getColumnMapping();
-            framePartitionIndexes.setMemoryTracker(memoryTracker);
-            frameRowCounts.setMemoryTracker(memoryTracker);
-            frameTimestampCache.setMemoryTracker(memoryTracker);
-            frameAddressCache.setMemoryTracker(memoryTracker);
             frameAddressCache.of(metadata, frameCursor);
             columnIndexes.clear();
             for (int i = 0, n = mapping.getColumnCount(); i < n; i++) {

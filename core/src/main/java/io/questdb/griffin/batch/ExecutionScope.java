@@ -26,17 +26,16 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
-import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.std.BytecodeAssembler;
-import io.questdb.std.IntList;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.QuietCloseable;
@@ -49,35 +48,27 @@ import java.util.Objects;
  * execution that several descriptors share, by {@link Handle}, the code the plan compiled, and the function
  * construction of the compiler the instantiation runs in. The first instantiation of a plan runs in the session that
  * compiles it, so the functions it builds adopt the roots the binder prepared; a later one builds them again. A scope
- * lives for one instantiation; the execution keeps nothing of it.
- * <p>
- * The planners build objects of the first execution while they describe the plan, see {@link Described#describe}: the
- * scope keeps each object, see {@link #keep}, with the reads of tables its build added, until the instantiation of its
- * descriptor for the same driver takes it, see {@link #take}, which adds the reads to the execution's then, as a later
- * execution's build of the object adds them; the scope frees a kept object on close otherwise.
+ * lives for one instantiation; the execution keeps nothing of it. A planner describes the plan in the scope of the
+ * plan's first execution, through which it compiles the plan's code and lowers the expressions of the nodes it
+ * constructs, see {@link #planColumn}, and builds no object of the execution, see physical-plan.md.
  * <p>
  * The objects that several descriptors share are found by handle: one that a descriptor builds before those that read
  * it, such as the builds and copies a join's segment builds before the stages of its drivers, see {@link #put} and
  * {@link #get}, and one that whichever of its peers the execution instantiates first builds, see {@link #shared}. No
  * object depends on the order in which an execution instantiates the stages of a segment's drivers.
  */
-public final class ExecutionScope implements QuietCloseable {
+public final class ExecutionScope {
     private final @Nullable BatchArtifactCache artifacts;
     private final @Nullable BytecodeAssembler assembler;
     private final int driverCount;
     private final SqlExecutionContext executionContext;
     private final FunctionInstantiator functionInstantiator;
+    private final IntervalSource intervalSource;
     private final @Nullable FilterDescriptor.JitSource jitSource;
-    // the objects of the execution that the planners built as they described the plan, by the descriptor of each, with
-    // the reads of tables each build added
-    private final ObjList<Described<?>> keptDescriptors = new ObjList<>();
-    // the driver each kept object was built for
-    private final IntList keptDrivers = new IntList();
-    private final ObjList<QuietCloseable> keptObjects = new ObjList<>();
-    private final ObjList<Reads> keptReads = new ObjList<>();
     private final ObjObjHashMap<Handle<?>, Object> objects = new ObjObjHashMap<>();
-    // the reads the builds add: the execution's, or those of the object a planner builds as it describes the plan
-    private Reads reads;
+    // the reads of tables the builds add
+    private final ObjList<PartitionFrameCursorFactory> emptyReads;
+    private final ObjList<AbstractPartitionFrameCursorFactory> tableScans;
 
     /**
      * {@code artifacts}: the code of the plan, null for the stages of a live view, which belong to no plan.
@@ -86,31 +77,22 @@ public final class ExecutionScope implements QuietCloseable {
      * compiles the predicates of the plan's filters, or null for a scope whose filters run no compiled filter, see
      * {@link #compileFilter}. {@code tableScans} and {@code emptyReads}: the lists the frames of the execution's table
      * scans and of its reads of tables the plan proves empty join, see {@link #addTableScan} and {@link #addEmptyRead}.
+     * {@code intervalSource}: extracts the runtime intervals of a scan whose bounds keep no template, see
+     * {@link #extractIntervals}.
      */
     public ExecutionScope(int driverCount, @Nullable BatchArtifactCache artifacts, @Nullable BytecodeAssembler assembler,
                           @Nullable FilterDescriptor.JitSource jitSource, FunctionInstantiator functionInstantiator,
-                          SqlExecutionContext executionContext, ObjList<AbstractPartitionFrameCursorFactory> tableScans,
-                          ObjList<PartitionFrameCursorFactory> emptyReads) {
+                          IntervalSource intervalSource, SqlExecutionContext executionContext,
+                          ObjList<AbstractPartitionFrameCursorFactory> tableScans, ObjList<PartitionFrameCursorFactory> emptyReads) {
         this.driverCount = driverCount;
         this.artifacts = artifacts;
         this.assembler = assembler;
         this.jitSource = jitSource;
         this.functionInstantiator = functionInstantiator;
+        this.intervalSource = intervalSource;
         this.executionContext = executionContext;
-        this.reads = new Reads(tableScans, emptyReads, null);
-    }
-
-    /**
-     * Frees the objects the planners kept for an instantiation that did not take them: the plan's description failed.
-     */
-    @Override
-    public void close() {
-        final Throwable failure = Misc.freeObjListBestEffort(null, keptObjects);
-        keptObjects.clear();
-        keptDescriptors.clear();
-        keptDrivers.clear();
-        keptReads.clear();
-        CairoException.rethrowCleanupFailure(failure);
+        this.tableScans = tableScans;
+        this.emptyReads = emptyReads;
     }
 
     /**
@@ -132,6 +114,16 @@ public final class ExecutionScope implements QuietCloseable {
      */
     @Nullable BatchCompiledFilter.Template compileFilter(BoundExpression predicate, OutputSchema input, RecordMetadata metadata) throws SqlException {
         return jitSource != null ? jitSource.compile(predicate, input, metadata) : null;
+    }
+
+    /**
+     * The runtime intervals of {@code scan}, over partitions of {@code partitionBy}, for the execution of the scope,
+     * which the caller owns: the extraction of the plan's planning runs again, with the functions and the values of
+     * this execution. A scan builds its intervals so only when the extraction that planned it could not record a
+     * template of its bounds, see {@link io.questdb.griffin.InstantiatedIntervalBounds#takeTemplate}.
+     */
+    RuntimeIntrinsicIntervalModel extractIntervals(ScanPlan scan, int partitionBy) throws SqlException {
+        return intervalSource.extract(scan, partitionBy, executionContext);
     }
 
     /**
@@ -175,21 +167,21 @@ public final class ExecutionScope implements QuietCloseable {
      * built them.
      */
     PartitionFrameCursorFactory getEmptyRead(int index) {
-        return reads.emptyReads.getQuick(index);
+        return emptyReads.getQuick(index);
     }
 
     /**
      * The reads of tables the plan proves empty that the execution built so far, see {@link #getEmptyRead}.
      */
     int getEmptyReadCount() {
-        return reads.emptyReads.size();
+        return emptyReads.size();
     }
 
     /**
      * The frames of the execution's table scan at {@code index}, in the order the execution built them.
      */
     AbstractPartitionFrameCursorFactory getTableScan(int index) {
-        return reads.tableScans.getQuick(index);
+        return tableScans.getQuick(index);
     }
 
     /**
@@ -197,7 +189,7 @@ public final class ExecutionScope implements QuietCloseable {
      * while it instantiates.
      */
     int getTableScanCount() {
-        return reads.tableScans.size();
+        return tableScans.size();
     }
 
     public FunctionInstantiator getFunctionInstantiator() {
@@ -244,7 +236,7 @@ public final class ExecutionScope implements QuietCloseable {
      * table, see {@link BatchExecution#shareTableSnapshots}.
      */
     void addTableScan(AbstractPartitionFrameCursorFactory frames) {
-        reads.tableScans.add(frames);
+        tableScans.add(frames);
     }
 
     /**
@@ -253,42 +245,19 @@ public final class ExecutionScope implements QuietCloseable {
      * {@link EmptiedDescriptor}. The execution neither checks the read's table version nor reads it under a snapshot.
      */
     void addEmptyRead(PartitionFrameCursorFactory frames) {
-        reads.emptyReads.add(frames);
+        emptyReads.add(frames);
     }
 
     /**
-     * Starts the description of an object a planner builds for the first execution as it describes the plan: the reads
-     * of tables the build adds are the object's, see {@link #keep}, until {@link #keep} or {@link #endDescription}.
-     */
-    void beginDescription() {
-        reads = new Reads(new ObjList<>(), new ObjList<>(), reads);
-    }
-
-    /**
-     * The lists the reads of tables of the builds of the scope join now, which a sub-query the build generates or
+     * The lists the reads of tables of the builds of the scope join, which a sub-query the build generates or
      * instantiates shares, see {@link #addTableScan} and {@link #addEmptyRead}.
      */
     ObjList<PartitionFrameCursorFactory> getEmptyReads() {
-        return reads.emptyReads;
+        return emptyReads;
     }
 
     ObjList<AbstractPartitionFrameCursorFactory> getTableScans() {
-        return reads.tableScans;
-    }
-
-    /**
-     * Detaches the table reads of a described object and restores the enclosing description.
-     */
-    Reads endDescription() {
-        final Reads described = reads;
-        assert described.outer != null : "the scope describes no object";
-        reads = described.outer;
-        return described;
-    }
-
-    void adoptReads(Reads described) {
-        reads.tableScans.addAll(described.tableScans);
-        reads.emptyReads.addAll(described.emptyReads);
+        return tableScans;
     }
 
     /**
@@ -301,72 +270,36 @@ public final class ExecutionScope implements QuietCloseable {
     }
 
     /**
-     * Whether the scope keeps an object that {@code descriptor} built as the plan was described, which the execution's
-     * instantiation of it takes.
+     * What lowering {@code expression}, a column a node computes over rows of {@code metadata}, whose leading columns
+     * {@code input} describes, decides for the plan, see {@link BatchExpression.Facts}: a planner lowers it under
+     * {@code planData}, the plan data of the node it constructs, which records the facts for the builds of the node.
      */
-    boolean isKept(Described<?> descriptor) {
-        return keptDescriptors.indexOf(descriptor) > -1;
+    BatchExpression.Facts planColumn(ExpressionPlanData planData, BoundExpression expression, OutputSchema input, RecordMetadata metadata)
+            throws SqlException {
+        try (QuietCloseable ignored = enter(planData, null)) {
+            final BatchExpression.Facts facts = BatchExpression.planColumn(expression, input, metadata, functionInstantiator, executionContext);
+            planData.decide(expression, facts);
+            return facts;
+        }
     }
 
     /**
-     * Ends the description of {@code object}, the object that {@code descriptor} built for driver {@code driver} of the
-     * execution as a planner described the plan, and keeps it, with the reads of tables its build added, for the
-     * instantiation of the descriptor for that driver in this scope, see {@link Described#describe}; the scope owns it
-     * until then.
+     * As {@link #planColumn}, for a predicate a filter selects rows by.
      */
-    void keep(Described<?> descriptor, int driver, QuietCloseable object) {
-        final Reads described = reads;
-        endDescription();
-        keptDescriptors.add(descriptor);
-        keptDrivers.add(driver);
-        keptObjects.add(object);
-        keptReads.add(described);
+    BatchExpression.Facts planPredicate(ExpressionPlanData planData, BoundExpression predicate, OutputSchema input, RecordMetadata metadata)
+            throws SqlException {
+        try (QuietCloseable ignored = enter(planData, null)) {
+            final BatchExpression.Facts facts = BatchExpression.planPredicate(predicate, input, metadata, functionInstantiator, executionContext);
+            planData.decide(predicate, facts);
+            return facts;
+        }
     }
 
     /**
-     * Ends the instantiation of a plan's first execution; returns whether it took every object the description kept.
+     * Counts an instantiation of a descriptor for the compile observer of the tests, see
+     * {@link BatchTestHooks#getCompileObserver}.
      */
-    boolean publish() {
-        return keptObjects.size() == 0;
-    }
-
-    /**
-     * The object the scope keeps for driver {@code driver} of {@code descriptor}, which the caller then owns, or null:
-     * the instantiation of the descriptor for that driver takes it, and the reads of tables its build added join those
-     * of the builds now.
-     */
-    @SuppressWarnings("unchecked")
-    <T extends QuietCloseable> @Nullable T take(Described<T> descriptor, int driver) {
-        onInstantiate();
-        final int index = keptIndex(descriptor, driver);
-        if (index < 0) {
-            return null;
-        }
-        final T object = (T) keptObjects.getQuick(index);
-        final Reads described = keptReads.getQuick(index);
-        keptDescriptors.remove(index);
-        keptDrivers.removeIndex(index);
-        keptObjects.remove(index);
-        keptReads.remove(index);
-        try {
-            adoptReads(described);
-        } catch (Throwable th) {
-            Misc.free(object, th);
-            throw th;
-        }
-        return object;
-    }
-
-    private int keptIndex(Described<?> descriptor, int driver) {
-        for (int i = 0, n = keptDescriptors.size(); i < n; i++) {
-            if (keptDescriptors.getQuick(i) == descriptor && keptDrivers.getQuick(i) == driver) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    private void onInstantiate() {
+    void onInstantiate() {
         final BatchTestHooks.CompileObserver observer = executionContext.getCairoEngine().getBatchTestHooks().getCompileObserver();
         if (observer != null) {
             observer.onInstantiate();
@@ -382,12 +315,10 @@ public final class ExecutionScope implements QuietCloseable {
     }
 
     /**
-     * The frames of the table scans of the builds of a scope, which share one snapshot per table, see
-     * {@link BatchExecution#shareTableSnapshots}, and of their reads of tables the plan proves empty, which an empty
-     * input that replaces them checks; {@code outer}: the reads of the builds around the object a planner describes, or
-     * null for the execution's.
+     * Extracts the runtime intervals of a scan, see {@link #extractIntervals}.
      */
-    record Reads(ObjList<AbstractPartitionFrameCursorFactory> tableScans, ObjList<PartitionFrameCursorFactory> emptyReads,
-                         @Nullable Reads outer) {
+    @FunctionalInterface
+    public interface IntervalSource {
+        RuntimeIntrinsicIntervalModel extract(ScanPlan scan, int partitionBy, SqlExecutionContext context) throws SqlException;
     }
 }

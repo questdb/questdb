@@ -71,7 +71,6 @@ public final class LogicalPlans {
             || plan instanceof JoinPlan join && holdsDecorrelatedStep(join) ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final FiberLocal<OrderRange> tlOrderRange = new FiberLocal<>(OrderRange::new);
     private static final ExpressionVisitor UNSTABLE_NODES = expression -> isStableWithinExecution(expression) ? TreeWalk.CONTINUE : TreeWalk.STOP;
-    private static final PlanVisitor UPDATE_SCANS = plan -> plan instanceof ScanPlan scan && scan.isUpdate() ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final ExpressionVisitor VOLATILE_NODES = expression -> !isStableWithinExecution(expression)
             || !(expression instanceof FunctionExpression || expression instanceof ColumnExpression || expression instanceof ConstantExpression
             || expression instanceof CursorExpression || expression instanceof BindVariableExpression || expression instanceof TypeExpression)
@@ -569,7 +568,7 @@ public final class LogicalPlans {
      * True when the plan reads the target of an UPDATE, see {@link ScanPlan#isUpdate}.
      */
     public static boolean hasUpdateScan(LogicalPlan plan) {
-        return !plan.walkTopDown(UPDATE_SCANS);
+        return updateScan(plan) != null;
     }
 
     /**
@@ -586,6 +585,15 @@ public final class LogicalPlans {
             }
         }
         return true;
+    }
+
+    /**
+     * True when the plan returns at most one row whatever its input holds: a LIMIT of at most one row bounds it, see
+     * {@link PhysicalProperties#rowBoundLimit}, or it is an aggregate without keys, under projections and filters.
+     */
+    public static boolean isAtMostOneRow(LogicalPlan plan) {
+        return PhysicalProperties.rowBoundLimit(plan) <= 1
+                || skipProjectsAndFilters(plan) instanceof AggregatePlan aggregate && aggregate.isSingleGroup();
     }
 
     /**
@@ -853,7 +861,8 @@ public final class LogicalPlans {
     }
 
     /**
-     * True when every step of the join emits rows in its master's order: inner, cross and left outer joins, and UNNEST.
+     * True when every step of the join emits rows in its master's order: inner, cross, left outer, SEMI and ANTI joins,
+     * and UNNEST.
      * An OUTER CROSS or OUTER LEFT step, see {@link JoinKind#isMasterNullExtensionRead}, follows a RIGHT or FULL step,
      * which NULL-extends master rows and fails this rule, so a join that holds one preserves no order either way.
      */
@@ -861,7 +870,8 @@ public final class LogicalPlans {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         for (int i = 1, n = ordered.size(); i < n; i++) {
             final JoinKind joinType = ordered.getQuick(i).getJoinType();
-            if (joinType != JoinKind.INNER && joinType != JoinKind.CROSS && joinType != JoinKind.LEFT_OUTER && joinType != JoinKind.UNNEST) {
+            if (joinType != JoinKind.INNER && joinType != JoinKind.CROSS && joinType != JoinKind.LEFT_OUTER && joinType != JoinKind.UNNEST
+                    && !joinType.isFiltering()) {
                 return false;
             }
         }
@@ -885,8 +895,8 @@ public final class LogicalPlans {
 
     /**
      * True when every step of the join emits the rows each row of its master joins next to each other, in its master's
-     * order, and they depend on that row alone, however often the join reads it: inner, cross, left outer, ASOF and LT
-     * joins, and an UNNEST, with stable expressions. A step with keys other than an ASOF or LT join reads its slave once,
+     * order, and they depend on that row alone, however often the join reads it: inner, cross, left outer, SEMI, ANTI,
+     * ASOF and LT joins, and an UNNEST, with stable expressions. A step with keys other than an ASOF or LT join reads its slave once,
      * any other reads it again, so it must yield the same rows each time.
      */
     public static boolean isMasterRowGrouped(JoinPlan join) {
@@ -894,7 +904,7 @@ public final class LogicalPlans {
         for (int i = 1, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
             final boolean isGrouped = switch (step.getJoinType()) {
-                case INNER, CROSS, LEFT_OUTER -> step.isKeyed() || isResultStable(step.getInput(), false, null);
+                case INNER, CROSS, LEFT_OUTER, SEMI, ANTI -> step.isKeyed() || isResultStable(step.getInput(), false, null);
                 case ASOF, LT -> isResultStable(step.getInput(), false, null);
                 case UNNEST -> isStableWithinExecution(step.getUnnest().getExpressions());
                 case RIGHT_OUTER, FULL_OUTER, SPLICE, OUTER_CROSS, OUTER_LEFT -> false;
@@ -1022,6 +1032,16 @@ public final class LogicalPlans {
      */
     public static boolean isResultStable(LogicalPlan plan, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
         return (stability(plan, isParallelGroupByEnabled, readColumnIds) & RESULT_STABLE) != 0;
+    }
+
+    /**
+     * Whether a rewind of an open cursor over the plan yields the rows of its first pass: no node of the plan computes
+     * an expression a second evaluation may give another value, see {@link #isUnstableWithinExecution}, and no function
+     * source of it returns other rows. The other operators read the same snapshot in the same way again. It asks less
+     * than {@link #isResultStable}, which also compares two cursors that may see two snapshots.
+     */
+    public static boolean isRewindStable(LogicalPlan plan) {
+        return plan.walkTopDown(new UnstableReads());
     }
 
     /**
@@ -1924,6 +1944,23 @@ public final class LogicalPlans {
     }
 
     /**
+     * The scan of the target of an UPDATE in the plan, see {@link ScanPlan#isUpdate}, or null.
+     */
+    public static @Nullable ScanPlan updateScan(LogicalPlan plan) {
+        if (plan instanceof ScanPlan scan && scan.isUpdate()) {
+            return scan;
+        }
+        for (int i = 0, n = plan.inputCount(); i < n; i++) {
+            final LogicalPlan input = plan.inputAt(i);
+            final ScanPlan scan = input != null ? updateScan(input) : null;
+            if (scan != null) {
+                return scan;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Lists a cached window's result columns followed by its remaining source columns in record-chain copy order.
      * Source -1 denotes the first window function, -2 the second, and so on. The input and optional function
      * positions index the first occurrence of each column. Unselected physical inputs follow in input order.
@@ -2370,5 +2407,30 @@ public final class LogicalPlans {
     private static final class OrderRange {
         private final MonotonicTimestampFunctionFactory.ConstantArguments arguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
         private final Interval range = new Interval();
+    }
+
+    /**
+     * Stops the walk of a plan at a node whose second evaluation may yield other rows, see {@link #isRewindStable}.
+     */
+    private static final class UnstableReads implements PlanExpressionVisitor, PlanVisitor {
+        private boolean isUnstable;
+
+        @Override
+        public TreeWalk visit(LogicalPlan plan) {
+            isUnstable = plan instanceof FunctionSourcePlan source && !source.isDeterministic();
+            plan.visitReads(this);
+            return isUnstable ? TreeWalk.STOP : TreeWalk.CONTINUE;
+        }
+
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            isUnstable |= isUnstableWithinExecution(expression);
+            return expression;
+        }
     }
 }

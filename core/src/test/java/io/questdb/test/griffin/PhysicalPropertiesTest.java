@@ -713,7 +713,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             final String latest = "SELECT ts, k, x FROM (SELECT a.ts, a.k, b.x FROM u a CROSS JOIN t b) LATEST ON ts PARTITION BY k";
             assertPlanned(engine, sqlExecutionContext, latest, LatestByPlan.class, latestBy -> {
                 Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
-                Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy));
+                Assert.assertSame(PlanToFactoryRules.latestByBase(latestBy), PhysicalProperties.randomAccessInput(latestBy));
             });
             assertPlanned(engine, sqlExecutionContext, "SELECT ts, k, x FROM u LATEST ON ts PARTITION BY k", LatestByPlan.class,
                     latestBy -> Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy)));
@@ -747,17 +747,33 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                     FROM (SELECT ts, k, sum(v) s FROM metrics SAMPLE BY 1h)
                     LATEST ON ts PARTITION BY k
                     """;
-            assertPlanned(engine, sqlExecutionContext, latestOverSampleBy, LatestByPlan.class, latestBy -> {
-                Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
+            // reading an input again that draws random values would give the winners other values than those that chose them
+            final String latestOverRandom = "SELECT * FROM (SELECT ts, rnd_int(0, 5, 0) k, v FROM metrics) LATEST ON ts PARTITION BY k";
+            final PlanShape.PlanAssertion<LatestByPlan> isCopied = latestBy -> {
+                Assert.assertEquals(LatestByPlan.Algorithm.COPY, latestBy.getAlgorithm());
                 Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy));
+                Assert.assertEquals(PhysicalProperties.Capability.NO, PhysicalProperties.supportsRandomAccess(latestBy));
                 Assert.assertEquals(PlanToFactoryRules.InputAccess.ONCE, PlanToFactoryRules.inputAccess(latestBy, 0));
+                Assert.assertTrue(PlanToFactoryRules.isInputRowCopied(latestBy, 0));
                 Assert.assertFalse(PlanToFactoryRules.isRewoundInput(latestBy, 0));
-            });
-
+                Assert.assertNull(latestBy.getChild().getOutputCopy());
+            };
             final QueryEngine saved = sqlExecutionContext.getQueryEngine();
             try {
-                // Verify Legacy LatestByRecordCursorFactory does not recompute on rewind (toTop())
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                assertPlanned(engine, sqlExecutionContext, latestOverSampleBy, LatestByPlan.class, isCopied);
+                assertPlanned(engine, sqlExecutionContext, latestOverRandom, LatestByPlan.class, isCopied);
                 sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                assertPlanned(engine, sqlExecutionContext, latestOverRandom, LatestByPlan.class, isCopied);
+                assertPlanned(engine, sqlExecutionContext, latestOverSampleBy, LatestByPlan.class, latestBy -> {
+                    Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
+                    Assert.assertSame(PlanToFactoryRules.latestByBase(latestBy), PhysicalProperties.randomAccessInput(latestBy));
+                    Assert.assertEquals(PlanToFactoryRules.InputAccess.REREAD, PlanToFactoryRules.inputAccess(latestBy, 0));
+                    Assert.assertFalse(PlanToFactoryRules.isInputRowCopied(latestBy, 0));
+                    Assert.assertTrue(PlanToFactoryRules.isRewoundInput(latestBy, 0));
+                });
+
+                // the cursor of LEGACY does not compute the buckets again on a rewind
                 try (RecordCursorFactory factory = select(latestOverSampleBy)) {
                     Assert.assertFalse(factory.isRewindRecomputing());
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {

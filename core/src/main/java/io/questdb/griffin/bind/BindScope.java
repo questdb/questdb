@@ -242,8 +242,13 @@ final class BindScope implements Mutable {
         return outer != null;
     }
 
+    /**
+     * Whether the depth binds a LATERAL body, whose names may read the columns of an enclosing scope. A scope that a
+     * sub-query of WHERE may only correlate with does not count: it binds as a sub-query reading no outer column does
+     * until a name reads one, see {@link OuterScope#correlationScopeCount}.
+     */
     boolean hasOuterScopes() {
-        return outer != null && outer.scopes.size() > 0;
+        return outer != null && outer.scopes.size() > outer.correlationScopeCount;
     }
 
     boolean hasPivotScope() {
@@ -640,11 +645,18 @@ final class BindScope implements Mutable {
     static final class OuterScope implements Mutable {
         final IntList columnIds = new IntList();
         final ObjList<OutputSchema> scopes = new ObjList<>();
+        /**
+         * How many of the first {@link #scopes} a sub-query of WHERE may correlate with, see
+         * {@link BindScopeStack#addCorrelationScopes}: names resolve in them as in the scopes of a LATERAL body, but
+         * they do not make the depth a LATERAL body, see {@link #hasOuterScopes}.
+         */
+        int correlationScopeCount;
 
         @Override
         public void clear() {
             columnIds.clear();
             scopes.clear();
+            correlationScopeCount = 0;
         }
 
         void measure(Meter meter) {

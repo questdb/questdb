@@ -766,6 +766,17 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * True when a LATEST BY over {@code base}, which has no random access, keeps copies of the latest rows instead of
+     * reading the base again for them, see {@link LatestByPlan.Algorithm#COPY}: on the BATCH engine, which reads its
+     * input once, and where a second read may yield other values, see {@link LogicalPlans#isRewindStable}; unless a
+     * column of the base holds a value no copy holds, see {@link PlanToFactoryRules#copyRejectedColumn}.
+     */
+    private boolean isLatestByCopied(LogicalPlan base) {
+        return (context.getExecutionContext().getQueryEngine() == QueryEngine.BATCH || !LogicalPlans.isRewindStable(base))
+                && PlanToFactoryRules.copyRejectedColumn(base) < 0;
+    }
+
+    /**
      * How the generator applies the predicate of a filter that is not fused with its scan, over an input that offers
      * page frames when {@code isPageFrameInput}: folded or gated when it is constant, by the window's keep flag, else in
      * parallel over the page frames or serially.
@@ -1117,8 +1128,9 @@ final class OperatorPlanning implements Mutable {
     /**
      * Decides how a LATEST BY that does not scan a table reads its base: by row id when the base offers it, else twice,
      * the latest row of each key and then the rows at their positions, from a copy of rows a stream GROUP BY would
-     * compute again, see {@link RowCopyPlanning#copyInput}. The light one that takes the last row of a key as its
-     * latest pins the steps the ascending order of its input relies on, see {@link OrderProof#pin}.
+     * compute again, see {@link RowCopyPlanning#copyInput}, or once, copying the rows, see {@link #isLatestByCopied}.
+     * The light one that takes the last row of a key as its latest pins the steps the ascending order of its input
+     * relies on, see {@link OrderProof#pin}.
      */
     private void planLatestBy(LatestByPlan latest) {
         final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
@@ -1129,7 +1141,8 @@ final class OperatorPlanning implements Mutable {
         final LogicalPlan base = PlanToFactoryRules.latestByBase(latest);
         final OrderProof proof = this.proof.open();
         final boolean isAscending = PhysicalProperties.isAscendingLatestBy(latest, proof);
-        latest.setAlgorithm(!RowCopyPlanning.isRandomAccess(base) ? LatestByPlan.Algorithm.MATERIALIZED
+        latest.setAlgorithm(!RowCopyPlanning.isRandomAccess(base)
+                ? isLatestByCopied(base) ? LatestByPlan.Algorithm.COPY : LatestByPlan.Algorithm.MATERIALIZED
                 : isAscending ? LatestByPlan.Algorithm.ASCENDING_LIGHT : LatestByPlan.Algorithm.LIGHT);
         proof.pinIf(latest.getAlgorithm() == LatestByPlan.Algorithm.ASCENDING_LIGHT);
         rowCopyPlanning.copyInput(latest, 0);

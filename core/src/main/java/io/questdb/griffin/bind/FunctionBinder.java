@@ -60,17 +60,11 @@ import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastNullTypeFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
-import io.questdb.griffin.engine.functions.eq.EqNullCursorFunctionFactory;
-import io.questdb.griffin.engine.functions.eq.EqTimestampCursorFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.DoubleArrayElemAvgGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.DoubleArrayElemMaxGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.DoubleArrayElemMinGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.DoubleArrayElemSumGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.HashJoinGroupByAggregates;
-import io.questdb.griffin.engine.functions.lt.AbstractDoubleCursorFunctionFactory;
-import io.questdb.griffin.engine.functions.lt.AbstractIntCursorFunctionFactory;
-import io.questdb.griffin.engine.functions.lt.AbstractLongCursorFunctionFactory;
-import io.questdb.griffin.engine.functions.lt.AbstractStrCursorFunctionFactory;
 import io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory;
 import io.questdb.griffin.engine.functions.window.FollowingRowsFrame;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
@@ -88,6 +82,7 @@ import io.questdb.griffin.plan.logical.ConstantValue;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -164,6 +159,14 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     private final SubqueryCompiler subqueryCompiler;
     private final TemporalLiteralBinder temporalLiteralBinder;
     private final PostOrderTreeTraversalAlgo traverseAlgo;
+    /**
+     * The sub-queries that the WHERE clauses of the blocks binding now read as values, which their blocks bound before
+     * the clauses, see {@link #addValueSubquery}, innermost last: by model, the sub-query, and the id of the column of
+     * the join step that publishes the value of a correlated one, -1 for any other.
+     */
+    private final IntList valueSubqueryColumnIds;
+    private final ObjList<QueryModel> valueSubqueryModels = new ObjList<>();
+    private final ObjList<Subquery> valueSubqueries = new ObjList<>();
     private final ArrayColumnTypes windowKeyTypes = new ArrayColumnTypes();
     private BoundExpression foldedSubqueryTarget;
     // the frame of the root binding now, null between bindings
@@ -209,6 +212,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             return TreeWalk.CONTINUE;
         };
         this.positionStack = temporaries.newIntList();
+        this.valueSubqueryColumnIds = temporaries.newIntList();
         this.temporalLiteralBinder = new TemporalLiteralBinder(this, ctx, resolver, arguments, temporaries);
     }
 
@@ -538,6 +542,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         boundSubqueryModels.clear();
         reusableSubqueryLo = 0;
         reusableSubqueryHi = 0;
+        valueSubqueryColumnIds.clear();
+        valueSubqueryModels.clear();
+        valueSubqueries.clear();
     }
 
     @TestOnly
@@ -857,7 +864,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                     yield ctx.planNodes.constants.next().ofString(value, node.position).markLiteral(null);
                 }
                 case ExpressionNode.CONSTANT -> createConstant(node.position, node.token, frame.executionContext);
-                case ExpressionNode.QUERY -> createCursor(node, frame.executionContext);
+                case ExpressionNode.QUERY -> createQuery(node, frame.executionContext);
                 default -> resolveCall(node, 0);
             };
         } else {
@@ -934,7 +941,6 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 | (isNonDeterministic ? BoundExpression.NON_DETERMINISTIC : 0)
                 | (isRandom ? BoundExpression.RANDOM : 0)
                 | (isStable ? BoundExpression.STABLE_WITHIN_EXECUTION : 0)
-                | (isScalarSubqueryFactory(overload.getImplementation()) ? BoundExpression.SCALAR_SUBQUERY : 0)
                 | (supportsRandomAccess ? 0 : BoundExpression.NO_RANDOM_ACCESS)
                 | (supportsParallelism ? 0 : BoundExpression.NO_PARALLELISM);
     }
@@ -948,15 +954,6 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
 
     private static boolean isFloatingOrDecimal(int type) {
         return type == ColumnType.DOUBLE || type == ColumnType.FLOAT || ColumnType.isDecimal(type);
-    }
-
-    private static boolean isScalarSubqueryFactory(FunctionFactory implementation) {
-        return implementation instanceof AbstractDoubleCursorFunctionFactory
-                || implementation instanceof AbstractIntCursorFunctionFactory
-                || implementation instanceof AbstractLongCursorFunctionFactory
-                || implementation instanceof AbstractStrCursorFunctionFactory
-                || implementation instanceof EqNullCursorFunctionFactory
-                || implementation instanceof EqTimestampCursorFunctionFactory;
     }
 
     /**
@@ -1636,13 +1633,10 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
         final SqlExecutionContext.TableFunctionView previousTableFunctionView = executionContext.getTableFunctionView();
         final ExpressionNode previousActiveView = enterSubqueryView(node.queryModel, executionContext);
-        executionContext.setViewMetadataSubquery(false);
         try {
             return nextCursor().of(subqueryCompiler.compileSubquery(node.queryModel, node.position, executionContext), node.position);
         } finally {
-            executionContext.setViewMetadataSubquery(wasViewMetadataSubquery);
-            ctx.activeViewExpr = previousActiveView;
-            executionContext.setTableFunctionView(previousTableFunctionView);
+            exitSubqueryView(previousActiveView, previousTableFunctionView, wasViewMetadataSubquery, executionContext);
         }
     }
 
@@ -1673,7 +1667,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         if (sampleBy != null
                 && (node.queryModel == sampleBy.timestampFromSubquery || node.queryModel == sampleBy.timestampToSubquery)
                 && isTimestampConvertible(subquery.getRoot().getOutput(), sampleBy.timestampSubqueryType)) {
-            return nextCursor().ofTimestamp(cursor, sampleBy.timestampSubqueryType,
+            return nextCursor().ofScalar(cursor, sampleBy.timestampSubqueryType,
                     BoundExpression.RUNTIME_CONSTANT | cursor.getFunctionFlags() & BoundExpression.STABLE_WITHIN_EXECUTION);
         }
         return cursor;
@@ -1726,6 +1720,21 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 node.token, dataType, BIND_VARIABLE_FLAGS, node.position
         );
         return isPredefined ? parameter.markPredefined() : parameter;
+    }
+
+    /**
+     * Binds a sub-query: as the column of the join step that publishes its value when its block joins it, see
+     * {@link #addValueSubquery}, otherwise as its cursor. A frame whose input lacks that column, which no clause of the
+     * block that joins it binds in, binds it as a cursor, which then reads no column of the block.
+     */
+    private BoundExpression createQuery(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
+        final int value = valueSubqueryIndex(node.queryModel);
+        final int columnId = value > -1 ? valueSubqueryColumnIds.getQuick(value) : -1;
+        final int index = columnId > -1 ? frame.input.getColumnIndexById(columnId) : -1;
+        if (index > -1) {
+            return ctx.planNodes.columns.next().of(columnId, frame.input.getColumnType(index), node.position);
+        }
+        return createCursor(node, executionContext);
     }
 
     /**
@@ -2180,6 +2189,18 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     /**
+     * The index of the value sub-query of the model in {@link #valueSubqueryModels}, innermost first, or -1.
+     */
+    private int valueSubqueryIndex(QueryModel model) {
+        for (int i = valueSubqueryModels.size() - 1; i > -1; i--) {
+            if (valueSubqueryModels.getQuick(i) == model) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
      * Has the factory check the first column of each sub-query among the first {@code count} arguments, see
      * {@link FunctionFactory#validateCursorColumn}. A sub-query without columns has no first column; the factory
      * rejects it as it binds the call, as it does a sub-query of the wrong arity.
@@ -2439,6 +2460,34 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     /**
+     * Records the sub-query of a WHERE clause that the clause's block bound before the clause, see
+     * {@link #bindValueSubquery}, so that the clause binds the sub-query it reads as a value in its place: the column
+     * {@code columnId} of the join step that publishes the value of a correlated one, see
+     * {@link Subquery#isCorrelated}, or the cursor of any other.
+     */
+    void addValueSubquery(QueryModel model, Subquery subquery, int columnId) {
+        valueSubqueryModels.add(model);
+        valueSubqueries.add(subquery);
+        valueSubqueryColumnIds.add(columnId);
+    }
+
+    /**
+     * Binds the query of a sub-query predicate that its block joins, see {@link JoinedSubqueries}, at the block's
+     * scope depth, so that it reads the outer scope the caller pushed: it reads tables as the caller or through its
+     * view as an expression's sub-query does, see {@link #enterSubqueryView}.
+     */
+    LogicalPlan bindJoinedSubquery(QueryModel model, SqlBinder binder, SqlExecutionContext executionContext) throws SqlException {
+        final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
+        final SqlExecutionContext.TableFunctionView previousTableFunctionView = executionContext.getTableFunctionView();
+        final ExpressionNode previousActiveView = enterSubqueryView(model, executionContext);
+        try {
+            return binder.bindQuery(model, executionContext);
+        } finally {
+            exitSubqueryView(previousActiveView, previousTableFunctionView, wasViewMetadataSubquery, executionContext);
+        }
+    }
+
+    /**
      * Binds the sub-query of an expression. One nested in a view's PIVOT IN subquery runs only the calls, table
      * functions and SHOW statements its generated plan keeps, as one in a column that nothing reads keeps none, so
      * binding admits those that need the Enterprise security context of the caller, here and at every depth below,
@@ -2449,41 +2498,52 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      */
     Subquery bindSubquery(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
         final QueryModel model = node.queryModel;
+        final int value = valueSubqueryIndex(model);
+        if (value > -1 && valueSubqueryColumnIds.getQuick(value) < 0) {
+            // its block bound it before the clause, see addValueSubquery()
+            return valueSubqueries.getQuick(value);
+        }
         if (reusableSubqueryLo < reusableSubqueryHi) {
             if (boundSubqueryModels.getQuick(reusableSubqueryLo) != model) {
                 throw new IllegalStateException("join binds the sub-queries of its conditions again in another order");
             }
             return boundSubqueries.getQuick(reusableSubqueryLo++);
         }
-        final int mark = boundSubqueries.size();
-        final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
-        final SqlExecutionContext.TableFunctionView previousTableFunctionView = executionContext.getTableFunctionView();
-        final ExpressionNode previousActiveView = enterSubqueryView(model, executionContext);
-        if (wasViewMetadataSubquery) {
-            executionContext.setViewMetadataSubquery(false);
-        }
-        final Subquery subquery;
-        try {
-            subquery = subqueryCompiler.bindSubquery(model, node.position, executionContext);
-        } finally {
-            if (wasViewMetadataSubquery) {
-                executionContext.setViewMetadataSubquery(true);
-            }
-            ctx.activeViewExpr = previousActiveView;
-            executionContext.setTableFunctionView(previousTableFunctionView);
-            boundSubqueries.setPos(mark);
-            boundSubqueryModels.setPos(mark);
-        }
+        final Subquery subquery = bindValueSubquery(node, null, executionContext);
         boundSubqueries.add(subquery);
         boundSubqueryModels.add(model);
         return subquery;
     }
 
     /**
+     * Binds the sub-query that a WHERE clause reads as a value before its block binds the clause, as
+     * {@link #bindSubquery} does, except that its names may read the columns of {@code correlationScope}, the block's
+     * inputs, when it is not null, see {@link SubqueryCompiler#bindSubquery}. Its block records it with
+     * {@link #addValueSubquery}.
+     */
+    Subquery bindValueSubquery(ExpressionNode node, @Nullable OutputSchema correlationScope, SqlExecutionContext executionContext)
+            throws SqlException {
+        final QueryModel model = node.queryModel;
+        final int mark = boundSubqueries.size();
+        final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
+        final SqlExecutionContext.TableFunctionView previousTableFunctionView = executionContext.getTableFunctionView();
+        final ExpressionNode previousActiveView = enterSubqueryView(model, executionContext);
+        try {
+            return subqueryCompiler.bindSubquery(model, node.position, correlationScope, executionContext);
+        } finally {
+            exitSubqueryView(previousActiveView, previousTableFunctionView, wasViewMetadataSubquery, executionContext);
+            boundSubqueries.setPos(mark);
+            boundSubqueryModels.setPos(mark);
+        }
+    }
+
+    /**
      * Scopes view authority for an expression sub-query. A sub-query written in the text of a view whose definition
      * records sub-query reads inherits the enclosing view; any other sub-query (one written by the statement, carried
      * in a statement-declared variable, or written in an earlier-release view) clears {@link BindContext#activeViewExpr}
-     * so its scans read as the caller (or through any view the sub-query itself names).
+     * so its scans read as the caller (or through any view the sub-query itself names). The sub-query compiles outside
+     * a view's PIVOT IN sub-query, see {@link #bindSubquery}. It returns the view that
+     * {@link #exitSubqueryView} restores with the caller's copy of the rest of the state.
      */
     private ExpressionNode enterSubqueryView(QueryModel model, SqlExecutionContext executionContext) throws SqlException {
         final ExpressionNode previousActiveView = ctx.activeViewExpr;
@@ -2496,7 +2556,22 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                 executionContext.setTableFunctionView(null);
             }
         }
+        if (executionContext.isViewMetadataSubquery()) {
+            executionContext.setViewMetadataSubquery(false);
+        }
         return previousActiveView;
+    }
+
+    /**
+     * Restores what {@link #enterSubqueryView} changed for a sub-query, to the state the caller saved before it.
+     */
+    private void exitSubqueryView(@Nullable ExpressionNode previousActiveView, SqlExecutionContext.@Nullable TableFunctionView previousTableFunctionView,
+                                  boolean wasViewMetadataSubquery, SqlExecutionContext executionContext) {
+        if (wasViewMetadataSubquery) {
+            executionContext.setViewMetadataSubquery(true);
+        }
+        ctx.activeViewExpr = previousActiveView;
+        executionContext.setTableFunctionView(previousTableFunctionView);
     }
 
     /**
@@ -2687,13 +2762,41 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         return boundSubqueries.size();
     }
 
-    BoundExpression toBooleanSubquery(BoundExpression expression) {
-        if (expression instanceof CursorExpression cursor && ColumnType.tagOf(cursor.getPlan().getOutput().getColumnCount() == 1
-                ? cursor.getPlan().getOutput().getColumnType(0) : ColumnType.UNDEFINED) == ColumnType.BOOLEAN) {
-            return nextCursor().ofBoolean(cursor, BoundExpression.RUNTIME_CONSTANT | BoundExpression.SCALAR_SUBQUERY | cursor.getFunctionFlags()
-                    & (BoundExpression.STABLE_WITHIN_EXECUTION | BoundExpression.NON_DETERMINISTIC));
+    /**
+     * Forgets the value sub-queries added from {@code mark} on, see {@link #addValueSubquery}.
+     */
+    void truncateValueSubqueries(int mark) {
+        valueSubqueryColumnIds.setPos(mark);
+        valueSubqueryModels.setPos(mark);
+        valueSubqueries.setPos(mark);
+    }
+
+    /**
+     * The id of the column of the join step that publishes the value of the correlated sub-query of the node, see
+     * {@link #addValueSubquery}; -1 for any other node.
+     */
+    int valueSubqueryColumnId(ExpressionNode node) {
+        if (node.type != ExpressionNode.QUERY) {
+            return -1;
         }
-        return expression;
+        final int value = valueSubqueryIndex(node.queryModel);
+        return value > -1 ? valueSubqueryColumnIds.getQuick(value) : -1;
+    }
+
+    /**
+     * The mark from which {@link #truncateValueSubqueries} forgets the value sub-queries added next.
+     */
+    int valueSubqueryMark() {
+        return valueSubqueryModels.size();
+    }
+
+    /**
+     * The value of {@code expression} when it is a sub-query of one BOOLEAN column, which a predicate reads as its one
+     * row's value; {@code expression} itself otherwise.
+     */
+    BoundExpression toBooleanSubquery(BoundExpression expression) {
+        final BoundExpression value = FunctionResolver.maybeWrapBooleanSubquery(expression, ctx.planNodes);
+        return value != null ? value : expression;
     }
 
     void validateSampleByFill(

@@ -84,3 +84,7 @@ harness = false
 [[bench]]
 name = "dedup_sort"
 harness = false
+
+[[bench]]
+name = "key_set_probe"
+harness = false

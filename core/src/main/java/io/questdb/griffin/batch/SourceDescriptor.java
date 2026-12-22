@@ -32,6 +32,14 @@ package io.questdb.griffin.batch;
 abstract class SourceDescriptor<S extends BatchSource> extends Described<S> {
 
     /**
+     * What EXPLAIN shows of the source: its labels over the trees of its inputs, see {@link #explainOver}; a source
+     * without inputs shows its labels alone.
+     */
+    ExplainNode explain() {
+        return explainOver(null, null);
+    }
+
+    /**
      * As {@link BatchSource#hasDeferredProjection()}, for the source the descriptor builds.
      */
     boolean hasDeferredProjection() {

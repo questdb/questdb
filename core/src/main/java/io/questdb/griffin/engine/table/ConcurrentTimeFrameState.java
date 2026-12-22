@@ -43,6 +43,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor.populatePartitionTimestamps;
 
@@ -90,6 +91,7 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
     // when it has none. See addLeadFrames().
     private int leadPartitionIndex = -1;
     private MemoryTracker memoryTracker;
+    private @Nullable MemoryTracker metadataMemoryTracker;
     private int partitionCount;
 
     public ConcurrentTimeFrameState() {
@@ -125,6 +127,18 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
                 openWaiters.fireAll();
             }
         }
+    }
+
+    /**
+     * Charges the frame metadata of the state and of its cursors to {@code tracker} as well. Call it before
+     * {@link #of}, which allocates the metadata; without it only the decoded frames count against the query, see
+     * {@link #getMemoryTracker()}.
+     */
+    public void setMetadataMemoryTracker(@Nullable MemoryTracker tracker) {
+        metadataMemoryTracker = tracker;
+        framePartitionIndexes.setMemoryTracker(tracker);
+        frameRowCounts.setMemoryTracker(tracker);
+        addressCache.setMemoryTracker(tracker);
     }
 
     public void setWaitContext(SqlExecutionContext context) {
@@ -201,6 +215,13 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
         return memoryTracker;
     }
 
+    /**
+     * The tracker the frame metadata counts against, see {@link #setMetadataMemoryTracker}, or null for none.
+     */
+    public @Nullable MemoryTracker getMetadataMemoryTracker() {
+        return metadataMemoryTracker;
+    }
+
     public LongList getPartitionCeilings() {
         return partitionCeilings;
     }
@@ -247,9 +268,6 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
         }
 
         // Initialize the address cache structure (no frames added yet)
-        framePartitionIndexes.setMemoryTracker(memoryTracker);
-        frameRowCounts.setMemoryTracker(memoryTracker);
-        addressCache.setMemoryTracker(memoryTracker);
         addressCache.of(metadata, frameCursor);
         framePartitionIndexes.reopen();
         framePartitionIndexes.clear();

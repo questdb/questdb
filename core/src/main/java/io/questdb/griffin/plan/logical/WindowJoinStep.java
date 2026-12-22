@@ -192,9 +192,9 @@ public final class WindowJoinStep implements PlanFactSource {
 
     /**
      * The master column of the symbol key the step matches slave rows by, which operator planning records: a SYMBOL
-     * column with a static symbol table that a conjunct of the filter of a step with constant window bounds equates
-     * with a slave SYMBOL column with one, {@link #getSlaveSymbolKeyColumnId}; -1 when the step matches slave rows by
-     * its filter alone. Read only once operator planning recorded it.
+     * column with a static symbol table that a conjunct of the filter equates with a slave SYMBOL column with one,
+     * {@link #getSlaveSymbolKeyColumnId}; -1 when the step matches slave rows by its filter alone, as one with dynamic
+     * window bounds does outside the batch engine. Read only once operator planning recorded it.
      */
     public int getMasterSymbolKeyColumnId() {
         PlanFacts.checkDecided(isSymbolKeyPlanned, "WindowJoinStep.masterSymbolKeyColumnId");

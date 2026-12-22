@@ -125,7 +125,10 @@ public class QwpEgressServerInfoTest extends AbstractQwpBootstrapTest {
                             info.getCapabilities() & io.questdb.cutlass.qwp.codec.QwpEgressMsgKind.CAP_QUERY_FLAGS
                     );
                     // A client that asks for no compression sees only bits the pinned client defines.
-                    Assert.assertEquals(QwpEgressMsgKind.CAP_QUERY_FLAGS, info.getCapabilities());
+                    Assert.assertEquals(
+                            QwpEgressMsgKind.CAP_QUERY_DETAILS | QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT,
+                            info.getCapabilities()
+                    );
                 }
             }
         });

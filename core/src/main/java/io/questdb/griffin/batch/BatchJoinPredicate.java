@@ -35,9 +35,9 @@ import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 
 /**
- * The ON residual of a join over candidate pairs of one probe row. The pairs' build columns map onto the candidates;
- * index lists 0 to 3 of {@link #pairs()} hold the candidates, the matches, the probe row repeated and the chain the
- * caller collected, {@link #BUILD_MAPPING_SLOT} and the one after it are the caller's for build columns it publishes
+ * The ON residual of a join over candidate pairs of one probe row, or of the probe rows the caller pairs, see
+ * {@link #selectPairs}. The pairs' build columns map onto the candidates; index lists 0 to 3 of {@link #pairs()} hold
+ * the candidates, the matches, the probe row of each pair and the chain the caller collected, {@link #BUILD_MAPPING_SLOT} and the one after it are the caller's for build columns it publishes
  * itself, and the mappings of probe columns follow. A wait of the residual selects none of the pairs, which the caller
  * evaluates again when it resumes; the caller evaluates a residual that can wait for WAL progress one pair at a time,
  * see {@link BatchExpression#compilePredicate}.
@@ -81,6 +81,14 @@ final class BatchJoinPredicate implements QuietCloseable {
         return pairs;
     }
 
+    /**
+     * The probe row of each pair, which a caller that pairs build rows with several probe rows fills, see
+     * {@link #selectPairs}.
+     */
+    BatchMapping probeRows() {
+        return pairs.getIntList(2);
+    }
+
     Throwable release(Throwable failure) {
         try {
             pairs.release();
@@ -107,13 +115,27 @@ final class BatchJoinPredicate implements QuietCloseable {
         select(probe, row, count, buildColumns, buildFirst, PROBE_MAPPING_SLOT);
     }
 
+    /**
+     * Selects the {@code count} pairs whose build columns, {@code buildColumns} of them, the caller published into
+     * {@link #pairs()}, and whose probe rows of {@code probe} it wrote to {@link #probeRows()}, that pass.
+     */
+    void selectPairs(BatchView probe, int count, int buildColumns, boolean buildFirst) {
+        assert probeRows().size() == count;
+        evaluate(probe, count, buildColumns, buildFirst, PROBE_MAPPING_SLOT);
+    }
+
     private void select(BatchView probe, int row, int count, int buildColumns, boolean buildFirst, int firstSlot) {
-        assert count == 1 || !expression.hasSavedWaits();
         final BatchMapping probeRows = pairs.getIntList(2);
         probeRows.clear();
         for (int i = 0; i < count; i++) {
             probeRows.add(row);
         }
+        evaluate(probe, count, buildColumns, buildFirst, firstSlot);
+    }
+
+    private void evaluate(BatchView probe, int count, int buildColumns, boolean buildFirst, int firstSlot) {
+        assert count == 1 || !expression.hasSavedWaits();
+        final BatchMapping probeRows = pairs.getIntList(2);
         mapColumns(probe, pairs.getColumnCount() - buildColumns, buildFirst ? buildColumns : 0, probeRows, firstSlot);
         pairs.setRowCount(count);
         final DirectIntList selected = matches();

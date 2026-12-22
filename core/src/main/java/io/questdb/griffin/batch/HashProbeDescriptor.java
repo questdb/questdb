@@ -57,6 +57,8 @@ final class HashProbeDescriptor extends OperatorDescriptor<BatchHashProbe> {
     private final @Nullable BoundExpression slaveNullKeyCheck;
     private final @Nullable RecordMetadata slaveMetadata;
     private final @Nullable OutputSchema slaveOutput;
+    // the build that EXPLAIN shows under the probe, which the segment of the probe owns, or null
+    private @Nullable HashBuildDescriptor shownBuild;
 
     /**
      * A probe of the build under {@code build} that joins rows of {@code metadata}, master columns first, by
@@ -92,6 +94,23 @@ final class HashProbeDescriptor extends OperatorDescriptor<BatchHashProbe> {
         this.slaveOutput = slaveOutput;
         this.slaveMetadata = slaveMetadata;
         this.keys = keys;
+    }
+
+    /**
+     * What EXPLAIN shows of the probe: its labels over {@code input}, then the build it probes, where it shows it.
+     */
+    @Override
+    ExplainNode explain(ExplainNode input, int workers) {
+        return explainOver(input, shownBuild != null ? shownBuild.explain() : null, workers);
+    }
+
+    /**
+     * Shows {@code build}, the build the probe probes, under the probe's labels in EXPLAIN, which the probe's
+     * segment owns.
+     */
+    void showBuild(HashBuildDescriptor build) {
+        checkDescribing();
+        shownBuild = build;
     }
 
     @Override

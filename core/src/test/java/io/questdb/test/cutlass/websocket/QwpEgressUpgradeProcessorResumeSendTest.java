@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cutlass.http.ActiveConnectionTracker;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.HttpConnectionContext;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
@@ -48,8 +49,11 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.network.PeerIsSlowToReadException;
 import io.questdb.network.PlainSocketFactory;
+import io.questdb.std.AssociativeCache;
+import io.questdb.std.ConcurrentAssociativeCache;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.NoOpAssociativeCache;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
@@ -79,15 +83,15 @@ public class QwpEgressUpgradeProcessorResumeSendTest extends AbstractCairoTest {
     public void testParkedFinalBatchFactoryIsCachedByResumingProcessor() throws Exception {
         // A fiber-limit reload closes the processor that parked the final RESULT_BATCH of a
         // cacheable SELECT on the two-send path, and the connection resumes on another
-        // processor. That processor finishes the query and puts the factory into its own
-        // select cache, which frees the factory when it closes.
+        // processor. That processor finishes the query and puts the factory into the select
+        // cache of the server, which outlives both processors and frees the factory when it closes.
         assertMemoryLeak(() -> {
             HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
             long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
             CloseSpyFactory factory = null;
-            try {
+            try (AssociativeCache<RecordCursorFactory> selectCache = new ConcurrentAssociativeCache<>(httpConfig.getConcurrentCacheConfiguration())) {
                 MockRawSocket rawSocket = new MockRawSocket(sendBuf, SEND_BUFFER_SIZE);
-                try (TestableContext context = new TestableContext(httpConfig, rawSocket)) {
+                try (TestableContext context = new TestableContext(httpConfig, rawSocket, selectCache)) {
                     QwpEgressProcessorState state = setupState(context);
                     factory = new CloseSpyFactory(select(FINAL_BATCH_SQL));
                     try (QwpEgressUpgradeProcessor processor = new QwpEgressUpgradeProcessor(engine, httpConfig, 1)) {
@@ -101,8 +105,10 @@ public class QwpEgressUpgradeProcessorResumeSendTest extends AbstractCairoTest {
                         Assert.assertFalse(state.isStreamingActive());
                         Assert.assertFalse(factory.isClosed);
                     }
-                    Assert.assertTrue(factory.isClosed);
+                    Assert.assertFalse(factory.isClosed);
                 }
+                selectCache.close();
+                Assert.assertTrue(factory.isClosed);
             } finally {
                 Misc.free(factory);
                 Unsafe.free(sendBuf, SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
@@ -114,8 +120,8 @@ public class QwpEgressUpgradeProcessorResumeSendTest extends AbstractCairoTest {
     public void testParkedFinalBatchFactoryIsFreedAfterItsProcessorCloses() throws Exception {
         // A fiber-limit reload closes processors while their connections stay parked. The
         // final RESULT_BATCH of a cacheable SELECT parks on the two-send path, the processor
-        // that ran it closes with its select cache, then the connection drops. The factory
-        // must be freed, not put into the closed cache.
+        // that ran it closes, then the connection drops. The query did not complete, so its
+        // factory must be freed, not put into the select cache.
         assertMemoryLeak(() -> {
             HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
             long sendBuf = Unsafe.malloc(SEND_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
@@ -413,6 +419,7 @@ public class QwpEgressUpgradeProcessorResumeSendTest extends AbstractCairoTest {
         LocalValue<QwpEgressProcessorState> lv = getLV();
         QwpEgressProcessorState state = new QwpEgressProcessorState(configuration);
         state.of(-1, AllowAllSecurityContext.INSTANCE);
+        state.setSelectCache(context.getSelectCache());
         lv.set(context, state);
         return state;
     }
@@ -623,7 +630,15 @@ public class QwpEgressUpgradeProcessorResumeSendTest extends AbstractCairoTest {
         private boolean switchProtocolCalled;
 
         TestableContext(HttpServerConfiguration config, MockRawSocket mockRawSocket) {
-            super(config, PlainSocketFactory.INSTANCE);
+            this(config, mockRawSocket, new NoOpAssociativeCache<>());
+        }
+
+        TestableContext(
+                HttpServerConfiguration config,
+                MockRawSocket mockRawSocket,
+                AssociativeCache<RecordCursorFactory> selectCache
+        ) {
+            super(config, PlainSocketFactory.INSTANCE, selectCache, ActiveConnectionTracker.NO_TRACKING);
             this.mockRawSocket = mockRawSocket;
         }
 

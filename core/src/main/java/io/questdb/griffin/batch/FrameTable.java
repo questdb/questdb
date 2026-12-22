@@ -82,6 +82,7 @@ final class FrameTable implements QuietCloseable {
             final ConcurrentTimeFrameState frames = new ConcurrentTimeFrameState();
             try {
                 final TablePageFrameCursor cursor = (TablePageFrameCursor) scan.getPageFrameCursor();
+                frames.setMetadataMemoryTracker(tracker);
                 frames.of(cursor, scan.getMetadata(), cursor.getColumnMapping(),
                         minRows, maxRows, workerCount, tracker);
                 frames.setWaitContext(context);

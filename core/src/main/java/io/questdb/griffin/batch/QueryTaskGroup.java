@@ -74,12 +74,15 @@ abstract class QueryTaskGroup {
     }
 
     /**
-     * Waits for the progress of the tasks after the version {@link #observe} read, see {@link ProgressWait#await}, unless
-     * a task waits for the owner, which runs it and returns: a task the runtime runs on no fiber for now, see
-     * {@link #runStalled}, runs on the owner, with a task-wait sink as without one, since no fiber may run it. Otherwise
-     * an owner with a task-wait sink returns with saved state, and a fiber, or a thread whose tasks signal their progress
-     * as {@code isEventBound} tells, waits in place. A thread whose tasks may progress without a signal checks the
-     * circuit breaker and pauses instead.
+     * Waits for the progress of the tasks after the version {@link #observe} read, see {@link ProgressWait#await},
+     * unless a task waits for the owner, which runs it and returns: a task the runtime runs on no fiber for now, see
+     * {@link #runStalled}, runs on the owner, with a task-wait sink as without one, since no fiber may run it.
+     * Otherwise an owner with a task-wait sink returns with saved state, and a fiber, or a thread whose tasks signal
+     * their progress as {@code isEventBound} tells, waits in place. A thread whose tasks may progress without a signal
+     * checks the circuit breaker and waits in place briefly, see {@link ProgressWait#awaitBriefly}, so it neither
+     * misses such progress for long nor spins on a core. While the dispatcher quiesces, the owner runs the tasks the
+     * runtime refuses and finishes the query, see {@link #launchFailure}: it pauses between them rather than arm a wait
+     * that the runtime's shutdown would fire as a cancellation.
      */
     final void awaitProgress(boolean isEventBound) {
         if (runStalled()) {
@@ -89,7 +92,11 @@ abstract class QueryTaskGroup {
             progress.await();
         } else {
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-            ownerLoop.pause();
+            if (dispatcher != null && dispatcher.isQuiescing()) {
+                ownerLoop.pause();
+            } else {
+                progress.awaitBriefly();
+            }
         }
     }
 
@@ -132,6 +139,13 @@ abstract class QueryTaskGroup {
 
     final boolean hasWorkers() {
         return hasWorkers;
+    }
+
+    /**
+     * Whether the owner runs on a fiber of the runtime that runs the group's tasks.
+     */
+    final boolean isOwnerOnRuntime() {
+        return isOwnerOnRuntime;
     }
 
     /**

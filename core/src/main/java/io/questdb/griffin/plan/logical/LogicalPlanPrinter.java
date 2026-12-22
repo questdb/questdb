@@ -547,6 +547,8 @@ public final class LogicalPlanPrinter {
             case UNNEST -> sink.put("UNNEST");
             case OUTER_CROSS -> sink.put("OUTER CROSS");
             case OUTER_LEFT -> sink.put("OUTER LEFT");
+            case SEMI -> sink.put("SEMI");
+            case ANTI -> sink.put("ANTI");
         }
     }
 

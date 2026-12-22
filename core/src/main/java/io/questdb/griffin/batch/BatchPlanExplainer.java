@@ -328,17 +328,17 @@ final class BatchPlanExplainer {
         }
     }
 
-    ExplainNode explainWindowJoin(WindowJoinPlan plan, WindowJoinStep step, boolean isEmpty, RecordMetadata metadata,
-                                          ExplainNode node, ExplainNode slave) {
-        node = new ExplainNode("Window Join").output(metadata).child(node)
+    /**
+     * The label of the window join of {@code step}, whose rows {@code metadata} describes, which EXPLAIN shows over the
+     * master and the slave, see {@link WindowJoinDescriptor#explain}.
+     */
+    ExplainNode explainWindowJoin(WindowJoinPlan plan, WindowJoinStep step, RecordMetadata metadata) {
+        final ExplainNode node = new ExplainNode("Window Join").output(metadata)
                 .detail("range", generator.printer.windowJoinRange(step)).detail("prevailing", step.isIncludePrevailing() ? "include" : "exclude");
         if (step.getFilter() != null) {
             node.predicate("filter", generator.printer.expressionText(step.getFilter()));
         }
         node.detail("values", generator.printer.windowJoinValues(step, plan.getOutput()));
-        if (!isEmpty) {
-            node.child(slave);
-        }
         return generator.subqueries.withSubqueries(node, step);
     }
 

@@ -26,7 +26,9 @@ package io.questdb.griffin;
 
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.model.QueryModel;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.Subquery;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Compiles the sub-queries of the statement that binds now: binding hands it each sub-query an expression reads, and
@@ -37,8 +39,14 @@ public interface SubqueryCompiler {
     /**
      * Binds a sub-query of the query binding now with the scope one depth deeper and returns it. The statement
      * optimises it, in the order binding finished, before the statement itself.
+     * <p>
+     * A name that a sub-query which the WHERE clause of a block reads as a value does not define may read a column of
+     * {@code correlationScope}, the block's inputs, or of a scope the block reads outer columns from; the scope is null
+     * for any other sub-query. A sub-query that reads such a column is correlated, see {@link Subquery#isCorrelated}: the
+     * statement does not optimise it on its own, since the block joins its plan as a dependent step.
      */
-    Subquery bindSubquery(QueryModel model, int position, SqlExecutionContext executionContext) throws SqlException;
+    Subquery bindSubquery(QueryModel model, int position, @Nullable OutputSchema correlationScope, SqlExecutionContext executionContext)
+            throws SqlException;
 
     /**
      * Binds the sub-query argument of a table function, optimises and authorizes it after the sub-queries it contains,

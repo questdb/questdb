@@ -31,6 +31,7 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.DecimalUtil;
 import io.questdb.griffin.engine.functions.DecimalFunction;
+import io.questdb.griffin.engine.functions.constants.Decimal128Constant;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.AvgDecimalGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.AvgDecimalRescaleGroupByFunctionFactory;
@@ -50,6 +51,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.util.LinkedList;
 
@@ -132,6 +134,25 @@ public class DecimalGroupByTest extends AbstractCairoTest {
                         c\t
                         """
         );
+    }
+
+    @Test
+    public void testDecimal128AvgMergesWideSumsAfterReadingAResult() {
+        // 18 values of 10^37 units pass the 128 bits of the narrow sum, so both partial sums are 256 bits wide. Each
+        // execution merges the partial sums and then reads the average, which leaves the function's scratch decimals
+        // at the result's scale: the next execution's merge must add the raw sums whatever scale its scratch holds
+        final BigInteger unscaled = BigInteger.TEN.pow(37);
+        final Decimal128Constant value = new Decimal128Constant(unscaled.shiftRight(64).longValue(), unscaled.longValue(), ColumnType.getDecimalType(38, 2));
+        final GroupByFunction func = AvgDecimalGroupByFunctionFactory.newInstance(value, 0);
+        final ArrayColumnTypes types = new ArrayColumnTypes();
+        func.initValueTypes(types);
+        for (int execution = 0; execution < 3; execution++) {
+            try (SimpleMapValue destination = buildMap(types.getColumnCount(), func, 20); SimpleMapValue source = buildMap(types.getColumnCount(), func, 30)) {
+                func.merge(destination, source);
+                DecimalUtil.load(decimal256, decimal128, func, destination, func.getType());
+                Assert.assertEquals("execution " + execution, new BigDecimal(unscaled, 2), decimal256.toBigDecimal());
+            }
+        }
     }
 
     @Test
@@ -1102,7 +1123,7 @@ public class DecimalGroupByTest extends AbstractCairoTest {
         }
     }
 
-    private MapValue buildMap(
+    private SimpleMapValue buildMap(
             int columnCount,
             GroupByFunction func,
             int count

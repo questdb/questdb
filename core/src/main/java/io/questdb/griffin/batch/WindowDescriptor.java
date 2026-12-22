@@ -41,7 +41,6 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -61,16 +60,14 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.function.IntPredicate;
 
 /**
  * The description of a window over rows of {@code base}: the window plan, the stage that pre-evaluates its waiting
  * values, the columns its retained rows copy and the column that partitions its rows among the drivers. Each execution
  * builds a {@link StreamingWindow} or a {@link MaterializedWindow} with all of it at once: the window's functions,
  * each in the window context the existing engine builds it in, see {@link Functions}, their copies for the partitions
- * of each driver of the execution, and the payload over the scan of the execution's segment. The plan describes the
- * functions of its first execution as it is described, which tells the window's metadata, see
- * {@link #describeFunctions}.
+ * of each driver of the execution, and the payload over the scan of the execution's segment. The descriptor lays the
+ * window's metadata out from the plan as the planner constructs it.
  */
 final class WindowDescriptor extends OperatorDescriptor<BatchOperator> {
     private final CairoConfiguration configuration;
@@ -102,22 +99,13 @@ final class WindowDescriptor extends OperatorDescriptor<BatchOperator> {
         this.functions = new Functions(configuration, plan, base, stage, projection);
     }
 
-    /**
-     * Builds the functions of the window of the plan's first execution as the plan is described, see
-     * {@link Described#describe}, which records the window's metadata.
-     */
-    void describeFunctions(ExecutionScope scope) throws SqlException {
-        functions.describe(scope);
-    }
-
     RecordMetadata getMetadata() {
         return functions.metadata;
     }
 
     /**
-     * The window of the execution of {@code scope}: its functions, those of the plan's first execution or new ones,
-     * with, for a materialized window, the copies the other drivers of the execution evaluate partitions with and the
-     * segment whose scan's rows it keeps.
+     * The window of the execution of {@code scope}: its functions, with, for a materialized window, the copies the other
+     * drivers of the execution evaluate partitions with and the segment whose scan's rows it keeps.
      */
     @Override
     BatchOperator build(ExecutionScope scope, int driver) throws SqlException {
@@ -150,20 +138,23 @@ final class WindowDescriptor extends OperatorDescriptor<BatchOperator> {
     }
 
     /**
-     * The calls of the window and the window's metadata, which the first build records, with the overloads it found:
-     * the window's kernels when every call has one, see {@link BatchWindowCompiler#isRouted}, otherwise legacy's
-     * functions, each built in the window context the existing engine builds it in. The stage, when not null, computes
-     * the expressions that wait ahead of the window, which reads their values.
+     * The calls of the window and the window's metadata, which the descriptor lays out from the plan: the window's
+     * kernels when every call has one, see {@link BatchWindowCompiler#isRouted}, otherwise legacy's functions, each
+     * built in the window context the existing engine builds it in. The stage, when not null, computes the expressions
+     * that wait ahead of the window, which reads their values.
      */
     private static final class Functions extends Described<WindowCalls> {
         private final RecordMetadata base;
         private final CairoConfiguration configuration;
         private final boolean isRouted;
         private final OutputSchema kernelInput;
+        // the window's output, which every build's calls share, see WindowCalls
+        private final RecordMetadata metadata;
         private final WindowPlan plan;
         private final @Nullable ProjectPlan projection;
+        // the source of each output column, which every build's calls share, see WindowCalls
+        private final IntList sources;
         private final @Nullable PreEvaluation stage;
-        private RecordMetadata metadata;
 
         private Functions(CairoConfiguration configuration, WindowPlan plan, RecordMetadata base, @Nullable PreEvaluation stage, @Nullable ProjectPlan projection) {
             this.configuration = configuration;
@@ -173,6 +164,52 @@ final class WindowDescriptor extends OperatorDescriptor<BatchOperator> {
             this.projection = projection;
             this.isRouted = BatchWindowCompiler.isRouted(plan);
             this.kernelInput = isRouted && stage != null ? stage.windowInput() : plan.getChild().getOutput();
+            this.sources = new IntList(plan.getOutput().getColumnCount());
+            this.metadata = layOut(plan, base, sources);
+        }
+
+        /**
+         * The window's metadata, whose columns {@code sources} lists, see {@link WindowCalls}: an input column's, or for
+         * the result of a call the call's type, a SYMBOL whose table is static where the plan records the call's
+         * function returns the keys of a static table, see {@link FunctionExpression#isSymbolTableStatic}.
+         */
+        private static RecordMetadata layOut(WindowPlan plan, RecordMetadata base, IntList sources) {
+            final OutputSchema input = plan.getChild().getOutput();
+            final OutputSchema output = plan.getOutput();
+            final ObjList<FunctionExpression> calls = plan.getFunctions();
+            final GenericRecordMetadata laidOut = new GenericRecordMetadata();
+            for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+                final int index = input.getColumnIndexById(output.getColumnId(i));
+                if (index >= 0) {
+                    sources.add(index);
+                    laidOut.add(base.getColumnMetadata(index));
+                    continue;
+                }
+                final int functionIndex = plan.getFunctionColumnIds().indexOf(output.getColumnId(i), 0, calls.size());
+                final FunctionExpression call = calls.getQuick(functionIndex);
+                final int type = output.getColumnType(i);
+                assert type == call.getDataType();
+                sources.add(-functionIndex - 1);
+                laidOut.add(new TableColumnMetadata(Chars.toString(output.getColumnName(i)), type, IndexType.NONE, 0,
+                        ColumnType.isSymbol(type) && call.isSymbolTableStatic(), null));
+            }
+            final int timestampIndex = base.getTimestampIndex();
+            laidOut.setTimestampIndex(timestampIndex < 0 ? -1 : output.getColumnIndexById(input.getColumnId(timestampIndex)));
+            return laidOut;
+        }
+
+        /**
+         * Whether the SYMBOL result of each call of {@code calls}, a build's, has the static table the plan records.
+         */
+        private boolean hasDeclaredSymbolTables(WindowCalls calls) {
+            final ObjList<FunctionExpression> expressions = plan.getFunctions();
+            for (int i = 0, n = expressions.size(); i < n; i++) {
+                final FunctionExpression call = expressions.getQuick(i);
+                if (ColumnType.isSymbol(call.getDataType()) && calls.isResultSymbolTableStatic(i, getInputMetadata()) != call.isSymbolTableStatic()) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static boolean hasPreEvaluatedArgument(FunctionExpression call, PreEvaluation stage) {
@@ -201,8 +238,6 @@ final class WindowDescriptor extends OperatorDescriptor<BatchOperator> {
             final ObjList<WindowKernel> kernels = new ObjList<>(callCount);
             final IntList callOrders = isStreaming ? null : new IntList(callCount);
             final ObjList<IntList> orderKeys = new ObjList<>();
-            final IntList sources = new IntList(input.getColumnCount());
-            final GenericRecordMetadata windowMetadata = new GenericRecordMetadata();
             try {
                 for (int i = 0; i < callCount; i++) {
                     final WindowSpec spec = plan.getSpecs().getQuick(i);
@@ -228,15 +263,10 @@ final class WindowDescriptor extends OperatorDescriptor<BatchOperator> {
                 Misc.freeObjList(kernels, th);
                 throw th;
             }
-            final WindowKernels result = new WindowKernels(configuration, plan, kernelInput, stage, projection, getInputMetadata(), windowMetadata,
+            final WindowKernels result = new WindowKernels(configuration, plan, kernelInput, stage, projection, getInputMetadata(), metadata,
                     sources, callOrders, orderKeys, kernels, scope);
-            try {
-                describeOutput(windowMetadata, sources, index -> result.isSymbolTableStatic(index, getInputMetadata()));
-                return result;
-            } catch (Throwable th) {
-                Misc.free(result, th);
-                throw th;
-            }
+            assert hasDeclaredSymbolTables(result) : "window kernels return other symbol tables than the plan declares";
+            return result;
         }
 
         private WindowFunctions buildFunctions(ExecutionScope scope) throws SqlException {
@@ -352,12 +382,6 @@ final class WindowDescriptor extends OperatorDescriptor<BatchOperator> {
                     }
                     function.setColumnIndex(i);
                 }
-                final IntList sources = new IntList(output.getColumnCount());
-                final GenericRecordMetadata windowMetadata = new GenericRecordMetadata();
-                describeOutput(windowMetadata, sources, index -> {
-                    final WindowFunction function = functions.getQuick(index);
-                    return function instanceof SymbolFunction symbol && symbol.isSymbolTableStatic();
-                });
                 for (int i = 0; i < functionCount; i++) {
                     assert functions.getQuick(i).getType() == calls.getQuick(i).getDataType();
                 }
@@ -365,7 +389,9 @@ final class WindowDescriptor extends OperatorDescriptor<BatchOperator> {
                     // legacy rejects the keys once it built every function, as it compiles the comparator of each sorted order
                     RecordComparatorCompiler.validateKeyTypes(getInputMetadata(), orderKeys.getQuick(i));
                 }
-                return new WindowFunctions(windowMetadata, sources, functions, functionOrders, orderKeys, saved);
+                final WindowFunctions result = new WindowFunctions(metadata, sources, functions, functionOrders, orderKeys, saved);
+                assert hasDeclaredSymbolTables(result) : "window functions return other symbol tables than the plan declares";
+                return result;
             } catch (Throwable th) {
                 Misc.freeObjList(partitionFunctions, th);
                 Misc.freeObjList(functions, th);
@@ -386,41 +412,10 @@ final class WindowDescriptor extends OperatorDescriptor<BatchOperator> {
         }
 
         /**
-         * The window's metadata, whose columns {@code sources} lists, see {@link WindowCalls}: an input column's, or for
-         * the result of a call the call's type, a SYMBOL whose table is static where {@code isStaticSymbol} says so.
-         */
-        private void describeOutput(GenericRecordMetadata windowMetadata, IntList sources, IntPredicate isStaticSymbol) {
-            final OutputSchema input = plan.getChild().getOutput();
-            final OutputSchema output = plan.getOutput();
-            final int functionCount = plan.getFunctions().size();
-            for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-                final int index = input.getColumnIndexById(output.getColumnId(i));
-                if (index >= 0) {
-                    sources.add(index);
-                    windowMetadata.add(base.getColumnMetadata(index));
-                    continue;
-                }
-                final int functionIndex = plan.getFunctionColumnIds().indexOf(output.getColumnId(i), 0, functionCount);
-                final int type = output.getColumnType(i);
-                assert type == plan.getFunctions().getQuick(functionIndex).getDataType();
-                sources.add(-functionIndex - 1);
-                windowMetadata.add(new TableColumnMetadata(Chars.toString(output.getColumnName(i)), type, IndexType.NONE, 0,
-                        ColumnType.isSymbol(type) && isStaticSymbol.test(functionIndex), null));
-            }
-            final int timestampIndex = base.getTimestampIndex();
-            windowMetadata.setTimestampIndex(timestampIndex < 0 ? -1 : output.getColumnIndexById(input.getColumnId(timestampIndex)));
-        }
-
-        /**
          * The rows of the window's input: those of the stage ahead of it, or of {@code base}.
          */
         private RecordMetadata getInputMetadata() {
             return stage != null ? stage.getMetadata() : base;
-        }
-
-        @Override
-        void learn(WindowCalls first) {
-            metadata = first.getMetadata();
         }
 
         /**

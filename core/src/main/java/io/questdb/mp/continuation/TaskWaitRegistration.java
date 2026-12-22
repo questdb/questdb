@@ -160,6 +160,16 @@ public class TaskWaitRegistration extends TaskWait implements FiberWaitCoordinat
     }
 
     /**
+     * Caps the periodic wake of the next wait, which {@link #of} prepared, at {@code wakeIntervalMillis}: a waiter that
+     * cannot count on a signal for every event it waits for looks again that soon. A wait without a timer keeps none.
+     */
+    public synchronized void capWakeInterval(long wakeIntervalMillis) {
+        if (timers != null) {
+            this.wakeIntervalMillis = Math.max(1, Math.min(this.wakeIntervalMillis, wakeIntervalMillis));
+        }
+    }
+
+    /**
      * Prepares the next wait. A wait the registration still holds ends first.
      */
     public synchronized void of(

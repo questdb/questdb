@@ -58,7 +58,8 @@ public class WindowLoweringTest extends AbstractCairoTest {
             test.TestCountWindowFunctionFactory
             """;
     // a column of each physical type the routed signatures read, with NULL, zero, both signs, the extremes, one step
-    // inside them and the special values of the floating types, text values with empty, non-ASCII and long values; k
+    // inside them and the special values of the floating types, whose infinities products that overflow at run time
+    // store, since an infinite constant folds to NULL, text values with empty, non-ASCII and long values; k
     // partitions the rows, ts and g order them with ties;
     // the DECIMAL256 values have 70 digits, whose sums over the table fit the 76 digits of a sum, see
     // BatchEngineTest#testWindowFollowupDecimalOverflowFailsLikeLegacy
@@ -69,9 +70,9 @@ public class WindowLoweringTest extends AbstractCairoTest {
             CASE x % 10 WHEN 0 THEN NULL WHEN 1 THEN 2_147_483_647 WHEN 2 THEN -2_147_483_647 WHEN 3 THEN 0 WHEN 4 THEN -1 ELSE rnd_int() END i,
             CASE x % 10 WHEN 0 THEN NULL WHEN 1 THEN 9_223_372_036_854_775_807 WHEN 2 THEN -9_223_372_036_854_775_807 WHEN 3 THEN 1
               ELSE rnd_long() END l,
-            CASE x % 9 WHEN 0 THEN NULL WHEN 1 THEN 'Infinity'::FLOAT WHEN 2 THEN '-Infinity'::FLOAT WHEN 3 THEN -0.0::FLOAT WHEN 4 THEN 1.4e-45::FLOAT
-              ELSE rnd_float() * 1_000 - 500 END f,
-            CASE x % 11 WHEN 0 THEN NULL WHEN 1 THEN 'Infinity'::DOUBLE WHEN 2 THEN '-Infinity'::DOUBLE WHEN 3 THEN -0.0 WHEN 4 THEN 4.9e-324
+            CASE x % 9 WHEN 0 THEN NULL WHEN 1 THEN CAST(3.4028235e38 AS FLOAT) * CAST(x + 1 AS FLOAT) WHEN 2 THEN -CAST(3.4028235e38 AS FLOAT) * CAST(x + 1 AS FLOAT) WHEN 3 THEN -CAST(0.0 AS FLOAT) WHEN 4 THEN CAST(1.4e-45 AS FLOAT)
+              ELSE rnd_float() * CAST(1_000 AS FLOAT) - CAST(500 AS FLOAT) END f,
+            CASE x % 11 WHEN 0 THEN NULL WHEN 1 THEN 1.7976931348623157e308 * (x + 1) WHEN 2 THEN -1.7976931348623157e308 * (x + 1) WHEN 3 THEN -0.0 WHEN 4 THEN 4.9e-324
               WHEN 5 THEN 1e17 WHEN 6 THEN 1.7976931348623157e308 ELSE rnd_double() * 1_000 - 500 END d,
             CASE x % 7 WHEN 0 THEN NULL ELSE rnd_date('1950-01-01', '2050-01-01', 0) END m,
             CASE x % 7 WHEN 0 THEN NULL ELSE rnd_timestamp('1950-01-01', '2050-01-01', 0) END n,

@@ -674,11 +674,13 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
                             + "over (order by x) s, first_value(x) over (order by x rows between current row and 1 following) f from long_sequence(5))";
                     final String windowJoin = "select l.id, sum(case when l.id!=3 or wait_wal_table('foo') then s.id end) from sweep_l l "
                             + "window join sweep_r s on (id) range between 1 hour preceding and 1 hour following";
-                    // aggregates that repeat the call a wait interrupts: over grouping sets, under a waiting key fixed for
-                    // the execution, in buckets, over an order-sensitive chain and in a window join
+                    // aggregates that repeat the call a wait interrupts: over grouping sets, under a key that waits, in
+                    // buckets, over an order-sensitive chain and in a window join; a key fixed for the execution groups
+                    // nothing, so the projection above the aggregate computes it, and waits
                     final String groupingSets = "select x from (select x, last(case when x!=3 or wait_wal_table('foo') then x::varchar end) l "
                             + "from long_sequence(5) group by grouping sets ((x), ())) where l::long = x order by x";
-                    final String waitingKey = "select x from (select wait_wal_table('foo') b, x, count() c from long_sequence(5) group by b, x) order by x";
+                    final String waitingKey = "select x from (select x>0 and wait_wal_table('foo') b, x, count() c from long_sequence(5) group by b, x) order by x";
+                    final String fixedKey = "select case when b then x end from (select wait_wal_table('foo') b, x, count() c from long_sequence(5) group by b, x) order by 1";
                     final String firstText = "select first(case when x!=3 or wait_wal_table('foo') then x::varchar end)::long "
                             + "from (select x, x::timestamp ts from long_sequence(5)) timestamp(ts) sample by 1U align to first observation";
                     final String lazy = "select x, last(r) from (select x, case when x!=3 or wait_wal_table('foo') then rnd_int() end r "
@@ -688,7 +690,7 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
                     for (String[] query : new String[][]{{"pg", shared}, {"pg", sql}, {"/exec", sql}, {"/exp", sql}, {"qwp", sql},
                             {"pg", sweep}, {"pg", scalar}, {"pg", aggregate}, {"pg", window}, {"pg", lag}, {"/exec", lag}, {"qwp", lag}, {"pg", decimalWindow}, {"pg", movingValue},
                             {"pg", distinct}, {"pg", bucketed}, {"pg", partitioned}, {"pg", following}, {"pg", windowJoin},
-                            {"pg", groupingSets}, {"pg", waitingKey}, {"pg", firstText}, {"pg", lazy}, {"pg", windowJoinText}}) {
+                            {"pg", groupingSets}, {"pg", waitingKey}, {"pg", fixedKey}, {"pg", firstText}, {"pg", lazy}, {"pg", windowJoinText}}) {
                         final String protocol = query[0];
                         setup.execute("insert into foo values (0)");
                         final long registered = tracker.getWaiterRegistrationCount();

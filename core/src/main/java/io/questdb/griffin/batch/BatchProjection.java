@@ -83,8 +83,18 @@ public final class BatchProjection implements BatchOperator, LiveViewWalInput.Sc
             assert textColumns == null || !textColumns.get(i) || inputIndexes.getQuick(i) < 0 && ColumnType.isSymbol(metadata.getColumnType(i));
             bufferTypes.add(textColumns != null && textColumns.get(i) ? ColumnType.STRING : metadata.getColumnType(i));
         }
-        this.traits = BatchTraits.sameRows().selection(selection).inputColumns(inputIndexes).readAhead(canReadAhead()).replay(selection)
-                .rowBytes(ownedRowBytes(bufferTypes, inputIndexes)).demandTransparent();
+        this.traits = traits(metadata, inputIndexes, selection, canReadAhead(), textColumns);
+    }
+
+    /**
+     * The traits of a projection of rows of {@code metadata} whose columns pass on the input columns at
+     * {@code inputIndexes}, -1 for a computed column, see {@link #BatchProjection(RecordMetadata, IntList, ObjList, boolean, BitSet)}:
+     * with {@code isSelection}, the projection has no kernel. {@code canReadAhead}: no computed column fails or reads
+     * text, unless it is a constant, see {@link BatchExpression#canReadAhead()}.
+     */
+    static BatchTraits traits(RecordMetadata metadata, IntList inputIndexes, boolean isSelection, boolean canReadAhead, @Nullable BitSet textColumns) {
+        return BatchTraits.sameRows().selection(isSelection).inputColumns(inputIndexes).readAhead(canReadAhead).replay(isSelection)
+                .rowBytes(ownedRowBytes(metadata, inputIndexes, textColumns)).demandTransparent();
     }
 
     @Override
@@ -188,13 +198,14 @@ public final class BatchProjection implements BatchOperator, LiveViewWalInput.Sc
     }
 
     /**
-     * The fixed-width bytes of the computed columns of a row, or -1 when one of them has a variable width.
+     * The fixed-width bytes of the computed columns of a row, or -1 when one of them has a variable width: each column
+     * of {@code textColumns} writes STRING, see {@link #bufferTypes}.
      */
-    private static long ownedRowBytes(IntList bufferTypes, IntList inputIndexes) {
+    private static long ownedRowBytes(RecordMetadata metadata, IntList inputIndexes, @Nullable BitSet textColumns) {
         long bytes = 0;
         for (int i = 0, n = inputIndexes.size(); i < n; i++) {
             if (inputIndexes.getQuick(i) < 0) {
-                final int type = bufferTypes.getQuick(i);
+                final int type = textColumns != null && textColumns.get(i) ? ColumnType.STRING : metadata.getColumnType(i);
                 final int size = ColumnType.sizeOf(type);
                 if (size <= 0 && type != ColumnType.NULL) {
                     return -1;

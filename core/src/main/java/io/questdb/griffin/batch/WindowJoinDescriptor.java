@@ -45,6 +45,7 @@ import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdaterFactory;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
@@ -57,10 +58,9 @@ import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * The description of a {@link BatchWindowJoin} step: its slave input, see {@link Slave}, and the expressions it
- * evaluates, and what the build of the plan's first execution found out as the plan was described: the step's output
- * metadata and the class of its aggregates' updater. Each execution builds the slave input, the windows, the filter and
- * the bounds of each driver's join. The windows run on kernels when every call can reduce its window,
+ * The description of a {@link BatchWindowJoin} step: its slave input, see {@link Slave}, the expressions it evaluates,
+ * and the step's output metadata, which the descriptor lays out from the plan as the planner constructs it. Each
+ * execution builds the slave input, the windows, the filter and the bounds of each driver's join. The windows run on kernels when every call can reduce its window,
  * see {@link BatchAggregateCompiler#isRouted}, and through legacy's functions otherwise.
  */
 final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
@@ -68,7 +68,7 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
     private final boolean isEmpty;
     private final @Nullable Functions functions;
     private final RecordMetadata joined;
-    // the columns of the step's first SYMBOL equality, master and slave, which keyed windows read, or -1
+    // the columns of the symbol key the plan records, master and slave, which keyed windows read, or -1
     private final int keyMasterColumn;
     private final int keySlaveColumn;
     private final RecordMetadata master;
@@ -79,17 +79,16 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
     private final WindowJoinStep step;
     private final int stepIndex;
     private final boolean readsRowByRow;
-    private GenericRecordMetadata metadata;
+    private final RecordMetadata metadata;
 
     /**
      * The join of rows of {@code master} to the windows of {@code slave}, rows of {@code slaveMetadata}, by step
      * {@code stepIndex} of {@code plan}, whose aggregates and filter read rows of {@code joined}. With {@code isEmpty},
-     * the step NULL-extends every row and reads no window. {@code keyMasterColumn} and {@code keySlaveColumn}: the
-     * columns of the SYMBOL equality that keys the windows, or -1. {@code waitsForWal}: an expression of the step can
-     * wait for WAL progress, so each join memoizes the values computed before a wait. Takes {@code slave}.
+     * the step NULL-extends every row and reads no window. {@code waitsForWal}: an expression of the step can wait for
+     * WAL progress, so each join memoizes the values computed before a wait. Takes {@code slave}.
      */
     WindowJoinDescriptor(CairoConfiguration configuration, WindowJoinPlan plan, int stepIndex, RecordMetadata master, RecordMetadata joined, Slave slave,
-                         RecordMetadata slaveMetadata, boolean isEmpty, int keyMasterColumn, int keySlaveColumn, boolean waitsForWal) {
+                         RecordMetadata slaveMetadata, boolean isEmpty, boolean waitsForWal) {
         super(BatchTraits.BLOCKING);
         this.configuration = configuration;
         this.plan = plan;
@@ -100,10 +99,12 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
         this.slave = slave;
         this.slaveMetadata = slaveMetadata;
         this.isEmpty = isEmpty;
-        this.keyMasterColumn = keyMasterColumn;
-        this.keySlaveColumn = keySlaveColumn;
+        final boolean isKeyed = !isEmpty && step.getMasterSymbolKeyColumnId() != -1;
+        this.keyMasterColumn = isKeyed ? step.getScope().getColumnIndexById(step.getMasterSymbolKeyColumnId()) : -1;
+        this.keySlaveColumn = isKeyed ? step.getScope().getColumnIndexById(step.getSlaveSymbolKeyColumnId()) - master.getColumnCount() : -1;
         final boolean isRouted = BatchAggregateCompiler.isRouted(step.getAggregates());
         this.functions = isRouted ? null : new Functions();
+        this.metadata = layOut(plan, stepIndex, master, joined, isRouted);
         this.readsRowByRow = waitsForWal || isRouted && BatchAggregateCompiler.readsArgumentsByRow(step.getAggregates(), null, step.getSlave());
         if (isRouted && !readsRowByRow) {
             final ExpressionVisitor collectMasterColumns = expression -> {
@@ -121,6 +122,15 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
         }
     }
 
+    /**
+     * What EXPLAIN shows of the join: its labels over {@code input}, the master, then the slave, unless the join is
+     * empty, which reads none.
+     */
+    @Override
+    ExplainNode explain(ExplainNode input, int workers) {
+        return explainOver(input, isEmpty ? null : slave.explain(), workers);
+    }
+
     @Override
     public void close() {
         Misc.free(slave);
@@ -131,6 +141,30 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
     }
 
     /**
+     * The step's output metadata: the master columns it passes through, then the result of each aggregate. A kernel's
+     * SYMBOL result keeps the dictionary of the joined column it reads, or of the computed argument that produced its
+     * keys, and a legacy function's reports the static symbol table the plan records for its call.
+     */
+    private static RecordMetadata layOut(WindowJoinPlan plan, int stepIndex, RecordMetadata master, RecordMetadata joined, boolean isRouted) {
+        final WindowJoinStep step = plan.getSteps().getQuick(stepIndex);
+        final ObjList<FunctionExpression> calls = step.getAggregates();
+        final IntList columnIds = step.getAggregateColumnIds();
+        final OutputSchema output = plan.getOutput();
+        final GenericRecordMetadata laidOut = PhysicalProperties.windowJoinMasterMetadata(plan, stepIndex, master, joined);
+        for (int i = 0, n = calls.size(); i < n; i++) {
+            final FunctionExpression call = calls.getQuick(i);
+            final int type = call.getDataType();
+            final int index = output.getColumnIndexById(columnIds.getQuick(i));
+            final int symbolColumn = isRouted && ColumnType.isSymbol(type) ? symbolColumn(step, call) : -1;
+            final boolean isStatic = symbolColumn >= 0 ? joined.isSymbolTableStatic(symbolColumn) : ColumnType.isSymbol(type) && call.isSymbolTableStatic();
+            laidOut.add(new TableColumnMetadata(Chars.toString(output.getColumnName(index)), type, IndexType.NONE, 0, isStatic,
+                    isRouted ? null : PlanMetadata.computedFields(type, output, index)));
+        }
+        laidOut.setTimestampIndex(master.getTimestampIndex());
+        return laidOut;
+    }
+
+    /**
      * The joined column whose keys the SYMBOL result of {@code call} keeps: its argument's, or -1 for a computed one.
      */
     private static int symbolColumn(WindowJoinStep step, FunctionExpression call) {
@@ -138,10 +172,6 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
                 ? step.getScope().getColumnIndexById(column.getColumnId()) : -1;
     }
 
-    /**
-     * The build that describes the plan records the step's output metadata and, for legacy's functions, the class of
-     * the updater of its aggregates, which the scope's assembler defines.
-     */
     @Override
     BatchWindowJoin build(ExecutionScope scope, int driver) throws SqlException {
         final FunctionInstantiator instantiator = scope.getFunctionInstantiator();
@@ -179,8 +209,8 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
     }
 
     /**
-     * The first execution lays out the metadata. A SYMBOL result keeps the dictionary of the joined column or of
-     * the scalar expression that produced its keys.
+     * The windows of the step's kernels. A SYMBOL result keeps the dictionary of the joined column or of the scalar
+     * expression that produced its keys.
      */
     private BatchWindowJoin.Windows newKernelWindows(ExecutionScope scope, @Nullable ObjList<MemoizerFunction> saved) throws SqlException {
         final ObjList<FunctionExpression> calls = step.getAggregates();
@@ -194,19 +224,7 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
         final AggregateKernelSet kernels = new AggregateKernelSet(configuration, calls, step.getScope(), joined, scope.getFunctionInstantiator(),
                 scope.getExecutionContext(), saved);
         try {
-            if (!isDescribed()) {
-                final GenericRecordMetadata laidOut = PhysicalProperties.windowJoinMasterMetadata(plan, stepIndex, master, joined);
-                final IntList columnIds = step.getAggregateColumnIds();
-                for (int i = 0, n = calls.size(); i < n; i++) {
-                    final int type = types.getQuick(i);
-                    final int symbolColumn = symbolColumns.getQuick(i);
-                    final boolean staticSymbols = symbolColumn >= 0 ? joined.isSymbolTableStatic(symbolColumn)
-                            : ColumnType.isSymbol(type) && ((SymbolFunction) kernels.getResultSymbols(i)).isSymbolTableStatic();
-                    laidOut.add(new TableColumnMetadata(Chars.toString(plan.getOutput().getColumnName(plan.getOutput().getColumnIndexById(columnIds.getQuick(i)))),
-                            type, IndexType.NONE, 0, staticSymbols, null));
-                }
-                metadata = laidOut;
-            }
+            assert hasDeclaredSymbolTables(kernels, symbolColumns) : "window join kernels return other symbol tables than the step declares";
             return new BatchWindowJoin.KernelWindows(kernels, master.getColumnCount(), slaveMetadata.getColumnCount(),
                     masterArgumentColumns, types, symbolColumns);
         } catch (Throwable th) {
@@ -216,10 +234,24 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
     }
 
     /**
-     * Builds the aggregate functions for each cursor. The generated updater class depends only on their count.
+     * Whether the computed SYMBOL result of each kernel of {@code kernels} has the static table the metadata declares.
+     */
+    private boolean hasDeclaredSymbolTables(AggregateKernelSet kernels, IntList symbolColumns) {
+        final int first = master.getColumnCount();
+        for (int i = 0, n = symbolColumns.size(); i < n; i++) {
+            if (symbolColumns.getQuick(i) < 0 && ColumnType.isSymbol(metadata.getColumnType(first + i))
+                    && ((SymbolFunction) kernels.getResultSymbols(i)).isSymbolTableStatic() != metadata.isSymbolTableStatic(first + i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Builds the aggregate functions for each cursor, and the class of their updater, which depends only on their count
+     * and which the plan's assembler cache defines once.
      */
     private final class Functions {
-        private Class<? extends GroupByFunctionsUpdater> updaterClass;
 
         BatchWindowJoin.FunctionWindows build(ExecutionScope scope, @Nullable ObjList<MemoizerFunction> saved) throws SqlException {
             final ObjList<GroupByFunction> aggregates = new ObjList<>();
@@ -231,10 +263,9 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
                 if (saved != null) {
                     AggregateFunctions.requireRestartable(step.getAggregates(), aggregates, false);
                 }
-                if (!isDescribed()) {
-                    metadata = JoinFactoryGenerator.windowJoinInnerMetadata(plan, stepIndex, master, joined, aggregates);
-                    updaterClass = GroupByFunctionsUpdaterFactory.getInstanceClass(scope.getAssembler(), aggregates.size());
-                }
+                assert PlanMetadata.isLaidOutAs(metadata, JoinFactoryGenerator.windowJoinInnerMetadata(plan, stepIndex, master, joined, aggregates))
+                        : "window join built other aggregates than the step declares";
+                final Class<? extends GroupByFunctionsUpdater> updaterClass = GroupByFunctionsUpdaterFactory.getInstanceClass(scope.getAssembler(), aggregates.size());
                 final AggregateUpdate update = saved != null ? new AggregateUpdate(aggregates, saved) : null;
                 final AggregateFunctions functions = new AggregateFunctions(configuration, updaterClass, aggregates);
                 return new BatchWindowJoin.FunctionWindows(functions, valueTypes.getColumnCount(), update);
@@ -249,6 +280,11 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
      * The windows a window join step reads, of which each execution builds the input of each driver's join.
      */
     abstract static class Slave implements QuietCloseable {
+        /**
+         * What EXPLAIN shows of the slave's rows.
+         */
+        abstract ExplainNode explain();
+
         abstract BatchWindowInput instantiate(ExecutionScope scope, int driver) throws SqlException;
     }
 
@@ -265,6 +301,11 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
         FrameSlave(CairoConfiguration configuration, JoinScan scan) {
             this.configuration = configuration;
             this.scan = scan;
+        }
+
+        @Override
+        ExplainNode explain() {
+            return scan.explain();
         }
 
         @Override
@@ -302,6 +343,11 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
         }
 
         @Override
+        ExplainNode explain() {
+            return rows.explain();
+        }
+
+        @Override
         public void close() {
             Misc.free(rows);
         }
@@ -336,6 +382,11 @@ final class WindowJoinDescriptor extends OperatorDescriptor<BatchWindowJoin> {
         SharedFrameSlave(CairoConfiguration configuration, JoinScan scan) {
             this.configuration = configuration;
             this.scan = scan;
+        }
+
+        @Override
+        ExplainNode explain() {
+            return scan.explain();
         }
 
         @Override

@@ -69,8 +69,7 @@ class BatchStageRule<P extends UnaryPlan> {
     private static final BatchStageRule<FilterPlan> FILTER = new BatchStageRule<>(
             FilterPlan.class, (generator, plan, scan, _, metadata, stages, _) -> {
                 if (!BatchOperatorLowering.isScanResidual(plan, scan)) {
-                    stages.add(generator.describeFilter(plan.getPredicate(), plan.getAlgorithm(), plan.getChild().getOutput(),
-                            metadata, metadata, null, null, null));
+                    stages.add(generator.describeFilter(plan.getPredicate(), plan.getAlgorithm(), plan.getChild().getOutput(), metadata));
                 }
                 return metadata;
             }, BatchPlanExplainer::describe, DeliveryPlanning::requireInput
@@ -234,7 +233,7 @@ class BatchStageRule<P extends UnaryPlan> {
         return getters(type.cast(stage));
     }
 
-    boolean require(DeliveryPlanning planning, UnaryPlan stage, BatchDelivery delivery, boolean isDirect) {
+    DeliveryPlanning.OutputOrder require(DeliveryPlanning planning, UnaryPlan stage, BatchDelivery delivery, boolean isDirect) {
         return input.require(planning, type.cast(stage), delivery, isDirect);
     }
 
@@ -249,7 +248,7 @@ class BatchStageRule<P extends UnaryPlan> {
 
     @FunctionalInterface
     private interface InputDelivery<P> {
-        boolean require(DeliveryPlanning planning, P stage, BatchDelivery delivery, boolean isDirect);
+        DeliveryPlanning.OutputOrder require(DeliveryPlanning planning, P stage, BatchDelivery delivery, boolean isDirect);
     }
 
     @FunctionalInterface

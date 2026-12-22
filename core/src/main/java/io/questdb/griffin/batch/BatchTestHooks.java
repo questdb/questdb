@@ -111,9 +111,9 @@ public final class BatchTestHooks {
 
     /**
      * With {@code isDeclined}, the generations that follow keep no template of the runtime intervals they extract, as
-     * for bounds a template could not build again, so each scan with runtime intervals builds once and its plan
-     * generates every later execution again, see {@link ScanDescriptor#buildsEachExecution}. Every bound that SQL can
-     * state builds again from its template, so only this hook reaches that path.
+     * for bounds a template could not build again, so each later execution of a scan with runtime intervals extracts
+     * them again, see {@link ScanDescriptor#frames}. Every bound that SQL can state builds again from its template, so
+     * only this hook reaches that path.
      */
     @TestOnly
     public void setIntervalTemplatesDeclined(boolean isDeclined) {

@@ -127,6 +127,8 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     // - ScalarSubQueryTimestampFunction reports itself stable, where master asked its factory; the legacy
     //   WhereClauseParser asks the sub-query before wrapping it.
     // - ScalarSubQueryTimestampFunction reports its factory's determinism from the constructor the legacy planner calls.
+    // - ScalarSubQueryDecimalFunction reports itself stable; the binder alone builds it, the legacy planner has no
+    //   DECIMAL sub-query values.
     // - list() and rnd_bin(lo, hi, nullRate) report themselves non-deterministic, where master reported them
     //   deterministic, so the legacy planner neither streams over them nor accepts them in a materialized view.
     // - IN on SYMBOL, geo_distance_meters and json_extract propagate their arguments' determinism and within-execution
@@ -143,6 +145,7 @@ public class LegacyPlannerTest extends AbstractCairoTest {
             griffin.engine.functions.QuaternaryFunction.isNonDeterministic: return getFunc0().isNonDeterministic() || getFunc1().isNonDeterministic() || getFunc2().isNonDeterministic() || getFunc3().isNonDeterministic();
             griffin.engine.functions.QuaternaryFunction.isStableWithinExecution: return getFunc0().isStableWithinExecution() && getFunc1().isStableWithinExecution() && getFunc2().isStableWithinExecution() && getFunc3().isStableWithinExecution();
             griffin.engine.functions.ScalarSubQueryBoundRefFunction.isStableWithinExecution: return true;
+            griffin.engine.functions.ScalarSubQueryDecimalFunction.isStableWithinExecution: return true;
             griffin.engine.functions.ScalarSubQueryTimestampFunction.isNonDeterministic: return isFactoryDeterminismReported && factory.isNonDeterministic();
             griffin.engine.functions.ScalarSubQueryTimestampFunction.isStableWithinExecution: return true;
             griffin.engine.functions.TernaryFunction.isNonDeterministic: return getLeft().isNonDeterministic() || getCenter().isNonDeterministic() || getRight().isNonDeterministic();

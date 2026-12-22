@@ -37,7 +37,24 @@ import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
+import java.util.function.IntUnaryOperator;
+
 public class CursorDereferenceFunctionFactory implements FunctionFactory {
+    /**
+     * Returns {@code index}, that of the INT field {@code name} of a record whose fields have {@code types}; raises the
+     * error at {@code position} for -1, a field the record does not have, or for a field of another type.
+     */
+    public static int checkField(int index, IntUnaryOperator types, CharSequence name, int position) throws SqlException {
+        if (index == -1) {
+            throw SqlException.invalidColumn(position, name);
+        }
+        final int type = types.applyAsInt(index);
+        if (!ColumnType.isInt(type)) {
+            throw SqlException.$(position, "unsupported column type: ").put(ColumnType.nameOf(type));
+        }
+        return index;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.INT;
@@ -58,24 +75,14 @@ public class CursorDereferenceFunctionFactory implements FunctionFactory {
     ) throws SqlException {
         Function cursorFunction = args.getQuick(0);
         Function columnNameFunction = args.getQuick(1);
-        RecordMetadata metadata = cursorFunction.getMetadata();
+        final RecordMetadata metadata = cursorFunction.getMetadata();
         // name is always constant
         final CharSequence columnName = columnNameFunction.getStrA(null);
-        final int columnIndex = metadata.getColumnIndexQuiet(columnName);
-        if (columnIndex == -1) {
-            throw SqlException.invalidColumn(argPositions.getQuick(1), columnName);
-        }
-        final int columnType = metadata.getColumnType(columnIndex);
-
-        if (ColumnType.isInt(columnType)) {
-            return new IntColumnFunction(
-                    cursorFunction,
-                    columnNameFunction,
-                    columnIndex
-            );
-        }
-
-        throw SqlException.$(argPositions.getQuick(1), "unsupported column type: ").put(ColumnType.nameOf(columnType));
+        return new IntColumnFunction(
+                cursorFunction,
+                columnNameFunction,
+                checkField(metadata.getColumnIndexQuiet(columnName), metadata::getColumnType, columnName, argPositions.getQuick(1))
+        );
     }
 
     private static class IntColumnFunction extends IntFunction implements BinaryFunction {

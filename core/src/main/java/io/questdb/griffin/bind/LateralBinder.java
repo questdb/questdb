@@ -89,6 +89,52 @@ final class LateralBinder implements Mutable {
         }
     }
 
+    /**
+     * Binds the query of the sub-query predicate that joins as the filtering step at {@code index}, see
+     * {@link io.questdb.griffin.plan.logical.JoinKind#isFiltering}. Its outer scope is the output of the inputs before
+     * the step but the other filtering steps, whose columns the block does not read; it reads tables as an expression's
+     * sub-query does, see {@link FunctionBinder#bindJoinedSubquery}.
+     */
+    LogicalPlan bindSubqueryPredicate(QueryModel query, JoinPlan join, int index, SqlExecutionContext executionContext) throws SqlException {
+        final OutputSchema scope = scopes.next();
+        for (int i = 0; i < index; i++) {
+            final JoinInput input = join.getInputs().getQuick(i);
+            if (!input.getJoinType().isFiltering()) {
+                scope.addColumnsFrom(input.getSourceOutput(), input.getBindingAlias());
+            }
+        }
+        final ObjList<OutputSchema> outerScopes = ctx.scope().outer().scopes;
+        outerScopes.add(scope);
+        try {
+            return ctx.functionBinder.bindJoinedSubquery(query, binder, executionContext);
+        } finally {
+            outerScopes.remove(outerScopes.size() - 1);
+        }
+    }
+
+    /**
+     * The scope in which a sub-query that the block's WHERE reads as a value may read the columns of the block's
+     * sources, the first {@code inputCount} inputs of the join, see {@link FunctionBinder#bindValueSubquery}.
+     */
+    OutputSchema correlationScope(JoinPlan join, int inputCount) {
+        final OutputSchema scope = scopes.next();
+        for (int i = 0; i < inputCount; i++) {
+            final JoinInput input = join.getInputs().getQuick(i);
+            scope.addColumnsFrom(input.getSourceOutput(), input.getBindingAlias());
+        }
+        return scope;
+    }
+
+    /**
+     * The scope in which a sub-query that the block's WHERE reads as a value may read the columns of the block's single
+     * source, {@code output}, which {@code alias} names.
+     */
+    OutputSchema correlationScope(OutputSchema output, CharSequence alias) {
+        final OutputSchema scope = scopes.next();
+        scope.addColumnsFrom(output, alias);
+        return scope;
+    }
+
     @TestOnly
     int getScopePoolCapacity() {
         return scopes.getCapacity();

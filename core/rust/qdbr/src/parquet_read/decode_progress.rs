@@ -624,8 +624,10 @@ mod tests {
             for (&(lo, hi), bufs) in windows.iter().zip(decoded.iter()) {
                 let longs: Vec<Option<i64>> = bufs.column_bufs[0]
                     .data_vec
-                    .chunks_exact(8)
-                    .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| i64::from_le_bytes(*c))
                     .map(|v| (v != i64::MIN).then_some(v))
                     .collect();
                 let expected: Vec<Option<i64>> =
@@ -633,8 +635,10 @@ mod tests {
                 assert_eq!(expected, longs, "l of window [{lo}, {hi})");
                 let varchars: Vec<Option<String>> = bufs.column_bufs[1]
                     .aux_vec
-                    .chunks_exact(16)
-                    .map(read_varchar_slice)
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .map(|entry| read_varchar_slice(entry))
                     .collect();
                 let expected: Vec<Option<String>> = (lo..hi)
                     .map(|r| (r % 5 != 0).then(|| varchar(r, self.is_repeated)))
@@ -822,8 +826,10 @@ mod tests {
         for (rows, bufs) in windows.iter().zip(decoded.iter()) {
             let longs: Vec<Option<i64>> = bufs.column_bufs[0]
                 .data_vec
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
                 .map(|v| (v != i64::MIN).then_some(v))
                 .collect();
             let expected: Vec<Option<i64>> =
@@ -831,8 +837,10 @@ mod tests {
             assert_eq!(expected, longs);
             let varchars: Vec<Option<String>> = bufs.column_bufs[1]
                 .aux_vec
-                .chunks_exact(16)
-                .map(read_varchar_slice)
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .map(|entry| read_varchar_slice(entry))
                 .collect();
             let expected: Vec<Option<String>> = rows
                 .iter()
@@ -1227,8 +1235,10 @@ mod tests {
                 let chunk = &bufs.column_bufs[0];
                 let values: Vec<Option<String>> = chunk
                     .aux_vec
-                    .chunks_exact(16)
-                    .map(read_varchar_slice)
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .map(|entry| read_varchar_slice(entry))
                     .collect();
                 let expected: Vec<Option<String>> = rows
                     .iter()
@@ -1243,7 +1253,7 @@ mod tests {
                     assert_eq!(kept_bytes, chunk.data_vec.len(), "{name}");
                     let data = chunk.data_vec.as_ptr() as usize
                         ..chunk.data_vec.as_ptr() as usize + kept_bytes;
-                    for entry in chunk.aux_vec.chunks_exact(16) {
+                    for entry in chunk.aux_vec.as_chunks::<16>().0 {
                         let addr = u64::from_le_bytes(entry[8..16].try_into().unwrap()) as usize;
                         let len =
                             (u32::from_le_bytes(entry[0..4].try_into().unwrap()) >> 4) as usize;

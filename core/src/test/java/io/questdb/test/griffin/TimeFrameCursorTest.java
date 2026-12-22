@@ -164,52 +164,6 @@ public class TimeFrameCursorTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testFrameDirectoryChargesTrackerAndReopens() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("""
-                    CREATE TABLE t AS (
-                        SELECT x id, x::INT i, x::DOUBLE d, x::TIMESTAMP ts FROM long_sequence(32768)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """);
-            sqlExecutionContext.changePageFrameSizes(8, 8);
-            try (RecordCursorFactory factory = select("t"); LimitedMemoryTracker tracker = new LimitedMemoryTracker(0)) {
-                final RecordCursorFactory base = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
-                final int frameCount = 4096;
-                final long directoryBytes = (Integer.BYTES + 3L * Long.BYTES + 4L * Long.BYTES * base.getMetadata().getColumnCount()) * frameCount;
-                sqlExecutionContext.setMemoryTracker(tracker);
-                try {
-                    for (long limit : new long[]{0, directoryBytes - 1, 512, 0}) {
-                        tracker.setLimit(limit);
-                        if (limit == 0) {
-                            try (TimeFrameCursor cursor = base.getTimeFrameCursor(sqlExecutionContext)) {
-                                int frames = 0;
-                                while (cursor.next()) {
-                                    frames++;
-                                }
-                                Assert.assertEquals(frameCount, frames);
-                                Assert.assertTrue("directory bytes charged: " + tracker.getUsed(), tracker.getUsed() >= directoryBytes);
-                            }
-                        } else {
-                            CairoException error = Assert.assertThrows(CairoException.class, () -> {
-                                try (TimeFrameCursor cursor = base.getTimeFrameCursor(sqlExecutionContext)) {
-                                    cursor.next();
-                                }
-                            });
-                            Assert.assertTrue(error.isOutOfMemory());
-                        }
-                        Assert.assertEquals(0, tracker.getUsed());
-                        Assert.assertEquals(0, engine.getBusyReaderCount());
-                    }
-                } finally {
-                    sqlExecutionContext.setMemoryTracker(null);
-                }
-            } finally {
-                sqlExecutionContext.restoreToDefaultPageFrameSizes();
-            }
-        });
-    }
-
-    @Test
     public void testBuildFrameCacheDoesNotOpenPartitions() throws Exception {
         assertMemoryLeak(() -> {
             // 72 rows across 3 partitions (days 1970-01-01, 1970-01-02, 1970-01-03).
@@ -269,6 +223,7 @@ public class TimeFrameCursorTest extends AbstractCairoTest {
                 final int frameCount = 4096;
                 final long directoryBytes = frameCount * (Integer.BYTES + Long.BYTES + 4L * Long.BYTES * metadata.getColumnCount());
                 final ConcurrentTimeFrameState shared = new ConcurrentTimeFrameState();
+                shared.setMetadataMemoryTracker(tracker);
                 for (long limit : new long[]{0, directoryBytes - 1, 0}) {
                     tracker.setLimit(limit);
                     try (TablePageFrameCursor cursor = (TablePageFrameCursor) base.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {

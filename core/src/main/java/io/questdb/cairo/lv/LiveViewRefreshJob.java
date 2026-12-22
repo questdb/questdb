@@ -7817,7 +7817,7 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         instance.recordRefreshSuccess();
         final QueryEngine queryEngine = executionContext.getQueryEngine();
         engine.getMetrics().markLiveViewRefresh(queryEngine);
-        LOG.debug().$("live view refreshed [view=").$(instance.getLiveViewToken())
+        LiveViewEvent.REFRESHED.debug(LOG).$("live view refreshed [view=").$(instance.getLiveViewToken())
                 .$(", engine=").$(queryEngine.getName()).I$();
     }
 

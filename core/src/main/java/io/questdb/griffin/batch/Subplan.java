@@ -28,17 +28,17 @@ import io.questdb.cairo.sql.RecordMetadata;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * A described plan: the descriptor of its pipeline, which owns everything the pipeline runs, the metadata and the
- * description of its output. {@code localBuild} is the driver segment of the pipeline whose drivers feed the local
- * sinks of the hash build that reads the plan, or null.
+ * A described plan: the descriptor of its pipeline, which owns everything the pipeline runs and shows it in EXPLAIN,
+ * see {@link PipelineDescriptor#explain}, and the metadata of its output. {@code localBuild} is the driver segment of
+ * the pipeline whose drivers feed the local sinks of the hash build that reads the plan, or null.
  */
-record Subplan(PipelineDescriptor pipeline, RecordMetadata metadata, ExplainNode node, @Nullable SegmentDescriptor localBuild) {
+record Subplan(PipelineDescriptor pipeline, RecordMetadata metadata, @Nullable SegmentDescriptor localBuild) {
 
-    Subplan(PipelineDescriptor pipeline, RecordMetadata metadata, ExplainNode node) {
-        this(pipeline, metadata, node, null);
+    Subplan(PipelineDescriptor pipeline, RecordMetadata metadata) {
+        this(pipeline, metadata, null);
     }
 
     Subplan withLocalBuild(SegmentDescriptor segment) {
-        return new Subplan(pipeline, metadata, node, segment);
+        return new Subplan(pipeline, metadata, segment);
     }
 }

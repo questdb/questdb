@@ -37,22 +37,24 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Independent items of work of an operator, run by tasks in parallel on the query's runtime while their owner runs the
- * tasks still ready itself, see {@link QueryTaskGroup}. Task {@code i} of {@code n} runs items {@code i}, {@code i + n}
- * and so on, so a group of fewer tasks than items runs fewer items at once, and a failure reports the error of the first
- * item that failed. The tasks decide how many run at once, see {@link #taskCount}, and give each task a circuit breaker
- * of its own. A started group lets an owner with a task wait return with saved state until the group completes. The
- * tasks, the group, its wait and the breakers serve every execution: a task is replaced only while a fiber still holds
- * it.
+ * tasks still ready itself, see {@link QueryTaskGroup}. Each task claims the next item no task claimed yet until none
+ * is left, so a task that ends a short item takes the next one while a long item runs elsewhere, and a group of fewer
+ * tasks than items runs fewer items at once. A failure reports the error of the first item that failed. The tasks
+ * decide how many run at once, see {@link #taskCount}, and give each task a circuit breaker of its own. A started group
+ * lets an owner with a task wait return with saved state until the group completes. The tasks, the group, its wait and
+ * the breakers serve every execution: a task is replaced only while a fiber still holds it.
  */
 final class BatchPartitionTasks extends QueryTaskGroup {
     private final ObjList<SqlExecutionCircuitBreakerWrapper> breakers;
     private final int maxTasks;
+    // the next item of the latest group that no task claimed yet
+    private final AtomicInteger nextItem = new AtomicInteger();
     // the tasks of the latest group that have not ended
     private final AtomicInteger remaining = new AtomicInteger();
     private final ObjList<Task> tasks;
     private final Work work;
     private SqlExecutionContext context;
-    // the tasks of the group, each of which runs every groupSize-th of its itemCount items
+    // the tasks of the group, which claim its itemCount items
     private int groupSize;
     private volatile boolean isStopping;
     private int itemCount;
@@ -253,6 +255,7 @@ final class BatchPartitionTasks extends QueryTaskGroup {
         assert pendingCount == 0 && count > 0 && count <= Math.min(items, maxTasks);
         itemCount = items;
         groupSize = count;
+        nextItem.set(0);
         remaining.set(count);
         for (int i = 0; i < count; i++) {
             Task task = tasks.getQuick(i);
@@ -310,7 +313,8 @@ final class BatchPartitionTasks extends QueryTaskGroup {
         }
 
         /**
-         * A task that fails before it runs reports the failure as the failure of its first item.
+         * A task that fails before it runs claims no item, and orders its failure among those of the items as the
+         * failure of item {@code index}.
          */
         @Override
         void recordFailure(Throwable failure) {
@@ -321,8 +325,13 @@ final class BatchPartitionTasks extends QueryTaskGroup {
         @Override
         void run(boolean isOwner) {
             try {
-                for (item = index; item < itemCount && !isStopping; item += groupSize) {
-                    work.run(item, index);
+                while (!isStopping) {
+                    final int claimed = nextItem.getAndIncrement();
+                    if (claimed >= itemCount) {
+                        break;
+                    }
+                    item = claimed;
+                    work.run(claimed, index);
                 }
             } catch (Throwable th) {
                 error.setError(th);

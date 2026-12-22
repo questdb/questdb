@@ -213,11 +213,11 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
             );
 
             final ObjList<InvalidFrame> invalidFrames = new ObjList<>(
-                    new InvalidFrame("ROWS BETWEEN 4_294_967_297 PRECEDING AND 3_294_967_297 PRECEDING", "4_294_967_297", "frame start exceeds maximum supported size [rows=4294967297, max=2147483646]"),
-                    new InvalidFrame("ROWS BETWEEN 4_294_967_297 PRECEDING AND 2 PRECEDING", "4_294_967_297", "frame start exceeds maximum supported size [rows=4294967297, max=2147483646]"),
-                    new InvalidFrame("ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW", "2_147_483_648", "frame start exceeds maximum supported size [rows=2147483648, max=2147483646]"),
-                    new InvalidFrame("ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING", "2_147_483_648", "frame end exceeds maximum supported size [rows=2147483648, max=2147483646]"),
-                    new InvalidFrame("ROWS BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_807 PRECEDING", "9_223_372_036_854_775_807", "frame end exceeds maximum supported size [rows=9223372036854775807, max=2147483646]")
+                    new InvalidFrame("ROWS BETWEEN 4_294_967_297 PRECEDING AND 3_294_967_297 PRECEDING", "4_294_967_297", "frame start exceeds maximum supported size of 2147483647"),
+                    new InvalidFrame("ROWS BETWEEN 4_294_967_297 PRECEDING AND 2 PRECEDING", "4_294_967_297", "frame start exceeds maximum supported size of 2147483647"),
+                    new InvalidFrame("ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW", "2_147_483_648", "frame start exceeds maximum supported size of 2147483647"),
+                    new InvalidFrame("ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING", "2_147_483_648", "frame end exceeds maximum supported size of 2147483647"),
+                    new InvalidFrame("ROWS BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_807 PRECEDING", "9_223_372_036_854_775_807", "frame end exceeds maximum supported size of 2147483647")
             );
 
             for (int f = 0, fnCount = funcs.size(); f < fnCount; f++) {
@@ -238,22 +238,22 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
             final String singleBoundSql = "SELECT avg(d) OVER (ORDER BY ts ROWS 2_147_483_648 PRECEDING) FROM tab";
             assertQuery(singleBoundSql)
                     .noLeakCheck()
-                    .fails(singleBoundSql.indexOf("2_147_483_648"), "frame start exceeds maximum supported size [rows=2147483648, max=2147483646]");
+                    .fails(singleBoundSql.indexOf("2_147_483_648"), "frame start exceeds maximum supported size of 2147483647");
 
             final String namedStartSql = "SELECT avg(d) OVER w FROM tab WINDOW w AS (ORDER BY ts ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW)";
             assertQuery(namedStartSql)
                     .noLeakCheck()
-                    .fails(namedStartSql.indexOf("2_147_483_648"), "frame start exceeds maximum supported size [rows=2147483648, max=2147483646]");
+                    .fails(namedStartSql.indexOf("2_147_483_648"), "frame start exceeds maximum supported size of 2147483647");
 
             final String namedEndSql = "SELECT avg(d) OVER w FROM tab WINDOW w AS (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING)";
             assertQuery(namedEndSql)
                     .noLeakCheck()
-                    .fails(namedEndSql.indexOf("2_147_483_648"), "frame end exceeds maximum supported size [rows=2147483648, max=2147483646]");
+                    .fails(namedEndSql.indexOf("2_147_483_648"), "frame end exceeds maximum supported size of 2147483647");
 
             final String exprStartSql = "SELECT avg(d) OVER (ORDER BY ts ROWS BETWEEN 2_000_000_000L + 200_000_000L PRECEDING AND CURRENT ROW) FROM tab";
             assertQuery(exprStartSql)
                     .noLeakCheck()
-                    .fails(exprStartSql.indexOf("2_000_000_000L"), "frame start exceeds maximum supported size [rows=2200000000, max=2147483646]");
+                    .fails(exprStartSql.indexOf("2_000_000_000L"), "frame start exceeds maximum supported size of 2147483647");
         });
     }
 

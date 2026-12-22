@@ -109,7 +109,7 @@ db error: ERROR: frame end supports UNBOUNDED FOLLOWING only when frame start is
 statement error
 SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 3000000000 PRECEDING AND CURRENT ROW) FROM t
 ----
-db error: ERROR: frame start exceeds maximum supported size [rows=3000000000, max=2147483646]
+db error: ERROR: frame start exceeds maximum supported size of 2147483647
 
 
 statement ok

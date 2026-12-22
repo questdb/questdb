@@ -12380,19 +12380,21 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testNthValueLongRejectsFrameOverflow() throws Exception {
-        // Long-type analogue of testNthValueRejectsFrameOverflow.
+        // Long-type analogue of testNthValueRejectsFrameOverflow. Both throw sites in
+        // NthValueLongWindowFunctionFactory.newInstance reject |rowsLo| > Integer.MAX_VALUE
+        // and |rowsHi| > Integer.MAX_VALUE before allocating the buffer.
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val long) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between 2_147_483_648 preceding and current row) nv from tab")
                     .noLeakCheck()
-                    .fails(56, "frame start exceeds maximum supported size [rows=2147483648, max=2147483646]");
+                    .fails(56, "frame start exceeds maximum supported size of 2147483647");
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between unbounded preceding and 2_147_483_648 preceding) nv from tab")
                     .noLeakCheck()
-                    .fails(80, "frame end exceeds maximum supported size [rows=2147483648, max=2147483646]");
+                    .fails(80, "frame end exceeds maximum supported size of 2147483647");
         });
     }
 
@@ -14042,9 +14044,9 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testNthValueRejectsFrameOverflow() throws Exception {
-        // ROWS frame bounds map to int-sized ring-buffer indices. The window context rejects a
-        // bound of more rows than WindowContext.MAX_ROWS_FRAME_BOUND at its literal, before any
-        // function builds a buffer.
+        // ROWS frame bounds map to int-sized ring-buffer indices. NthValueDoubleWindowFunctionFactory
+        // explicitly rejects |rowsLo| > Integer.MAX_VALUE and |rowsHi| > Integer.MAX_VALUE before
+        // attempting to allocate the buffer.
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
@@ -14052,13 +14054,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between 2_147_483_648 preceding and current row) nv from tab")
                     .noLeakCheck()
-                    .fails(56, "frame start exceeds maximum supported size [rows=2147483648, max=2147483646]");
+                    .fails(56, "frame start exceeds maximum supported size of 2147483647");
 
             // rowsLo = unbounded (skips its own check), |rowsHi| = 2^31 > Integer.MAX_VALUE.
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between unbounded preceding and 2_147_483_648 preceding) nv from tab")
                     .noLeakCheck()
-                    .fails(80, "frame end exceeds maximum supported size [rows=2147483648, max=2147483646]");
+                    .fails(80, "frame end exceeds maximum supported size of 2147483647");
         });
     }
 
@@ -15664,12 +15666,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between 2_147_483_648 preceding and current row) nv from tab")
                     .noLeakCheck()
-                    .fails(56, "frame start exceeds maximum supported size [rows=2147483648, max=2147483646]");
+                    .fails(56, "frame start exceeds maximum supported size of 2147483647");
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between unbounded preceding and 2_147_483_648 preceding) nv from tab")
                     .noLeakCheck()
-                    .fails(80, "frame end exceeds maximum supported size [rows=2147483648, max=2147483646]");
+                    .fails(80, "frame end exceeds maximum supported size of 2147483647");
         });
     }
 

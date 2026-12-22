@@ -2676,7 +2676,9 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
             }
         };
         assertMemoryLeak(ff, () -> {
-            for (boolean resumed : new boolean[]{false, true}) {
+            for (int route = 0; route < 4; route++) {
+                final boolean resumed = (route & 1) != 0;
+                setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_ISOLATED_RUNTIME_ENABLED, String.valueOf(route < 2));
                 setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, resumed ? 1 : 100);
                 execute("create table base (ts timestamp,sym symbol,x long) timestamp(ts) partition by day wal");
                 final String reference = "select ts,sym,sum(x) over (partition by sym order by ts range '3' day preceding) s from base";
@@ -2709,12 +2711,11 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                     Assert.assertEquals(oldFaults + 1, view.getRefreshFaultCount());
                     Assert.assertNull(view.getSuspendedRepair());
                     Assert.assertFalse(view.isWindowStateDirty());
-                    if (resumed) {
-                        Assert.assertTrue(view.getO3ReplayScanRows() >= HISTORY_COMMITS);
-                    } else {
-                        Assert.assertEquals(oldGeneration, generation(view));
-                        Assert.assertEquals(HISTORY_COMMITS, durableRowCount(view));
-                    }
+                    // A turn that fails, the first or a resumed one, discards the candidate and puts the state the
+                    // view had before the repair back: nothing durable moves, and the next turn repairs again.
+                    Assert.assertEquals(oldGeneration, generation(view));
+                    Assert.assertEquals(HISTORY_COMMITS, durableRowCount(view));
+                    Assert.assertEquals(0, repairDescriptorCount());
                     driveRefreshToQuiescence(job);
                     assertSqlCursors(reference, "select * from lv");
                     Assert.assertFalse(view.isInvalid());
@@ -2731,7 +2732,9 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
         setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, 16_384);
         assertMemoryLeak(ff, () -> {
             final String label = "'" + "x".repeat(9000) + "'";
-            for (boolean resumed : new boolean[]{false, true}) {
+            for (int route = 0; route < 4; route++) {
+                final boolean resumed = (route & 1) != 0;
+                setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_ISOLATED_RUNTIME_ENABLED, String.valueOf(route < 2));
                 setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, resumed ? 1 : 100);
                 execute("create table base (ts timestamp,sym symbol,x long,label varchar) timestamp(ts) partition by day wal");
                 final String reference = "select ts,sym,label,sum(x) over (partition by sym order by ts range '30' second preceding) s from base";
@@ -2762,12 +2765,11 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                     Assert.assertEquals(oldFaults + 1, view.getRefreshFaultCount());
                     Assert.assertNull(view.getSuspendedRepair());
                     Assert.assertFalse(view.isWindowStateDirty());
-                    if (resumed) {
-                        Assert.assertTrue("the failed continuation must rebuild from the base", view.getO3ReplayScanRows() >= HISTORY_COMMITS);
-                    } else {
-                        Assert.assertEquals(oldGeneration, generation(view));
-                        Assert.assertEquals(HISTORY_COMMITS, durableRowCount(view));
-                    }
+                    // A turn that fails, the first or a resumed one, discards the candidate and puts the state the
+                    // view had before the repair back: nothing durable moves, and the next turn repairs again.
+                    Assert.assertEquals(oldGeneration, generation(view));
+                    Assert.assertEquals(HISTORY_COMMITS, durableRowCount(view));
+                    Assert.assertEquals(0, repairDescriptorCount());
                     driveRefreshToQuiescence(job);
                     assertSqlCursors(reference, "select * from lv");
                     Assert.assertFalse(view.isInvalid());
@@ -2781,7 +2783,9 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
     @Test
     public void testFailureInFirstAndResumedRepairOutput() throws Exception {
         assertMemoryLeak(() -> {
-            for (boolean resumed : new boolean[]{false, true}) {
+            for (int route = 0; route < 4; route++) {
+                final boolean resumed = (route & 1) != 0;
+                setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_ISOLATED_RUNTIME_ENABLED, String.valueOf(route < 2));
                 setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, resumed ? 1 : 100);
                 final AtomicBoolean fail = new AtomicBoolean();
                 TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
@@ -2819,12 +2823,11 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                     Assert.assertNull(view.getSuspendedRepair());
                     Assert.assertFalse(view.isWindowStateDirty());
                     Assert.assertFalse(view.isInvalid());
-                    if (resumed) {
-                        Assert.assertTrue("a resumed turn must rebuild from the base", view.getO3ReplayScanRows() >= HISTORY_COMMITS);
-                    } else {
-                        Assert.assertEquals(oldGeneration, generation(view));
-                        Assert.assertEquals(oldRows, durableRowCount(view));
-                    }
+                    // A turn that fails, the first or a resumed one, discards the candidate and puts the state the
+                    // view had before the repair back: nothing durable moves, and the next turn repairs again.
+                    Assert.assertEquals(oldGeneration, generation(view));
+                    Assert.assertEquals(oldRows, durableRowCount(view));
+                    Assert.assertEquals(0, repairDescriptorCount());
                     driveRefreshToQuiescence(job);
                     assertSqlCursors(reference, "select * from lv");
                 } finally {
@@ -3302,7 +3305,8 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                         repairDescriptorCount()
                 );
                 Assert.assertFalse("a cancellation is not a refresh failure", instance.isInvalid());
-                Assert.assertEquals(faultsBefore, instance.getRefreshFaultCount());
+                // the fault count takes every turn that threw, a cancelled one too
+                Assert.assertEquals(faultsBefore + 1, instance.getRefreshFaultCount());
                 Assert.assertEquals(generationBefore, generation(instance));
                 Assert.assertEquals(processedBefore, instance.getLastProcessedSeqTxn());
                 Assert.assertEquals(HISTORY_COMMITS, durableRowCount(instance));

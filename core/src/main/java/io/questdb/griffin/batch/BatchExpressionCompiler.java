@@ -25,7 +25,9 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -33,20 +35,24 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionResolver;
-import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.math.LateralLimitFunctionFactory;
 import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
+import io.questdb.griffin.engine.functions.catalogue.CursorDereferenceFunctionFactory;
+import io.questdb.griffin.engine.functions.rnd.RndFunctionFactory;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.log.Log;
+import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -69,14 +75,25 @@ import java.io.Closeable;
  * {@link BatchScalarCompiler#canFail}, a conversion by the conversion table, see {@link #fallible}, and the value of a
  * function as fallible, see {@link #bindInput}. A read of a column or a constant declares no failure: a column whose
  * cell holds an error raises it as the expression reads the batch, see {@link BatchExpression#bind}.
+ * <p>
+ * A plan reads what lowering decides before any execution builds the kernel, see {@link BatchExpression.Facts}: the
+ * compile of a plan, see {@link #planColumn} and {@link #planPredicate}, lowers the expression as a build does, under
+ * the plan data of the node that holds it, which records the facts, and creates none of the functions the kernel reads:
+ * its parts create theirs as they prepare, see {@link BatchKernel.Preparable}, which only a build does. So it evaluates
+ * no more than constants and reads no sub-query. A build follows the facts its node records.
  */
 public final class BatchExpressionCompiler {
+    private static final Log LOG = LogFactory.getLog(BatchExpressionCompiler.class);
     private final CairoConfiguration configuration;
     private final SqlExecutionContext context;
+    // the facts the plan of the node decided for the expression, which a build follows, or null where it decided none
+    private final @Nullable BatchExpression.Facts decided;
     private final BatchExpression expression;
     private final ObjList<BatchOperands.FunctionInput> functionInputs = new ObjList<>();
     private final OutputSchema input;
     private final FunctionInstantiator instantiator;
+    // the compile of a plan, which instantiates no function, see #planColumn
+    private final boolean isPlanning;
     private final boolean mayWait;
     private final @Nullable RecordMetadata metadata;
     private final ObjList<BatchKernel.Preparable> preparations = new ObjList<>();
@@ -95,7 +112,8 @@ public final class BatchExpressionCompiler {
 
     private BatchExpressionCompiler(BoundExpression expression, OutputSchema input, @Nullable RecordMetadata metadata, FunctionInstantiator instantiator,
                                     SqlExecutionContext context, boolean scoped, @Nullable ObjList<MemoizerFunction> saved, boolean ownsSavedArguments,
-                                    boolean mayWait) {
+                                    boolean mayWait, boolean isPlanning) {
+        this.isPlanning = isPlanning;
         this.input = input;
         this.metadata = metadata;
         this.instantiator = instantiator;
@@ -106,6 +124,8 @@ public final class BatchExpressionCompiler {
         this.mayWait = mayWait;
         this.waitingRoot = mayWait && expression instanceof FunctionExpression call ? call : null;
         this.type = expression.getDataType();
+        final ExpressionPlanData planData = isPlanning || scoped ? null : instantiator.getBatchPlanData();
+        this.decided = planData != null ? planData.factsOf(expression) : null;
         this.expression = new BatchExpression(expression.getFunctionFlags(), scoped, saved != null, ownsSavedArguments ? saved : null);
     }
 
@@ -120,6 +140,13 @@ public final class BatchExpressionCompiler {
     static @Nullable BatchExpression compile(BoundExpression expression, OutputSchema input, @Nullable RecordMetadata metadata,
                                              FunctionInstantiator instantiator, SqlExecutionContext context, boolean scoped,
                                              @Nullable ObjList<MemoizerFunction> saved, boolean predicate) throws SqlException {
+        return compile(expression, input, metadata, instantiator, context, scoped, saved, predicate, false);
+    }
+
+    private static @Nullable BatchExpression compile(BoundExpression expression, OutputSchema input, @Nullable RecordMetadata metadata,
+                                                     FunctionInstantiator instantiator, SqlExecutionContext context, boolean scoped,
+                                                     @Nullable ObjList<MemoizerFunction> saved, boolean predicate, boolean isPlanning)
+            throws SqlException {
         final FunctionExpression call = expression instanceof FunctionExpression fn ? fn : null;
         final boolean constant = (expression.getFunctionFlags() & BoundExpression.CONSTANT) != 0;
         if (!predicate && (call == null || constant) || call != null && (call.isAggregate() || call.isWindow() || call.getDataType() == ColumnType.CURSOR)) {
@@ -129,7 +156,7 @@ public final class BatchExpressionCompiler {
         if (mayWait && !scoped && saved == null) {
             return null;
         }
-        return new BatchExpressionCompiler(expression, input, metadata, instantiator, context, scoped, saved, predicate, mayWait)
+        return new BatchExpressionCompiler(expression, input, metadata, instantiator, context, scoped, saved, predicate, mayWait, isPlanning)
                 .compileRoot(expression, call, constant);
     }
 
@@ -140,17 +167,51 @@ public final class BatchExpressionCompiler {
      */
     static BatchExpression compileColumn(BoundExpression expression, OutputSchema input, @Nullable RecordMetadata metadata,
                                          FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
+        return compileColumn(expression, input, metadata, instantiator, context, false);
+    }
+
+    /**
+     * What {@link #compileColumn} decides for {@code expression}, for the plan that holds it, see the class comment.
+     */
+    static BatchExpression.Facts planColumn(BoundExpression expression, OutputSchema input, @Nullable RecordMetadata metadata,
+                                            FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
+        return facts(compileColumn(expression, input, metadata, instantiator, context, true));
+    }
+
+    /**
+     * What {@link #compileResumableColumn} decides for the predicate {@code expression}, for the plan that holds it,
+     * see the class comment.
+     */
+    static BatchExpression.Facts planPredicate(BoundExpression expression, OutputSchema input, RecordMetadata metadata,
+                                               FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
+        return facts(compileResumableColumn(expression, input, metadata, instantiator, context, true));
+    }
+
+    private static BatchExpression compileColumn(BoundExpression expression, OutputSchema input, @Nullable RecordMetadata metadata,
+                                                 FunctionInstantiator instantiator, SqlExecutionContext context, boolean isPlanning) throws SqlException {
         if (expression instanceof ColumnExpression) {
-            return new BatchExpressionCompiler(expression, input, metadata, instantiator, context, false, null, false, false)
+            return new BatchExpressionCompiler(expression, input, metadata, instantiator, context, false, null, false, false, isPlanning)
                     .compileRoot(expression, null, false);
         }
-        final BatchExpression kernel = compile(expression, input, metadata, instantiator, context, false, null, false);
+        final BatchExpression kernel = compile(expression, input, metadata, instantiator, context, false, null, false, isPlanning);
         if (kernel != null) {
             return kernel;
         }
         // a projection evaluates no aggregate, window or cursor, and an expression that waits evaluates in a lazy projection
         assert !(expression instanceof FunctionExpression call) || (call.getFunctionFlags() & BoundExpression.CONSTANT) != 0 : expression;
-        return new BatchExpressionCompiler(expression, input, metadata, instantiator, context, false, null, false, false).compileValue(expression);
+        return new BatchExpressionCompiler(expression, input, metadata, instantiator, context, false, null, false, false, isPlanning)
+                .compileValue(expression);
+    }
+
+    /**
+     * The facts of {@code planned}, an expression the compile of a plan lowered, which it frees.
+     */
+    private static BatchExpression.Facts facts(BatchExpression planned) {
+        try {
+            return planned.facts();
+        } finally {
+            planned.close();
+        }
     }
 
     /** The input of an aggregate converted to the type its kernel reads. */
@@ -174,7 +235,8 @@ public final class BatchExpressionCompiler {
         final boolean liveParameters = runtimeGetter && hasNoInputRow(value);
         final boolean waits = SqlExecutionRequirements.requiresLiveWalProgress(value);
         final ObjList<MemoizerFunction> saved = waits ? new ObjList<>() : null;
-        final BatchExpressionCompiler compiler = new BatchExpressionCompiler(value, input, metadata, instantiator, context, liveParameters, saved, true, waits);
+        final BatchExpressionCompiler compiler = new BatchExpressionCompiler(value, input, metadata, instantiator, context, liveParameters, saved, true, waits,
+                false);
         try {
             final BatchKernel result;
             if ((target == ColumnType.STRING || target == ColumnType.VARCHAR) && ColumnType.isSymbolOrStringOrVarchar(value.getDataType())) {
@@ -199,8 +261,14 @@ public final class BatchExpressionCompiler {
 
     static BatchExpression compileResumableColumn(BoundExpression expression, OutputSchema input, RecordMetadata metadata,
                                             FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
+        return compileResumableColumn(expression, input, metadata, instantiator, context, false);
+    }
+
+    private static BatchExpression compileResumableColumn(BoundExpression expression, OutputSchema input, RecordMetadata metadata,
+                                                          FunctionInstantiator instantiator, SqlExecutionContext context, boolean isPlanning)
+            throws SqlException {
         final ObjList<MemoizerFunction> saved = SqlExecutionRequirements.requiresLiveWalProgress(expression) ? new ObjList<>() : null;
-        final BatchExpression kernel = compile(expression, input, metadata, instantiator, context, false, saved, true);
+        final BatchExpression kernel = compile(expression, input, metadata, instantiator, context, false, saved, true, isPlanning);
         // A row expression is a scalar value.
         assert kernel != null;
         return kernel;
@@ -375,7 +443,8 @@ public final class BatchExpressionCompiler {
                 }
                 throw wrongResult(call);
             }
-            case FUNCTION -> new BatchDecimalInput.CallDecimal(bindInput(arg));
+            case FUNCTION -> arg instanceof CursorExpression cursor && PlanRules.isScalarValue(cursor) ? new BatchScalarValue(cursor, this).decimal()
+                    : new BatchDecimalInput.CallDecimal(bindInput(arg));
         };
     }
 
@@ -527,12 +596,12 @@ public final class BatchExpressionCompiler {
      * generated kernel's, see {@link BatchArithmetic#of}, or an extension's. An operand the expression computes, other
      * than a column, a constant or a function's value, reads through a buffer of its values for the batch, which the
      * kernel reads densely; the expression evaluates it ahead of its consumer only while it can, see
-     * {@link BatchExpression#canPrepareOperands}, so an expression that cannot, as far as the compile has lowered it,
-     * buffers nothing.
+     * {@link BatchExpression#canPrepareOperands}, so an expression that cannot, as its plan decided or, where none did, as
+     * far as the compile has lowered it, buffers nothing.
      */
     FixedWidthKernel bulkOperand(FixedWidthKernel operand, int type) {
         if (operand instanceof BatchOperands.Column || operand instanceof BatchOperands.FunctionInput || operand instanceof BatchOperands.BufferedOperand
-                || operand.isConstant() || !canReadAhead()
+                || operand.isConstant() || !(decided != null ? decided.canReadAhead() : canReadAhead())
                 || (expression.flags & (BoundExpression.STABLE_WITHIN_EXECUTION | BoundExpression.RANDOM)) != BoundExpression.STABLE_WITHIN_EXECUTION) {
             return operand;
         }
@@ -544,10 +613,17 @@ public final class BatchExpressionCompiler {
      * compile; the value can fail, as the getter of any function can.
      */
     BatchOperands.FunctionInput bindInput(BoundExpression expression) {
-        final BatchOperands.FunctionInput input = add(new BatchOperands.FunctionInput(this.expression, expression, isRowIndependent(expression)));
-        functionInputs.add(input);
         canFail = true;
-        return input;
+        return addInput(expression);
+    }
+
+    /**
+     * The reader of the cursor of the sub-query of {@code operand}, whichever value the operand reads of it, which the
+     * scalar cursor that opens it reads, see {@link BatchScalarCursor}.
+     */
+    BatchOperands.FunctionInput bindSubquery(BoundExpression operand) {
+        return addInput(operand instanceof CursorExpression cursor && cursor.getDataType() != ColumnType.CURSOR
+                ? new CursorExpression().of(cursor.getSubquery(), cursor.getPosition()) : operand);
     }
 
     /**
@@ -629,7 +705,8 @@ public final class BatchExpressionCompiler {
     }
 
     /**
-     * The kernel of {@code call}, compiled by the {@link BatchKernelFactory} its overload implements.
+     * The kernel of {@code call}, compiled by the {@link BatchKernelFactory} its overload implements. An exception
+     * the factory throws by mistake fails the compile at the call, as one that creates a function does.
      */
     BatchKernel extension(FunctionExpression call, OutputSchema input, BatchKernelFactory<?> extension) throws SqlException {
         final Operands operands = operands(call);
@@ -638,6 +715,14 @@ public final class BatchExpressionCompiler {
         final BatchKernel kernel;
         try {
             kernel = extension.compileValue(this, input, call.getPosition(), operands.list(), operands.isNegated());
+        } catch (SqlException | ImplicitCastException e) {
+            throw e;
+        } catch (Throwable e) {
+            if (e instanceof CairoException ce && FunctionResolver.isPassthroughFactoryError(ce)) {
+                throw ce;
+            }
+            LOG.error().$("exception in function factory: ").$(e).$();
+            throw SqlException.factoryFailure(call.getPosition(), e);
         } finally {
             extensionCall = outer;
         }
@@ -648,6 +733,11 @@ public final class BatchExpressionCompiler {
             register(kernel);
         }
         return kernel;
+    }
+
+    /** Declares that a row of the expression can fail. */
+    void declareFallible() {
+        canFail = true;
     }
 
     /**
@@ -661,14 +751,18 @@ public final class BatchExpressionCompiler {
 
     /**
      * Reads an INT field of a RECORD: of a column, from the batch; of any other record, a scoped column's or the call
-     * of an extension, from the record its function returns, as the dereference's function reads it.
+     * of an extension, from the record its function returns, as the dereference's function reads it. A field the record
+     * does not have fails the compile, or, where only the function knows the record's fields, its build.
      */
-    FixedWidthKernel field(FunctionExpression call, OutputSchema input) {
+    FixedWidthKernel field(FunctionExpression call, OutputSchema input) throws SqlException {
         final BoundExpression record = call.argumentAt(0);
         final String name = constantArgument(call, 1).getStrValue();
+        final int position = call.getArgumentPosition(1);
         if (source(record) == OperandSource.COLUMN) {
             final int column = column(record, input);
-            return add(BatchOperands.Column.field(column, input.getMetadata(column).getColumnIndexQuiet(name)));
+            final OutputSchema fields = input.getMetadata(column);
+            final int index = CursorDereferenceFunctionFactory.checkField(fields.getColumnIndexQuiet(name), fields::getColumnType, name, position);
+            return add(BatchOperands.Column.field(column, index));
         }
         final BatchOperands.FunctionInput records = bindInput(record);
         final class Field implements FixedWidthKernel, BatchKernel.Preparable {
@@ -680,15 +774,12 @@ public final class BatchExpressionCompiler {
             }
 
             @Override
-            public void prepare(BatchExpressionCompiler compiler) {
-                index = records.function.getMetadata().getColumnIndexQuiet(name);
+            public void prepare(BatchExpressionCompiler compiler) throws SqlException {
+                final RecordMetadata fields = records.function.getMetadata();
+                index = CursorDereferenceFunctionFactory.checkField(fields.getColumnIndexQuiet(name), fields::getColumnType, name, position);
             }
         }
         return add(new Field());
-    }
-
-    Function generator(FunctionExpression call, OutputSchema input) throws SqlException {
-        return add(prepareConstant(call, input));
     }
 
     /** The context of the compile, for a kernel that compiles a value the context fixes. */
@@ -865,8 +956,18 @@ public final class BatchExpressionCompiler {
         });
     }
 
+    /**
+     * The function of {@code expression}, which reads no record. The compile of a plan evaluates constants alone: a part
+     * creates any other function as it prepares.
+     */
     Function prepareConstant(BoundExpression expression, OutputSchema input) throws SqlException {
+        assert !isPlanning || (expression.getFunctionFlags() & BoundExpression.CONSTANT) != 0 : expression;
         return instantiator.instantiateBatchExpression(expression, input, null, context, null);
+    }
+
+    /** The generator of {@code call}, a call of a random function, which its kernel draws from. */
+    <T extends RndFunctionFactory.Generator> BatchRandomSource<T> random(FunctionExpression call) {
+        return add(new BatchRandomSource<>(call));
     }
 
     /**
@@ -881,8 +982,9 @@ public final class BatchExpressionCompiler {
         return waitingRoot != null && expression != waitingRoot && expression instanceof FunctionExpression;
     }
 
-    BatchScalarCursor.Shared shareScalar(FunctionExpression call, BatchScalarCursor cursor) {
-        return BatchExpression.shareScalar(instantiator, call, cursor);
+    /** The read of the sub-query of {@code operand} that {@code cursor} shares with the other drivers of the stage, or null. */
+    @Nullable BatchScalarCursor.Shared shareScalar(BoundExpression operand, BatchScalarCursor cursor) {
+        return BatchExpression.shareScalar(instantiator, operand, cursor);
     }
 
     /**
@@ -902,9 +1004,14 @@ public final class BatchExpressionCompiler {
         return operand instanceof FunctionExpression call && !saves(call) ? OperandSource.KERNEL : OperandSource.FUNCTION;
     }
 
-    FixedWidthKernel symbolPattern(FunctionExpression call, TextOperands.SymbolColumn symbol, OutputSchema input) throws SqlException {
-        final Function match = BatchSymbolPattern.prepare(call, input, null, instantiator, configuration, context);
-        return add(new BatchSymbolPattern(match, symbol, column(call.argumentAt(0), input)));
+    FixedWidthKernel symbolPattern(FunctionExpression call, TextOperands.SymbolColumn symbol, OutputSchema input) {
+        return add(new BatchSymbolPattern(call, symbol, column(call.argumentAt(0), input)));
+    }
+
+    private BatchOperands.FunctionInput addInput(BoundExpression expression) {
+        final BatchOperands.FunctionInput input = add(new BatchOperands.FunctionInput(this.expression, expression, isRowIndependent(expression)));
+        functionInputs.add(input);
+        return input;
     }
 
     private <T> T add(T part) {
@@ -994,13 +1101,17 @@ public final class BatchExpressionCompiler {
             assert call != null : "a function's value reads through the reader of its value class";
             throw wrongResult(call);
         }
-        for (int i = 0, n = functionInputs.size(); i < n; i++) {
-            instantiate(functionInputs.getQuick(i));
-        }
-        for (int i = 0, n = preparations.size(); i < n; i++) {
-            preparations.getQuick(i).prepare(this);
+        // the compile of a plan creates no function, and the parts prepare from the functions
+        if (!isPlanning) {
+            for (int i = 0, n = functionInputs.size(); i < n; i++) {
+                instantiate(functionInputs.getQuick(i));
+            }
+            for (int i = 0, n = preparations.size(); i < n; i++) {
+                preparations.getQuick(i).prepare(this);
+            }
         }
         expression.complete(fixed, text, wide, canReadAhead(), observesInput);
+        assert decided == null || decided.equals(expression.facts()) : "a build lowered an expression to other facts than its plan";
         return expression;
     }
 
@@ -1088,7 +1199,8 @@ public final class BatchExpressionCompiler {
             case COLUMN -> add(new BatchOperands.Column(column(arg, input), type));
             case ROW_INDEPENDENT -> arg instanceof ConstantExpression constant ? new BatchOperands.Constant(constant.getLongValue())
                     : independent(arg, new BatchOperands.Parameter(type));
-            default -> bindInput(arg);
+            default -> arg instanceof CursorExpression cursor && PlanRules.isScalarValue(cursor) ? new BatchScalarValue(cursor, this).fixedBits()
+                    : bindInput(arg);
         };
     }
 

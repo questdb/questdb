@@ -485,6 +485,29 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJoinOrderHintReturnsCapacity() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE c (k INT, j INT)");
+            // the graph keeps one value per input the join_order hint names; an INNER chain states no other edge
+            final int inputCount = JoinGraph.MAX_RETAINED_CAPACITY + 8;
+            final StringSink sql = new StringSink();
+            sql.put("SELECT /*+ join_order(");
+            for (int i = inputCount - 1; i >= 0; i--) {
+                sql.put('t').put(i).put(i > 0 ? " " : ") */ t0.k FROM c t0");
+            }
+            for (int i = 1; i < inputCount; i++) {
+                sql.put(" JOIN c t").put(i).put(" ON t").put(i).put(".k = t").put(i - 1).put(".k");
+            }
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                compileAndClose(compiler, sql);
+                Assert.assertTrue(compiler.getJoinGraphCapacity() > JoinGraph.MAX_RETAINED_CAPACITY);
+                compiler.clear();
+                Assert.assertTrue(compiler.getJoinGraphCapacity() <= JoinGraph.MAX_RETAINED_CAPACITY);
+            }
+        });
+    }
+
+    @Test
     public void testLongChainsReturnDepthLimitCapacity() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 24);
@@ -627,9 +650,11 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     @Test
     public void testNestedRootsKeepBindingFramesForWindowOfStatements() throws Exception {
         assertMemoryLeak(() -> {
+            // HAVING binds its sub-query while it binds itself, so each level holds a frame while the levels in it bind; a
+            // block binds the sub-queries of WHERE ahead of WHERE, one frame at a time
             String sql = "SELECT x FROM long_sequence(1)";
             for (int i = 0; i < MIN_RETAINED_BINDING_FRAMES + 4; i++) {
-                sql = "SELECT x FROM long_sequence(1) WHERE x = (" + sql + ")";
+                sql = "SELECT x FROM long_sequence(1) GROUP BY x HAVING x = (" + sql + ")";
             }
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 compileAndClose(compiler, sql);
@@ -647,6 +672,7 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
                 assertQuery(sql)
                         .withCompiler(compiler)
                         .noLeakCheck()
+                        .noRandomAccess()
                         .returns("""
                                 x
                                 1

@@ -74,19 +74,6 @@ final class BatchSetPlanner {
         this.state = generator.state;
     }
 
-    /**
-     * Describes a branch of a set operation, or the branches of a merge that the set operation's merge took over.
-     */
-    private static void addSetBranch(ExplainNode operation, ExplainNode branch, boolean isMergedInto) {
-        if (isMergedInto) {
-            for (int i = 0, n = branch.getChildCount(); i < n; i++) {
-                operation.child(branch.getChild(i));
-            }
-        } else {
-            operation.child(branch);
-        }
-    }
-
     private static boolean canUseNativeSetKeys(SetOperationPlan set, AggregatePlan aggregate) {
         if (!set.isCastRequired()) {
             return true;
@@ -208,20 +195,19 @@ final class BatchSetPlanner {
     /**
      * The branch with its columns cast to the types of {@code metadata}. The branch stays the caller's on failure.
      */
-    private PipelineDescriptor cast(PipelineDescriptor branch, RecordMetadata branchMetadata, RecordMetadata metadata, int position) throws SqlException {
+    private PipelineDescriptor cast(PipelineDescriptor branch, RecordMetadata branchMetadata, RecordMetadata metadata, int position, ExplainNode node)
+            throws SqlException {
         final ObjList<OperatorDescriptor<?>> stages = new ObjList<>(1);
         stages.add(castProjection(branchMetadata, metadata, position, branch.hasDeferredProjection()));
+        stages.getQuick(0).show(node);
         return PipelineDescriptor.of(branch, stages);
     }
 
     /**
-     * The projection that casts rows of {@code base} to the column types of {@code metadata}, which the scope keeps the
-     * first execution's projection of.
+     * The projection that casts rows of {@code base} to the column types of {@code metadata}.
      */
     private CastDescriptor castProjection(RecordMetadata base, RecordMetadata metadata, int position, boolean isDeferred) throws SqlException {
-        final CastDescriptor projection = CastDescriptor.of(base, metadata, position, isDeferred, generator.functionInstantiator, state.context());
-        projection.describe(state.scope());
-        return projection;
+        return CastDescriptor.of(base, metadata, position, isDeferred, state.scope());
     }
 
     /**
@@ -267,26 +253,22 @@ final class BatchSetPlanner {
                 parallelAggregate = candidate;
             }
         }
-        final ObjList<ExplainNode> explained = new ObjList<>();
         final ObjList<OperatorDescriptor<?>> operators = new ObjList<>();
         PipelineDescriptor left = null;
         PipelineDescriptor right = null;
         SourceDescriptor<?> source = null;
         RecordMetadata metadata;
-        ExplainNode node;
         try {
             final boolean deferProjects = kind == SetOperationKind.UNION_ALL && !operation.isMerged()
                     && operation.getRightBranchSort() == null && (!operation.isSymbolRestorationRequired() || operation.getSymbolColumns().size() == 0)
                     && (deferOutput || state.chain.size() > base && (state.chain.getLast() instanceof ProjectPlan || state.chain.getLast() instanceof FilterPlan));
-            final boolean result = operation == generator.deferredResultStage;
+            final boolean result = operation == generator.state.deferredResultStage;
             final Subplan leftPlan = direct == null ? unionBranch(operation.getLeft(), deferProjects, result)
                     : generator.subplan(operation.getLeft(), new SetScan(direct, false));
             left = leftPlan.pipeline();
             final Subplan rightPlan = direct == null ? unionBranch(operation.getRight(), deferProjects, result)
                     : generator.subplan(operation.getRight(), new SetScan(direct, !kind.isUnion()));
             right = rightPlan.pipeline();
-            ExplainNode leftNode = leftPlan.node();
-            ExplainNode rightNode = rightPlan.node();
             final int orderIndex = operation.getOutput().getColumnIndexById(operation.getRequestedOrderColumnId());
             final boolean isDescending = operation.getRequestedOrderDirection() == SortDirection.DESCENDING;
             if (operation.getRightBranchSort() != null) {
@@ -295,8 +277,8 @@ final class BatchSetPlanner {
                 final ObjList<OperatorDescriptor<?>> sort = new ObjList<>(1);
                 sort.add(new SortDescriptor(generator.configuration, rightPlan.metadata(), keys));
                 right = PipelineDescriptor.of(right, sort);
-                rightNode = new ExplainNode("Sort").detail("keys", generator.explainer.orderText(operation.getRight().getOutput(), orderIndex, isDescending, true))
-                        .output(operation.getRight().getOutput()).child(rightNode);
+                sort.getQuick(0).show(new ExplainNode("Sort").detail("keys", generator.explainer.orderText(operation.getRight().getOutput(), orderIndex, isDescending, true))
+                        .output(operation.getRight().getOutput()));
             }
             final GenericRecordMetadata common;
             if (operation.isCastRequired()) {
@@ -305,21 +287,20 @@ final class BatchSetPlanner {
                     common.add(new TableColumnMetadata(Chars.toString(operation.getOutput().getColumnName(i)), operation.getCastTypes().getQuick(i)));
                 }
                 if (direct == null && isCast(leftPlan.metadata(), common)) {
-                    left = cast(left, leftPlan.metadata(), common, operation.getPosition());
-                    leftNode = generator.explainer.explainCast(operation.getLeft().getOutput(), leftPlan.metadata(), common).child(leftNode);
+                    left = cast(left, leftPlan.metadata(), common, operation.getPosition(),
+                            generator.explainer.explainCast(operation.getLeft().getOutput(), leftPlan.metadata(), common));
                 }
                 if (direct == null && isCast(rightPlan.metadata(), common)) {
-                    right = cast(right, rightPlan.metadata(), common, operation.getRightPosition());
-                    rightNode = generator.explainer.explainCast(operation.getRight().getOutput(), rightPlan.metadata(), common).child(rightNode);
+                    right = cast(right, rightPlan.metadata(), common, operation.getRightPosition(),
+                            generator.explainer.explainCast(operation.getRight().getOutput(), rightPlan.metadata(), common));
                 }
             } else {
                 common = GenericRecordMetadata.copyOfNew(leftPlan.metadata());
             }
             common.setTimestampIndex(PhysicalProperties.timestampIndex(operation));
             metadata = common;
-            node = new ExplainNode(setOperationName(operation)).output(metadata);
-            boolean isLeftMerge = false;
-            boolean isRightMerge = false;
+            // the label of the operation, which the descriptor that combines the branches shows over them
+            final ExplainNode node = new ExplainNode(setOperationName(operation)).output(metadata);
             if (parallelAggregate != null) {
                 final Handle<ObjList<BatchPartialAggregate>> partials = direct != null ? direct.partials : new Handle<>("partial aggregates");
                 // the lanes of the branches' scans, or of the fan-out over the operation
@@ -327,29 +308,30 @@ final class BatchSetPlanner {
                 final PipelineDescriptor first = left;
                 final PipelineDescriptor second = right;
                 left = right = null;
-                source = partialAggregateInput(kind, metadata, direct, parallelAggregate, partials, first, second);
+                source = partialAggregateInput(kind, metadata, direct, parallelAggregate, partials, first, second, node);
                 if (kind != SetOperationKind.UNION_ALL) {
                     node.workers(drivers).note("workers share hash partitions");
                 }
                 // the branches pass first occurrences on through the concatenation where the groups' layout is read
-                metadata = parallelAggregate.finish(generator.aggregates, metadata, operators, explained, partials,
+                metadata = parallelAggregate.finish(generator.aggregates, metadata, operators, partials,
                         laneCount, kind == SetOperationKind.UNION_ALL && generator.deliveries.of(parallelAggregate.plan().getChild()).mode() == BatchDelivery.Mode.ORDERED);
             } else {
                 switch (kind) {
                     case UNION_ALL -> {
                         if (operation.isMerged()) {
-                            isLeftMerge = MergeDescriptor.isMergeOf(left, orderIndex, !isDescending);
-                            isRightMerge = MergeDescriptor.isMergeOf(right, orderIndex, !isDescending);
                             source = MergeDescriptor.of(metadata, left, right, orderIndex, !isDescending);
+                            source.show(node);
                             node.detail("order", generator.explainer.orderText(operation.getOutput(), orderIndex, isDescending, false));
                         } else {
                             source = ConcatDescriptor.of(left, right);
+                            source.show(node);
                         }
                         left = right = null;
                     }
                     case UNION -> {
                         final BatchSetFilter.Layout layout = BatchSetFilter.layout(generator.mapConfiguration, generator.asm, metadata, kind);
                         source = ConcatDescriptor.of(left, right);
+                        source.show(node);
                         left = right = null;
                         operators.add(new SetFilterDescriptor(layout, metadata.getColumnCount(), kind, null));
                     }
@@ -359,15 +341,14 @@ final class BatchSetPlanner {
                         left = null;
                         operators.add(new SetFilterDescriptor(layout, metadata.getColumnCount(), kind, right));
                         right = null;
+                        operators.getLast().show(node);
                     }
                 }
             }
-            addSetBranch(node, leftNode, isLeftMerge);
-            addSetBranch(node, rightNode, isRightMerge);
             if (parallelAggregate == null && kind.isUnion() && operation.isSymbolRestorationRequired() && operation.getSymbolColumns().size() > 0) {
                 final GenericRecordMetadata restored = new GenericRecordMetadata();
                 operators.add(restoreSymbols(operation.getSymbolColumns(), metadata, restored));
-                node = generator.explainer.explainCast(operation.getOutput(), metadata, restored).child(node);
+                operators.getLast().show(generator.explainer.explainCast(operation.getOutput(), metadata, restored));
                 metadata = restored;
             }
         } catch (Throwable th) {
@@ -379,8 +360,8 @@ final class BatchSetPlanner {
         }
         final boolean distributeGroups = kind == SetOperationKind.UNION_ALL && parallelAggregate == null && drivers > 1
                 && base < state.chain.size() && Fusion.choose(state.chain.getLast(), FusionInput.ORDERED_ROWS) != null;
-        return generator.pipeline(source, metadata, node, base, state.chain.size() - (parallelAggregate == null ? 1 : 2), null, null,
-                operators, explained, distributeGroups);
+        return generator.pipeline(source, metadata, base, state.chain.size() - (parallelAggregate == null ? 1 : 2), null, null,
+                operators, distributeGroups);
     }
 
     /**
@@ -399,16 +380,10 @@ final class BatchSetPlanner {
             if (aggregate != null) {
                 aggregate.addPartial(generator.aggregates, metadata, stages, partials, false, false);
             }
-            segment = new FanOutSegmentDescriptor(generator.configuration, source, metadata, null, stages, metadata, BatchDelivery.LOCAL_SINKS, true);
+            segment = new FanOutSegmentDescriptor(generator.configuration, source, metadata, null, stages, metadata, BatchDelivery.LOCAL_SINKS, true, 0);
         } catch (Throwable th) {
             Misc.freeObjList(stages, th);
             Misc.free(source, th);
-            throw th;
-        }
-        try {
-            segment.describe(state.scope());
-        } catch (Throwable th) {
-            Misc.free(segment, th);
             throw th;
         }
         return segment;
@@ -422,10 +397,12 @@ final class BatchSetPlanner {
      * on failure.
      */
     private SourceDescriptor<?> partialAggregateInput(SetOperationKind kind, RecordMetadata metadata, @Nullable SetAggregate direct, Fusion aggregate,
-                                                      Handle<ObjList<BatchPartialAggregate>> partials, PipelineDescriptor first, PipelineDescriptor second)
-            throws SqlException {
+                                                      Handle<ObjList<BatchPartialAggregate>> partials, PipelineDescriptor first, PipelineDescriptor second,
+                                                      ExplainNode node) throws SqlException {
         if (direct != null) {
-            return kind.isUnion() ? ConcatDescriptor.of(first, second) : new ProbeInputDescriptor(first, second, direct.probe);
+            final SourceDescriptor<?> input = kind.isUnion() ? ConcatDescriptor.of(first, second) : new ProbeInputDescriptor(first, second, direct.probe);
+            input.show(node);
+            return input;
         }
         final BatchSetDirectory.Descriptor directory;
         try {
@@ -449,6 +426,7 @@ final class BatchSetPlanner {
             }
             input = new ProbeInputDescriptor(first, PipelineDescriptor.of(build, new ObjList<>()), null);
         }
+        input.show(node);
         return setSegment(input, metadata, directory, aggregate, partials);
     }
 

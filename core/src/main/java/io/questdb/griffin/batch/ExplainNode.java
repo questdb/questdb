@@ -62,6 +62,24 @@ public final class ExplainNode implements Plannable {
     }
 
     /**
+     * The node without its inputs: the operation, its facts and the sub-queries it reads.
+     */
+    ExplainNode copyLabel() {
+        final ExplainNode copy = new ExplainNode(operation);
+        copy.table = table;
+        copy.note = note;
+        copy.output = output;
+        copy.workers = workers;
+        copy.hasPredicate = hasPredicate;
+        copy.adaptiveIndex = adaptiveIndex;
+        copy.sampledExecution = sampledExecution;
+        copy.detailNames.addAll(detailNames);
+        copy.detailValues.addAll(detailValues);
+        copy.subqueries.addAll(subqueries);
+        return copy;
+    }
+
+    /**
      * Shows how the operation runs, as {@code choice} decided it: its workers, and the choice's note, if any.
      */
     ExplainNode choice(StageChoice choice) {
@@ -92,17 +110,6 @@ public final class ExplainNode implements Plannable {
     ExplainNode sampledBy(Handle<BatchExecution> execution) {
         sampledExecution = execution;
         return this;
-    }
-
-    /**
-     * Removes the detail {@code name}, which a later decision of the plan's description no longer holds.
-     */
-    void removeDetail(String name) {
-        final int index = detailNames.indexOf(name);
-        if (index > -1) {
-            detailNames.remove(index);
-            detailValues.remove(index);
-        }
     }
 
     /**

@@ -27,6 +27,7 @@ package io.questdb.griffin.optimiser;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.cairo.sql.TableRowCountProbe;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -991,8 +992,8 @@ final class JoinOperatorPlanning implements Mutable {
     /**
      * Records the symbol key of the window join step, see {@link WindowJoinStep#getMasterSymbolKeyColumnId}, the first
      * conjunct of its filter that equates a master SYMBOL column with a slave one, see {@link #windowJoinSymbolEquality},
-     * when its window bounds are constant, and the filter it evaluates besides, dropping constant-true conjuncts, see
-     * {@link WindowJoinStep#getResidualFilter}.
+     * when its window bounds are constant or the batch engine runs it, which keys the windows of any bounds, and the
+     * filter it evaluates besides, dropping constant-true conjuncts, see {@link WindowJoinStep#getResidualFilter}.
      */
     private void planWindowJoinSymbolKey(WindowJoinPlan windowJoin, WindowJoinStep step) throws SqlException {
         final BoundExpression filter = step.getFilter();
@@ -1000,7 +1001,8 @@ final class JoinOperatorPlanning implements Mutable {
             step.setSymbolKey(-1, -1, null);
             return;
         }
-        final FunctionExpression equality = !step.isDynamic() ? windowJoinSymbolEquality(windowJoin, step, filter) : null;
+        final FunctionExpression equality = !step.isDynamic() || context.getExecutionContext().getQueryEngine() == QueryEngine.BATCH
+                ? windowJoinSymbolEquality(windowJoin, step, filter) : null;
         final int masterColumnId;
         final int slaveColumnId;
         if (equality == null) {

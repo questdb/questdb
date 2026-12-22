@@ -61,17 +61,36 @@ abstract class TableScanDescriptor extends Described<MorselScan> {
     abstract MorselScan buildScan(ExecutionScope scope) throws SqlException;
 
     /**
+     * What EXPLAIN shows of the scan: its label, see {@link #show}, with how the drivers of the segment that reads the
+     * scan read it, see {@link ReadPathPolicy.ReadPath#explain}.
+     */
+    final ExplainNode explain() {
+        final ExplainNode node = explainOver(null, null);
+        readPath.explain(node);
+        return node;
+    }
+
+    /**
      * Makes the scans the descriptor builds split each partition into frames as for one driver, whatever the drivers
      * of an execution, so that their morsels do not depend on the drivers: a consumer that combines a state per morsel
      * in the scan order then gives the same result for every number of drivers, see {@link BatchPartialAggregate}. The
      * frames of a table function come from its provider. The plan fixes them before it builds any scan.
      */
     final void fixFrames() {
-        assert !isDescribed() : "a scan built before the plan fixed its frames";
+        checkDescribing();
         isFrameSplitFixed = true;
     }
 
     abstract RecordMetadata getMetadata();
+
+    /**
+     * The scan of the execution of {@code scope}, which the caller owns, for a consumer that reads its frames, whose read
+     * path keeps it on them, see {@link ReadPathPolicy.Reason#JOIN_FRAMES}.
+     */
+    final TableScan instantiateFrames(ExecutionScope scope) throws SqlException {
+        assert !readPath.isExplicit() : "a consumer reads the frames of a scan of explicit reads";
+        return instantiate(scope).getFrameScan();
+    }
 
     /**
      * How the scans the descriptor builds read the table, which the stages over them and the consumer of the plan

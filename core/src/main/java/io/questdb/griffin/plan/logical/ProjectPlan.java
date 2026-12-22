@@ -34,6 +34,8 @@ public final class ProjectPlan extends UnaryPlan {
     private final ObjList<BoundExpression> expressions = new ObjList<>();
     private final SortKeys requestedOrder = new SortKeys();
     private final IntList updateTargetTypes = new IntList();
+    // per expression the most digits of its value and whether it can fail, empty until derived, see setValueFacts()
+    private final IntList valueFacts = new IntList();
     private int distinctColumnCount = -1;
     private int distinctWindowColumnCount = -1;
     private boolean hasTimestampDeclaration;
@@ -47,12 +49,21 @@ public final class ProjectPlan extends UnaryPlan {
         expressions.clear();
         requestedOrder.clear();
         updateTargetTypes.clear();
+        valueFacts.clear();
         distinctColumnCount = -1;
         distinctWindowColumnCount = -1;
         hasTimestampDeclaration = false;
         isImplied = false;
         isInputTimestampKept = false;
         requestedOrderColumnId = -1;
+    }
+
+    /**
+     * Whether evaluating the expression at {@code index} can fail, see {@link #setValueFacts}.
+     */
+    public boolean canValueFail(int index) {
+        assert hasValueFacts();
+        return valueFacts.getQuick(2 * index + 1) != 0;
     }
 
     /**
@@ -107,12 +118,27 @@ public final class ProjectPlan extends UnaryPlan {
         return updateTargetTypes;
     }
 
+    /**
+     * The most digits of a value of the expression at {@code index}, or -1, see {@link #setValueFacts}.
+     */
+    public int getValueDigits(int index) {
+        assert hasValueFacts();
+        return valueFacts.getQuick(2 * index);
+    }
+
     public boolean hasTimestampDeclaration() {
         return hasTimestampDeclaration;
     }
 
     public boolean hasUpdateConversions() {
         return updateTargetTypes.size() > 0;
+    }
+
+    /**
+     * Whether the batch planner derived the facts of every expression, see {@link #setValueFacts}.
+     */
+    public boolean hasValueFacts() {
+        return valueFacts.size() == 2 * expressions.size();
     }
 
     /**
@@ -155,6 +181,17 @@ public final class ProjectPlan extends UnaryPlan {
         this.requestedOrderColumnId = requestedOrderColumnId;
     }
 
+    /**
+     * Records what the batch planner derives of the values of the expression at {@code index}, in the order of the
+     * expressions, once the optimiser has fixed them: the most {@code digits} of a decimal or an integer value, -1 when
+     * nothing tells any, and whether evaluating the expression {@code canFail}.
+     */
+    public void setValueFacts(int index, int digits, boolean canFail) {
+        assert valueFacts.size() == 2 * index;
+        valueFacts.add(digits);
+        valueFacts.add(canFail ? 1 : 0);
+    }
+
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
@@ -167,6 +204,7 @@ public final class ProjectPlan extends UnaryPlan {
         visitor.fact("isImplied", isImplied);
         visitor.fact("isInputTimestampKept", isInputTimestampKept);
         visitor.columnId("requestedOrderColumnId", requestedOrderColumnId);
+        visitor.facts("valueFacts", valueFacts);
     }
 
     @Override

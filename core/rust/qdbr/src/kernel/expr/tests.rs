@@ -1,0 +1,957 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+//! Tests of the program format, the evaluator and the operations. Java's
+//! differential tests compare every operation against the scalar function
+//! it ports; these tests pin the engine's own mechanics: the tree checks,
+//! the conversions the registry inserts, the narrowing of selections, the
+//! error records and the input layouts.
+
+use crate::allocator::{QdbAllocator, TestAllocatorState};
+use crate::kernel::expr::errors::{CellError, ErrorKind};
+use crate::kernel::expr::input::{layout, ColumnDesc};
+use crate::kernel::expr::output::OutputDesc;
+use crate::kernel::expr::program::{flags, Program};
+use crate::kernel::expr::state::State;
+use crate::kernel::expr::types::SqlType;
+use crate::kernel::simd::Tier;
+use std::sync::Arc;
+
+/// Writes the wire format of a program, as Java's lowering does.
+/// An instruction as Java writes it: name, flags, type, arguments and
+/// immediates.
+type RawInstr = (u16, u16, i32, Vec<u16>, Vec<i64>);
+
+#[derive(Default)]
+struct Writer {
+    names: Vec<String>,
+    instrs: Vec<RawInstr>,
+    types: Vec<SqlType>,
+    roots: Vec<u16>,
+    pool: Vec<u8>,
+}
+
+impl Writer {
+    fn name(&mut self, name: &str) -> u16 {
+        match self.names.iter().position(|n| n == name) {
+            Some(at) => at as u16,
+            None => {
+                self.names.push(name.to_string());
+                (self.names.len() - 1) as u16
+            }
+        }
+    }
+
+    fn instr(&mut self, name: &str, flags: u16, ty: SqlType, args: &[u16], imms: &[i64]) -> u16 {
+        let name = self.name(name);
+        self.instrs
+            .push((name, flags, ty.code(), args.to_vec(), imms.to_vec()));
+        self.types.push(ty);
+        (self.instrs.len() - 1) as u16
+    }
+
+    fn column(&mut self, index: u32, ty: SqlType) -> u16 {
+        self.instr("COLUMN", 0, ty, &[], &[index as i64])
+    }
+
+    fn constant(&mut self, ty: SqlType, bytes: &[u8]) -> u16 {
+        let offset = self.pool.len();
+        self.pool.extend_from_slice(bytes);
+        self.instr(
+            "CONSTANT",
+            flags::CONSTANT,
+            ty,
+            &[],
+            &[offset as i64, bytes.len() as i64],
+        )
+    }
+
+    fn int(&mut self, value: i32) -> u16 {
+        self.constant(SqlType::INT, &value.to_le_bytes())
+    }
+
+    fn long(&mut self, value: i64) -> u16 {
+        self.constant(SqlType::LONG, &value.to_le_bytes())
+    }
+
+    fn bind(&mut self, slot: u32, ty: SqlType) -> u16 {
+        self.instr("BIND", flags::RUNTIME_CONSTANT, ty, &[], &[slot as i64])
+    }
+
+    /// A call, which declares the types of its arguments as its first
+    /// immediates.
+    fn call(&mut self, name: &str, ty: SqlType, args: &[u16]) -> u16 {
+        self.call_flags(name, 0, ty, args)
+    }
+
+    fn call_flags(&mut self, name: &str, flags: u16, ty: SqlType, args: &[u16]) -> u16 {
+        let declared: Vec<i64> = args
+            .iter()
+            .map(|&a| self.types[a as usize].code() as i64)
+            .collect();
+        self.instr(name, flags, ty, args, &declared)
+    }
+
+    fn root(&mut self, instr: u16) {
+        self.roots.push(instr);
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&u32::from_le_bytes(*b"QXP1").to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&(self.names.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(self.instrs.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(self.roots.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(self.pool.len() as u32).to_le_bytes());
+        for name in &self.names {
+            out.push(name.len() as u8);
+            out.extend_from_slice(name.as_bytes());
+        }
+        for (name, flags, ty, args, imms) in &self.instrs {
+            out.extend_from_slice(&name.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&(args.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(imms.len() as u16).to_le_bytes());
+            for arg in args {
+                out.extend_from_slice(&arg.to_le_bytes());
+            }
+            for imm in imms {
+                out.extend_from_slice(&imm.to_le_bytes());
+            }
+        }
+        for root in &self.roots {
+            out.extend_from_slice(&root.to_le_bytes());
+        }
+        out.extend_from_slice(&self.pool);
+        out
+    }
+}
+
+/// A fixed-width column over `values`, read row for row.
+fn fixed<T: Copy>(ty: SqlType, values: &[T]) -> ColumnDesc {
+    ColumnDesc {
+        layout: layout::FIXED,
+        ty: ty.code(),
+        data: values.as_ptr() as u64,
+        data_size: std::mem::size_of_val(values) as u64,
+        aux: 0,
+        aux_size: 0,
+        index: 0,
+        identity_start: 0,
+        identity_step: 1,
+        errors: 0,
+        error_count: 0,
+        symbols: 0,
+    }
+}
+
+fn parse(writer: &Writer, tas: &TestAllocatorState) -> Result<Program, String> {
+    Program::parse(&writer.bytes(), tas.allocator()).map_err(|e| e.message().to_string())
+}
+
+fn parse_error(writer: &Writer, tas: &TestAllocatorState) -> String {
+    match parse(writer, tas) {
+        Ok(_) => panic!("the program parsed"),
+        Err(message) => message,
+    }
+}
+
+fn shared(program: Program, tas: &TestAllocatorState) -> Arc<Program, QdbAllocator> {
+    Arc::try_new_in(program, tas.allocator()).unwrap()
+}
+
+fn state(writer: &Writer, tas: &TestAllocatorState) -> State {
+    let program = parse(writer, tas).unwrap_or_else(|e| panic!("{e}"));
+    State::new(shared(program, tas), Tier::detect(), tas.allocator()).unwrap()
+}
+
+/// The values of a FIXED output of `rows` rows: one value per row, or one
+/// value every row shares.
+fn values<T: Copy>(output: &OutputDesc, rows: usize) -> Vec<T> {
+    assert_eq!(output.layout, layout::FIXED);
+    let held = output.rows as usize;
+    assert!(
+        held == rows || held == 1,
+        "an output of {held} rows in a batch of {rows}"
+    );
+    assert_eq!(output.data_size as usize, held * std::mem::size_of::<T>());
+    // SAFETY: the output holds `held` values of T until the next evaluation.
+    let values = unsafe { std::slice::from_raw_parts(output.data as *const T, held) };
+    (0..rows).map(|row| values[row % held]).collect()
+}
+
+fn evaluate<T: Copy>(state: &mut State, columns: &[ColumnDesc], rows: usize) -> Vec<Vec<T>> {
+    // SAFETY: the columns borrow vectors that outlive the evaluation.
+    unsafe { state.evaluate(columns, rows) }.unwrap();
+    state
+        .outputs()
+        .iter()
+        .map(|o| values::<T>(o, rows))
+        .collect()
+}
+
+const INT_NULL: i32 = i32::MIN;
+const LONG_NULL: i64 = i64::MIN;
+
+#[test]
+fn adds_ints_with_null() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let a = w.column(0, SqlType::INT);
+    let b = w.int(10);
+    let sum = w.call("ADD_INT", SqlType::INT, &[a, b]);
+    w.root(sum);
+    let mut s = state(&w, &tas);
+    let column = [1, INT_NULL, -11, i32::MAX];
+    let out = evaluate::<i32>(&mut s, &[fixed(SqlType::INT, &column)], 4);
+    assert_eq!(out, vec![vec![11, INT_NULL, -1, i32::MAX.wrapping_add(10)]]);
+    assert!(s.errors().is_empty());
+}
+
+#[test]
+fn converts_arguments_to_the_operand_type() {
+    // ADD_LONG reads an INT argument as a LONG: INT NULL becomes LONG NULL
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let a = w.column(0, SqlType::INT);
+    let b = w.long(1);
+    let sum = w.call("ADD_LONG", SqlType::LONG, &[a, b]);
+    w.root(sum);
+    let program = parse(&w, &tas).unwrap_or_else(|e| panic!("{e}"));
+    // COLUMN, CONSTANT, the inserted conversion, ADD_LONG
+    assert_eq!(program.instrs().len(), 4);
+    let mut s = State::new(shared(program, &tas), Tier::detect(), tas.allocator()).unwrap();
+    let column = [i32::MAX, INT_NULL, -1];
+    let out = evaluate::<i64>(&mut s, &[fixed(SqlType::INT, &column)], 3);
+    assert_eq!(out, vec![vec![i32::MAX as i64 + 1, LONG_NULL, 0]]);
+}
+
+#[test]
+fn scalar_operands_stay_scalar() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let a = w.int(6);
+    let b = w.bind(0, SqlType::INT);
+    let product = w.call("MUL_INT", SqlType::INT, &[a, b]);
+    w.root(product);
+    let mut s = state(&w, &tas);
+    s.set_bind(0, &7i32.to_le_bytes()).unwrap();
+    let out = evaluate::<i32>(&mut s, &[], 3);
+    assert_eq!(out, vec![vec![42, 42, 42]]);
+    assert_eq!(s.outputs()[0].rows, 1);
+}
+
+#[test]
+fn negated_comparison_selects_the_complement() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let a = w.column(0, SqlType::LONG);
+    let b = w.long(5);
+    let lt = w.call("LT_LONG", SqlType::BOOLEAN, &[a, b]);
+    w.root(lt);
+    let a = w.column(0, SqlType::LONG);
+    let b = w.long(5);
+    let ge = w.call_flags("LT_LONG", flags::NEGATED, SqlType::BOOLEAN, &[a, b]);
+    w.root(ge);
+    let mut s = state(&w, &tas);
+    let column = [4, 5, 6, LONG_NULL];
+    let out = evaluate::<u8>(&mut s, &[fixed(SqlType::LONG, &column)], 4);
+    // NULL is neither less than nor at least a value
+    assert_eq!(out, vec![vec![1, 0, 0, 0], vec![0, 1, 1, 0]]);
+}
+
+#[test]
+fn rem_long_reads_the_dividend_only_where_the_divisor_is_usable() {
+    // RemLong reads its divisor first: a row whose divisor is 0 or NULL
+    // never reads the dividend, so the dividend's error does not surface
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let c = w.column(0, SqlType::CHAR);
+    let dividend = w.call("CAST", SqlType::LONG, &[c]);
+    let divisor = w.column(1, SqlType::LONG);
+    let rem = w.call("REM_LONG", SqlType::LONG, &[dividend, divisor]);
+    w.root(rem);
+    let mut s = state(&w, &tas);
+    let chars: [u16; 4] = [b'7' as u16, b'x' as u16, b'y' as u16, b'9' as u16];
+    let divisors = [4i64, 0, 3, LONG_NULL];
+    // SAFETY: the columns outlive the evaluation.
+    unsafe {
+        s.evaluate(
+            &[
+                fixed(SqlType::CHAR, &chars),
+                fixed(SqlType::LONG, &divisors),
+            ],
+            4,
+        )
+    }
+    .unwrap();
+    assert_eq!(
+        values::<i64>(&s.outputs()[0], 4),
+        vec![3, LONG_NULL, LONG_NULL, LONG_NULL]
+    );
+    let errors = s.errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].row, 2);
+    assert_eq!(errors[0].root, 0);
+    assert_eq!(errors[0].kind, ErrorKind::InconvertibleChar as u16);
+    assert_eq!(errors[0].a, b'y' as i64);
+    assert_eq!(errors[0].b, SqlType::CHAR.code() as i64);
+    assert_eq!(errors[0].c, SqlType::LONG.code() as i64);
+}
+
+#[test]
+fn and_evaluates_its_right_operand_where_the_left_holds() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let flag = w.column(0, SqlType::BOOLEAN);
+    let c = w.column(1, SqlType::CHAR);
+    let b = w.call("CAST", SqlType::BOOLEAN, &[c]);
+    let and = w.call("AND", SqlType::BOOLEAN, &[flag, b]);
+    w.root(and);
+    let mut s = state(&w, &tas);
+    let flags = [1u8, 0, 1, 0];
+    let chars: [u16; 4] = [b'T' as u16, b'?' as u16, b'f' as u16, b'!' as u16];
+    let out = evaluate::<u8>(
+        &mut s,
+        &[
+            fixed(SqlType::BOOLEAN, &flags),
+            fixed(SqlType::CHAR, &chars),
+        ],
+        4,
+    );
+    assert_eq!(out, vec![vec![1, 0, 0, 0]]);
+    assert!(s.errors().is_empty());
+}
+
+/// The right operand reads a column that holds errors, which fail the rows
+/// that read them only: the rows the left operand decides raise none, as Java
+/// never reads the right operand's value there.
+#[test]
+fn a_column_error_fails_the_rows_that_read_it() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let left = w.column(0, SqlType::BOOLEAN);
+    let right = w.column(1, SqlType::BOOLEAN);
+    let and = w.call("AND", SqlType::BOOLEAN, &[left, right]);
+    w.root(and);
+    let left = w.column(0, SqlType::BOOLEAN);
+    let right = w.column(1, SqlType::BOOLEAN);
+    let or = w.call("OR", SqlType::BOOLEAN, &[left, right]);
+    w.root(or);
+    let mut s = state(&w, &tas);
+    let left = [1u8, 0, 1, 0];
+    let right = [1u8, 1, 0, 0];
+    let failing = [1i32, 2];
+    let columns = [
+        fixed(SqlType::BOOLEAN, &left),
+        ColumnDesc {
+            errors: failing.as_ptr() as u64,
+            error_count: 2,
+            ..fixed(SqlType::BOOLEAN, &right)
+        },
+    ];
+    let failed = |s: &State| -> Vec<(u16, u32, u16)> {
+        s.errors().iter().map(|e| (e.root, e.row, e.kind)).collect()
+    };
+    evaluate::<u8>(&mut s, &columns, 4);
+    // AND reads the right operand of rows 0 and 2, OR of rows 1 and 3
+    let input = ErrorKind::Input as u16;
+    assert_eq!(failed(&s), [(0, 2, input), (1, 1, input)]);
+    // a batch without errors reads the right operand whole again
+    let out = evaluate::<u8>(
+        &mut s,
+        &[
+            fixed(SqlType::BOOLEAN, &left),
+            fixed(SqlType::BOOLEAN, &right),
+        ],
+        4,
+    );
+    assert_eq!(out, vec![vec![1, 0, 0, 0], vec![1, 1, 1, 0]]);
+    assert!(s.errors().is_empty());
+}
+
+#[test]
+fn case_chooses_per_row_and_converts_arms() {
+    // CASE WHEN x < 0 THEN 'x'::INT-like SHORT arm ELSE x END over LONG
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let x = w.column(0, SqlType::LONG);
+    let zero = w.long(0);
+    let negative = w.call("LT_LONG", SqlType::BOOLEAN, &[x, zero]);
+    let short = w.constant(SqlType::SHORT, &(-1i16).to_le_bytes());
+    let otherwise = w.column(0, SqlType::LONG);
+    let case = w.call("CASE", SqlType::LONG, &[negative, short, otherwise]);
+    w.root(case);
+    let mut s = state(&w, &tas);
+    let column = [-5i64, 3, LONG_NULL, 0];
+    let out = evaluate::<i64>(
+        &mut s,
+        &[fixed(SqlType::LONG, &column), fixed(SqlType::LONG, &column)],
+        4,
+    );
+    assert_eq!(out, vec![vec![-1, 3, LONG_NULL, 0]]);
+}
+
+#[test]
+fn case_without_else_is_null() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let flag = w.column(0, SqlType::BOOLEAN);
+    let value = w.column(1, SqlType::DOUBLE);
+    let case = w.call("CASE", SqlType::DOUBLE, &[flag, value]);
+    w.root(case);
+    let mut s = state(&w, &tas);
+    let flags = [1u8, 0, 2];
+    let doubles = [1.5f64, 2.5, 3.5];
+    let out = evaluate::<f64>(
+        &mut s,
+        &[
+            fixed(SqlType::BOOLEAN, &flags),
+            fixed(SqlType::DOUBLE, &doubles),
+        ],
+        3,
+    );
+    // Java reads a BOOLEAN as `byte == 1`: the byte 2 is false
+    assert_eq!(out[0][0], 1.5);
+    assert!(out[0][1].is_nan());
+    assert!(out[0][2].is_nan());
+}
+
+#[test]
+fn coalesce_past_two_values_reads_an_infinite_last_value_as_null() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let a = w.column(0, SqlType::DOUBLE);
+    let b = w.column(1, SqlType::INT);
+    let c = w.column(2, SqlType::DOUBLE);
+    let coalesce = w.call("COALESCE", SqlType::DOUBLE, &[a, b, c]);
+    w.root(coalesce);
+    let mut s = state(&w, &tas);
+    let first = [1.0f64, f64::NAN, f64::NAN, f64::NEG_INFINITY];
+    let second = [7, 8, INT_NULL, INT_NULL];
+    let third = [0.0f64, 0.0, 2.5, f64::INFINITY];
+    let out = evaluate::<f64>(
+        &mut s,
+        &[
+            fixed(SqlType::DOUBLE, &first),
+            fixed(SqlType::INT, &second),
+            fixed(SqlType::DOUBLE, &third),
+        ],
+        4,
+    );
+    assert_eq!(out[0][..3], [1.0, 8.0, 2.5]);
+    assert_eq!(out[0][3].to_bits(), f64::NAN.to_bits());
+}
+
+#[test]
+fn coalesce_of_two_values_returns_the_second_unchecked() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let a = w.column(0, SqlType::DOUBLE);
+    let b = w.column(1, SqlType::DOUBLE);
+    let coalesce = w.call("COALESCE", SqlType::DOUBLE, &[a, b]);
+    w.root(coalesce);
+    let mut s = state(&w, &tas);
+    let first = [f64::NAN, 3.0];
+    let second = [f64::INFINITY, 4.0];
+    let out = evaluate::<f64>(
+        &mut s,
+        &[
+            fixed(SqlType::DOUBLE, &first),
+            fixed(SqlType::DOUBLE, &second),
+        ],
+        2,
+    );
+    assert_eq!(out, vec![vec![f64::INFINITY, 3.0]]);
+}
+
+#[test]
+fn coalesce_reads_a_value_only_where_no_earlier_one_is_present() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let a = w.column(0, SqlType::INT);
+    let c = w.column(1, SqlType::CHAR);
+    let digit = w.call("CAST", SqlType::INT, &[c]);
+    let coalesce = w.call("COALESCE", SqlType::INT, &[a, digit]);
+    w.root(coalesce);
+    let mut s = state(&w, &tas);
+    let ints = [1, INT_NULL];
+    // 'z' is no digit: the cast would fail at the row the first value decides
+    let chars: [u16; 2] = [b'z' as u16, b'5' as u16];
+    let out = evaluate::<i32>(
+        &mut s,
+        &[fixed(SqlType::INT, &ints), fixed(SqlType::CHAR, &chars)],
+        2,
+    );
+    assert_eq!(out, vec![vec![1, 5]]);
+    assert!(s.errors().is_empty());
+}
+
+#[test]
+fn coalesce_of_a_type_without_null_reads_its_first_value() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let a = w.column(0, SqlType::SHORT);
+    let b = w.column(1, SqlType::SHORT);
+    let coalesce = w.call("COALESCE", SqlType::SHORT, &[a, b]);
+    w.root(coalesce);
+    let mut s = state(&w, &tas);
+    let first = [0i16, 5];
+    let second = [9i16, 9];
+    let out = evaluate::<i16>(
+        &mut s,
+        &[
+            fixed(SqlType::SHORT, &first),
+            fixed(SqlType::SHORT, &second),
+        ],
+        2,
+    );
+    assert_eq!(out, vec![vec![0, 5]]);
+}
+
+#[test]
+fn failed_rows_become_null_and_record_their_error() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let c = w.column(0, SqlType::CHAR);
+    let digit = w.call("CAST", SqlType::INT, &[c]);
+    let one = w.int(1);
+    let sum = w.call("ADD_INT", SqlType::INT, &[digit, one]);
+    w.root(sum);
+    let mut s = state(&w, &tas);
+    let chars: [u16; 3] = [b'4' as u16, b'a' as u16, b'0' as u16];
+    let out = evaluate::<i32>(&mut s, &[fixed(SqlType::CHAR, &chars)], 3);
+    assert_eq!(out, vec![vec![5, INT_NULL, 1]]);
+    assert_eq!(s.errors().len(), 1);
+    assert_eq!(s.errors()[0].row, 1);
+    // a second batch forgets the first one's failures
+    let chars: [u16; 3] = [b'1' as u16, b'2' as u16, b'3' as u16];
+    let out = evaluate::<i32>(&mut s, &[fixed(SqlType::CHAR, &chars)], 3);
+    assert_eq!(out, vec![vec![2, 3, 4]]);
+    assert!(s.errors().is_empty());
+}
+
+#[test]
+fn micro_to_nano_overflow_fails_the_row() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let ts = w.column(0, SqlType::TIMESTAMP_MICRO);
+    let nanos = w.call("CAST", SqlType::TIMESTAMP_NANO, &[ts]);
+    w.root(nanos);
+    let mut s = state(&w, &tas);
+    let column = [1i64, LONG_NULL, i64::MAX / 1000 + 1, -(i64::MAX / 1000)];
+    let out = evaluate::<i64>(&mut s, &[fixed(SqlType::TIMESTAMP_MICRO, &column)], 4);
+    assert_eq!(
+        out,
+        vec![vec![1000, LONG_NULL, LONG_NULL, -(i64::MAX / 1000) * 1000]]
+    );
+    let errors = s.errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].row, 2);
+    assert_eq!(errors[0].kind, ErrorKind::InconvertibleLong as u16);
+    assert_eq!(errors[0].a, i64::MAX / 1000 + 1);
+}
+
+#[test]
+fn rejects_malformed_programs() {
+    let tas = TestAllocatorState::new();
+    // an argument that does not precede its reader
+    let mut w = Writer::default();
+    let a = w.column(0, SqlType::INT);
+    w.instrs.push((
+        w.names.len() as u16,
+        0,
+        SqlType::INT.code(),
+        vec![2],
+        vec![],
+    ));
+    w.names.push("NEG_INT".into());
+    w.root(a);
+    assert!(parse_error(&w, &tas).contains("does not precede"));
+
+    // two readers of one instruction
+    let mut w = Writer::default();
+    let a = w.column(0, SqlType::INT);
+    let n1 = w.call("NEG_INT", SqlType::INT, &[a]);
+    let n2 = w.call("NEG_INT", SqlType::INT, &[a]);
+    w.root(n1);
+    w.root(n2);
+    assert!(parse_error(&w, &tas).contains("more than one reader"));
+
+    // an instruction nobody reads
+    let mut w = Writer::default();
+    w.column(0, SqlType::INT);
+    let b = w.column(1, SqlType::INT);
+    w.root(b);
+    assert!(parse_error(&w, &tas).contains("neither a root nor read"));
+
+    // an unknown operation
+    let mut w = Writer::default();
+    let a = w.column(0, SqlType::INT);
+    let x = w.call("NO_SUCH_OP", SqlType::INT, &[a]);
+    w.root(x);
+    assert!(parse_error(&w, &tas).contains("unsupported operation"));
+
+    // a truncated program
+    let mut w = Writer::default();
+    let a = w.column(0, SqlType::INT);
+    w.root(a);
+    let mut bytes = w.bytes();
+    bytes.pop();
+    assert!(Program::parse(&bytes, tas.allocator()).is_err());
+
+    // a constant outside the pool
+    let mut w = Writer::default();
+    let c = w.instr("CONSTANT", flags::CONSTANT, SqlType::LONG, &[], &[0, 8]);
+    w.root(c);
+    parse_error(&w, &tas);
+}
+
+/// A batch reads its columns through a constant, forward or backward run of
+/// physical rows, or an index of them; the rows no reader needs are not read.
+#[test]
+fn reads_columns_through_their_row_mapping() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let column = w.column(0, SqlType::LONG);
+    let one = w.long(1);
+    let sum = w.call("ADD_LONG", SqlType::LONG, &[column, one]);
+    w.root(sum);
+    let mut s = state(&w, &tas);
+    let values = [10i64, 20, 30, 40, 50];
+    let whole = fixed(SqlType::LONG, &values);
+    let index = [4i32, 0, 4];
+    let mapped = |identity_start: i32, identity_step: i32, index: &[i32]| ColumnDesc {
+        identity_start,
+        identity_step,
+        index: index.first().map_or(0, |row| row as *const i32 as u64),
+        ..whole
+    };
+    for (column, expected) in [
+        (mapped(1, 1, &[]), [21, 31, 41]),
+        (mapped(3, -1, &[]), [41, 31, 21]),
+        (mapped(0, 2, &[]), [11, 31, 51]),
+        (mapped(2, 0, &[]), [31, 31, 31]),
+        (mapped(0, 0, &index), [51, 11, 51]),
+    ] {
+        assert_eq!(evaluate::<i64>(&mut s, &[column], 3), vec![expected]);
+    }
+    for (column, row) in [
+        (mapped(3, 1, &[]), 5),
+        (mapped(1, -1, &[]), -1),
+        (mapped(5, 0, &[]), 5),
+        (mapped(0, 0, &[0, 5, 1]), 5),
+        (mapped(0, 0, &[0, 1, -2]), -2),
+    ] {
+        // SAFETY: the evaluation fails before it reads outside `values`.
+        let error = unsafe { s.evaluate(&[column], 3) }.unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("column 0 has no physical row {row} [rows=5]")
+        );
+    }
+
+    // CASE reads the mapped column where its condition holds
+    let mut w = Writer::default();
+    let flag = w.column(0, SqlType::BOOLEAN);
+    let column = w.column(1, SqlType::LONG);
+    let case = w.call("CASE", SqlType::LONG, &[flag, column]);
+    w.root(case);
+    let mut s = state(&w, &tas);
+    let flags = [1u8, 0, 1];
+    let columns = [
+        fixed(SqlType::BOOLEAN, &flags),
+        mapped(0, 0, &[2, i32::MAX, 3]),
+    ];
+    assert_eq!(
+        evaluate::<i64>(&mut s, &columns, 3),
+        vec![[30, LONG_NULL, 40]]
+    );
+}
+
+#[test]
+fn rejects_a_column_of_another_type() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let a = w.column(0, SqlType::INT);
+    w.root(a);
+    let mut s = state(&w, &tas);
+    let column = [1i64];
+    // SAFETY: the column outlives the evaluation.
+    let result = unsafe { s.evaluate(&[fixed(SqlType::LONG, &column)], 1) };
+    assert!(result
+        .unwrap_err()
+        .message()
+        .contains("the program reads a"));
+}
+
+/// The rows and the bytes of each output, and the failed cells, of one
+/// evaluation.
+type Evaluation = (Vec<(i32, Vec<u8>)>, Vec<CellError>);
+
+/// Evaluates `w` over `columns` of `rows` rows with the kernels of `tier`.
+fn evaluate_on(
+    tier: Tier,
+    w: &Writer,
+    tas: &TestAllocatorState,
+    columns: &[ColumnDesc],
+    rows: usize,
+) -> Evaluation {
+    let program = parse(w, tas).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = State::new(shared(program, tas), tier, tas.allocator()).unwrap();
+    // SAFETY: the columns borrow vectors that outlive the evaluation.
+    unsafe { s.evaluate(columns, rows) }.unwrap();
+    let outputs = s
+        .outputs()
+        .iter()
+        .map(|o| {
+            // SAFETY: the output holds `data_size` bytes until the next
+            // evaluation.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(o.data as *const u8, o.data_size as usize) };
+            (o.rows, bytes.to_vec())
+        })
+        .collect();
+    (outputs, s.errors().to_vec())
+}
+
+/// Every tier computes the rows of the scalar oracle, bit for bit: dense
+/// and scalar operands, batches whose rows are no multiple of the lanes,
+/// fallible kernels over the whole batch and over narrowed selections, and
+/// the splits of AND, CASE, COALESCE and the guards.
+#[test]
+fn every_tier_computes_the_rows_of_the_scalar_oracle() {
+    use crate::kernel::simd::Isa;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    // a program is a tree: every root reads leaves of its own
+    let (a, b, d, c, flag, scale, micros) = (
+        (0, SqlType::LONG),
+        (1, SqlType::LONG),
+        (2, SqlType::DOUBLE),
+        (3, SqlType::CHAR),
+        (4, SqlType::BOOLEAN),
+        (5, SqlType::INT),
+        (6, SqlType::TIMESTAMP_MICRO),
+    );
+    let unary = |w: &mut Writer, name: &str, ty: SqlType, x: (u32, SqlType)| {
+        let x = w.column(x.0, x.1);
+        w.call(name, ty, &[x])
+    };
+    let binary = |w: &mut Writer, name: &str, ty: SqlType, x: (u32, SqlType), y: (u32, SqlType)| {
+        let x = w.column(x.0, x.1);
+        let y = w.column(y.0, y.1);
+        w.call(name, ty, &[x, y])
+    };
+    let half = |w: &mut Writer| w.constant(SqlType::DOUBLE, &0.5f64.to_le_bytes());
+    let mut roots = vec![
+        binary(&mut w, "ADD_LONG", SqlType::LONG, a, b),
+        binary(&mut w, "LT_LONG", SqlType::BOOLEAN, a, b),
+        unary(&mut w, "CAST", SqlType::INT, c),
+        unary(&mut w, "CAST", SqlType::DOUBLE, a),
+        unary(&mut w, "CAST", SqlType::INT, d),
+        unary(&mut w, "CAST", SqlType::TIMESTAMP_NANO, micros),
+        binary(&mut w, "REM_LONG", SqlType::LONG, a, b),
+        binary(&mut w, "ROUND_DOUBLE", SqlType::DOUBLE, d, scale),
+        binary(&mut w, "NULLIF", SqlType::LONG, a, b),
+        unary(&mut w, "SIN", SqlType::DOUBLE, d),
+    ];
+    {
+        let x = w.column(d.0, d.1);
+        let y = half(&mut w);
+        roots.push(w.call("LT_DOUBLE", SqlType::BOOLEAN, &[x, y]));
+    }
+    {
+        let when = w.column(flag.0, flag.1);
+        let digit = unary(&mut w, "CAST", SqlType::LONG, c);
+        let otherwise = w.column(a.0, a.1);
+        roots.push(w.call("CASE", SqlType::LONG, &[when, digit, otherwise]));
+    }
+    {
+        // arms that cannot fail, over the rows of their condition
+        let when = w.column(flag.0, flag.1);
+        let sum = binary(&mut w, "ADD_LONG", SqlType::LONG, a, b);
+        let otherwise = binary(&mut w, "DIV_LONG", SqlType::LONG, a, b);
+        roots.push(w.call("CASE", SqlType::LONG, &[when, sum, otherwise]));
+        let when = w.column(flag.0, flag.1);
+        let sine = unary(&mut w, "SIN", SqlType::DOUBLE, d);
+        roots.push(w.call("CASE", SqlType::DOUBLE, &[when, sine]));
+    }
+    for logic in ["AND", "OR"] {
+        let left = w.column(flag.0, flag.1);
+        let letter = unary(&mut w, "CAST", SqlType::BOOLEAN, c);
+        roots.push(w.call(logic, SqlType::BOOLEAN, &[left, letter]));
+    }
+    {
+        let first = w.column(d.0, d.1);
+        let second = w.column(scale.0, scale.1);
+        let last = half(&mut w);
+        roots.push(w.call("COALESCE", SqlType::DOUBLE, &[first, second, last]));
+    }
+    for &root in &roots {
+        w.root(root);
+    }
+    let longs = [
+        LONG_NULL,
+        LONG_NULL + 1,
+        -7,
+        -1,
+        0,
+        1,
+        7,
+        1_000,
+        i64::MAX / 1000 + 1,
+        i64::MAX,
+    ];
+    let doubles = [
+        f64::NAN,
+        f64::INFINITY,
+        -0.0,
+        0.0,
+        0.5,
+        1.25,
+        -2.5,
+        3e9,
+        1e19,
+        f64::MIN_POSITIVE,
+    ];
+    let chars = [b'0', b'7', b'9', b't', b'F', b'x', 0].map(u16::from);
+    let mut oracle_tiers = Vec::new();
+    for &isa in Isa::ALL {
+        if isa.is_supported() {
+            oracle_tiers.push(Tier::new(isa).unwrap());
+        }
+    }
+    let oracle = Tier::new(Isa::Scalar).unwrap();
+    let mut failed = 0;
+    for rows in [1usize, 7, 8, 9, 16, 37, 100, 1_000, 1_000, 1_000] {
+        let a: Vec<i64> = (0..rows)
+            .map(|_| longs[rng.random_range(0..longs.len())])
+            .collect();
+        let b: Vec<i64> = (0..rows)
+            .map(|_| longs[rng.random_range(0..longs.len())])
+            .collect();
+        let d: Vec<f64> = (0..rows)
+            .map(|_| doubles[rng.random_range(0..doubles.len())])
+            .collect();
+        let c: Vec<u16> = (0..rows)
+            .map(|_| chars[rng.random_range(0..chars.len())])
+            .collect();
+        // conditions that hold on few rows, about half, and most
+        let percent = [5, 50, 95][rng.random_range(0..3)];
+        let flag: Vec<u8> = (0..rows)
+            .map(|_| match rng.random_range(0..100) {
+                p if p < percent => 1,
+                p if p % 2 == 0 => 0,
+                _ => 2,
+            })
+            .collect();
+        let scale: Vec<i32> = (0..rows).map(|_| rng.random_range(-20..20)).collect();
+        let columns = [
+            fixed(SqlType::LONG, &a),
+            fixed(SqlType::LONG, &b),
+            fixed(SqlType::DOUBLE, &d),
+            fixed(SqlType::CHAR, &c),
+            fixed(SqlType::BOOLEAN, &flag),
+            fixed(SqlType::INT, &scale),
+            fixed(SqlType::TIMESTAMP_MICRO, &a),
+        ];
+        let expected = evaluate_on(oracle, &w, &tas, &columns, rows);
+        assert_eq!(expected.0.len(), roots.len());
+        failed += expected.1.len();
+        for &tier in &oracle_tiers {
+            let actual = evaluate_on(tier, &w, &tas, &columns, rows);
+            assert_eq!(actual, expected, "{:?} over {rows} rows", tier.isa());
+        }
+    }
+    assert!(failed > 0, "no row failed");
+}
+
+/// A kernel over a sparse selection gathers its rows, computes them and
+/// scatters the results: CASE arms over a condition that holds on one row in
+/// ten read the right rows of their operands.
+#[test]
+fn kernels_over_a_sparse_selection_compute_its_rows() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let when = w.column(0, SqlType::BOOLEAN);
+    let x = w.column(1, SqlType::LONG);
+    let y = w.column(2, SqlType::LONG);
+    let sum = w.call("ADD_LONG", SqlType::LONG, &[x, y]);
+    let x = w.column(1, SqlType::LONG);
+    let negated = w.call("NEG_LONG", SqlType::LONG, &[x]);
+    let case = w.call("CASE", SqlType::LONG, &[when, sum, negated]);
+    w.root(case);
+    let when = w.column(0, SqlType::BOOLEAN);
+    let c = w.column(3, SqlType::CHAR);
+    let digit = w.call("CAST", SqlType::INT, &[c]);
+    let case = w.call("CASE", SqlType::INT, &[when, digit]);
+    w.root(case);
+    let mut s = state(&w, &tas);
+    let rows = 103;
+    let flags: Vec<u8> = (0..rows).map(|row| (row % 10 == 3) as u8).collect();
+    let xs: Vec<i64> = (0..rows as i64).map(|row| row * 1_000).collect();
+    let ys: Vec<i64> = (0..rows as i64).map(|row| row - 50).collect();
+    // a CHAR that is no digit on every row the condition skips
+    let chars: Vec<u16> = (0..rows)
+        .map(|row| {
+            if row % 10 == 3 {
+                b'0' as u16 + (row % 7) as u16
+            } else {
+                b'x' as u16
+            }
+        })
+        .collect();
+    // SAFETY: the columns borrow vectors that outlive the evaluation.
+    unsafe {
+        s.evaluate(
+            &[
+                fixed(SqlType::BOOLEAN, &flags),
+                fixed(SqlType::LONG, &xs),
+                fixed(SqlType::LONG, &ys),
+                fixed(SqlType::CHAR, &chars),
+            ],
+            rows,
+        )
+    }
+    .unwrap();
+    let longs = values::<i64>(&s.outputs()[0], rows);
+    let ints = values::<i32>(&s.outputs()[1], rows);
+    for row in 0..rows {
+        if row % 10 == 3 {
+            assert_eq!(longs[row], xs[row] + ys[row], "row {row}");
+            assert_eq!(ints[row], (row % 7) as i32, "row {row}");
+        } else {
+            assert_eq!(longs[row], -xs[row], "row {row}");
+            assert_eq!(ints[row], INT_NULL, "row {row}");
+        }
+    }
+    assert!(s.errors().is_empty());
+}

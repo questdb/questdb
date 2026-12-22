@@ -84,6 +84,18 @@ final class MergeDescriptor extends SourceDescriptor<BatchMerge> {
         return isMergeOf(branch, timestampIndex, isAscending) ? ((MergeDescriptor) branch.getBareSource()).branches.size() : 1;
     }
 
+    /**
+     * What EXPLAIN shows of the merge: its labels over its branches, the branches of each merge it took over included.
+     */
+    @Override
+    ExplainNode explain() {
+        final ObjList<ExplainNode> inputs = new ObjList<>(branches.size());
+        for (int i = 0, n = branches.size(); i < n; i++) {
+            inputs.add(branches.getQuick(i).explain());
+        }
+        return explainOver(inputs, 0);
+    }
+
     @Override
     public void close() {
         final Throwable failure = Misc.freeObjListBestEffort(null, branches);

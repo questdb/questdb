@@ -38,6 +38,9 @@ import io.questdb.std.ObjList;
  */
 final class ConcatDescriptor extends SourceDescriptor<BatchUnionAllSource> {
     private final ObjList<PipelineDescriptor> branches;
+    // what EXPLAIN shows under the concatenation: its branches, and in place of the branches of each concatenation it
+    // took over, that concatenation, which shows them as the plan's set operations nest
+    private final ObjList<SourceDescriptor<?>> shownInputs = new ObjList<>(2);
 
     private ConcatDescriptor(ObjList<PipelineDescriptor> branches) {
         this.branches = branches;
@@ -68,6 +71,19 @@ final class ConcatDescriptor extends SourceDescriptor<BatchUnionAllSource> {
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    /**
+     * What EXPLAIN shows of the concatenation: its labels over its inputs as the set operations of the plan nest them,
+     * see {@link #addBranch}.
+     */
+    @Override
+    ExplainNode explain() {
+        final ObjList<ExplainNode> inputs = new ObjList<>(shownInputs.size());
+        for (int i = 0, n = shownInputs.size(); i < n; i++) {
+            inputs.add(shownInputs.getQuick(i).explain());
+        }
+        return explainOver(inputs, 0);
+    }
+
     @Override
     boolean hasDeferredProjection() {
         for (int i = 0, n = branches.size(); i < n; i++) {
@@ -94,15 +110,18 @@ final class ConcatDescriptor extends SourceDescriptor<BatchUnionAllSource> {
 
     /**
      * Adds {@code branch} to the branches, or the branches of the concatenation it is, freeing the pipeline and the
-     * concatenation, which no longer own a branch.
+     * concatenation, which no longer own a branch. EXPLAIN shows the nested concatenation as the plan's set
+     * operation it describes, over the branches it contributed.
      */
     private void addBranch(PipelineDescriptor branch) {
         if (branch.getBareSource() instanceof ConcatDescriptor nested) {
             branches.addAll(nested.branches);
             nested.branches.clear();
+            shownInputs.add(nested);
             Misc.free(branch);
         } else {
             branches.add(branch);
+            shownInputs.add(branch);
         }
     }
 }

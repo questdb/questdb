@@ -50,24 +50,26 @@ import io.questdb.std.ObjList;
  * that dictionary; the copies read one scan, whose dictionary stays the one the owner matched, so the owner's keys
  * change only where no copy reads them.
  */
-final class BatchSymbolPattern implements BatchKernel.State, BatchKernel.Bound, FixedWidthKernel {
+final class BatchSymbolPattern implements BatchKernel.Preparable, BatchKernel.State, BatchKernel.Bound, FixedWidthKernel {
     private final Batch batch = new Batch();
     private final int column;
     private final DictionaryKeys dictionaryKeys = new DictionaryKeys(this::translate);
-    private final Function match;
     private final TextOperands.SymbolColumn symbol;
+    // the call of the pattern, until the pattern prepares its function
+    private FunctionExpression call;
     private SqlExecutionContext context;
     // the function matched a dictionary this execution, and releases what it holds when the execution ends
     private boolean isMatching;
     // the keys are the matched keys of the input's dictionary at open, which the first batch's dictionary may be a view of
     private boolean isOpenSnapshot;
     private IntList keys;
+    private Function match;
     private long openGeneration;
     private int openSymbolCount;
     private BatchSymbolPattern owner;
 
-    BatchSymbolPattern(Function match, TextOperands.SymbolColumn symbol, int column) {
-        this.match = match;
+    BatchSymbolPattern(FunctionExpression call, TextOperands.SymbolColumn symbol, int column) {
+        this.call = call;
         this.symbol = symbol;
         this.column = column;
     }
@@ -87,7 +89,7 @@ final class BatchSymbolPattern implements BatchKernel.State, BatchKernel.Bound, 
 
     @Override
     public void close() {
-        match.close();
+        match = Misc.free(match);
     }
 
     @Override
@@ -126,6 +128,14 @@ final class BatchSymbolPattern implements BatchKernel.State, BatchKernel.Bound, 
             openSymbolCount = dictionary.getSymbolCount();
         }
         dictionaryKeys.forget();
+    }
+
+    /** Creates the function of the pattern, which the compile of a plan, that keeps no kernel, creates none of. */
+    @Override
+    public void prepare(BatchExpressionCompiler compiler) throws SqlException {
+        final FunctionExpression pattern = call;
+        call = null;
+        match = prepare(pattern, compiler.getInput(), null, compiler.getInstantiator(), compiler.getConfiguration(), compiler.getExecutionContext());
     }
 
     static Function prepare(FunctionExpression pattern, OutputSchema input, RecordMetadata metadata, FunctionInstantiator instantiator,

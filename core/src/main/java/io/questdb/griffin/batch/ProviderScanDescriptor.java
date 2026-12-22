@@ -42,8 +42,7 @@ import org.jetbrains.annotations.Nullable;
  * The description of the scan of a table function whose rows come in page frames, {@link BatchScanProvider}: the
  * function source of the plan, the columns the scan reads and the filter whose conditions let it skip frames. Each
  * execution builds the scan over a factory of its own, which it creates from the call as a generation of the plan
- * creates it, see {@link FunctionSourceDescriptor}, and the conditions over functions of its own; the scan of the plan's
- * first execution builds over the factory the planner created.
+ * creates it, see {@link FunctionSourceDescriptor}, and the conditions over functions of its own.
  */
 final class ProviderScanDescriptor extends TableScanDescriptor {
     private final RecordMetadata metadata;
@@ -51,27 +50,17 @@ final class ProviderScanDescriptor extends TableScanDescriptor {
     // the predicate of the filter over the scan whose conditions let it skip the frames that statistics prove hold no
     // row, or null
     private final @Nullable BoundExpression pruning;
-    // the factory the planner created, which the first build takes, or null
-    private @Nullable RecordCursorFactory firstFactory;
 
     /**
      * The scan of the {@code metadata} columns of the rows of {@code plan}, which skips the frames that statistics prove
      * hold no row that {@code pruning}, the predicate of the drivers' filter, keeps, unless it is null, in the read path
-     * {@code readPaths} chooses for the frames of a function. Takes {@code firstFactory}, a factory of the call that
-     * serves page frames, which the first build builds over.
+     * {@code readPaths} chooses for the frames of a function.
      */
-    ProviderScanDescriptor(ReadPathPolicy readPaths, FunctionSourcePlan plan, RecordMetadata metadata, @Nullable BoundExpression pruning,
-                           RecordCursorFactory firstFactory) {
+    ProviderScanDescriptor(ReadPathPolicy readPaths, FunctionSourcePlan plan, RecordMetadata metadata, @Nullable BoundExpression pruning) {
         super(readPaths.ofFunctionScan());
         this.plan = plan;
         this.metadata = metadata;
         this.pruning = pruning;
-        this.firstFactory = firstFactory;
-    }
-
-    @Override
-    public void close() {
-        firstFactory = Misc.free(firstFactory);
     }
 
     @Override
@@ -80,17 +69,15 @@ final class ProviderScanDescriptor extends TableScanDescriptor {
     }
 
     /**
-     * The scan over a factory of the call that serves page frames, which the scan owns on success or failure.
+     * The scan over a factory of the call that serves page frames, which the scan owns on success or failure: the one
+     * the sources keep for the plan's first execution, see {@link io.questdb.griffin.TableFunctionSources#peekSourceFactory},
+     * or a new one.
      */
     @Override
     TableScan buildScan(ExecutionScope scope) throws SqlException {
         final FunctionInstantiator instantiator = scope.getFunctionInstantiator();
         final SqlExecutionContext context = scope.getExecutionContext();
-        RecordCursorFactory factory = firstFactory;
-        firstFactory = null;
-        if (factory == null) {
-            factory = instantiator.takeSourceFactory(plan, context);
-        }
+        final RecordCursorFactory factory = instantiator.takeSourceFactory(plan, context);
         final ParquetPushdown pushdown = plan.getPushdown();
         final ObjList<PushdownFilterCondition> conditions;
         try {

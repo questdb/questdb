@@ -76,7 +76,8 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
     //   [8..15]  field_name_len (long)
     //   [16..19] column_type (int)
     //   [20..23] max_size (int)
-    //   [24..31] sink ptr (long), unused: bulk extraction writes every string value to one sink
+    //   [24..31] sink ptr (long): bulk extraction writes every string value to one sink and does not read it, so
+    //            that of the first column receives the string capacity the extraction requests
     static final int COLUMN_DESC_COLUMN_TYPE_OFFSET = 16;
     static final int COLUMN_DESC_FIELD_NAME_LEN_OFFSET = 8;
     static final int COLUMN_DESC_FIELD_NAME_OFFSET = 0;
@@ -156,7 +157,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
             }
 
             this.descsPtr = Unsafe.calloc(
-                    (long) columnCount * COLUMN_DESC_SIZE + Long.BYTES, MemoryTag.NATIVE_DEFAULT
+                    (long) columnCount * COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT
             );
             for (int i = 0; i < columnCount; i++) {
                 long base = descsPtr + (long) i * COLUMN_DESC_SIZE;
@@ -242,7 +243,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
         }
         if (descsPtr != 0) {
             try {
-                descsPtr = Unsafe.free(descsPtr, (long) columnCount * COLUMN_DESC_SIZE + Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                descsPtr = Unsafe.free(descsPtr, (long) columnCount * COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
             } catch (Throwable th) {
                 if (failure == null) {
                     failure = th;
@@ -464,10 +465,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
         // Without a tracker the native sink grows as it books the values; with one, this method
         // grows the buffer through DirectUtf8Sink.reserve(), so that the tracker admits the growth
         // before native memory is allocated.
-        final long requiredCapacityPtr = memoryTracker != null ? requiredCapacityAddress() : 0;
-        if (requiredCapacityPtr != 0) {
-            Unsafe.putLong(requiredCapacityPtr, 0);
-        }
+        final long requiredCapacityPtr = resetRequiredCapacity();
         stringBuf.clear();
         int len;
         try (NativeByteSink nativeSink = stringBuf.borrowDirectByteSink()) {
@@ -521,9 +519,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
                 } else {
                     stringBuf.clear();
                 }
-                if (requiredCapacityPtr != 0) {
-                    Unsafe.putLong(requiredCapacityPtr, 0);
-                }
+                resetRequiredCapacity();
                 try (NativeByteSink nativeSink = stringBuf.borrowDirectByteSink()) {
                     nativeParseCount++;
                     parser.extractAllArrayElements(
@@ -708,9 +704,14 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
                 .put(elementIndex);
     }
 
-    // a long after the column descriptors receives the string capacity that the extraction requests
-    private long requiredCapacityAddress() {
-        return descsPtr + (long) columnCount * COLUMN_DESC_SIZE;
+    // The address of the string capacity that the extraction requests, set to zero, or 0 without a tracker.
+    private long resetRequiredCapacity() {
+        if (memoryTracker == null) {
+            return 0;
+        }
+        final long requiredCapacityPtr = descsPtr + COLUMN_DESC_SINK_OFFSET;
+        Unsafe.putLong(requiredCapacityPtr, 0);
+        return requiredCapacityPtr;
     }
 
     public static final class ValueTooLargeException extends CairoException {

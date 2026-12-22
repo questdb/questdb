@@ -82,14 +82,16 @@ public class CursorDereferenceFunctionFactoryTest extends AbstractCairoTest {
                         assertNestedRows(sql + " order by x desc, ns", true);
                     }
                     for (String field : new String[]{"missing_field", "relname"}) {
-                        final String invalid = "select (pg_catalog.pg_class())." + field + " from long_sequence(0)";
-                        final SqlException failure = Assert.assertThrows(SqlException.class, () -> {
-                            try (RecordCursorFactory ignored = select(invalid)) {
-                                Assert.fail(invalid);
-                            }
-                        });
-                        Assert.assertEquals(invalid.indexOf(field), failure.getPosition());
-                        TestUtils.assertContains(failure.getFlyweightMessage(), field.equals("relname") ? "unsupported column type" : "Invalid column");
+                        for (int rows = 0; rows < 2; rows++) {
+                            final String invalid = "select (pg_catalog.pg_class())." + field + " from long_sequence(" + rows + ")";
+                            final SqlException failure = Assert.assertThrows(SqlException.class, () -> {
+                                try (RecordCursorFactory ignored = select(invalid)) {
+                                    Assert.fail(invalid);
+                                }
+                            });
+                            Assert.assertEquals(invalid.indexOf(field), failure.getPosition());
+                            TestUtils.assertContains(failure.getFlyweightMessage(), field.equals("relname") ? "unsupported column type" : "Invalid column");
+                        }
                     }
                 }
             } finally {

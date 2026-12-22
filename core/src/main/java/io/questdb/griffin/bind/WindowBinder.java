@@ -1545,7 +1545,7 @@ final class WindowBinder implements Mutable {
                     && syntax.getExclusionKind() == WindowExpression.EXCLUDE_NO_OTHERS
                     && !executionContext.isLiveViewCompile()
                     && syntax.getRowsLoKind() != WindowExpression.FOLLOWING) {
-                WindowContextImpl.checkRowsBound(rowsHi, syntax.getRowsHiExprPos(), "end");
+                WindowContextImpl.checkFollowingRowsBound(rowsHi, syntax.getRowsHiExprPos(), "end");
             }
             throw WindowContextImpl.unsupportedFrameEnd(syntax.getRowsHiKindPos());
         }

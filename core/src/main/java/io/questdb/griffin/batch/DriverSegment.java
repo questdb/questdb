@@ -52,10 +52,10 @@ import org.jetbrains.annotations.TestOnly;
 /**
  * A group of drivers that run in parallel over the morsels of its input, a table scan or the lanes of a fan-out, see
  * {@link SegmentInput}, delivering through the delivery each execution chooses for their consumer, see
- * {@link SegmentDelivery}: an ordered gather, a ready gather, a direct hand-off from a single driver, or local sinks
- * whose owner merges them. It is the source of the segment that consumes it, whose thread runs drivers itself when
- * nothing is ready, so the query completes without any worker as well. Over a dispatcher whose runtime has no workers
- * it runs one driver and launches nothing.
+ * {@link SegmentDelivery}: an ordered gather, a ready gather, which also takes the batches of a single driver, or
+ * local sinks whose owner merges them. It is the source of the segment that consumes it, whose thread runs drivers
+ * itself when nothing is ready, so the query completes without any worker as well. Over a dispatcher whose runtime has
+ * no workers it runs one driver and launches nothing.
  * A dispatcher that refuses a launch because it quiesces cancels the query, unless the consumer is a
  * fiber of the dispatcher's own runtime. A driver that finds the query interrupted records the interruption for the
  * consumer. A consumer with a task wait returns with saved state while its drivers run; a driver that is ready but
@@ -75,7 +75,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
     private final AsyncQueryErrorState driverError = new AsyncQueryErrorState();
     private final ObjList<BatchDriver> drivers;
     // the delivery of an execution that runs one driver
-    private final DirectHandoff direct;
+    private final ReadyGather single;
     private final SegmentInput input;
     private final boolean isFrameProjection;
     private final boolean isRowPreserving;
@@ -169,9 +169,10 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         }
         this.plannedDelivery = delivery;
         this.scheduler = new MorselScheduler();
-        this.direct = new DirectHandoff(scheduler, delivery.isArrivalFailure() && delivery.mode() == BatchDelivery.Mode.UNORDERED);
+        final boolean isSingleArrivalFailure = delivery.isArrivalFailure() && delivery.mode() == BatchDelivery.Mode.UNORDERED;
+        this.single = new ReadyGather(scheduler, isSingleArrivalFailure, 1);
         this.local = isLocal ? new LocalSinks(scheduler, delivery.isArrivalFailure(), spec.isYieldingEachStep()) : null;
-        this.delivery = isLocal ? local : direct;
+        this.delivery = isLocal ? local : single;
         this.input = input;
         this.spec = spec;
         this.scan = scan;
@@ -373,6 +374,11 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             runOnOwner();
         }
         activeDriverCount = hasWorkers() ? Math.min(drivers.size(), getDriverLimit()) : 1;
+        // a consumer on the runtime's only carrier cannot run beside its one driver: it runs the driver itself rather
+        // than dispatch it after each batch it takes
+        if (activeDriverCount == 1 && hasWorkers() && isOwnerOnRuntime() && getDriverLimit() == 1) {
+            runOnOwner();
+        }
         isDeliveredLocally = local != null;
         openDelivery();
         open.register(this);
@@ -664,8 +670,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
     /**
      * Opens the delivery of the execution, see {@link SegmentDelivery}: local sinks for drivers that keep the
-     * consumer's state; otherwise a direct hand-off from one driver, an ordered gather that restores serial order for a
-     * consumer that reads it, or a ready gather that hands batches over in arrival order.
+     * consumer's state; otherwise a ready gather of the one driver's batches, an ordered gather that restores serial
+     * order for a consumer that reads it, or a ready gather that hands batches over in arrival order.
      */
     private void openDelivery() {
         final MemoryTracker tracker = context.getMemoryTracker();
@@ -673,8 +679,9 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             local.open(tracker, activeDriverCount);
             delivery = local;
         } else if (activeDriverCount == 1) {
-            direct.open(tracker, 1);
-            delivery = direct;
+            // one producer queues its batches in order, so a consumer that reads serial order needs no gather
+            single.open(tracker, 1);
+            delivery = single;
         } else if (plannedDelivery.mode() == BatchDelivery.Mode.UNORDERED) {
             if (readyGather == null) {
                 readyGather = new ReadyGather(scheduler, plannedDelivery.isArrivalFailure(), drivers.size());

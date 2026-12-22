@@ -29,49 +29,36 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
-import org.jetbrains.annotations.Nullable;
 
 /**
  * The description of the source of a table function whose rows come in no page frames, see
  * {@link CursorBatchSource#of}: the function source of the plan and the columns the plan reads, as the rows of the
- * source or, for a cursor call in a SELECT list, as the fields of one RECORD column. Each execution builds the source over a factory of its own, which it
- * creates from the call as a generation of the plan creates it, so the function's arguments, which the source
- * evaluates as it opens, belong to that execution alone. The source of the plan's first execution builds over the
- * factory the planner created.
+ * source or, for a cursor call in a SELECT list, as the fields of one RECORD column. Each execution builds the source
+ * over a factory of its own, which it creates from the call as a generation of the plan creates it, so the function's
+ * arguments, which the source evaluates as it opens, belong to that execution alone. The source of the plan's first
+ * execution builds over the factory the call was typed with, which the sources keep until then.
  */
 final class FunctionSourceDescriptor extends SourceDescriptor<BatchSource> {
     private final IntList columnIndexes;
     private final boolean isRecord;
     private final FunctionSourcePlan plan;
-    // the factory the planner created, which the first build takes, or null
-    private @Nullable RecordCursorFactory firstFactory;
 
     /**
-     * {@code isRecord}: the source delivers the rows of the call as the fields of one RECORD column. Takes
-     * {@code firstFactory}, a factory of the call, which the first build builds over.
+     * {@code isRecord}: the source delivers the rows of the call as the fields of one RECORD column.
      */
-    FunctionSourceDescriptor(FunctionSourcePlan plan, IntList columnIndexes, boolean isRecord, RecordCursorFactory firstFactory) {
+    FunctionSourceDescriptor(FunctionSourcePlan plan, IntList columnIndexes, boolean isRecord) {
         this.plan = plan;
         this.columnIndexes = columnIndexes;
         this.isRecord = isRecord;
-        this.firstFactory = firstFactory;
-    }
-
-    @Override
-    public void close() {
-        firstFactory = Misc.free(firstFactory);
     }
 
     /**
-     * The source over a factory of the call, which the source owns on success or failure.
+     * The source over a factory of the call, which the source owns on success or failure: the one the sources keep for
+     * the plan's first execution, see {@link io.questdb.griffin.TableFunctionSources#peekSourceFactory}, or a new one.
      */
     @Override
     BatchSource build(ExecutionScope scope, int driver) throws SqlException {
-        RecordCursorFactory factory = firstFactory;
-        firstFactory = null;
-        if (factory == null) {
-            factory = scope.getFunctionInstantiator().takeSourceFactory(plan, scope.getExecutionContext());
-        }
+        final RecordCursorFactory factory = scope.getFunctionInstantiator().takeSourceFactory(plan, scope.getExecutionContext());
         final BatchSource source;
         try {
             source = CursorBatchSource.of(factory, columnIndexes);

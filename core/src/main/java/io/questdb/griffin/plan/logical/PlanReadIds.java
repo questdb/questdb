@@ -54,6 +54,10 @@ public final class PlanReadIds implements ExpressionVisitor, PlanExpressionVisit
             return expression;
         }
     };
+    private final PlanVisitor subtreeOuterIds = plan -> {
+        plan.visitReads(this);
+        return TreeWalk.CONTINUE;
+    };
     private final PlanVisitor subtreeReadIds = plan -> {
         plan.visitReads(nodeReadIds);
         return TreeWalk.CONTINUE;
@@ -90,6 +94,18 @@ public final class PlanReadIds implements ExpressionVisitor, PlanExpressionVisit
         this.sink = sink;
         try {
             plan.visitReads(nodeReadIds);
+        } finally {
+            this.sink = null;
+        }
+    }
+
+    /**
+     * Adds the ids of the outer columns the plan and each of its inputs read, with repeats.
+     */
+    public void collectSubtreeOuterIds(LogicalPlan plan, IntList sink) {
+        this.sink = sink;
+        try {
+            plan.walkTopDown(subtreeOuterIds);
         } finally {
             this.sink = null;
         }

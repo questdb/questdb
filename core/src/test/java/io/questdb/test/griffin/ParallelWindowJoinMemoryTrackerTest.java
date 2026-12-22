@@ -418,9 +418,15 @@ public class ParallelWindowJoinMemoryTrackerTest extends AbstractCairoTest {
         // pool to pick up. assertNoSlotLeakOnBreach coordinates each execution so a worker
         // acquires a slot before the owner can take over, then verifies that the cached factory
         // remains reusable.
-        // After the shared slave frame directory, 8 KiB admits the owner and worker maps (~6.5 KiB)
-        // but still breaches on the 4 KiB allocator chunk in a reducer holding a slot.
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2_816L + 8 * 1024);
+        // 8 KiB, not the 64 bytes the other cases use. The keyed atom charges its native maps to the
+        // tracker in initTimeFrameCursors(), which the owner runs before it dispatches a frame: for
+        // 8 symbols over an owner and four slots that is ~6.5 KiB (a 256-byte lookup map, five
+        // 896-byte slaveData maps, five 384-byte prevailing caches). Below that the ten keyed rows
+        // breach on the owner before a worker can take a slot, and assertNoSlotLeakOnBreach fails
+        // with "no worker acquired a slot". 8 KiB clears the init while leaving less than the 4 KiB
+        // group-by allocator chunk the reducers charge next, so every row still faults inside a
+        // reducer holding a slot.
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8 * 1024L);
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
             TestUtils.execute(

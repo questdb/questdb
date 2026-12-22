@@ -75,7 +75,7 @@ final class CompiledPredicates implements FilterDescriptor.JitSource {
             Misc.free(template, th);
             throw th;
         }
-        generator.hasCompiledFilter |= template != null;
+        generator.state.hasCompiledFilter |= template != null;
         return template != null ? template.share() : null;
     }
 

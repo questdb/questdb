@@ -99,31 +99,31 @@ public class ScalarLoweringTest extends AbstractCairoTest {
             (false, 0::BYTE, 0::SHORT, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
              NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
             (false, 0::BYTE, 0::SHORT, '0', 0, 0, '1970-01-01'::DATE, '1970-01-01T00:00:00.000000Z'::TIMESTAMP,
-             '1970-01-01T00:00:00.000000000Z'::TIMESTAMP_NS, 0.0::FLOAT, -0.0, '', '', '', '', '0x00'::LONG256, to_long128(0, 0),
+             '1970-01-01T00:00:00.000000000Z'::TIMESTAMP_NS, CAST(0.0 AS FLOAT), -0.0, '', '', '', '', '0x00'::LONG256, to_long128(0, 0),
              #000000, #00, rnd_bin(1, 4, 0), '00000000-0000-0000-0000-000000000000'::UUID, '0.0.0.1'::IPV4, '0'::DECIMAL(18,4),
              '0'::DECIMAL(38,5), ARRAY[0.0]),
             (true, -128::BYTE, -32768::SHORT, 'Z', -2_147_483_647, -9_223_372_036_854_775_807, '1969-12-31T23:59:59.999Z'::DATE,
-             '1969-12-31T23:59:59.999999Z'::TIMESTAMP, '1969-12-31T23:59:59.999999999Z'::TIMESTAMP_NS, -3.4028234E38::FLOAT,
+             '1969-12-31T23:59:59.999999Z'::TIMESTAMP, '1969-12-31T23:59:59.999999999Z'::TIMESTAMP_NS, -CAST(3.4028234E38 AS FLOAT),
              -1.7976931348623157E308, 'Ā-1', 'Ā-1', 'Ā-1', 'Ā-1', '0x01'::LONG256, to_long128(-1, -1), #zzzzzz, #zz, rnd_bin(1, 4, 0),
              'ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID, '255.255.255.255'::IPV4, '-99999999999999.9999'::DECIMAL(18,4),
              '-999999999999999999999999999999999.99999'::DECIMAL(38,5), ARRAY[-1.0, -2.5]),
             (true, 127::BYTE, 32767::SHORT, '9', 2_147_483_647, 9_223_372_036_854_775_807, '9999-12-31T23:59:59.999Z'::DATE,
-             '9999-12-31T23:59:59.999999Z'::TIMESTAMP, '2261-12-31T23:59:59.999999999Z'::TIMESTAMP_NS, 3.4028234E38::FLOAT,
+             '9999-12-31T23:59:59.999999Z'::TIMESTAMP, '2261-12-31T23:59:59.999999999Z'::TIMESTAMP_NS, CAST(3.4028234E38 AS FLOAT),
              1.7976931348623157E308, '𝄞😀', '𝄞😀', '𝄞😀', '𝄞😀', '0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'::LONG256,
              to_long128(9_223_372_036_854_775_807, 9_223_372_036_854_775_807), #s00000, #s0, rnd_bin(1, 4, 0),
              '7fffffff-ffff-ffff-7fff-ffffffffffff'::UUID, '127.0.0.1'::IPV4, '99999999999999.9999'::DECIMAL(18,4),
              '999999999999999999999999999999999.99999'::DECIMAL(38,5), ARRAY[1.0E308, 4.9E-324]),
             (false, 1::BYTE, -1::SHORT, 'é', -1, -1, '2024-02-29'::DATE, '2024-02-29T12:00:00.000001Z'::TIMESTAMP,
-             '2024-02-29T12:00:00.000000001Z'::TIMESTAMP_NS, (1.0 / 0)::FLOAT, -1.0 / 0, '42', '42', '42', '42', '0x02'::LONG256,
+             '2024-02-29T12:00:00.000000001Z'::TIMESTAMP_NS, CAST(1.0 / 0 AS FLOAT), -1.0 / 0, '42', '42', '42', '42', '0x02'::LONG256,
              to_long128(1, 2), #u33d8b, #u3, rnd_bin(1, 4, 0), '11111111-2222-3333-4444-555555555555'::UUID, '1.2.3.4'::IPV4,
              '-0.0001'::DECIMAL(18,4), '0.00001'::DECIMAL(38,5), ARRAY[-0.0]),
             (true, 42::BYTE, 300::SHORT, 'a', 42, 42, '2024-01-02T03:04:05.006Z'::DATE, '2024-01-02T03:04:05.123456Z'::TIMESTAMP,
-             '2024-01-02T03:04:05.123456789Z'::TIMESTAMP_NS, 1.5::FLOAT, 4.9E-324, '2024-01-02T03:04:05.123456Z',
+             '2024-01-02T03:04:05.123456789Z'::TIMESTAMP_NS, CAST(1.5 AS FLOAT), 4.9E-324, '2024-01-02T03:04:05.123456Z',
              '2024-01-02T03:04:05.123456Z', '2024-01-02T03:04:05.123456Z', '2024-01-02T03:04:05.123456Z', '0x03'::LONG256,
              to_long128(42, 0), #sp052w, #sp, rnd_bin(1, 4, 0), 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::UUID, '10.1.2.3'::IPV4,
              '1.25'::DECIMAL(18,4), '12345.67891'::DECIMAL(38,5), ARRAY[1.0, 2.0]),
             (false, -42::BYTE, -300::SHORT, ' ', -42, -42, '1900-06-15'::DATE, '1900-06-15T00:00:00.000000Z'::TIMESTAMP,
-             '1900-06-15T00:00:00.000000000Z'::TIMESTAMP_NS, -1.5::FLOAT, 2.5, 'abc', 'abc', 'abc', 'abc', NULL, NULL, #ezs42e, #ez,
+             '1900-06-15T00:00:00.000000000Z'::TIMESTAMP_NS, -CAST(1.5 AS FLOAT), 2.5, 'abc', 'abc', 'abc', 'abc', NULL, NULL, #ezs42e, #ez,
              NULL, NULL, '192.168.0.1'::IPV4, '-1.25'::DECIMAL(18,4), '-12345.67891'::DECIMAL(38,5), ARRAY[NaN, 3.0])
             """;
     // the sweep table: a column of each type a signature accepts, and an alternative of another width or precision
@@ -200,6 +200,12 @@ public class ScalarLoweringTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute(ROUTE_SWEEP_TABLE);
             execute(ROUTE_SWEEP_ROWS);
+            // an infinite constant folds to NULL, a product that overflows at run time stores the infinity
+            execute("""
+                    INSERT INTO sweep (c_float, c_double, c_arr)
+                    SELECT CAST(3 - 2 * x AS FLOAT) * CAST(3.4028235E38 AS FLOAT) * CAST(x + 1 AS FLOAT), (3 - 2 * x) * 1.7976931348623157E308 * (x + 1),
+                        ARRAY[(3 - 2 * x) * 1.7976931348623157E308 * (x + 1), 1.0]
+                    FROM long_sequence(2)""");
             final StringSink failures = new StringSink();
             final ObjList<RouteCall> calls = new ObjList<>();
             final ObjList<FunctionFactoryDescriptor> overloads = scalarOverloads();
@@ -220,8 +226,9 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                         break;
                     }
                     final String batch = call.run(QueryEngine.BATCH);
-                    // a call whose value varies from one execution to the next is checked for its route alone
-                    if (!isVolatile && !batch.equals(legacy)) {
+                    // a call whose value varies from one execution to the next, or that differs by design, is checked for its
+                    // route alone
+                    if (!isVolatile && !isCharToLong256(overload, call) && !batch.equals(legacy)) {
                         failures.put(overload.getFactory().getSignature()).put(": ").put(call.sql).put('\n')
                                 .put("legacy:\n").put(legacy).put("batch:\n").put(batch).put('\n');
                     }
@@ -415,6 +422,70 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                         Assert.fail("expected ImplicitCastException for " + mode);
                     } catch (ImplicitCastException expected) {
                         TestUtils.assertContains(expected.getFlyweightMessage(), "inconvertible value");
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(saved);
+                bindVariableService.clear();
+            }
+        });
+    }
+
+    @Test
+    public void testGuardedReadPicksItsReadAtEachExecution() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE gr_l (k INT)");
+            execute("CREATE TABLE gr_r (k INT, s SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO gr_l VALUES (1), (2), (3)");
+            execute("""
+                    INSERT INTO gr_r VALUES
+                        (1, 'a', 10, '2024-01-01T00:00:00.000000Z'),
+                        (1, 'b', 20, '2024-01-02T00:00:00.000000Z'),
+                        (2, 'c', 30, '2024-01-03T00:00:00.000000Z')
+                    """);
+            // The filter would drop rows of gr_r before the join, which may add rows the join NULL-extends: only an
+            // execution whose filter rejects such a row reads gr_r through it. The guard of the second query waits.
+            final String[] queries = {
+                    "SELECT l.k, r.s, r.v FROM gr_l l LEFT JOIN gr_r r ON l.k = r.k WHERE r.ts >= $1 ORDER BY l.k, r.v",
+                    "SELECT l.k, r.s, r.v FROM gr_l l LEFT JOIN gr_r r ON l.k = r.k"
+                            + " WHERE r.ts >= CASE WHEN wait_wal_table('gr_r') THEN $1::TIMESTAMP END ORDER BY l.k, r.v",
+            };
+            final String[][] executions = {
+                    {"2024-01-02T00:00:00.000000Z", "k\ts\tv\n1\tb\t20\n2\tc\t30\n"},
+                    // NULL is at or after NULL, so the row of the unmatched key 3 stays, and no other
+                    {null, "k\ts\tv\n3\t\tnull\n"},
+                    {"2024-01-03T00:00:00.000000Z", "k\ts\tv\n2\tc\t30\n"},
+                    // The guard fails, so the read keeps every row, and the filter over the joined rows fails. The cast
+                    // of the second query reads the text as NULL instead.
+                    {"not-a-timestamp", "k\ts\tv\n3\t\tnull\n"},
+                    {"2024-02-01T00:00:00.000000Z", "k\ts\tv\n"},
+            };
+            final QueryEngine saved = sqlExecutionContext.getQueryEngine();
+            final StringSink rows = new StringSink();
+            try (var compiler = engine.getSqlCompiler()) {
+                for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(mode);
+                    for (int i = 0; i < queries.length; i++) {
+                        bindVariableService.clear();
+                        bindVariableService.setStr(0, executions[0][0]);
+                        rows.clear();
+                        TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + queries[i], rows);
+                        TestUtils.assertContains(rows, "Conditional Filter");
+                        try (RecordCursorFactory factory = select(queries[i])) {
+                            for (String[] execution : executions) {
+                                bindVariableService.setStr(0, execution[0]);
+                                final boolean isFailing = i == 0 && "not-a-timestamp".equals(execution[0]);
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    rows.clear();
+                                    CursorPrinter.println(cursor, factory.getMetadata(), rows);
+                                    Assert.assertFalse(isFailing);
+                                    TestUtils.assertEquals(mode + " " + queries[i] + " of " + execution[0], execution[1], rows);
+                                } catch (ImplicitCastException e) {
+                                    Assert.assertTrue(isFailing);
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `not-a-timestamp`");
+                                }
+                            }
+                        }
                     }
                 }
             } finally {
@@ -747,6 +818,15 @@ public class ScalarLoweringTest extends AbstractCairoTest {
         return name.startsWith(prefix) ? name.substring(prefix.length()) : name;
     }
 
+    /**
+     * Whether {@code call} casts a CHAR to LONG256: legacy prints a cast column or bind variable as the code of its
+     * character, and stores and compares it as the digit the character spells, which the batch engine reads everywhere,
+     * see {@code BatchEngineTest#testWideCastColumnKernels}.
+     */
+    private static boolean isCharToLong256(FunctionFactoryDescriptor overload, RouteCall call) {
+        return overload.getFactory().getSignature().equals("cast(Ah)") || call.sql.contains("CAST(c_char AS LONG256)");
+    }
+
     private static String tableFunctionCall(String signature) {
         if (signature.endsWith("()")) {
             return signature;
@@ -924,7 +1004,7 @@ public class ScalarLoweringTest extends AbstractCairoTest {
                 case ColumnType.DATE -> new RouteType(tag, "DATE", "c_date", null, new String[]{"'2024-01-02'::DATE"}, (s, i) -> s.setDate(i, 1_704_153_600_000L));
                 case ColumnType.TIMESTAMP -> new RouteType(tag, "TIMESTAMP", "c_ts", "c_tsn",
                         new String[]{"'2024-01-02T03:04:05.123456Z'::TIMESTAMP", "'2024-01-01'::TIMESTAMP"}, (s, i) -> s.setTimestamp(i, 1_704_164_645_123_456L));
-                case ColumnType.FLOAT -> new RouteType(tag, "FLOAT", "c_float", null, new String[]{"1.5::FLOAT"}, (s, i) -> s.setFloat(i, 1.5f));
+                case ColumnType.FLOAT -> new RouteType(tag, "FLOAT", "c_float", null, new String[]{"CAST(1.5 AS FLOAT)"}, (s, i) -> s.setFloat(i, 1.5f));
                 case ColumnType.DOUBLE -> new RouteType(tag, "DOUBLE", "c_double", null, new String[]{"2.5", "NULL::DOUBLE"}, (s, i) -> s.setDouble(i, 2.5));
                 case ColumnType.STRING -> new RouteType(tag, "STRING", "c_str", null, TEXT_CONSTANTS, (s, i) -> s.setStr(i, "abc"));
                 case ColumnType.VARCHAR -> new RouteType(tag, "VARCHAR", "c_varchar", null, varchar(TEXT_CONSTANTS), (s, i) -> s.setVarchar(i, new Utf8String("abc")));

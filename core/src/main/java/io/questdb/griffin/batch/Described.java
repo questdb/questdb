@@ -26,24 +26,47 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.griffin.SqlException;
-import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
 /**
  * What a plan describes of an object that each execution builds, such as an operator, a source or a table scan: plan
- * facts only, from which the descriptor builds the object of each driver of each execution in the
- * {@link ExecutionScope} of that execution, see {@link #instantiate}.
- * <p>
- * The first build of a descriptor, part of the plan's first execution, learns what the plan reads of it, see
- * {@link #learn} and {@link #isDescribed()}. Every build lowers its expressions under the descriptor's
- * {@link ExpressionPlanData}, which caches the calls lowering resolves. A planner that needs what a build learns builds
- * the object as it describes the plan, see {@link #describe}: the scope keeps the object, and the first execution's
- * instantiation of the descriptor takes it, as every instantiation builds its object, with the same checks.
+ * facts only, fixed as the planner constructs the descriptor, or, for the few that a consumer the planner describes
+ * later decides, before the plan is described whole, see {@link #checkDescribing}, from which the descriptor builds the
+ * object of each driver of each execution, the first included, in the {@link ExecutionScope} of that execution, see
+ * {@link #instantiate}. Every build lowers its expressions under the descriptor's {@link ExpressionPlanData}, which
+ * caches the calls lowering resolves; see physical-plan.md.
  */
 abstract class Described<T extends QuietCloseable> implements QuietCloseable {
-    private final ExpressionPlanData planData = new ExpressionPlanData();
-    private boolean isDescribed;
+    private final ExpressionPlanData planData;
+    // the labels that show the node in EXPLAIN, bottom up, which the planners add as they describe the plan, or null
+    // for a node EXPLAIN shows as part of another, see #show
+    private @Nullable ObjList<ExplainNode> labels;
+    // the plan is described whole and took its EXPLAIN tree, which reads every node, see #checkDescribing
+    private boolean isExplained;
+
+    Described() {
+        this(new ExpressionPlanData());
+    }
+
+    /**
+     * {@code planData}: the plan data under which the planner lowered the node's expressions as it constructed the node,
+     * see {@link ExecutionScope#planColumn}, which every build reads.
+     */
+    Described(ExpressionPlanData planData) {
+        this.planData = planData;
+    }
+
+    /**
+     * The node of the tree EXPLAIN shows for {@code label}, see {@link #explainOver}: a copy, so that the labels the
+     * node holds stay as the planners left them, which runs on {@code workers} drivers, or as many as the label says
+     * where {@code workers} is 0.
+     */
+    private static ExplainNode labelOf(ExplainNode label, int workers) {
+        final ExplainNode node = label.copyLabel();
+        return workers > 0 ? node.workers(workers) : node;
+    }
 
     /**
      * Frees what the descriptor owns, nothing unless a descriptor says otherwise.
@@ -53,38 +76,12 @@ abstract class Described<T extends QuietCloseable> implements QuietCloseable {
     }
 
     /**
-     * Builds the object of driver {@code driver} of the plan's first execution as the plan is described, which the
-     * scope keeps for the instantiation of that driver, with the reads of tables the build added.
-     */
-    final void describe(ExecutionScope scope, int driver) throws SqlException {
-        scope.beginDescription();
-        final T object;
-        try {
-            object = newInstance(scope, driver);
-        } catch (Throwable th) {
-            scope.endDescription();
-            throw th;
-        }
-        try {
-            scope.keep(this, driver, object);
-        } catch (Throwable th) {
-            Misc.free(object, th);
-            throw th;
-        }
-    }
-
-    final void describe(ExecutionScope scope) throws SqlException {
-        describe(scope, 0);
-    }
-
-    /**
-     * The object of driver {@code driver} of the execution of {@code scope}, which the caller owns: the object the
-     * scope keeps for the descriptor, or a new one, completed with what the execution has only once it instantiates,
-     * see {@link #adopt}.
+     * The object of driver {@code driver} of the execution of {@code scope}, which the caller owns, completed with what
+     * the execution has only once it instantiates, see {@link #adopt}.
      */
     final T instantiate(ExecutionScope scope, int driver) throws SqlException {
-        final T kept = scope.take(this, driver);
-        final T object = adopt(scope, kept != null ? kept : newInstance(scope, driver));
+        scope.onInstantiate();
+        final T object = adopt(scope, newInstance(scope, driver));
         assert describes(object) : getClass().getSimpleName() + " built an object other than it describes";
         return object;
     }
@@ -94,33 +91,90 @@ abstract class Described<T extends QuietCloseable> implements QuietCloseable {
     }
 
     /**
-     * Whether the first build of the descriptor completed. A build that runs while it is false describes the plan:
-     * it lays out what later builds read.
+     * What EXPLAIN shows of the node over the trees of its inputs, {@code first} and {@code second} where not null: its
+     * labels, the lowest over the inputs in order and each other over the one below, or its only input where no label
+     * shows the node, as part of that input. The labels show their own workers.
      */
-    final boolean isDescribed() {
-        return isDescribed;
+    final ExplainNode explainOver(@Nullable ExplainNode first, @Nullable ExplainNode second) {
+        return explainOver(first, second, 0);
+    }
+
+    /**
+     * As {@link #explainOver(ExplainNode, ExplainNode)}, for a node that runs on {@code workers} drivers, which its
+     * labels show, or 0 where they show their own.
+     */
+    final ExplainNode explainOver(@Nullable ExplainNode first, @Nullable ExplainNode second, int workers) {
+        isExplained = true;
+        if (labels == null) {
+            assert first != null && second == null : getClass().getSimpleName() + " shows no label over its inputs";
+            return first;
+        }
+        ExplainNode node = labelOf(labels.getQuick(0), workers);
+        if (first != null) {
+            node.child(first);
+        }
+        if (second != null) {
+            node.child(second);
+        }
+        return explainAbove(node, workers);
+    }
+
+    /**
+     * What EXPLAIN shows of the node over the trees of {@code inputs}, see
+     * {@link #explainOver(ExplainNode, ExplainNode, int)}.
+     */
+    final ExplainNode explainOver(ObjList<ExplainNode> inputs, int workers) {
+        isExplained = true;
+        assert labels != null : getClass().getSimpleName() + " shows no label over its inputs";
+        final ExplainNode node = labelOf(labels.getQuick(0), workers);
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            node.child(inputs.getQuick(i));
+        }
+        return explainAbove(node, workers);
+    }
+
+    /**
+     * The labels of the node other than its lowest, each over the one below, over {@code lowest}.
+     */
+    private ExplainNode explainAbove(ExplainNode lowest, int workers) {
+        ExplainNode node = lowest;
+        for (int i = 1, n = labels.size(); i < n; i++) {
+            node = labelOf(labels.getQuick(i), workers).child(node);
+        }
+        return node;
+    }
+
+    /**
+     * Shows the node in EXPLAIN as {@code label}, above the labels that show it already, which the planners add as they
+     * describe the plan; returns the label.
+     */
+    final ExplainNode show(ExplainNode label) {
+        checkDescribing();
+        if (labels == null) {
+            labels = new ObjList<>(1);
+        }
+        labels.add(label);
+        return label;
+    }
+
+    /**
+     * Checks that the planners still describe the plan, as every write of a node after its constructor does: the plan
+     * reads the whole tree for EXPLAIN once they are done, see {@link BatchPlan}, before it builds an execution, and
+     * nothing changes a node afterwards.
+     */
+    final void checkDescribing() {
+        assert !isExplained : getClass().getSimpleName() + " changed after the plan was described";
     }
 
     /**
      * A new object of driver {@code driver} of the execution of {@code scope}, which the caller owns, built under the
-     * descriptor's plan data; the first one learns what the plan reads of the descriptor. A descriptor that another
-     * one owns, and whose object that one's object owns, is built so, see {@link AggregateDescriptor}.
+     * descriptor's plan data. A descriptor that another one owns, and whose object that one's object owns, is built so,
+     * see {@link AggregateDescriptor}.
      */
     final T newInstance(ExecutionScope scope, int driver) throws SqlException {
-        final T object;
         try (QuietCloseable ignored = scope.enter(planData, scalarCopies(scope, driver))) {
-            object = build(scope, driver);
+            return build(scope, driver);
         }
-        if (!isDescribed) {
-            try {
-                learn(object);
-            } catch (Throwable th) {
-                Misc.free(object, th);
-                throw th;
-            }
-            isDescribed = true;
-        }
-        return object;
     }
 
     /**
@@ -144,12 +198,6 @@ abstract class Described<T extends QuietCloseable> implements QuietCloseable {
      */
     boolean describes(T object) {
         return true;
-    }
-
-    /**
-     * Records what the plan reads of the descriptor from {@code first}, its first object.
-     */
-    void learn(T first) {
     }
 
     /**

@@ -30,7 +30,6 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
-import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -96,46 +95,15 @@ final class PartialAggregateDescriptor extends OperatorDescriptor<BatchPartialAg
      */
     static BatchPartialAggregate newPartial(CairoConfiguration configuration, AggregatePlan plan, RecordMetadata base, boolean isEmittingKeys,
                                             boolean isSharded, boolean isMorselMerged, @Nullable PartitionAggregateDescriptor partition, ExecutionScope scope) throws SqlException {
-        if (BatchAggregateCompiler.isRouted(plan.getAggregates())) {
-            return newKernelPartial(configuration, plan, base, isEmittingKeys, isSharded, isMorselMerged, partition, scope);
-        }
-        assert !isMorselMerged : "a partial state per morsel holds the states of kernels";
-        final AggregateDescriptor.Assembly assembly = AggregateDescriptor.Assembly.of(plan, partition == null ? base : partition.argumentInput, true, false, partition, scope);
-        AggregateState state = null;
+        assert !isMorselMerged || BatchAggregateCompiler.isRouted(plan.getAggregates()) : "a partial state per morsel holds the states of kernels";
+        final AggregateAssembly assembly = AggregateAssembly.of(configuration, plan, partition == null ? base : partition.argumentInput, true,
+                partition == null, false, partition, scope);
         try {
-            final boolean isOrdered = plan.getStreamKeyIndex() >= 0 && (isEmittingKeys || partition != null);
-            state = assembly.newState(configuration, scope, base, null, partition == null && LogicalPlans.hasTableOrderAggregate(plan.getAggregates()), isOrdered);
-            return new BatchPartialAggregate(state, assembly.columns, base.getColumnCount(), configuration, assembly.keyTypes, assembly.valueTypes,
-                    isEmittingKeys, isSharded, false);
-        } catch (Throwable th) {
-            Misc.free(state, th);
-            assembly.free(th);
-            throw th;
-        }
-    }
-
-    /**
-     * The partial state of a driver of an aggregate of {@code plan}, whose calls their kernels evaluate, over rows of
-     * {@code base}, which the caller owns.
-     */
-    private static BatchPartialAggregate newKernelPartial(CairoConfiguration configuration, AggregatePlan plan, RecordMetadata base,
-                                                          boolean isEmittingKeys, boolean isSharded, boolean isMorselMerged, @Nullable PartitionAggregateDescriptor partition, ExecutionScope scope)
-            throws SqlException {
-        final AggregateDescriptor.KernelAssembly assembly = AggregateDescriptor.KernelAssembly.of(configuration, plan, partition == null ? base : partition.argumentInput, true,
-                partition == null && BatchAggregateCompiler.comparesRowOrder(plan.getAggregates()), false, partition, scope);
-        AggregateState state = null;
-        try {
-            final boolean isOrdered = plan.getStreamKeyIndex() >= 0 && (isEmittingKeys || partition != null);
-            state = assembly.newState(configuration, scope, base, null, isOrdered);
+            final AggregateState state = assembly.newState(scope, base, null, plan.getStreamKeyIndex() >= 0 && (isEmittingKeys || partition != null));
             return new BatchPartialAggregate(state, assembly.columns, base.getColumnCount(), configuration, assembly.keyTypes, assembly.valueTypes,
                     isEmittingKeys, isSharded, isMorselMerged);
         } catch (Throwable th) {
-            if (state != null) {
-                Misc.free(state, th);
-                assembly.freeColumns(th);
-            } else {
-                assembly.free(th);
-            }
+            assembly.free(th);
             throw th;
         }
     }

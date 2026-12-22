@@ -53,6 +53,14 @@ final class MarkoutJoinDescriptor extends OperatorDescriptor<BatchMarkoutJoin> {
         this.offsetIndex = offsetIndex;
     }
 
+    /**
+     * What EXPLAIN shows of the join: its labels over {@code input}, the master, then the slave.
+     */
+    @Override
+    ExplainNode explain(ExplainNode input, int workers) {
+        return explainOver(input, slave.explain(), workers);
+    }
+
     @Override
     public void close() {
         Misc.free(slave);

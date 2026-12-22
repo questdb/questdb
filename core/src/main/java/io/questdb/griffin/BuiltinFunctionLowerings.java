@@ -766,6 +766,8 @@ public final class BuiltinFunctionLowerings {
         SCALAR.put(io.questdb.griffin.engine.functions.str.StrPosCharFunctionFactory.class, ScalarLowering.Operation.STRPOS);
         SCALAR.put(io.questdb.griffin.engine.functions.str.StrPosFunctionFactory.class, ScalarLowering.Operation.STRPOS);
         SCALAR.put(io.questdb.griffin.engine.functions.str.StrPosVarcharFunctionFactory.class, ScalarLowering.Operation.STRPOS);
+        SCALAR.put(io.questdb.griffin.engine.functions.str.SubStringFromFunctionFactory.class, ScalarLowering.Operation.SUBSTRING);
+        SCALAR.put(io.questdb.griffin.engine.functions.str.SubStringFromVarcharFunctionFactory.class, ScalarLowering.Operation.SUBSTRING);
         SCALAR.put(io.questdb.griffin.engine.functions.str.SubStringFunctionFactory.class, ScalarLowering.Operation.SUBSTRING);
         SCALAR.put(io.questdb.griffin.engine.functions.str.SubStringVarcharFunctionFactory.class, ScalarLowering.Operation.SUBSTRING);
         SCALAR.put(io.questdb.griffin.engine.functions.str.ToCharBinFunctionFactory.class, ScalarLowering.Operation.TO_CHAR_BINARY);

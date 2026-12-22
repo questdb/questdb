@@ -56,6 +56,14 @@ final class ProbeInputDescriptor extends SourceDescriptor<BatchSetDirectory.Prob
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, left), build));
     }
 
+    /**
+     * What EXPLAIN shows of the input: its labels over the left branch, then the right one, whose tuples the build adds.
+     */
+    @Override
+    ExplainNode explain() {
+        return explainOver(left.explain(), build.explain());
+    }
+
     @Override
     BatchSetDirectory.ProbeInput build(ExecutionScope scope, int driver) throws SqlException {
         final BatchPipeline probing = left.instantiate(scope);

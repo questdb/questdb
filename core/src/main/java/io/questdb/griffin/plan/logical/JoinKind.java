@@ -48,13 +48,31 @@ public enum JoinKind {
      * which join ordering moved past that step: each row the step NULL-extends on its master side joins once, with
      * this input's columns NULL and without its ON clause evaluating, and every other row joins as in a LEFT step.
      */
-    OUTER_LEFT;
+    OUTER_LEFT,
+    /**
+     * Emits each row of the inputs before it once when some row of its input passes its ON condition, and none of its
+     * input's columns: {@code EXISTS} and {@code IN} with a sub-query, which only the batch engine runs.
+     */
+    SEMI,
+    /**
+     * Emits each row of the inputs before it once when no row of its input passes its ON condition, and none of its
+     * input's columns: {@code NOT EXISTS} and {@code NOT IN} with a sub-query, which only the batch engine runs.
+     */
+    ANTI;
 
     /**
      * True when the step does not commute with the steps around it: every kind but INNER and CROSS.
      */
     public boolean isBarrier() {
         return this != INNER && this != CROSS;
+    }
+
+    /**
+     * True when the step only filters the rows of the inputs before it: it emits each of them at most once and none of
+     * its own input's columns, which nothing after the step reads.
+     */
+    public boolean isFiltering() {
+        return this == SEMI || this == ANTI;
     }
 
     /**
@@ -110,7 +128,8 @@ public enum JoinKind {
     }
 
     /**
-     * True when the step matches rows by its ON condition alone: CROSS, INNER and the outer joins.
+     * True when the step matches rows by its ON condition alone: CROSS, INNER, the outer joins, and SEMI and ANTI,
+     * which keep or drop each row of their input by whether the condition matches any row of the step.
      */
     public boolean isRelational() {
         return !isTemporal() && this != UNNEST;

@@ -54,6 +54,7 @@ import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.ExplainPlanFactory;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
+import io.questdb.griffin.engine.StaleViewCheckFactory;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.table.ConditionalFilterRecordCursorFactory;
 import io.questdb.griffin.engine.table.MasterSuffixRows;
@@ -322,7 +323,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         String table = null;
         try {
             if (model.getModelType() != ExecutionModel.QUERY) {
-                if (factory instanceof BatchRecordCursorFactory) {
+                if (StaleViewCheckFactory.unwrap(factory) instanceof BatchRecordCursorFactory) {
                     // a batch plan shows the statement that consumes its rows as an operation of its own
                     statement = BatchExplain.statement(model.getModelType());
                     table = Chars.toString(model.getTableName());

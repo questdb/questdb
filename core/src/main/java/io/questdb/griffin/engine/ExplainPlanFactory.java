@@ -66,7 +66,7 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
      */
     public ExplainPlanFactory(RecordCursorFactory base, int format, @Nullable String statement, @Nullable String table) {
         super(METADATA);
-        assert statement == null || base instanceof BatchRecordCursorFactory;
+        assert statement == null || StaleViewCheckFactory.unwrap(base) instanceof BatchRecordCursorFactory;
         this.base = base;
         this.statement = statement;
         this.table = table;
@@ -155,7 +155,11 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
         }
 
         public void of(RecordCursorFactory base, SqlExecutionContext executionContext) throws SqlException {
-            if (base instanceof BatchRecordCursorFactory batch) {
+            // a batch plan over views shows its own operations; it opens no cursor, so it checks the views here
+            if (base instanceof StaleViewCheckFactory check) {
+                check.verifyViews();
+            }
+            if (StaleViewCheckFactory.unwrap(base) instanceof BatchRecordCursorFactory batch) {
                 if (format == ExplainModel.FORMAT_JSON) {
                     batch.explain((JsonPlanSink) planSink, statement, table, executionContext);
                     lines = planSink;

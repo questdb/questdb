@@ -38,6 +38,11 @@ public final class SqlHints {
     public static final String ENABLE_PRE_TOUCH_HINT = "enable_pre_touch";
     public static final String FORCE_USE_COVERING_HINT = "force_use_covering";
     public static final char HINTS_PARAMS_DELIMITER = ' ';
+    /**
+     * Leads the order of a join with the inputs it names, in the order it names them, see
+     * {@link io.questdb.griffin.plan.logical.JoinGraph#getOrderHint}.
+     */
+    public static final String JOIN_ORDER_HINT = "join_order";
     public static final String MARKOUT_HORIZON_HINT = "markout_horizon";
     public static final String NO_COVERING_HINT = "no_covering";
     public static final String NO_INDEX_HINT = "no_index";

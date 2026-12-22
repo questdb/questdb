@@ -57,8 +57,8 @@ import static io.questdb.griffin.batch.PlanRules.uniqueName;
  * operator would, and the operator keeps computing it with its own functions, which wait for the same WAL targets the
  * stage's waits have reached, so they no longer wait.
  * <p>
- * The description holds the expressions and the columns the stage appends, which the build of the plan's first
- * execution lays out; each execution builds the stage's functions again.
+ * The description holds the expressions and the columns the stage appends, which the planner lays out as it adds the
+ * expressions; each execution builds the stage's functions again.
  */
 final class PreEvaluation extends OperatorDescriptor<BatchLazyProjection> {
     private final RecordMetadata base;
@@ -77,7 +77,8 @@ final class PreEvaluation extends OperatorDescriptor<BatchLazyProjection> {
      * same columns, possibly followed by columns an earlier stage appended. It passes the rows on in place.
      */
     PreEvaluation(OutputSchema input, RecordMetadata base, RecordMetadata rows, boolean isRowByRow, boolean usesDemand) {
-        super(null);
+        // the stage drops no row
+        super(BatchLazyProjection.traits(false));
         this.input = input;
         this.base = base;
         this.rows = rows;
@@ -102,7 +103,7 @@ final class PreEvaluation extends OperatorDescriptor<BatchLazyProjection> {
     void add(BoundExpression expression) {
         assert isComputed(expression);
         if (indexOf(expression) < 0) {
-            expressions.add(expression);
+            append(expression);
         }
     }
 
@@ -175,15 +176,19 @@ final class PreEvaluation extends OperatorDescriptor<BatchLazyProjection> {
     void settle(BoundExpression expression) {
         assert !isComputed(expression) && SqlExecutionRequirements.requiresLiveWalProgress(expression);
         if (indexOf(expression) < 0) {
-            expressions.add(expression);
+            append(expression);
             settled.add(expression);
         }
     }
 
     /**
-     * The build that describes the plan lays out the columns the stage appends, which the operator reads, from the
-     * functions it builds.
+     * Appends the column of {@code expression}, which the stage computes as a function's value.
      */
+    private void append(BoundExpression expression) {
+        expressions.add(expression);
+        metadata.add(new TableColumnMetadata(uniqueName(metadata, "pre_evaluated"), expression.getDataType(), IndexType.NONE, 0, false, null));
+    }
+
     @Override
     BatchLazyProjection build(ExecutionScope scope, int driver) throws SqlException {
         assert expressions.size() > 0;
@@ -203,10 +208,8 @@ final class PreEvaluation extends OperatorDescriptor<BatchLazyProjection> {
                 final Function function = BatchExpression.recordFunction(expression, input, base, instantiator, context, memoizers);
                 functions.add(function);
                 inputIndexes.add(-1);
-                if (!isDescribed()) {
-                    metadata.add(new TableColumnMetadata(uniqueName(metadata, "pre_evaluated"), expression.getDataType(), IndexType.NONE, 0, false,
-                            function.getMetadata()));
-                }
+                // the value of a computed expression has no fields of its own
+                assert function.getMetadata() == null : "pre-evaluated expression of a RECORD column";
             }
             final ObjList<BatchLazyProjection.Level> levels = new ObjList<>(1);
             levels.add(new BatchLazyProjection.Level(metadata, functions, inputIndexes, false));

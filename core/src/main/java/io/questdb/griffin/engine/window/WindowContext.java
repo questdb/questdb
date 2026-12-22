@@ -32,8 +32,8 @@ import io.questdb.griffin.model.WindowExpression;
 
 public interface WindowContext {
     /**
-     * The most rows a ROWS frame bound counts: with the current row, a frame holds at most {@code Integer.MAX_VALUE}
-     * rows, which the int indexes of the functions' rings address.
+     * The most rows a bound counts of a ROWS frame that ends at a bounded FOLLOWING offset: with the current row, a
+     * frame holds at most {@code Integer.MAX_VALUE} rows, which the int indexes of the functions' rings address.
      */
     long MAX_ROWS_FRAME_BOUND = Integer.MAX_VALUE - 1;
 
@@ -136,5 +136,6 @@ public interface WindowContext {
      * {@code FollowingRowsFrame} evaluates a ROWS frame that ends at a bounded FOLLOWING offset.
      */
     void shiftFrame(long rowsLo);
+
     void validate(int position, boolean supportTNullsDesc) throws SqlException;
 }

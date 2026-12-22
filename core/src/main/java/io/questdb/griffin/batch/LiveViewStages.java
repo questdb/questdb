@@ -65,6 +65,7 @@ final class LiveViewStages {
      */
     private void compileInput(WindowPlan window, BatchLiveViewWindowFactory stage) throws SqlException {
         LogicalPlan node = window.getChild();
+        BatchFallibility.deriveValueFacts(node);
         final ObjList<ProjectPlan> projections = new ObjList<>();
         boolean isSerial = generator.configuration.getLiveViewRefreshMemoryLimitBytes() > 0;
         while (node instanceof ProjectPlan project) {
@@ -91,11 +92,11 @@ final class LiveViewStages {
         final ObjList<OperatorDescriptor<?>> stages = new ObjList<>(projections.size() + 1);
         try {
             if (predicate != null) {
-                stages.add(generator.describeFilter(predicate, null, scan.getOutput(), raw, raw, null, null, null));
+                stages.add(generator.describeFilter(predicate, null, scan.getOutput(), raw));
             }
             RecordMetadata metadata = raw;
             for (int i = projections.size() - 1; i >= 0; i--) {
-                metadata = generator.lowering.lower(projections.getQuick(i), null, null, metadata, stages, null);
+                metadata = generator.lowering.lower(projections.getQuick(i), null, null, metadata, stages, false);
             }
         } catch (Throwable th) {
             Misc.freeObjList(stages, th);
@@ -124,8 +125,8 @@ final class LiveViewStages {
     }
 
     /**
-     * The operators {@code stages} describe for each of {@code driverCount} drivers, the first driver's those the
-     * description built, see {@link Described#describe}. Consumes the descriptors, also on failure.
+     * The operators {@code stages} describe for each of {@code driverCount} drivers. Consumes the descriptors, also on
+     * failure.
      */
     private ObjList<ObjList<BatchOperator>> instances(ObjList<OperatorDescriptor<?>> stages, int driverCount) throws SqlException {
         final ObjList<ObjList<BatchOperator>> drivers = new ObjList<>(driverCount);
@@ -160,7 +161,7 @@ final class LiveViewStages {
         compileWindow(window, stage);
         if (output != null) {
             final ObjList<OperatorDescriptor<?>> stages = new ObjList<>(1);
-            final RecordMetadata metadata = generator.lowering.lower(output, null, null, stage.getMetadata(), stages, null);
+            final RecordMetadata metadata = generator.lowering.lower(output, null, null, stage.getMetadata(), stages, false);
             assert stages.size() == 1;
             stage.setOutputProjection(instances(stages, 1).getQuick(0).getQuick(0), metadata);
         }

@@ -33,6 +33,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.VarcharTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.DirectArray;
+import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -220,10 +221,11 @@ public class GeneratedAggregateKernelTest extends AbstractCairoTest {
                     try (Comparison comparison = new Comparison(overload, types, kernel)) {
                         final String name = overload.getFactory().getSignature() + " over " + ColumnType.nameOf(types[0])
                                 + (types[1] != ColumnType.UNDEFINED ? ", " + ColumnType.nameOf(types[1]) : "");
-                        Assert.assertEquals(name, ColumnTypes.sizeInBytes(comparison.valueTypes), kernel.mapValueSize());
+                        Assert.assertEquals(name, ColumnTypes.sizeInBytes(comparison.legacyTypes), kernel.mapValueSize());
                         // arg_max() and arg_min() keep the token of their row past legacy's value, see decision D5
                         final boolean isTieTokened = family == AggregateLowering.Family.ARG_MAX || family == AggregateLowering.Family.ARG_MIN;
-                        Assert.assertEquals(name, kernel.mapValueSize() + (isTieTokened ? Long.BYTES : 0), kernel.stateSize());
+                        final int extraSize = isTieTokened ? Long.BYTES : isIntegerSum(family, types[0]) ? Byte.BYTES : 0;
+                        Assert.assertEquals(name, kernel.mapValueSize() + extraSize, kernel.stateSize());
                         comparison.assertEmpty(name);
                         final ObjList<long[][][]> sequences = sequences(types, rnd);
                         for (int i = 0, n = sequences.size(); i < n; i++) {
@@ -580,6 +582,17 @@ public class GeneratedAggregateKernelTest extends AbstractCairoTest {
             Assert.assertEquals("[Avg128, Avg256, Avg256Of128, AvgLong, MinMax128, MinMax256, MinMaxFixed, Sum128, Sum256, Sum256Of128, SumLong]",
                     testedClasses.toString());
         });
+    }
+
+    /**
+     * Whether the kernel of {@code family} over {@code type} sums integers, which it does unlike legacy's function, see
+     * {@link IntegerSumModel}.
+     */
+    private static boolean isIntegerSum(AggregateLowering.Family family, int type) {
+        return family == AggregateLowering.Family.SUM && switch (ColumnType.tagOf(type)) {
+            case ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> true;
+            default -> false;
+        };
     }
 
     /**
@@ -2195,6 +2208,8 @@ public class GeneratedAggregateKernelTest extends AbstractCairoTest {
     private static final class Comparison implements AutoCloseable {
         // the bytes of the widest value
         private static final long VALUE_BYTES = 32;
+        // the map value of legacy's function, which differs from valueTypes where a model stands in for it
+        final ArrayColumnTypes legacyTypes = new ArrayColumnTypes();
         private final int argumentCount;
         private final long[][] current = new long[2][];
         private final long demandedRows;
@@ -2234,10 +2249,12 @@ public class GeneratedAggregateKernelTest extends AbstractCairoTest {
                 positions.add(i);
                 widths[i] = ColumnType.sizeOf(types[i]);
             }
-            function = (GroupByFunction) overload.getFactory().newInstance(0, args, positions, configuration, sqlExecutionContext);
+            final GroupByFunction legacy = (GroupByFunction) overload.getFactory().newInstance(0, args, positions, configuration, sqlExecutionContext);
+            legacy.initValueTypes(legacyTypes);
+            function = isIntegerSum(overload.getAggregateLowering(), types[0]) ? new IntegerSumModel(args.getQuick(0)) : legacy;
             function.initValueTypes(valueTypes);
             legacyValue = new FlyweightPackedMapValue(valueTypes);
-            legacySize = kernel.mapValueSize();
+            legacySize = (int) ColumnTypes.sizeInBytes(valueTypes);
             size = Math.max(kernel.stateSize(), 1);
             values = Unsafe.malloc(2 * MAX_ROWS * VALUE_BYTES, MemoryTag.NATIVE_DEFAULT);
             tokens = Unsafe.malloc(MAX_ROWS * 8L, MemoryTag.NATIVE_DEFAULT);
@@ -2604,6 +2621,68 @@ public class GeneratedAggregateKernelTest extends AbstractCairoTest {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * The sum of the values that are not NULL, modulo 2^64, or NULL without any. Legacy's function computes the same but
+     * for a partial sum of {@code Long.MIN_VALUE}, which it takes for NULL: the next value then starts the sum anew.
+     */
+    private static final class IntegerSumModel extends LongFunction implements GroupByFunction {
+        private final Function arg;
+
+        private IntegerSumModel(Function arg) {
+            this.arg = arg;
+        }
+
+        @Override
+        public void computeFirst(MapValue mapValue, Record record, long rowId) {
+            setNull(mapValue);
+            computeNext(mapValue, record, rowId);
+        }
+
+        @Override
+        public void computeNext(MapValue mapValue, Record record, long rowId) {
+            final long value = arg.getLong(record);
+            if (value != Numbers.LONG_NULL) {
+                mapValue.putLong(0, mapValue.getLong(0) + value);
+                mapValue.putBool(1, true);
+            }
+        }
+
+        @Override
+        public long getLong(Record rec) {
+            return rec.getBool(1) ? rec.getLong(0) : Numbers.LONG_NULL;
+        }
+
+        @Override
+        public int getValueIndex() {
+            return 0;
+        }
+
+        @Override
+        public void initValueIndex(int valueIndex) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void initValueTypes(ArrayColumnTypes columnTypes) {
+            columnTypes.add(ColumnType.LONG);
+            columnTypes.add(ColumnType.BOOLEAN);
+        }
+
+        @Override
+        public void merge(MapValue destValue, MapValue srcValue) {
+            if (srcValue.getBool(1)) {
+                destValue.putLong(0, destValue.getLong(0) + srcValue.getLong(0));
+                destValue.putBool(1, true);
+            }
+        }
+
+        @Override
+        public void setNull(MapValue mapValue) {
+            mapValue.putLong(0, 0);
+            mapValue.putBool(1, false);
         }
     }
 

@@ -31,6 +31,8 @@ import io.questdb.griffin.TableFunctionSources;
 import io.questdb.griffin.engine.functions.rnd.LongSequenceFunctionFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
@@ -40,6 +42,7 @@ import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -301,7 +304,15 @@ final class JoinStepRules {
         final ScanPlan master = scanUnderFilter(input);
         return master != null && master.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES && !isEmpty(master) && !master.isUpdate()
                 && !master.getTableToken().isLiveView()
-                && (master.getResidual() == null || !isGate(master.getResidualAlgorithm()) && !isSerial(master.getResidual()));
+                && (master.getResidual() == null || !isGate(master.getResidualAlgorithm()) && canDriveFilter(master.getResidual()));
+    }
+
+    /**
+     * Whether the drivers of a scan run {@code residual}, its filter, ahead of the probes: it runs in parallel, also by
+     * sharing the values of the scalar sub-queries it reads, for which no driver waits.
+     */
+    private static boolean canDriveFilter(BoundExpression residual) {
+        return !isSerial(residual) || PlanRules.isParallelScalarPredicate(residual) && !SqlExecutionRequirements.requiresLiveWalProgress(residual);
     }
 
     /**
@@ -322,20 +333,16 @@ final class JoinStepRules {
     }
 
     /**
-     * The table scan of the master whose drivers run the first step of the join, or null when the step runs over the
-     * batches of a serial stage or builds its master. A RIGHT block join starts a segment of its own, see
-     * {@link BatchJoinPlanner#rightBlockSegment}.
+     * The master the drivers of the first step of the join may read, see {@link BatchSegmentPlanner#drivingScan}, or null
+     * when the step runs over the batches of a serial stage or builds its master. A RIGHT block join starts a segment of
+     * its own, see {@link BatchJoinPlanner#rightBlockSegment}.
      */
-    static @Nullable ScanPlan drivingScan(ObjList<JoinInput> steps, StepAlgorithm algorithm) {
-        final JoinInput step = steps.getQuick(1);
+    static @Nullable LogicalPlan drivingInput(ObjList<JoinInput> steps, StepAlgorithm algorithm) {
         final LogicalPlan master = steps.getQuick(0).getInput();
         return switch (algorithm) {
-            case HASH_PROBE -> buildSide(step) == BuildSide.SLAVE && canDriveProbeScan(master) ? scanUnderFilter(master) : null;
-            case BLOCK, FRAME_LOOKUP -> {
-                final LogicalPlan driving = PlanRules.joinInput(master);
-                yield canDriveProbeScan(driving) ? scanUnderFilter(driving) : null;
-            }
-            case UNNEST -> canDriveProbeScan(master) ? scanUnderFilter(master) : null;
+            case HASH_PROBE -> buildSide(steps.getQuick(1)) == BuildSide.SLAVE ? master : null;
+            case BLOCK, FRAME_LOOKUP -> PlanRules.joinInput(master);
+            case UNNEST -> master;
             case SERIAL -> null;
         };
     }
@@ -398,7 +405,7 @@ final class JoinStepRules {
         for (int i = 1, n = steps.size(); i < n; i++) {
             final JoinInput step = steps.getQuick(i);
             final JoinKind kind = step.getJoinType();
-            if (!step.isKeyed() || kind != JoinKind.INNER && !kind.isOuter() || buildSide(step) != BuildSide.SLAVE) {
+            if (!step.isKeyed() || kind != JoinKind.INNER && !kind.isOuter() && !kind.isFiltering() || buildSide(step) != BuildSide.SLAVE) {
                 return false;
             }
         }
@@ -469,14 +476,83 @@ final class JoinStepRules {
             reason = switch (kind) {
                 case SPLICE -> "advances both inputs in timestamp order";
                 case UNNEST -> unnestReason(steps, index);
-                default -> step.isKeyed() ? hashProbeReason(steps, index) : blockReason(steps, index);
+                default -> isHashProbed(step) ? hashProbeReason(steps, index) : blockReason(steps, index);
             };
         }
         if (reason != null) {
             return new StepChoice(StepAlgorithm.SERIAL, parallelism.serial(reason));
         }
-        return new StepChoice(kind == JoinKind.UNNEST ? StepAlgorithm.UNNEST : step.isKeyed() ? StepAlgorithm.HASH_PROBE : StepAlgorithm.BLOCK,
+        return new StepChoice(kind == JoinKind.UNNEST ? StepAlgorithm.UNNEST : isHashProbed(step) ? StepAlgorithm.HASH_PROBE : StepAlgorithm.BLOCK,
                 parallelism.parallel(null));
+    }
+
+    /**
+     * Whether the drivers of relational step {@code step} probe a hash build of its input: a step with keys, and a SEMI
+     * or ANTI step without, which stops at the first build row that passes its ON residual.
+     */
+    static boolean isHashProbed(JoinInput step) {
+        return step.isKeyed() || step.getJoinType().isFiltering();
+    }
+
+    /**
+     * What the hash build of relational step {@code step} keeps in a key set of qdbr's key-set kernel, see
+     * {@link KeySetBuild}, or null when it keeps a key table: a SEMI or ANTI step with keys builds a key set, of the keys
+     * alone without ON residual, of a summary of one build column when the residual compares it with a probing column
+     * of the same integer type, else of its rows. {@code masterOutput} and {@code masterMetadata}: the rows the step
+     * probes with; {@code slaveMetadata}: the rows it builds, of the step's input.
+     */
+    static @Nullable KeySetBuild keySetBuild(JoinInput step, OutputSchema masterOutput, RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
+        if (!step.getJoinType().isFiltering() || !step.isKeyed()) {
+            return null;
+        }
+        final BoundExpression filter = stepFilter(step);
+        if (filter == null) {
+            return KeySetBuild.KEYS;
+        }
+        if (filter instanceof FunctionExpression comparison && comparison.getArgumentCount() == 2) {
+            final ComparisonOperator operator = comparison.getComparisonOperator();
+            if (operator != null && operator != ComparisonOperator.EQUAL
+                    && comparison.argumentAt(0) instanceof ColumnExpression left && comparison.argumentAt(1) instanceof ColumnExpression right) {
+                final OutputSchema slaveOutput = step.getInput().getOutput();
+                final KeySetBuild summary = summary(operator, left, right, slaveOutput, masterOutput, masterMetadata, slaveMetadata);
+                if (summary != null) {
+                    return summary;
+                }
+                final KeySetBuild mirrored = summary(operator.mirror(), right, left, slaveOutput, masterOutput, masterMetadata, slaveMetadata);
+                if (mirrored != null) {
+                    return mirrored;
+                }
+            }
+        }
+        return KeySetBuild.ROWS;
+    }
+
+    /**
+     * The name EXPLAIN gives the build column whose values {@code keySet}, the key set build of step {@code step} over
+     * rows of {@code slaveMetadata}, summarizes: qualified by the step's alias, when it has one.
+     */
+    static String buildValueName(JoinInput step, RecordMetadata slaveMetadata, KeySetBuild keySet) {
+        final CharSequence name = slaveMetadata.getColumnName(keySet.getBuildValueColumn());
+        final CharSequence alias = step.getBindingAlias();
+        return alias != null ? alias + "." + name : name.toString();
+    }
+
+    /**
+     * The summary of build column {@code build} for the residual {@code build operator probe}, or null when
+     * {@code build} is not a column of the build, {@code probe} not one of the probing rows, or they are not of one type
+     * a summary compares, see {@link KeySetBuild#isSummaryValueType}.
+     */
+    private static @Nullable KeySetBuild summary(ComparisonOperator operator, ColumnExpression build, ColumnExpression probe, OutputSchema slaveOutput,
+                                                 OutputSchema masterOutput, RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
+        final int buildColumn = slaveOutput.getColumnIndexById(build.getColumnId());
+        final int probeColumn = masterOutput.getColumnIndexById(probe.getColumnId());
+        if (buildColumn < 0 || probeColumn < 0) {
+            return null;
+        }
+        final int type = slaveMetadata.getColumnType(buildColumn);
+        return KeySetBuild.isSummaryValueType(type) && masterMetadata.getColumnType(probeColumn) == type
+                && build.getDataType() == type && probe.getDataType() == type
+                ? KeySetBuild.summary(operator, buildColumn, probeColumn, type) : null;
     }
 
     enum StepAlgorithm {

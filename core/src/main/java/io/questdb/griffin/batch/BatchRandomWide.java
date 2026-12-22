@@ -33,7 +33,6 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.griffin.engine.functions.rnd.RndFunctionFactory;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.Decimal128;
@@ -47,83 +46,77 @@ import io.questdb.std.Rnd;
  * The random values of a GEOHASH, a DECIMAL, a UUID, a LONG256, an INTERVAL or an array, which the generator a random
  * function prepares draws from the execution's random source, one draw for each value a legacy getter reads.
  */
-abstract class BatchRandomWide implements BatchKernel.State {
-    final RndFunctionFactory.Generator generator;
+abstract class BatchRandomWide<T extends RndFunctionFactory.Generator> implements BatchKernel.State {
+    final BatchRandomSource<T> source;
     Rnd random;
 
-    private BatchRandomWide(RndFunctionFactory.Generator generator) {
-        this.generator = generator;
+    private BatchRandomWide(BatchRandomSource<T> source) {
+        this.source = source;
     }
 
-    static BatchKernel compile(Function function, FunctionExpression call, BatchExpressionCompiler owner) {
+    static BatchKernel compile(FunctionExpression call, BatchExpressionCompiler owner) {
         final int type = call.getDataType();
-        if (function == NullConstant.NULL) {
-            // a NULL of no type, which no value is written for
-            return (row, output) -> {
-            };
-        }
-        final RndFunctionFactory.Generator generator = (RndFunctionFactory.Generator) function;
         return owner.register(switch (ColumnType.tagOf(type)) {
-            case ColumnType.ARRAY -> new RandomArray(generator, type);
-            case ColumnType.DECIMAL128 -> new RandomDecimal128(generator);
-            case ColumnType.DECIMAL256 -> new RandomDecimal256(generator);
-            case ColumnType.INTERVAL -> new RandomInterval(generator);
-            case ColumnType.LONG256 -> new Random256(generator);
-            case ColumnType.UUID -> new Random128(generator);
-            default -> new RandomBits(generator);
+            case ColumnType.ARRAY -> new RandomArray(owner.random(call), type);
+            case ColumnType.DECIMAL128 -> new RandomDecimal128(owner.random(call));
+            case ColumnType.DECIMAL256 -> new RandomDecimal256(owner.random(call));
+            case ColumnType.INTERVAL -> new RandomInterval(owner.random(call));
+            case ColumnType.LONG256 -> new Random256(owner.random(call));
+            case ColumnType.UUID -> new Random128(owner.random(call));
+            default -> new RandomBits(owner.random(call));
         });
     }
 
     @Override
     public void cursorClosed() {
-        generator.cursorClosed();
+        source.generator.cursorClosed();
     }
 
     @Override
     public void open(SymbolTableSource input, SqlExecutionContext context) throws SqlException {
-        generator.init(input, context);
+        source.generator.init(input, context);
         random = context.getRandom();
     }
 
-    private static final class Random128 extends BatchRandomWide implements Value128Kernel {
-        private Random128(RndFunctionFactory.Generator generator) {
-            super(generator);
+    private static final class Random128 extends BatchRandomWide<RndFunctionFactory.Uuids> implements Value128Kernel {
+        private Random128(BatchRandomSource<RndFunctionFactory.Uuids> source) {
+            super(source);
         }
 
         @Override
         public long hi(int row) {
-            return ((RndFunctionFactory.Uuids) generator).nextHigh(random);
+            return source.generator.nextHigh(random);
         }
 
         @Override
         public long lo(int row) {
-            return ((RndFunctionFactory.Uuids) generator).nextLow(random);
+            return source.generator.nextLow(random);
         }
     }
 
-    private static final class Random256 extends BatchRandomWide implements Long256Kernel {
-        private Random256(RndFunctionFactory.Generator generator) {
-            super(generator);
+    private static final class Random256 extends BatchRandomWide<RndFunctionFactory.Long256s> implements Long256Kernel {
+        private Random256(BatchRandomSource<RndFunctionFactory.Long256s> source) {
+            super(source);
         }
 
         @Override
         public Long256 long256(int row, boolean secondary) {
-            return ((RndFunctionFactory.Long256s) generator).nextLong256(random, secondary);
+            return source.generator.nextLong256(random, secondary);
         }
     }
 
-    private static final class RandomArray extends BatchRandomWide implements ArrayKernel {
+    private static final class RandomArray extends BatchRandomWide<RndFunctionFactory.Arrays> implements ArrayKernel {
         private final int type;
         private DirectArray array;
 
-        private RandomArray(RndFunctionFactory.Generator generator, int type) {
-            super(generator);
+        private RandomArray(BatchRandomSource<RndFunctionFactory.Arrays> source, int type) {
+            super(source);
             this.type = type;
         }
 
         @Override
         public ArrayView array(int row) {
-            ((RndFunctionFactory.Arrays) generator).fill(random, array);
+            source.generator.fill(random, array);
             return array;
         }
 
@@ -131,7 +124,7 @@ abstract class BatchRandomWide implements BatchKernel.State {
         public void cursorClosed() {
             Throwable failure = Misc.freeBestEffort(null, array);
             array = null;
-            failure = Function.cursorClosed(failure, generator);
+            failure = Function.cursorClosed(failure, source.generator);
             CairoException.rethrowCleanupFailure(failure);
         }
 
@@ -144,7 +137,7 @@ abstract class BatchRandomWide implements BatchKernel.State {
             } catch (Throwable th) {
                 Misc.free(array, th);
                 array = null;
-                Function.cursorClosed(th, generator);
+                Function.cursorClosed(th, source.generator);
                 throw th;
             }
         }
@@ -156,33 +149,33 @@ abstract class BatchRandomWide implements BatchKernel.State {
     }
 
     /** A GEOHASH, or a DECIMAL of up to 64 bits. */
-    private static final class RandomBits extends BatchRandomWide implements FixedWidthKernel {
-        private RandomBits(RndFunctionFactory.Generator generator) {
-            super(generator);
+    private static final class RandomBits extends BatchRandomWide<RndFunctionFactory.Primitive> implements FixedWidthKernel {
+        private RandomBits(BatchRandomSource<RndFunctionFactory.Primitive> source) {
+            super(source);
         }
 
         @Override
         public long get(int row) {
-            return ((RndFunctionFactory.Primitive) generator).nextBits(random);
+            return source.generator.nextBits(random);
         }
     }
 
-    private static final class RandomDecimal128 extends BatchRandomWide implements DecimalKernel {
+    private static final class RandomDecimal128 extends BatchRandomWide<RndFunctionFactory.Decimals128> implements DecimalKernel {
         private final Decimal128 value = new Decimal128();
 
-        private RandomDecimal128(RndFunctionFactory.Generator generator) {
-            super(generator);
+        private RandomDecimal128(BatchRandomSource<RndFunctionFactory.Decimals128> source) {
+            super(source);
         }
 
         @Override
         public void append(int row, ColumnBuffer output) {
-            ((RndFunctionFactory.Decimals128) generator).nextDecimal128(random, value);
+            source.generator.nextDecimal128(random, value);
             output.append128(value.getHigh(), value.getLow());
         }
 
         @Override
         public void load(int row, Decimal256 sink) {
-            ((RndFunctionFactory.Decimals128) generator).nextDecimal128(random, value);
+            source.generator.nextDecimal128(random, value);
             if (value.isNull()) {
                 sink.ofRawNull();
             } else {
@@ -191,25 +184,25 @@ abstract class BatchRandomWide implements BatchKernel.State {
         }
     }
 
-    private static final class RandomDecimal256 extends BatchRandomWide implements DecimalKernel {
-        private RandomDecimal256(RndFunctionFactory.Generator generator) {
-            super(generator);
+    private static final class RandomDecimal256 extends BatchRandomWide<RndFunctionFactory.Decimals256> implements DecimalKernel {
+        private RandomDecimal256(BatchRandomSource<RndFunctionFactory.Decimals256> source) {
+            super(source);
         }
 
         @Override
         public void load(int row, Decimal256 sink) {
-            ((RndFunctionFactory.Decimals256) generator).nextDecimal256(random, sink);
+            source.generator.nextDecimal256(random, sink);
         }
     }
 
-    private static final class RandomInterval extends BatchRandomWide implements IntervalKernel {
-        private RandomInterval(RndFunctionFactory.Generator generator) {
-            super(generator);
+    private static final class RandomInterval extends BatchRandomWide<RndFunctionFactory.Intervals> implements IntervalKernel {
+        private RandomInterval(BatchRandomSource<RndFunctionFactory.Intervals> source) {
+            super(source);
         }
 
         @Override
         public Interval interval(int row) {
-            return ((RndFunctionFactory.Intervals) generator).nextInterval(random);
+            return source.generator.nextInterval(random);
         }
     }
 }

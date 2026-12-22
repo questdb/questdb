@@ -33,7 +33,6 @@ import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.Misc;
-import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -50,6 +49,8 @@ final class BlockJoinDescriptor extends OperatorDescriptor<BatchBlockJoin> {
     private final RecordMetadata metadata;
     private final @Nullable BoundExpression residual;
     private final @Nullable OutputSchema residualInput;
+    // the copy that EXPLAIN shows under the join, which the segment of the join owns, or null
+    private @Nullable Copy shownCopy;
 
     /**
      * A join of rows of {@code drivingColumns} columns to the copy under {@code copy}, as rows of {@code metadata},
@@ -71,6 +72,27 @@ final class BlockJoinDescriptor extends OperatorDescriptor<BatchBlockJoin> {
         this.residualInput = residualInput;
         this.isPreserved = isPreserved;
         this.isMirrored = isMirrored;
+    }
+
+    /**
+     * What EXPLAIN shows of the join: its labels over {@code input}, the driving rows, and the copy, in the order of the
+     * join's inputs, see {@link #showCopy}.
+     */
+    @Override
+    ExplainNode explain(ExplainNode input, int workers) {
+        if (shownCopy == null) {
+            return explainOver(input, null, workers);
+        }
+        final ExplainNode copied = shownCopy.explain();
+        return isMirrored ? explainOver(copied, input, workers) : explainOver(input, copied, workers);
+    }
+
+    /**
+     * Shows {@code copy}, the copy the join reads, under the join's labels in EXPLAIN, which the join's segment owns.
+     */
+    void showCopy(Copy copy) {
+        checkDescribing();
+        shownCopy = copy;
     }
 
     @Override
@@ -95,15 +117,13 @@ final class BlockJoinDescriptor extends OperatorDescriptor<BatchBlockJoin> {
      * copy's handle, where the joins of the step's drivers find it. The tables a replayable pipeline reads keep one
      * snapshot for the execution, so the copy reads the same rows again by block, see {@link ReplayedRows}.
      */
-    static final class Copy implements QuietCloseable {
+    static final class Copy extends Described<BatchBlockJoin.Table> {
         private final CairoConfiguration configuration;
         private final @Nullable BoundExpression filter;
         private final @Nullable OutputSchema filterInput;
         private final Handle<BatchBlockJoin.Table> handle = new Handle<>("copy of a block join input");
         private final boolean isFull;
         private final boolean isReplayable;
-        // the plan data of the filter of the scan
-        private final ExpressionPlanData planData = new ExpressionPlanData();
         private final @Nullable PipelineDescriptor rows;
         private final @Nullable RecordMetadata rowsMetadata;
         private final @Nullable JoinScan scan;
@@ -141,6 +161,13 @@ final class BlockJoinDescriptor extends OperatorDescriptor<BatchBlockJoin> {
             this.isReplayable = false;
         }
 
+        /**
+         * What EXPLAIN shows of the copied input: the scan, or the pipeline of the rows.
+         */
+        ExplainNode explain() {
+            return scan != null ? scan.explain() : rows.explain();
+        }
+
         @Override
         public void close() {
             final Throwable failure = Misc.freeBestEffort(null, rows);
@@ -159,9 +186,10 @@ final class BlockJoinDescriptor extends OperatorDescriptor<BatchBlockJoin> {
         }
 
         /**
-         * Builds the copy of the execution of {@code scope}, which the caller owns, and puts it under the copy's handle.
+         * Builds the copy of the execution of {@code scope} and puts it in the scope under the copy's handle.
          */
-        BatchBlockJoin.Table instantiate(ExecutionScope scope) throws SqlException {
+        @Override
+        BatchBlockJoin.Table build(ExecutionScope scope, int driver) throws SqlException {
             final BatchBlockJoin.Table table = scan != null ? scanCopy(scope) : rowsCopy(scope);
             try {
                 scope.put(handle, table);
@@ -198,10 +226,8 @@ final class BlockJoinDescriptor extends OperatorDescriptor<BatchBlockJoin> {
             final ScanFrameRows frames;
             try {
                 if (filter != null) {
-                    try (QuietCloseable ignored = scope.enter(planData, null)) {
-                        predicate = BatchExpression.compilePredicate(filter, filterInput, tableScan.getMetadata(), scope.getFunctionInstantiator(),
-                                scope.getExecutionContext());
-                    }
+                    predicate = BatchExpression.compilePredicate(filter, filterInput, tableScan.getMetadata(), scope.getFunctionInstantiator(),
+                            scope.getExecutionContext());
                 }
                 frames = new ScanFrameRows(configuration, tableScan, predicate);
             } catch (Throwable th) {

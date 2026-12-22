@@ -178,7 +178,7 @@ public class ModeVarcharGroupByFunction extends VarcharFunction implements Unary
 
     @Override
     public void setNull(MapValue mapValue) {
-        mapValue.putLong(valueIndex, 0);
+        mapValue.putLong(valueIndex, LONG_NULL);
     }
 
     @Override

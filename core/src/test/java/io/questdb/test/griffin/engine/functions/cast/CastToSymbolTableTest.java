@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.StrFunction;
@@ -352,10 +353,14 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
 
     @Test
     public void testNumericDictionaryCanRetryAnUnpublishedKey() throws Exception {
+        // The dictionary charges the tracker of an execution, which releases the dictionary as it ends. A view of the
+        // cast reads the live dictionary: null once the execution released it, and the values of the next one.
         assertMemoryLeak(() -> {
             try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(32_768);
+                 SqlExecutionResources resources = new SqlExecutionResources();
                  CastLongToSymbolFunctionFactory.Func function = new CastLongToSymbolFunctionFactory.Func(LongConstant.NULL, 0)) {
                 sqlExecutionContext.setMemoryTracker(tracker);
+                sqlExecutionContext.setExecutionResources(resources);
                 try {
                     function.init(null, sqlExecutionContext);
                     int next = 0;
@@ -384,15 +389,17 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
                     }
                     TestUtils.assertEquals("-31", a);
                     TestUtils.assertEquals("0", b);
-                    function.cursorClosed();
+                    resources.close();
                     Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertNull(snapshot.valueOf(0));
                     function.init(null, sqlExecutionContext);
                     Assert.assertEquals(0, function.intern(42));
                     TestUtils.assertEquals("42", function.valueOf(0));
-                    TestUtils.assertEquals("0", snapshot.valueOf(0));
-                    function.cursorClosed();
+                    TestUtils.assertEquals("42", snapshot.valueOf(0));
+                    resources.close();
                     Assert.assertEquals(0, tracker.getUsed());
                 } finally {
+                    sqlExecutionContext.setExecutionResources(null);
                     sqlExecutionContext.setMemoryTracker(null);
                 }
             }

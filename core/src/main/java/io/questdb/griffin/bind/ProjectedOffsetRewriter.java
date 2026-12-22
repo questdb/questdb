@@ -30,9 +30,11 @@ import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.Chars;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Rewrites {@code and_offset} predicates and binds their projected timestamp offsets and
@@ -66,11 +68,40 @@ final class ProjectedOffsetRewriter {
             FunctionBinder.ExpressionFrame frame,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final ExpressionNode lo = findTimestampBetweenLowerBound(node, frame);
-        if (lo != null) {
+        final ExpressionNode lo = findTimestampBetweenLowerBound(node, frame.input, frame.inputAlias, frame.nativeTimestampIds);
+        // a correlated sub-query binds as the column of its join step, see FunctionBinder#addValueSubquery
+        if (lo != null && binder.valueSubqueryColumnId(lo) < 0) {
             frame.boundLowerBound = binder.bindSubquery(lo, executionContext);
             frame.boundLowerBoundNode = lo;
         }
+    }
+
+    /**
+     * The sub-query low bound of the first conjunct that compares a native timestamp column BETWEEN two sub-queries,
+     * conjuncts left to right, or null. The native timestamps are the columns of {@code nativeTimestampIds}, or the
+     * timestamp of {@code input} for null.
+     */
+    static @Nullable ExpressionNode findTimestampBetweenLowerBound(
+            ExpressionNode node,
+            OutputSchema input,
+            CharSequence inputAlias,
+            @Nullable IntHashSet nativeTimestampIds
+    ) {
+        if (node.isAnd()) {
+            final ExpressionNode lo = findTimestampBetweenLowerBound(node.lhs, input, inputAlias, nativeTimestampIds);
+            return lo != null ? lo : findTimestampBetweenLowerBound(node.rhs, input, inputAlias, nativeTimestampIds);
+        }
+        final ExpressionNode conjunct = unwrapNot(node);
+        if (conjunct.paramCount == 3 && SqlKeywords.isBetweenKeyword(conjunct.token)
+                && conjunct.args.getQuick(0).type == ExpressionNode.QUERY
+                && conjunct.args.getQuick(1).type == ExpressionNode.QUERY
+                && conjunct.args.getQuick(2).type == ExpressionNode.LITERAL) {
+            final int column = FunctionBinder.findColumn(conjunct.args.getQuick(2), input, inputAlias);
+            if (column >= 0 && (nativeTimestampIds != null ? nativeTimestampIds.contains(input.getColumnId(column)) : column == input.getTimestampIndex())) {
+                return conjunct.args.getQuick(1);
+            }
+        }
+        return null;
     }
 
     /**
@@ -108,34 +139,6 @@ final class ProjectedOffsetRewriter {
         }
         markTimestampColumns(predicate, unit.token, -offset, timestampIndex, frame);
         node.copyFrom(predicate);
-    }
-
-    /**
-     * The sub-query low bound of the first conjunct that compares a native timestamp column BETWEEN two sub-queries,
-     * conjuncts left to right, or null.
-     */
-    private static ExpressionNode findTimestampBetweenLowerBound(ExpressionNode node, FunctionBinder.ExpressionFrame frame) {
-        if (node.isAnd()) {
-            final ExpressionNode lo = findTimestampBetweenLowerBound(node.lhs, frame);
-            return lo != null ? lo : findTimestampBetweenLowerBound(node.rhs, frame);
-        }
-        final ExpressionNode conjunct = unwrapNot(node);
-        if (conjunct.paramCount == 3 && SqlKeywords.isBetweenKeyword(conjunct.token)
-                && conjunct.args.getQuick(0).type == ExpressionNode.QUERY
-                && conjunct.args.getQuick(1).type == ExpressionNode.QUERY
-                && conjunct.args.getQuick(2).type == ExpressionNode.LITERAL) {
-            final int columnIndex = FunctionBinder.findColumn(conjunct.args.getQuick(2), frame.input, frame.inputAlias);
-            if (columnIndex >= 0 && isNativeTimestampColumn(frame.input.getColumnId(columnIndex), frame)) {
-                return conjunct.args.getQuick(1);
-            }
-        }
-        return null;
-    }
-
-    private static boolean isNativeTimestampColumn(int columnId, FunctionBinder.ExpressionFrame frame) {
-        final OutputSchema input = frame.input;
-        return frame.nativeTimestampIds != null ? frame.nativeTimestampIds.contains(columnId)
-                : input.getTimestampIndex() >= 0 && columnId == input.getColumnId(input.getTimestampIndex());
     }
 
     /**

@@ -5316,11 +5316,11 @@ public enum AggregateKernels implements AggregateKernel {
     AvgShort(ColumnType.SHORT, ColumnType.DOUBLE, 16) {
         @Override
         public void empty(long state) {
-            long sum;
+            double sum;
             long count;
-            sum = Numbers.LONG_NULL;
+            sum = Double.NaN;
             count = 0;
-            Unsafe.putLong(state, sum);
+            Unsafe.putDouble(state, sum);
             Unsafe.putLong(state + 8, count);
         }
 
@@ -5328,9 +5328,9 @@ public enum AggregateKernels implements AggregateKernel {
         public void finish(long states, long offset, int n, long output) {
             for (int i = 0; i < n; i++) {
                 final long state = Unsafe.getLong(states + ((long) i << 3)) + offset;
-                final long sum = Unsafe.getLong(state);
+                final double sum = Unsafe.getDouble(state);
                 final long count = Unsafe.getLong(state + 8);
-                Unsafe.putDouble(output + ((long) i << 3), count > 0 && sum != Numbers.LONG_NULL ? (double) sum / count : Double.NaN);
+                Unsafe.putDouble(output + ((long) i << 3), count > 0 ? sum / count : Double.NaN);
             }
         }
 
@@ -5340,11 +5340,11 @@ public enum AggregateKernels implements AggregateKernel {
                 final int row = Unsafe.getInt(rows + ((long) i << 2));
                 final long state = Unsafe.getLong(states + ((long) row << 3)) + offset;
                 final short v = Unsafe.getShort(values + ((long) row << 1));
-                long sum;
+                double sum;
                 long count;
                 sum = v;
                 count = 1;
-                Unsafe.putLong(state, sum);
+                Unsafe.putDouble(state, sum);
                 Unsafe.putLong(state + 8, count);
             }
         }
@@ -5354,9 +5354,9 @@ public enum AggregateKernels implements AggregateKernel {
             for (int i = 0; i < n; i++) {
                 final long destination = Unsafe.getLong(destinations + ((long) i << 3)) + offset;
                 final long source = Unsafe.getLong(sources + ((long) i << 3)) + offset;
-                long dSum = Unsafe.getLong(destination);
+                double dSum = Unsafe.getDouble(destination);
                 long dCount = Unsafe.getLong(destination + 8);
-                final long sSum = Unsafe.getLong(source);
+                final double sSum = Unsafe.getDouble(source);
                 final long sCount = Unsafe.getLong(source + 8);
                 if (sCount > 0) {
                     if (dCount > 0) {
@@ -5367,7 +5367,7 @@ public enum AggregateKernels implements AggregateKernel {
                         dCount = sCount;
                     }
                 }
-                Unsafe.putLong(destination, dSum);
+                Unsafe.putDouble(destination, dSum);
                 Unsafe.putLong(destination + 8, dCount);
             }
         }
@@ -5377,25 +5377,25 @@ public enum AggregateKernels implements AggregateKernel {
             for (int row = 0; row < n; row++) {
                 final long state = Unsafe.getLong(states + ((long) row << 3)) + offset;
                 final short v = Unsafe.getShort(values + ((long) row << 1));
-                long sum = Unsafe.getLong(state);
+                double sum = Unsafe.getDouble(state);
                 long count = Unsafe.getLong(state + 8);
                 sum += v;
                 count++;
-                Unsafe.putLong(state, sum);
+                Unsafe.putDouble(state, sum);
                 Unsafe.putLong(state + 8, count);
             }
         }
 
         @Override
         public void reduce(long state, long values, int lo, int hi) {
-            long sum = Unsafe.getLong(state);
+            double sum = Unsafe.getDouble(state);
             long count = Unsafe.getLong(state + 8);
             for (int row = lo; row < hi; row++) {
                 final short v = Unsafe.getShort(values + ((long) row << 1));
                 sum += v;
                 count++;
             }
-            Unsafe.putLong(state, sum);
+            Unsafe.putDouble(state, sum);
             Unsafe.putLong(state + 8, count);
         }
     },
@@ -13053,7 +13053,7 @@ public enum AggregateKernels implements AggregateKernel {
                 final long sCount = Unsafe.getLong(source + 16);
                 if (sCount > 0) {
                     if (dCount > 0) {
-                        final double y = sSum - sC;
+                        final double y = sSum - sC - dC;
                         final double t = dSum + y;
                         dC = t - dSum - y;
                         dSum = t;
@@ -20337,6 +20337,7 @@ public enum AggregateKernels implements AggregateKernel {
                         } else {
                             dC += (sSum - t) + dSum;
                         }
+                        dC += sC;
                         dSum = t;
                         dCount = dCount + sCount;
                     } else {
@@ -20411,7 +20412,7 @@ public enum AggregateKernels implements AggregateKernel {
             for (int i = 0; i < n; i++) {
                 final long state = Unsafe.getLong(states + ((long) i << 3)) + offset;
                 final double sum = Unsafe.getDouble(state);
-                Unsafe.putDouble(output + ((long) i << 3), sum);
+                Unsafe.putDouble(output + ((long) i << 3), Double.isNaN(sum) ? Double.NaN : sum);
             }
         }
 
@@ -20422,7 +20423,7 @@ public enum AggregateKernels implements AggregateKernel {
                 final long state = Unsafe.getLong(states + ((long) row << 3)) + offset;
                 final double v = Unsafe.getDouble(values + ((long) row << 3));
                 double sum;
-                sum = v;
+                sum = Double.isNaN(v) ? Double.NaN : v;
                 Unsafe.putDouble(state, sum);
             }
         }
@@ -20434,8 +20435,8 @@ public enum AggregateKernels implements AggregateKernel {
                 final long source = Unsafe.getLong(sources + ((long) i << 3)) + offset;
                 double dSum = Unsafe.getDouble(destination);
                 final double sSum = Unsafe.getDouble(source);
-                if (!Double.isNaN(sSum)) {
-                    dSum = Double.isNaN(dSum) ? sSum : dSum + sSum;
+                if (GroupByUtils.hasSum(sSum)) {
+                    dSum = GroupByUtils.sumDouble(dSum, sSum);
                 }
                 Unsafe.putDouble(destination, dSum);
             }
@@ -20448,7 +20449,7 @@ public enum AggregateKernels implements AggregateKernel {
                 final double v = Unsafe.getDouble(values + ((long) row << 3));
                 double sum = Unsafe.getDouble(state);
                 if (!Double.isNaN(v)) {
-                    sum = Double.isNaN(sum) ? v : sum + v;
+                    sum = GroupByUtils.sumDouble(sum, v);
                 }
                 Unsafe.putDouble(state, sum);
             }
@@ -20460,7 +20461,7 @@ public enum AggregateKernels implements AggregateKernel {
             for (int row = lo; row < hi; row++) {
                 final double v = Unsafe.getDouble(values + ((long) row << 3));
                 if (!Double.isNaN(v)) {
-                    sum = Double.isNaN(sum) ? v : sum + v;
+                    sum = GroupByUtils.sumDouble(sum, v);
                 }
             }
             Unsafe.putDouble(state, sum);
@@ -20479,7 +20480,7 @@ public enum AggregateKernels implements AggregateKernel {
             for (int i = 0; i < n; i++) {
                 final long state = Unsafe.getLong(states + ((long) i << 3)) + offset;
                 final float sum = Unsafe.getFloat(state);
-                Unsafe.putFloat(output + ((long) i << 2), sum);
+                Unsafe.putFloat(output + ((long) i << 2), Float.isNaN(sum) ? Float.NaN : sum);
             }
         }
 
@@ -20490,7 +20491,7 @@ public enum AggregateKernels implements AggregateKernel {
                 final long state = Unsafe.getLong(states + ((long) row << 3)) + offset;
                 final float v = Unsafe.getFloat(values + ((long) row << 2));
                 float sum;
-                sum = v;
+                sum = Float.isNaN(v) ? Float.NaN : v;
                 Unsafe.putFloat(state, sum);
             }
         }
@@ -20502,8 +20503,8 @@ public enum AggregateKernels implements AggregateKernel {
                 final long source = Unsafe.getLong(sources + ((long) i << 3)) + offset;
                 float dSum = Unsafe.getFloat(destination);
                 final float sSum = Unsafe.getFloat(source);
-                if (!Float.isNaN(sSum)) {
-                    dSum = Float.isNaN(dSum) ? sSum : dSum + sSum;
+                if (GroupByUtils.hasSum(sSum)) {
+                    dSum = GroupByUtils.sumFloat(dSum, sSum);
                 }
                 Unsafe.putFloat(destination, dSum);
             }
@@ -20516,7 +20517,7 @@ public enum AggregateKernels implements AggregateKernel {
                 final float v = Unsafe.getFloat(values + ((long) row << 2));
                 float sum = Unsafe.getFloat(state);
                 if (!Float.isNaN(v)) {
-                    sum = Float.isNaN(sum) ? v : sum + v;
+                    sum = GroupByUtils.sumFloat(sum, v);
                 }
                 Unsafe.putFloat(state, sum);
             }
@@ -20528,13 +20529,18 @@ public enum AggregateKernels implements AggregateKernel {
             for (int row = lo; row < hi; row++) {
                 final float v = Unsafe.getFloat(values + ((long) row << 2));
                 if (!Float.isNaN(v)) {
-                    sum = Float.isNaN(sum) ? v : sum + v;
+                    sum = GroupByUtils.sumFloat(sum, v);
                 }
             }
             Unsafe.putFloat(state, sum);
         }
     },
     SumInt(ColumnType.INT, ColumnType.LONG, 9) {
+        @Override
+        public int mapValueSize() {
+            return 8;
+        }
+
         @Override
         public void empty(long state) {
             long sum;
@@ -20624,6 +20630,11 @@ public enum AggregateKernels implements AggregateKernel {
     },
     SumLong(ColumnType.LONG, ColumnType.LONG, 9) {
         @Override
+        public int mapValueSize() {
+            return 8;
+        }
+
+        @Override
         public void empty(long state) {
             long sum;
             boolean hasValue;
@@ -20710,6 +20721,11 @@ public enum AggregateKernels implements AggregateKernel {
         }
     },
     SumShort(ColumnType.SHORT, ColumnType.LONG, 9) {
+        @Override
+        public int mapValueSize() {
+            return 8;
+        }
+
         @Override
         public void empty(long state) {
             long sum;

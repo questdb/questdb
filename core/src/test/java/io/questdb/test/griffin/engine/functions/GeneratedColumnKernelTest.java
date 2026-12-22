@@ -34,6 +34,7 @@ import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.batch.FixedWidthKernel;
 import io.questdb.griffin.batch.kernel.ColumnKernels;
+import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
@@ -123,6 +124,10 @@ public class GeneratedColumnKernelTest extends AbstractCairoTest {
                 positions.add(0);
                 if (kernel.rightType != ColumnType.UNDEFINED) {
                     args.add(FunctionResolver.createColumn(1, 1, kernel.rightType, false));
+                    positions.add(1);
+                } else if (entry.getKey().getSignature().startsWith("cast(")) {
+                    // the second argument of a cast is a constant of its target type, which the factory frees
+                    args.add(NullConstant.NULL);
                     positions.add(1);
                 }
                 try (Function scalar = entry.getKey().newInstance(0, args, positions, configuration, sqlExecutionContext)) {

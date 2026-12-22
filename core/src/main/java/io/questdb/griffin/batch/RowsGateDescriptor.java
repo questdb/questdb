@@ -38,7 +38,8 @@ final class RowsGateDescriptor extends OperatorDescriptor<BatchFilter> {
     private final RecordMetadata metadata;
 
     RowsGateDescriptor(Handle<HashJoinStep.BuildRowsGate> gate, RecordMetadata metadata) {
-        super(null);
+        // a gate calls its predicate's function once
+        super(BatchFilter.traits(true, false));
         this.gate = gate;
         this.metadata = metadata;
     }

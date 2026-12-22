@@ -71,12 +71,10 @@ public final class ReadPathPolicy {
     /**
      * The read path of the scan of a table that reads its rows through an index with {@code isIndexed}, reads a live
      * view with {@code isLiveView}, reads the rows an UPDATE writes or keeps their row ids with {@code isRowIdRead},
-     * reads a table with Parquet partitions with {@code hasParquetPartitions}, and reads intervals that build for each
-     * execution with {@code isIntervalReusable} and wait for WAL progress as the scan opens with
-     * {@code isIntervalWaiting}.
+     * reads a table with Parquet partitions with {@code hasParquetPartitions}, and reads runtime intervals that wait for
+     * WAL progress as the scan opens with {@code isIntervalWaiting}.
      */
-    ReadPath ofTableScan(boolean isIndexed, boolean isLiveView, boolean isRowIdRead, boolean hasParquetPartitions, boolean isIntervalReusable,
-                         boolean isIntervalWaiting) {
+    ReadPath ofTableScan(boolean isIndexed, boolean isLiveView, boolean isRowIdRead, boolean hasParquetPartitions, boolean isIntervalWaiting) {
         if (!isExplicitReadMode) {
             return mapped(Reason.READ_MODE);
         }
@@ -91,9 +89,6 @@ public final class ReadPathPolicy {
         }
         if (hasParquetPartitions) {
             return mapped(Reason.PARQUET_PARTITIONS);
-        }
-        if (!isIntervalReusable) {
-            return mapped(Reason.SINGLE_BUILD_INTERVALS);
         }
         if (isIntervalWaiting) {
             return mapped(Reason.WAITING_INTERVALS);
@@ -144,8 +139,6 @@ public final class ReadPathPolicy {
         ROW_IDS,
         // the table holds Parquet partitions, which decode from their frames
         PARQUET_PARTITIONS,
-        // runtime values bound the intervals, which build once, for the plan's first execution
-        SINGLE_BUILD_INTERVALS,
         // the runtime intervals of the scan can wait for WAL progress as it opens
         WAITING_INTERVALS,
         // the plan runs without being compiled again, over partitions that may have converted to Parquet by then
@@ -167,8 +160,8 @@ public final class ReadPathPolicy {
      * The read path of the scans that one descriptor builds: the path the policy chose, the reason, and whether the
      * readers of an explicit read read the columns of the filter of the first predicate over the scan first, and the
      * others for the rows the filter keeps, see {@link LateFilterSource}. What reads the scan's frames requires them as
-     * the plan is described, see {@link #require}; the first build of the scan fixes the path, which the scan of every
-     * execution then reads, and the scan's node in EXPLAIN shows an explicit read and a late one.
+     * the plan is described, see {@link #require}; the plan's EXPLAIN tree, which shows the explicit read and the late
+     * one, reads the final path, see {@link #explain}, and so does the scan of every execution.
      */
     static final class ReadPath {
         // the detail of the explain node of a scan that reads the columns other than its filter's for the rows the
@@ -177,10 +170,13 @@ public final class ReadPathPolicy {
         // the detail of the explain node of a scan that reads the column files with explicit reads
         private static final String READ_DETAIL = "read";
         private final boolean isLateMaterializationEnabled;
-        private boolean isBuilt;
+        // the plan is described whole and took its EXPLAIN tree, after which nothing changes the path
+        private boolean isExplained;
         private boolean isLateRead;
-        // the node of the scan in EXPLAIN, once a segment reads the scan
-        private @Nullable ExplainNode node;
+        // a segment's drivers read the scan, whose node in EXPLAIN then shows how they read it
+        private boolean isSegmentRead;
+        // the columns a late read reads for the rows the filter keeps, which EXPLAIN names, or null
+        private @Nullable String lateReadColumns;
         private Path path;
         private Reason reason;
 
@@ -207,47 +203,52 @@ public final class ReadPathPolicy {
         }
 
         /**
-         * Records the build of a scan that reads in {@code built}, which the constructor of each scan of the frames of a
-         * table calls: the path is the one the read path chose, and no requirement changes it from then on.
+         * Checks the build of a scan that reads in {@code built}, which the constructor of each scan of the frames of a
+         * table calls: the path is the one the read path chose.
          */
         void onBuild(Path built) {
             assert built == path : "scan built in a path its read path did not choose [built=" + built + ", chosen=" + path + ", reason=" + reason + ']';
-            isBuilt = true;
         }
 
         /**
-         * The segment whose drivers read the scan, whose node in EXPLAIN is {@code node}: an explicit read may read
-         * {@code lateColumns}, the columns of the scan that the filter of the segment's first predicate reads, before
-         * the other columns of the scan, which {@code metadata} describes, unless they are null.
+         * Shows on {@code node}, the scan's node in EXPLAIN, how the drivers of the segment that reads the scan read it:
+         * an explicit read, and the columns a late read reads for the rows the filter keeps.
          */
-        void readBySegment(ExplainNode node, RecordMetadata metadata, @Nullable IntHashSet lateColumns) {
-            assert this.node == null : "a segment reads the scan already";
-            assert !isBuilt || path == Path.MAPPED : "scan built before the segment that reads it chose its late read";
-            this.node = node;
-            if (path == Path.EXPLICIT) {
+        void explain(ExplainNode node) {
+            isExplained = true;
+            if (isSegmentRead && path == Path.EXPLICIT) {
                 node.detail(READ_DETAIL, "io");
+                if (isLateRead) {
+                    node.detail(LATE_READ_DETAIL, lateReadColumns);
+                }
+            }
+        }
+
+        /**
+         * The segment whose drivers read the scan: an explicit read may read {@code lateColumns}, the columns of the
+         * scan that the filter of the segment's first predicate reads, before the other columns of the scan, which
+         * {@code metadata} describes, unless they are null.
+         */
+        void readBySegment(RecordMetadata metadata, @Nullable IntHashSet lateColumns) {
+            assert !isExplained && !isSegmentRead : "a segment reads the scan already";
+            isSegmentRead = true;
+            if (path == Path.EXPLICIT) {
                 isLateRead = lateColumns != null && isLateMaterializationEnabled;
                 if (isLateRead) {
-                    node.detail(LATE_READ_DETAIL, lateReadColumns(metadata, lateColumns));
+                    lateReadColumns = lateReadColumns(metadata, lateColumns);
                 }
             }
         }
 
         /**
          * Keeps the scan on the mapped frames of its table, which {@code reason} requires. Call it as the plan is
-         * described, before the scan builds in the path it would change.
+         * described.
          */
         void require(Reason reason) {
+            assert !isExplained : "the read path changed after the plan was described [reason=" + reason + ']';
             if (path == Path.EXPLICIT) {
-                assert !isBuilt : "scan built in the read path it chose [reason=" + reason + ']';
                 path = Path.MAPPED;
                 this.reason = reason;
-                if (node != null) {
-                    node.removeDetail(READ_DETAIL);
-                    if (isLateRead) {
-                        node.removeDetail(LATE_READ_DETAIL);
-                    }
-                }
                 isLateRead = false;
             }
         }

@@ -90,6 +90,11 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return true;
+    }
+
+    @Override
     public boolean isStableWithinExecution() {
         return false;
     }

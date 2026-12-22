@@ -75,6 +75,14 @@ final class AsofJoinDescriptor extends SourceDescriptor<BatchAsofJoin> {
         this.tolerance = tolerance;
     }
 
+    /**
+     * What EXPLAIN shows of the join: its labels over the master, then the slave.
+     */
+    @Override
+    ExplainNode explain() {
+        return explainOver(master.explain(), slave.explain());
+    }
+
     @Override
     public void close() {
         final Throwable failure = Misc.freeBestEffort(null, master);

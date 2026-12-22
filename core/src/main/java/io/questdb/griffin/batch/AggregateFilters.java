@@ -89,7 +89,7 @@ final class AggregateFilters {
         final BoundExpression value = call.argumentAt(0);
         final int type = ColumnType.tagOf(value.getDataType());
         // SYMBOL keeps its dictionary key in the state. Text and arrays copy their values into the group heap.
-        return (ColumnType.isFixedSize(type) || ColumnType.isSymbol(type)) && !BatchAggregatePlanner.canFail(plan.getChild(), value);
+        return (ColumnType.isFixedSize(type) || ColumnType.isSymbol(type)) && !BatchFallibility.canFail(plan.getChild(), value);
     }
 
     /** COUNT(*) counts a non-null marker on matching rows. Other calls read their original value on matching rows. */

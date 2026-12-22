@@ -64,6 +64,9 @@ public final class LatestByPlan extends ForwardingPlan {
         return isTimestampOrderInherited;
     }
 
+    /**
+     * Whether the latest rows come out in the order of the keys' map rather than in the order of the input.
+     */
     public boolean ordersWinnersByKey() {
         final Algorithm algorithm = getAlgorithm();
         return algorithm == Algorithm.LIGHT || algorithm == Algorithm.ASCENDING_LIGHT;
@@ -110,8 +113,15 @@ public final class LatestByPlan extends ForwardingPlan {
          */
         ASCENDING_LIGHT,
         /**
-         * Keeps a copy of the latest row of each key of an input without random access.
+         * Finds the positions of the latest rows of an input without random access, then reads the input again for the
+         * rows at them.
          */
-        MATERIALIZED
+        MATERIALIZED,
+        /**
+         * Reads an input without random access once and keeps a copy of the latest row of each key. The BATCH engine
+         * reads every input so. Any engine does where reading the input again may compute other values than those that
+         * chose the rows.
+         */
+        COPY
     }
 }

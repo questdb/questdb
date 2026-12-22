@@ -98,6 +98,12 @@ import org.jetbrains.annotations.Nullable;
 public class GroupByUtils {
     // Grouping sets roll up columns only: a rolled-up key is replaced with NULL by its input column.
     public static final String EXPRESSION_GROUPING_KEY_MESSAGE = "expression keys in ROLLUP, CUBE and GROUPING SETS must be computed in a subquery";
+    // sum() holds this NaN once Infinity and -Infinity meet. A plain NaN means no value yet, which later values replace.
+    // They must not replace this one: a group's result would then depend on how the parallel plan split its rows.
+    private static final double INVALID_DOUBLE_SUM = Double.longBitsToDouble(0x7FF8_0000_0000_0001L);
+    private static final float INVALID_FLOAT_SUM = Float.intBitsToFloat(0x7FC0_0001);
+    private static final long NO_DOUBLE_SUM_BITS = Double.doubleToRawLongBits(Double.NaN);
+    private static final int NO_FLOAT_SUM_BITS = Float.floatToRawIntBits(Float.NaN);
 
     public static void aggregateKeyedBatch(
             PageFrameMemoryRecord record,
@@ -512,6 +518,20 @@ public class GroupByUtils {
     }
 
     /**
+     * Whether a running sum of sum(DOUBLE) saw a value: any but the plain NaN, see {@link #sumDouble}.
+     */
+    public static boolean hasSum(double sum) {
+        return Double.doubleToRawLongBits(sum) != NO_DOUBLE_SUM_BITS;
+    }
+
+    /**
+     * Whether a running sum of sum(FLOAT) saw a value, see {@link #hasSum(double)}.
+     */
+    public static boolean hasSum(float sum) {
+        return Float.floatToRawIntBits(sum) != NO_FLOAT_SUM_BITS;
+    }
+
+    /**
      * Binds and initializes the aligned {@code sharedFunctions} of a shared GROUP BY consumer
      * against {@code ownerFunctions} and {@code ownerSymbolTableSource}.
      * <p>
@@ -678,6 +698,29 @@ public class GroupByUtils {
         } else {
             value.putLong(index, key);
         }
+    }
+
+    /**
+     * Adds {@code value} to the running {@code sum} of sum(DOUBLE). Either is a value, NaN without any value yet, or the
+     * NaN of a sum that met both infinities, which stays one, see {@link #hasSum(double)}.
+     */
+    public static double sumDouble(double sum, double value) {
+        final double result = sum + value;
+        if (Double.isNaN(result)) {
+            return !hasSum(sum) && !Double.isNaN(value) ? value : INVALID_DOUBLE_SUM;
+        }
+        return result;
+    }
+
+    /**
+     * Adds {@code value} to the running {@code sum} of sum(FLOAT), see {@link #sumDouble}.
+     */
+    public static float sumFloat(float sum, float value) {
+        final float result = sum + value;
+        if (Float.isNaN(result)) {
+            return !hasSum(sum) && !Float.isNaN(value) ? value : INVALID_FLOAT_SUM;
+        }
+        return result;
     }
 
     public static void toTop(ObjList<? extends Function> args) {

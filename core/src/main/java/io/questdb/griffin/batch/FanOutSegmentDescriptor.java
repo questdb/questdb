@@ -49,14 +49,19 @@ final class FanOutSegmentDescriptor extends SourceDescriptor<DriverSegment> {
     private final ObjList<OperatorDescriptor<?>> stages;
     // what the stages of a lane declare together
     private final ChainTraits traits;
+    // the lanes the plan describes the segment on, which EXPLAIN shows its stages on, or 0 where they show their own
+    private final int shownLanes;
+    // the label that shows how the lanes take the batches of the fan-in, under the stages of the lanes, or null
+    private @Nullable ExplainNode lanesNode;
 
     /**
      * The segment whose lanes read the batches of {@code fanIn}, rows of {@code fanInMetadata}, of which they read the
      * columns {@code readColumns}, or all when null, and run {@code stages}, whose output, rows of {@code metadata},
-     * takes {@code delivery}, or the local sinks of the lanes' last stages with {@code isLocal}. Takes the descriptors.
+     * takes {@code delivery}, or the local sinks of the lanes' last stages with {@code isLocal}. EXPLAIN shows the
+     * stages on {@code lanes} lanes, or as their labels say where it is 0. Takes the descriptors.
      */
     FanOutSegmentDescriptor(CairoConfiguration configuration, SourceDescriptor<?> fanIn, RecordMetadata fanInMetadata, int @Nullable [] readColumns,
-                            ObjList<OperatorDescriptor<?>> stages, RecordMetadata metadata, BatchDelivery delivery, boolean isLocal) {
+                            ObjList<OperatorDescriptor<?>> stages, RecordMetadata metadata, BatchDelivery delivery, boolean isLocal, int lanes) {
         this.configuration = configuration;
         this.fanIn = fanIn;
         this.fanInMetadata = fanInMetadata;
@@ -65,12 +70,35 @@ final class FanOutSegmentDescriptor extends SourceDescriptor<DriverSegment> {
         this.metadata = metadata;
         this.delivery = delivery;
         this.isLocal = isLocal;
+        this.shownLanes = lanes;
         this.traits = ChainTraits.ofDescribed(stages);
     }
 
     @Override
     public void close() {
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeObjListBestEffort(null, stages), fanIn));
+    }
+
+    /**
+     * What EXPLAIN shows of the segment: its labels over the stages of a lane, over the serial stage behind the fan-out.
+     */
+    @Override
+    ExplainNode explain() {
+        ExplainNode node = fanIn.explain();
+        if (lanesNode != null) {
+            node = lanesNode.copyLabel().child(node);
+        }
+        for (int i = 0, n = stages.size(); i < n; i++) {
+            node = stages.getQuick(i).explain(node, shownLanes);
+        }
+        return explainOver(node, null);
+    }
+
+    /**
+     * Shows in EXPLAIN how the lanes take the batches of the fan-in as {@code label}, under the stages of the lanes.
+     */
+    void showLanes(ExplainNode label) {
+        lanesNode = label;
     }
 
     /**

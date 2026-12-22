@@ -188,7 +188,7 @@ final class BatchHashBuilds implements SegmentSpec.Preparation {
                 if (!earlier.canProbe) {
                     return false;
                 }
-            } else if (earlier.state == FAILED || !isLocal || !earlier.hashBuild.isProbePreserved() && !earlier.hashBuild.hasRows()) {
+            } else if (earlier.state == FAILED || !isLocal || !earlier.hashBuild.isEmptyBuildProbed() && !earlier.hashBuild.hasRows()) {
                 return false;
             } else {
                 isOverlapping = true;

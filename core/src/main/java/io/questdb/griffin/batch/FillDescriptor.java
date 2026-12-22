@@ -28,6 +28,8 @@ package io.questdb.griffin.batch;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.IndexType;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -39,6 +41,7 @@ import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.groupby.SampleByFillGrid;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FillMode;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -56,8 +59,8 @@ import static io.questdb.griffin.batch.BatchAggregatePlanner.gridFunction;
 
 /**
  * The description of a {@link BatchFill} over rows of {@code metadata}: the fill of each column, as legacy lays it out,
- * the values a constant fill computes, and the fill's output metadata, which the build of the plan's first execution
- * found out as the plan was described. The fill that a SAMPLE BY performs itself, interpolating with FILL(LINEAR) or
+ * the values a constant fill computes, and the fill's output metadata, which the descriptor lays out as the planner
+ * constructs it. The fill that a SAMPLE BY performs itself, interpolating with FILL(LINEAR) or
  * filling each aggregate as FILL states, fills the buckets that the bucket stage of its execution anchors, which the
  * execution holds under {@code buckets}, from the first bucket with rows to the last, and interpolates between the
  * values of the interpolation the execution holds under {@code interpolation}, unless that is null; a FILL fills a grid
@@ -75,7 +78,8 @@ final class FillDescriptor extends OperatorDescriptor<BatchFill> {
     private final OutputSchema schema;
     // the expression of the value each constant column fills with, null for NULL and for the columns that fill otherwise
     private final ObjList<BoundExpression> values;
-    private RecordMetadata filled;
+    // the metadata of the filled rows: the input's, but a SYMBOL that fills with a constant holds that constant's text
+    private final RecordMetadata filled;
 
     private FillDescriptor(CairoConfiguration configuration, @Nullable FillPlan fill, OutputSchema schema, RecordMetadata metadata, IntList modes,
                            ObjList<BoundExpression> values, @Nullable Handle<ObjList<BatchSampleByBucket>> buckets,
@@ -90,6 +94,28 @@ final class FillDescriptor extends OperatorDescriptor<BatchFill> {
         this.buckets = buckets;
         this.interpolation = interpolation;
         this.isGridWaiting = isGridWaiting;
+        this.filled = layOut(fill, schema, metadata, modes, values);
+    }
+
+    /**
+     * The metadata of the rows a fill over rows of {@code metadata} emits, as {@link BatchFill} lays it out: a FILL's
+     * timestamp is the timestamp of its grid, and a SYMBOL column that fills with a constant other than NULL holds the
+     * constant's text where no row fills it, so its dictionary is not static.
+     */
+    private static RecordMetadata layOut(@Nullable FillPlan fill, OutputSchema schema, RecordMetadata metadata, IntList modes,
+                                         ObjList<BoundExpression> values) {
+        final GenericRecordMetadata laidOut = new GenericRecordMetadata();
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            final BoundExpression value = values.getQuick(i);
+            if (ColumnType.isSymbol(metadata.getColumnType(i)) && modes.getQuick(i) == BatchFill.FILL_CONSTANT && value != null
+                    && !(value instanceof ConstantExpression constant && ColumnType.tagOf(constant.getDataType()) == ColumnType.NULL)) {
+                laidOut.add(new TableColumnMetadata(metadata.getColumnName(i), ColumnType.SYMBOL, IndexType.NONE, 0, false, null));
+            } else {
+                laidOut.add(metadata.getColumnMetadata(i));
+            }
+        }
+        laidOut.setTimestampIndex(fill != null ? schema.getColumnIndexById(fill.getTimestampColumnId()) : metadata.getTimestampIndex());
+        return laidOut;
     }
 
     /**
@@ -203,8 +229,8 @@ final class FillDescriptor extends OperatorDescriptor<BatchFill> {
                 }
             }
             if (fill == null) {
-                return new BatchFill(configuration, scope.getAssembler(), metadata, modes, constants, null, gridFunctions,
-                        SampleByBucketDescriptor.single(scope, buckets), interpolation != null ? scope.get(interpolation) : null, true, false);
+                return checked(new BatchFill(configuration, scope.getAssembler(), metadata, modes, constants, null, gridFunctions,
+                        SampleByBucketDescriptor.single(scope, buckets), interpolation != null ? scope.get(interpolation) : null, true, false));
             }
             final int timestampIndex = schema.getColumnIndexById(fill.getTimestampColumnId());
             final int timestampType = metadata.getColumnType(timestampIndex);
@@ -224,8 +250,8 @@ final class FillDescriptor extends OperatorDescriptor<BatchFill> {
             );
             final GenericRecordMetadata gridded = GenericRecordMetadata.copyOfNew(metadata);
             gridded.setTimestampIndex(timestampIndex);
-            return new BatchFill(configuration, scope.getAssembler(), gridded, modes, constants, grid, gridFunctions, null, null,
-                    fill.getChild() instanceof SampleByPlan, isGridWaiting);
+            return checked(new BatchFill(configuration, scope.getAssembler(), gridded, modes, constants, grid, gridFunctions, null, null,
+                    fill.getChild() instanceof SampleByPlan, isGridWaiting));
         } catch (Throwable th) {
             Misc.freeObjList(constants, th);
             Misc.freeObjList(gridFunctions, th);
@@ -233,12 +259,8 @@ final class FillDescriptor extends OperatorDescriptor<BatchFill> {
         }
     }
 
-    /**
-     * Records the fill's output metadata.
-     */
-    @Override
-    void learn(BatchFill first) {
-        super.learn(first);
-        filled = first.getMetadata();
+    private BatchFill checked(BatchFill built) {
+        assert PlanMetadata.isLaidOutAs(filled, built.getMetadata()) : "fill built other columns than it declares";
+        return built;
     }
 }

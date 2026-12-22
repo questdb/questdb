@@ -54,8 +54,10 @@ import java.util.function.Consumer;
  * {@link #leaveMorsel}. A driver never blocks: when
  * it cannot proceed it saves its progress, registers where it waits, which parks it under that lock, and returns
  * without touching its state again. Its waker wakes it under the same lock, so a wakeup cannot fall between the check
- * and the park. One owner at a time runs it, a fiber or the consumer helping. A run that finds input with no output
- * goes on until the checking interval has passed, so a selective filter costs no scheduler round trip per batch.
+ * and the park. One owner at a time runs it, a fiber or the consumer helping. A run goes on until the checking interval
+ * has passed, checked after each step with no output and each batch delivered, so a selective filter costs no scheduler
+ * round trip per batch, a driver whose consumer keeps up with it still gives its worker back to other queries, and a
+ * run always makes progress before it yields.
  * Under a memory limit the decoded frames of its frame lookups stay with it across morsels, see {@link #leaveMorsel}, and
  * a decode or a charge of the query that needs their memory takes them back between morsels, see {@link #reclaim()}.
  */
@@ -174,6 +176,10 @@ final class BatchDriver implements QueryBudget.CapacityWaiter, QueryBudget.Recla
             freeLeases.add(lease);
         }
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    int getDriverIndex() {
+        return driverIndex;
     }
 
     private BatchLease acquireLease() {
@@ -953,6 +959,10 @@ final class BatchDriver implements QueryBudget.CapacityWaiter, QueryBudget.Recla
                 }
                 if (published == SegmentDelivery.PUBLISH_ACCEPTED_HEAD) {
                     segment.signal();
+                }
+                // a driver whose consumer keeps up with it gives its worker back too, once the batch is delivered
+                if (segment.isYieldDue(runStart)) {
+                    return RunEnd.YIELDED;
                 }
             }
             if (ordinal < 0) {

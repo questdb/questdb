@@ -92,7 +92,7 @@ final class WindowRowValue implements QuietCloseable {
         final int type = call.getDataType();
         final int sourceType = value == null ? ColumnType.NULL : value.getDataType();
         final boolean canFailConversion = sourceType != type && sourceType != ColumnType.NULL && !BatchConversions.convertsWithoutFailure(sourceType);
-        final boolean canFail = value != null && (canFailConversion || BatchAggregatePlanner.canFail(plan.getChild(), value));
+        final boolean canFail = value != null && (canFailConversion || BatchFallibility.canFail(plan.getChild(), value));
         // A captured value must defer both observable operands and conversions that can fail on a skipped row.
         if (isCapture && !canFail && (value == null || !value.isVolatile() && !SqlExecutionRequirements.requiresLiveWalProgress(value))) {
             return null;

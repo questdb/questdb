@@ -48,6 +48,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Unsafe;
@@ -58,10 +59,64 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class BatchKernelCompositionTest extends AbstractCairoTest {
+    @Test
+    public void testNestedProjectionsPlanInStepsLinearInTheirDepth() throws Exception {
+        // each projection of the nest reads the column the one below computes three times. Planning asks a call of the
+        // expression whether it can fail each time it analyses the expression, so the asks grow by the same number with
+        // each level: it analyses the expression of a level once, however often the levels above read its column. The
+        // shallow nests come first, so a count that grows with the reads fails before the deep nest compiles
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE nested AS (SELECT x a, x::DECIMAL(9, 2) d FROM long_sequence(3))");
+            final AnalysisProbe probe = new AnalysisProbe();
+            final var factories = engine.getFunctionFactoryCache().getFactories();
+            factories.put("analysis_probe", new ObjList<>(new FunctionFactoryDescriptor(probe)));
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                for (String consumer : new String[]{"SELECT a FROM (%s)", "SELECT sum(a) a FROM (%s)", "SELECT a FROM (%s) ORDER BY a"}) {
+                    final int[] depths = {4, 8, 12, 40};
+                    final long[] asks = new long[depths.length];
+                    for (int i = 0; i < depths.length; i++) {
+                        probe.asks.set(0);
+                        select(String.format(consumer, nest("nested", "a", "analysis_probe(a) * a + a", depths[i]))).close();
+                        asks[i] = probe.asks.get();
+                        if (i > 1) {
+                            Assert.assertEquals(consumer + " depth=" + depths[i], asks[0] + (depths[i] - depths[0]) / 4 * (asks[1] - asks[0]), asks[i]);
+                        }
+                    }
+                    Assert.assertTrue(consumer, asks[1] > asks[0]);
+                }
+
+                // the values, against the recurrence in 64-bit arithmetic; the digits of a decimal grow with each level
+                // from those of the level below, up to 9 + 40 digits. No call counts the steps that derive digits: the
+                // deep nest compiles only when they too are linear, as each level reads the one below twice
+                long value = 2;
+                for (int i = 0; i < 40; i++) {
+                    value = value * value + value;
+                }
+                Assert.assertNotEquals(Numbers.LONG_NULL, value);
+                assertQuery("SELECT a FROM (" + nest("nested", "a", "analysis_probe(a) * a + a", 40) + ") LIMIT 1, 2")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("a\n" + value + "\n");
+                assertQuery("SELECT sum(d) d FROM (" + nest("nested", "d", "d + d", 40) + ")")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("d\n" + BigDecimal.valueOf(1 + 2 + 3).setScale(2).multiply(BigDecimal.TWO.pow(40)).toPlainString() + "\n");
+            } finally {
+                factories.remove("analysis_probe");
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            }
+        });
+    }
+
     @Test
     public void testOperandFixedColumnReaderIsOneClassReadingFlatBatchesDensely() throws Exception {
         // a column operand has one reader whatever the batch: a flat batch hands the dense loop the column's address,
@@ -202,6 +257,53 @@ public class BatchKernelCompositionTest extends AbstractCairoTest {
                 Assert.assertEquals(sql, scalarRows, probe.scalarRows.get());
                 Assert.assertEquals(sql, bulkRows, probe.bulkRows.get());
             }
+        }
+    }
+
+    /**
+     * {@code depth} projections over {@code table}, each of which computes {@code expression} of the column
+     * {@code column} the one below computes, under the same name.
+     */
+    private static String nest(String table, String column, String expression, int depth) {
+        String sql = "SELECT " + column + " FROM " + table;
+        for (int i = 0; i < depth; i++) {
+            sql = "SELECT " + expression + " " + column + " FROM (" + sql + ")";
+        }
+        return sql;
+    }
+
+    /**
+     * {@code analysis_probe(a)}: its argument; it counts how often planning asks whether a call of it can fail.
+     */
+    private static final class AnalysisProbe implements BatchKernelFactory<FixedWidthKernel> {
+        private final AtomicLong asks = new AtomicLong();
+
+        @Override
+        public boolean canReadAhead() {
+            asks.incrementAndGet();
+            return true;
+        }
+
+        @Override
+        public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position,
+                                             ReadOnlyObjList<BoundExpression> arguments, boolean negated) throws SqlException {
+            return compiler.value(arguments.getQuick(0), input);
+        }
+
+        @Override
+        public int getResultType(IntList argTypes) {
+            return ColumnType.LONG;
+        }
+
+        @Override
+        public String getSignature() {
+            return "analysis_probe(L)";
+        }
+
+        @Override
+        public Function newInstance(int position, ObjList<Function> args, IntList argPositions,
+                                    CairoConfiguration configuration, SqlExecutionContext context) {
+            return args.getQuick(0);
         }
     }
 

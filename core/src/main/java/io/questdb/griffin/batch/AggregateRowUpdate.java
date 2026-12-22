@@ -165,7 +165,7 @@ final class AggregateRowUpdate implements QuietCloseable {
                 }
             }
         } catch (Throwable th) {
-            close();
+            Misc.free(this, th);
             throw th;
         }
         this.scratchSize = (int) scratchSize;

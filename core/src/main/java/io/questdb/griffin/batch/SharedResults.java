@@ -83,7 +83,7 @@ final class SharedResults {
             } finally {
                 result.setDescribing(false);
             }
-            result.setProducer(producer.pipeline(), producer.metadata(), producer.node());
+            result.setProducer(producer.pipeline(), producer.metadata());
         }
         return result;
     }
@@ -171,8 +171,7 @@ final class SharedResults {
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
             columns.add(i);
         }
-        return generator.pipeline(result.newReader(columns), metadata, result.getProducerNode(), base, state.chain.size() - 1, null, null,
-                new ObjList<>(), new ObjList<>());
+        return generator.pipeline(result.newReader(columns, true), metadata, base, state.chain.size() - 1, null, null, new ObjList<>());
     }
 
     /**
@@ -190,8 +189,9 @@ final class SharedResults {
             metadata.add(TableColumnMetadata.copyOf(producer, columns.getQuick(i), SqlUtil.toColumnName(output.getColumnName(i))));
         }
         metadata.setTimestampIndex(PhysicalProperties.timestampIndex(read));
-        return generator.pipeline(result.newReader(columns), metadata, new ExplainNode("Shared Read #" + result.getId()).output(output), base,
-                state.chain.size() - 1, null, null, new ObjList<>(), new ObjList<>());
+        final SourceDescriptor<?> reader = result.newReader(columns, false);
+        reader.show(new ExplainNode("Shared Read #" + result.getId()).output(output));
+        return generator.pipeline(reader, metadata, base, state.chain.size() - 1, null, null, new ObjList<>());
     }
 
     /**

@@ -134,10 +134,17 @@ public final class BatchLazyProjection implements BatchOperator {
         return isOpenWaiting;
     }
 
+    /**
+     * The traits of a lazy projection, which filters its rows with {@code hasPredicates}: an output row per input row,
+     * unless a filter drops it.
+     */
+    static BatchTraits traits(boolean hasPredicates) {
+        return hasPredicates ? FILTERED_ROWS : SAME_ROWS;
+    }
+
     @Override
     public BatchTraits traits() {
-        // an output row per input row, unless a filter drops it
-        return predicates.size() == 0 ? SAME_ROWS : FILTERED_ROWS;
+        return traits(predicates.size() > 0);
     }
 
     @Override

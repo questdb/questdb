@@ -123,6 +123,8 @@ final class BatchBetween {
     private static final class CursorEndpoint extends BatchScalarCursor implements Endpoint {
         private final CursorBound bound = new CursorBound();
         private final TimestampDriver driver;
+        // the endpoint that holds the sub-query's value: this one, or the first driver's, which it shares
+        private CursorEndpoint value;
 
         CursorEndpoint(BoundExpression right, BatchExpressionCompiler owner, TimestampDriver driver) {
             super(right, owner);
@@ -132,12 +134,17 @@ final class BatchBetween {
         @Override
         public long ceil(int row) {
             ensureLoaded();
-            return bound.getCeil();
+            return value.bound.getCeil();
         }
 
         @Override
         public long floor() {
-            return bound.getFloor();
+            return value.bound.getFloor();
+        }
+
+        @Override
+        protected void configure() {
+            value = (CursorEndpoint) source();
         }
 
         @Override

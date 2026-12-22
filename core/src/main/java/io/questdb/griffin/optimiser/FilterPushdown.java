@@ -388,6 +388,15 @@ final class FilterPushdown implements OptimiserPass {
         return column.getColumnId();
     }
 
+    /**
+     * Whether {@code term} is the predicate or, when that is a disjunction, one of its terms.
+     */
+    private static boolean hasDisjunct(BoundExpression predicate, BoundExpression term) {
+        return predicate instanceof FunctionExpression call && call.isOr()
+                ? hasDisjunct(call.argumentAt(0), term) || hasDisjunct(call.argumentAt(1), term)
+                : LogicalPlans.isSameExpression(predicate, term);
+    }
+
     private static boolean hasInputTimestamp(ProjectPlan project) {
         final int timestampId = project.getChild().getOutput().getTimestampColumnId();
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
@@ -849,6 +858,71 @@ final class FilterPushdown implements OptimiserPass {
             }
         }
         transitiveFactNullRejections.setAll(transitiveFacts.size(), NULL_REJECTION_UNDECIDED);
+    }
+
+    /**
+     * What {@code predicate} implies for the rows of the input {@code source} of the join alone, built of copies of its
+     * terms, or null for nothing: a conjunction implies what each of its conjuncts does, a disjunction the disjunction of
+     * what its branches do, where each implies something, and any other predicate itself, when it reads that input alone.
+     * The input evaluates the filter also on rows the join drops, so its terms cannot fail on a column value, keep their
+     * value within the execution and read no sub-query.
+     */
+    private @Nullable BoundExpression branchFilter(BoundExpression predicate, JoinPlan join, int source) throws SqlException {
+        if (predicate instanceof FunctionExpression call && (call.isAnd() || call.isOr())) {
+            final BoundExpression left = branchFilter(call.argumentAt(0), join, source);
+            if (left == null && call.isOr()) {
+                return null;
+            }
+            final BoundExpression right = branchFilter(call.argumentAt(1), join, source);
+            if (call.isAnd()) {
+                return context.getRewriter().combineConjunction(left, right, call.getPosition());
+            }
+            if (right == null) {
+                return null;
+            }
+            return hasDisjunct(left, right) ? left : context.getRewriter().newDisjunction(call, left, right);
+        }
+        return joinSourceOrdinal(predicate, join) == source && !isUnstable(predicate) && !Fallibility.mayFailOnColumnValue(predicate)
+                && !LogicalPlans.hasSubquery(predicate) ? context.getRewriter().copy(predicate) : null;
+    }
+
+    /**
+     * Filters the inputs of the join by what the disjunctions its steps filter with imply for one input alone, see
+     * {@link #branchFilter}: {@code (a.x = 1 AND b.y = 2) OR (a.x = 3 AND b.y = 4)} keeps only rows of {@code a} with
+     * {@code a.x = 1 OR a.x = 3}. The disjunction stays at its step to decide which joined rows pass. It reads the
+     * conjuncts that {@link #pushStepFilters} left at each step, so it runs once over a join.
+     */
+    private void deriveBranchFilters(JoinPlan join) throws SqlException {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int i = 1, n = ordered.size(); i < n; i++) {
+            final JoinInput step = ordered.getQuick(i);
+            deriveBranchFilters(join, step.getPostJoinFilter(), i);
+            if (!step.getJoinType().isBarrier()) {
+                deriveBranchFilters(join, step.getOnResidual(), i);
+            }
+        }
+    }
+
+    /**
+     * Filters the inputs of the join that a filter after the step at {@code position} can move to by what the
+     * disjunctions among the conjuncts of the predicate, which that step filters with, imply for each.
+     */
+    private void deriveBranchFilters(JoinPlan join, @Nullable BoundExpression predicate, int position) throws SqlException {
+        if (!(predicate instanceof FunctionExpression call)) {
+            return;
+        }
+        if (call.isAnd()) {
+            deriveBranchFilters(join, call.argumentAt(0), position);
+            deriveBranchFilters(join, call.argumentAt(1), position);
+        } else if (call.isOr()) {
+            final ObjList<JoinInput> ordered = join.getOrderedInputs();
+            for (int i = 0; i <= position; i++) {
+                if (LogicalPlans.canPushJoinFilter(ordered, i, position)) {
+                    final JoinInput input = ordered.getQuick(i);
+                    pushSourceJoinFilter(input, branchFilter(call, join, join.getInputs().indexOf(input)));
+                }
+            }
+        }
     }
 
     /**
@@ -1852,6 +1926,7 @@ final class FilterPushdown implements OptimiserPass {
             reduceFilteredSteps(join, firstReducible);
         }
         pushStepFilters(join);
+        deriveBranchFilters(join);
         deriveTransitiveFilters(join, null);
         join.getFilterConjuncts().clear();
         join.getFilterConjunctOrigins().clear();

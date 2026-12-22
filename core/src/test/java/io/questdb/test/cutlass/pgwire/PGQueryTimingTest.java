@@ -26,6 +26,7 @@ package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.Metrics;
 import io.questdb.PropertyKey;
+import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.metrics.QueryTrace;
 import io.questdb.mp.ConcurrentQueue;
@@ -103,14 +104,16 @@ public class PGQueryTimingTest extends BasePGTest {
 
     @Test
     public void testBatchPortalPausesParallelScanUntilNextExecute() throws Exception {
+        // The driver runs ahead of the portal, so the pause can find it within a batch, which it finishes before it
+        // stops. Going on for the pause, at a millisecond per 64 rows, would take it through over 100_000 rows.
         maxQueryTime = 2_000;
         final AtomicBoolean paused = new AtomicBoolean();
-        final CountDownLatch advancedWhilePaused = new CountDownLatch(1);
+        final CountDownLatch passedBatchWhilePaused = new CountDownLatch(BatchRuntime.BATCH_ROW_COUNT + 1);
         TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
             @Override
             public boolean onGet(io.questdb.cairo.sql.Record rec, int count) {
                 if (paused.get()) {
-                    advancedWhilePaused.countDown();
+                    passedBatchWhilePaused.countDown();
                 }
                 if ((count & 63) == 0) {
                     LockSupport.parkNanos(1_000_000);
@@ -132,7 +135,7 @@ public class PGQueryTimingTest extends BasePGTest {
                             Assert.assertTrue(rows.next());
                             Assert.assertEquals(1, rows.getLong(1));
                             paused.set(true);
-                            Assert.assertFalse(advancedWhilePaused.await(maxQueryTime + 100, TimeUnit.MILLISECONDS));
+                            Assert.assertFalse(passedBatchWhilePaused.await(maxQueryTime + 100, TimeUnit.MILLISECONDS));
                             paused.set(false);
                             rows.setFetchSize(4096);
                             for (int i = 2; i <= 20_001; i++) {

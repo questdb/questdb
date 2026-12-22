@@ -54,8 +54,8 @@ import java.util.regex.Pattern;
 public class HashJoinGroupByShapeCoverageTest extends AbstractCairoTest {
     private static final int CORPUS_SIZE = 50_000;
     private static final Pattern LEFT_TABLE = Pattern.compile(" FROM (fuzz_t\\d+) l RIGHT JOIN ");
-    // Over the seed's tables, each with an indexed SYMBOL column, the 50_000-query corpus holds 202
-    // such queries, 11 of which take the fused plan; the rest carry a feature that keeps the ordinary
+    // Over the seed's tables, each with an indexed SYMBOL column, the 50_000-query corpus holds 207
+    // such queries, 48 of which take the fused plan; the rest carry a feature that keeps the ordinary
     // plan, such as a filter on the preserved input. The floors leave a wide margin below that.
     private static final int MIN_FUSED = 5;
     private static final int MIN_QUERIES = 100;
@@ -132,9 +132,9 @@ public class HashJoinGroupByShapeCoverageTest extends AbstractCairoTest {
     }
 
     // The corpus over the tables of a fixed-seed fuzz run. The seed gives every table an indexed SYMBOL
-    // column: fuzz_t0 indexes sym and c6, and fuzz_t1 indexes sym.
+    // column: fuzz_t0 indexes sym and c10, fuzz_t1 and fuzz_t2 index sym.
     private ObjList<String> generateCorpus(ObjList<FuzzTable> tables) throws SqlException {
-        final Rnd rnd = new Rnd(0x5eed, 0x7049);
+        final Rnd rnd = new Rnd(0x5eed, 0x705c);
         final FuzzConfig config = new FuzzConfig(rnd);
         final FuzzTableFactory factory = new FuzzTableFactory(config);
         for (int i = 0; i < config.getNumTables(); i++) {

@@ -33,8 +33,8 @@ import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
-import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.ProjectPlan;
@@ -55,6 +55,7 @@ import org.jetbrains.annotations.Nullable;
  */
 final class PlanRules {
     private static final ExpressionVisitor NO_SUBQUERY = expression -> expression instanceof CursorExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private static final ExpressionVisitor PARALLEL_CONJUNCT = conjunct -> readsScalarsInParallel(conjunct) ? TreeWalk.CONTINUE : TreeWalk.STOP;
 
     private PlanRules() {
     }
@@ -140,17 +141,68 @@ final class PlanRules {
     }
 
     /**
+     * Whether the drivers of a segment can evaluate the predicate, which reads a sub-query, in parallel: each sub-query
+     * it reads, wherever, is one whose one value the drivers share, which the first of them loads, see
+     * {@link #comparesScalars} and {@link #isScalarValue}, and the rest of it runs in parallel.
+     */
+    static boolean isParallelScalarPredicate(BoundExpression predicate) {
+        return readsSubquery(predicate) && LogicalPlans.walkConjuncts(predicate, PARALLEL_CONJUNCT);
+    }
+
+    /**
+     * Whether {@code call} reads the one value of each sub-query it takes as a cursor, see {@link BatchScalarCursor}: a
+     * comparison with a scalar sub-query, or a BETWEEN, whose bounds can be scalar sub-queries.
+     */
+    static boolean comparesScalars(FunctionExpression call) {
+        return switch (call.getOverload().getScalarLowering()) {
+            case CURSOR_EQ, CURSOR_GT, CURSOR_LT, BETWEEN -> true;
+            case null, default -> false;
+        };
+    }
+
+    /**
+     * Whether {@code operand} reads the value of the one column of the one row of its sub-query, a BOOLEAN or a DECIMAL,
+     * rather than a cursor over its rows, see {@link CursorExpression#ofScalar}.
+     */
+    static boolean isScalarValue(CursorExpression operand) {
+        return (operand.getFunctionFlags() & BoundExpression.SCALAR_SUBQUERY) != 0
+                && (operand.getDataType() == ColumnType.BOOLEAN || ColumnType.isDecimal(operand.getDataType()));
+    }
+
+    /**
+     * Whether drivers can evaluate {@code expression} in parallel once they share the values of the scalar sub-queries it
+     * reads. An execution reads such a sub-query once, so one that is not stable makes the comparison that reads it no
+     * more volatile than its other operand.
+     */
+    private static boolean readsScalarsInParallel(BoundExpression expression) {
+        if (expression instanceof CursorExpression operand) {
+            return isScalarValue(operand);
+        }
+        if ((expression.getFunctionFlags() & BoundExpression.NO_PARALLELISM) != 0) {
+            return false;
+        }
+        if (!(expression instanceof FunctionExpression call)) {
+            return !expression.isVolatile();
+        }
+        final boolean comparesScalars = comparesScalars(call);
+        if (!comparesScalars && call.isVolatile()) {
+            return false;
+        }
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            final BoundExpression argument = call.argumentAt(i);
+            final boolean isComparedCursor = comparesScalars && argument instanceof CursorExpression && argument.getDataType() == ColumnType.CURSOR;
+            if (!isComparedCursor && !readsScalarsInParallel(argument)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Whether evaluating the expression needs one owner, which calls it row by row in scan order: it does not support
      * parallel execution, a call can see what an earlier call did, as with a random stream or a sequence, or it reads a
      * sub-query, which one owner executes once.
      */
-    static boolean isParallelScalarPredicate(BoundExpression predicate) {
-        return predicate instanceof FunctionExpression call
-                && (call.getFunctionFlags() & (BoundExpression.SCALAR_SUBQUERY | BoundExpression.NO_PARALLELISM)) == BoundExpression.SCALAR_SUBQUERY
-                && call.getArgumentCount() == 2 && call.argumentAt(1) instanceof CursorExpression
-                && !isSerial(call.argumentAt(0));
-    }
-
     static boolean isSerial(BoundExpression expression) {
         return (expression.getFunctionFlags() & BoundExpression.NO_PARALLELISM) != 0 || expression.isVolatile() || readsSubquery(expression);
     }
@@ -162,7 +214,7 @@ final class PlanRules {
         return expression != null && !expression.walk(NO_SUBQUERY);
     }
 
-    static boolean readsSubquery(ObjList<BoundExpression> expressions) {
+    static boolean readsSubquery(ObjList<? extends BoundExpression> expressions) {
         for (int i = 0, n = expressions.size(); i < n; i++) {
             if (readsSubquery(expressions.getQuick(i))) {
                 return true;
@@ -171,7 +223,7 @@ final class PlanRules {
         return false;
     }
 
-    static boolean isSerial(ObjList<BoundExpression> expressions) {
+    static boolean isSerial(ObjList<? extends BoundExpression> expressions) {
         for (int i = 0, n = expressions.size(); i < n; i++) {
             if (isSerial(expressions.getQuick(i))) {
                 return true;
@@ -221,6 +273,16 @@ final class PlanRules {
     static boolean hasUnstableStage(LogicalPlan plan) {
         return plan instanceof ScanPlan scan ? scan.getResidual() != null && scan.getResidual().isVolatile()
                 : plan instanceof UnaryPlan stage && BatchStageRule.of(stage).isUnstable(stage);
+    }
+
+    /**
+     * Whether the drivers of a scan or of a join's segment can run {@code project} over their rows: it computes nothing
+     * that runs on one thread, waits for WAL progress, references the values of other rows or draws SYMBOL keys from a
+     * dictionary of its own.
+     */
+    static boolean runsInDrivers(ProjectPlan project) {
+        return !isSerial(project.getExpressions()) && !hasWalWait(project) && !BatchOperatorLowering.isReferencing(project)
+                && !hasDynamicSymbol(project.getOutput());
     }
 
     static boolean hasWalWait(ProjectPlan project) {

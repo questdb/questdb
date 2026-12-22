@@ -1994,7 +1994,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
 
         boolean deferred = false;
         try {
-            deferred = context.deferQueryOrRead(engine);
+            // a stream without credit suspends before it reads a row, and needs no query host for that
+            deferred = state.hasStreamingCredit() && context.deferQueryOrRead(engine);
             if (deferred) {
                 throw PeerIsSlowToReadException.INSTANCE;
             }
@@ -2537,7 +2538,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // The page-frame path never consults the breaker inside the SQL layer; this
             // between-batch check is the only timeout/disconnect enforcement it gets.
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-            if (state.isStreamingCreditLimited() && state.getStreamingCreditRemaining() <= 0) {
+            if (!state.hasStreamingCredit()) {
                 LOG.debug().$("Egress streaming credit-suspended [fd=").$(context.getFd())
                         .$(", requestId=").$(requestId)
                         .$(", batchSeq=").$(state.getStreamingBatchSeq())

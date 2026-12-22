@@ -536,9 +536,9 @@ public final class PhysicalProperties {
 
     /**
      * The input whose rows the plan emits in their order: the only input of a filter, a projection, a DISTINCT, a
-     * window, a LIMIT and a sort that keeps its input's order, the input a LATEST BY that does not scan a table copies
-     * the latest rows of and reads again, see {@link LatestByPlan.Algorithm#MATERIALIZED}, the master of a window join,
-     * of a HORIZON JOIN and of a join that keeps the order of its master, see {@link #masterOrder}, and the left input
+     * window, a LIMIT and a sort that keeps its input's order, the input a LATEST BY that does not scan a table reads
+     * the latest rows of again or copies them, see {@link LatestByPlan.Algorithm#MATERIALIZED} and
+     * {@link LatestByPlan.Algorithm#COPY}, the master of a window join, of a HORIZON JOIN and of a join that keeps the order of its master, see {@link #masterOrder}, and the left input
      * of EXCEPT and INTERSECT; null for any other plan.
      */
     public static @Nullable LogicalPlan orderedInput(LogicalPlan plan) {
@@ -553,7 +553,7 @@ public final class PhysicalProperties {
             case WindowJoinPlan windowJoin -> windowJoin.getMaster();
             case HorizonJoinPlan horizon -> horizon.getMaster();
             case LatestByPlan latest -> PlanToFactoryRules.latestByScan(latest) == null
-                    && latest.getAlgorithm() == LatestByPlan.Algorithm.MATERIALIZED ? latest.getChild() : null;
+                    && latest.getAlgorithm() != null && !latest.ordersWinnersByKey() ? latest.getChild() : null;
             case JoinPlan join ->
                     masterOrder(join, join.getOrderedInputs().size()) == Capability.YES ? join.getOrderedInputs().getQuick(0).getInput() : null;
             case SetOperationPlan operation -> operation.getOperation().isUnion() ? null : operation.getLeft();
@@ -565,18 +565,22 @@ public final class PhysicalProperties {
     /**
      * The input whose random access the factory of the plan's own operator has, null when it has random access of its
      * own or none: the input of the operators that pass its rows on with its random access, see
-     * {@link #isRandomAccessPassedThrough}, the left input of EXCEPT and INTERSECT and the input of a single-input
-     * join.
+     * {@link #isRandomAccessPassedThrough}, the base a LATEST BY that does not scan a table reads again for the latest
+     * rows, see {@link PlanToFactoryRules#isInputRowIdPassedOn}, the left input of EXCEPT and INTERSECT and the input
+     * of a single-input join.
      */
     public static @Nullable LogicalPlan randomAccessInput(LogicalPlan plan) {
         return switch (plan) {
+            case LatestByPlan latest ->
+                    PlanToFactoryRules.latestByScan(latest) == null && PlanToFactoryRules.isInputRowIdPassedOn(latest)
+                            ? PlanToFactoryRules.latestByBase(latest) : null;
             case SetOperationPlan operation -> operation.getOperation().isUnion() ? null : operation.getLeft();
             case JoinPlan join ->
                     join.getOrderedInputs().size() == 1 ? join.getOrderedInputs().getQuick(0).getInput() : null;
             case FilterPlan _, LimitPlan _, ProjectPlan _, SortPlan _ ->
                     isRandomAccessPassedThrough(plan) ? plan.inputAt(0) : null;
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
-                 HorizonJoinPlan _, LatestByPlan _, SampleByPlan _, ScanPlan _, SourceReadPlan _, WindowJoinPlan _,
+                 HorizonJoinPlan _, SampleByPlan _, ScanPlan _, SourceReadPlan _, WindowJoinPlan _,
                  WindowPlan _ -> null;
         };
     }
@@ -1281,7 +1285,7 @@ public final class PhysicalProperties {
     }
 
     private static Capability isLightLatestBy(LatestByPlan latest) {
-        return latest.getAlgorithm() == null ? Capability.UNKNOWN : Capability.of(latest.getAlgorithm() != LatestByPlan.Algorithm.MATERIALIZED);
+        return latest.getAlgorithm() == null ? Capability.UNKNOWN : Capability.of(latest.ordersWinnersByKey());
     }
 
     /**
@@ -1444,6 +1448,10 @@ public final class PhysicalProperties {
         }
         final int properties = derive(PlanToFactoryRules.latestByBase(latest), null);
         if (latest.getAlgorithm() == LatestByPlan.Algorithm.MATERIALIZED) {
+            // reads its input again for the latest rows, in the input's order
+            return computed(capability(properties, RANDOM_ACCESS), direction(properties));
+        }
+        if (latest.getAlgorithm() == LatestByPlan.Algorithm.COPY) {
             // copies each row in a single pass and emits the winners in the input's order without random access
             return computed(Capability.NO, direction(properties));
         }

@@ -63,6 +63,18 @@ final class PipelineDescriptor extends SourceDescriptor<BatchPipeline> {
     }
 
     /**
+     * What EXPLAIN shows of the pipeline: the stages over the source, in order.
+     */
+    @Override
+    ExplainNode explain() {
+        ExplainNode node = source.explain();
+        for (int i = 0, n = operators.size(); i < n; i++) {
+            node = operators.getQuick(i).explain(node, 0);
+        }
+        return node;
+    }
+
+    /**
      * The source of a pipeline without stages, or null.
      */
     @Nullable SourceDescriptor<?> getBareSource() {

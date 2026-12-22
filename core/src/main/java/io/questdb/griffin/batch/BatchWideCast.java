@@ -69,7 +69,9 @@ final class BatchWideCast {
                     return value == null ? Long256Impl.NULL_LONG256 : Numbers.parseLong256(value, sink);
                 };
             } else {
-                final FixedWidthKernel val = owner.argument(arg, from, input);
+                // a CHAR reads as the digit it holds, as every cast of a CHAR to a number does. Legacy reads the digit too,
+                // except that it prints the cast of a column as the code of its character
+                final FixedWidthKernel val = owner.argument(arg, from == ColumnType.CHAR ? ColumnType.LONG : from, input);
                 reader = (row, sink) -> {
                     final long bits = val.get(row);
                     final long low;

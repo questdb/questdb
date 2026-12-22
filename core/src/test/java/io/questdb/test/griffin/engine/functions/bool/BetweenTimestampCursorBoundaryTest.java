@@ -127,6 +127,10 @@ public class BetweenTimestampCursorBoundaryTest extends AbstractCairoTest {
             // a WHERE conjunct over a join reads the designated timestamp of the source it names
             assertQuery("SELECT * FROM t a JOIN t b ON a.x = b.x WHERE a.ts BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(67, "Invalid column: lo1");
             assertQuery("SELECT * FROM t a JOIN t b ON a.x = b.x WHERE a.ts2 BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(92, "Invalid column: hi1");
+            assertQuery("SELECT * FROM t a JOIN t b ON a.x = b.x WHERE nope BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(46, "Invalid column: nope");
+            // the names of a conjunct resolve before its sub-queries, and after those of the conjunct before it
+            assertQuery("SELECT * FROM t WHERE x = (SELECT lo1 FROM t) AND nope = (SELECT hi1 FROM t)").noLeakCheck().fails(34, "Invalid column: lo1");
+            assertQuery("SELECT * FROM t WHERE NOT ts BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(45, "Invalid column: lo1");
             // the master WHERE of a HORIZON JOIN reads the designated timestamp of the master
             assertQuery("SELECT a.x FROM t a HORIZON JOIN t b ON (x) LIST (0s) AS h WHERE a.ts BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(86, "Invalid column: lo1");
             assertQuery("SELECT a.x FROM t a HORIZON JOIN t b ON (x) LIST (0s) AS h WHERE a.ts2 BETWEEN (SELECT lo1 FROM t) AND (SELECT hi1 FROM t)").noLeakCheck().fails(111, "Invalid column: hi1");

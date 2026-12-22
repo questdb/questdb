@@ -28,45 +28,82 @@ package io.questdb.griffin.batch;
  * How the output of a plan reaches its consumer where parallel drivers produce it, which {@link DeliveryPlanning}
  * derives from what the consumer reads and the driver segment at that boundary instantiates.
  *
- * @param mode             what the consumer requires of the arrival order
- * @param consumer         the operation that reads the output, as the plan shows it
- * @param reason           why the mode suffices where the consumer reads no order, or why an ordered delivery is chosen
- *                         for a consumer that reads none; empty for a consumer that reads the order
- * @param isArrivalFailure the error contract: the first failure of a driver to arrive fails the execution at once,
- *                         where legacy's own plan raises the first error to arrive; otherwise the execution raises the
- *                         error of the earliest failing morsel, as a serial execution does, see
- *                         {@link DriverSegment#failMorsel}
+ * @param mode               what the consumer requires of the arrival order
+ * @param consumer           the operation that reads the output, as the plan shows it
+ * @param reason             why the mode suffices where the consumer reads no order, or why an ordered delivery is
+ *                           chosen for a consumer that reads none; empty for a consumer that reads the order
+ * @param isArrivalFailure   the error contract: the first failure of a driver to arrive fails the execution at once,
+ *                           where legacy's own plan raises the first error to arrive; otherwise the execution raises the
+ *                           error of the earliest failing morsel, as a serial execution does, see
+ *                           {@link DriverSegment#failMorsel}
+ * @param isConsumerFallible whether the consumer, or a plan that passes the rows on to it, evaluates over the rows what
+ *                           can fail, see {@link BatchFallibility#canFailOverRows}, whose errors must then come in
+ *                           the order a serial execution raises them
+ * @param isPositional       whether the consumer reads nothing of the order but the place of each row among all the rows,
+ *                           as a client, a LIMIT or a sort of rows with equal keys does, so that an order that only some
+ *                           of the rows keep among themselves tells it nothing, see DeliveryPlanning.OutputOrder
  */
-public record BatchDelivery(Mode mode, String consumer, String reason, boolean isArrivalFailure) {
+public record BatchDelivery(Mode mode, String consumer, String reason, boolean isArrivalFailure, boolean isConsumerFallible, boolean isPositional) {
     /**
      * The incremental window stage of a live view, which reads its input in scan order.
      */
-    static final BatchDelivery LIVE_VIEW_WINDOW = new BatchDelivery(Mode.ORDERED, "the live view window", "", false);
+    static final BatchDelivery LIVE_VIEW_WINDOW = new BatchDelivery(Mode.ORDERED, "the live view window", "", false, true, false);
     /**
      * The local sinks of operators that keep their consumer's state in each driver, such as the lanes of a set
      * directory, which take the rows in any order.
      */
-    static final BatchDelivery LOCAL_SINKS = new BatchDelivery(Mode.UNORDERED, "the local sinks", "which keep the consumer's state in each driver", false);
+    static final BatchDelivery LOCAL_SINKS = new BatchDelivery(Mode.UNORDERED, "the local sinks", "which keep the consumer's state in each driver", false, true, false);
     /**
      * The result of a statement, which a client reads in the order legacy returns.
      */
-    static final BatchDelivery RESULT = new BatchDelivery(Mode.ORDERED, "the result", "", false);
+    static final BatchDelivery RESULT = new BatchDelivery(Mode.ORDERED, "the result", "", false, false, true);
 
+    /**
+     * The delivery to a consumer that reads the rows in order, which can evaluate over them what can fail.
+     */
     static BatchDelivery ordered(String consumer) {
-        return new BatchDelivery(Mode.ORDERED, consumer, "", false);
+        return ordered(consumer, true);
+    }
+
+    static BatchDelivery ordered(String consumer, boolean isConsumerFallible) {
+        return new BatchDelivery(Mode.ORDERED, consumer, "", false, isConsumerFallible, false);
+    }
+
+    /**
+     * The delivery in order to a consumer that reads nothing but the place of each row among all the rows.
+     */
+    static BatchDelivery positional(String consumer, boolean isConsumerFallible) {
+        return new BatchDelivery(Mode.ORDERED, consumer, "", false, isConsumerFallible, true);
+    }
+
+    /**
+     * The delivery to the same consumer of the input of a plan that passes the rows on to it, which evaluates over
+     * them what can fail with {@code isStageFallible}.
+     */
+    BatchDelivery through(boolean isStageFallible) {
+        return isStageFallible && !isConsumerFallible ? new BatchDelivery(mode, consumer, reason, isArrivalFailure, true, isPositional) : this;
     }
 
     /**
      * The delivery to a consumer on one driver, which compares no order token, so a sequenced output reaches it in
-     * order. An unordered output reaches it in any order only with {@code isEvaluationOrderFree}: neither the drivers
-     * nor the consumer evaluate what can fail, whose errors must come in the order a serial execution raises them.
+     * order. An unordered output reaches it in any order only where {@code isOrderFree} and neither the consumer nor the
+     * plans that pass the rows on to it evaluate over them what can fail, as they raise its errors in the order the rows
+     * reach them; the drivers raise their own errors as a serial execution does, see DriverSegment#failMorsel.
      */
-    BatchDelivery toSerialConsumer(boolean isEvaluationOrderFree) {
+    BatchDelivery toSerialConsumer(boolean isOrderFree) {
         return switch (mode) {
             case ORDERED -> this;
-            case SEQUENCED -> new BatchDelivery(Mode.ORDERED, consumer, "which compares no order tokens", false);
-            case UNORDERED -> isEvaluationOrderFree ? this : new BatchDelivery(Mode.ORDERED, consumer, "which raises errors in serial order", false);
+            case SEQUENCED -> new BatchDelivery(Mode.ORDERED, consumer, "which compares no order tokens", false, isConsumerFallible, isPositional);
+            case UNORDERED -> isOrderFree && !isConsumerFallible ? this
+                    : new BatchDelivery(Mode.ORDERED, consumer, "which raises errors in serial order", false, isConsumerFallible, isPositional);
         };
+    }
+
+    /**
+     * The delivery to the same consumer in any order, for {@code reason}.
+     */
+    BatchDelivery unordered(String reason) {
+        return new BatchDelivery(Mode.UNORDERED, consumer, reason, false, isConsumerFallible, isPositional);
     }
 
     /**

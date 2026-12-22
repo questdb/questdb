@@ -326,9 +326,8 @@ public class FunctionBinderTest extends AbstractCairoTest {
                     final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
                     firstAggregate.initValueTypes(valueTypes);
                     secondAggregate.initValueTypes(valueTypes);
-                    // the sum and whether it has seen a value
-                    Assert.assertEquals(4, valueTypes.getColumnCount());
-                    Assert.assertEquals(2, secondAggregate.getValueIndex());
+                    Assert.assertEquals(2, valueTypes.getColumnCount());
+                    Assert.assertEquals(1, secondAggregate.getValueIndex());
                     try (SimpleMapValue values = new SimpleMapValue(valueTypes.getColumnCount())) {
                         firstAggregate.computeFirst(values, intRecord(Numbers.INT_NULL), 0);
                         firstAggregate.computeNext(values, intRecord(Integer.MAX_VALUE), 1);
@@ -336,8 +335,8 @@ public class FunctionBinderTest extends AbstractCairoTest {
                         secondAggregate.computeFirst(values, intRecord(Numbers.INT_NULL), 0);
                         Assert.assertEquals(2L * Integer.MAX_VALUE, first.getLong(values));
                         Assert.assertEquals(Numbers.LONG_NULL, second.getLong(values));
-                        final AssertionError outside = Assert.assertThrows(AssertionError.class, () -> values.getAddress(4));
-                        TestUtils.assertEquals("value slot 4 outside layout of 4", outside.getMessage());
+                        final AssertionError outside = Assert.assertThrows(AssertionError.class, () -> values.getAddress(2));
+                        TestUtils.assertEquals("value slot 2 outside layout of 2", outside.getMessage());
                         Assert.assertThrows(AssertionError.class, () -> values.getAddress(-1));
                     }
                 }

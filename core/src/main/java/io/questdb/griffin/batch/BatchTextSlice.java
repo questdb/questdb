@@ -28,6 +28,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableUtils;
 import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.str.SubStringFromFunctionFactory;
 import io.questdb.griffin.engine.functions.str.SubStringFunctionFactory;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -54,7 +55,11 @@ final class BatchTextSlice {
                     && call.argumentAt(2) instanceof ConstantExpression && (int) count.get(0) + (int) length.get(0) < 1;
             return new Substring(source, count, length, beforeStart);
         }
-        final boolean left = call.getOverload().getScalarLowering() == ScalarLowering.Operation.LEFT;
+        final ScalarLowering.Operation operation = call.getOverload().getScalarLowering();
+        if (operation == ScalarLowering.Operation.SUBSTRING) {
+            return new SubstringFrom(source, count);
+        }
+        final boolean left = operation == ScalarLowering.Operation.LEFT;
         return utf8 ? new Utf8(source, count, left) : new Utf16(source, count, left);
     }
 
@@ -83,6 +88,28 @@ final class BatchTextSlice {
                 return null;
             }
             return SubStringFunctionFactory.slice(sink(secondary), value, (int) start.get(row), (int) length.get(row));
+        }
+    }
+
+    private static final class SubstringFrom extends Utf16Result {
+        private final TextKernel source;
+        private final FixedWidthKernel start;
+
+        SubstringFrom(TextKernel source, FixedWidthKernel start) {
+            this.source = source;
+            this.start = start;
+        }
+
+        @Override
+        public int length(int row) {
+            return SubStringFromFunctionFactory.sliceLength(source.length(row), (int) start.get(row));
+        }
+
+        @Override
+        public CharSequence string(int row, boolean secondary) {
+            final CharSequence value = source.string(row, false);
+            final int from = (int) start.get(row);
+            return value == null || from == Numbers.INT_NULL ? null : SubStringFromFunctionFactory.slice(sink(secondary), value, from);
         }
     }
 

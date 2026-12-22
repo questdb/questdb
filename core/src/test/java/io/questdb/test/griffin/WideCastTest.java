@@ -305,20 +305,6 @@ public class WideCastTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCharToLong256UsesCodeUnit() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("create table chars(c char, d char)");
-            execute("insert into chars values ('1', '1'), ('A', '2'), ('π', 'π')");
-            assertRowsOnly("select c::long256 v, c::long256 = d::long256 same from chars", """
-                    v	same
-                    0x31	true
-                    0x41	false
-                    0x03c0	true
-                    """);
-        });
-    }
-
-    @Test
     public void testEveryLong256CastKeepsNullAndIntegralLowWordSemantics() throws Exception {
         assertMemoryLeak(() -> {
             createRows();

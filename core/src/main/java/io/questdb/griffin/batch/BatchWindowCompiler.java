@@ -401,7 +401,7 @@ public final class BatchWindowCompiler {
     }
 
     private static boolean isInfallibleWindowInput(LogicalPlan input, BoundExpression value) {
-        if (!BatchAggregatePlanner.canFail(input, value)) {
+        if (!BatchFallibility.canFail(input, value)) {
             return true;
         }
         if (!(value instanceof FunctionExpression call)) {
@@ -496,7 +496,7 @@ public final class BatchWindowCompiler {
             final ObjList<BoundExpression> keys = partitionInputs(call, callSpec);
             for (int k = 0; k < keys.size(); k++) {
                 final BoundExpression key = keys.getQuick(k);
-                if ((key.isVolatile() || BatchAggregatePlanner.canFail(plan.getChild(), key))
+                if ((key.isVolatile() || BatchFallibility.canFail(plan.getChild(), key))
                         && !materializesVolatileWholeKey(call, callSpec, key) && !readsWholeKeyWithValue(plan)
                         && !canRecordKeysBeforeWholeCount(plan)) {
                     return false;
@@ -617,7 +617,7 @@ public final class BatchWindowCompiler {
                     return false;
                 }
                 waits = true;
-            } else if (value.isVolatile() || BatchAggregatePlanner.canFail(plan.getChild(), value)) {
+            } else if (value.isVolatile() || BatchFallibility.canFail(plan.getChild(), value)) {
                 return false;
             }
         }
@@ -702,7 +702,7 @@ public final class BatchWindowCompiler {
                 }
                 slot = WindowKernels.slot(i, 0);
             } else if (!(value instanceof ColumnExpression column) || column.isCast() || column.getDataType() != ColumnType.DOUBLE
-                    || BatchAggregatePlanner.canFail(plan.getChild(), value)) {
+                    || BatchFallibility.canFail(plan.getChild(), value)) {
                 return -1;
             }
         }
@@ -758,7 +758,7 @@ public final class BatchWindowCompiler {
     private static boolean hasStablePartitionKeys(WindowPlan plan, ObjList<BoundExpression> keys) {
         for (int k = 0; k < keys.size(); k++) {
             final BoundExpression key = keys.getQuick(k);
-            if (key.isVolatile() || SqlExecutionRequirements.requiresLiveWalProgress(key) || BatchAggregatePlanner.canFail(plan.getChild(), key)) {
+            if (key.isVolatile() || SqlExecutionRequirements.requiresLiveWalProgress(key) || BatchFallibility.canFail(plan.getChild(), key)) {
                 return false;
             }
         }

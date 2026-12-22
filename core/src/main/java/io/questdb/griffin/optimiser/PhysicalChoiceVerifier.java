@@ -983,7 +983,8 @@ final class PhysicalChoiceVerifier {
     /**
      * Checks the algorithm operator planning records for a LATEST BY that does not scan a table: the ascending one,
      * which takes the last row of each key as its latest, over an input whose ascending timestamp order the plan
-     * proves, see {@link PhysicalProperties#isAscendingLatestBy}.
+     * proves, see {@link PhysicalProperties#isAscendingLatestBy}; the one that reads its input again over an input
+     * that yields the same values again, see {@link LogicalPlans#isRewindStable}, unless no copy holds its rows.
      */
     static String latestBy(LatestByPlan latest, boolean isPlanned) {
         final LatestByPlan.Algorithm algorithm = latest.getAlgorithm();
@@ -993,6 +994,10 @@ final class PhysicalChoiceVerifier {
         }
         if (algorithm == null) {
             return isPlanned && !isScanned ? PlanVerifier.CHOICE_UNPLANNED : null;
+        }
+        if (algorithm == LatestByPlan.Algorithm.MATERIALIZED && !LogicalPlans.isRewindStable(latest.getChild())
+                && PlanToFactoryRules.copyRejectedColumn(latest.getChild()) < 0) {
+            return PlanVerifier.LATEST_BY_REREAD;
         }
         return algorithm == LatestByPlan.Algorithm.ASCENDING_LIGHT && !PhysicalProperties.isAscendingLatestBy(latest, OrderProof.NONE)
                 ? PlanVerifier.LATEST_BY_ORDER : null;

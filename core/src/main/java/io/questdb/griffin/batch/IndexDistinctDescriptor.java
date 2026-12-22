@@ -38,8 +38,8 @@ import org.jetbrains.annotations.Nullable;
  * The description of an {@link IndexDistinctSource}: the scan whose posting index lists the distinct keys, the facts of
  * its table that planning read, and the template of its runtime intervals. Each execution builds the frames of the
  * scan, over intervals of its own where runtime values bound them, and the source over them, with a worker for each
- * driver of the execution where the plan reads the index in parallel; the first execution builds the source over the
- * frames whose runtime intervals the planner extracted. Each build adds the frames to the execution's table scans.
+ * driver of the execution where the plan reads the index in parallel. Each build adds the frames to the execution's
+ * table scans.
  */
 final class IndexDistinctDescriptor extends SourceDescriptor<IndexDistinctSource> {
     private final IntList columnIndexes;
@@ -50,19 +50,15 @@ final class IndexDistinctDescriptor extends SourceDescriptor<IndexDistinctSource
     private final int partitionBy;
     private final ScanPlan scan;
     private final TableDescriptor table;
-    // the frames over the runtime intervals the planner extracted, which the first build takes, or null
-    private @Nullable PartitionFrameCursorFactory firstFrames;
 
     /**
      * The distinct keys of the posting index of table column {@code keyColumnIndex}, which {@code scan} reads with the
      * columns {@code columnIndexes} of the table {@code table} describes, partitioned by {@code partitionBy}.
      * {@code intervals}: see {@link ScanDescriptor#frames}. With {@code isParallel} each execution reads the index with
-     * as many workers as it runs drivers, and with one otherwise. Takes {@code firstFrames}, the frames over the runtime
-     * intervals the planner extracted, or null.
+     * as many workers as it runs drivers, and with one otherwise.
      */
     IndexDistinctDescriptor(ScanPlan scan, TableDescriptor table, int partitionBy, @Nullable IntervalModelTemplate intervals, int keyColumnIndex,
-                            IntList columnIndexes, boolean isParallel, @Nullable PartitionFrameCursorFactory firstFrames) {
-        this.firstFrames = firstFrames;
+                            IntList columnIndexes, boolean isParallel) {
         this.scan = scan;
         this.table = table;
         this.partitionBy = partitionBy;
@@ -73,17 +69,8 @@ final class IndexDistinctDescriptor extends SourceDescriptor<IndexDistinctSource
     }
 
     @Override
-    public void close() {
-        firstFrames = Misc.free(firstFrames);
-    }
-
-    @Override
     IndexDistinctSource build(ExecutionScope scope, int driver) throws SqlException {
-        PartitionFrameCursorFactory frames = firstFrames;
-        firstFrames = null;
-        if (frames == null) {
-            frames = ScanDescriptor.frames(scope, scan, table, partitionBy, intervals);
-        }
+        final PartitionFrameCursorFactory frames = ScanDescriptor.frames(scope, scan, table, partitionBy, intervals);
         final IndexDistinctSource source;
         try {
             source = new IndexDistinctSource(frames, keyColumnIndex, new IntList(columnIndexes), isParallel ? scope.getDriverCount() : 1);

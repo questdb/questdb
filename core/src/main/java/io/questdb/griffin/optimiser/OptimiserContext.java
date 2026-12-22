@@ -42,6 +42,7 @@ import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
+import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.NullValue;
@@ -70,6 +71,7 @@ final class OptimiserContext implements Mutable {
     private final TableFunctionSources functionSources;
     private final BoundExpressionRewriter rewriter;
     private final PlanNodePools planNodes;
+    private final UniqueColumnNames inputAliases = new UniqueColumnNames();
     private final PlanTables planTables;
     private final UniqueColumnNames sourceReadNames = new UniqueColumnNames();
     private int copiedPlanNodes;
@@ -296,6 +298,24 @@ final class OptimiserContext implements Mutable {
     SourceReadPlan nextSourceRead(JoinInput source, int position) {
         recordSharedSource();
         return planNodes.sourceReads.next().of(source, position);
+    }
+
+    /**
+     * The alias {@code alias}, or the alias with the lowest numeric suffix, that no input of {@code join} binds in any
+     * case, for an input the caller adds to the join, which qualifies the input's columns by its alias.
+     */
+    CharSequence uniqueInputAlias(JoinPlan join, CharSequence alias) {
+        inputAliases.clear();
+        final ObjList<JoinInput> inputs = join.getInputs();
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            final CharSequence taken = inputs.getQuick(i).getBindingAlias();
+            if (taken != null) {
+                inputAliases.take(taken, characterStore);
+            }
+        }
+        final CharSequence unique = inputAliases.take(alias, characterStore);
+        inputAliases.clear();
+        return unique;
     }
 
     /**

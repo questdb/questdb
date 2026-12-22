@@ -39,13 +39,10 @@ import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.groupby.SampleByUtcBoundFunction;
 import io.questdb.griffin.plan.logical.AggregatePlan;
-import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
-import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
-import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -55,8 +52,6 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
-import io.questdb.griffin.plan.logical.ScanPlan;
-import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -134,14 +129,8 @@ final class BatchAggregatePlanner {
      * describes one sub-query for it.
      */
     static boolean readsSubquery(GroupingPlan plan) {
-        if (PlanRules.readsSubquery(plan.getGroupingExpressions())) {
+        if (PlanRules.readsSubquery(plan.getGroupingExpressions()) || PlanRules.readsSubquery(plan.getAggregates())) {
             return true;
-        }
-        final ObjList<FunctionExpression> calls = plan.getAggregates();
-        for (int i = 0, n = calls.size(); i < n; i++) {
-            if (PlanRules.readsSubquery(calls.getQuick(i))) {
-                return true;
-            }
         }
         return plan instanceof SampleByPlan sample && (PlanRules.readsSubquery(sample.getFillValues())
                 || PlanRules.readsSubquery(sample.getTimezone()) || PlanRules.readsSubquery(sample.getOffset())
@@ -236,6 +225,29 @@ final class BatchAggregatePlanner {
         return true;
     }
 
+    /**
+     * Whether the keys of {@code aggregate} select columns and drivers can compute the values of its arguments for its
+     * rows in any order: each is a constant, a column, or an expression no row of which can fail, see
+     * {@link BatchFallibility#canFail}, so that the computation raises no error whose order a serial execution decides.
+     */
+    static boolean computesArgumentsInAnyOrder(AggregatePlan aggregate) {
+        if (!selectsColumns(aggregate.getGroupingExpressions())) {
+            return false;
+        }
+        final LogicalPlan input = aggregate.getChild();
+        for (int i = 0; i < aggregate.getAggregates().size(); i++) {
+            final FunctionExpression call = aggregate.getAggregates().getQuick(i);
+            for (int j = 0; j < call.getArgumentCount(); j++) {
+                final BoundExpression argument = call.argumentAt(j);
+                if ((argument.getFunctionFlags() & BoundExpression.CONSTANT) == 0
+                        && !(argument instanceof ColumnExpression column && !column.isCast()) && BatchFallibility.canFail(input, argument)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     static boolean canReorderAggregateInput(AggregatePlan aggregate) {
         return !aggregate.hasGroupingSets() && !BatchAggregateCompiler.comparesRowOrder(aggregate.getAggregates())
                 && (LogicalPlans.isCount(aggregate) || canMergeAggregate(aggregate, false)
@@ -257,7 +269,7 @@ final class BatchAggregatePlanner {
      */
     private static boolean requiresOrderedPartitions(AggregatePlan plan) {
         for (int i = 0, n = plan.getAggregates().size(); i < n; i++) {
-            if (BatchAggregateCompiler.mergeRule(plan.getAggregates().getQuick(i)) == BatchAggregateCompiler.MergeRule.PER_GROUP_ORDER) {
+            if (BatchAggregateCompiler.mergeRule(plan.getAggregates().getQuick(i), plan.getChild()) == BatchAggregateCompiler.MergeRule.PER_GROUP_ORDER) {
                 return canPartitionAggregate(plan);
             }
         }
@@ -281,7 +293,7 @@ final class BatchAggregatePlanner {
             if (isSerial(call) || !BatchAggregateCompiler.mergesByMorsel(call)) {
                 return false;
             }
-            isOrdered |= BatchAggregateCompiler.mergeRule(call) == BatchAggregateCompiler.MergeRule.PER_GROUP_ORDER;
+            isOrdered |= BatchAggregateCompiler.mergeRule(call, plan.getChild()) == BatchAggregateCompiler.MergeRule.PER_GROUP_ORDER;
         }
         return isOrdered;
     }
@@ -325,7 +337,7 @@ final class BatchAggregatePlanner {
             final FunctionExpression aggregate = aggregates.getQuick(i);
             // a call with a kernel merges by its family's rule, and legacy's function by its flags; legacy's functions
             // that merge by token keep the tokens of first() and last() alone
-            final BatchAggregateCompiler.MergeRule rule = BatchAggregateCompiler.mergeRule(aggregate);
+            final BatchAggregateCompiler.MergeRule rule = BatchAggregateCompiler.mergeRule(aggregate, plan.getChild());
             if (isSerial(aggregate) || rule == BatchAggregateCompiler.MergeRule.NONE) {
                 return "evaluates an aggregate that cannot run in parallel";
             }
@@ -364,7 +376,7 @@ final class BatchAggregatePlanner {
                             && !(arg instanceof ColumnExpression column && !column.isCast())) {
                         return "takes a computed value by its place in the table";
                     }
-                    if (readsSomeRows && canFail(plan.getChild(), arg) || j == 0 && isTokenMerge && tokenValueGetterCanFail(aggregate)) {
+                    if (readsSomeRows && BatchFallibility.canFail(plan.getChild(), arg) || j == 0 && isTokenMerge && tokenValueGetterCanFail(aggregate)) {
                         return "reads a computed value for some rows only";
                     }
                 }
@@ -386,40 +398,6 @@ final class BatchAggregatePlanner {
     private static boolean isMergeableKey(GroupingPlan plan, BoundExpression key) {
         return plan instanceof AggregatePlan && !ColumnType.isSymbol(key.getDataType()) && !isSerial(key)
                 && BatchAggregateCompiler.isComputedAhead(key) && !key.isVolatile();
-    }
-
-    /**
-     * Whether a row of {@code value}, an expression over the output of {@code input} that an aggregate reads in its own
-     * type, can fail, as the batch compile declares it: a call that the routing table declares fallible, see
-     * {@link BatchScalarCompiler#canFail}, a computed value or an operand of a type whose conversions can fail, see
-     * {@link BatchConversions#convertsWithoutFailure}, a column that can hold a failed value, and an operand of another
-     * kind. A column that a table scan or a table function produces holds no error, one that a projection computes holds
-     * the errors of its expression, and an aggregate, a window or an UNNEST computes the values of other columns, of
-     * which a value that fails is an error of its cell, which the aggregate raises when it reads it.
-     */
-    static boolean canFail(LogicalPlan input, BoundExpression value) {
-        return switch (value) {
-            case ConstantExpression _, BindVariableExpression _, TypeExpression _ -> false;
-            case ColumnExpression column -> column.isCast() || switch (LogicalPlans.columnSource(input, column.getColumnId())) {
-                case ScanPlan _, FunctionSourcePlan _ -> false;
-                // a projection that the column reaches under its own id computes it, one past a projection that passes
-                // the column on under another id is not followed
-                case ProjectPlan project -> {
-                    final int index = project.getOutput().getColumnIndexById(column.getColumnId());
-                    yield index < 0 || canFail(project.getChild(), project.getExpressions().getQuick(index));
-                }
-                default -> true;
-            };
-            case FunctionExpression call -> {
-                boolean canFail = BatchScalarCompiler.canFail(call) || !BatchConversions.convertsWithoutFailure(call.getDataType());
-                for (int i = 0, n = call.getArgumentCount(); i < n && !canFail; i++) {
-                    final BoundExpression operand = call.argumentAt(i);
-                    canFail = !BatchConversions.convertsWithoutFailure(operand.getDataType()) || canFail(input, operand);
-                }
-                yield canFail;
-            }
-            default -> true;
-        };
     }
 
     /**
@@ -448,45 +426,40 @@ final class BatchAggregatePlanner {
     }
 
     /**
-     * Lowers the aggregate whose groups the drivers of the plan finalize in partitions by key, which
-     * {@code explained} describes. The partitions are a plan fact, one for each driver the plan describes, which every
+     * Lowers the aggregate whose groups the drivers of the plan finalize in partitions by key. The partitions are a plan fact, one for each driver the plan describes, which every
      * execution keeps whatever its own drivers; the final aggregate lays the groups out by their first rows, as a serial
      * aggregate does, whatever the partitions, see {@link BatchPartitionAggregate}.
      */
-    private RecordMetadata partitionedAggregate(AggregatePlan aggregate, RecordMetadata metadata, ObjList<OperatorDescriptor<?>> operators,
-                                        ObjList<ExplainNode> explained) throws SqlException {
+    private RecordMetadata partitionedAggregate(AggregatePlan aggregate, RecordMetadata metadata, ObjList<OperatorDescriptor<?>> operators)
+            throws SqlException {
         final int drivers = state.parallelism().getDrivers();
         final OutputSchema input = aggregate.getChild().getOutput();
         // Keep the aggregate's logical key order and map layout. Only the physical input gains the computed columns.
         final RecordMetadata argumentInput = metadata;
         final ProjectPlan keyProjection = PartitionAggregateDescriptor.keyProjection(aggregate);
         if (keyProjection != null) {
-            final ProjectionDescriptor projection = new ProjectionDescriptor(keyProjection, metadata, false);
+            final ProjectionDescriptor projection = ProjectionDescriptor.of(keyProjection, metadata, false, state.scope());
             add(operators, projection);
-            projection.describe(state.scope());
             metadata = projection.getMetadata();
         }
         final PartitionAggregateDescriptor partition = new PartitionAggregateDescriptor(generator.mapConfiguration, aggregate, argumentInput, metadata, drivers);
         add(operators, partition);
-        partition.describe(state.scope());
-        explained.add(new ExplainNode("Partitioned Group By").workers(drivers).output(input));
+        partition.show(new ExplainNode("Partitioned Group By").workers(drivers).output(input));
         final AggregateDescriptor merging = AggregateDescriptor.mergingPartitions(generator.mapConfiguration, aggregate, metadata, partition);
-        final RecordMetadata result = mergeAggregate(aggregate, merging, operators, explained);
-        explained.getLast().workers(drivers).note("finalizes group partitions");
-        return result;
+        return mergeAggregate(aggregate, merging, operators, drivers, "finalizes group partitions");
     }
 
     /**
-     * Lowers the aggregate that merges the partial states the execution holds under {@code partials}, which
-     * {@code explained} describes, keeping the groups in the order of their first rows with {@code preserveOrder}. It
-     * reads the first rows of the groups the drivers found, for their keys alone, so it computes no argument, ahead of
-     * it or itself.
+     * Lowers the aggregate that merges the partial states the execution holds under {@code partials}, keeping the groups
+     * in the order of their first rows with {@code preserveOrder}, which EXPLAIN shows on {@code workers} workers with
+     * {@code note}. It reads the first rows of the groups the drivers found, for their keys alone, so it computes no
+     * argument, ahead of it or itself.
      */
     private RecordMetadata mergeAggregate(AggregatePlan aggregate, RecordMetadata metadata, ObjList<OperatorDescriptor<?>> operators,
-                                  ObjList<ExplainNode> explained, Handle<ObjList<BatchPartialAggregate>> partials, boolean preserveOrder)
-            throws SqlException {
+                                          Handle<ObjList<BatchPartialAggregate>> partials, boolean preserveOrder, int workers,
+                                          @Nullable String note) throws SqlException {
         return mergeAggregate(aggregate, AggregateDescriptor.merging(generator.mapConfiguration, aggregate, metadata, partials, preserveOrder), operators,
-                explained);
+                workers, note);
     }
 
     /**
@@ -496,7 +469,6 @@ final class BatchAggregatePlanner {
     RecordMetadata aggregate(AggregatePlan plan, RecordMetadata base, ObjList<OperatorDescriptor<?>> operators) throws SqlException {
         final AggregateDescriptor descriptor = AggregateDescriptor.of(generator.mapConfiguration, plan, base);
         add(operators, descriptor);
-        descriptor.describe(state.scope());
         return appendStreamOrderSort(plan, descriptor.getMetadata(), operators);
     }
 
@@ -507,7 +479,6 @@ final class BatchAggregatePlanner {
     RecordMetadata lazyAggregate(AggregatePlan plan, LazyProjectionDescriptor lazy, ObjList<OperatorDescriptor<?>> operators) throws SqlException {
         final AggregateDescriptor descriptor = AggregateDescriptor.ofLazy(generator.mapConfiguration, plan, lazy);
         add(operators, descriptor);
-        descriptor.describe(state.scope());
         return appendStreamOrderSort(plan, descriptor.getMetadata(), operators);
     }
 
@@ -571,17 +542,15 @@ final class BatchAggregatePlanner {
                 return false;
             }
         }
-        for (int i = 0; i < input.getColumnCount(); i++) {
-            if (ColumnType.isSymbol(input.getColumnType(i)) && !input.isSymbolTableStatic(i)) {
-                return false;
-            }
+        if (PlanRules.hasDynamicSymbol(input)) {
+            return false;
         }
         // Partial token winners can read a computed value on more rows than the serial bucket. Its calculation
         // must be safe there, and a computed SYMBOL would carry a worker's private dictionary into the merge.
         final boolean streamsStates = streamsSampleStates(plan);
         for (int i = 0; i < plan.getAggregates().size(); i++) {
             final FunctionExpression call = plan.getAggregates().getQuick(i);
-            final boolean token = streamsStates && BatchAggregateCompiler.mergeRule(call) == BatchAggregateCompiler.MergeRule.BY_TOKEN;
+            final boolean token = streamsStates && BatchAggregateCompiler.mergeRule(call, plan.getChild()) == BatchAggregateCompiler.MergeRule.BY_TOKEN;
             final FunctionExpression baseCall = call.withoutAggregateFilters();
             for (int j = 0; j < call.getArgumentCount(); j++) {
                 final BoundExpression argument = call.argumentAt(j);
@@ -592,7 +561,7 @@ final class BatchAggregatePlanner {
                 }
                 if ((argument.getFunctionFlags() & BoundExpression.CONSTANT) == 0
                         && !(argument instanceof ColumnExpression column && !column.isCast())
-                        && (!token || argument.isVolatile() || !BatchAggregateCompiler.isComputedAhead(argument) || canFail(plan.getChild(), argument))) {
+                        && (!token || argument.isVolatile() || !BatchAggregateCompiler.isComputedAhead(argument) || BatchFallibility.canFail(plan.getChild(), argument))) {
                     return false;
                 }
             }
@@ -612,7 +581,6 @@ final class BatchAggregatePlanner {
         }
         final FillDescriptor descriptor = FillDescriptor.of(generator.mapConfiguration, plan, metadata);
         add(operators, descriptor);
-        descriptor.describe(state.scope());
         return descriptor.getMetadata();
     }
 
@@ -637,17 +605,11 @@ final class BatchAggregatePlanner {
         final int timestampIndex = SampleByAggregateDescriptor.timestampIndex(plan, base);
         final SampleByBucketDescriptor bucket = new SampleByBucketDescriptor(plan, base, timestampIndex, false, buckets);
         add(operators, bucket);
-        bucket.describe(state.scope());
         final PartialAggregateDescriptor partial = new PartialAggregateDescriptor(generator.mapConfiguration, plan, base, partials);
         add(operators, partial);
-        partial.describe(state.scope());
         final GenericRecordMetadata metadata = SampleByAggregateDescriptor.bucketed(base, base.getColumnType(timestampIndex));
         if (streamsSampleStates(plan)) {
-            String name = "partial_state";
-            for (int i = 1; metadata.getColumnIndexQuiet(name) >= 0; i++) {
-                name = "partial_state" + i;
-            }
-            metadata.add(new TableColumnMetadata(name, ColumnType.BINARY));
+            metadata.add(new TableColumnMetadata(PlanRules.uniqueName(metadata, "partial_state"), ColumnType.BINARY));
         }
         return metadata;
     }
@@ -666,13 +628,12 @@ final class BatchAggregatePlanner {
     }
 
     /**
-     * Lowers the aggregate {@code aggregate} describes, which {@code explained} describes after its build.
+     * Lowers the aggregate {@code aggregate} describes, which EXPLAIN shows on {@code workers} workers with {@code note}.
      */
-    private RecordMetadata mergeAggregate(AggregatePlan plan, AggregateDescriptor aggregate, ObjList<OperatorDescriptor<?>> operators,
-                                          ObjList<ExplainNode> explained) throws SqlException {
+    private RecordMetadata mergeAggregate(AggregatePlan plan, AggregateDescriptor aggregate, ObjList<OperatorDescriptor<?>> operators, int workers,
+                                          @Nullable String note) throws SqlException {
         add(operators, aggregate);
-        aggregate.describe(state.scope());
-        explained.add(generator.explainer.explain(plan));
+        aggregate.show(generator.explainer.explain(plan).workers(workers).note(note));
         return appendStreamOrderSort(plan, aggregate.getMetadata(), operators);
     }
 
@@ -682,7 +643,7 @@ final class BatchAggregatePlanner {
      */
     private RecordMetadata appendStreamOrderSort(AggregatePlan plan, RecordMetadata metadata, ObjList<OperatorDescriptor<?>> operators) {
         final int streamKeyIndex = plan.getStreamKeyIndex();
-        if (streamKeyIndex < 0 || generator.deliveries.of(plan).mode() != BatchDelivery.Mode.ORDERED) {
+        if (streamKeyIndex < 0 || generator.deliveries.of(plan).mode() == BatchDelivery.Mode.UNORDERED) {
             return metadata;
         }
         final PhysicalProperties.ScanDirection desired = plan.isStreamBackward()
@@ -704,21 +665,17 @@ final class BatchAggregatePlanner {
      */
     private RecordMetadata sampleBy(SampleByPlan plan, RecordMetadata base, ObjList<OperatorDescriptor<?>> operators,
                                     @Nullable Handle<ObjList<BatchPartialAggregate>> partials) throws SqlException {
-        final ExecutionScope scope = state.scope();
         final SampleByBucketDescriptor bucket = new SampleByBucketDescriptor(plan, base, SampleByAggregateDescriptor.timestampIndex(plan, base),
                 partials != null, new Handle<>("sample by bucket"));
         add(operators, bucket);
-        bucket.describe(scope);
         final SampleByAggregateDescriptor aggregate = new SampleByAggregateDescriptor(generator.mapConfiguration, plan, base, partials);
         add(operators, aggregate);
-        aggregate.describe(scope);
         final RecordMetadata metadata = aggregate.getMetadata();
         RecordMetadata filled = metadata;
         if (!plan.isFillNone()) {
             final FillDescriptor fill = FillDescriptor.ofSampleBy(generator.mapConfiguration, plan, metadata, aggregate.getKeyCount(),
                     aggregate.getMultiValueAggregates(), bucket.getBuckets(), aggregate.getInterpolation());
             add(operators, fill);
-            fill.describe(scope);
             filled = fill.getMetadata();
         }
         if (!aggregate.isTimestampHidden()) {
@@ -736,7 +693,6 @@ final class BatchAggregatePlanner {
         }
         final ColumnSelectionDescriptor selection = new ColumnSelectionDescriptor(selected, inputIndexes);
         add(operators, selection);
-        selection.describe(state.scope());
         return selected;
     }
     /** The order guarantees of the rows presented to an aggregate. Lanes can visit their rows in any order. */
@@ -777,7 +733,7 @@ final class BatchAggregatePlanner {
                 }
                 case JOIN_PROBES -> {
                     if (plan.isSingleGroup()) {
-                        yield canReorderAggregateInput(plan) && hasDirectAggregateArguments(plan) ? Merge.PARTIAL : null;
+                        yield canReorderAggregateInput(plan) && computesArgumentsInAnyOrder(plan) ? Merge.PARTIAL : null;
                     }
                     yield canPartitionAggregate(plan) ? Merge.PARTITIONED : null;
                 }
@@ -787,8 +743,12 @@ final class BatchAggregatePlanner {
             return merge != null ? new Fusion(plan, merge) : null;
         }
 
-        static ExplainNode partialNode(int drivers, OutputSchema output, ExplainNode input) {
-            return new ExplainNode("Partial Group By").workers(drivers).output(output).child(input);
+        /**
+         * The label of the partial aggregates of the drivers, which EXPLAIN shows over their input on the drivers of
+         * their segment.
+         */
+        static ExplainNode partialNode(OutputSchema output) {
+            return new ExplainNode("Partial Group By").output(output);
         }
 
         /** Adds the driver state described by this choice to the handle that its merge will read. */
@@ -798,20 +758,17 @@ final class BatchAggregatePlanner {
             final PartialAggregateDescriptor descriptor = new PartialAggregateDescriptor(planner.generator.mapConfiguration, plan, metadata,
                     partials, emitKeys, isSharded(plan), branchLane);
             add(stages, descriptor);
-            descriptor.describe(planner.state.scope());
         }
 
         RecordMetadata finish(BatchAggregatePlanner planner, RecordMetadata metadata, ObjList<OperatorDescriptor<?>> operators,
-                              ObjList<ExplainNode> explained, @Nullable Handle<ObjList<BatchPartialAggregate>> partials,
-                              int lanes, boolean preserveOrder) throws SqlException {
+                              @Nullable Handle<ObjList<BatchPartialAggregate>> partials, int lanes, boolean preserveOrder) throws SqlException {
             if (isPartitioned()) {
                 assert partials == null;
-                return planner.partitionedAggregate(plan, metadata, operators, explained);
+                return planner.partitionedAggregate(plan, metadata, operators);
             }
             assert partials != null;
-            final RecordMetadata result = planner.mergeAggregate(plan, metadata, operators, explained, partials, preserveOrder);
-            explained.getLast().workers(plan.isSingleGroup() ? 1 : Math.min(lanes, planner.state.parallelism().getDrivers())).note(merge.note);
-            return result;
+            return planner.mergeAggregate(plan, metadata, operators, partials, preserveOrder,
+                    plan.isSingleGroup() ? 1 : Math.min(lanes, planner.state.parallelism().getDrivers()), merge.note);
         }
 
         boolean fixesMorsels() {

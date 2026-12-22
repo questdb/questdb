@@ -24,6 +24,7 @@
 
 #![feature(allocator_api)]
 #![feature(portable_simd)]
+#![feature(once_cell_try)]
 extern crate core;
 pub extern crate jni;
 
@@ -32,6 +33,7 @@ pub mod allocator;
 pub mod ffi;
 #[cfg(feature = "jni-exports")]
 pub mod files;
+pub mod kernel;
 pub mod parquet;
 pub mod parquet_metadata;
 pub mod parquet_read;

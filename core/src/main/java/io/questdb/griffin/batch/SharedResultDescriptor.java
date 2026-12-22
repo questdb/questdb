@@ -38,8 +38,8 @@ import org.jetbrains.annotations.Nullable;
  * share its {@link BatchMaterialize}, which the first reader the execution instantiates builds, with the producer's
  * pipeline, and the others find under the descriptor's handle, see {@link ExecutionScope#shared}; the readers own it.
  * The descriptor of each reader holds a reference on the producer's descriptor, and so does the generation that
- * describes the plan until it ends, as a consumer that the plan does not describe yet takes a reader's first instance,
- * and closes its descriptor, before the plan describes another reader; the last reference frees it.
+ * describes the plan until it ends, so that a generation that fails before a reader takes the producer frees it; the
+ * last reference frees it. The planners set the fields as they describe the plan; no build writes them.
  */
 final class SharedResultDescriptor {
     private final Handle<BatchMaterialize> handle = new Handle<>("shared result");
@@ -64,10 +64,6 @@ final class SharedResultDescriptor {
         return metadata;
     }
 
-    ExplainNode getProducerNode() {
-        return producerNode;
-    }
-
     boolean hasProducer() {
         return producer != null;
     }
@@ -81,12 +77,16 @@ final class SharedResultDescriptor {
 
     /**
      * The reader of the columns at {@code columnIndexes} of the rows, which holds a reference on the producer's
-     * descriptor until it closes.
+     * descriptor until it closes. EXPLAIN shows the reader where the producer stands in the plan, {@code isProducer},
+     * as the shared result over the producer, and another reader as its label alone.
      */
-    SourceDescriptor<BatchSource> newReader(IntList columnIndexes) {
+    SourceDescriptor<BatchSource> newReader(IntList columnIndexes, boolean isProducer) {
         assert producer != null;
-        final Reader reader = new Reader(columnIndexes);
+        final Reader reader = new Reader(columnIndexes, isProducer);
         references++;
+        if (isProducer) {
+            reader.show(producerNode);
+        }
         return reader;
     }
 
@@ -106,14 +106,14 @@ final class SharedResultDescriptor {
     }
 
     /**
-     * Takes {@code producer}, also on failure, whose output {@code metadata} and {@code node} describe, with the
-     * generation's reference; checks that its rows can be copied as the plan is described.
+     * Takes {@code producer}, also on failure, whose output {@code metadata} describes, with the generation's reference;
+     * checks that its rows can be copied as the plan is described.
      */
-    void setProducer(PipelineDescriptor producer, RecordMetadata metadata, ExplainNode node) throws SqlException {
+    void setProducer(PipelineDescriptor producer, RecordMetadata metadata) throws SqlException {
         assert this.producer == null;
         try {
             copier = BatchCopier.forExecution(metadata);
-            producerNode.output(metadata).child(node);
+            producerNode.output(metadata);
         } catch (Throwable th) {
             Misc.free(producer, th);
             throw th;
@@ -123,13 +123,15 @@ final class SharedResultDescriptor {
         references = 1;
     }
 
-
     private final class Reader extends SourceDescriptor<BatchSource> {
         private final IntList columnIndexes;
+        // the reader stands where the producer stands in the plan, under which EXPLAIN shows the producer
+        private final boolean isProducer;
         private boolean isClosed;
 
-        private Reader(IntList columnIndexes) {
+        private Reader(IntList columnIndexes, boolean isProducer) {
             this.columnIndexes = columnIndexes;
+            this.isProducer = isProducer;
         }
 
         @Override
@@ -138,6 +140,15 @@ final class SharedResultDescriptor {
                 isClosed = true;
                 CairoException.rethrowCleanupFailure(release(null));
             }
+        }
+
+        /**
+         * What EXPLAIN shows of the reader: the shared result over the producer, where the producer stands in the plan,
+         * otherwise the reader's label.
+         */
+        @Override
+        ExplainNode explain() {
+            return explainOver(isProducer ? producer.explain() : null, null);
         }
 
         @Override

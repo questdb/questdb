@@ -235,7 +235,7 @@ final class WindowKernels extends WindowCalls {
                 if (!isStreamed && kernel instanceof WindowDecimalKernels.Accumulate decimal
                         && (decimal.shape == WindowFrameKernels.WHOLE || decimal.shape == WindowFrameKernels.FOLLOWING)) {
                     // An accumulator may overflow before a later operand is read, even with deterministic inputs.
-                    hasOrderedDecimalReduction |= callCount > 1 || BatchAggregatePlanner.canFail(plan.getChild(), call.argumentAt(0));
+                    hasOrderedDecimalReduction |= callCount > 1 || BatchFallibility.canFail(plan.getChild(), call.argumentAt(0));
                 }
                 boolean retainedVolatileKey = false;
                 for (int k = 0; !isStreamed && k < partitionBy.size() && !retainedVolatileKey; k++) {
@@ -349,7 +349,7 @@ final class WindowKernels extends WindowCalls {
                         final BoundExpression argument = argumentExpressions.getQuick(slot);
                         pass.canBatchArguments = readsWholeKeyWithValue ? BatchWindowCompiler.canBatchCheckedCount(plan, argument)
                                 : wholeInputKeyCall < 0 && !SqlExecutionRequirements.requiresLiveWalProgress(argument)
-                                && !BatchAggregatePlanner.canFail(plan.getChild(), argument)
+                                && !BatchFallibility.canFail(plan.getChild(), argument)
                                 && (argument.getDataType() == argumentTypes.getQuick(slot) || BatchConversions.convertsWithoutFailure(argument.getDataType()));
                     }
                     if (pass.steps != null) {
@@ -413,7 +413,8 @@ final class WindowKernels extends WindowCalls {
         return resultSymbolTables.getQuiet(index);
     }
 
-    boolean isSymbolTableStatic(int index, RecordMetadata base) {
+    @Override
+    boolean isResultSymbolTableStatic(int index, RecordMetadata base) {
         final int column = symbolColumns.getQuick(index);
         return column >= 0 ? base.isSymbolTableStatic(column) : computedSymbols(index).isSymbolTableStatic();
     }
@@ -777,7 +778,7 @@ final class WindowKernels extends WindowCalls {
 
     private static boolean observableOffsetInput(WindowPlan plan, BoundExpression value, int type) {
         final int source = value.getDataType();
-        return value.isVolatile() || BatchAggregatePlanner.canFail(plan.getChild(), value)
+        return value.isVolatile() || BatchFallibility.canFail(plan.getChild(), value)
                 || source != type && source != ColumnType.NULL && !BatchConversions.convertsWithoutFailure(source);
     }
 

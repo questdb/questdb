@@ -26,7 +26,6 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
@@ -185,15 +184,6 @@ final class RowCopyPlanning {
     }
 
     /**
-     * True when the plan returns at most one row whatever its input holds: a LIMIT of at most one row bounds it, see
-     * {@link PhysicalProperties#rowBoundLimit}, or it is an aggregate without keys, under projections and filters.
-     */
-    private static boolean isAtMostOneRow(LogicalPlan plan) {
-        return PhysicalProperties.rowBoundLimit(plan) <= 1
-                || LogicalPlans.skipProjectsAndFilters(plan) instanceof AggregatePlan aggregate && aggregate.isSingleGroup();
-    }
-
-    /**
      * True when the plan is a join or a set operation each of whose inputs a rewind reads again, see
      * {@link PlanToFactoryRules#isRewoundInput}, computes no rows again for the read or can be replayed, see
      * {@link #copyRowsForReread}.
@@ -255,8 +245,9 @@ final class RowCopyPlanning {
      * {@link #copyRows}, which a light hash join takes in batches, of its master as of its slave, and a light temporal
      * join copies a slave without random access within the join budget, as a SPLICE join copies an input a join gives,
      * see {@link #isJoinCopied}. It reads them once more from copies that
-     * replay them, see {@link #copyRowsForReread}, falling back to computing them once more at the memory limit; a
-     * LIMIT reads a copy of its input itself, see {@link #copyRows}. It reads
+     * replay them, see {@link #copyRowsForReread}, falling back to computing them once more at the memory limit, unless
+     * it passes their row ids on to its own consumer, see {@link PlanToFactoryRules#isInputRowIdPassedOn}; a LIMIT
+     * reads a copy of its input itself, see {@link #copyRows}. It reads
      * them again for each row of another input from strict copies, which fail at the memory limit, as the map of a hash
      * GROUP BY would, instead of computing them again for each row, and a nested loop also caches, within the join
      * budget, a slave whose rewind computes its rows again, such as a join or a filtered scan, see
@@ -278,12 +269,13 @@ final class RowCopyPlanning {
                 }
             }
             case REREAD -> {
+                final RowCopy copy = PlanToFactoryRules.isInputRowIdPassedOn(consumer) ? RowCopy.RANDOM_ACCESS : RowCopy.REPLAY;
                 if (consumer instanceof LimitPlan) {
                     // The LIMIT counts the rows and reads them again, which a copy of its input replays, as the legacy
                     // planner does; copies of the inputs of a join would run the join and its filters again.
-                    copyRows(input, RowCopy.REPLAY, PlanToFactoryRules.InputAccess.REREAD);
+                    copyRows(input, copy, PlanToFactoryRules.InputAccess.REREAD);
                 } else {
-                    copyRowsForReread(input, RowCopy.REPLAY, PlanToFactoryRules.InputAccess.REREAD);
+                    copyRowsForReread(input, copy, PlanToFactoryRules.InputAccess.REREAD);
                 }
             }
             case REWOUND -> {
@@ -352,14 +344,14 @@ final class RowCopyPlanning {
      * {@link PlanToFactoryRules#copyRejectedColumn}, and the slave {@link LogicalPlans#isResultStable yields the same
      * rows on every evaluation}, so every rewind replays its rows. A step that memoizes its match filter, see
      * {@link PlanToFactoryRules#isMatchMemoized}, reads a slave whose rewind computes no rows again, so it takes no
-     * cache. The first step over a master of at most one row, see {@link #isAtMostOneRow}, reads its slave once per
+     * cache. The first step over a master of at most one row, see {@link LogicalPlans#isAtMostOneRow}, reads its slave once per
      * pass and keeps it uncached.
      */
     private boolean isSlaveMaterialized(JoinPlan join, int index, JoinInput step) {
         final LogicalPlan slave = step.getInput();
         return PlanToFactoryRules.isSlaveMaterializable(step) && PlanToFactoryRules.copyRejectedColumn(slave) < 0
                 && LogicalPlans.isResultStable(slave, context.isParallelGroupByEnabled(), null)
-                && !(index == 1 && isAtMostOneRow(join.getOrderedInputs().getQuick(0).getInput()));
+                && !(index == 1 && LogicalPlans.isAtMostOneRow(join.getOrderedInputs().getQuick(0).getInput()));
     }
 
 }

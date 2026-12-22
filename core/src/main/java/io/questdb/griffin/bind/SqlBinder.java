@@ -41,6 +41,7 @@ import io.questdb.griffin.ExpressionParser;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.PostOrderTreeTraversalAlgo;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlHints;
@@ -502,6 +503,24 @@ public final class SqlBinder implements Mutable {
                 && getColumnIndexQuiet(scope, expression.token) >= 0;
     }
 
+    /**
+     * Whether the block joins the sub-query predicates of its WHERE as SEMI and ANTI steps, see
+     * {@link JoinedSubqueries}: only the batch engine runs such steps, and LATEST ON filters its input by the
+     * conjuncts of WHERE before it picks the latest rows, which a step after that input cannot.
+     */
+    private static boolean isSubqueryPredicateJoined(QueryModel source, SqlExecutionContext executionContext) {
+        return executionContext.getQueryEngine() == QueryEngine.BATCH && source.getLatestBy().size() == 0;
+    }
+
+    /**
+     * Whether the block joins the correlated sub-queries that its WHERE reads as values as dependent steps, see
+     * {@link JoinedSubqueries#collectValues}: LATEST ON filters its input by the conjuncts of WHERE before it picks the
+     * latest rows, and SUBSAMPLE its source, which a step after that input cannot.
+     */
+    private static boolean isValueSubqueryJoined(QueryModel source) {
+        return source.getLatestBy().size() == 0 && source.getSubsample() == null;
+    }
+
     // An object the principal may not see resolves exactly like a missing one. A model expanded from a view reads
     // the tables the view's definition names through the view, whose own visibility SqlParser checked when it
     // expanded the view; any other table, e.g. one a caller substitutes into the view, is read as the caller.
@@ -774,13 +793,21 @@ public final class SqlBinder implements Mutable {
         }
         final boolean isHorizonJoin = joinIndex(source, QueryModel.JOIN_HORIZON) > 0;
         final int outerColumnBase = bindScope.outerColumnCount();
+        final int valueSubqueryMark = ctx.functionBinder.valueSubqueryMark();
         LogicalPlan sourcePlan;
         if (isHorizonJoin) {
             sourcePlan = temporalJoinBinder.bindHorizonJoin(model, source, where, null, executionContext);
             where = null;
             ctx.promoteNoArgFunctions(model, sourcePlan.getOutput(), null, executionContext);
         } else {
-            sourcePlan = bindBlockSource(model, source, where, executionContext);
+            final int joinedMark = joinBinder.joinedSubqueryMark();
+            if (isSubqueryPredicateJoined(source, executionContext)) {
+                where = joinBinder.extractSubqueryPredicates(where);
+            }
+            if (isValueSubqueryJoined(source)) {
+                joinBinder.collectValueSubqueries(where);
+            }
+            sourcePlan = bindBlockSource(model, source, where, joinedMark, executionContext);
         }
         nameWholeQuotedColumns(model, sourcePlan.getOutput());
         if (source.getSampleBy() != null && !source.hasGroupingSets()) {
@@ -799,6 +826,8 @@ public final class SqlBinder implements Mutable {
 
         final LatestByPlan latest = bindSourceLatestBy(sourcePlan, source);
         LogicalPlan input = bindWhere(where, null, sourcePlan, latest, source, executionContext);
+        // WHERE has read the sub-queries its block bound before it, see FunctionBinder.addValueSubquery()
+        ctx.functionBinder.truncateValueSubqueries(valueSubqueryMark);
 
         if (source.getSampleBy() != null) {
             input = sampleByBinder.bindSampleByRange(source, input, executionContext);
@@ -1601,13 +1630,43 @@ public final class SqlBinder implements Mutable {
      * no-argument function.
      */
     LogicalPlan bindBlockSource(QueryModel model, QueryModel source, ExpressionNode where, SqlExecutionContext executionContext) throws SqlException {
-        final boolean hasJoins = source.getJoinModels().size() > 1;
+        return bindBlockSource(model, source, where, joinBinder.joinedSubqueryMark(), executionContext);
+    }
+
+    /**
+     * Binds the block's source as {@link #bindBlockSource(QueryModel, QueryModel, ExpressionNode, SqlExecutionContext)}
+     * does, and joins to it the sub-queries of its WHERE from {@code joinedMark} on: the predicates
+     * {@link JoinBinder#extractSubqueryPredicates} detached, and the correlated value sub-queries
+     * {@link JoinBinder#collectValueSubqueries} collected. A single source then binds as the first input of a join: it
+     * binds first when WHERE holds no predicate the block surely joins, so that the set filter candidates of WHERE
+     * resolve over it, see {@link JoinBinder#resolveSetFilters}, and the value sub-queries bind over it; it joins them
+     * when a candidate does not filter as a set, or a value sub-query is correlated.
+     */
+    LogicalPlan bindBlockSource(QueryModel model, QueryModel source, ExpressionNode where, int joinedMark,
+                                SqlExecutionContext executionContext) throws SqlException {
+        boolean hasJoins = source.getJoinModels().size() > 1 || joinBinder.hasSubqueryPredicates(joinedMark);
         final BindScope scope = ctx.scope();
         final QueryModel previousWindowScope = scope.namedWindowScope;
         scope.namedWindowScope = model;
-        final LogicalPlan sourcePlan;
+        LogicalPlan sourcePlan;
         try {
-            sourcePlan = hasJoins ? joinBinder.bindJoins(source, where, null, executionContext) : bindSource(source, executionContext);
+            if (hasJoins) {
+                sourcePlan = joinBinder.bindJoins(source, where, joinedMark, executionContext);
+            } else {
+                try {
+                    sourcePlan = bindSource(source, executionContext);
+                    if (joinBinder.hasPendingSetFilters(joinedMark)) {
+                        joinBinder.resolveSetFilters(sourcePlan, sourceAlias(source), joinedMark, executionContext);
+                    }
+                    if (joinBinder.hasSubqueryPredicates(joinedMark) || joinBinder.hasValueSubqueries(joinedMark)
+                            && joinBinder.bindValueSubqueries(sourcePlan, sourceAlias(source), joinedMark, executionContext)) {
+                        sourcePlan = joinBinder.bindJoinsOver(source, where, sourcePlan, joinedMark, executionContext);
+                        hasJoins = true;
+                    }
+                } finally {
+                    joinBinder.truncateJoinedSubqueries(joinedMark);
+                }
+            }
         } finally {
             scope.namedWindowScope = previousWindowScope;
         }

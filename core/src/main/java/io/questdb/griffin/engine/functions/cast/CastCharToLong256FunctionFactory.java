@@ -70,13 +70,13 @@ public class CastCharToLong256FunctionFactory implements FunctionFactory {
 
         @Override
         public Long256 getLong256A(Record rec) {
-            long256a.setLow(arg.getChar(rec));
+            long256a.setLow(arg.getLong(rec));
             return long256a;
         }
 
         @Override
         public Long256 getLong256B(Record rec) {
-            long256b.setLow(arg.getChar(rec));
+            long256b.setLow(arg.getLong(rec));
             return long256b;
         }
     }

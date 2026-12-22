@@ -466,6 +466,8 @@ public class FunctionComplexityTest extends AbstractCairoTest {
         // implement Unary/Binary/Ternary/Quaternary/MultiArgFunction so AST walkers
         // (isExpensiveDirectScanFilter, validateAnchorPurity, offerStateTo, foldBoundaryArgs) see it.
         final Set<String> allowlist = Set.of(
+                // init() reads the value of the sub-query once, so folding the function as a composite gains nothing
+                "io.questdb.griffin.engine.functions.ScalarSubQueryDecimalFunction",
                 "io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction",
                 "io.questdb.griffin.engine.functions.bind.CompiledFilterSymbolBindVariable",
                 "io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction",

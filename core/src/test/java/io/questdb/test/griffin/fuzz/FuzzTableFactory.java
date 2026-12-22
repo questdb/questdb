@@ -284,9 +284,8 @@ public final class FuzzTableFactory {
             for (String tableName : new String[]{primaryName, shadowName}) {
                 executor.execute("ALTER TABLE " + tableName + " ALTER COLUMN " + column.getName() + " TYPE " + targetType.getDdl());
             }
-            primaryColumns.setQuick(i, new FuzzColumn(column.getName(), targetType, column.getIndex()));
-            final FuzzColumn shadowColumn = shadowColumns.getQuick(i);
-            shadowColumns.setQuick(i, new FuzzColumn(shadowColumn.getName(), targetType, shadowColumn.getIndex()));
+            primaryColumns.setQuick(i, column.withType(targetType));
+            shadowColumns.setQuick(i, shadowColumns.getQuick(i).withType(targetType));
             isRetyped = true;
         }
         return isRetyped;

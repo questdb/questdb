@@ -41,15 +41,24 @@ import io.questdb.griffin.engine.functions.ScalarSubQueryBoundRefFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.Misc;
-import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
+/**
+ * The read of a scalar sub-query that an operation reads the one value of: it loads as the expression opens, so that no
+ * row fails to read it, unless it waits for WAL progress, which the row that reads it first waits for.
+ * <p>
+ * The drivers of a stage that share the scalar results of its expressions, see {@link ExpressionPlanData.ScalarCopies},
+ * read each sub-query once: the cursor of the first driver, which every execution opens, builds and opens it, and the
+ * cursors of the others build none and read the value it holds, see {@link #source()}.
+ */
 abstract class BatchScalarCursor implements BatchKernel.State {
     protected final int position;
-    protected Shared shared;
     protected int rightTag;
     protected int rightType;
-    private final BatchOperands.FunctionInput argument;
+    // the sub-query, or null for a cursor that reads the value of the first driver's
+    private final @Nullable BatchOperands.FunctionInput argument;
+    // the read the cursors of the drivers of the stage share, or null
+    private final @Nullable Shared shared;
     private final boolean waitsForWal;
     private Record first;
     // the wait of a driver for the driver that reads the shared sub-query
@@ -61,10 +70,15 @@ abstract class BatchScalarCursor implements BatchKernel.State {
     private RecordCursor pending;
     private PublishedValue published;
 
+    /** The read of the sub-query of {@code right}, an operand that reads it as a cursor or as its value. */
     BatchScalarCursor(BoundExpression right, BatchExpressionCompiler owner) {
-        this.argument = owner.bindInput(right);
         this.position = right.getPosition();
         this.waitsForWal = SqlExecutionRequirements.requiresLiveWalProgress(right);
+        this.shared = owner.shareScalar(right, this);
+        this.argument = shared == null || shared.source == this ? owner.bindSubquery(right) : null;
+        if (waitsForWal) {
+            owner.declareFallible();
+        }
         owner.register(this);
     }
 
@@ -75,7 +89,7 @@ abstract class BatchScalarCursor implements BatchKernel.State {
         if (sharedWait != null) {
             sharedWait.close();
         }
-        if (shared != null && shared.source() == this) {
+        if (shared != null && shared.source == this) {
             shared.context = null;
             shared.reader = null;
             shared.failure.clear();
@@ -101,12 +115,20 @@ abstract class BatchScalarCursor implements BatchKernel.State {
     public final void open(SymbolTableSource symbols, SqlExecutionContext context) throws SqlException {
         if (isOpen) {
             if (pending != null && !waitsForWal) {
-                loadShared();
+                load();
             }
             return;
         }
         cursorClosed();
         isOpen = true;
+        if (argument == null) {
+            // the first driver opens before the others
+            final BatchScalarCursor source = source();
+            rightType = source.rightType;
+            rightTag = source.rightTag;
+            configure();
+            return;
+        }
         final Function function = argument.function;
         final boolean isPublished = function instanceof ScalarSubQueryBoundRefFunction;
         final RecordCursorFactory factory = isPublished ? null : function.getRecordCursorFactory();
@@ -116,9 +138,6 @@ abstract class BatchScalarCursor implements BatchKernel.State {
         first = null;
         loaded = false;
         if (shared != null) {
-            if (shared.source() != this) {
-                return;
-            }
             shared.context = context;
             shared.complete = false;
         }
@@ -127,31 +146,36 @@ abstract class BatchScalarCursor implements BatchKernel.State {
                 published = new PublishedValue(function);
             }
             read(published);
+            if (shared != null) {
+                shared.complete = true;
+            }
             return;
         }
         pending = factory.getCursor(context);
         result = SubqueryRows.of(pending, rightType);
         if (!waitsForWal) {
-            loadShared();
+            load();
         }
     }
 
-    private void loadShared() throws SqlException {
-        load();
-        if (shared != null) {
-            shared.complete = true;
-        }
-    }
-
+    /** Prepares to read a value of the sub-query's type, which every opening reads again. */
     protected void configure() {
     }
 
+    /** Loads the value before a row reads it, where it waits for WAL progress; any other loaded as the expression opened. */
     protected final void ensureLoaded() {
-        if (shared != null) {
-            shared.read(this);
-            return;
+        if (waitsForWal) {
+            if (shared != null) {
+                shared.read(this);
+            } else {
+                loadPending();
+            }
         }
-        loadPending();
+    }
+
+    /** The cursor that holds the value of the sub-query: this one, or that of the first of the drivers that share it. */
+    protected final BatchScalarCursor source() {
+        return shared != null ? shared.source : this;
     }
 
     private void loadPending() {
@@ -191,28 +215,22 @@ abstract class BatchScalarCursor implements BatchKernel.State {
 
     /**
      * The read of a scalar sub-query the cursors of the drivers of a stage share: the cursor of the first driver, which
-     * every execution opens, opens the sub-query, and the driver that reads first loads it, see {@link #read}.
+     * every execution opens, opens the sub-query and loads it, or, where it waits for WAL progress, the driver that
+     * reads first loads it, see {@link #read}.
      */
     static final class Shared {
-        // the cursor of each driver, by driver
-        private final ObjList<BatchScalarCursor> cursors = new ObjList<>();
         private final AsyncQueryErrorState failure = new AsyncQueryErrorState();
         private final AsyncQueryProgressState progress = new AsyncQueryProgressState();
         private volatile boolean complete;
         private SqlExecutionContext context;
         private BatchScalarCursor reader;
+        // the first driver's cursor, which opens the sub-query and holds its value: the execution builds it before any
+        // driver opens, whichever driver it builds first
+        private BatchScalarCursor source;
 
-        /** Lists {@code cursor} as the cursor of driver {@code driver}, whichever driver the execution builds first. */
-        void add(int driver, BatchScalarCursor cursor) {
-            cursors.extendAndSet(driver, cursor);
-        }
-
-        /**
-         * The cursor that opens the sub-query and holds its value: the first driver's, which the execution builds before
-         * any driver opens.
-         */
-        BatchScalarCursor source() {
-            return cursors.getQuick(0);
+        /** Makes {@code cursor}, the first driver's, the one that reads the sub-query. */
+        void readBy(BatchScalarCursor cursor) {
+            source = cursor;
         }
 
         /**
@@ -249,7 +267,7 @@ abstract class BatchScalarCursor implements BatchKernel.State {
                 return;
             }
             try {
-                source().loadPending();
+                source.loadPending();
                 synchronized (this) {
                     complete = true;
                     progress.signalProgress();

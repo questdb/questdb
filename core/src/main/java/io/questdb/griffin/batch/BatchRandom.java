@@ -24,73 +24,70 @@
 
 package io.questdb.griffin.batch;
 
-import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.rnd.RndFunctionFactory;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.Utf8Sequence;
 
+/**
+ * The random values of the fixed-width and the text types, which the generator of a random function draws from the
+ * execution's random source.
+ */
 final class BatchRandom implements FixedWidthKernel, BatchKernel.State {
-    private final RndFunctionFactory.Primitive generator;
+    private final BatchRandomSource<RndFunctionFactory.Primitive> source;
     private Rnd random;
 
-    private BatchRandom(RndFunctionFactory.Primitive generator) {
-        this.generator = generator;
+    private BatchRandom(BatchRandomSource<RndFunctionFactory.Primitive> source) {
+        this.source = source;
     }
 
-    static FixedWidthKernel compile(Function generator, BatchExpressionCompiler owner) {
-        if (generator == BooleanConstant.FALSE) {
-            return row -> 0;
-        }
-        // the generator of each random fixed-width value draws its bits
-        if (!(generator instanceof RndFunctionFactory.Primitive primitive)) {
-            throw new AssertionError("not a generator of fixed-width values: " + generator);
-        }
-        return owner.register(new BatchRandom(primitive));
+    /** The kernel that draws the values of {@code call}, a call of a primitive type. */
+    static FixedWidthKernel compile(FunctionExpression call, BatchExpressionCompiler owner) {
+        return owner.register(new BatchRandom(owner.random(call)));
     }
 
-    static TextKernel text(Function generator, BatchExpressionCompiler owner) {
-        final TextKernel text;
-        if (generator instanceof RndFunctionFactory.Utf16 utf16) {
-            text = new Utf16Text(utf16);
-        } else if (generator instanceof RndFunctionFactory.Utf8 utf8) {
-            text = new Utf8Text(utf8);
-        } else if (generator instanceof RndFunctionFactory.Symbol symbols) {
-            text = new Symbol(symbols);
-        } else if (generator instanceof RndFunctionFactory.Binary binary) {
-            text = new Bytes(binary);
-        } else {
-            throw new AssertionError(generator);
-        }
+    /** The kernel that draws the values of {@code call}, a call of a STRING, a VARCHAR, a SYMBOL or a BINARY type. */
+    static TextKernel text(FunctionExpression call, BatchExpressionCompiler owner) {
+        final TextKernel text = switch (ColumnType.tagOf(call.getDataType())) {
+            case ColumnType.STRING -> new Utf16Text(owner.random(call));
+            case ColumnType.VARCHAR -> new Utf8Text(owner.random(call));
+            case ColumnType.SYMBOL -> new Symbol(owner.random(call));
+            case ColumnType.BINARY -> new Bytes(owner.random(call));
+            default -> throw new AssertionError("not a random text: " + call.getSignature());
+        };
         owner.register(text);
         return text;
     }
 
     @Override
     public long get(int row) {
-        return generator.nextBits(random);
+        final RndFunctionFactory.Primitive generator = source.generator;
+        return generator != null ? generator.nextBits(random) : 0;
     }
 
     @Override
-    public void open(SymbolTableSource source, SqlExecutionContext context) throws SqlException {
-        generator.init(source, context);
+    public void open(SymbolTableSource input, SqlExecutionContext context) throws SqlException {
+        if (source.generator != null) {
+            source.generator.init(input, context);
+        }
         random = context.getRandom();
     }
 
     private static final class Bytes extends BinaryResult implements BatchKernel.State {
         private final Generation<RndFunctionFactory.Binary> generation;
 
-        private Bytes(RndFunctionFactory.Binary source) {
+        private Bytes(BatchRandomSource<RndFunctionFactory.Binary> source) {
             generation = new Generation<>(source);
         }
 
         @Override
         public BinarySequence binary(int row) {
-            return generation.source.nextBinary(generation.random);
+            return generation.source.generator.nextBinary(generation.random);
         }
 
         @Override
@@ -106,30 +103,30 @@ final class BatchRandom implements FixedWidthKernel, BatchKernel.State {
 
     /** A random text generator, which each execution prepares with its random and closes when it ends. */
     private static final class Generation<T extends RndFunctionFactory.Generator> {
-        private final T source;
+        private final BatchRandomSource<T> source;
         private Rnd random;
 
-        private Generation(T source) {
+        private Generation(BatchRandomSource<T> source) {
             this.source = source;
         }
 
         private void close() {
             if (random != null) {
                 random = null;
-                source.close();
+                source.generator.close();
             }
         }
 
         private void open(SqlExecutionContext context) {
             random = context.getRandom();
-            source.prepare(random, context.getMemoryTracker());
+            source.generator.prepare(random, context.getMemoryTracker());
         }
     }
 
     private static final class Symbol extends Utf16Result implements BatchSymbolKeys, BatchKernel.State {
         private final Generation<RndFunctionFactory.Symbol> generation;
 
-        private Symbol(RndFunctionFactory.Symbol source) {
+        private Symbol(BatchRandomSource<RndFunctionFactory.Symbol> source) {
             generation = new Generation<>(source);
         }
 
@@ -145,12 +142,12 @@ final class BatchRandom implements FixedWidthKernel, BatchKernel.State {
 
         @Override
         public RndFunctionFactory.Symbol dictionary() {
-            return generation.source;
+            return generation.source.generator;
         }
 
         @Override
         public int keyAt(int row) {
-            return generation.source.nextKey(generation.random);
+            return generation.source.generator.nextKey(generation.random);
         }
 
         @Override
@@ -161,14 +158,14 @@ final class BatchRandom implements FixedWidthKernel, BatchKernel.State {
         @Override
         public CharSequence string(int row, boolean secondary) {
             final int key = keyAt(row);
-            return secondary ? generation.source.valueBOf(key) : generation.source.valueOf(key);
+            return secondary ? generation.source.generator.valueBOf(key) : generation.source.generator.valueOf(key);
         }
     }
 
     private static final class Utf16Text extends Utf16Result implements BatchKernel.State {
         private final Generation<RndFunctionFactory.Utf16> generation;
 
-        private Utf16Text(RndFunctionFactory.Utf16 source) {
+        private Utf16Text(BatchRandomSource<RndFunctionFactory.Utf16> source) {
             generation = new Generation<>(source);
         }
 
@@ -184,14 +181,14 @@ final class BatchRandom implements FixedWidthKernel, BatchKernel.State {
 
         @Override
         public CharSequence string(int row, boolean secondary) {
-            return generation.source.nextString(generation.random, secondary);
+            return generation.source.generator.nextString(generation.random, secondary);
         }
     }
 
     private static final class Utf8Text extends Utf8Result implements BatchKernel.State {
         private final Generation<RndFunctionFactory.Utf8> generation;
 
-        private Utf8Text(RndFunctionFactory.Utf8 source) {
+        private Utf8Text(BatchRandomSource<RndFunctionFactory.Utf8> source) {
             generation = new Generation<>(source);
         }
 
@@ -207,7 +204,7 @@ final class BatchRandom implements FixedWidthKernel, BatchKernel.State {
 
         @Override
         public Utf8Sequence varchar(int row, boolean secondary) {
-            return generation.source.nextVarchar(generation.random, secondary);
+            return generation.source.generator.nextVarchar(generation.random, secondary);
         }
     }
 }

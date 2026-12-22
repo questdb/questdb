@@ -51,6 +51,8 @@ final class HashBuildDescriptor extends Described<HashBuild> {
     private final boolean isMarking;
     private final boolean isMasterMarked;
     private final boolean isNewestFirst;
+    // what the build of a SEMI or ANTI step with keys keeps in a key set, or null for a key table
+    private final @Nullable KeySetBuild keySet;
     private final @Nullable JoinKeys keys;
     private final JoinKind kind;
     private final @Nullable Handle<DriverSegment> masterBuild;
@@ -68,15 +70,16 @@ final class HashBuildDescriptor extends Described<HashBuild> {
      * insert the key table's partitions, one per driver of the execution. {@code masterBuild} and {@code slaveBuild}:
      * the driver segments, by handle, whose drivers feed the build of the master or of the slave directly, or null.
      * {@code progress}: the progress, by handle, that the builds of the build's segment wait for, which the build
-     * signals as it collects its first row, see {@link BatchHashBuilds}, or null for the build of a serial step. Takes
-     * the descriptor of the slave.
+     * signals as it collects its first row, see {@link BatchHashBuilds}, or null for the build of a serial step.
+     * {@code keySet}: what the build of a SEMI or ANTI step with keys keeps in a key set in place of a key table, see
+     * {@link JoinStepRules#keySetBuild}, or null. Takes the descriptor of the slave.
      */
     HashBuildDescriptor(CairoConfiguration configuration, PipelineDescriptor slave, RecordMetadata masterMetadata, RecordMetadata slaveMetadata,
-                        JoinKind kind, BuildSide buildSide, @Nullable JoinKeys keys, ArrayColumnTypes valueTypes, boolean isNewestFirst,
-                        boolean isCounting, boolean isMarking, @Nullable NullKeyMatch nullKeyMatch, boolean isMasterMarked,
+                        JoinKind kind, BuildSide buildSide, @Nullable JoinKeys keys, @Nullable KeySetBuild keySet, ArrayColumnTypes valueTypes,
+                        boolean isNewestFirst, boolean isCounting, boolean isMarking, @Nullable NullKeyMatch nullKeyMatch, boolean isMasterMarked,
                         @Nullable Handle<DriverSegment> masterBuild, @Nullable Handle<DriverSegment> slaveBuild,
                         @Nullable Handle<AsyncQueryProgressState> progress) {
-        assert keys != null || masterBuild == null && slaveBuild == null;
+        assert (keys != null || masterBuild == null && slaveBuild == null) && (keySet != null) == (keys != null && kind.isFiltering());
         this.configuration = configuration;
         this.slave = slave;
         this.masterMetadata = masterMetadata;
@@ -84,6 +87,7 @@ final class HashBuildDescriptor extends Described<HashBuild> {
         this.kind = kind;
         this.buildSide = buildSide;
         this.keys = keys;
+        this.keySet = keySet;
         this.valueTypes = valueTypes;
         this.isNewestFirst = isNewestFirst;
         this.isCounting = isCounting;
@@ -93,6 +97,13 @@ final class HashBuildDescriptor extends Described<HashBuild> {
         this.masterBuild = masterBuild;
         this.slaveBuild = slaveBuild;
         this.progress = progress;
+    }
+
+    /**
+     * What EXPLAIN shows of the build: its labels over the input it builds.
+     */
+    ExplainNode explain() {
+        return explainOver(slave.explain(), null);
     }
 
     @Override
@@ -127,13 +138,16 @@ final class HashBuildDescriptor extends Described<HashBuild> {
         assert masterBuild == null || master != null;
         final BatchPipeline slaveInput = slave.instantiate(scope);
         HashKeyTable table = null;
+        KeySetTable keySetTable = null;
         HashBuild build = null;
         try {
-            if (keys != null) {
+            if (keySet != null) {
+                keySetTable = new KeySetTable(configuration, keys.getKeyTypes(), keySet, scope.getDriverCount());
+            } else if (keys != null) {
                 table = new HashKeyTable(configuration, keys.getKeyTypes(), valueTypes, scope.getDriverCount(), isNewestFirst, isCounting, isMarking);
             }
             final AsyncQueryProgressState signalled = progress != null ? scope.shared(progress, AsyncQueryProgressState::new) : null;
-            build = new HashBuild(master, slaveInput, masterMetadata, slaveMetadata, kind, buildSide, keys, table, nullKeyMatch, isMasterMarked,
+            build = new HashBuild(master, slaveInput, masterMetadata, slaveMetadata, kind, buildSide, keys, table, keySetTable, nullKeyMatch, isMasterMarked,
                     masterBuild != null ? scope.get(masterBuild) : null, slaveBuild != null ? scope.get(slaveBuild) : null,
                     signalled != null ? signalled::signalProgress : null);
             scope.put(handle, build);
@@ -144,6 +158,7 @@ final class HashBuildDescriptor extends Described<HashBuild> {
                 Misc.free(build, th);
             } else {
                 Misc.free(table, th);
+                Misc.free(keySetTable, th);
                 Misc.free(slaveInput, th);
             }
             throw th;

@@ -164,6 +164,38 @@ public class InDoubleFunctionFactory implements MembershipFunctionFactory {
     }
 
     /**
+     * Whether {@code key} is one of the values {@link #parseToDouble} sorted, one of which is NULL when
+     * {@code hasNull} is set.
+     * <p>
+     * Numbers.isNull() reads NaN and both infinities as NULL, and Numbers.compare() calls any two of them
+     * equal, but the sort orders them as IEEE 754 does: -Infinity first, then the finite values, then
+     * +Infinity and NaN. The search for a NULL key could stop at a finite value before it reaches a NULL
+     * of the list, so a NULL key reads hasNull instead. For a finite key the order agrees with
+     * Numbers.compare(), which puts -Infinity below it and +Infinity and NaN above it.
+     */
+    public static boolean isIn(DoubleList sortedValues, boolean hasNull, double key) {
+        return Numbers.isNull(key) ? hasNull : sortedValues.binarySearch(key, Vect.BIN_SEARCH_SCAN_UP) >= 0;
+    }
+
+    /**
+     * Fills the list with the sorted IN values and tells whether one of them is NULL, see {@link #isIn}.
+     */
+    public static boolean parseToDouble(
+            ObjList<Function> args,
+            IntList argPositions,
+            DoubleList outDoubleList
+    ) throws SqlException {
+        boolean hasNull = false;
+        for (int i = 1, n = args.size(); i < n; i++) {
+            final double value = parseValue(argPositions, args.getQuick(i), i);
+            hasNull |= Numbers.isNull(value);
+            outDoubleList.add(value);
+        }
+        outDoubleList.sort();
+        return hasNull;
+    }
+
+    /**
      * The number of constant IN-list elements; raises the error for an element that does not compare with DOUBLE.
      */
     private static int constantElementCount(ObjList<Function> args, IntList argPositions) throws SqlException {
@@ -195,34 +227,7 @@ public class InDoubleFunctionFactory implements MembershipFunctionFactory {
         return constCount;
     }
 
-    // Numbers.isNull() reads NaN and both infinities as NULL, and Numbers.compare() calls any two of them
-    // equal, but the sort orders them as IEEE 754 does: -Infinity first, then the finite values, then
-    // +Infinity and NaN. The search for a NULL key could stop at a finite value before it reaches a NULL
-    // of the list, so a NULL key reads hasNull instead. For a finite key the order agrees with
-    // Numbers.compare(), which puts -Infinity below it and +Infinity and NaN above it.
-    private static boolean isIn(DoubleList sortedValues, boolean hasNull, double key) {
-        return Numbers.isNull(key) ? hasNull : sortedValues.binarySearch(key, Vect.BIN_SEARCH_SCAN_UP) >= 0;
-    }
-
-    /**
-     * Fills the list with the sorted IN values and tells whether one of them is NULL, see {@link #isIn}.
-     */
-    private static boolean parseToDouble(
-            ObjList<Function> args,
-            IntList argPositions,
-            DoubleList outDoubleList
-    ) throws SqlException {
-        boolean hasNull = false;
-        for (int i = 1, n = args.size(); i < n; i++) {
-            final double value = parseValue(argPositions, args.getQuick(i), i);
-            hasNull |= Numbers.isNull(value);
-            outDoubleList.add(value);
-        }
-        outDoubleList.sort();
-        return hasNull;
-    }
-
-    public static double parseValue(IntList argPositions, Function func, int i) throws SqlException {
+    private static double parseValue(IntList argPositions, Function func, int i) throws SqlException {
         double val;
         switch (ColumnType.tagOf(func.getType())) {
             case ColumnType.BYTE:

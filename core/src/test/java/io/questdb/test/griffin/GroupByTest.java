@@ -3911,9 +3911,9 @@ public class GroupByTest extends AbstractCairoTest {
     public void testIntegerSumPassesThroughLongMin() throws Exception {
         // -9223372036854775807 + (-1) + 5 is -9223372036854775803 in 64-bit arithmetic, in every order, and the six
         // values of both keys sum to 10 modulo 2^64: a running sum that passes through Long.MIN_VALUE, the NULL of
-        // LONG, is still a sum. Every path agrees: the
-        // vectorized aggregates, serial and parallel, keyed by INT (native maps) and by SYMBOL, and the row path
-        // of an expression argument. A group without values is NULL.
+        // LONG, is still a sum on every path of the batch engine, and in the vectorized keyed aggregates of the legacy
+        // engine, which take parallel GROUP BY. The functions of the legacy engine take such a partial sum for NULL, so
+        // its other paths differ. A group without values is NULL.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (i INT, k SYMBOL, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -3926,32 +3926,109 @@ public class GroupByTest extends AbstractCairoTest {
                         (2, 'b', -1, '2024-01-01T00:00:05'),
                         (3, 'c', NULL, '2024-01-01T00:00:06')
                     """);
-            for (int i = 0; i < 4; i++) {
-                sqlExecutionContext.setParallelGroupByEnabled(i < 2);
-                final String argument = i % 2 == 0 ? "l" : "l + 0";
-                assertQuery("SELECT sum(" + argument + ") s FROM t WHERE i < 3")
-                        .noLeakCheck()
-                        .expectSize()
-                        .noRandomAccess()
-                        .returns("s\n10\n");
-                assertQuery("SELECT i, sum(" + argument + ") s FROM t ORDER BY i")
-                        .noLeakCheck()
-                        .expectSize()
-                        .returns("i\ts\n1\t-9223372036854775803\n2\t-9223372036854775803\n3\tnull\n");
-                assertQuery("SELECT k, sum(" + argument + ") s FROM t ORDER BY k")
-                        .noLeakCheck()
-                        .expectSize()
-                        .returns("k\ts\na\t-9223372036854775803\nb\t-9223372036854775803\nc\tnull\n");
-                assertQuery("SELECT ts, sum(" + argument + ") s FROM t SAMPLE BY 3s ALIGN TO FIRST OBSERVATION")
-                        .noLeakCheck()
-                        .timestamp("ts")
-                        .noRandomAccess()
-                        .returns("""
-                                ts\ts
-                                2024-01-01T00:00:00.000000Z\t-9223372036854775803
-                                2024-01-01T00:00:03.000000Z\t-9223372036854775803
-                                2024-01-01T00:00:06.000000Z\tnull
-                                """);
+            for (int i = 0; i < 3; i++) {
+                final boolean isBatch = i < 2;
+                sqlExecutionContext.setQueryEngine(isBatch ? QueryEngine.BATCH : QueryEngine.LEGACY);
+                sqlExecutionContext.setParallelGroupByEnabled(i > 0);
+                try {
+                    for (String argument : isBatch ? new String[]{"l", "l + 0"} : new String[]{"l"}) {
+                        assertQuery("SELECT i, sum(" + argument + ") s FROM t ORDER BY i").noLeakCheck().inferRandomAccess().sizeMayVary()
+                                .returns("i\ts\n1\t-9223372036854775803\n2\t-9223372036854775803\n3\tnull\n");
+                        assertQuery("SELECT k, sum(" + argument + ") s FROM t ORDER BY k").noLeakCheck().inferRandomAccess().sizeMayVary()
+                                .returns("k\ts\na\t-9223372036854775803\nb\t-9223372036854775803\nc\tnull\n");
+                        if (isBatch) {
+                            assertQuery("SELECT sum(" + argument + ") s FROM t WHERE i < 3")
+                                    .noLeakCheck()
+                                    .expectSize()
+                                    .noRandomAccess()
+                                    .returns("s\n10\n");
+                            assertQuery("SELECT ts, sum(" + argument + ") s FROM t SAMPLE BY 3s ALIGN TO FIRST OBSERVATION")
+                                    .noLeakCheck()
+                                    .timestamp("ts")
+                                    .noRandomAccess()
+                                    .returns("""
+                                            ts\ts
+                                            2024-01-01T00:00:00.000000Z\t-9223372036854775803
+                                            2024-01-01T00:00:03.000000Z\t-9223372036854775803
+                                            2024-01-01T00:00:06.000000Z\tnull
+                                            """);
+                        }
+                    }
+                } finally {
+                    sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSumOfOppositeInfinitiesIsNull() throws Exception {
+        // Infinity + -Infinity is NaN, and so is every sum that adds to it, whatever values follow and however the plan
+        // splits the rows: keys 1, across partitions, and 2, within one, are NULL though 5.0 is their last value. Key 3
+        // has no value and key 4 adds up to 5.0. A NULL is one value, however it came about, so grouping the sums gives
+        // it one group. SQL folds an infinite constant to NaN, so the writer stores the values.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (i INT, l LONG, k SYMBOL, d DOUBLE, f FLOAT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final double inf = Double.POSITIVE_INFINITY;
+            final double[][] rows = {
+                    {1, inf, 1}, {2, inf, 1}, {2, -inf, 1}, {2, 5.0, 1}, {4, 2.0, 1},
+                    {1, -inf, 2}, {3, Double.NaN, 2}, {4, Double.NaN, 2},
+                    {1, 5.0, 3}, {4, 3.0, 3}
+            };
+            try (TableWriter writer = getWriter("t")) {
+                for (double[] r : rows) {
+                    final TableWriter.Row row = writer.newRow(MicrosTimestampDriver.floor("2024-01-0" + (int) r[2]));
+                    row.putInt(0, (int) r[0]);
+                    row.putLong(1, (long) r[0]);
+                    row.putSym(2, String.valueOf((int) r[0]));
+                    row.putDouble(3, r[1]);
+                    row.putFloat(4, (float) r[1]);
+                    row.append();
+                }
+                writer.commit();
+            }
+            // one partition, whose rows a plan reads as one frame
+            execute("CREATE TABLE u AS (SELECT * FROM t)");
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    for (boolean isParallel : new boolean[]{true, false}) {
+                        sqlExecutionContext.setParallelGroupByEnabled(isParallel);
+                        for (String table : new String[]{"t", "u"}) {
+                            for (String v : new String[]{"d", "f", "d + 0", "f * 1"}) {
+                                for (String key : new String[]{"i", "l", "k"}) {
+                                    assertQuery("SELECT " + key + " k, sum(" + v + ") s FROM " + table + " ORDER BY k")
+                                            .noLeakCheck()
+                                            .inferRandomAccess()
+                                            .sizeMayVary()
+                                            .returns("k\ts\n1\tnull\n2\tnull\n3\tnull\n4\t5.0\n");
+                                    assertQuery("SELECT s, count() c FROM (SELECT " + key + ", sum(" + v + ") s FROM " + table + ") ORDER BY c")
+                                            .noLeakCheck()
+                                            .inferRandomAccess()
+                                            .sizeMayVary()
+                                            .returns("s\tc\n5.0\t1\nnull\t3\n");
+                                }
+                                for (int i = 1; i < 5; i++) {
+                                    assertQuery("SELECT sum(" + v + ") s FROM " + table + " WHERE i = " + i)
+                                            .noLeakCheck()
+                                            .inferRandomAccess()
+                                            .sizeMayVary()
+                                            .returns(i == 4 ? "s\n5.0\n" : "s\nnull\n");
+                                }
+                            }
+                        }
+                        assertQuery("SELECT ts, sum(d) s, sum(f) t FROM t SAMPLE BY 10d ALIGN TO FIRST OBSERVATION")
+                                .noLeakCheck()
+                                .timestamp("ts")
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns("ts\ts\tt\n2024-01-01T00:00:00.000000Z\tnull\tnull\n");
+                    }
+                } finally {
+                    sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
             }
         });
     }

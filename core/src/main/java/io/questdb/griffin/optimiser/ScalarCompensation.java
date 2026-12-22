@@ -756,21 +756,28 @@ final class ScalarCompensation implements Mutable {
     /**
      * Whether the expression is NULL whenever a column it reads is: a column whose type has a NULL sentinel, or a call
      * whose factory declares that it returns NULL when an argument is NULL, see
-     * {@link FunctionExpression#isNullPropagating()}, over such expressions only.
+     * {@link FunctionExpression#isNullPropagating()}, over at least one argument that reads a column, each such argument
+     * being such an expression. An argument that reads no column, such as the constant of {@code 0.2 * avg(x)}, leaves
+     * the call NULL when another argument is.
      */
     static boolean isNullPropagating(BoundExpression expression) {
         if (expression instanceof ColumnExpression || expression instanceof OuterColumnExpression) {
             return !ColumnType.isNoNullSentinelFixedType(expression.getDataType());
         }
-        if (!(expression instanceof FunctionExpression call) || call.getArgumentCount() == 0 || !call.isNullPropagating()) {
+        if (!(expression instanceof FunctionExpression call) || !call.isNullPropagating()) {
             return false;
         }
+        boolean readsColumn = false;
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            if (!isNullPropagating(call.argumentAt(i))) {
-                return false;
+            final BoundExpression argument = call.argumentAt(i);
+            if (LogicalPlans.readsColumn(argument) || LogicalPlans.hasOuterColumn(argument)) {
+                if (!isNullPropagating(argument)) {
+                    return false;
+                }
+                readsColumn = true;
             }
         }
-        return true;
+        return readsColumn;
     }
 
     /**

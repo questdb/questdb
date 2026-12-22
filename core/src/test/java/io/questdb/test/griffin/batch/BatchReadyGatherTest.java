@@ -51,6 +51,17 @@ public class BatchReadyGatherTest extends AbstractCairoTest {
             TestUtils.assertContains(plan, "Index Scan");
             TestUtils.assertContains(plan, "└─Gather");
             TestUtils.assertNotContains(plan, "Ordered Gather");
+            // the owner evaluates the rest of the filter, which draws random values, over the rows in the order they reach
+            // it, which can fail for a cast of a LONG to a DECIMAL(3, 0)
+            for (String[] filtered : new String[][]{
+                    {"v + rnd_long() > 9", "delivers ready batches to Group By, which reads no order"},
+                    {"(v + rnd_long())::DECIMAL(3, 0) > 9", "restores scan order for Group By, which raises errors in serial order"}
+            }) {
+                plan.clear();
+                TestUtils.printSql(compiler, context, "EXPLAIN SELECT min(v), max(v), count(v), sum(v) FROM rg WHERE s = 'a' AND " + filtered[0], plan);
+                TestUtils.assertContains(plan, "Index Scan");
+                TestUtils.assertContains(plan, filtered[1]);
+            }
             plan.clear();
             final String ordered = "SELECT first(v), last(v) FROM rg WHERE s = 'a'";
             TestUtils.printSql(compiler, context, "EXPLAIN " + ordered, plan);

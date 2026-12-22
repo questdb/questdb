@@ -42,7 +42,7 @@ public interface ColumnFunction extends Function {
     static boolean isThreadSafeType(int columnType) {
         return switch (ColumnType.tagOf(columnType)) {
             case ColumnType.CHAR, ColumnType.STRING, ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE, ColumnType.SYMBOL,
-                 ColumnType.BINARY, ColumnType.LONG256, ColumnType.INTERVAL, ColumnType.RECORD -> false;
+                 ColumnType.BINARY, ColumnType.LONG256, ColumnType.INTERVAL, ColumnType.RECORD, ColumnType.ARRAY_STRING -> false;
             default -> true;
         };
     }

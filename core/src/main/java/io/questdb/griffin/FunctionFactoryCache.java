@@ -52,6 +52,7 @@ public class FunctionFactoryCache {
     private final LowerCaseCharSequenceHashSet lookingAheadFunctionNames = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceHashSet prefixCountFunctionNames = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceHashSet runtimeConstantFunctionNames = new LowerCaseCharSequenceHashSet();
+    private final LowerCaseCharSequenceHashSet volatileFunctionNames = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceHashSet tableNameFunctionNames = new LowerCaseCharSequenceHashSet();
     private final LowerCaseCharSequenceHashSet windowFunctionNames = new LowerCaseCharSequenceHashSet();
 
@@ -66,6 +67,9 @@ public class FunctionFactoryCache {
                     addFactoryToList(factories, descriptor);
                     if (factory.isTableNameFunction()) {
                         tableNameFunctionNames.add(name);
+                    }
+                    if (factory.isNonDeterministic() && !factory.isStableWithinExecution()) {
+                        volatileFunctionNames.add(name);
                     }
 
                     // Add != counterparts to equality function factories
@@ -211,6 +215,15 @@ public class FunctionFactoryCache {
 
     public boolean isRuntimeConstant(CharSequence name) {
         return name != null && runtimeConstantFunctionNames.contains(name);
+    }
+
+    /**
+     * Returns true if a call of the name may be volatile: an overload of the name returns values that are neither
+     * deterministic nor stable within an execution, see {@link io.questdb.griffin.plan.logical.BoundExpression#isVolatile(int)},
+     * so that evaluating the call once or twice for a row reads different values.
+     */
+    public boolean isVolatile(CharSequence name) {
+        return name != null && volatileFunctionNames.contains(name);
     }
 
     /**

@@ -75,4 +75,11 @@ public final class FuzzColumn {
     public boolean isIndexed() {
         return index != null;
     }
+
+    /**
+     * This column after ALTER COLUMN TYPE, which keeps its index and its column top.
+     */
+    public FuzzColumn withType(FuzzColumnType type) {
+        return new FuzzColumn(name, type, index, hasColumnTop);
+    }
 }

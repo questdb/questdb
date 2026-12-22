@@ -50,6 +50,14 @@ final class RecordSourceDescriptor extends SourceDescriptor<BatchRecordSource> {
         Misc.free(fields);
     }
 
+    /**
+     * What EXPLAIN shows of the source: its labels over the pipeline of the fields.
+     */
+    @Override
+    ExplainNode explain() {
+        return explainOver(fields.explain(), null);
+    }
+
     @Override
     BatchRecordSource build(ExecutionScope scope, int driver) throws SqlException {
         final BatchPipeline pipeline = fields.instantiate(scope);

@@ -122,6 +122,24 @@ public final class BatchExpression implements QuietCloseable {
     }
 
     /**
+     * What {@link #compileColumn} decides for {@code expression}, for the plan of the node that holds it, see
+     * {@link Facts}.
+     */
+    static Facts planColumn(BoundExpression expression, OutputSchema input, RecordMetadata metadata,
+                            FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
+        return BatchExpressionCompiler.planColumn(expression, input, metadata, instantiator, context);
+    }
+
+    /**
+     * What {@link #compilePredicate} decides for {@code expression}, for the plan of the node that holds it, see
+     * {@link Facts}.
+     */
+    static Facts planPredicate(BoundExpression expression, OutputSchema input, RecordMetadata metadata,
+                               FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
+        return BatchExpressionCompiler.planPredicate(expression, input, metadata, instantiator, context);
+    }
+
+    /**
      * The call {@code resolution} resolves for {@code argument} at {@code type}, of {@code kind}: the one the node whose
      * expressions {@code instantiator} lowers resolved before, see {@link ExpressionPlanData#resolve}, or a new one.
      */
@@ -140,9 +158,13 @@ public final class BatchExpression implements QuietCloseable {
         return resolution.resolve();
     }
 
-    static BatchScalarCursor.Shared shareScalar(FunctionInstantiator instantiator, FunctionExpression call, BatchScalarCursor cursor) {
+    /**
+     * The read of the scalar sub-query of {@code operand} that {@code cursor} shares with the other drivers of the stage
+     * whose expressions {@code instantiator} lowers, see {@link ExpressionPlanData.ScalarCopies}, or null.
+     */
+    static @Nullable BatchScalarCursor.Shared shareScalar(FunctionInstantiator instantiator, BoundExpression operand, BatchScalarCursor cursor) {
         final ExpressionPlanData.ScalarCopies copies = instantiator.getBatchScalarCopies();
-        return copies == null ? null : copies.share(call, cursor);
+        return copies == null ? null : copies.share(operand, cursor);
     }
 
     @Override
@@ -166,7 +188,8 @@ public final class BatchExpression implements QuietCloseable {
         callStarts.add(callStart);
         parts.add(part);
         hasBufferedOperands |= part instanceof BatchOperands.BufferedOperand;
-        hasFunctionInputs |= part instanceof BatchOperands.FunctionInput;
+        // of the drivers that share the read of a scalar sub-query, only the first binds it, see BatchScalarCursor
+        hasFunctionInputs |= part instanceof BatchOperands.FunctionInput || part instanceof BatchScalarCursor;
     }
 
     /**
@@ -236,6 +259,13 @@ public final class BatchExpression implements QuietCloseable {
 
     long get(int row) {
         return root.get(row);
+    }
+
+    /**
+     * What lowering decided for the expression that its plan reads, see {@link Facts}.
+     */
+    Facts facts() {
+        return new Facts(canReadAhead, hasFunctionInputs, isSymbolCast());
     }
 
     boolean hasBoundInputs() {
@@ -399,5 +429,16 @@ public final class BatchExpression implements QuietCloseable {
             return root;
         }
         return textResult != null ? textResult : wideResult;
+    }
+
+    /**
+     * What lowering an expression decides that the plan of its node reads before any execution builds the kernel, see
+     * {@link BatchExpressionCompiler#planColumn}: {@code canReadAhead}, the expression can evaluate a row before its
+     * consumer reads it, see {@link #canReadAhead()}; {@code hasBoundInputs}, the kernel reads the value of a function
+     * row by row, or of a scalar sub-query, see {@link #hasBoundInputs()}; {@code isSymbolCast}, the expression is a cast
+     * to SYMBOL, see {@link #isSymbolCast()}. The plan data of the node records them, and every build of the node follows
+     * them as it lowers the expression, to a kernel of the same facts, see {@link ExpressionPlanData#factsOf}.
+     */
+    record Facts(boolean canReadAhead, boolean hasBoundInputs, boolean isSymbolCast) {
     }
 }

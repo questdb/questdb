@@ -405,7 +405,9 @@ public final class AggregateState implements QuietCloseable {
                     && columns.getQuick(0) instanceof LongColumn key && key.getColumnIndex() == getKeyOffset()) {
                 final Unordered8MapCursor cursor = keyed().longOutputCursor();
                 if (cursor != null) {
-                    cursor.copyLongLong(buffers.getQuick(0).appendFixedRows(count), buffers.getQuick(1).appendFixedRows(count), count);
+                    final long sums = buffers.getQuick(1).appendFixedRows(count);
+                    cursor.copyLongLong(buffers.getQuick(0).appendFixedRows(count), sums, count);
+                    GroupSlots.finishSums(sums, count);
                     return count;
                 }
             }

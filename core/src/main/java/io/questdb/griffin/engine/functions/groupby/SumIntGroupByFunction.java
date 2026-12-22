@@ -55,16 +55,25 @@ public class SumIntGroupByFunction extends LongFunction implements GroupByFuncti
     public void computeBatch(MapValue mapValue, long dataAddr, int rowCount, long startRowId) {
         if (rowCount > 0) {
             final long batchSum = Vect.sumInt(dataAddr, rowCount);
-            if (batchSum != Numbers.LONG_NULL || Vect.countInt(dataAddr, rowCount) > 0) {
-                mapValue.addLong(valueIndex, batchSum);
-                mapValue.putBool(valueIndex + 1, true);
+            if (batchSum != Numbers.LONG_NULL) {
+                final long existing = mapValue.getLong(valueIndex);
+                if (existing != Numbers.LONG_NULL) {
+                    mapValue.putLong(valueIndex, existing + batchSum);
+                } else {
+                    mapValue.putLong(valueIndex, batchSum);
+                }
             }
         }
     }
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        setLong(mapValue, Numbers.intToLong(arg.getInt(record)));
+        final int value = arg.getInt(record);
+        if (value != Numbers.INT_NULL) {
+            mapValue.putLong(valueIndex, value);
+        } else {
+            mapValue.putLong(valueIndex, Numbers.LONG_NULL);
+        }
     }
 
     @Override
@@ -77,7 +86,6 @@ public class SumIntGroupByFunction extends LongFunction implements GroupByFuncti
             long baseRowId
     ) {
         final long valueColumnOffset = mapValue.getOffset(valueIndex);
-        final long hasValueOffset = mapValue.getOffset(valueIndex + 1) - valueColumnOffset;
         // Fast path: arg is a direct int column with data on the current frame.
         // Zero page address means a column top; fall through to the record-based path.
         final long argAddr = argColumnIndex >= 0 ? record.getPageAddress(argColumnIndex) : 0;
@@ -88,8 +96,8 @@ public class SumIntGroupByFunction extends LongFunction implements GroupByFuncti
                 final int value = Unsafe.getInt(argAddr + (rowIndex << 2));
                 if (value != Numbers.INT_NULL) {
                     final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
-                    Unsafe.putLong(addr, Unsafe.getLong(addr) + value);
-                    Unsafe.putByte(addr + hasValueOffset, (byte) 1);
+                    final long current = Unsafe.getLong(addr);
+                    Unsafe.putLong(addr, current != Numbers.LONG_NULL ? current + value : value);
                 }
             }
         } else {
@@ -99,8 +107,8 @@ public class SumIntGroupByFunction extends LongFunction implements GroupByFuncti
                 final int value = arg.getInt(record);
                 if (value != Numbers.INT_NULL) {
                     final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
-                    Unsafe.putLong(addr, Unsafe.getLong(addr) + value);
-                    Unsafe.putByte(addr + hasValueOffset, (byte) 1);
+                    final long current = Unsafe.getLong(addr);
+                    Unsafe.putLong(addr, current != Numbers.LONG_NULL ? current + value : value);
                 }
             }
         }
@@ -110,8 +118,12 @@ public class SumIntGroupByFunction extends LongFunction implements GroupByFuncti
     public void computeNext(MapValue mapValue, Record record, long rowId) {
         final int value = arg.getInt(record);
         if (value != Numbers.INT_NULL) {
-            mapValue.addLong(valueIndex, value);
-            mapValue.putBool(valueIndex + 1, true);
+            final long sum = mapValue.getLong(valueIndex);
+            if (sum != Numbers.LONG_NULL) {
+                mapValue.putLong(valueIndex, sum + value);
+            } else {
+                mapValue.putLong(valueIndex, value);
+            }
         }
     }
 
@@ -127,7 +139,7 @@ public class SumIntGroupByFunction extends LongFunction implements GroupByFuncti
 
     @Override
     public long getLong(Record rec) {
-        return rec.getBool(valueIndex + 1) ? rec.getLong(valueIndex) : Numbers.LONG_NULL;
+        return rec.getLong(valueIndex);
     }
 
     @Override
@@ -154,7 +166,6 @@ public class SumIntGroupByFunction extends LongFunction implements GroupByFuncti
     public void initValueTypes(ArrayColumnTypes columnTypes) {
         this.valueIndex = columnTypes.getColumnCount();
         columnTypes.add(ColumnType.LONG);
-        columnTypes.add(ColumnType.BOOLEAN);
     }
 
     @Override
@@ -174,21 +185,25 @@ public class SumIntGroupByFunction extends LongFunction implements GroupByFuncti
 
     @Override
     public void merge(MapValue destValue, MapValue srcValue) {
-        if (srcValue.getBool(valueIndex + 1)) {
-            destValue.addLong(valueIndex, srcValue.getLong(valueIndex));
-            destValue.putBool(valueIndex + 1, true);
+        final long srcSum = srcValue.getLong(valueIndex);
+        if (srcSum != Numbers.LONG_NULL) {
+            final long destSum = destValue.getLong(valueIndex);
+            if (destSum != Numbers.LONG_NULL) {
+                destValue.putLong(valueIndex, destSum + srcSum);
+            } else {
+                destValue.putLong(valueIndex, srcSum);
+            }
         }
     }
 
     @Override
     public void setLong(MapValue mapValue, long value) {
-        mapValue.putLong(valueIndex, value != Numbers.LONG_NULL ? value : 0);
-        mapValue.putBool(valueIndex + 1, value != Numbers.LONG_NULL);
+        mapValue.putLong(valueIndex, value);
     }
 
     @Override
     public void setNull(MapValue mapValue) {
-        setLong(mapValue, Numbers.LONG_NULL);
+        mapValue.putLong(valueIndex, Numbers.LONG_NULL);
     }
 
     @Override

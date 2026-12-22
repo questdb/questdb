@@ -476,8 +476,9 @@ public final class PlanToFactoryRules {
                 case null -> isPrevRowRead(fill) ? InputAccess.MAYBE_BY_ROW_ID : InputAccess.ONCE;
             };
             case LatestByPlan latest -> switch (latest.getAlgorithm()) {
+                case MATERIALIZED -> InputAccess.REREAD;
                 case LIGHT, ASCENDING_LIGHT -> InputAccess.BY_ROW_ID;
-                case MATERIALIZED -> InputAccess.ONCE;
+                case COPY -> InputAccess.ONCE;
                 case null -> InputAccess.ONCE;
             };
             case LimitPlan limit -> limit.getApplication() == LimitPlan.Application.OPERATOR
@@ -538,7 +539,8 @@ public final class PlanToFactoryRules {
      * input {@code index}, see {@link #accessedInput}, which hold only the columns a copy holds, see
      * {@link #copyRejectedColumn}: a sort whose algorithm copies the rows, see {@link SortPlan.Algorithm#isRowCopied},
      * as does a UNION ALL that sorts its right branch so and a fill that sorts its buckets so; the cached window, see
-     * {@link WindowPlan.Algorithm#CACHED}; and a join that keeps the rows of a slave, the full-fat hash join of a slave
+     * {@link WindowPlan.Algorithm#CACHED}; a LATEST BY that copies the latest rows, see
+     * {@link LatestByPlan.Algorithm#COPY}; and a join that keeps the rows of a slave, the full-fat hash join of a slave
      * it does not empty, see {@link #isSlaveEmptied}, and the full-fat ASOF or LT join.
      */
     public static boolean isInputRowCopied(LogicalPlan plan, int index) {
@@ -547,12 +549,22 @@ public final class PlanToFactoryRules {
             case SetOperationPlan operation -> index == 1 && isRowCopied(operation.getRightBranchSort());
             case FillPlan fill -> fill.isPhysicalFactReadable() && isRowCopied(fill.getSortAlgorithm());
             case WindowPlan window -> window.getAlgorithm() == WindowPlan.Algorithm.CACHED;
+            case LatestByPlan latest -> latest.getAlgorithm() == LatestByPlan.Algorithm.COPY;
             case JoinPlan join -> index > 0 && isSlaveRowCopied(join.getOrderedInputs().getQuick(index));
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FilterPlan _, FunctionSourcePlan _,
                  GuardedReadPlan _,
-                 HorizonJoinPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _,
+                 HorizonJoinPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _,
                  SourceReadPlan _, WindowJoinPlan _ -> false;
         };
+    }
+
+    /**
+     * True when the factory of the plan, which reads its input again, see {@link #inputAccess}, gives its own consumer
+     * the row ids of the input's rows, so it has random access exactly where its input does: a LATEST BY that finds
+     * the position of the latest row of each key and reads its base again for the rows at the positions.
+     */
+    public static boolean isInputRowIdPassedOn(LogicalPlan plan) {
+        return plan instanceof LatestByPlan latest && latest.getAlgorithm() == LatestByPlan.Algorithm.MATERIALIZED;
     }
 
     /**
@@ -913,10 +925,11 @@ public final class PlanToFactoryRules {
 
     /**
      * Whether the join step filters the rows it joins with its ON residual, as an INNER or CROSS step does; a step that
-     * NULL-extends an input applies it while it matches rows, see {@link JoinInput#getMatchFilter}.
+     * NULL-extends an input, and a SEMI or ANTI step, which emits a row by whether any row matches it, apply it while
+     * they match rows, see {@link JoinInput#getMatchFilter}.
      */
     public static boolean isOnResidualFiltered(JoinInput step) {
-        return step.getOnResidual() != null && !step.getJoinType().isNulling();
+        return step.getOnResidual() != null && !step.getJoinType().isNulling() && !step.getJoinType().isFiltering();
     }
 
     /**
@@ -1376,8 +1389,9 @@ public final class PlanToFactoryRules {
      * True when the factory of the plan reads its input {@code index}, see {@link #accessedInput}, again when it
      * rewinds: the master of a join and every slave a rewind reads again, see {@link #isSlaveRereadOnRewind}; both
      * inputs of UNION and UNION ALL and the left input of EXCEPT and INTERSECT, which hash their right input once; the
-     * input of an aggregate that does not compute its one row once, see {@link #isRowComputedOnce}; every input of any
-     * other operator.
+     * input of an aggregate that does not compute its one row once, see {@link #isRowComputedOnce}; the input of a LATEST
+     * BY that does not keep copies of the latest rows, see {@link LatestByPlan.Algorithm#COPY}; every input of any other
+     * operator.
      */
     public static boolean isRewoundInput(LogicalPlan plan, int index) {
         return switch (plan) {
@@ -1385,7 +1399,7 @@ public final class PlanToFactoryRules {
             case SetOperationPlan operation -> index == 0 || operation.getOperation().isUnion();
             case AggregatePlan aggregate -> !isRowComputedOnce(aggregate);
             case LatestByPlan latest ->
-                    latestByScan(latest) != null || latest.getAlgorithm() != LatestByPlan.Algorithm.MATERIALIZED;
+                    latestByScan(latest) != null || latest.getAlgorithm() != LatestByPlan.Algorithm.COPY;
             case DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _, GuardedReadPlan _,
                  HorizonJoinPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SortPlan _,
                  SourceReadPlan _,

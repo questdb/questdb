@@ -92,10 +92,16 @@ final class HashBuild implements MatchedRows, QuietCloseable {
     private final boolean isMasterPreserved;
     private final boolean isSlavePreserved;
     private final @Nullable HashKeyTable keys;
+    // the key set of a SEMI or ANTI step with keys, in place of the key table, see KeySetBuild
+    private final @Nullable KeySetTable keySet;
+    // the kind of the step, which decides what a probe row emits by whether it found build rows
+    private final JoinKind kind;
     private final DirectIntList links = new DirectIntList(0, MemoryTag.NATIVE_DEFAULT, true);
     // the master, which the step that owns it opens, or null for a build without a step
     private final @Nullable BatchPipeline master;
     private final int masterColumnCount;
+    // the master column that holds a key set's keys as their bytes, see NativeKeyBatch, or -1
+    private final int masterKeyColumn;
     private final int masterLongKey;
     // the master as a build, when the plan or the execution can build it
     private final @Nullable BuildInput masterInput;
@@ -157,18 +163,23 @@ final class HashBuild implements MatchedRows, QuietCloseable {
             BuildSide buildSide,
             @Nullable JoinKeys joinKeys,
             @Nullable HashKeyTable keys,
+            @Nullable KeySetTable keySet,
             @Nullable NullKeyMatch nullKeyMatch,
             boolean isMasterMarked,
             @Nullable DriverSegment masterSegment,
             @Nullable DriverSegment slaveSegment,
             @Nullable Runnable rowsListener
     ) throws SqlException {
-        assert (master != null || buildSide == BuildSide.SLAVE) && (joinKeys == null) == (keys == null) && (!isMasterMarked || kind.isMasterNulling())
-                && (masterSegment == null || buildSide != BuildSide.SLAVE && keys != null)
-                && (slaveSegment == null || buildSide != BuildSide.MASTER && keys != null);
+        assert (master != null || buildSide == BuildSide.SLAVE) && (joinKeys == null) == (keys == null && keySet == null)
+                && (keys == null || keySet == null) && (!isMasterMarked || kind.isMasterNulling())
+                && (!kind.isFiltering() || buildSide == BuildSide.SLAVE && !isMasterMarked && nullKeyMatch == null)
+                && (keySet == null || kind.isFiltering())
+                && (masterSegment == null || buildSide != BuildSide.SLAVE && joinKeys != null)
+                && (slaveSegment == null || buildSide != BuildSide.MASTER && joinKeys != null);
         this.master = master;
         this.slave = slave;
         this.keys = keys;
+        this.keySet = keySet;
         masterLongKey = joinKeys != null ? joinKeys.getLayout().getSingleLongKeyColumn(masterMetadata, true) : -1;
         slaveLongKey = joinKeys != null ? joinKeys.getLayout().getSingleLongKeyColumn(slaveMetadata, false) : -1;
         this.nullKeyMatch = nullKeyMatch;
@@ -176,15 +187,20 @@ final class HashBuild implements MatchedRows, QuietCloseable {
         this.rowsListener = rowsListener;
         this.masterColumnCount = masterMetadata.getColumnCount();
         this.slaveColumnCount = slaveMetadata.getColumnCount();
+        this.kind = kind;
         this.isMasterPreserved = isMasterPreserved(kind);
         this.isSlavePreserved = isSlavePreserved(kind);
         this.canReadAhead = canReadAhead(kind, isMasterMarked, nullKeyMatch);
         this.masterSink = JoinKeys.newMasterSink(joinKeys);
         this.slaveSink = JoinKeys.newSlaveSink(joinKeys);
+        this.masterKeyColumn = keySet != null ? joinKeys.getLayout().getSingleKeyColumn(masterMetadata, true, KeySetTable::isIntegerKey) : -1;
+        final int slaveKeyColumn = keySet != null ? joinKeys.getLayout().getSingleKeyColumn(slaveMetadata, false, KeySetTable::isIntegerKey) : -1;
         this.masterInput = buildSide != BuildSide.SLAVE
-                ? new BuildInput(masterMetadata, masterSink, master, masterSegment, masterSegment != null ? joinKeys.getMasterSinks() : null) : null;
+                ? new BuildInput(masterMetadata, masterSink, masterKeyColumn, master, masterSegment, masterSegment != null ? joinKeys.getMasterSinks() : null)
+                : null;
         try {
-            this.slaveInput = new BuildInput(slaveMetadata, slaveSink, slave, slaveSegment, slaveSegment != null ? joinKeys.getSlaveSinks() : null);
+            this.slaveInput = new BuildInput(slaveMetadata, slaveSink, slaveKeyColumn, slave, slaveSegment,
+                    slaveSegment != null ? joinKeys.getSlaveSinks() : null);
         } catch (Throwable th) {
             Misc.free(masterInput, th);
             throw th;
@@ -234,6 +250,7 @@ final class HashBuild implements MatchedRows, QuietCloseable {
         failure = Misc.freeBestEffort(failure, masterInput);
         failure = Misc.freeBestEffort(failure, slaveInput);
         failure = Misc.freeBestEffort(failure, keys);
+        failure = Misc.freeBestEffort(failure, keySet);
         Misc.free(nullRow);
         CairoException.rethrowCleanupFailure(failure);
     }
@@ -282,7 +299,9 @@ final class HashBuild implements MatchedRows, QuietCloseable {
                 sealRuns();
                 isCollected = true;
             }
-            if (keys != null) {
+            if (keySet != null) {
+                keySet.seal(built.keySetLanes, buildRowCount);
+            } else if (keys != null) {
                 if (!keys.isCounting()) {
                     if (links.getCapacity() < buildRowCount) {
                         links.setCapacity(buildRowCount);
@@ -307,11 +326,18 @@ final class HashBuild implements MatchedRows, QuietCloseable {
             }
             isBuilt = true;
         }
-        return buildRowCount > 0 || isProbePreserved;
+        return buildRowCount > 0 || isEmptyBuildProbed();
     }
 
     int buildOffset() {
         return isMasterBuilt ? 0 : masterColumnCount;
+    }
+
+    /**
+     * The build ordinal of the row a key set of rows references by {@code reference}, see {@link KeySetTable#rowReference}.
+     */
+    int buildOrdinal(long reference) {
+        return runBases.getQuick(Numbers.decodeHighInt(reference)) + Numbers.decodeLowInt(reference);
     }
 
     /**
@@ -333,15 +359,21 @@ final class HashBuild implements MatchedRows, QuietCloseable {
      * does, and the locator of the row beside it, and the lanes pin the storage of their batches within the eighth of
      * the limit that the pinning stores of the query share, see {@link BatchPageRows.Policy#PIN_THEN_LOCATE}; the
      * bytes the values of a column of variable size take a row on average, as the scan measured them, stand for those
-     * of each row, in the copies and the windows. -1 when the build is not local, the scan cannot tell its rows or the
-     * bytes of its windows, as it reads a column of variable size it did not measure, a key's size is not fixed, or the
-     * input has columns of variable size whose values a lane copies from frames it cannot pin.
+     * of each row, in the copies and the windows. A build that keeps no rows, see {@link #isCounting()}, takes the keys
+     * and the windows alone. -1 when the build is not local, the scan cannot tell its rows or the bytes of its windows,
+     * as it reads a column of variable size it did not measure, a key's size is not fixed, or the input has columns of
+     * variable size whose values a lane copies from frames it cannot pin.
      */
     long estimateBuildBytes(long limit) {
         final long rows = built.segment != null ? built.segment.scanReportedSize() : -1;
-        final long keyTableBytes = rows >= 0 && keys != null ? keys.estimateBytes(rows, built.lanes.size()) : -1;
-        if (keyTableBytes < 0) {
+        final long keyTableBytes = rows < 0 ? -1 : keys != null ? keys.estimateBytes(rows, built.lanes.size())
+                : keySet != null ? keySet.estimateBytes(rows, built.lanes.size()) : -1;
+        final long windowBytes = keyTableBytes < 0 ? -1 : built.segment.readWindowBytes();
+        if (windowBytes < 0) {
             return -1;
+        }
+        if (isCounting()) {
+            return keyTableBytes + windowBytes;
         }
         final long copyBytes;
         final long pinnedBytes;
@@ -356,10 +388,6 @@ final class HashBuild implements MatchedRows, QuietCloseable {
         } else {
             copyBytes = built.fixedBytes;
             pinnedBytes = 0;
-        }
-        final long windowBytes = built.segment.readWindowBytes();
-        if (windowBytes < 0) {
-            return -1;
         }
         return keyTableBytes + rows * (2L * LOCATOR_BYTES + Integer.BYTES + Byte.BYTES + copyBytes) + windowBytes + pinnedBytes;
     }
@@ -377,6 +405,13 @@ final class HashBuild implements MatchedRows, QuietCloseable {
 
     int getBuildRowCount() {
         return buildRowCount;
+    }
+
+    /**
+     * The kind of the step whose probes read the build.
+     */
+    JoinKind getKind() {
+        return kind;
     }
 
     int getMasterColumnCount() {
@@ -436,7 +471,7 @@ final class HashBuild implements MatchedRows, QuietCloseable {
     }
 
     boolean hasKeys() {
-        return keys != null;
+        return keys != null || keySet != null;
     }
 
     boolean hasProbeRow() {
@@ -469,10 +504,27 @@ final class HashBuild implements MatchedRows, QuietCloseable {
     }
 
     /**
-     * Whether the build only counts the rows of each key, which {@link #matchCount} reads, and keeps no chains.
+     * Whether the build keeps no rows: it only counts the rows of each key, which {@link #matchCount} reads, or keeps
+     * the keys of a key set, or their summaries, which a probe row's key decides alone.
      */
     boolean isCounting() {
-        return keys != null && keys.isCounting();
+        return keySet != null ? keySet.isCounting() : keys != null && keys.isCounting();
+    }
+
+    /**
+     * Whether the build keeps every row's key and reference in a key set, whose candidate pairs the probes evaluate the
+     * ON residual over, see {@link KeySetTable.Probe#beginPairs}.
+     */
+    boolean isKeyRows() {
+        return keySet != null && !keySet.isCounting();
+    }
+
+    /**
+     * Whether the build keeps a key set of a SEMI or ANTI step, which the probes look up a batch at a time, see
+     * {@link #newKeySetProbe}.
+     */
+    boolean isKeySet() {
+        return keySet != null;
     }
 
     /**
@@ -526,6 +578,14 @@ final class HashBuild implements MatchedRows, QuietCloseable {
         return nullKeyMatch == (isMasterBuilt ? NullKeyMatch.PER_SLAVE_ROW : NullKeyMatch.PER_MASTER_ROW);
     }
 
+    /**
+     * Whether a probe emits rows when the build holds none: one that preserves the probing input emits each of its rows
+     * NULL-extended, and an ANTI probe each of them unmatched.
+     */
+    boolean isEmptyBuildProbed() {
+        return isProbePreserved || kind == JoinKind.ANTI;
+    }
+
     boolean isProbePreserved() {
         return isProbePreserved;
     }
@@ -540,6 +600,15 @@ final class HashBuild implements MatchedRows, QuietCloseable {
 
     void markProbeRow() {
         hasProbeRow = true;
+    }
+
+    /**
+     * The lookups of one probe in a key set build, whose probing keys {@code sink} encodes.
+     */
+    KeySetTable.Probe newKeySetProbe(RecordSink sink) {
+        // a key set build builds its slave, see the constructor
+        assert keySet != null;
+        return keySet.newProbe(sink, masterKeyColumn);
     }
 
     /**
@@ -618,7 +687,7 @@ final class HashBuild implements MatchedRows, QuietCloseable {
      * Inserts on the caller one partition of the build that the runtime runs on no fiber for now; false when none is.
      */
     boolean runStalledInsert() {
-        return keys != null && keys.runStalledInsert();
+        return keys != null ? keys.runStalledInsert() : keySet != null && keySet.runStalledInsert();
     }
 
     /**
@@ -629,6 +698,9 @@ final class HashBuild implements MatchedRows, QuietCloseable {
         build.stop();
         if (keys != null) {
             keys.stop();
+        }
+        if (keySet != null) {
+            keySet.stop();
         }
     }
 
@@ -678,22 +750,29 @@ final class HashBuild implements MatchedRows, QuietCloseable {
         circuitBreaker = context.getCircuitBreaker();
         final MemoryTracker tracker = context.getMemoryTracker();
         executionContext = context;
-        if (keys != null) {
+        // A small scan can run fewer drivers than its reusable plan constructed.
+        final int lanes = built.segment != null ? built.segment.getTaskCount() : 1;
+        if (keys != null || keySet != null) {
             final long rows = built.segment != null ? built.segment.scanReportedSize() : build.reportedSize();
-            keys.open(context, rows, canReadAhead && masterLongKey >= 0 && slaveLongKey >= 0);
+            if (keys != null) {
+                keys.open(context, rows, canReadAhead && masterLongKey >= 0 && slaveLongKey >= 0);
+            } else {
+                keySet.open(context, rows, lanes);
+            }
         }
         final boolean canReference = build.retainsNativePages();
         if (built.retained != null) {
             built.retained.open(context);
         }
-        // A small scan can run fewer drivers than its reusable plan constructed.
-        final int lanes = built.segment != null ? built.segment.getTaskCount() : 1;
         for (int i = 0; i < lanes; i++) {
             built.openedLanes = i + 1;
             final Lane lane = built.lanes.getQuick(i);
             lane.open(context, canReference, built.retained);
             if (lane.keyRows != null) {
                 built.collectors.add(lane.keyRows);
+            }
+            if (lane.keySetRows != null) {
+                built.keySetLanes.add(lane.keySetRows);
             }
         }
         // a single lane collects every row the build reports, where lanes that share the rows take shares no lane can
@@ -716,6 +795,10 @@ final class HashBuild implements MatchedRows, QuietCloseable {
         }
         if (keys != null) {
             failure = keys.release(failure);
+        }
+        if (keySet != null) {
+            // the lanes need no set, so the lanes of the build input release after it
+            failure = keySet.release(failure);
         }
         if (built != null) {
             failure = built.release(failure);
@@ -922,6 +1005,10 @@ final class HashBuild implements MatchedRows, QuietCloseable {
     private final class BuildInput implements QuietCloseable {
         // the key collectors of the lanes, in lane order, which the key table inserts from
         private final ObjList<HashKeyTable.Collector> collectors = new ObjList<>(1);
+        // the column that holds a key set's keys as their bytes, or -1
+        private final int keyColumn;
+        // the key set lanes of the opened lanes, in lane order, which the key set finalizes from
+        private final ObjList<KeySetTable.Lane> keySetLanes = new ObjList<>(1);
         // the bytes of the input's fixed-size columns, which a lane copies where it cannot reference its input's pages
         private final long fixedBytes;
         private final ObjList<Lane> lanes = new ObjList<>(1);
@@ -942,9 +1029,10 @@ final class HashBuild implements MatchedRows, QuietCloseable {
          * driver segment of the scan whose drivers feed the build directly, a lane per driver, keyed by sinks of
          * {@code sinks}.
          */
-        private BuildInput(RecordMetadata metadata, @Nullable RecordSink sink, BatchPipeline input, @Nullable DriverSegment segment,
+        private BuildInput(RecordMetadata metadata, @Nullable RecordSink sink, int keyColumn, BatchPipeline input, @Nullable DriverSegment segment,
                            @Nullable RecordSinkTemplate sinks) throws SqlException {
             this.metadata = metadata;
+            this.keyColumn = keyColumn;
             this.segment = segment;
             long bytes = 0;
             for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
@@ -978,7 +1066,7 @@ final class HashBuild implements MatchedRows, QuietCloseable {
         }
 
         private void addLane(@Nullable RecordSink sink) throws SqlException {
-            final Lane lane = new Lane(metadata, sink);
+            final Lane lane = new Lane(metadata, sink, keyColumn);
             lanes.add(lane);
         }
 
@@ -1021,6 +1109,7 @@ final class HashBuild implements MatchedRows, QuietCloseable {
             }
             openedLanes = 0;
             collectors.clear();
+            keySetLanes.clear();
             if (mergedRows != null) {
                 mergedRows.release();
             }
@@ -1042,6 +1131,7 @@ final class HashBuild implements MatchedRows, QuietCloseable {
         // a copy of a row holds all its columns, of fixed-size values, which reference no storage
         private final boolean isCopiedWhole;
         private final HashKeyTable.@Nullable Collector keyRows;
+        private final KeySetTable.@Nullable Lane keySetRows;
         private final BatchRecord record = new BatchRecord();
         private final BatchPageRows rows;
         // each run's row count and morsel ordinal
@@ -1055,13 +1145,14 @@ final class HashBuild implements MatchedRows, QuietCloseable {
         // the rows the build reports, which the lane's first batch makes room for; 0 once it did, or when it cannot tell
         private int unreservedRows;
 
-        private Lane(RecordMetadata metadata, @Nullable RecordSink sink) throws SqlException {
+        private Lane(RecordMetadata metadata, @Nullable RecordSink sink, int keyColumn) throws SqlException {
             this.sink = sink;
             copier = BatchCopier.forExecution(metadata);
             copy = new BatchView(metadata.getColumnCount());
             isCopiedWhole = copier.isFixedSize();
             rows = new BatchPageRows(metadata);
             keyRows = keys != null ? keys.newCollector() : null;
+            keySetRows = keySet != null ? keySet.newLane(sink, keyColumn) : null;
         }
 
         @Override
@@ -1069,6 +1160,7 @@ final class HashBuild implements MatchedRows, QuietCloseable {
             Throwable failure = release(null);
             failure = Misc.freeBestEffort(failure, rows);
             failure = Misc.freeBestEffort(failure, keyRows);
+            failure = Misc.freeBestEffort(failure, keySetRows);
             Misc.free(copy);
             Misc.free(record);
             CairoException.rethrowCleanupFailure(failure);
@@ -1099,6 +1191,8 @@ final class HashBuild implements MatchedRows, QuietCloseable {
             }
             if (keyRows != null) {
                 keyRows.collect(batch, record, sink, ordinal, runRowCount);
+            } else if (keySetRows != null) {
+                keySetRows.collect(batch, ordinal, runRowCount);
             }
             runRowCount += count;
         }
@@ -1126,6 +1220,9 @@ final class HashBuild implements MatchedRows, QuietCloseable {
             if (keyRows != null) {
                 keyRows.open(tracker);
             }
+            if (keySetRows != null) {
+                keySetRows.open(tracker);
+            }
             runs.clear();
             runOrdinal = -1;
             runRowCount = 0;
@@ -1138,6 +1235,9 @@ final class HashBuild implements MatchedRows, QuietCloseable {
             copy.release();
             if (keyRows != null) {
                 failure = keyRows.release(failure);
+            }
+            if (keySetRows != null) {
+                failure = keySetRows.release(failure);
             }
             return failure;
         }

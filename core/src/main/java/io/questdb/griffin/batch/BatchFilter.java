@@ -118,11 +118,26 @@ public class BatchFilter implements BatchOperator, LiveViewWalInput.ScratchRetai
         this.isGate = config.isGate();
         this.record = !isGate && kernel == null ? new BatchRecord() : null;
         this.isDemandBound = !isGate && waitsForWal;
-        final boolean canReadAhead = kernel != null && !BoundExpression.isVolatile(kernel.flags) && kernel.canReadAhead();
-        // a selection entry per kept row
-        this.traits = BatchTraits.subsetRows().selection().readAhead(canReadAhead).replay(canReadAhead).rowBytes(isGate ? 0 : Integer.BYTES)
-                .demandTransparent().earlyEnd(isGate);
+        this.traits = traits(isGate, kernel != null && canReadAhead(kernel.flags, kernel.canReadAhead()));
         this.configuredLateRows = config.lateColumns() != null ? new LateFilterRows(config.lateColumns()) : null;
+    }
+
+    /**
+     * Whether a filter of a kernel can select a row before its consumer reads it: the predicate, of function flags
+     * {@code flags}, is not volatile, and its kernel can evaluate a row ahead, see {@code kernelReadsAhead} and
+     * {@link BatchExpression#canReadAhead()}. A filter that calls a function evaluates only the rows its consumer reads.
+     */
+    static boolean canReadAhead(int flags, boolean kernelReadsAhead) {
+        return !BoundExpression.isVolatile(flags) && kernelReadsAhead;
+    }
+
+    /**
+     * The traits of a filter, a gate with {@code isGate}, that can select a row before its consumer reads it with
+     * {@code canReadAhead}, see {@link #canReadAhead(int, boolean)}: a selection entry per kept row.
+     */
+    static BatchTraits traits(boolean isGate, boolean canReadAhead) {
+        return BatchTraits.subsetRows().selection().readAhead(canReadAhead).replay(canReadAhead).rowBytes(isGate ? 0 : Integer.BYTES)
+                .demandTransparent().earlyEnd(isGate);
     }
 
     @Override

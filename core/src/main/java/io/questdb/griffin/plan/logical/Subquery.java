@@ -39,6 +39,7 @@ public final class Subquery implements Mutable {
     public static final ObjectFactory<Subquery> FACTORY = Subquery::new;
     private final OutputSchema boundOutput = new OutputSchema();
     private int depth;
+    private boolean isCorrelated;
     private boolean isStable;
     private LogicalPlan root;
     private QueryModel source;
@@ -46,6 +47,7 @@ public final class Subquery implements Mutable {
     @Override
     public void clear() {
         depth = 0;
+        isCorrelated = false;
         isStable = false;
         root = null;
         source = null;
@@ -74,6 +76,16 @@ public final class Subquery implements Mutable {
     public @Nullable QueryModel getSource() {
         return source;
     }
+
+    /**
+     * Whether the sub-query reads a column of the block whose WHERE clause reads it as a value, or of a scope enclosing
+     * that block, see {@link io.questdb.griffin.SubqueryCompiler#bindSubquery}: it then yields a value per row of
+     * the block, and the block joins its plan as a dependent step rather than evaluating it once.
+     */
+    public boolean isCorrelated() {
+        return isCorrelated;
+    }
+
     public boolean isStable() {
         return isStable;
     }
@@ -85,9 +97,19 @@ public final class Subquery implements Mutable {
     public Subquery of(LogicalPlan root, int depth, boolean isStable, @Nullable QueryModel source) {
         this.root = root;
         this.depth = depth;
+        this.isCorrelated = false;
         this.isStable = isStable;
         this.source = source;
         boundOutput.copyFrom(root.getOutput());
+        return this;
+    }
+
+    /**
+     * Describes a correlated sub-query, see {@link #isCorrelated}, which no statement evaluates on its own.
+     */
+    public Subquery ofCorrelated(LogicalPlan root, int depth, QueryModel source) {
+        of(root, depth, false, source);
+        isCorrelated = true;
         return this;
     }
 

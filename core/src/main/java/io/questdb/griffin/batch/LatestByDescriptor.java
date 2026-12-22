@@ -51,7 +51,7 @@ import static io.questdb.griffin.batch.PlanRules.isIndexedLatestBy;
  * table it reads newest first, if any. Each execution builds the operator's key sink and the keys its table can hold,
  * the functions of the listed keys among them, and finds the driver segment of the execution it reads, whose index read
  * reports the order of the listed keys, and whose scan keeps the operator's latest rows where the operator is the
- * segment's first stage. The keys a sub-query lists build from their own descriptor, see {@link #describeKeys}.
+ * segment's first stage. The keys a sub-query lists build from their own descriptor, see {@link SubqueryKeys}.
  */
 final class LatestByDescriptor extends OperatorDescriptor<BatchLatestBy> {
     // the values the residual admits for each SYMBOL key of a table read with no key list, or null
@@ -142,16 +142,6 @@ final class LatestByDescriptor extends OperatorDescriptor<BatchLatestBy> {
     }
 
     /**
-     * Generates the sub-query of the keys of the plan's first execution as the plan is described, which shows it, and
-     * whose plan each later execution builds its own from.
-     */
-    void describeKeys(ExecutionScope scope) throws SqlException {
-        if (keys != null) {
-            keys.describe(scope);
-        }
-    }
-
-    /**
      * The keys the LATEST ON can find in the table {@code scan} reads: the requested keys of its key list, or over SYMBOL
      * keys the combinations of their symbols the residual admits, which legacy's backward scans stop at.
      */
@@ -185,6 +175,13 @@ final class LatestByDescriptor extends OperatorDescriptor<BatchLatestBy> {
      * The description of the sub-query whose rows list the keys of a LATEST ON, which each execution builds from the
      * sub-query's plan, see {@link KeySubquery#of}.
      */
+    /**
+     * The sub-query whose rows list the keys, which each execution builds, or null.
+     */
+    @Nullable CursorExpression getKeySubquery() {
+        return keys != null ? keys.subquery : null;
+    }
+
     private static final class SubqueryKeys extends Described<KeySubquery> {
         private final CursorExpression subquery;
 

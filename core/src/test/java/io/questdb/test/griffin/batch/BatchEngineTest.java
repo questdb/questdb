@@ -65,6 +65,7 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.sql.DelegatingRecord;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.FunctionExtension;
 import io.questdb.cairo.sql.InsertOperation;
@@ -1338,7 +1339,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             for (String sql : new String[]{
                     "SELECT k, t FROM (SELECT k, t FROM " + text + " UNION ALL SELECT 'z' k, '1' t FROM long_sequence(1)) ORDER BY k DESC LIMIT 1",
                     // the projection that casts a branch's column to the type of the union reads the failing cell
-                    "SELECT k, t FROM (SELECT k, s::FLOAT t FROM " + groups + " UNION ALL SELECT 'z' k, 1.0 t FROM long_sequence(1)) ORDER BY k DESC LIMIT 1",
+                    "SELECT k, t FROM (SELECT k, CAST(s AS FLOAT) t FROM " + groups + " UNION ALL SELECT 'z' k, 1.0 t FROM long_sequence(1)) ORDER BY k DESC LIMIT 1",
                     // an order-sensitive projection, which computes a value when an operation above it reads it, and its filter
                     "SELECT k, t FROM (SELECT * FROM (SELECT k, s::DOUBLE t, rnd_int(1, 2, 0) * 0 r FROM " + groups + ") WHERE r = 0"
                             + " UNION ALL SELECT 'z' k, 1.0 t, 0 r FROM long_sequence(1)) ORDER BY k DESC LIMIT 1"
@@ -1485,7 +1486,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                         CASE x % 5 WHEN 0 THEN -32_768 WHEN 1 THEN -32_767 WHEN 2 THEN 32_767 WHEN 3 THEN -5 ELSE 0 END::SHORT s,
                         (48 + x % 10)::SHORT d,
                         CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN -2_147_483_647 WHEN 2 THEN 2_147_483_647 WHEN 3 THEN -5 ELSE 0 END::INT i,
-                        CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN -3.4028235E38 WHEN 2 THEN 3.4028235E38 WHEN 3 THEN -5.5 ELSE 0 END::FLOAT f,
+                        CAST(CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN -3.4028235E38 WHEN 2 THEN 3.4028235E38 WHEN 3 THEN -5.5 ELSE 0 END AS FLOAT) f,
                         CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN '0.0.0.1' WHEN 2 THEN '255.255.255.255' WHEN 3 THEN '10.0.0.5' ELSE '128.0.0.0' END::IPv4 ip,
                         x::TIMESTAMP ts
                     FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY HOUR
@@ -1523,23 +1524,23 @@ public class BatchEngineTest extends AbstractCairoTest {
             execute("""
                     INSERT INTO conv VALUES
                     (0, 0, null, null, null, null, null),
-                    (-128, -32_768, -2_147_483_647, -9_223_372_036_854_775_807L, (-(2.0 - power(2.0, -23)) * power(2.0, 127))::float, -power(10.0, 400), -62_135_596_800_000),
+                    (-128, -32_768, -2_147_483_647, -9_223_372_036_854_775_807L, CAST(-(2.0 - power(2.0, -23)) * power(2.0, 127) AS FLOAT), -power(10.0, 400), -62_135_596_800_000),
                     (-1, -1, -1, -1, -0.0, -0.0, -1),
-                    (1, 1, 1, 1, power(2.0, -149)::float, 4.9E-324, 1),
-                    (127, 32_767, 2_147_483_647, 9_223_372_036_854_775_807L, ((2.0 - power(2.0, -23)) * power(2.0, 127))::float, power(10.0, 400), 253_402_300_799_999),
+                    (1, 1, 1, 1, CAST(power(2.0, -149) AS FLOAT), 4.9E-324, 1),
+                    (127, 32_767, 2_147_483_647, 9_223_372_036_854_775_807L, CAST((2.0 - power(2.0, -23)) * power(2.0, 127) AS FLOAT), power(10.0, 400), 253_402_300_799_999),
                     (5, 300, 16_777_217, 9_007_199_254_740_993L, 1.5, 2.5, 0)
                     """);
             assertBatchMatchesLegacy("""
-                    SELECT i::long a, i::float b, i::double c, l::float e, l::double g, f::double h, s::char k, b::float m, s::double n,
-                    d::timestamp p, d::double q, i + 0L r, i * 1.0 t, l * 1.0 u, f * 1.0 v, s + 0L w, b * 1.0 x, dd::float y FROM conv
+                    SELECT i::long a, CAST(i AS FLOAT) b, i::double c, CAST(l AS FLOAT) e, l::double g, f::double h, s::char k, CAST(b AS FLOAT) m, s::double n,
+                    d::timestamp p, d::double q, i + 0L r, i * 1.0 t, l * 1.0 u, f * 1.0 v, s + 0L w, b * 1.0 x, CAST(dd AS FLOAT) y FROM conv
                     """);
             assertBatchMatchesLegacy("""
-                    SELECT 2_147_483_647::long a, (-2_147_483_647)::float b, 16_777_217::double c, 9_007_199_254_740_993L::double e,
-                    9_007_199_254_740_993L::float g, (-0.0)::float::double h, 300::short::char k, null::int::long m, null::int::double n
+                    SELECT 2_147_483_647::long a, CAST(-2_147_483_647 AS FLOAT) b, 16_777_217::double c, 9_007_199_254_740_993L::double e,
+                    CAST(9_007_199_254_740_993L AS FLOAT) g, CAST(-0.0 AS FLOAT)::double h, 300::short::char k, null::int::long m, null::int::double n
                     FROM long_sequence(1)
                     """);
             assertBatchMatchesLegacy("SELECT i[1] a, i[i] b FROM conv");
-            final String parameters = "SELECT $1::long a, $1::float b, $1::double c, $1 + 0L e, $1 * 1.0 g FROM long_sequence(1)";
+            final String parameters = "SELECT $1::long a, CAST($1 AS FLOAT) b, $1::double c, $1 + 0L e, $1 * 1.0 g FROM long_sequence(1)";
             for (int value : new int[]{Numbers.INT_NULL, Integer.MIN_VALUE + 1, -1, 0, 1, 16_777_217, Integer.MAX_VALUE}) {
                 bindVariableService.clear();
                 bindVariableService.setInt(0, value);
@@ -1548,7 +1549,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             for (long value : new long[]{Numbers.LONG_NULL, Long.MIN_VALUE + 1, -1, 0, 9_007_199_254_740_993L, Long.MAX_VALUE}) {
                 bindVariableService.clear();
                 bindVariableService.setLong(0, value);
-                assertBatchMatchesLegacy("SELECT $1::float a, $1::double b, $1 * 1.0 c FROM long_sequence(1)");
+                assertBatchMatchesLegacy("SELECT CAST($1 AS FLOAT) a, $1::double b, $1 * 1.0 c FROM long_sequence(1)");
             }
             for (float value : new float[]{Float.NaN, Float.NEGATIVE_INFINITY, -Float.MAX_VALUE, -0.0f, Float.MIN_VALUE, Float.MAX_VALUE, Float.POSITIVE_INFINITY}) {
                 bindVariableService.clear();
@@ -4827,6 +4828,72 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testExplainOverViewShowsBatchPlanAndChecksViews() throws Exception {
+        // a query over a view shows the operations of its batch plan, with their details and notes, as the query over
+        // the view's own SQL does, and a statement over a view shows itself over that plan; an EXPLAIN compiled before
+        // its view changed fails with the out-of-date signal, so its caller compiles it again. The assertions keep the
+        // view that the leak check of each assertion would clear
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE tgt (id INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE VIEW v AS (SELECT id, ts FROM src WHERE id > 1)");
+            drainWalAndViewQueues();
+            final String scan = """
+                    -------------------------------------
+                    | Id | Operation  | Table | Workers |
+                    -------------------------------------
+                    |* 0 | Table Scan | src   |       1 |
+                    -------------------------------------
+
+                      0 - filter: id > 1
+                          read after filter: ts
+
+                    Note
+                      - output ordered by ts
+                    """;
+            assertExplainNoLeakCheck("SELECT id, ts FROM src WHERE id > 1", scan);
+            assertExplainNoLeakCheck("SELECT * FROM v", scan);
+            assertExplainNoLeakCheck("INSERT INTO tgt SELECT * FROM v", """
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Insert       | tgt   |       1 |
+                    |* 1 | └─Table Scan | src   |       1 |
+                    ---------------------------------------
+
+                      1 - filter: id > 1
+                          read after filter: ts
+
+                    Note
+                      - output ordered by ts
+                    """);
+            assertExplainNoLeakCheck("CREATE TABLE c AS (SELECT * FROM v)", """
+                    ---------------------------------------
+                    | Id | Operation    | Table | Workers |
+                    ---------------------------------------
+                    |  0 | Create Table | c     |       1 |
+                    |* 1 | └─Table Scan | src   |       1 |
+                    ---------------------------------------
+
+                      1 - filter: id > 1
+                          read after filter: ts
+
+                    Note
+                      - output ordered by ts
+                    """);
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = select("EXPLAIN SELECT * FROM v")) {
+                execute("CREATE OR REPLACE VIEW v AS (SELECT id, ts FROM src WHERE id > 2)");
+                drainWalAndViewQueues();
+                Assert.assertThrows(TableReferenceOutOfDateException.class, () -> factory.getCursor(sqlExecutionContext));
+            } finally {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            }
+            assertExplainNoLeakCheck("SELECT * FROM v", scan.replace("id > 1", "id > 2"));
+        });
+    }
+
+    @Test
     public void testExplainSampleBySubqueryBoundsShareNumbers() throws Exception {
         // a sub-query of the SQL text has one number: each operation that evaluates a copy of it shows the copy as a node
         // under that number, and each detail that reads it cites the number. The generation runs bottom up and numbers
@@ -5014,8 +5081,8 @@ public class BatchEngineTest extends AbstractCairoTest {
         // a monotonic function of the timestamp that a runtime value bounds bounds the intervals of the scan, which invert
         // it as the frames open, and stays in the filter, since a runtime value can make the inversion decline. The
         // intervals line prints it as it prints the other conjuncts that bound runtime intervals, in SQL order, and the
-        // filter repeats it. The filter reads the value of the scan's copy of the sub-query, so the sub-query shows once,
-        // under the scan. A timestamp conjunct the intervals do not read, such as != or an OR that cannot widen an
+        // filter repeats it. The drivers of the scan run the filter, over the value that the intervals of the scan read of
+        // the sub-query, so the sub-query shows once. A timestamp conjunct the intervals do not read, such as != or an OR that cannot widen an
         // interval extracted before it, prints in the filter alone
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t AS (SELECT x id, timestamp_sequence('2024-01-01', 600_000_000) ts FROM long_sequence(20)) TIMESTAMP(ts) PARTITION BY HOUR");
@@ -5036,86 +5103,81 @@ public class BatchEngineTest extends AbstractCairoTest {
             TestUtils.assertContains(explain(less), "intervals: [(\"MIN\",\"2024-01-01T00:59:56.999999Z\")]");
             TestUtils.assertContains(explain(between), "intervals: [(\"2024-01-01T00:59:57.000000Z\",\"2024-01-01T01:59:57.000000Z\")]");
             assertExplain(less, """
-                    -------------------------------------------
-                    | Id | Operation        | Table | Workers |
-                    -------------------------------------------
-                    |* 0 | Filter           |       |       1 |
-                    |* 1 | └─Interval Scan  | t     |       1 |
-                    |  2 |   └─Subquery #1  |       |       1 |
-                    |  3 |     └─Table Scan | b     |       1 |
-                    -------------------------------------------
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |* 0 | Interval Scan  | t     |       1 |
+                    |  1 | └─Subquery #1  |       |       1 |
+                    |  2 |   └─Table Scan | b     |       1 |
+                    -----------------------------------------
 
-                      0 - filter: dateadd('s', 3, ts) < (subquery #1)
-                      1 - intervals: dateadd('s', 3, ts) < (subquery #1)
+                      0 - intervals: dateadd('s', 3, ts) < (subquery #1)
+                          filter: dateadd('s', 3, ts) < (subquery #1)
 
                     Note
                       - output ordered by ts
                     """);
             assertExplain(greater, """
-                    -------------------------------------------
-                    | Id | Operation        | Table | Workers |
-                    -------------------------------------------
-                    |* 0 | Filter           |       |       1 |
-                    |* 1 | └─Interval Scan  | t     |       1 |
-                    |  2 |   └─Subquery #1  |       |       1 |
-                    |  3 |     └─Table Scan | b     |       1 |
-                    -------------------------------------------
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |* 0 | Interval Scan  | t     |       1 |
+                    |  1 | └─Subquery #1  |       |       1 |
+                    |  2 |   └─Table Scan | b     |       1 |
+                    -----------------------------------------
 
-                      0 - filter: dateadd('s', 3, ts) > (subquery #1)
-                      1 - intervals: dateadd('s', 3, ts) > (subquery #1)
+                      0 - intervals: dateadd('s', 3, ts) > (subquery #1)
+                          filter: dateadd('s', 3, ts) > (subquery #1)
 
                     Note
                       - output ordered by ts
                     """);
             assertExplain(between, """
-                    -------------------------------------------
-                    | Id | Operation        | Table | Workers |
-                    -------------------------------------------
-                    |* 0 | Filter           |       |       1 |
-                    |* 1 | └─Interval Scan  | t     |       1 |
-                    |  2 |   ├─Subquery #1  |       |       1 |
-                    |  3 |   │ └─Table Scan | b     |       1 |
-                    |  4 |   └─Subquery #2  |       |       1 |
-                    |  5 |     └─Table Scan | b     |       1 |
-                    -------------------------------------------
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |* 0 | Interval Scan  | t     |       1 |
+                    |  1 | ├─Subquery #1  |       |       1 |
+                    |  2 | │ └─Table Scan | b     |       1 |
+                    |  3 | └─Subquery #2  |       |       1 |
+                    |  4 |   └─Table Scan | b     |       1 |
+                    -----------------------------------------
 
-                      0 - filter: dateadd('s', 3, ts) BETWEEN (subquery #1) AND (subquery #2)
-                      1 - intervals: dateadd('s', 3, ts) BETWEEN (subquery #1) AND (subquery #2)
+                      0 - intervals: dateadd('s', 3, ts) BETWEEN (subquery #1) AND (subquery #2)
+                          filter: dateadd('s', 3, ts) BETWEEN (subquery #1) AND (subquery #2)
 
                     Note
                       - output ordered by ts
                     """);
             // a static interval joins the conjuncts the intervals read
             assertExplain(fixed, """
-                    -------------------------------------------
-                    | Id | Operation        | Table | Workers |
-                    -------------------------------------------
-                    |* 0 | Filter           |       |       1 |
-                    |* 1 | └─Interval Scan  | t     |       1 |
-                    |  2 |   └─Subquery #1  |       |       1 |
-                    |  3 |     └─Table Scan | b     |       1 |
-                    -------------------------------------------
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |* 0 | Interval Scan  | t     |       1 |
+                    |  1 | └─Subquery #1  |       |       1 |
+                    |  2 |   └─Table Scan | b     |       1 |
+                    -----------------------------------------
 
-                      0 - filter: dateadd('s', 3, ts) < (subquery #1)
-                      1 - intervals: dateadd('s', 3, ts) < (subquery #1) AND ts IN ('2024-01-01')
+                      0 - intervals: dateadd('s', 3, ts) < (subquery #1) AND ts IN ('2024-01-01')
+                          filter: dateadd('s', 3, ts) < (subquery #1)
 
                     Note
                       - output ordered by ts
                     """);
             assertExplain(direct, """
-                    -------------------------------------------
-                    | Id | Operation        | Table | Workers |
-                    -------------------------------------------
-                    |* 0 | Filter           |       |       1 |
-                    |* 1 | └─Interval Scan  | t     |       1 |
-                    |  2 |   ├─Subquery #1  |       |       1 |
-                    |  3 |   │ └─Table Scan | b     |       1 |
-                    |  4 |   └─Subquery #2  |       |       1 |
-                    |  5 |     └─Table Scan | b     |       1 |
-                    -------------------------------------------
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |* 0 | Interval Scan  | t     |       1 |
+                    |  1 | ├─Subquery #1  |       |       1 |
+                    |  2 | │ └─Table Scan | b     |       1 |
+                    |  3 | └─Subquery #2  |       |       1 |
+                    |  4 |   └─Table Scan | b     |       1 |
+                    -----------------------------------------
 
-                      0 - filter: dateadd('s', 3, ts) < (subquery #1)
-                      1 - intervals: dateadd('s', 3, ts) < (subquery #1) AND ts > (subquery #2)
+                      0 - intervals: dateadd('s', 3, ts) < (subquery #1) AND ts > (subquery #2)
+                          filter: dateadd('s', 3, ts) < (subquery #1)
 
                     Note
                       - output ordered by ts
@@ -5218,7 +5280,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                     + "sum(d::DOUBLE) sd, avg(d::DOUBLE) ad, min(d::DOUBLE) mid, max(d::DOUBLE) mad, count(d::DOUBLE) cd, "
                     + "ksum(d::DOUBLE) ksd, nsum(d::DOUBLE) nsd, geomean(d::DOUBLE) gd, "
                     + "sum(i::INT) si, avg(i::INT) ai, min(i::INT) mii, max(i::INT) mai, count(i::INT) ci, bit_xor(i::INT) bxi, "
-                    + "sum(f::FLOAT) sf, min(f::FLOAT) mif, max(f::FLOAT) maf, count(f::FLOAT) cf, "
+                    + "sum(CAST(f AS FLOAT)) sf, min(CAST(f AS FLOAT)) mif, max(CAST(f AS FLOAT)) maf, count(CAST(f AS FLOAT)) cf, "
                     + "sum(e::SHORT) se, avg(e::SHORT) ae, min(e::SHORT) mie, max(e::SHORT) mae, bit_or(e::SHORT) boe, "
                     + "bit_and(b::BYTE) bab, bit_or(b::BYTE) bob, bit_xor(b::BYTE) bxb, avg(t::BOOLEAN) at, "
                     + "min(c::CHAR) mic, max(c::CHAR) mac, min(dt::DATE) midt, max(dt::DATE) madt, "
@@ -5851,7 +5913,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                             (x % 9 - 4)::BYTE b, (x % 11 - 5)::SHORT sh,
                             CASE WHEN x <= 8 OR x > 296 OR x % 7 = 0 THEN NULL ELSE (x % 13 - 6)::INT END i,
                             CASE WHEN x <= 8 OR x > 296 OR x % 5 = 0 THEN NULL ELSE x * 1_000_000_000_000 - 150_000_000_000_000 END l,
-                            CASE WHEN x <= 8 OR x > 296 OR x % 6 = 0 THEN NULL ELSE ((x % 20) - 10) / 4.0 END::FLOAT f,
+                            CAST(CASE WHEN x <= 8 OR x > 296 OR x % 6 = 0 THEN NULL ELSE ((x % 20) - 10) / 4.0 END AS FLOAT) f,
                             CASE WHEN x <= 8 OR x > 296 OR x % 8 = 0 THEN NULL ELSE ((x % 40) - 20) / 8.0 END dbl,
                             CASE WHEN x <= 8 OR x > 296 OR x % 9 = 0 THEN NULL ELSE '1969-12-01'::DATE + x * 86_400_000 END dt,
                             CASE WHEN x <= 8 OR x > 296 OR x % 10 = 0 THEN NULL ELSE '1969-12-31T23:00:00'::TIMESTAMP + x * 1_000_003 END t,
@@ -7594,12 +7656,19 @@ public class BatchEngineTest extends AbstractCairoTest {
             // the 150 odd rows of l hold each k of 0..4 30 times; k = 4 has no r row, its NULL-extended b and s read 0
             final String join = "SELECT r.k, bit_and(r.b) ab, bit_and(r.s) sb, count() c FROM l LEFT JOIN r ON r.k = l.k"
                     + " WHERE NOT l.f GROUP BY r.k ORDER BY r.k";
+            // the result reads the groups in the order of their first rows, which the partitions keep
+            final String layout = "SELECT r.k, bit_and(r.b) ab, bit_and(r.s) sb, count() c FROM l LEFT JOIN r ON r.k = l.k"
+                    + " WHERE NOT l.f GROUP BY r.k";
             context.setQueryEngine(QueryEngine.BATCH);
             try {
                 final StringSink plan = new StringSink();
                 TestUtils.printSql(compiler, context, "EXPLAIN " + scan, plan);
                 TestUtils.assertContains(plan, "merges partial groups");
+                // the probe drivers aggregate in partial states, as the sort reads no layout of the groups
                 TestUtils.printSql(compiler, context, "EXPLAIN " + join, plan);
+                TestUtils.assertContains(plan, "Partial Group By");
+                TestUtils.assertContains(plan, "merges partial aggregates");
+                TestUtils.printSql(compiler, context, "EXPLAIN " + layout, plan);
                 TestUtils.assertContains(plan, "Partitioned Group By");
                 final StringSink actual = new StringSink();
                 TestUtils.printSql(compiler, context, scan, actual);
@@ -7611,6 +7680,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             }
             assertParallelMatchesLegacy(compiler, context, scan);
             assertParallelMatchesLegacy(compiler, context, join);
+            assertParallelMatchesLegacy(compiler, context, layout);
         });
     }
 
@@ -8370,8 +8440,9 @@ public class BatchEngineTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE c AS (SELECT x::INT x FROM long_sequence(4))", context);
             final String window = "t.id >= w.lo AND t.id < w.lo + 3";
             assertPlanningFailuresFreeWhatTheyBuilt(engine, compiler, context,
-                    // three probes in the drivers of t's filtered scan, each build fed by its scan's drivers
-                    "SELECT t.id, u.v, w.c, s.v FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j JOIN s ON t.j = s.j WHERE t.id > 5",
+                    // three probes in the drivers of t's filtered scan, each build fed by its scan's drivers; a row of t joins
+                    // 26,000 rows
+                    "SELECT t.id, u.v, w.c, s.v FROM t JOIN u ON t.k = u.k JOIN w ON t.j = w.j JOIN s ON t.j = s.j WHERE t.id > 1_950",
                     // a probe and a FULL block join, whose copy of a sub-query it builds at once and whose rows nothing
                     // matched it emits
                     "SELECT t.id, u.v, w.lo FROM t JOIN u ON t.k = u.k FULL JOIN (SELECT (x * 7 - 300)::INT lo FROM long_sequence(300)) w ON " + window,
@@ -9863,7 +9934,7 @@ public class BatchEngineTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("""
                     CREATE TABLE t AS (
-                        SELECT rnd_symbol('a', 'b', NULL) k, CASE WHEN x % 9 = 0 THEN NULL ELSE rnd_float() * 100 - 50 END::FLOAT f,
+                        SELECT rnd_symbol('a', 'b', NULL) k, CAST(CASE WHEN x % 9 = 0 THEN NULL ELSE rnd_float() * 100 - 50 END AS FLOAT) f,
                             CASE WHEN x % 11 = 0 THEN NULL ELSE rnd_double() * 100 - 50 END d, timestamp_sequence(0, 1_000_000) ts
                         FROM long_sequence(3_000)
                     ) TIMESTAMP(ts) PARTITION BY HOUR
@@ -9881,7 +9952,8 @@ public class BatchEngineTest extends AbstractCairoTest {
                                 final String over = " OVER (" + partition + "ORDER BY ts" + frame + ")";
                                 final String actual = "SELECT ts, " + function + "(" + column + "::" + type + ")" + over + " w0 FROM t";
                                 // a window over FLOAT returns DOUBLE, which casts back to the FLOAT it came from
-                                final String reference = "SELECT ts, (" + function + "(" + column + ")" + over + ")::" + (column.equals("f") ? "FLOAT::" : "") + type + " w0 FROM t";
+                                final String extremum = function + "(" + column + ")" + over;
+                                final String reference = "SELECT ts, " + (column.equals("f") ? "CAST(" + extremum + " AS FLOAT)" : "(" + extremum + ")") + "::" + type + " w0 FROM t";
                                 for (QueryEngine queryEngine : QueryEngine.values()) {
                                     sqlExecutionContext.setQueryEngine(queryEngine);
                                     try {
@@ -15288,20 +15360,17 @@ public class BatchEngineTest extends AbstractCairoTest {
                         "SELECT count(), sum(s) FROM (SELECT k, sum(v) s FROM d WHERE test_latched_counter() AND id > 0 GROUP BY k)",
                         "SELECT k, first(v) fv, last(v) lv FROM d WHERE test_latched_counter() AND id > 0 GROUP BY k ORDER BY k",
                         "SELECT d.id, g.s FROM d JOIN (SELECT k, sum(v) s FROM d WHERE test_latched_counter() AND id > 0 GROUP BY k) g ON d.k = g.k",
-                        // the probe drivers hand their rows to the partitioned aggregate as they come, which a filter in
-                        // the drivers would not allow
+                        // the probe drivers aggregate their rows in partial states, which merge with no gather
                         "SELECT d.k, sum(u.v) s, count() c FROM d JOIN u ON d.k = u.k GROUP BY d.k ORDER BY d.k",
                 };
                 engine.execute("CREATE TABLE u AS (SELECT (x % 120)::int k, x v FROM long_sequence(500))", context);
                 for (String sql : queries) {
                     final String plan = explainBatch(compiler, context, sql);
-                    // the join gathers its probe stream for the result, and its build no rows; the partitioned
-                    // aggregate takes ready batches
+                    // the join gathers its probe stream for the result, and its build no rows
                     Assert.assertEquals(plan, sql.contains("g.s") ? 1 : 0, plan.lines().filter(line -> line.contains("Ordered Gather")).count());
+                    TestUtils.assertNotContains(plan, "└─Gather");
                     if (sql.contains("u.v")) {
-                        TestUtils.assertContains(plan, "delivers ready batches to Group By, which reads no order");
-                    } else {
-                        TestUtils.assertNotContains(plan, "└─Gather");
+                        TestUtils.assertContains(plan, "merges partial aggregates");
                     }
                     final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
                     final MorselHold hold = new MorselHold(0, 64, 300, Long.MAX_VALUE);
@@ -16284,8 +16353,9 @@ public class BatchEngineTest extends AbstractCairoTest {
                         SELECT timestamp_sequence(0, 10_000_000) ts, x v, (x % 5)::INT ki, x % 7 k FROM long_sequence(2_000)
                     ) TIMESTAMP(ts) PARTITION BY HOUR""");
             final String value = waitingValue("v", 1_501);
+            // the result reads the groups in the order of their first rows, which the partitions keep
             final String sql = "SELECT p.ki, count_distinct(" + value + "), sum(" + value + ") FROM p "
-                    + "JOIN (SELECT x::INT ki FROM long_sequence(3)) d ON (ki) GROUP BY p.ki ORDER BY p.ki";
+                    + "JOIN (SELECT x::INT ki FROM long_sequence(3)) d ON (ki) GROUP BY p.ki";
             TestLatchedCounterFunctionFactory.reset(null);
             final StringSink expected = new StringSink();
             printSql(sql, expected);
@@ -16534,8 +16604,12 @@ public class BatchEngineTest extends AbstractCairoTest {
             // other drivers' states and its own intact
             final String value = waitingValue("v", 1_501);
             final String[][] queries = {
+                    // the probe drivers aggregate in partial states where the sort reads no layout of the groups, and
+                    // in partitions where the result reads the order of their first rows
                     {"SELECT p.ki, count_distinct(" + value + "), sum(" + value + ") FROM p JOIN (SELECT x::INT ki FROM long_sequence(3)) d ON (ki) "
-                            + "GROUP BY p.ki ORDER BY p.ki", "Partitioned Group By"},
+                            + "GROUP BY p.ki ORDER BY p.ki", "Partial Group By"},
+                    {"SELECT p.ki, count_distinct(" + value + "), sum(" + value + ") FROM p JOIN (SELECT x::INT ki FROM long_sequence(3)) d ON (ki) "
+                            + "GROUP BY p.ki", "Partitioned Group By"},
                     {"SELECT k, count_distinct(" + value + "), max(" + value + "::VARCHAR) FROM p GROUP BY k ORDER BY k", "Partial Group By"},
                     {"SELECT count_distinct(" + value + "), sum(" + value + ") FROM p", "Partial Group By"}
             };
@@ -16606,17 +16680,30 @@ public class BatchEngineTest extends AbstractCairoTest {
             execute("CREATE TABLE fo (ts TIMESTAMP, p SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO fo VALUES (1, 'a', 1), (2, 'a', 2), (3, 'b', 3)");
             final String[] calls = {
-                    "sum(v)", "avg(v)", "count(v)", "count(*)", "min(v)", "max(v)", "first_value(v)", "last_value(v)",
+                    "sum(v)", "avg(v)", "count(v)", "min(v)", "max(v)", "first_value(v)", "last_value(v)",
                     "first_value(v) IGNORE NULLS", "last_value(v) IGNORE NULLS", "nth_value(v, 1)", "ksum(v)", "stddev_samp(v)", "corr(v, v)"
             };
-            // the frame, the literal that does not fit and the error; a frame of 2_147_483_646 rows and the current one is the largest
+            // the frame, the literal that does not fit and the error
             final String[][] frames = {
-                    {"ROWS BETWEEN 3_000_000_000 PRECEDING AND CURRENT ROW", "3_000", "frame start exceeds maximum supported size [rows=3000000000, max=2147483646]"},
-                    {"ROWS 2_147_483_647 PRECEDING", "2_147", "frame start exceeds maximum supported size [rows=2147483647, max=2147483646]"},
-                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 3_000_000_000 PRECEDING", "3_000", "frame end exceeds maximum supported size [rows=3000000000, max=2147483646]"},
-                    {"ROWS BETWEEN 1 PRECEDING AND 2_147_483_647 FOLLOWING", "2_147", "frame end exceeds maximum supported size [rows=2147483647, max=2147483646]"},
-                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_807 PRECEDING", "9_223",
-                            "frame end exceeds maximum supported size [rows=9223372036854775807, max=2147483646]"}
+                    {"ROWS BETWEEN 3_000_000_000 PRECEDING AND CURRENT ROW", "3_000", "frame start exceeds maximum supported size of 2147483647"},
+                    {"ROWS 2_147_483_648 PRECEDING", "2_147", "frame start exceeds maximum supported size of 2147483647"},
+                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 3_000_000_000 PRECEDING", "3_000", "frame end exceeds maximum supported size of 2147483647"},
+                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_807 PRECEDING", "9_223", "frame end exceeds maximum supported size of 2147483647"}
+            };
+            // a frame that ends FOLLOWING holds at most 2_147_483_646 rows and the current one, whatever the function
+            final String[][] followingFrames = {
+                    {"ROWS BETWEEN 1 PRECEDING AND 2_147_483_647 FOLLOWING", "2_147", "frame end exceeds maximum supported size of 2147483646"},
+                    {"ROWS BETWEEN 2_147_483_647 PRECEDING AND 1 FOLLOWING", "2_147", "frame start exceeds maximum supported size of 2147483646"}
+            };
+            // count(*) keeps no row, so a frame that ends by the current row takes any bounds: a frame and whether it holds
+            // the rows up to the current one or none
+            final String[][] countFrames = {
+                    {"ROWS 2_147_483_647 PRECEDING", "true"}, {"ROWS BETWEEN 3_000_000_000 PRECEDING AND CURRENT ROW", "true"},
+                    {"ROWS BETWEEN 9_223_372_036_854_775_806 PRECEDING AND CURRENT ROW", "true"},
+                    {"ROWS BETWEEN 9_223_372_036_854_775_807 PRECEDING AND CURRENT ROW", "true"},
+                    {"ROWS BETWEEN 9_223_372_036_854_775_806 PRECEDING AND 3_000_000_000 PRECEDING", "false"},
+                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 3_000_000_000 PRECEDING", "false"},
+                    {"ROWS BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_807 PRECEDING", "false"}
             };
             for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
                 sqlExecutionContext.setQueryEngine(queryEngine);
@@ -16628,12 +16715,21 @@ public class BatchEngineTest extends AbstractCairoTest {
                                 assertExceptionNoLeakCheck(sql, sql.indexOf(frame[1]), frame[2]);
                             }
                         }
-                        // COUNT(*) stores one counter even at the largest legal offset.
-                        final String sql = "SELECT count(*) OVER (" + partition + "ORDER BY ts ROWS 2_147_483_646 PRECEDING) n, "
-                                + "sum(v) OVER (" + partition + "ORDER BY ts ROWS 1 PRECEDING) s FROM fo";
-                        final StringSink actual = new StringSink();
-                        printSql(sql, actual);
-                        TestUtils.assertEquals(sql, "n\ts\n1\t1.0\n2\t3.0\n" + (partition.isEmpty() ? "3\t5.0\n" : "1\t3.0\n"), actual);
+                        for (String call : new String[]{"sum(v)", "count(v)", "count(*)", "first_value(v)"}) {
+                            for (String[] frame : followingFrames) {
+                                final String sql = "SELECT " + call + " OVER (" + partition + "ORDER BY ts " + frame[0] + ") FROM fo";
+                                assertExceptionNoLeakCheck(sql, sql.indexOf(frame[1]), frame[2]);
+                            }
+                        }
+                        for (String[] frame : countFrames) {
+                            final String sql = "SELECT count(*) OVER (" + partition + "ORDER BY ts " + frame[0] + ") n, "
+                                    + "sum(v) OVER (" + partition + "ORDER BY ts ROWS 1 PRECEDING) s FROM fo";
+                            final StringSink actual = new StringSink();
+                            printSql(sql, actual);
+                            final long[] counts = frame[1].equals("true") ? new long[]{1, 2, partition.isEmpty() ? 3 : 1} : new long[3];
+                            TestUtils.assertEquals(sql, "n\ts\n" + counts[0] + "\t1.0\n" + counts[1] + "\t3.0\n" + counts[2]
+                                    + (partition.isEmpty() ? "\t5.0\n" : "\t3.0\n"), actual);
+                        }
                     }
                 } finally {
                     sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
@@ -16982,8 +17078,8 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSegmentFailedMorselReleasesItsPagesInADirectHandoff() throws Exception {
-        // the one driver of an execution without workers hands its batches to the consumer directly, see
+    public void testSegmentFailedMorselReleasesItsPagesOnTheOwnersThread() throws Exception {
+        // the one driver of an execution without workers runs on the owner's thread and hands it one batch at a time, see
         // testSegmentFailedMorselReleasesItsPagesInEachDelivery
         assertMemoryLeak(() -> {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
@@ -20964,7 +21060,7 @@ public class BatchEngineTest extends AbstractCairoTest {
         // holds with it: 30,000 distinct keys would take more than a megabyte of dictionary
         assertMemoryLeak(() -> {
             final String[] casts = {
-                    "('k' || x)::symbol", "x::symbol", "(x::double / 7)::symbol", "x::float::symbol", "x::char::symbol",
+                    "('k' || x)::symbol", "x::symbol", "(x::double / 7)::symbol", "CAST(x AS FLOAT)::symbol", "x::char::symbol",
                     "x::timestamp::symbol", "x::date::symbol", "('v' || x)::varchar::symbol", "(CASE WHEN x % 3 = 0 THEN NULL ELSE 'n' || x END)::symbol",
                     "(x % 2 = 0)::symbol"
             };
@@ -22371,7 +22467,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             execute("insert into wide_cast values ('0x1','0x21','0xff',17,true,-2,3,'7',7,2.25,-3.5,1,100,"
                     + "'12345678-1234-5678-9abc-123456789abc','0x10000000000000005','u4pruydq','128.0.0.1'),"
                     + "(null,null,null,null,false,0,0,null,null,null,null,null,null,null,null,null,null)");
-            assertBatchMatchesLegacy("select b::long256,y::long256,h::long256,c::long256,i::long256,l::long256,f::long256,d::long256,"
+            assertBatchMatchesLegacy("select b::long256,y::long256,h::long256,i::long256,l::long256,f::long256,d::long256,"
                     + "dt::long256,t::long256,s::long256,v::long256,k::long256 from wide_cast");
             assertBatchMatchesLegacy("select w::boolean,w::byte,w::short,w::char,w::int,w::long,w::float4,w::double,w::date,w::timestamp,"
                     + "w::string,w::varchar,ip::int,i::ipv4 from wide_cast");
@@ -22416,17 +22512,20 @@ public class BatchEngineTest extends AbstractCairoTest {
                     final String table = "stored_" + queryEngine.name();
                     execute("create table " + table + " (w long256)");
                     execute("insert into " + table + " " + charCast);
+                    // the digit is the value. Legacy prints the cast of a column as the code of its character, 0x37 for '7'
                     for (String query : new String[]{charCast, "select w from " + table}) {
                         try (RecordCursorFactory factory = select(query); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                             Assert.assertTrue(cursor.hasNext());
                             final Record rec = cursor.getRecord();
-                            Assert.assertEquals(55, rec.getLong256A(0).getLong0());
-                            Assert.assertEquals(55, rec.getLong256B(0).getLong0());
+                            Assert.assertEquals(7, rec.getLong256A(0).getLong0());
+                            Assert.assertEquals(7, rec.getLong256B(0).getLong0());
                             final StringSink text = new StringSink();
                             rec.getLong256(0, text);
-                            TestUtils.assertEquals("0x37", text);
+                            TestUtils.assertEquals(queryEngine == QueryEngine.LEGACY && query.equals(charCast) ? "0x37" : "0x07", text);
                         }
                     }
+                    assertException("insert into " + table + " select (i+58)::char::long256 from wide_cast limit 1", 0,
+                            "inconvertible value: A [CHAR -> LONG]");
                 } finally {
                     sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 }
@@ -23370,6 +23469,55 @@ public class BatchEngineTest extends AbstractCairoTest {
                     "β\n", "negative substring length is not allowed");
             assertSameRandomResult("select length(left(rnd_str(1,4,2),rnd_int(-2,3,2))), "
                     + "right(rnd_varchar(1,4,2),rnd_int(-2,3,2)), rnd_long() from t");
+        });
+    }
+
+    @Test
+    public void testColumnTextSubstringFrom() throws Exception {
+        // substring(s FROM n) reads from the character n, counted from 1, to the end, as PostgreSQL does: all of the
+        // text from a character before the first one, the empty text from one past the last, and NULL for a NULL text or
+        // start. A character of four UTF-8 bytes counts as the two chars it has in a STRING, for a VARCHAR too. The
+        // start is a column, a constant and a bind variable; length() tells NULL, -1, from the empty text
+        assertMemoryLeak(() -> {
+            final String[] texts = {null, "", "a", "abcdef", "раз два", "β中😀z", "😀"};
+            final Integer[] starts = {null, Integer.MIN_VALUE + 1, -3, 0, 1, 2, 3, 6, 7, 8, Integer.MAX_VALUE};
+            execute("CREATE TABLE t (id INT, s STRING, v VARCHAR, n INT)");
+            final StringBuilder rows = new StringBuilder("INSERT INTO t VALUES ");
+            for (int i = 0; i < texts.length * starts.length; i++) {
+                final String text = texts[i / starts.length] == null ? "NULL" : "'" + texts[i / starts.length] + "'";
+                rows.append(i == 0 ? "" : ", ").append('(').append(i).append(", ").append(text).append(", ").append(text).append(", ")
+                        .append(starts[i % starts.length]).append(')');
+            }
+            execute(rows.toString());
+            final String projection = "SELECT id, substring(s FROM %1$s) a, substring(v FROM %1$s) b, length(substring(s FROM %1$s)) c, length(substring(v FROM %1$s)) d FROM t";
+            final StringBuilder expected = new StringBuilder("id\ta\tb\tc\td\n");
+            int matches = 0;
+            for (int i = 0; i < texts.length * starts.length; i++) {
+                final String part = substringFrom(texts[i / starts.length], starts[i % starts.length]);
+                appendSubstrings(expected, i, part);
+                matches += "z".equals(part) || "a".equals(part) ? 1 : 0;
+            }
+            assertBatch(String.format(projection, "n"), expected.toString(), null);
+            for (Integer start : starts) {
+                expected.setLength(0);
+                expected.append("id\ta\tb\tc\td\n");
+                for (int i = 0; i < texts.length; i++) {
+                    appendSubstrings(expected, i * starts.length, substringFrom(texts[i], start));
+                }
+                final String firsts = projection + " WHERE id % " + starts.length + " = 0";
+                assertBatch(firsts.replace("%1$s", start == null ? "NULL::INT" : start.toString()), expected.toString(), null);
+                bindVariableService.clear();
+                bindVariableService.setInt("n", start == null ? Numbers.INT_NULL : start);
+                assertBatch(firsts.replace("%1$s", ":n"), expected.toString(), null);
+            }
+            bindVariableService.clear();
+            // a filter and a group key read the result
+            Assert.assertTrue(matches > 0);
+            for (String column : new String[]{"s", "v"}) {
+                assertBatch("SELECT count() c FROM t WHERE substring(" + column + " FROM n) IN ('a', 'z')", "c\n" + matches + "\n", null);
+                assertBatch("SELECT substring(" + column + " FROM 3) k, count() c FROM t WHERE " + column + " IN ('abcdef', 'a') GROUP BY k ORDER BY k",
+                        "k\tc\n\t" + starts.length + "\ncdef\t" + starts.length + "\n", null);
+            }
         });
     }
 
@@ -24946,7 +25094,7 @@ public class BatchEngineTest extends AbstractCairoTest {
     @Test
     public void testDirectColumnExpressionKernels() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t AS (SELECT (x % 9)::INT i, (x % 7)::INT j, x::LONG l, (x / 3.0)::FLOAT f, x / 3.0 d FROM long_sequence(4103))");
+            execute("CREATE TABLE t AS (SELECT (x % 9)::INT i, (x % 7)::INT j, x::LONG l, CAST(x / 3.0 AS FLOAT) f, x / 3.0 d FROM long_sequence(4103))");
             final int saved = sqlExecutionContext.getJitMode();
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
             try {
@@ -25190,7 +25338,7 @@ public class BatchEngineTest extends AbstractCairoTest {
         engine.execute("""
                 CREATE TABLE jf AS (
                     SELECT (x % 5)::BYTE b, CASE WHEN x % 13 = 0 THEN NULL ELSE (x % 11 - 5)::INT END i, x % 4 l,
-                        (x % 9 - 4) / 2.0 d, CASE WHEN x % 17 = 0 THEN NULL ELSE (x % 7 - 3)::FLOAT END f, x k,
+                        (x % 9 - 4) / 2.0 d, CASE WHEN x % 17 = 0 THEN NULL ELSE CAST(x % 7 - 3 AS FLOAT) END f, x k,
                         (x * 28_800_000L)::TIMESTAMP ts
                     FROM long_sequence(9_000)
                 ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL""", context);
@@ -25198,7 +25346,7 @@ public class BatchEngineTest extends AbstractCairoTest {
         engine.execute("ALTER TABLE jf ADD COLUMN t BYTE", context);
         engine.execute("""
                 INSERT INTO jf (b, i, l, d, f, k, ts, t)
-                SELECT (x % 5)::BYTE, x::INT, x % 4, x / 4.0, (x % 7 - 3)::FLOAT, 9_000 + x,
+                SELECT (x % 5)::BYTE, x::INT, x % 4, x / 4.0, CAST(x % 7 - 3 AS FLOAT), 9_000 + x,
                     '1970-01-04T00:00:01'::TIMESTAMP + x * 1_000_000L, (x % 3)::BYTE
                 FROM long_sequence(100)""", context);
         final StringSink partitions = new StringSink();
@@ -25399,21 +25547,24 @@ public class BatchEngineTest extends AbstractCairoTest {
             final StringSink actual = new StringSink();
             try (SqlExecutionContext serial = TestUtils.createSqlExecutionCtx(engine)) {
                 for (SqlExecutionContext execution : new SqlExecutionContext[]{serial, context}) {
-                    for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    // legacy's functions, which add row by row, take a partial sum of Long.MIN_VALUE for NULL
+                    execution.setQueryEngine(QueryEngine.BATCH);
+                    for (String sql : new String[]{
+                            "SELECT k,sum(v) total FROM agg WHERE s='hit' ORDER BY k",
+                            "SELECT k,sum(CASE WHEN k>0 THEN v ELSE null END) total FROM agg WHERE k>0 ORDER BY k"
+                    }) {
+                        TestUtils.printSql(compiler, execution, sql, actual);
+                        TestUtils.assertEquals(sql, "k\ttotal\n1\t-9223372036854775807\n2\tnull\n3\t7\n4\tnull\n", actual);
+                    }
+                    TestUtils.printSql(compiler, execution, "SELECT sum(v) total FROM agg", actual);
+                    TestUtils.assertEquals("total\n8\n", actual);
+                    TestUtils.printSql(compiler, execution, "SELECT sum(v) total FROM frames", actual);
+                    TestUtils.assertEquals("total\n-9223372036854775807\n", actual);
+                    // the vectorized keyed aggregates of legacy count the values
+                    for (QueryEngine queryEngine : QueryEngine.values()) {
                         execution.setQueryEngine(queryEngine);
-                        for (String sql : new String[]{
-                                "SELECT k,sum(v) total FROM agg WHERE s='hit' ORDER BY k",
-                                "SELECT k,sum(CASE WHEN k>0 THEN v ELSE null END) total FROM agg WHERE k>0 ORDER BY k"
-                        }) {
-                            TestUtils.printSql(compiler, execution, sql, actual);
-                            TestUtils.assertEquals(sql, "k\ttotal\n1\t-9223372036854775807\n2\tnull\n3\t7\n4\tnull\n", actual);
-                        }
                         TestUtils.printSql(compiler, execution, "SELECT k,sum(v) total FROM agg ORDER BY k", actual);
                         TestUtils.assertEquals("k\ttotal\n0\tnull\n1\t-9223372036854775807\n2\tnull\n3\t7\n4\tnull\n", actual);
-                        TestUtils.printSql(compiler, execution, "SELECT sum(v) total FROM agg", actual);
-                        TestUtils.assertEquals("total\n8\n", actual);
-                        TestUtils.printSql(compiler, execution, "SELECT sum(v) total FROM frames", actual);
-                        TestUtils.assertEquals("total\n-9223372036854775807\n", actual);
                         TestUtils.printSql(compiler, execution, "SELECT top_key,sum(v) total FROM frames", actual);
                         TestUtils.assertEquals("top_key\ttotal\nnull\t-9223372036854775807\n", actual);
                     }
@@ -26102,7 +26253,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                 }
                 // LONG keys 2^53 and 2^53+1 tie when the overload reads them as DOUBLE. The first token wins.
                 assertAggregateKernelMatchesLegacy("SELECT arg_max(x, 9007199254740992 + x % 2) FROM votes");
-                assertAggregateKernelMatchesLegacy("SELECT k, corr(i, x::FLOAT), arg_max(x, CASE WHEN i % 8 = 0 THEN NULL ELSE i END) FROM votes ORDER BY k");
+                assertAggregateKernelMatchesLegacy("SELECT k, corr(i, CAST(x AS FLOAT)), arg_max(x, CASE WHEN i % 8 = 0 THEN NULL ELSE i END) FROM votes ORDER BY k");
             } finally {
                 factories.remove("hyg_dense");
                 sqlExecutionContext.setParallelGroupByEnabled(parallel);
@@ -27296,7 +27447,7 @@ public class BatchEngineTest extends AbstractCairoTest {
     private static final String AGGREGATE_ORDERED_TABLE = """
             CREATE TABLE %s AS (SELECT x id, (x %% 7)::INT k, x %% 5_000 h, rnd_symbol('a', 'b', 'c', NULL) s,
             CASE WHEN x %% 11 = 0 THEN NULL ELSE rnd_long() END v,
-            CASE x %% 13 WHEN 0 THEN NULL WHEN 1 THEN 'Infinity'::DOUBLE WHEN 2 THEN -0.0 ELSE rnd_double() * 100 - 50 END d,
+            CASE x %% 13 WHEN 0 THEN NULL WHEN 1 THEN 1.7976931348623157e308 * (x + 1) WHEN 2 THEN -0.0 ELSE rnd_double() * 100 - 50 END d,
             CASE WHEN x %% 9 = 0 THEN NULL ELSE rnd_float() END f, CASE WHEN x %% 6 = 0 THEN NULL ELSE rnd_int() END i,
             x %% 9 = 0 t, rnd_byte() b, rnd_short() e, CASE WHEN x %% 5 = 0 THEN NULL ELSE rnd_char() END a,
             CASE WHEN x %% 8 = 0 THEN NULL ELSE rnd_date('1950-01-01', '2050-01-01', 0) END m, timestamp_sequence(0, 1_000_000) ts,
@@ -27988,7 +28139,7 @@ public class BatchEngineTest extends AbstractCairoTest {
               ELSE rnd_str('a', 'b', 'Bc', 'abcdefghijkl') END st,
             CASE x %% 8 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'ünï' WHEN 3 THEN '𝄞 four bytes' WHEN 4 THEN rpad('long ', 300, 'é')
               ELSE rnd_str('a', 'b', 'Bc', 'abcdefghijkl') END::VARCHAR vc,
-            CASE x %% 6 WHEN 0 THEN NULL WHEN 1 THEN '{}'::DOUBLE[] WHEN 2 THEN ARRAY[1.5, NULL, 'Infinity'::DOUBLE, -0.0] ELSE ARRAY[x * 1.0, x / 3.0] END a1,
+            CASE x %% 6 WHEN 0 THEN NULL WHEN 1 THEN '{}'::DOUBLE[] WHEN 2 THEN ARRAY[1.5, NULL, 1.7976931348623157e308 * (x + 1), -0.0] ELSE ARRAY[x * 1.0, x / 3.0] END a1,
             CASE x %% 5 WHEN 0 THEN NULL WHEN 1 THEN '{}'::DOUBLE[][] ELSE ARRAY[[x * 1.0, 2.0], [x / 7.0, NULL]] END a2,
             CASE x %% 4 WHEN 0 THEN NULL ELSE ARRAY[[[x * 1.0]], [[-1.0 * x]]] END a3,
             CASE WHEN x %% 13 = 0 THEN NULL ELSE (x %% 11) / 2.0 END d, CASE WHEN x %% 10 = 0 THEN NULL ELSE (x %% 17)::INT END i,
@@ -28750,7 +28901,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                 + "CASE x % 8 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'ünï' WHEN 3 THEN '𝄞x' ELSE 'v' || (x % 300) END st, "
                 + "CASE x % 8 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'ünï' WHEN 3 THEN '𝄞x' WHEN 4 THEN 'a varchar past the inline part ' || (x % 50) "
                 + "ELSE 'v' || (x % 300) END::VARCHAR vc, "
-                + "CASE x % 9 WHEN 0 THEN NULL WHEN 1 THEN -0.0 WHEN 2 THEN 'Infinity'::DOUBLE WHEN 3 THEN 0.0 ELSE rnd_int(0, 20, 0) / 4.0 END d, "
+                + "CASE x % 9 WHEN 0 THEN NULL WHEN 1 THEN -0.0 WHEN 2 THEN 1.7976931348623157e308 * (x + 1) WHEN 3 THEN 0.0 ELSE rnd_int(0, 20, 0) / 4.0 END d, "
                 + "x % 3 = 0 OR x % 5 = 0 t, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(" + rows + ")) TIMESTAMP(ts) PARTITION BY " + partitionBy;
     }
 
@@ -28959,7 +29110,7 @@ public class BatchEngineTest extends AbstractCairoTest {
      */
     private static String aggregateSeqTable(String name, int rows, String partitionBy) {
         return "CREATE TABLE " + name + " AS (SELECT x id, (x % 7)::INT k, x % 3_000 h, "
-                + "CASE x % 11 WHEN 0 THEN NULL WHEN 1 THEN 'Infinity'::DOUBLE WHEN 2 THEN '-Infinity'::DOUBLE WHEN 3 THEN -0.0 WHEN 4 THEN 0.0 "
+                + "CASE x % 11 WHEN 0 THEN NULL WHEN 1 THEN 1.7976931348623157e308 * (x + 1) WHEN 2 THEN -1.7976931348623157e308 * (x + 1) WHEN 3 THEN -0.0 WHEN 4 THEN 0.0 "
                 + "ELSE rnd_int(-50, 500, 0) / 4.0 END d, "
                 + "CASE x % 13 WHEN 0 THEN NULL WHEN 1 THEN 9_223_372_036_854_775_807 WHEN 2 THEN -9_223_372_036_854_775_807 ELSE rnd_long(0, 2_000, 0) END l, "
                 + "CASE x % 9 WHEN 0 THEN NULL ELSE rnd_long(1, 100_000, 0) END p, "
@@ -28967,7 +29118,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                 + "CASE x % 8 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'ünï' WHEN 3 THEN '𝄞x' ELSE 'v' || (x % 300) END st, "
                 + "CASE x % 8 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'ünï' WHEN 3 THEN '𝄞x' WHEN 4 THEN 'a varchar past the inline part ' || (x % 50) "
                 + "ELSE 'v' || (x % 300) END::VARCHAR vc, "
-                + "CASE x % 6 WHEN 0 THEN NULL WHEN 1 THEN ARRAY[1.5, NULL, 3.0] WHEN 2 THEN ARRAY[x * 1.0] WHEN 3 THEN ARRAY[-0.0, 'Infinity'::DOUBLE] "
+                + "CASE x % 6 WHEN 0 THEN NULL WHEN 1 THEN ARRAY[1.5, NULL, 3.0] WHEN 2 THEN ARRAY[x * 1.0] WHEN 3 THEN ARRAY[-0.0, 1.7976931348623157e308 * (x + 1)] "
                 + "WHEN 4 THEN '{}'::DOUBLE[] ELSE ARRAY[x / 2.0, x / 3.0, x / 5.0, 1e300] END arr, "
                 + "CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN ARRAY[[1.0, 2.0], [3.0, 4.0]] WHEN 2 THEN ARRAY[[x * 1.0], [2.0], [3.0]] "
                 + "WHEN 3 THEN ARRAY[[x / 3.0, NULL, 1e308]] ELSE ARRAY[[x * 1e307, -1.0]] END arr2, "
@@ -29545,7 +29696,7 @@ public class BatchEngineTest extends AbstractCairoTest {
      */
     private static String aggregateHdrTable(String name, int rows, String partitionBy) {
         return "CREATE TABLE " + name + " AS (SELECT x id, (x % 7)::INT k, x % 500 h, "
-                + "CASE x % 13 WHEN 0 THEN NULL WHEN 1 THEN 'Infinity'::DOUBLE WHEN 2 THEN '-Infinity'::DOUBLE WHEN 3 THEN 0.0 WHEN 4 THEN -0.0 "
+                + "CASE x % 13 WHEN 0 THEN NULL WHEN 1 THEN 1.7976931348623157e308 * (x + 1) WHEN 2 THEN -1.7976931348623157e308 * (x + 1) WHEN 3 THEN 0.0 WHEN 4 THEN -0.0 "
                 + "ELSE power(10, rnd_double() * 4 - 1) END d, "
                 + "CASE x % 11 WHEN 0 THEN NULL WHEN 1 THEN 0 WHEN 2 THEN 1_000_000_000 ELSE rnd_long(1, 10_000_000, 0) END l, "
                 + "CASE x % 9 WHEN 0 THEN NULL ELSE rnd_long(1, 100_000, 0) END p, "
@@ -29812,24 +29963,42 @@ public class BatchEngineTest extends AbstractCairoTest {
 
     @Test
     public void testAggregateWideParallelModesMatchLegacy() throws Exception {
-        // the counts, min() and max() of DECIMAL and sum() of LONG256 merge partial states per driver, by hash shard
-        // past the sharding threshold. Each keyed DECIMAL sum and average receives its rows in order in one partition
+        // the counts, min() and max() of DECIMAL, sum() of LONG256, the averages of DECIMAL of at most 128 bits and the
+        // sums and averages of DECIMAL32 to DECIMAL128 and of products of at most 57 digits, also where a projection
+        // below the aggregate computes them into a DECIMAL256 column or a cast to a DECIMAL256 of any precision keeps
+        // their digits, merge partial states per driver, by hash shard past the sharding threshold: each adds up its
+        // exact sum in any order. Each keyed sum of DECIMAL8 or DECIMAL16, which restarts at NULL, and sum and average
+        // of DECIMAL256 values of more than 57 digits, also cast, which can fail past 256 bits, receives its rows in
+        // order in one partition
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 100);
         runParallel(4, (engine, compiler, context) -> {
             engine.execute(aggregateWideTable("aw", 40_000), context);
             final String exact = "count(d8) c8, count(d128) c128, count(d256) c256, count(l256) cl, count(u) cu, count(sym) cy, count(s) cs, "
-                    + "count(v) cv, min(d16) i16, max(d64) x64, min(d128) i128, max(d256) x256, sum(l256) sl";
+                    + "count(v) cv, min(d16) i16, max(d64) x64, min(d128) i128, max(d256) x256, sum(l256) sl, sum(d32) s32, sum(d64) s64, "
+                    + "sum(d128) s128, sum(d64 * d64) sp, sum(d64 * d64 * d64) sq, avg(d8) a8, avg(d16) a16, avg(d64) a64, avg(d128) a128, "
+                    + "avg(d32, 4) r32, avg(d64 * d32) ap, sum(d128::DECIMAL(57, 5)) s57, sum(d128::DECIMAL(76, 5)) s76";
             for (String sql : new String[]{
                     "SELECT " + exact + " FROM aw",
                     "SELECT k, " + exact + " FROM aw ORDER BY k",
                     "SELECT h, " + exact + " FROM aw ORDER BY h",
-                    "SELECT sym, " + exact + " FROM aw WHERE id % 3 = 0 ORDER BY sym"
+                    "SELECT sym, " + exact + " FROM aw WHERE id % 3 = 0 ORDER BY sym",
+                    "SELECT k, sum(p) sp, avg(q) aq, count() c FROM (SELECT k, d64 * d64 p, d64 * d32 q FROM aw) ORDER BY k",
+                    "SELECT sum(p) sp, avg(p) ap FROM (SELECT d64 * d64 * d64 p FROM aw)",
+                    "SELECT k, sum(r) sr FROM (SELECT k, p + p r FROM (SELECT k, d64 * d64 p FROM aw WHERE id % 3 = 0)) ORDER BY k",
+                    "SELECT k, sum(CASE sym WHEN 'a' THEN p ELSE 0 END) se, sum(CASE sym WHEN 'a' THEN p WHEN 'b' THEN -p END) sn, "
+                            + "sum(abs(p)) sa FROM (SELECT k, sym, d64 * d64 p FROM aw) ORDER BY k"
             }) {
                 assertParallelMatchesLegacy(compiler, context, sql);
-                TestUtils.assertNotContains(sql, explainBatch(compiler, context, sql), "runs on one driver");
+                final String plan = explainBatch(compiler, context, sql);
+                TestUtils.assertNotContains(sql, plan, "runs on one driver");
+                TestUtils.assertContains(sql, plan, "Partial Group By");
             }
-            for (String sql : new String[]{"SELECT k, sum(d64), count(v) FROM aw ORDER BY k", "SELECT k, avg(d256), min(d8) FROM aw ORDER BY k",
-                    "SELECT k, avg(d32, 4) FROM aw ORDER BY k"}) {
+            for (String sql : new String[]{"SELECT k, sum(d16), count(v) FROM aw ORDER BY k", "SELECT k, avg(d256), min(d8) FROM aw ORDER BY k",
+                    "SELECT k, sum(d8) FROM aw ORDER BY k", "SELECT k, sum(d128 * d32 * d64) FROM aw ORDER BY k",
+                    "SELECT k, sum((d128 * d32 * d64)::DECIMAL(76, 12)) FROM aw ORDER BY k",
+                    "SELECT k, sum(p) FROM (SELECT k, d128 * d32 * d64 p FROM aw) ORDER BY k",
+                    "SELECT k, avg(p) FROM (SELECT k, d128 * d32 * d64 p FROM aw) ORDER BY k",
+                    "SELECT k, sum(CASE sym WHEN 'a' THEN d128 * d32 * d64 ELSE 0 END) FROM aw ORDER BY k"}) {
                 assertParallelMatchesLegacy(compiler, context, sql);
                 TestUtils.assertContains(sql, explainBatch(compiler, context, sql), "Partitioned Group By");
             }
@@ -31235,8 +31404,8 @@ public class BatchEngineTest extends AbstractCairoTest {
 
     @Test
     public void testAggregateParPlansFollowTheMergeRules() throws Exception {
-        // every merge rule plans as BatchAggregateCompiler.MergeRule states: exact merges keep partial states, merges by
-        // token too, compared by the scan's row ids; merges in each group's order partition the groups of a UNION ALL or
+        // every merge rule plans as BatchAggregateCompiler.MergeRule states: exact merges keep partial states, a sum of
+        // a DECIMAL64 among them, merges by token too, compared by the scan's row ids; merges in each group's order partition the groups of a UNION ALL or
         // a join or the output of a scan, or, without keys, keep a state per morsel for the floating-point sums
         // and moments (D1); the families that need all the rows in input order, or keep a state no merge reaches, run on
         // one driver, as does a computed SYMBOL key
@@ -31261,7 +31430,8 @@ public class BatchEngineTest extends AbstractCairoTest {
                     {"SELECT count() c, min(d) mi, sum(v) sv FROM ar", partial},
                     {"SELECT sum(d) s, avg(d) a, count() c FROM ar", morsels},
                     {"SELECT ksum(d) ks, nsum(d) ns, var_samp(d) vs FROM ar", morsels},
-                    {"SELECT sum(dec) sd, count() c FROM ar", "Group By"},
+                    {"SELECT sum(dec) sd, count() c FROM ar", partial},
+                    {"SELECT sum(dec::DECIMAL(4, 2)) sd, count() c FROM ar", "Group By"},
                     {"SELECT corr(d, v) co, geomean(w) g FROM ar", "Group By"},
                     {"SELECT ar.k, first(ar2.u) f, last(ar2.u) l, sum(ar.d) s FROM ar JOIN ar2 ON ar.k = ar2.k", partitioned}
             };
@@ -32115,9 +32285,9 @@ public class BatchEngineTest extends AbstractCairoTest {
      */
     private static String aggregateStatsTableQuery(int rows) {
         return "SELECT x id, (x % 7)::INT k, x % 5_000 h, rnd_symbol('a', 'b', 'c', NULL) s, "
-                + "CASE x % 17 WHEN 0 THEN NULL WHEN 1 THEN 'Infinity'::DOUBLE WHEN 2 THEN '-Infinity'::DOUBLE WHEN 3 THEN -0.0 WHEN 4 THEN 4.9e-324 "
+                + "CASE x % 17 WHEN 0 THEN NULL WHEN 1 THEN 1.7976931348623157e308 * (x + 1) WHEN 2 THEN -1.7976931348623157e308 * (x + 1) WHEN 3 THEN -0.0 WHEN 4 THEN 4.9e-324 "
                 + "WHEN 5 THEN 1e17 ELSE rnd_double() * 100 - 50 END y, "
-                + "CASE x % 13 WHEN 0 THEN NULL WHEN 1 THEN 1.7976931348623157e308 WHEN 2 THEN 0.0 WHEN 3 THEN '-Infinity'::DOUBLE "
+                + "CASE x % 13 WHEN 0 THEN NULL WHEN 1 THEN 1.7976931348623157e308 WHEN 2 THEN 0.0 WHEN 3 THEN -1.7976931348623157e308 * (x + 1) "
                 + "ELSE rnd_double() * 10 END z, "
                 + "CASE WHEN x % 11 = 0 THEN NULL WHEN x % 11 = 1 THEN 0.0 WHEN x % 77 = 3 THEN -1.0 ELSE rnd_double() * 5 END w, "
                 + "CASE WHEN x % 23 = 0 THEN NULL ELSE rnd_double() * 180 - 90 END lat, rnd_double() * 360 - 180 lon, "
@@ -32913,16 +33083,18 @@ public class BatchEngineTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE l AS (SELECT x id, x::int k, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY HOUR");
             execute("CREATE TABLE r AS (SELECT x id, x::int k, rnd_varchar(100, 200, 0) s, timestamp_sequence('2023-12-31', 1_000_000) ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY HOUR");
-            // each limit is below what legacy needs for the join, so legacy fails there as well
+            // legacy's fast ASOF join searches the slave's frames and holds no memory that the limit counts; the limits of
+            // the other joins are below what legacy needs for them, so legacy fails there as well
             for (String[] shape : new String[][]{
-                    {"SELECT l.id, r.s FROM l ASOF JOIN r ON (k)", "2048"},
-                    {"SELECT l.id, r.s FROM l HORIZON JOIN r ON (k) LIST (-1s, 1s) AS h", "524288"},
-                    {"SELECT l.id, r.s FROM l SPLICE JOIN r ON (k)", "524288"}
+                    {"SELECT l.id, r.s FROM l ASOF JOIN r ON (k)", "2048", "false"},
+                    {"SELECT l.id, r.s FROM l HORIZON JOIN r ON (k) LIST (-1s, 1s) AS h", "524288", "true"},
+                    {"SELECT l.id, r.s FROM l SPLICE JOIN r ON (k)", "524288", "true"}
             }) {
                 final String sql = shape[0];
                 final long limit = Long.parseLong(shape[1]);
                 try (RecordCursorFactory legacy = select(sql)) {
-                    Assert.assertNull(sql, memoryFloorRows(legacy, sqlExecutionContext, limit, new StringSink()));
+                    final ExchangeEvidence rows = memoryFloorRows(legacy, sqlExecutionContext, limit, new StringSink());
+                    Assert.assertEquals(sql, Boolean.parseBoolean(shape[2]), rows == null);
                 }
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = select(sql)) {
@@ -38181,6 +38353,26 @@ public class BatchEngineTest extends AbstractCairoTest {
                       0 - columns: [m.id, h.offset, s.v]
                       1 - offsets: [-1s, 0s, 1s]
                           condition: m.k = s.k
+                    """);
+            // the lookups filter the rows of the slave they match, whose scan shows the sub-query the filter reads
+            assertExplain("SELECT m.id, s.v FROM m HORIZON JOIN (s WHERE v > (SELECT min(id) FROM m)) s ON (k) LIST (0s) AS h", """
+                    -----------------------------------------------
+                    | Id | Operation            | Table | Workers |
+                    -----------------------------------------------
+                    |  0 | Projection           |       |       1 |
+                    |* 1 | └─Horizon Join       |       |       1 |
+                    |  2 |   ├─Table Scan       | m     |       1 |
+                    |* 3 |   └─Table Scan       | s     |       1 |
+                    |  4 |     └─Subquery #1    |       |       1 |
+                    |  5 |       └─Group By     |       |       1 |
+                    |  6 |         └─Table Scan | m     |       1 |
+                    -----------------------------------------------
+
+                      0 - columns: [m.id, s.v]
+                      1 - offsets: [0s]
+                          condition: m.k = s.k
+                      3 - match filter: v > (subquery #1)
+                      5 - values: [min(id)]
                     """);
         });
     }
@@ -44925,6 +45117,100 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParallelJoinProbesAggregateTheirProjectedRows() throws Exception {
+        // the drivers of a join project the joined rows ahead of the partial aggregates: a keyed aggregate whose sort
+        // reads no layout of its groups, and a global one over projections that compute nothing that can fail; the
+        // products of DECIMAL(15, 2) values take a DECIMAL256 column of at most 31 digits, whose sums add up the same in
+        // any order
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE li AS (SELECT (x % 700)::INT pk, rnd_decimal(15, 2, 5) price, rnd_decimal(3, 2, 5)::DECIMAL(15, 2) disc, "
+                    + "x * 1_000_000_000L sd, '1000000000000000000000000000000000000000'::DECIMAL(40, 0) w FROM long_sequence(6_000))", context);
+            engine.execute("CREATE TABLE pa AS (SELECT x::INT pk, CASE x % 3 WHEN 0 THEN 'PROMO BRUSHED' WHEN 1 THEN 'STANDARD' END::VARCHAR type "
+                    + "FROM long_sequence(500))", context);
+            final String join = " FROM li l JOIN pa p ON l.pk = p.pk";
+            for (String sql : new String[]{
+                    "SELECT t, y, sum(v) revenue, count() c FROM (SELECT p.type t, l.sd % 3 y, l.price * (1 - l.disc) v" + join + ") ORDER BY t, y",
+                    "SELECT sum(v) revenue, sum(-v) loss, sum(d) promo, sum(e) standard, count() c FROM (SELECT l.price * (1 - l.disc) v, "
+                            + "CASE WHEN p.type LIKE 'PROMO%' THEN l.price * (1 - l.disc) ELSE 0 END d, "
+                            + "CASE p.type WHEN 'STANDARD' THEN l.price * l.disc ELSE 0 END e" + join + ")",
+                    "SELECT t, avg(v) a, max(v) m FROM (SELECT p.type t, l.price + l.disc v" + join + ") ORDER BY t",
+                    "SELECT t, max(v) m, count(v) c FROM (SELECT p.type t, l.w * l.w v" + join + ") ORDER BY t"
+            }) {
+                final String plan = explainBatch(compiler, context, sql);
+                final List<String> lines = plan.lines().toList();
+                int partial = -1;
+                for (int i = 0; i < lines.size(); i++) {
+                    if (lines.get(i).contains("└─Partial Group By")) {
+                        partial = i;
+                    }
+                }
+                Assert.assertTrue(plan, partial > 0 && lines.get(partial).endsWith("4 |") && lines.get(partial + 1).contains("└─Projection")
+                        && lines.get(partial + 1).endsWith("4 |"));
+                TestUtils.assertContains(sql, plan, "merges partial aggregates");
+                TestUtils.assertNotContains(sql, plan, "Gather");
+                if (sql.contains("l.w")) {
+                    // the keyed aggregate raises the first failure to arrive, as legacy's parallel GROUP BY does: every
+                    // row's product overflows alike
+                    final String failure = failureOf(compiler, context, sql, QueryEngine.LEGACY);
+                    Assert.assertNotNull(failure);
+                    Assert.assertEquals(sql, failure, failureOf(compiler, context, sql, QueryEngine.BATCH));
+                } else {
+                    assertParallelMatchesLegacy(compiler, context, sql);
+                }
+            }
+            // a global aggregate over a projection that can fail raises the failure of a serial execution, so the drivers
+            // deliver the projected rows in order; a result that reads the order of the groups' first rows keeps them in
+            // partitions
+            final String failing = "SELECT max(v) m, count() c FROM (SELECT l.w * l.w v" + join + ")";
+            final String layout = "SELECT t, sum(v) s FROM (SELECT p.type t, l.price * (1 - l.disc) v" + join + ")";
+            String plan = explainBatch(compiler, context, failing);
+            TestUtils.assertNotContains(failing, plan, "merges partial aggregates");
+            TestUtils.assertContains(failing, plan, "raises errors in serial order");
+            final String failure = failureOf(compiler, context, failing, QueryEngine.LEGACY);
+            Assert.assertNotNull(failure);
+            Assert.assertEquals(failing, failure, failureOf(compiler, context, failing, QueryEngine.BATCH));
+            plan = explainBatch(compiler, context, layout);
+            Assert.assertEquals(layout, 1, countPlanLines(plan, "Partitioned Group By", 4));
+            TestUtils.assertNotContains(layout, plan, "merges partial aggregates");
+            assertParallelMatchesLegacy(compiler, context, layout);
+        });
+    }
+
+    @Test
+    public void testParallelJoinProbesMergePartialAggregatesOfInfallibleArguments() throws Exception {
+        // the probe drivers of a join keep partial states of a global aggregate whose arguments no row can fail, a
+        // column, LONG arithmetic, decimal arithmetic and a CASE of decimals with room for their digits, and a LIKE
+        // of a VARCHAR column, as a merge reorders no error. An argument that can fail, a decimal quotient or a
+        // product past 76 digits, or a sum whose value depends on the rows' order, of a DOUBLE, reaches one driver in
+        // probe order
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE l AS (SELECT (x % 500)::INT pk, rnd_decimal(15, 2, 5) price, rnd_decimal(3, 2, 5)::DECIMAL(15, 2) disc, "
+                    + "x q, rnd_decimal(20, 0, 5)::DECIMAL(40, 0) w, rnd_double() f FROM long_sequence(20_000))", context);
+            engine.execute("CREATE TABLE p AS (SELECT x::INT pk, CASE x % 3 WHEN 0 THEN 'PROMO BRUSHED' WHEN 1 THEN 'STANDARD' END::VARCHAR type "
+                    + "FROM long_sequence(400))", context);
+            final String join = " FROM l JOIN p ON l.pk = p.pk";
+            final String[] partial = {
+                    "SELECT sum(l.price * (1 - l.disc)) revenue, sum(CASE WHEN p.type LIKE 'PROMO%' THEN l.price * (1 - l.disc) ELSE 0 END) promo, count()" + join,
+                    "SELECT sum(l.q * p.pk), min(l.price), max(p.type), count(p.type)" + join,
+                    "SELECT avg(l.price + l.disc), sum(coalesce(l.price, l.disc))" + join
+            };
+            for (String sql : partial) {
+                assertParallelMatchesLegacy(compiler, context, sql);
+                final String plan = explainBatch(compiler, context, sql);
+                TestUtils.assertContains(sql, plan, "merges partial aggregates");
+                TestUtils.assertNotContains(sql, plan, "restores probe order");
+            }
+            for (String sql : new String[]{"SELECT sum(l.price / (l.disc + 1))" + join, "SELECT sum(l.w * l.w)" + join, "SELECT sum(l.f * p.pk)" + join}) {
+                assertParallelMatchesLegacy(compiler, context, sql);
+                final String plan = explainBatch(compiler, context, sql);
+                Assert.assertEquals(sql, 1, countPlanLines(plan, "Ordered Gather", 4));
+                TestUtils.assertContains(sql, plan, "restores scan order for Group By");
+                TestUtils.assertNotContains(sql, plan, "merges partial aggregates");
+            }
+        });
+    }
+
+    @Test
     public void testParallelHashJoinsFeedGroupedSum() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 128);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_ROWS_PER_PARTITION, 64);
@@ -45669,7 +45955,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                     + "(7), (8), (1), (0)", context);
             engine.execute("""
                     CREATE TABLE r AS (
-                        SELECT (x * 2)::INT id, x % 2 = 0 bo, (x % 100)::BYTE bt, x::SHORT sh, rnd_char() ch, x * 3 lg, (x / 4.0)::FLOAT f,
+                        SELECT (x * 2)::INT id, x % 2 = 0 bo, (x % 100)::BYTE bt, x::SHORT sh, rnd_char() ch, x * 3 lg, CAST(x / 4.0 AS FLOAT) f,
                             x / 8.0 d, (x * 86_400_000)::DATE dt, ('s' || (x % 5))::SYMBOL sym, ('str' || x)::STRING str,
                             ('载荷' || x)::VARCHAR vc, rnd_bin(1, 8, 0) bin, rnd_uuid4() u, rnd_long256() l256, rnd_ipv4() ip,
                             rnd_geohash(5) g1, rnd_geohash(20) g4, rnd_geohash(40) g8, (x * 1.5)::DECIMAL(18, 3) dc,
@@ -46435,10 +46721,12 @@ public class BatchEngineTest extends AbstractCairoTest {
                         "SELECT min(u) m FROM g",
                         "SELECT t, min(s), max(v) FROM g ORDER BY t",
                         "SELECT k, min(s), max(v) FROM g ORDER BY k",
-                        "SELECT a.id, min(g.s), max(g.v) FROM g JOIN a ON g.k = a.id JOIN b ON g.t = b.id ORDER BY a.id"
+                        "SELECT a.id, min(g.s), max(g.v) FROM g JOIN a ON g.k = a.id JOIN b ON g.t = b.id ORDER BY a.id",
+                        // the result reads the groups in the order of their first rows, which the partitions keep
+                        "SELECT a.id, min(g.s), max(g.v) FROM g JOIN a ON g.k = a.id JOIN b ON g.t = b.id"
                 }) {
                     TestUtils.printSql(compiler, context, "EXPLAIN " + sql, actual);
-                    TestUtils.assertContains(actual, sql.contains("JOIN") ? "Partitioned Group By" : "Partial Group By");
+                    TestUtils.assertContains(actual, sql.contains("JOIN") && !sql.contains("ORDER BY") ? "Partitioned Group By" : "Partial Group By");
                     TestUtils.printSql(compiler, serial, sql, expected);
                     try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
                          RecordCursor cursor = factory.getCursor(context)) {
@@ -47020,7 +47308,7 @@ public class BatchEngineTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("""
                     CREATE TABLE t AS (
-                        SELECT x::INT i, x::INT j, (x % 5)::VARCHAR v, ('s' || (x % 3))::SYMBOL s, (x / 4.0)::FLOAT f,
+                        SELECT x::INT i, x::INT j, (x % 5)::VARCHAR v, ('s' || (x % 3))::SYMBOL s, CAST(x / 4.0 AS FLOAT) f,
                             timestamp_sequence('2024-01-01', 7_200_000_000) ts
                         FROM long_sequence(24)
                     ) TIMESTAMP(ts) PARTITION BY DAY""");
@@ -48078,6 +48366,732 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReadParquetDrivesTheProbesOfItsJoins() throws Exception {
+        // the drivers of a read_parquet() scan run the filters and projections over it and probe with their rows the join
+        // that the scan leads, as the drivers of a table scan do, so that no gather stands between the scan and the join.
+        // The drivers that probe a SEMI, an ANTI or a LEFT join compute the partial aggregate over it too; those that scan
+        // the right input of a nested loop RIGHT join hand their rows to the aggregate through a gather above the join. The
+        // SEMI and ANTI joins compare with legacy's rows of a join to the distinct keys
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE li AS (SELECT (x % 700)::INT pk, (x % 300)::INT ok, rnd_decimal(15, 2, 5) price, (x % 5)::INT flag "
+                    + "FROM long_sequence(6_000))", context);
+            engine.execute("CREATE TABLE pa AS (SELECT x::INT pk FROM long_sequence(500))", context);
+            engine.execute("CREATE TABLE od AS (SELECT x::INT ok, (x % 4)::INT prio FROM long_sequence(300))", context);
+            writeParquet(engine, "li", "li.parquet", 256);
+            writeParquet(engine, "pa", "pa.parquet", 64);
+            writeParquet(engine, "od", "od.parquet", 64);
+            final String[][] fused = {
+                    {
+                            "SELECT o.prio, count() c FROM read_parquet('od.parquet') o WHERE o.ok > 10"
+                                    + " AND EXISTS (SELECT * FROM read_parquet('li.parquet') l WHERE l.ok = o.ok AND l.flag > 1) ORDER BY 1",
+                            "SELECT o.prio, count() c FROM od o JOIN (SELECT DISTINCT ok FROM li WHERE flag > 1) l ON l.ok = o.ok WHERE o.ok > 10 ORDER BY 1"
+                    },
+                    {
+                            "SELECT o.prio, count() c FROM read_parquet('od.parquet') o WHERE o.ok > 10"
+                                    + " AND NOT EXISTS (SELECT * FROM read_parquet('li.parquet') l WHERE l.ok = o.ok AND l.flag > 3 AND l.pk < 100) ORDER BY 1",
+                            "SELECT o.prio, count() c FROM od o LEFT JOIN (SELECT DISTINCT ok FROM li WHERE flag > 3 AND pk < 100) l ON l.ok = o.ok"
+                                    + " WHERE o.ok > 10 AND l.ok IS NULL ORDER BY 1"
+                    },
+                    {
+                            "SELECT sum(l.v) v, count(p.pk) m, count() c FROM (SELECT pk, price * 2 v FROM read_parquet('li.parquet') WHERE flag > 0) l"
+                                    + " LEFT JOIN read_parquet('pa.parquet') p ON l.pk = p.pk",
+                            null
+                    },
+                    {
+                            "SELECT o.p2, count() c FROM (SELECT ok, prio + 1 p2 FROM od) o WHERE EXISTS (SELECT * FROM li WHERE li.ok = o.ok AND li.flag = 0) ORDER BY 1",
+                            "SELECT o.p2, count() c FROM (SELECT ok, prio + 1 p2 FROM od) o JOIN (SELECT DISTINCT ok FROM li WHERE flag = 0) l ON l.ok = o.ok ORDER BY 1"
+                    }
+            };
+            for (String[] query : fused) {
+                final String sql = query[0];
+                if (query[1] != null) {
+                    assertParallelMatchesLegacyOf(compiler, context, sql, query[1]);
+                } else {
+                    assertParallelMatchesLegacy(compiler, context, sql);
+                }
+                final String plan = explainBatch(compiler, context, sql);
+                Assert.assertEquals(sql, 1, countPlanLines(plan, "Partial Group By", 4));
+                TestUtils.assertContains(sql, plan, "merges partial aggregates");
+                TestUtils.assertNotContains(sql, plan, "Gather");
+            }
+            // the filter of the outer input runs in the drivers of its scan, which probe the build of the sub-query's keys
+            final String semi = fused[0][0];
+            TestUtils.assertEquals(semi, """
+                    QUERY PLAN
+                    -------------------------------------------------------------
+                    | Id | Operation                   | Table        | Workers |
+                    -------------------------------------------------------------
+                    |  0 | Sort                        |              |       1 |
+                    |  1 | └─Group By                  |              |       4 |
+                    |  2 |   └─Partial Group By        |              |       4 |
+                    |* 3 |     └─Hash Semi Join        |              |       4 |
+                    |* 4 |       ├─Filter              |              |       4 |
+                    |  5 |       │ └─Function Scan     | read_parquet |       4 |
+                    |  6 |       └─Hash Build          |              |       4 |
+                    |  7 |         └─Projection        |              |       4 |
+                    |* 8 |           └─Filter          |              |       4 |
+                    |  9 |             └─Function Scan | read_parquet |       4 |
+                    -------------------------------------------------------------
+
+                      0 - keys: [prio]
+                      1 - keys: [o.prio]
+                          values: [count() AS c]
+                      3 - condition: o.ok = _xQdbA0.__qdb_outer_ref__0_ok
+                      4 - filter: o.ok > 10
+                      5 - path: 'od.parquet'
+                      7 - columns: [ok AS __qdb_outer_ref__0_ok]
+                      8 - filter: flag > 1
+                      9 - path: 'li.parquet'
+
+                    Note
+                      - operation 1 merges partial aggregates
+                      - operation 6 keeps the keys of its rows
+                    """, explainBatch(compiler, context, semi));
+            // the scan that drives the probes skips the row groups whose statistics prove the filter over it keeps none of
+            // their rows, 1 to 192 of the 64-row groups of od.parquet, and the build's scan skips none
+            final String pruned = "SELECT count() c FROM read_parquet('od.parquet') o WHERE o.ok > 200"
+                    + " AND EXISTS (SELECT * FROM read_parquet('li.parquet') l WHERE l.ok = o.ok AND l.flag > 1)";
+            assertParallelMatchesLegacyOf(compiler, context, pruned,
+                    "SELECT count() c FROM od o JOIN (SELECT DISTINCT ok FROM li WHERE flag > 1) l ON l.ok = o.ok WHERE o.ok > 200");
+            TestUtils.assertNotContains(pruned, explainBatch(compiler, context, pruned), "Gather");
+            context.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = compiler.compile(pruned, context).getRecordCursorFactory()) {
+                ParquetRowGroupFilter.resetRowGroupsSkipped();
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    Assert.assertTrue(cursor.hasNext());
+                }
+                Assert.assertEquals(3, ParquetRowGroupFilter.getRowGroupsSkipped());
+            } finally {
+                context.setQueryEngine(QueryEngine.LEGACY);
+            }
+            // the drivers of the right input's scan run its filter and join each of its rows to the copy of the left input
+            final String right = "SELECT count() c, sum(o.prio) s, count(p.pk) m FROM read_parquet('pa.parquet') p"
+                    + " RIGHT JOIN (SELECT ok, prio FROM read_parquet('od.parquet') WHERE prio > 0) o ON p.pk < o.ok % 7";
+            assertParallelMatchesLegacy(compiler, context, right);
+            final String rightPlan = explainBatch(compiler, context, right);
+            Assert.assertEquals(rightPlan, 1, countPlanLines(rightPlan, "Nested Loop Right Join", 4));
+            TestUtils.assertContains(rightPlan, """
+                    |* 5 |     └─Filter               |              |       4 |
+                    |  6 |       └─Function Scan      | read_parquet |       4 |
+                    """);
+            // the projection over the scan fails for rows of two row groups, and the drivers fail the query with the error
+            // of the first row that fails, as a serial execution does
+            final String failing = "SELECT max(o.d) d, count() c FROM (SELECT ok, (CASE WHEN ok = 290 THEN 200_000 WHEN ok = 20 THEN 100_000 ELSE ok END)"
+                    + "::DECIMAL(4, 0) d FROM read_parquet('od.parquet')) o LEFT JOIN read_parquet('li.parquet') l ON l.ok = o.ok";
+            Assert.assertEquals("inconvertible value: 100000 [INT -> DECIMAL(4,0)]", failureOf(compiler, context, failing, QueryEngine.LEGACY));
+            Assert.assertEquals("inconvertible value: 100000 [INT -> DECIMAL(4,0)]", failureOf(compiler, context, failing, QueryEngine.BATCH));
+            final String failingPlan = explainBatch(compiler, context, failing);
+            TestUtils.assertContains(failingPlan, """
+                    |  1 | └─Partial Group By    |              |       4 |
+                    |* 2 |   └─Hash Left Join    |              |       4 |
+                    |  3 |     ├─Projection      |              |       4 |
+                    |  4 |     │ └─Function Scan | read_parquet |       4 |
+                    """);
+            TestUtils.assertNotContains(failingPlan, "Gather");
+        });
+    }
+
+    @Test
+    public void testRowsKeepTheOrderOfOneInputThatTheirConsumerReads() throws Exception {
+        // the rows of a join, or of a UNION, of a table and a GROUP BY, whose groups have no order, keep the order of the
+        // table, which a result that depends on the order of the rows reads: the first and last values of a group, the
+        // number of a row, the first rows of a LIMIT, the buckets of a SAMPLE BY, a sort, which places the rows of equal
+        // keys in it, and the result itself. The rows that match one group keep the table's order where the groups have none
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE ro AS (SELECT x id, ((x * 104_729) % 600)::INT k, (x * 31) % 1_000 v, timestamp_sequence(0, 1_000_000) ts"
+                    + " FROM long_sequence(6_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            engine.execute("CREATE TABLE rg AS (SELECT ((x * 7_919) % 500)::INT k, x % 11 g FROM long_sequence(20_000))", context);
+            writeParquet(engine, "ro", "ro.parquet", 128);
+            writeParquet(engine, "rg", "rg.parquet", 256);
+            context.changePageFrameSizes(64, 128);
+            for (boolean isParquet : new boolean[]{false, true}) {
+                final String rows = isParquet ? "read_parquet('ro.parquet') d" : "ro d";
+                final String groups = "(SELECT k, count() c FROM " + (isParquet ? "read_parquet('rg.parquet')" : "rg") + " WHERE g < 7 GROUP BY k) x";
+                final String few = "(SELECT g, count() c FROM " + (isParquet ? "read_parquet('rg.parquet')" : "rg") + " GROUP BY g) x";
+                final String range = rows + " JOIN " + groups + " ON d.k > x.k AND d.k < x.k + 3";
+                final String[] queries = {
+                        "SELECT x.k, first(d.v), last(d.v) FROM " + range + " GROUP BY x.k ORDER BY 1",
+                        "SELECT first(d.v), last(d.v) FROM " + rows + " LEFT JOIN " + groups + " ON d.k > x.k AND d.k < x.k + 3",
+                        "SELECT x.k, first(d.v), last(d.v) FROM " + groups + " JOIN " + rows + " ON d.k > x.k AND d.k < x.k + 3 GROUP BY x.k ORDER BY 1",
+                        "SELECT x.k, first(d.v), last(d.v) FROM " + groups + " JOIN " + rows + " ON d.k = x.k GROUP BY x.k ORDER BY 1",
+                        // the group key is a column of the table, and each of the few groups matches many of its rows
+                        "SELECT x.g, first(d.v), last(d.v) FROM " + few + " JOIN " + rows + " ON (d.k % 11)::LONG = x.g GROUP BY x.g ORDER BY 1",
+                        "SELECT x.g, first(d.v), last(d.v) FROM " + few + " JOIN " + rows + " ON d.k > x.g AND d.k < x.g + 3 GROUP BY x.g ORDER BY 1",
+                        "SELECT x.g, first(d.v), last(d.v) FROM " + few + " LEFT JOIN " + rows + " ON d.k::LONG = x.g GROUP BY x.g ORDER BY 1",
+                        "SELECT x.k, first(d.v), last(d.v) FROM " + rows + " CROSS JOIN " + groups + " WHERE x.k < 3 AND d.k > x.k GROUP BY x.k ORDER BY 1",
+                        "SELECT first(v), last(k) FROM (SELECT d.v, d.k FROM " + rows + " WHERE d.v > 5 UNION ALL SELECT -1, max(k) FROM " + rows + " GROUP BY d.v)",
+                        "SELECT d.id, d.ts, count() OVER (ROWS UNBOUNDED PRECEDING) n FROM " + rows + " JOIN " + groups + " ON d.k = x.k + 1 AND x.c > 0",
+                        "SELECT d.id FROM " + rows + " CROSS JOIN " + groups + " WHERE x.k = 7 AND d.v > 5",
+                        "SELECT d.id FROM " + rows + " CROSS JOIN " + groups + " WHERE x.k = 7 AND d.v > 5 LIMIT 700, 710",
+                        "SELECT count(), sum(s.f) FROM (SELECT * FROM " + rows + " WHERE d.v < 700) m JOIN LATERAL (SELECT first(d.v) f FROM " + rows
+                                + " WHERE d.k > m.k AND d.k < m.k + 3) s",
+                        // the rows of equal keys of a sort and of a top K
+                        "SELECT d.id, d.v FROM " + range + " ORDER BY d.v",
+                        "SELECT d.id, d.v FROM " + rows + " CROSS JOIN " + groups + " WHERE x.k = 7 ORDER BY d.v LIMIT 50",
+                };
+                for (String sql : queries) {
+                    final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
+                    for (int execution = 0; execution < 10; execution++) {
+                        Assert.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
+                    }
+                }
+                // a DISTINCT lays its rows out by their first occurrences, which legacy's parallel one takes as they arrive,
+                // so the reference sorts them
+                final String distinct = "SELECT g, first(v), last(v) FROM (SELECT DISTINCT d.v, d.v % 11 g FROM " + rows + " WHERE d.k > 5) ORDER BY g";
+                final String distinctRows = printRows(compiler, context, "SELECT g, first(v), last(v) FROM (SELECT d.v, d.v % 11 g, min(d.id) i FROM "
+                        + rows + " WHERE d.k > 5 GROUP BY d.v, g ORDER BY i) ORDER BY g", QueryEngine.LEGACY);
+                for (int execution = 0; execution < 10; execution++) {
+                    Assert.assertEquals(distinct, distinctRows, printRows(compiler, context, distinct, QueryEngine.BATCH));
+                }
+                final String first = "SELECT x.k, first(d.v), last(d.v) FROM " + range + " GROUP BY x.k ORDER BY 1";
+                TestUtils.assertContains(first, explainBatch(compiler, context, first), "restores scan order for Group By");
+                final String sorted = "SELECT d.id, d.v FROM " + range + " ORDER BY d.v";
+                TestUtils.assertContains(sorted, explainBatch(compiler, context, sorted), "restores scan order for Sort");
+            }
+            // the result of a table's rows reports their timestamp order, which its rows keep
+            final String ordered = "SELECT d.ts, d.v, x.c FROM ro d JOIN (SELECT k, count() c FROM rg WHERE g < 7 GROUP BY k) x ON d.k > x.k AND d.k < x.k + 3";
+            final String plan = explainBatch(compiler, context, ordered);
+            TestUtils.assertContains(ordered, plan, "output ordered by ts");
+            TestUtils.assertContains(ordered, plan, "restores scan order for the result");
+            context.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = compiler.compile(ordered, context).getRecordCursorFactory()) {
+                for (int execution = 0; execution < 10; execution++) {
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        long previous = Long.MIN_VALUE;
+                        while (cursor.hasNext()) {
+                            final long timestamp = cursor.getRecord().getTimestamp(0);
+                            Assert.assertTrue(ordered, timestamp >= previous);
+                            previous = timestamp;
+                        }
+                        Assert.assertNotEquals(Long.MIN_VALUE, previous);
+                    }
+                }
+            } finally {
+                context.setQueryEngine(QueryEngine.LEGACY);
+            }
+        });
+    }
+
+    @Test
+    public void testScalarSubqueriesInAnyPositionRunInTheScanDrivers() throws Exception {
+        // the drivers of a scan evaluate a filter that reads the value of a scalar sub-query, a DECIMAL of any width, a
+        // BOOLEAN, or a value another type compares with, wherever the predicate reads it; the first of them reads the
+        // sub-query, once an execution, and the others share its value
+        final String[] decimals = {"d8", "d16", "d32", "d64", "d128", "d256"};
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE dq AS (SELECT x id, (x % 7)::INT k, x % 3 = 0 b, (x * 1_000_000)::TIMESTAMP t, "
+                    + "CASE WHEN x % 11 != 0 THEN x % 90 END::DECIMAL(2, 0) d8, CASE WHEN x % 11 != 0 THEN (x % 900) / 10.0 END::DECIMAL(4, 1) d16, "
+                    + "CASE WHEN x % 11 != 0 THEN x % 5_000 END::DECIMAL(9, 2) d32, CASE WHEN x % 11 != 0 THEN x - 3_000 END::DECIMAL(18, 3) d64, "
+                    + "CASE WHEN x % 11 != 0 THEN x * 7 END::DECIMAL(38, 4) d128, CASE WHEN x % 11 != 0 THEN -x END::DECIMAL(76, 5) d256 "
+                    + "FROM long_sequence(6_000))", context);
+            writeParquet(engine, "dq", "dq.parquet", 512);
+            context.changePageFrameSizes(512, 512);
+            final ObjList<String> predicates = new ObjList<>();
+            for (String column : decimals) {
+                final String value = "(SELECT max(" + column + ") FROM dq WHERE id < 40 AND test_latched_counter())";
+                predicates.add("k = 3 AND " + column + " > " + value);
+                predicates.add(value + " > " + column + " AND k = 3");
+                predicates.add(column + " = " + value);
+                predicates.add("NOT (" + column + " <= " + value + ")");
+                predicates.add("k = 3 OR " + column + " != " + value);
+                predicates.add(column + "::DECIMAL(76, 5) - " + value + " > 1");
+                predicates.add(column + " BETWEEN " + value.replace("max", "min") + " AND " + value);
+                predicates.add("CASE WHEN k = 3 THEN " + column + " >= " + value + " ELSE b END");
+                // a sub-query whose value is NULL, and one that yields no row
+                for (String empty : new String[]{"(SELECT max(" + column + ") FROM dq WHERE id < 0 AND test_latched_counter())",
+                        "(SELECT " + column + " FROM dq WHERE id = 11 AND test_latched_counter())",
+                        "(SELECT " + column + " FROM dq WHERE id < 0 AND test_latched_counter())"}) {
+                    predicates.add(column + " > " + empty);
+                    predicates.add(column + " >= " + empty);
+                    predicates.add(column + " = " + empty);
+                    predicates.add(column + " != " + empty);
+                }
+            }
+            for (String value : new String[]{"(SELECT b FROM dq WHERE id = 3 AND test_latched_counter())", "(SELECT b FROM dq WHERE id = 4 AND test_latched_counter())",
+                    "(SELECT b FROM dq WHERE id < 0 AND test_latched_counter())"}) {
+                predicates.add("b = " + value);
+                predicates.add("k = 3 AND (b OR " + value + ")");
+                predicates.add("k = 3 AND NOT (b AND " + value + ")");
+            }
+            predicates.add("k = 3 OR id > (SELECT max(id) - 500 FROM dq WHERE test_latched_counter())");
+            predicates.add("(SELECT max(id) - 500 FROM dq WHERE test_latched_counter()) < id");
+            predicates.add("NOT (k + 0.5 < (SELECT 3.5 FROM long_sequence(1) WHERE test_latched_counter()))");
+            predicates.add("t BETWEEN (SELECT t FROM dq WHERE id = 700 AND test_latched_counter()) AND (SELECT t FROM dq WHERE id = 90 AND test_latched_counter())");
+            predicates.add("k = 3 AND t NOT BETWEEN '1970-01-01T00:00:01' AND (SELECT t FROM dq WHERE id = 90 AND test_latched_counter())");
+            try (SqlExecutionContextImpl serial = new SqlExecutionContextImpl(engine, 1)) {
+                serial.with(context.getSecurityContext(), context.getBindVariableService(), null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                for (String source : new String[]{"dq", "read_parquet('dq.parquet')"}) {
+                    for (int i = 0, n = predicates.size(); i < n; i++) {
+                        final String predicate = predicates.getQuick(i);
+                        final String sql = "SELECT count() c, sum(id) s FROM " + source + " WHERE " + predicate;
+                        final String plan = explainBatch(compiler, context, sql).replaceAll(" +", " ");
+                        TestUtils.assertContains(sql, plan, "| 1 | └─Partial Group By | | 4 |\n" + (source.equals("dq")
+                                ? "|* 2 | └─Table Scan | dq | 4 |" : "|* 2 | └─Filter | | 4 |"));
+                        TestUtils.assertNotContains(sql, plan, "serial order");
+                        // the execution reads each sub-query once, in the first driver, and EXPLAIN shows the one read
+                        Assert.assertEquals(plan, predicate.split("SELECT", -1).length, plan.split("Subquery #", -1).length);
+                        // legacy builds NOT over a comparison of doubles with a sub-query as the opposite comparison, which
+                        // the plan checks of the tests reject; k is never NULL, so the opposite comparison is equivalent
+                        final String reference = sql.replace("NOT (k + 0.5 < ", "(k + 0.5 >= ");
+                        final String expected = printRows(compiler, context, reference, QueryEngine.LEGACY);
+                        TestLatchedCounterFunctionFactory.reset(null);
+                        Assert.assertEquals(sql, expected, printRows(compiler, serial, sql, QueryEngine.BATCH));
+                        final int reads = TestLatchedCounterFunctionFactory.getCount();
+                        assertParallelMatchesLegacyOf(compiler, context, sql, reference);
+                        TestLatchedCounterFunctionFactory.reset(null);
+                        Assert.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
+                        Assert.assertEquals(sql, reads, TestLatchedCounterFunctionFactory.getCount());
+                    }
+                    // a model of the rows a DECIMAL(9, 2) keeps against the largest of the first ones
+                    long count = 0;
+                    long sum = 0;
+                    for (long id = 1; id <= 6_000; id++) {
+                        if (id % 11 != 0 && id % 7 == 3 && id % 5_000 > 39) {
+                            count++;
+                            sum += id;
+                        }
+                    }
+                    final String modeled = "SELECT count() c, sum(id) s FROM " + source + " WHERE k = 3 AND d32 > (SELECT max(d32) FROM dq WHERE id < 40)";
+                    Assert.assertEquals(modeled, "c\ts\n" + count + "\t" + sum + "\n", printRows(compiler, context, modeled, QueryEngine.BATCH));
+                    // more than one row fails as the filter opens, at the sub-query, whichever drivers the execution builds first
+                    for (String predicate : new String[]{"k = 3 AND d8 > (SELECT d8 FROM dq WHERE id < 3)", "(SELECT d256 FROM dq WHERE id < 3) = d256 OR k = 3",
+                            "b = (SELECT b FROM dq WHERE id < 3)"}) {
+                        final String failing = "SELECT count() c, sum(id) s FROM " + source + " WHERE " + predicate;
+                        for (boolean isReversed : new boolean[]{false, true}) {
+                            engine.getBatchTestHooks().setLaneOrderReversed(isReversed);
+                            for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                                try {
+                                    printRows(compiler, context, failing, queryEngine);
+                                    Assert.fail(failing);
+                                } catch (SqlException e) {
+                                    Assert.assertEquals(failing, "[" + (failing.indexOf("(SELECT") + 1) + "] scalar sub-query returned more than one row", e.getMessage());
+                                }
+                            }
+                        }
+                    }
+                    engine.getBatchTestHooks().setLaneOrderReversed(true);
+                    assertParallelMatchesLegacy(compiler, context, "SELECT count() c, sum(id) s FROM " + source + " WHERE k = 3 AND d128 > (SELECT avg(d128) FROM dq)");
+                    engine.getBatchTestHooks().setLaneOrderReversed(false);
+                }
+            } finally {
+                engine.getBatchTestHooks().setLaneOrderReversed(false);
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
+    public void testScalarSubqueriesThatBoundIntervalsFilterInTheScanDrivers() throws Exception {
+        // the scan's intervals read a sub-query that bounds a function of the timestamp, and the drivers of the scan filter
+        // its rows by the value the intervals read, once an execution, whichever driver the execution builds first
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE it AS (SELECT x id, (x % 7)::INT k, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(6_000)) "
+                    + "TIMESTAMP(ts) PARTITION BY HOUR", context);
+            context.changePageFrameSizes(512, 512);
+            final String lo = "(SELECT ts FROM it WHERE id = 903 AND test_latched_counter())";
+            final String hi = "(SELECT ts FROM it WHERE id = 5_003 AND test_latched_counter())";
+            // the predicate, then the first and the last id that satisfies it
+            final Object[][] cases = {
+                    {"dateadd('s', 3, ts) > " + lo, 901, 6_000},
+                    {"dateadd('s', 3, ts) >= " + lo, 900, 6_000},
+                    {"dateadd('s', 3, ts) < " + hi, 1, 4_999},
+                    {hi + " >= dateadd('s', 3, ts)", 1, 5_000},
+                    {"dateadd('s', 3, ts) BETWEEN " + lo + " AND " + hi, 900, 5_000},
+                    {"dateadd('s', 3, ts) BETWEEN " + hi + " AND " + lo, 900, 5_000},
+                    {"dateadd('s', 3, ts) > (SELECT ts FROM it WHERE id < 0 AND test_latched_counter())", 1, 0}
+            };
+            try {
+                for (Object[] row : cases) {
+                    final String predicate = (String) row[0];
+                    final String sql = "SELECT count() c, sum(id) s FROM it WHERE k = 3 AND " + predicate;
+                    long count = 0;
+                    long sum = 0;
+                    for (int id = (int) row[1]; id <= (int) row[2]; id++) {
+                        if (id % 7 == 3) {
+                            count++;
+                            sum += id;
+                        }
+                    }
+                    final String expected = "c\ts\n" + count + "\t" + (count > 0 ? sum : "null") + "\n";
+                    final String plan = explainBatch(compiler, context, sql).replaceAll(" +", " ");
+                    TestUtils.assertContains(sql, plan, "|* 2 | └─Interval Scan | it | 4 |");
+                    final int subqueries = predicate.split("SELECT", -1).length;
+                    Assert.assertEquals(plan, subqueries, plan.split("Subquery #", -1).length);
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    Assert.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.LEGACY));
+                    final int reads = TestLatchedCounterFunctionFactory.getCount();
+                    for (boolean isReversed : new boolean[]{false, true}) {
+                        engine.getBatchTestHooks().setLaneOrderReversed(isReversed);
+                        TestLatchedCounterFunctionFactory.reset(null);
+                        Assert.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
+                        Assert.assertEquals(sql, reads, TestLatchedCounterFunctionFactory.getCount());
+                    }
+                }
+            } finally {
+                engine.getBatchTestHooks().setLaneOrderReversed(false);
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
+    public void testScalarSubqueryConjunctionsRunInTheScanDrivers() throws Exception {
+        // the drivers of a scan evaluate a filter that compares with a scalar sub-query, also as a conjunct of a larger
+        // predicate and over the page frames of a table function, and read the value that one of them loads, once an
+        // execution
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE sq AS (SELECT x id, (x % 7)::INT k FROM long_sequence(20_000))", context);
+            writeParquet(engine, "sq", "sq.parquet", 512);
+            context.changePageFrameSizes(512, 512);
+            long count = 0;
+            long sum = 0;
+            for (long id = 9_001; id <= 20_000; id++) {
+                if (id % 7 == 3) {
+                    count++;
+                    sum += id;
+                }
+            }
+            final String expected = "c\ts\n" + count + "\t" + sum + "\n";
+            final String subquery = "(SELECT x + 9_000 FROM long_sequence(1) WHERE test_latched_counter())";
+            // the residual of a table's scan and the filter over a table function's scan
+            final String[][] sources = {
+                    {"sq", "|* 2 |   └─Table Scan            | sq            |       4 |"},
+                    {"read_parquet('sq.parquet')", "|* 2 |   └─Filter                |               |       4 |"}
+            };
+            try {
+                for (String[] source : sources) {
+                    for (String predicate : new String[]{"k = 3 AND id > " + subquery, "id > " + subquery + " AND k = 3"}) {
+                        final String sql = "SELECT count() c, sum(id) s FROM " + source[0] + " WHERE " + predicate;
+                        final String plan = explainBatch(compiler, context, sql);
+                        TestUtils.assertContains(sql, plan, "|  1 | └─Partial Group By        |               |       4 |\n" + source[1]);
+                        // the first driver reads the sub-query, so the plan shows one read, whatever the number of drivers
+                        TestUtils.assertContains(sql, plan, "Subquery #1 ");
+                        TestUtils.assertNotContains(sql, plan, "Subquery #2");
+                        TestUtils.assertContains(sql, plan, "2 - filter: " + predicate.replace("_", "").replace(subquery.replace("_", ""), "(subquery #1)"));
+                        for (int execution = 0; execution < 2; execution++) {
+                            TestLatchedCounterFunctionFactory.reset(null);
+                            Assert.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
+                            Assert.assertEquals(sql, 1, TestLatchedCounterFunctionFactory.getCount());
+                        }
+                    }
+                    // the drivers raise the error of the sub-query that one of them loads
+                    final String failing = "SELECT count() c, sum(id) s FROM " + source[0] + " WHERE k = 3 AND id > (SELECT x FROM long_sequence(2))";
+                    for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                        try {
+                            printRows(compiler, context, failing, queryEngine);
+                            Assert.fail(failing);
+                        } catch (SqlException | CairoException e) {
+                            Assert.assertEquals(failing, "[" + (failing.indexOf("(SELECT") + 1) + "] scalar sub-query returned more than one row",
+                                    "[" + (e instanceof SqlException sql ? sql.getPosition() : ((CairoException) e).getPosition()) + "] " + e.getFlyweightMessage());
+                        }
+                    }
+                    final String failingPlan = explainBatch(compiler, context, failing);
+                    TestUtils.assertContains(failing, failingPlan, "2 - filter: k = 3 AND id > (subquery #1)");
+                    TestUtils.assertContains(failing, failingPlan.replaceAll(" +", " "), source[1].replaceAll(" +", " "));
+                }
+                // one driver computes a SAMPLE BY that aligns to its first observation from the rows that the drivers of
+                // the scan hand it in order, and the drivers share the sub-query's value as they do under a GROUP BY
+                engine.execute("CREATE TABLE sqt AS (SELECT x id, (x % 7)::INT k, timestamp_sequence('2024-01-01', 60_000_000L) ts"
+                        + " FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY", context);
+                final String sampled = "SELECT ts, count() c, sum(id) s FROM sqt WHERE k = 3 AND id > " + subquery
+                        + " SAMPLE BY 1d ALIGN TO FIRST OBSERVATION";
+                TestLatchedCounterFunctionFactory.reset(null);
+                final String sampledRows = printRows(compiler, context, sampled, QueryEngine.LEGACY);
+                Assert.assertEquals(sampled, 1, TestLatchedCounterFunctionFactory.getCount());
+                final String sampledPlan = explainBatch(compiler, context, sampled);
+                Assert.assertEquals(sampledPlan, 1, countPlanLines(sampledPlan, "Table Scan", 4));
+                TestUtils.assertContains(sampledPlan, "serial sample by reads the ordered input once");
+                TestLatchedCounterFunctionFactory.reset(null);
+                Assert.assertEquals(sampled, sampledRows, printRows(compiler, context, sampled, QueryEngine.BATCH));
+                Assert.assertEquals(sampled, 1, TestLatchedCounterFunctionFactory.getCount());
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
+    public void testScalarSubqueryFiltersOfTheProbingInputRunInTheJoinDrivers() throws Exception {
+        // the drivers of a hash join that probes with a scan run the scan's filter ahead of their probes, also where it
+        // reads a scalar sub-query, whose value they share: the first driver reads the sub-query, once an execution
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE pr AS (SELECT x id, (x % 700)::INT k, (x % 5)::INT g, "
+                    + "CASE WHEN x % 11 != 0 THEN (x % 1_999) / 4.0 END::DECIMAL(15, 2) price FROM long_sequence(12_000))", context);
+            engine.execute("CREATE TABLE bd AS (SELECT (x * 3)::INT k, x v FROM long_sequence(200))", context);
+            writeParquet(engine, "pr", "pr.parquet", 512);
+            writeParquet(engine, "bd", "bd.parquet", 64);
+            context.changePageFrameSizes(512, 512);
+            final String average = "(SELECT avg(price) FROM pr WHERE price > 0 AND test_latched_counter())";
+            final String[] predicates = {
+                    "p.price > " + average,
+                    average + " < p.price AND p.g != 2",
+                    "(p.g = 1 OR p.price <= " + average + ")",
+                    "p.id > (SELECT max(id) / 2 FROM pr WHERE test_latched_counter())",
+                    // a value that is NULL, and one of no row
+                    "p.price != (SELECT max(price) FROM pr WHERE id < 0 AND test_latched_counter())",
+                    "p.price = (SELECT price FROM pr WHERE id < 0 AND test_latched_counter())"
+            };
+            // each join, and an equivalent one that legacy runs
+            final String[][] joins = {
+                    {"Hash Join", " p JOIN %b b ON p.k = b.k WHERE %p", null},
+                    {"Hash Left Join", " p LEFT JOIN %b b ON p.k = b.k WHERE %p", null},
+                    {"Hash Semi Join", " p WHERE %p AND EXISTS (SELECT * FROM %b b WHERE b.k = p.k)", " p JOIN bd b ON p.k = b.k WHERE %p"},
+                    {"Hash Anti Join", " p WHERE %p AND NOT EXISTS (SELECT * FROM %b b WHERE b.k = p.k)", " p LEFT JOIN bd b ON p.k = b.k WHERE %p AND b.k = NULL"}
+            };
+            try {
+                for (boolean isParquet : new boolean[]{false, true}) {
+                    final String probe = isParquet ? "read_parquet('pr.parquet')" : "pr";
+                    final String build = isParquet ? "read_parquet('bd.parquet')" : "bd";
+                    for (String[] join : joins) {
+                        for (String predicate : predicates) {
+                            final String head = "SELECT p.g, count() c, sum(p.id) s FROM ";
+                            final String sql = head + probe + join[1].replace("%b", build).replace("%p", predicate) + " GROUP BY p.g ORDER BY p.g";
+                            final String reference = join[2] == null ? sql : head + "pr" + join[2].replace("%p", predicate) + " GROUP BY p.g ORDER BY p.g";
+                            final String plan = explainBatch(compiler, context, sql).replaceAll(" +", " ");
+                            // the scan, its filter and the probes run in the same drivers, which hand no rows over
+                            TestUtils.assertContains(sql, plan, "└─" + join[0] + " | | 4 |\n|* 4 | " + (isParquet
+                                    ? "├─Filter | | 4 |\n| 5 | │ ├─Function Scan | read_parquet | 4 |" : "├─Table Scan | pr | 4 |"));
+                            TestUtils.assertNotContains(sql, plan, "serial order");
+                            Assert.assertEquals(plan, 2, plan.split("Subquery #", -1).length);
+                            assertParallelMatchesLegacyOf(compiler, context, sql, reference);
+                            for (boolean isReversed : new boolean[]{false, true}) {
+                                engine.getBatchTestHooks().setLaneOrderReversed(isReversed);
+                                TestLatchedCounterFunctionFactory.reset(null);
+                                final String expected = printRows(compiler, context, reference, QueryEngine.LEGACY);
+                                final int reads = TestLatchedCounterFunctionFactory.getCount();
+                                TestLatchedCounterFunctionFactory.reset(null);
+                                Assert.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
+                                Assert.assertEquals(sql, reads, TestLatchedCounterFunctionFactory.getCount());
+                            }
+                            engine.getBatchTestHooks().setLaneOrderReversed(false);
+                        }
+                        // a sub-query of more than one row fails as the first driver opens, at its position, and the next
+                        // execution reads it again
+                        final String failing = "SELECT count() c FROM " + probe + join[1].replace("%b", build).replace("%p", "p.price > (SELECT price FROM pr WHERE id < 3)");
+                        for (int i = 0; i < 2; i++) {
+                            try {
+                                printRows(compiler, context, failing, QueryEngine.BATCH);
+                                Assert.fail(failing);
+                            } catch (SqlException e) {
+                                Assert.assertEquals(failing, "[" + (failing.indexOf("(SELECT price") + 1) + "] scalar sub-query returned more than one row", e.getMessage());
+                            }
+                        }
+                    }
+                    // the drivers of the input the join builds run its filter alike, also where the join picks the input it
+                    // builds as it executes, the first one here, which reports fewer rows
+                    final String filtered = "(SELECT * FROM " + build + " WHERE v::DECIMAL(9, 1) <= (SELECT max(price) / 4 FROM pr WHERE test_latched_counter())) b";
+                    for (String inputs : new String[]{probe + " p JOIN " + filtered, filtered + " JOIN " + probe + " p"}) {
+                        final String sql = "SELECT p.g, count() c, sum(p.id) s, sum(b.v) t FROM " + inputs + " ON p.k = b.k GROUP BY p.g ORDER BY p.g";
+                        final String plan = explainBatch(compiler, context, sql).replaceAll(" +", " ");
+                        Assert.assertEquals(plan, 2, plan.split("Subquery #", -1).length);
+                        TestUtils.assertContains(sql, plan, isParquet ? "─Filter | | 4 |" : "─Table Scan | bd | 4 |");
+                        TestUtils.assertNotContains(sql, plan, "serial order");
+                        TestLatchedCounterFunctionFactory.reset(null);
+                        final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
+                        final int reads = TestLatchedCounterFunctionFactory.getCount();
+                        TestLatchedCounterFunctionFactory.reset(null);
+                        Assert.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
+                        Assert.assertEquals(sql, reads, TestLatchedCounterFunctionFactory.getCount());
+                        assertParallelMatchesLegacy(compiler, context, sql);
+                    }
+                }
+            } finally {
+                engine.getBatchTestHooks().setLaneOrderReversed(false);
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
+    public void testPlansDecideExpressionsWithoutBuildingTheirFunctions() throws Exception {
+        // the plan of a node decides what its expressions are from their bound calls and creates none of their functions,
+        // which each execution creates as it builds the node: a random function's generator and a symbol pattern's match,
+        // whose arguments the creation checks, fail at the same position with the same text as in legacy, under SELECT and
+        // under EXPLAIN, at the top of a query and in a sub-query
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE sp AS (SELECT x id, CASE WHEN x % 7 != 0 THEN 'v' || (x % 40) END::SYMBOL s, timestamp_sequence(0, 1_000_000) ts"
+                    + " FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            context.changePageFrameSizes(512, 512);
+            for (String expression : new String[]{"s ~ '^v1'", "s !~ '2$'", "s LIKE 'v1%'", "s NOT LIKE '%3'", "s ILIKE 'V_'",
+                    "s ~ '^v1' AND id % 3 = 0", "NOT (s LIKE 'v%' AND s ~ '9')"}) {
+                assertParallelMatchesLegacy(compiler, context, "SELECT count() c, sum(id) t FROM sp WHERE " + expression);
+                assertParallelMatchesLegacy(compiler, context, "SELECT id, " + expression + " m FROM sp WHERE id > 4_900");
+                assertParallelMatchesLegacy(compiler, context, "SELECT id FROM sp WHERE id < (SELECT count() FROM sp WHERE " + expression + ") AND id % 100 = 0");
+            }
+            for (String source : new String[]{"SELECT id FROM sp WHERE %s", "SELECT id, %s v FROM sp", "SELECT id FROM sp WHERE id > (SELECT count() FROM sp WHERE %s)"}) {
+                for (String expression : new String[]{"s ~ '['", "s !~ 'a{'", "rnd_int(5, 1, 0) > 0", "rnd_str(4, 2, 0) != 'a'", "rnd_long(0, 3, -1) = 1",
+                        "rnd_varchar(5, 1, 0) = 'a'", "rnd_double_array(-1) = NULL"}) {
+                    final String sql = source.replace("%s", expression);
+                    final ObjList<String> errors = new ObjList<>();
+                    for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                        for (String prefix : new String[]{"", "EXPLAIN "}) {
+                            context.setQueryEngine(queryEngine);
+                            try (RecordCursorFactory ignored = compiler.compile(prefix + sql, context).getRecordCursorFactory()) {
+                                Assert.fail(queryEngine + ": " + prefix + sql);
+                            } catch (SqlException e) {
+                                errors.add((e.getPosition() - prefix.length()) + ": " + e.getFlyweightMessage());
+                            } finally {
+                                context.setQueryEngine(QueryEngine.LEGACY);
+                            }
+                        }
+                    }
+                    for (int i = 1; i < errors.size(); i++) {
+                        Assert.assertEquals(sql, errors.getQuick(0), errors.getQuick(i));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testReadParquetJoinsReachTheirConsumersInOrderOnlyWhereAnErrorCanArrive() throws Exception {
+        // a consumer on one driver reads the rows of a join that probes with groups, which have no order, as they arrive,
+        // unless what the stages on the owner or the consumer evaluate over them can fail, whose errors a serial execution
+        // raises in the order of its rows: the result of an aggregate that finishes its groups without failing, a
+        // comparison of two decimals and a cast to a decimal with room for its operand's digits cannot fail. A join that
+        // may probe with an input whose rows have an order keeps it, as a sort leaves rows with equal keys in the order of
+        // its input. A SEMI join reads the keys of its slave as a set, unless its condition can fail
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE li AS (SELECT x id, (x % 700)::INT pk, (x % 300)::INT ok, rnd_decimal(15, 2, 5) price, "
+                    + "(x % 97) / 4.0 dv, (x % 5)::INT flag FROM long_sequence(6_000))", context);
+            engine.execute("CREATE TABLE pa AS (SELECT x::INT pk, CASE WHEN x % 2 = 0 THEN 'a' ELSE 'b' END::SYMBOL s FROM long_sequence(500))", context);
+            engine.execute("CREATE TABLE od AS (SELECT x::INT ok, (x % 4)::INT prio FROM long_sequence(300))", context);
+            writeParquet(engine, "li", "li.parquet", 256);
+            writeParquet(engine, "pa", "pa.parquet", 64);
+            writeParquet(engine, "od", "od.parquet", 64);
+            // two decimals compare at the larger scale, where 10^75 has no room, and lies past any value of the other
+            engine.execute("CREATE TABLE dc (id INT, big DECIMAL(76, 0), small DECIMAL(10, 5))", context);
+            final String power = "'1" + "0".repeat(75) + "'";
+            engine.execute("INSERT INTO dc VALUES (1, " + power + "::DECIMAL(76, 0), '1.5'::DECIMAL(10, 5)), (2, ('-' || " + power
+                    + ")::DECIMAL(76, 0), '1.5'::DECIMAL(10, 5)), (3, '1'::DECIMAL(76, 0), '1.00000'::DECIMAL(10, 5))", context);
+            final String compared = "SELECT id, big = small e, big < small l, small < big g FROM dc ORDER BY id";
+            assertParallelMatchesLegacy(compiler, context, compared);
+            context.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = compiler.compile(compared, context).getRecordCursorFactory()) {
+                TestUtils.assertEquals("""
+                        id\te\tl\tg
+                        1\tfalse\tfalse\ttrue
+                        2\tfalse\ttrue\tfalse
+                        3\ttrue\tfalse\tfalse
+                        """, printFactoryRows(factory, context));
+            } finally {
+                context.setQueryEngine(QueryEngine.LEGACY);
+            }
+            final String groups = " FROM (SELECT pk, min(price) m, avg(price) a, sum(price::DECIMAL(76, 2)) s, percentile_disc(dv, 0.5) q"
+                    + " FROM read_parquet('li.parquet') GROUP BY pk) x LEFT JOIN read_parquet('pa.parquet') p ON p.pk = x.pk";
+            // the minimum and the average of a DECIMAL(15, 2) and the sum of its values in a DECIMAL256 finish without
+            // failing, an INT has room in a DECIMAL(19, 0), the minimum compares with it at the larger scale, and the
+            // constant a SYMBOL compares with converts alike for every row; the INT has none in a DECIMAL(3, 0), and a
+            // percentile can fail to finish its group. The rows that match one group keep the order of the table a cross
+            // join reads for each group, which a sort cannot tell from none, as the groups have no order
+            final String[][] cases = {
+                    {"SELECT x.pk, p.pk::DECIMAL(19, 0) d, x.m, x.a, x.s, p.s = 'a' e, x.m > p.pk::DECIMAL(19, 0) g" + groups + " ORDER BY 1",
+                            "delivers ready batches to Sort, as its input has no order"},
+                    {"SELECT x.pk, p.pk::DECIMAL(3, 0) d, x.m" + groups + " ORDER BY 1",
+                            "restores probe order for Sort, which raises errors in serial order"},
+                    {"SELECT x.pk, x.q" + groups + " ORDER BY 1", "restores probe order for Sort, which raises errors in serial order"},
+                    {"SELECT x.pk, l.id FROM (SELECT pk, count() c FROM read_parquet('pa.parquet') GROUP BY pk) x"
+                            + " CROSS JOIN read_parquet('li.parquet') l WHERE l.id < 3 ORDER BY 1, 2",
+                            "delivers ready batches to Sort, as the join's rows keep no order"}
+            };
+            for (String[] query : cases) {
+                assertParallelMatchesLegacy(compiler, context, query[0]);
+                TestUtils.assertContains(query[0], explainBatch(compiler, context, query[0]), query[1]);
+            }
+            // the drivers of the scan evaluate the filter under the join, which fails from the row of ok = 100 in every
+            // morsel, and raise the error of the earliest morsel that fails, as a serial execution does; the gather restores
+            // the order of the rows that may probe, not that of the errors. The GROUP BY of an expression, which equals its
+            // column, aggregates every row, see SemiJoinReduction
+            final String driverFailure = "SELECT l.id, x.c FROM (SELECT id, pk FROM read_parquet('li.parquet') WHERE ok::DECIMAL(2, 0) >= 0) l"
+                    + " JOIN (SELECT pk % 1_000 k, count() c FROM read_parquet('pa.parquet') GROUP BY k) x ON x.k = l.pk ORDER BY 1";
+            Assert.assertEquals("inconvertible value: 100 [INT -> DECIMAL(2,0)]", failureOf(compiler, context, driverFailure, QueryEngine.LEGACY));
+            Assert.assertEquals("inconvertible value: 100 [INT -> DECIMAL(2,0)]", failureOf(compiler, context, driverFailure, QueryEngine.BATCH));
+            final String driverFailurePlan = explainBatch(compiler, context, driverFailure);
+            TestUtils.assertContains(driverFailure, driverFailurePlan, "restores probe order for Sort\n");
+            TestUtils.assertContains(driverFailure, driverFailurePlan, """
+                    |  4 |       ├─Projection         |              |       4 |
+                    |* 5 |       │ └─Filter           |              |       4 |
+                    |  6 |       │   └─Function Scan  | read_parquet |       4 |
+                    """);
+            // the join that applies a filter of random draws runs on one driver, which reads the rows its input's drivers
+            // hand over as they arrive only where the filter cannot fail
+            for (String[] query : new String[][]{
+                    {"l.pk + rnd_int() > x.k", "delivers ready batches to Group By, which reads no order"},
+                    {"(l.pk + rnd_int())::DECIMAL(3, 0) > x.k", "restores scan order for Group By, which raises errors in serial order"}
+            }) {
+                final String sql = "SELECT x.c, l.flag FROM read_parquet('li.parquet') l JOIN (SELECT pk % 1_000 k, count() c FROM read_parquet('pa.parquet')"
+                        + " GROUP BY k) x ON x.k = l.pk WHERE " + query[0] + " GROUP BY x.c, l.flag ORDER BY 1, 2";
+                final String plan = explainBatch(compiler, context, sql);
+                TestUtils.assertContains(sql, plan, query[1]);
+                TestUtils.assertContains(sql, plan, "runs on one driver as it applies a filter that cannot run in parallel");
+            }
+            // the build of the SEMI join reads the keys of the rows of the join under it in any order, and in the order
+            // of their tokens where a condition that can fail reads its rows
+            final String keys = "SELECT o.prio, count() c FROM read_parquet('od.parquet') o WHERE o.ok IN (SELECT l.ok FROM read_parquet('li.parquet') l"
+                    + " JOIN read_parquet('pa.parquet') p ON l.pk = p.pk WHERE l.flag > 1) ORDER BY 1";
+            assertParallelMatchesLegacyOf(compiler, context, keys, "SELECT o.prio, count() c FROM od o JOIN (SELECT DISTINCT l.ok FROM li l"
+                    + " JOIN pa p ON l.pk = p.pk WHERE l.flag > 1) l ON l.ok = o.ok ORDER BY 1");
+            TestUtils.assertContains(keys, explainBatch(compiler, context, keys), "delivers ready batches to Hash Build, which reads the keys of its rows");
+            final String condition = "SELECT o.prio, count() c FROM read_parquet('od.parquet') o WHERE EXISTS (SELECT * FROM read_parquet('li.parquet') l"
+                    + " JOIN read_parquet('pa.parquet') p ON l.pk = p.pk WHERE l.ok = o.ok AND l.price > o.prio::DECIMAL(2, 0)) ORDER BY 1";
+            assertParallelMatchesLegacyOf(compiler, context, condition, "SELECT o.prio, count() c FROM od o JOIN (SELECT DISTINCT o2.ok FROM od o2"
+                    + " JOIN li l ON l.ok = o2.ok JOIN pa p ON l.pk = p.pk WHERE l.price > o2.prio::DECIMAL(2, 0)) s ON s.ok = o.ok ORDER BY 1");
+            final String conditionPlan = explainBatch(compiler, context, condition);
+            TestUtils.assertNotContains(condition, conditionPlan, "reads the keys of its rows");
+            // a Top K keeps rows with equal keys in the order of its input, which the rows of the join have, as the step to
+            // the minima of the correlated sub-query probes with them, so the input the sub-query shares arrives in order
+            final String correlated = "SELECT p.pk, l.id, l.price FROM read_parquet('pa.parquet') p JOIN read_parquet('li.parquet') l ON l.pk = p.pk"
+                    + " WHERE p.pk % 7 = 1 AND l.price = (SELECT min(l2.price) FROM read_parquet('li.parquet') l2 WHERE l2.pk = p.pk)"
+                    + " ORDER BY l.price DESC, l.id LIMIT 10";
+            assertParallelMatchesLegacyOf(compiler, context, correlated, "SELECT p.pk, l.id, l.price FROM pa p JOIN li l ON l.pk = p.pk"
+                    + " JOIN (SELECT pk, min(price) mp FROM li GROUP BY pk) m ON m.pk = p.pk WHERE p.pk % 7 = 1 AND l.price = m.mp"
+                    + " ORDER BY l.price DESC, l.id LIMIT 10");
+            final String correlatedPlan = explainBatch(compiler, context, correlated);
+            TestUtils.assertContains(correlated, correlatedPlan, "restores probe order for Top K\n");
+            TestUtils.assertContains(correlated, correlatedPlan, "restores scan order for Top K\n");
+        });
+    }
+
+    @Test
+    public void testReadParquetJoinsBuildAndAggregateInTheScanDrivers() throws Exception {
+        // the drivers of a read_parquet() scan collect the hash build that reads it, as a table scan's do, and the
+        // drivers of a join whose first step leaves its build side to the execution aggregate the joined rows: a global
+        // aggregate in a partial state each, a keyed one too where its consumer reads no layout of its groups, and in
+        // partitions where the result reads the groups in the order of their first rows
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE li AS (SELECT (x % 700)::INT pk, (x % 300)::INT ok, rnd_decimal(15, 2, 5) price, "
+                    + "rnd_decimal(3, 2, 5)::DECIMAL(15, 2) disc, (x % 5)::INT flag FROM long_sequence(6_000))", context);
+            engine.execute("CREATE TABLE pa AS (SELECT x::INT pk, CASE x % 3 WHEN 0 THEN 'PROMO BRUSHED' WHEN 1 THEN 'STANDARD' END::VARCHAR type "
+                    + "FROM long_sequence(500))", context);
+            engine.execute("CREATE TABLE od AS (SELECT x::INT ok, (x % 4)::INT prio FROM long_sequence(300))", context);
+            writeParquet(engine, "li", "li.parquet", 256);
+            writeParquet(engine, "pa", "pa.parquet", 64);
+            writeParquet(engine, "od", "od.parquet", 64);
+            final String join = " FROM read_parquet('li.parquet') l JOIN read_parquet('pa.parquet') p ON l.pk = p.pk";
+            final String twoJoins = " FROM read_parquet('li.parquet') l JOIN read_parquet('pa.parquet') p ON l.pk = p.pk "
+                    + "JOIN read_parquet('od.parquet') o ON l.ok = o.ok WHERE l.flag > 0";
+            for (String sql : new String[]{
+                    "SELECT sum(l.price * (1 - l.disc)) revenue, sum(CASE WHEN p.type LIKE 'PROMO%' THEN l.price * (1 - l.disc) ELSE 0 END) promo, count()" + join,
+                    "SELECT o.prio, p.type, sum(l.price * (1 - l.disc)) revenue, count()" + twoJoins + " ORDER BY o.prio, p.type",
+                    "SELECT p.type, count(), max(l.price)" + join + " ORDER BY 1"
+            }) {
+                assertParallelMatchesLegacy(compiler, context, sql);
+                final String plan = explainBatch(compiler, context, sql);
+                Assert.assertEquals(sql, 1, countPlanLines(plan, "Partial Group By", 4));
+                TestUtils.assertContains(sql, plan, "merges partial aggregates");
+                TestUtils.assertNotContains(sql, plan, "Gather");
+                TestUtils.assertContains(sql, plan, "builds the input that reports fewer rows when it executes, which its scan's drivers collect");
+            }
+            // the result reads the groups in the order of their first rows, which the partitions keep
+            final String layout = "SELECT p.type, count(), sum(l.price)" + join;
+            assertParallelMatchesLegacy(compiler, context, layout);
+            final String plan = explainBatch(compiler, context, layout);
+            Assert.assertEquals(layout, 1, countPlanLines(plan, "Partitioned Group By", 4));
+            TestUtils.assertNotContains(layout, plan, "merges partial aggregates");
+        });
+    }
+
+    @Test
     public void testReadParquetPlan() throws Exception {
         assertMemoryLeak(() -> {
             writeAllTypesParquet(10, 0);
@@ -48112,7 +49126,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                     | Id | Operation           | Table        | Workers |
                     -----------------------------------------------------
                     |  0 | Group By            |              |       1 |
-                    |  1 | └─Ordered Gather    |              |       4 |
+                    |  1 | └─Partial Group By  |              |       4 |
                     |* 2 |   └─Filter          |              |       4 |
                     |  3 |     └─Function Scan | read_parquet |       4 |
                     -----------------------------------------------------
@@ -48122,8 +49136,47 @@ public class BatchEngineTest extends AbstractCairoTest {
                       3 - path: 'all.parquet'
 
                     Note
-                      - operation 1 restores scan order for Group By, which raises errors in serial order
+                      - operation 0 merges partial groups
                     """, plan);
+        });
+    }
+
+    @Test
+    public void testReadParquetAggregatesMergePartialStatesInScanOrder() throws Exception {
+        // the drivers of a read_parquet() scan keep partial states of the aggregate above it, as those of a table scan
+        // do: the provider's frames, its row groups, are the same for every number of drivers, and the rows' ids order
+        // the states and the errors of the drivers. Two drivers fail in different row groups, the later first, and
+        // the query raises the earlier row's error after the rows before it, as a serial execution does
+        runParallel(4, (engine, compiler, context) -> {
+            createDeliveryTable(engine, context);
+            writeParquet(engine, "d", "d.parquet", 64);
+            final String source = " FROM read_parquet('d.parquet')";
+            for (String sql : new String[]{
+                    "SELECT count(v), min(v), max(v), sum(v), count()" + source + " WHERE keep",
+                    "SELECT k, count(v), sum(v), min(id), max(id)" + source + " WHERE id % 3 <> 0 ORDER BY k",
+                    "SELECT first(v), last(v), first(id), last(id)" + source + " WHERE id > 100",
+                    "SELECT k, first(v), last(id)" + source + " ORDER BY k",
+                    "SELECT count(v), sum(v)" + source + " WHERE id < 0"
+            }) {
+                assertParallelMatchesLegacy(compiler, context, sql);
+                final String plan = explainBatch(compiler, context, sql);
+                Assert.assertEquals(sql, 1, countPlanLines(plan, "Partial Group By", 4));
+                TestUtils.assertNotContains(sql, plan, "Gather");
+            }
+            final String sql = "SELECT count(), sum(v)" + source + " WHERE test_latched_counter() AND id > 0";
+            Assert.assertEquals(sql, 1, countPlanLines(explainBatch(compiler, context, sql), "Partial Group By", 4));
+            final CompetingFailures failures = new CompetingFailures(800, true);
+            final String actual;
+            try {
+                actual = printRows(compiler, context, sql, QueryEngine.BATCH);
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+            Assert.assertFalse(sql, failures.isGuardFired());
+            final long held = failures.heldId();
+            Assert.assertTrue(sql + ": no driver read an early row", held > 0);
+            TestUtils.assertContains(sql, actual, "error: fails at " + held + "\n");
+            TestUtils.assertEquals(sql, printSerialLegacyRows(compiler, context, sql, held, 800), actual);
         });
     }
 
@@ -50110,8 +51163,8 @@ public class BatchEngineTest extends AbstractCairoTest {
                     "SELECT ts, s, avg(d) d, sum(a) a FROM t SAMPLE BY 1h FILL(LINEAR)",
                     "SELECT ts, sum(a) a, avg(d) d FROM t SAMPLE BY 1h FILL(LINEAR)",
                     "SELECT ts, s, sum(a) a FROM t SAMPLE BY 20m FILL(LINEAR) ALIGN TO FIRST OBSERVATION",
-                    "SELECT ts, s, count() c, min(a::byte) b, max(a::short) sh, first(d::float) f, last(a::long) l, max(d) m FROM t SAMPLE BY 30m FILL(LINEAR)",
-                    "SELECT ts, first(a::byte) b, last(a::short) sh, min(d::float) mf, sum(d::float) sf FROM t SAMPLE BY 1h FILL(LINEAR)",
+                    "SELECT ts, s, count() c, min(a::byte) b, max(a::short) sh, first(CAST(d AS FLOAT)) f, last(a::long) l, max(d) m FROM t SAMPLE BY 30m FILL(LINEAR)",
+                    "SELECT ts, first(a::byte) b, last(a::short) sh, min(CAST(d AS FLOAT)) mf, sum(CAST(d AS FLOAT)) sf FROM t SAMPLE BY 1h FILL(LINEAR)",
                     "SELECT ts, s, sum(a) a FROM t SAMPLE BY 1d FROM '2023-12-30' FILL(LINEAR)",
                     "SELECT ts, s, sum(a) a FROM t SAMPLE BY 1h FROM '2024-01-01T00:30' FILL(LINEAR) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'",
                     "SELECT ts, s, sum(a) a FROM t SAMPLE BY 1h FROM '2024-01-01T00:30' FILL(LINEAR)",
@@ -53318,24 +54371,24 @@ public class BatchEngineTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             }
+            // the scan evaluates a conjunction of comparisons with scalar sub-queries
             assertExplain("SELECT a FROM t WHERE a > (SELECT min(a) FROM u) AND a < (SELECT max(a) FROM u)", """
-                            -------------------------------------------
-                            | Id | Operation        | Table | Workers |
-                            -------------------------------------------
-                            |* 0 | Filter           |       |       1 |
-                            |  1 | ├─Table Scan     | t     |       1 |
-                            |  2 | ├─Subquery #1    |       |       1 |
-                            |  3 | │ └─Group By     |       |       1 |
-                            |  4 | │   └─Table Scan | u     |       1 |
-                            |  5 | └─Subquery #2    |       |       1 |
-                            |  6 |   └─Group By     |       |       1 |
-                            |  7 |     └─Table Scan | u     |       1 |
-                            -------------------------------------------
+                    -------------------------------------------
+                    | Id | Operation        | Table | Workers |
+                    -------------------------------------------
+                    |* 0 | Table Scan       | t     |       1 |
+                    |  1 | ├─Subquery #1    |       |       1 |
+                    |  2 | │ └─Group By     |       |       1 |
+                    |  3 | │   └─Table Scan | u     |       1 |
+                    |  4 | └─Subquery #2    |       |       1 |
+                    |  5 |   └─Group By     |       |       1 |
+                    |  6 |     └─Table Scan | u     |       1 |
+                    -------------------------------------------
 
-                              0 - filter: a > (subquery #1) AND a < (subquery #2)
-                              3 - values: [min(a)]
-                              6 - values: [max(a)]
-                            """);
+                      0 - filter: a > (subquery #1) AND a < (subquery #2)
+                      2 - values: [min(a)]
+                      5 - values: [max(a)]
+                    """);
         });
     }
 
@@ -55336,9 +56389,11 @@ public class BatchEngineTest extends AbstractCairoTest {
             try (TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
                 final long threadId = Thread.currentThread().threadId();
                 for (String shape : shapes) {
-                    final long[] leastAllocated = new long[2];
-                    for (int t = 0; t < 2; t++) {
-                        leastAllocated[t] = Long.MAX_VALUE;
+                    final long[] leastAllocated = {Long.MAX_VALUE, Long.MAX_VALUE};
+                    // the small table runs again once the large one has warmed the code up: until the JIT compiles the
+                    // open of the plan, which few executions over few rows do not reach, each open allocates more
+                    for (int round = 0; round < 3; round++) {
+                        final int t = round % 2;
                         try (RecordCursorFactory factory = select(String.format(shape, t == 0 ? "wfu_small" : "wfu_large"))) {
                             for (int execution = 0; execution < 8; execution++) {
                                 final long before = scope.getBean().getThreadAllocatedBytes(threadId);
@@ -56593,7 +57648,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             final int partitions = 32_768;
             execute("""
                     CREATE TABLE counts AS (
-                        SELECT (i % 32768)::INT k, CASE WHEN i / 32768 = 2 THEN 'Infinity'::DOUBLE
+                        SELECT (i % 32768)::INT k, CASE WHEN i / 32768 = 2 THEN 1.7976931348623157e308 * (i + 1)
                             WHEN (i / 32768) % 2 = 1 THEN (i % 32768)::DOUBLE + 0.25 END d,
                             CASE WHEN (i / 32768) % 3 = 0 THEN 1.0 END e, i::TIMESTAMP ts
                         FROM (SELECT x - 1 i FROM long_sequence(131072))
@@ -58011,6 +59066,38 @@ public class BatchEngineTest extends AbstractCairoTest {
      * The bytes the batch execution of {@code sql}, a materialized window, holds in its query's memory tracker once it
      * evaluated its rows.
      */
+    /**
+     * Checks the windows of {@link #testWindowJoinIndexesKeysAcrossOverlappingWindows} and that the join reads the rows of
+     * each key once, and not every row of every window.
+     */
+    private void assertWindowKeysIndexed(String sql) throws Exception {
+        final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+        final int[] checks = {0};
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        try (RecordCursorFactory factory = select(sql)) {
+            ((SqlExecutionContextImpl) sqlExecutionContext).with(new AtomicBooleanCircuitBreaker(engine) {
+                @Override
+                public void statefulThrowExceptionIfTrippedNoThrottle() {
+                    checks[0]++;
+                    super.statefulThrowExceptionIfTrippedNoThrottle();
+                }
+            });
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                for (int i = 1; i <= 256; i++) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(i, cursor.getRecord().getLong(0));
+                    Assert.assertEquals(i + 8192, cursor.getRecord().getLong(1));
+                    Assert.assertEquals(65, cursor.getRecord().getLong(2));
+                }
+                Assert.assertFalse(cursor.hasNext());
+            }
+            Assert.assertTrue("candidate checks: " + checks[0], checks[0] < 100_000);
+        } finally {
+            ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        }
+    }
+
     private long windowFrameHeldBytes(String sql) throws Exception {
         try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(AllowAllSecurityContext.INSTANCE)) {
             context.setQueryEngine(QueryEngine.BATCH);
@@ -58051,7 +59138,7 @@ public class BatchEngineTest extends AbstractCairoTest {
     private static void createWindowKernelTable(int rows) throws SqlException {
         execute("CREATE TABLE wk AS (SELECT x id, (x % 7)::INT k, (x % 5)::INT g, rnd_symbol('a', 'b', 'c', NULL) s, rnd_symbol('p', 'q', NULL) y, "
                 + "CASE WHEN x % 11 = 0 THEN NULL ELSE rnd_long(-1_000_000, 1_000_000, 0) END v, CASE WHEN x % 10 = 0 THEN NULL ELSE rnd_int() END i, "
-                + "CASE x % 13 WHEN 0 THEN NULL WHEN 1 THEN 'Infinity'::DOUBLE WHEN 2 THEN '-Infinity'::DOUBLE WHEN 3 THEN -0.0 "
+                + "CASE x % 13 WHEN 0 THEN NULL WHEN 1 THEN 1.7976931348623157e308 * (x + 1) WHEN 2 THEN -1.7976931348623157e308 * (x + 1) WHEN 3 THEN -0.0 "
                 + "ELSE rnd_double() * 100 - 50 END d, CASE WHEN x % 9 = 0 THEN NULL ELSE rnd_float() END f, "
                 + "CASE WHEN x % 7 = 0 THEN NULL ELSE rnd_date('1950-01-01', '2050-01-01', 0) END m, "
                 + "CASE WHEN x % 6 = 0 THEN NULL ELSE rnd_timestamp('1950-01-01', '2050-01-01', 0) END n, "
@@ -58075,7 +59162,16 @@ public class BatchEngineTest extends AbstractCairoTest {
                     .put("li_").put(type).put(", ");
         }
         calls.put("nth_value(d, 1)").put(over).put("n1, nth_value(v, 10_000)").put(over).put("nm");
-        assertWindowKernelMatchesLegacy("SELECT id, " + calls + " FROM wk");
+        // an infinity is NULL. For a frame that holds NULL alone, IGNORE NULLS yields NaN, where some of legacy's frames
+        // yield the infinity of the current row
+        final IntHashSet ignoringNulls = new IntHashSet();
+        for (int i = 0; i < types.length; i++) {
+            ignoringNulls.add(1 + 5 * i + 3);
+            ignoringNulls.add(1 + 5 * i + 4);
+        }
+        final String sql = "SELECT id, " + calls + " FROM wk";
+        assertBatchMatchesLegacy(sql, null, false, cursor -> new NullDoubleCursor(cursor, ignoringNulls));
+        assertWindowKernelCalls(sql);
     }
 
     private void assertWindowRandomDrawOrder(String sql, Rnd rnd) throws Exception {
@@ -58148,6 +59244,10 @@ public class BatchEngineTest extends AbstractCairoTest {
 
     private void assertWindowKernelMatchesLegacy(String sql) throws Exception {
         assertBatchMatchesLegacy(sql);
+        assertWindowKernelCalls(sql);
+    }
+
+    private void assertWindowKernelCalls(String sql) throws Exception {
         Assert.assertEquals(sql, 0, windowKernelLegacyCalls(sql));
         Assert.assertEquals(sql, windowKernelCachedWindows(sql, QueryEngine.LEGACY), windowKernelCachedWindows(sql, QueryEngine.BATCH));
     }
@@ -59094,33 +60194,16 @@ public class BatchEngineTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE s AS (SELECT (x % 128)::SYMBOL k, x v, timestamp_sequence(1, 1) ts "
                     + "FROM long_sequence(16384)) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE m AS (SELECT (x % 128)::SYMBOL k, timestamp_sequence(8193, 1) ts "
+            execute("CREATE TABLE m AS (SELECT (x % 128)::SYMBOL k, 8192 radius, timestamp_sequence(8193, 1) ts "
                     + "FROM long_sequence(256)) TIMESTAMP(ts) PARTITION BY DAY");
-            final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
-            final int[] checks = {0};
-            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
-            try (RecordCursorFactory factory = select("SELECT first(s.v) f, last(s.v) l, count() c FROM m WINDOW JOIN s "
-                    + "ON (m.k = s.k AND s.v > 0) RANGE BETWEEN 8192 PRECEDING AND CURRENT ROW EXCLUDE PREVAILING")) {
-                ((SqlExecutionContextImpl) sqlExecutionContext).with(new AtomicBooleanCircuitBreaker(engine) {
-                    @Override
-                    public void statefulThrowExceptionIfTrippedNoThrottle() {
-                        checks[0]++;
-                        super.statefulThrowExceptionIfTrippedNoThrottle();
-                    }
-                });
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    for (int i = 1; i <= 256; i++) {
-                        Assert.assertTrue(cursor.hasNext());
-                        Assert.assertEquals(i, cursor.getRecord().getLong(0));
-                        Assert.assertEquals(i + 8192, cursor.getRecord().getLong(1));
-                        Assert.assertEquals(65, cursor.getRecord().getLong(2));
-                    }
-                    Assert.assertFalse(cursor.hasNext());
-                }
-                Assert.assertTrue("candidate checks: " + checks[0], checks[0] < 100_000);
-            } finally {
-                ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
-                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            // the equality keys the windows wherever it stands among the conjuncts, and under bounds of the row
+            for (String windows : new String[]{
+                    "(m.k = s.k AND s.v > 0) RANGE BETWEEN 8192 PRECEDING",
+                    "(s.v > 0 AND m.k = s.k) RANGE BETWEEN 8192 PRECEDING",
+                    "(s.v > 0 AND s.v < 1_000_000 AND s.k = m.k) RANGE BETWEEN m.radius PRECEDING"
+            }) {
+                assertWindowKeysIndexed("SELECT first(s.v) f, last(s.v) l, count() c FROM m WINDOW JOIN s ON " + windows
+                        + " AND CURRENT ROW EXCLUDE PREVAILING");
             }
         });
     }
@@ -60689,9 +61772,39 @@ public class BatchEngineTest extends AbstractCairoTest {
         }
     }
 
+    private static void appendSubstrings(StringBuilder rows, int id, String substring) {
+        final String text = substring == null ? "" : substring;
+        final int length = substring == null ? -1 : substring.length();
+        rows.append(id).append('\t').append(text).append('\t').append(text).append('\t').append(length).append('\t').append(length).append('\n');
+    }
+
+    private static String substringFrom(String text, Integer start) {
+        return text == null || start == null ? null : text.substring((int) Math.min(text.length(), Math.max(0L, start - 1L)));
+    }
+
     private static void assertParallelMatchesLegacy(SqlCompiler compiler, SqlExecutionContext context, String sql) throws Exception {
         context.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory legacy = compiler.compile(sql, context).getRecordCursorFactory()) {
+            context.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory batch = compiler.compile(sql, context).getRecordCursorFactory()) {
+                for (int i = 0; i < 2; i++) {
+                    try (RecordCursor legacyCursor = legacy.getCursor(context); RecordCursor batchCursor = batch.getCursor(context)) {
+                        TestUtils.assertEquals(legacyCursor, legacy.getMetadata(), batchCursor, batch.getMetadata(), false);
+                    }
+                }
+            } finally {
+                context.setQueryEngine(QueryEngine.LEGACY);
+            }
+        }
+    }
+
+    /**
+     * Asserts that the batch result of {@code sql} matches legacy's result of {@code reference}, an equivalent query
+     * that legacy runs, over two cursors of each.
+     */
+    private static void assertParallelMatchesLegacyOf(SqlCompiler compiler, SqlExecutionContext context, String sql, String reference) throws Exception {
+        context.setQueryEngine(QueryEngine.LEGACY);
+        try (RecordCursorFactory legacy = compiler.compile(reference, context).getRecordCursorFactory()) {
             context.setQueryEngine(QueryEngine.BATCH);
             try (RecordCursorFactory batch = compiler.compile(sql, context).getRecordCursorFactory()) {
                 for (int i = 0; i < 2; i++) {
@@ -60854,8 +61967,16 @@ public class BatchEngineTest extends AbstractCairoTest {
         TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
             @Override
             public boolean onGet(Record rec, int count) {
+                if (rec.getLong(0) % 2_000 != 1) {
+                    return true;
+                }
+                if (Thread.currentThread() == consumerThread) {
+                    // the consumer's thread runs drivers as well: it leaves a morsel to a driver on a worker
+                    awaitLatch(armEntered);
+                    return true;
+                }
                 final TaskWait.Sink sink = TaskWait.current();
-                if (rec.getLong(0) % 2_000 == 1 && sink != null && Thread.currentThread() != consumerThread && isRegistered.compareAndSet(false, true)) {
+                if (sink != null && isRegistered.compareAndSet(false, true)) {
                     sink.accept(wait);
                     throw QueryPendingException.INSTANCE;
                 }
@@ -60930,14 +62051,18 @@ public class BatchEngineTest extends AbstractCairoTest {
         return sink.toString();
     }
 
+    /**
+     * The BATCH plan of {@code sql}; {@code context} keeps the engine it has.
+     */
     private static String explainBatch(SqlCompiler compiler, SqlExecutionContext context, String sql) throws SqlException {
+        final QueryEngine engine = context.getQueryEngine();
         context.setQueryEngine(QueryEngine.BATCH);
         try {
             final StringSink plan = new StringSink();
             TestUtils.printSql(compiler, context, "EXPLAIN " + sql, plan);
             return plan.toString();
         } finally {
-            context.setQueryEngine(QueryEngine.LEGACY);
+            context.setQueryEngine(engine);
         }
     }
 
@@ -61995,6 +63120,23 @@ public class BatchEngineTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * The failure that executing {@code sql} under {@code queryEngine} in {@code context} raises, or null for none.
+     */
+    private static @Nullable String failureOf(SqlCompiler compiler, SqlExecutionContext context, String sql, QueryEngine queryEngine) throws SqlException {
+        context.setQueryEngine(queryEngine);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory(); RecordCursor cursor = factory.getCursor(context)) {
+            while (cursor.hasNext()) {
+                cursor.getRecord();
+            }
+            return null;
+        } catch (CairoException | ImplicitCastException e) {
+            return e.getFlyweightMessage().toString();
+        } finally {
+            context.setQueryEngine(QueryEngine.LEGACY);
+        }
+    }
+
     private static String failureOf(RecordCursorFactory factory) throws SqlException {
         return failureOf(factory, false);
     }
@@ -62556,9 +63698,6 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     /**
-     * Sorts the rows after the header line of a printed result that ends with a line break.
-     */
-    /**
      * A table {@code t} of {@code rows} rows of a random LONG {@code r}, an INT {@code k} of 100 values and a
      * timestamp, in hourly partitions.
      */
@@ -62986,6 +64125,13 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     private void assertBatchMatchesLegacy(String sql, String timestamp, boolean isDescending) throws Exception {
+        assertBatchMatchesLegacy(sql, timestamp, isDescending, UnaryOperator.identity());
+    }
+
+    /**
+     * Compares the text of the rows, then the rows as {@code cursors} wraps the cursor of each engine.
+     */
+    private void assertBatchMatchesLegacy(String sql, String timestamp, boolean isDescending, UnaryOperator<RecordCursor> cursors) throws Exception {
         final StringSink expected = new StringSink();
         printSql(sql, expected);
         assertBatch(sql, expected.toString(), timestamp, isDescending);
@@ -62998,7 +64144,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                         RecordCursor legacyCursor = legacy.getCursor(sqlExecutionContext);
                         RecordCursor batchCursor = batch.getCursor(sqlExecutionContext)
                 ) {
-                    TestUtils.assertEquals(legacyCursor, legacy.getMetadata(), batchCursor, batch.getMetadata(), false);
+                    TestUtils.assertEquals(cursors.apply(legacyCursor), legacy.getMetadata(), cursors.apply(batchCursor), batch.getMetadata(), false);
                 }
             } finally {
                 sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
@@ -63136,6 +64282,15 @@ public class BatchEngineTest extends AbstractCairoTest {
      * suite reads them explicitly, with every table scan but the operations {@code mappedScans} reading them so, see
      * {@link #explicitReads}, in the text formats that show details.
      */
+    private void assertExplainNoLeakCheck(String sql, String expected) throws Exception {
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        try {
+            assertQuery("EXPLAIN " + sql).noLeakCheck().noRandomAccess().expectSize().returns("QUERY PLAN\n" + explicitReads(expected));
+        } finally {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        }
+    }
+
     private void assertExplain(String sql, String expected, int... mappedScans) throws Exception {
         // the BASIC format shows no details, and the plan of the JSON format states each one
         final String plan = sql.regionMatches(true, 0, "(FORMAT BASIC)", 0, 14) || sql.regionMatches(true, 0, "(FORMAT JSON)", 0, 13)
@@ -65484,6 +66639,61 @@ public class BatchEngineTest extends AbstractCairoTest {
                     return sink;
                 }
             };
+        }
+    }
+
+    /**
+     * The rows of a cursor, in whose {@code columns} an infinity, which is NULL, reads as NaN.
+     */
+    private static final class NullDoubleCursor extends DelegatingRecord implements NoRandomAccessRecordCursor {
+        private final IntHashSet columns;
+        private final RecordCursor cursor;
+
+        private NullDoubleCursor(RecordCursor cursor, IntHashSet columns) {
+            this.base = cursor.getRecord();
+            this.columns = columns;
+            this.cursor = cursor;
+        }
+
+        @Override
+        public void close() {
+            cursor.close();
+        }
+
+        @Override
+        public double getDouble(int col) {
+            final double value = base.getDouble(col);
+            return Numbers.isNull(value) && columns.contains(col) ? Double.NaN : value;
+        }
+
+        @Override
+        public Record getRecord() {
+            return this;
+        }
+
+        @Override
+        public SymbolTable getSymbolTable(int columnIndex) {
+            return cursor.getSymbolTable(columnIndex);
+        }
+
+        @Override
+        public boolean hasNext() {
+            return cursor.hasNext();
+        }
+
+        @Override
+        public long preComputedStateSize() {
+            return cursor.preComputedStateSize();
+        }
+
+        @Override
+        public long size() {
+            return cursor.size();
+        }
+
+        @Override
+        public void toTop() {
+            cursor.toTop();
         }
     }
 

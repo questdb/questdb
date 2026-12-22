@@ -84,8 +84,8 @@ public class CastLongToSymbolFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
-            return arg.getComplexity();
+        public int getOwnComplexity() {
+            return COMPLEXITY_NONE;
         }
 
         public int intern(long value) {

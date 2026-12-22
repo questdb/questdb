@@ -57,9 +57,8 @@ final class BatchCursorComparison extends BatchScalarCursor implements FixedWidt
     // the cursor that holds the sub-query's value: this one, or the first driver's, which it shares, see configure
     private BatchCursorComparison value;
 
-    private BatchCursorComparison(FunctionExpression call, FixedWidthKernel left, TextKernel textLeft, int leftType, BoundExpression right, char operation, boolean negated, BatchExpressionCompiler owner) {
+    private BatchCursorComparison(FixedWidthKernel left, TextKernel textLeft, int leftType, BoundExpression right, char operation, boolean negated, BatchExpressionCompiler owner) {
         super(right, owner);
-        shared = owner.shareScalar(call, this);
         this.left = left;
         this.textLeft = textLeft;
         this.textSink = textLeft != null || leftType == ColumnType.NULL ? new StringSink() : null;
@@ -90,7 +89,7 @@ final class BatchCursorComparison extends BatchScalarCursor implements FixedWidt
         final TextKernel text = leftType == ColumnType.STRING ? owner.text(operand, input) : null;
         final FixedWidthKernel left = leftType == ColumnType.NULL ? row -> Numbers.LONG_NULL
                 : leftType == ColumnType.STRING ? null : owner.argument(operand, leftType, input);
-        return new BatchCursorComparison(call, left, text, leftType, right, operation, operands.isNegated(), owner);
+        return new BatchCursorComparison(left, text, leftType, right, operation, operands.isNegated(), owner);
     }
 
     @Override
@@ -130,7 +129,7 @@ final class BatchCursorComparison extends BatchScalarCursor implements FixedWidt
 
     @Override
     protected void configure() {
-        value = shared == null ? this : (BatchCursorComparison) shared.source();
+        value = (BatchCursorComparison) source();
         if (ColumnType.isTimestamp(leftType) || leftType == ColumnType.NULL && rightTag == ColumnType.TIMESTAMP) {
             mode = ColumnType.TIMESTAMP;
             driver = ColumnType.getTimestampDriver(leftType == ColumnType.NULL ? rightType : rightTag == ColumnType.TIMESTAMP

@@ -97,15 +97,21 @@ public class SqlFilterGenerationOwnershipTest extends AbstractCairoTest {
                         fixture.assertLongInstantiationFaultSweep(compiler, sqlExecutionContext, sql);
                         fixture.failLongClose(null);
                     }
-                    // the second column's kernel fails to compile after the projection made the first column's copy
+                    // the plan compiles both columns and frees them, then the build does: the second column's kernel fails to
+                    // compile in each
                     final String sql = "SELECT owned_long(a) o, owned_long(k) p FROM t";
-                    fixture.reset();
-                    fixture.failLongCompilation(2);
-                    final SqlException failure = Assert.assertThrows(SqlException.class, () -> compiler.compile(sql, sqlExecutionContext));
-                    Assert.assertEquals(sql.lastIndexOf("owned_long"), failure.getPosition());
-                    TestUtils.assertEquals(OwnershipFixture.LONG_COMPILATION_FAULT, failure.getFlyweightMessage());
-                    final int instantiationCount = fixture.longCount();
-                    // only the projection's own copy fails to close: the binder's copies close before it
+                    int instantiationCount = 0;
+                    for (int compilation = 2; compilation < 5; compilation += 2) {
+                        fixture.reset();
+                        fixture.failLongCompilation(compilation);
+                        final SqlException failure = Assert.assertThrows(SqlException.class, () -> compiler.compile(sql, sqlExecutionContext));
+                        Assert.assertEquals(sql.lastIndexOf("owned_long"), failure.getPosition());
+                        TestUtils.assertEquals(OwnershipFixture.LONG_COMPILATION_FAULT, failure.getFlyweightMessage());
+                        fixture.assertAllClosedOnce();
+                        instantiationCount = fixture.longCount();
+                    }
+                    // only the built projection's copy of the first column, the last one, fails to close
+                    Assert.assertEquals(3, instantiationCount);
                     final RuntimeException closeFailure = new RuntimeException("owned_long close");
                     fixture.reset();
                     fixture.failLongClose(closeFailure, instantiationCount - 1);

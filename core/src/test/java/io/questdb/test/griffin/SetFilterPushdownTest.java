@@ -499,8 +499,10 @@ public class SetFilterPushdownTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = compiler.compile(subquery, sqlExecutionContext).getRecordCursorFactory()) {
                     final ObjList<CursorExpression> cursors = new ObjList<>();
                     collectCursors(compiler.getPlanForTesting(), cursors);
-                    Assert.assertEquals(2, cursors.size());
+                    // the residual over the set, the filter of that branch, and the intervals its scan takes from the filter
+                    Assert.assertEquals(3, cursors.size());
                     Assert.assertSame(cursors.getQuick(0).getSubquery(), cursors.getQuick(1).getSubquery());
+                    Assert.assertSame(cursors.getQuick(0).getSubquery(), cursors.getQuick(2).getSubquery());
                     Assert.assertEquals(1, countSetResiduals(compiler.getPlanForTesting()));
                     assertRowsOnly(factory, "id\n2\n3\n12\n13\n");
                 }

@@ -29,18 +29,32 @@ import io.questdb.griffin.SqlException;
 import io.questdb.std.QuietCloseable;
 
 /**
- * A table scan that a join reads directly, without a pipeline: the probing scan of its drivers, the copy of a block
- * join, or the table of a time-frame lookup. The join reads the frames of the scan, which its read path keeps, see
- * {@link ReadPathPolicy.Reason#JOIN_FRAMES}. Each execution builds the scan from its description; the scope of the
- * plan's first execution keeps the scan whose runtime intervals extracted as the plan was described, see
+ * A scan that a join reads directly, without a pipeline: the probing scan of its drivers, of a table or of a table
+ * function whose rows come in page frames, see {@link BatchSegmentPlanner#drivingScan}, the copy of a block join, or the
+ * table of a time-frame lookup. The join reads the frames of the scan, which its read path keeps, see
+ * {@link ReadPathPolicy.Reason#JOIN_FRAMES}. Each execution builds the scan from its description, see
  * {@link BatchSegmentPlanner#scan}.
  */
 final class JoinScan implements QuietCloseable {
-    private final ScanDescriptor described;
+    private final TableScanDescriptor described;
 
-    JoinScan(ScanDescriptor described) {
+    JoinScan(TableScanDescriptor described) {
         this.described = described;
         described.getReadPath().require(ReadPathPolicy.Reason.JOIN_FRAMES);
+    }
+
+    /**
+     * What EXPLAIN shows of the scan, see {@link #show}.
+     */
+    ExplainNode explain() {
+        return described.explain();
+    }
+
+    /**
+     * Shows the scan in EXPLAIN as {@code label}, see {@link Described#show}.
+     */
+    ExplainNode show(ExplainNode label) {
+        return described.show(label);
     }
 
     @Override

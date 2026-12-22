@@ -135,6 +135,11 @@ final class WindowFunctions extends WindowCalls {
         return resultSymbolTables.getQuick(index);
     }
 
+    @Override
+    boolean isResultSymbolTableStatic(int index, RecordMetadata input) {
+        return functions.getQuick(index) instanceof SymbolFunction symbol && symbol.isSymbolTableStatic();
+    }
+
     @Nullable SavedPosition getSaved() {
         return saved;
     }

@@ -25,21 +25,36 @@
 
 package io.questdb.griffin.batch;
 
-import org.jetbrains.annotations.Nullable;
-
 /**
  * What a plan describes of an operator: the facts that the planners and the pipeline read before any execution builds
  * the operator, and how an execution builds the operator of each of its drivers, see {@link Described}.
  */
 abstract class OperatorDescriptor<T extends BatchOperator> extends Described<T> {
-    private @Nullable BatchTraits traits;
+    private final BatchTraits traits;
 
     /**
      * {@code traits}: what every operator the descriptor builds declares about its output, see
-     * {@link BatchOperator#traits()}, or null where the first build learns them.
+     * {@link BatchOperator#traits()}.
      */
-    OperatorDescriptor(@Nullable BatchTraits traits) {
+    OperatorDescriptor(BatchTraits traits) {
         this.traits = traits;
+    }
+
+    /**
+     * {@code planData}: see {@link Described#Described(ExpressionPlanData)}.
+     */
+    OperatorDescriptor(ExpressionPlanData planData, BatchTraits traits) {
+        super(planData);
+        this.traits = traits;
+    }
+
+    /**
+     * What EXPLAIN shows of the operator over {@code input}, the tree of its input: its labels, see
+     * {@link #explainOver}, or the input where the operator shows as part of it. {@code workers}: the drivers that run
+     * the operator, which its labels show, or 0 where they show their own.
+     */
+    ExplainNode explain(ExplainNode input, int workers) {
+        return explainOver(input, null, workers);
     }
 
     /**
@@ -54,7 +69,6 @@ abstract class OperatorDescriptor<T extends BatchOperator> extends Described<T> 
      * builds declares the same.
      */
     final BatchTraits traits() {
-        assert traits != null : "the descriptor's first build learns its traits";
         return traits;
     }
 
@@ -62,12 +76,5 @@ abstract class OperatorDescriptor<T extends BatchOperator> extends Described<T> 
     boolean describes(T operator) {
         return operator.traits().equals(traits) && operator.hasDeferredProjection(false) == hasDeferredProjection(false)
                 && operator.hasDeferredProjection(true) == hasDeferredProjection(true);
-    }
-
-    @Override
-    void learn(T first) {
-        if (traits == null) {
-            traits = first.traits();
-        }
     }
 }

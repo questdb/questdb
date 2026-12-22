@@ -32,29 +32,24 @@ import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.lv.BatchLiveViewWindowFactory;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.InstantiatedIntervalBounds;
 import io.questdb.griffin.IntervalAnalysis;
 import io.questdb.griffin.IntervalExtractor;
-import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TableFunctionSources;
 import io.questdb.griffin.batch.BatchAggregatePlanner.Fusion;
 import io.questdb.griffin.batch.BatchAggregatePlanner.FusionInput;
 import io.questdb.griffin.batch.BatchSetPlanner.SetScan;
-import io.questdb.griffin.engine.functions.CursorFunction;
-import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
+import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
-import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
@@ -75,10 +70,9 @@ import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.UnaryPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
+import io.questdb.griffin.plan.logical.WindowJoinStep;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.BytecodeAssembler;
-import io.questdb.std.IntHashSet;
-import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
@@ -87,7 +81,6 @@ import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.batch.BatchOperatorLowering.isSortLimit;
 import static io.questdb.griffin.batch.BatchRuntime.executionDriverCount;
-import static io.questdb.griffin.batch.PlanRules.firstUnstable;
 import static io.questdb.griffin.batch.PlanRules.hasDynamicSymbol;
 import static io.questdb.griffin.batch.PlanRules.hasUnstableStage;
 import static io.questdb.griffin.batch.PlanRules.hasWalWait;
@@ -118,6 +111,7 @@ public final class BatchPlanGenerator {
     // the planners keep no state of their own: they read and write the generation state of this generator
     final BatchAggregatePlanner aggregates = new BatchAggregatePlanner(this);
     final BatchPlanExplainer explainer = new BatchPlanExplainer(this);
+    final JoinStepLayout joinSteps = new JoinStepLayout(this);
     final BatchJoinPlanner joins = new BatchJoinPlanner(this);
     final LiveViewStages liveViews = new LiveViewStages(this);
     final BatchOperatorLowering lowering = new BatchOperatorLowering(this);
@@ -132,25 +126,16 @@ public final class BatchPlanGenerator {
     final SharedResults sharedResults = new SharedResults(this);
     // the sub-queries of the plan the generator describes or builds an execution of
     final SubqueryCatalog subqueries = new SubqueryCatalog(this);
-    LogicalPlan deferredResultStage;
-    boolean hasExternalDataSource;
-    boolean hasUnstableUpdateSet;
     // the result feeds a table writer, which reads only the text of its SYMBOL columns
     boolean isTableWriterResult;
     // how the scans of the plan the generator describes read their tables
     ReadPathPolicy readPaths;
-    ScanPlan requiredRowIdScan;
     // the cache of the plan being generated; live view input stages and their sub-queries compile with none
     @Nullable BatchArtifactCache artifacts;
-    // the plan or one of its sub-queries runs a JIT-compiled filter
-    boolean hasCompiledFilter;
-    // every scan the generation read builds for each execution, see ScanDescriptor#buildsEachExecution
-    boolean isReusable;
-    // the table the UPDATE the generator describes writes, whose filters compile only under WAL application
-    TableToken updateTable;
+    // extracts the runtime intervals of the scans of an execution that the generator instantiates, see
+    // ExecutionScope#extractIntervals
+    private final ExecutionScope.IntervalSource executionIntervals;
     private ObjList<AbstractPartitionFrameCursorFactory> tableScans;
-    // the assignments of the UPDATE the generator describes, see #update
-    private @Nullable UpdateAssignments assignments;
     // the frames of the reads of tables the plan proves empty, which a sub-query shares with its parent, as tableScans
     private ObjList<PartitionFrameCursorFactory> emptyReads;
 
@@ -175,18 +160,46 @@ public final class BatchPlanGenerator {
         this.planTables = planTables;
         this.intervalBounds = new InstantiatedIntervalBounds(functionInstantiator, true);
         this.intervals = new IntervalExtractor(configuration);
+        this.executionIntervals = this::extractExecutionIntervals;
         this.intervalAnalysis = new IntervalAnalysis(configuration);
     }
 
     public void compileLiveViewStages(WindowPlan window, @Nullable ProjectPlan output, BatchLiveViewWindowFactory stage,
                                       SqlExecutionContext context) throws SqlException {
         // the stages belong to no plan: they build the operators of the live view at once
-        state.begin(new ExecutionScope(executionDriverCount(context), null, asm, compiledPredicates, functionInstantiator, context, new ObjList<>(),
-                new ObjList<>()));
+        state.begin(new ExecutionScope(executionDriverCount(context), null, asm, compiledPredicates, functionInstantiator, executionIntervals, context,
+                new ObjList<>(), new ObjList<>()));
         try {
             liveViews.compile(window, output, stage);
         } finally {
             state.end();
+        }
+    }
+
+    /**
+     * Extracts the runtime intervals of {@code scan}, over partitions of {@code partitionBy}, in {@code context}, which
+     * the caller owns: the intervals its predicate bounds, the range a context imposes on its table, such as a
+     * materialized view refresh's, and the intervals of its window join. The bound source builds the functions of the
+     * bounds, and records how while a template records, see {@link InstantiatedIntervalBounds#beginTemplate}.
+     */
+    RuntimeIntrinsicIntervalModel extractIntervals(ScanPlan scan, int partitionBy, SqlExecutionContext context) throws SqlException {
+        final BoundExpression predicate = scan.getIntervalPredicate();
+        intervals.of(scan.getNativeTimestampType());
+        try {
+            if (predicate != null) {
+                intervals.extract(predicate, scan.getNativeTimestampColumnId(), scan.getOutput(), intervalBounds, expressionRewriter, scan.getDepth(), context);
+            }
+            if (context.isOverriddenIntrinsics(scan.getTableToken())) {
+                intervals.override(scan.getTableToken(), context);
+            }
+            final WindowJoinStep join = scan.getJoinIntervalStep();
+            if (join != null) {
+                final int type = scan.getNativeTimestampType();
+                intervals.merge(scan.getJoinIntervals(), join.getIntervalLo(type), join.getIntervalHi(type));
+            }
+            return intervals.build(partitionBy);
+        } finally {
+            intervals.clear();
         }
     }
 
@@ -207,7 +220,7 @@ public final class BatchPlanGenerator {
         this.isTableWriterResult = isTableWriterResult;
         this.readPaths = new ReadPathPolicy(configuration, isPageFrameRead, executionContext.isPartitionFormatChangeTolerated());
         try {
-            return generate(root, executionContext, null, artifacts, null);
+            return generate(root, executionContext, null, artifacts);
         } finally {
             this.isTableWriterResult = false;
             this.readPaths = null;
@@ -215,23 +228,10 @@ public final class BatchPlanGenerator {
     }
 
     /**
-     * Builds another execution of a prepared plan: instantiates the descriptors of {@code plan} when they are reusable,
-     * see {@link BatchPlan#isReusable()}, and otherwise, for a plan whose scan builds once, see
-     * {@link ScanDescriptor#buildsEachExecution}, generates the plan again, as
-     * {@link #generate(LogicalPlan, SqlExecutionContext, boolean, boolean, BatchArtifactCache)} generates it, and keeps
-     * only the execution.
+     * Builds another execution of a prepared plan: instantiates the descriptors of {@code plan}, with the code of
+     * {@code artifacts}, the plan's cache.
      */
-    public BatchExecution generateExecution(
-            LogicalPlan root,
-            SqlExecutionContext executionContext,
-            boolean isTableWriterResult,
-            boolean isPageFrameRead,
-            BatchArtifactCache artifacts,
-            BatchPlan plan
-    ) throws SqlException {
-        if (!plan.isReusable()) {
-            return ((BatchRecordCursorFactory) generate(root, executionContext, isTableWriterResult, isPageFrameRead, artifacts)).takeFirstExecution();
-        }
+    public BatchExecution instantiateExecution(SqlExecutionContext executionContext, BatchArtifactCache artifacts, BatchPlan plan) throws SqlException {
         begin(executionContext, artifacts, null);
         subqueries.ofPlans(plan.getSubqueryPlans());
         BatchExecution execution = null;
@@ -251,8 +251,9 @@ public final class BatchPlanGenerator {
 
     /**
      * The sub-query {@code subquery} of the plan whose execution {@code parent} builds, which shares the parent's
-     * artifact cache, or of the live view input stages {@code parent} compiles. The first consumer adopts its prepared
-     * factory and later consumers instantiate the reusable child plan.
+     * artifact cache, or of the live view input stages {@code parent} compiles: each consumer instantiates the plan the
+     * parent's generation prepared for it, see {@link #prepareSubquery}, and a sub-query of the stages, which belong to
+     * no plan, generates whole.
      */
     public RecordCursorFactory generate(Subquery subquery, SqlExecutionContext executionContext, BatchPlanGenerator parent) throws SqlException {
         return generate(subquery, executionContext, parent, false);
@@ -266,26 +267,56 @@ public final class BatchPlanGenerator {
      */
     public RecordCursorFactory generate(Subquery subquery, SqlExecutionContext executionContext, BatchPlanGenerator parent, boolean isPageFrameRead)
             throws SqlException {
-        final BatchRecordCursorFactory prepared = parent.subqueries.takePrepared(subquery, isPageFrameRead);
-        if (prepared != null) {
-            return prepared;
-        }
-        final SubqueryPlan plan = parent.subqueries.describedSubquery(subquery.getRoot(), isPageFrameRead);
+        final SubqueryPlan plan = parent.subqueries.describedSubquery(subquery, isPageFrameRead);
         return plan != null ? instantiateSubquery(plan, executionContext, parent)
-                : generateChild(subquery, executionContext, parent, isPageFrameRead, null);
+                : generateChild(subquery, executionContext, parent, isPageFrameRead);
     }
 
-    /** Generates the child before its consumer is instantiated, sharing the containing statement's EXPLAIN numbers. */
-    public BatchRecordCursorFactory prepareSubquery(Subquery subquery, SqlExecutionContext context, BatchPlanGenerator parent, boolean pageFrames)
+    /**
+     * The plan of the sub-query {@code subquery} of the plan {@code parent} generates, from which each execution of the
+     * parent, the first included, builds the sub-query of each consumer, see {@link SubqueryPlan#instantiate}: the
+     * generation builds no execution of it. With {@code pageFrames}, its consumer reads the page frames of its scan. The
+     * plan shares the containing statement's EXPLAIN numbers.
+     */
+    public SubqueryPlan prepareSubquery(Subquery subquery, SqlExecutionContext context, BatchPlanGenerator parent, boolean pageFrames)
             throws SqlException {
-        return generateChild(subquery, context, parent, pageFrames, parent.printer);
+        final BatchTestHooks.CompileObserver observer = context.getCairoEngine().getBatchTestHooks().getCompileObserver();
+        if (observer != null) {
+            observer.onGenerate();
+        }
+        readPaths = new ReadPathPolicy(configuration, pageFrames, context.isPartitionFormatChangeTolerated());
+        final boolean ownsSnapshots = begin(context, parent.artifacts, parent);
+        SubqueryPlan prepared = null;
+        Throwable failure = null;
+        try {
+            final GeneratedPlan generated = generatePlan(subquery.getRoot(), context, parent.printer);
+            try {
+                prepared = new SubqueryPlan(subquery.getRoot(), generated.plan(), generated.metadata(), generated.notes(), generated.scanDirection(),
+                        state.hasExternalDataSource, state.hasCompiledFilter, pageFrames);
+            } catch (Throwable th) {
+                Misc.free(generated.plan(), th);
+                throw th;
+            }
+            return prepared;
+        } catch (Throwable th) {
+            failure = th;
+            throw th;
+        } finally {
+            readPaths = null;
+            end(ownsSnapshots, failure, prepared);
+        }
     }
 
-    private BatchRecordCursorFactory generateChild(Subquery subquery, SqlExecutionContext context, BatchPlanGenerator parent, boolean pageFrames,
-                                                   @Nullable LogicalPlanPrinter enclosing) throws SqlException {
+    /**
+     * The sub-query {@code subquery} of live view input stages, which {@code parent} compiles without a plan that could
+     * hold the sub-query's.
+     */
+    private BatchRecordCursorFactory generateChild(Subquery subquery, SqlExecutionContext context, BatchPlanGenerator parent, boolean pageFrames)
+            throws SqlException {
+        assert !parent.subqueries.hasPlans() : "an execution builds a sub-query that no node of its plan claims";
         readPaths = new ReadPathPolicy(configuration, pageFrames, context.isPartitionFormatChangeTolerated());
         try {
-            return generate(subquery.getRoot(), context, parent, parent.artifacts, enclosing);
+            return generate(subquery.getRoot(), context, parent, parent.artifacts);
         } finally {
             readPaths = null;
         }
@@ -295,8 +326,7 @@ public final class BatchPlanGenerator {
             LogicalPlan root,
             SqlExecutionContext executionContext,
             @Nullable BatchPlanGenerator parent,
-            @Nullable BatchArtifactCache artifacts,
-            @Nullable LogicalPlanPrinter enclosing
+            @Nullable BatchArtifactCache artifacts
     ) throws SqlException {
         final BatchTestHooks.CompileObserver observer = executionContext.getCairoEngine().getBatchTestHooks().getCompileObserver();
         if (observer != null) {
@@ -306,7 +336,7 @@ public final class BatchPlanGenerator {
         BatchRecordCursorFactory factory = null;
         Throwable failure = null;
         try {
-            factory = generateFactory(root, executionContext, enclosing);
+            factory = generateFactory(root, executionContext);
             if (ownsSnapshots) {
                 factory.shareTableSnapshots(tableScans);
                 factory.setWalTargets(functionInstantiator.takeWalTargets());
@@ -355,9 +385,21 @@ public final class BatchPlanGenerator {
         final boolean ownsSnapshots = parent == null || parent.tableScans == null;
         tableScans = ownsSnapshots ? new ObjList<>() : parent.state.scope().getTableScans();
         emptyReads = ownsSnapshots ? new ObjList<>() : parent.state.scope().getEmptyReads();
-        state.begin(new ExecutionScope(executionDriverCount(executionContext), artifacts, asm, compiledPredicates, functionInstantiator, executionContext,
-                tableScans, emptyReads));
+        state.begin(new ExecutionScope(executionDriverCount(executionContext), artifacts, asm, compiledPredicates, functionInstantiator, executionIntervals,
+                executionContext, tableScans, emptyReads));
         return ownsSnapshots;
+    }
+
+    /**
+     * The runtime intervals of {@code scan} for an execution the generator instantiates, see
+     * {@link ExecutionScope#extractIntervals}: the planning of the scan knows whether they wait for WAL progress.
+     */
+    private RuntimeIntrinsicIntervalModel extractExecutionIntervals(ScanPlan scan, int partitionBy, SqlExecutionContext context) throws SqlException {
+        try {
+            return extractIntervals(scan, partitionBy, context);
+        } finally {
+            intervalBounds.takeSuspendable();
+        }
     }
 
     /** Transfers the result to the caller only after all temporary planning resources have been released. */
@@ -377,7 +419,6 @@ public final class BatchPlanGenerator {
             failure = Misc.foldCleanupFailure(failure, th);
         }
         failure = subqueries.clear(failure);
-        assignments = null;
         tableScans = null;
         emptyReads = null;
         asm.setDefinedClasses(null);
@@ -391,22 +432,26 @@ public final class BatchPlanGenerator {
     }
 
     /**
-     * A nested child shares its enclosing SQL printer's sub-query numbers.
+     * The factory of the plan of {@code root}, with the plan's first execution, see {@link #generatePlan}.
      */
-    private BatchRecordCursorFactory generateFactory(LogicalPlan root, SqlExecutionContext executionContext, @Nullable LogicalPlanPrinter enclosing)
+    private BatchRecordCursorFactory generateFactory(LogicalPlan root, SqlExecutionContext executionContext) throws SqlException {
+        final GeneratedPlan generated = generatePlan(root, executionContext, null);
+        return newFactory(generated.metadata(), generated.plan(), generated.notes(), generated.scanDirection(), generated.table());
+    }
+
+    /**
+     * Generates the plan of {@code root}, which the caller owns, and builds no execution of it. A nested child shares its
+     * enclosing SQL printer's sub-query numbers.
+     */
+    private GeneratedPlan generatePlan(LogicalPlan root, SqlExecutionContext executionContext, @Nullable LogicalPlanPrinter enclosing)
             throws SqlException {
-        state.chain.clear();
-        state.plan(Parallelism.of(executionContext));
-        hasCompiledFilter = false;
-        hasExternalDataSource = false;
-        isReusable = true;
+        final ScanPlan updated = root instanceof ProjectPlan ? LogicalPlans.updateScan(root) : null;
+        final ProjectPlan set = updated != null ? (ProjectPlan) root : null;
+        state.plan(Parallelism.of(executionContext), set, updated);
         printer.of(root, enclosing);
+        BatchFallibility.deriveValueFacts(root);
         deliveries.plan(root);
-        final ProjectPlan set = root instanceof ProjectPlan project && LogicalPlans.hasUpdateScan(project) ? project : null;
-        hasUnstableUpdateSet = set != null && firstUnstable(set.getExpressions()) != null;
-        updateTable = null;
         TableToken rowIdTable = null;
-        assignments = null;
         final ObjList<SubqueryPlan> describedSubqueries = new ObjList<>();
         subqueries.ofPlans(describedSubqueries);
         final Subplan subplan;
@@ -420,7 +465,7 @@ public final class BatchPlanGenerator {
                 // the rows of any other result are not the rows of the scan: as legacy's, its factory keeps no row ids
                 if (input instanceof ScanPlan scan && scan.isRowIdKept()
                         && scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES && scan.getScanDirection() != SortDirection.DESCENDING) {
-                    requiredRowIdScan = scan;
+                    state.requiredRowIdScan = scan;
                     rowIdTable = scan.getTableToken();
                 }
             }
@@ -429,7 +474,7 @@ public final class BatchPlanGenerator {
                 subplan = update(set);
             } else {
                 if (root instanceof ProjectPlan || root instanceof FilterPlan || root instanceof LimitPlan) {
-                    deferredResultStage = root;
+                    state.deferredResultStage = root;
                 }
                 subplan = requiresLiveGetters(root) ? deferredInput(root, true) : subplan(root);
             }
@@ -437,8 +482,8 @@ public final class BatchPlanGenerator {
             Misc.freeObjList(describedSubqueries, th);
             throw th;
         } finally {
-            deferredResultStage = null;
-            requiredRowIdScan = null;
+            state.deferredResultStage = null;
+            state.requiredRowIdScan = null;
             deliveries.clear();
             sharedResults.clear();
         }
@@ -462,13 +507,13 @@ public final class BatchPlanGenerator {
             if (isFrameCapable && subplan.pipeline().getBareSource() instanceof SegmentDescriptor segment) {
                 readPaths.servePageFrames(segment.getReadPath());
             }
-            plan = new BatchPlan(subplan.pipeline(), subplan.node(), isFrameCapable, assignments, state.adaptiveIndexes, describedSubqueries, isReusable);
+            plan = new BatchPlan(subplan.pipeline(), isFrameCapable, state.assignments, state.adaptiveIndexes, describedSubqueries);
         } catch (Throwable th) {
             Misc.freeObjList(describedSubqueries, th);
             Misc.free(subplan.pipeline(), th);
             throw th;
         }
-        return newFactory(metadata, plan, notes, scanDirection, set != null ? updateTable : rowIdTable);
+        return new GeneratedPlan(plan, metadata, notes, scanDirection, set != null ? state.getUpdateTable() : rowIdTable);
     }
 
     /**
@@ -485,7 +530,7 @@ public final class BatchPlanGenerator {
             throw th;
         }
         try {
-            return new BatchRecordCursorFactory(metadata, plan, first, notes, scanDirection, updateTable, hasExternalDataSource, hasCompiledFilter);
+            return new BatchRecordCursorFactory(metadata, plan, first, notes, scanDirection, updateTable, state.hasExternalDataSource, state.hasCompiledFilter);
         } catch (Throwable th) {
             Misc.free(first, th);
             Misc.free(plan, th);
@@ -494,19 +539,16 @@ public final class BatchPlanGenerator {
     }
 
     /**
-     * The rows of an UPDATE, whose assignments {@link #assignments} describes; the description builds their functions
-     * for the plan's first execution.
+     * The rows of an UPDATE, whose assignments {@link GenerationState#assignments} describes.
      */
     private Subplan update(ProjectPlan set) throws SqlException {
         final Subplan input = subplan(set.getChild());
         try {
-            assert updateTable != null;
             final UpdateAssignments described = new UpdateAssignments(set, input.metadata());
-            described.describe(state.scope());
-            assignments = described;
-            final ExplainNode node = subqueries.withSubqueries(new ExplainNode("Update").table(updateTable.getTableName())
-                    .detail("set", printer.projectionText(set)).output(set.getOutput()), set).child(input.node());
-            return new Subplan(input.pipeline(), described.getMetadata(), node);
+            state.assignments = described;
+            described.show(subqueries.withSubqueries(new ExplainNode("Update").table(state.getUpdateTable().getTableName())
+                    .detail("set", printer.projectionText(set)).output(set.getOutput()), set));
+            return new Subplan(input.pipeline(), described.getMetadata());
         } catch (Throwable th) {
             Misc.free(input.pipeline(), th);
             throw th;
@@ -514,21 +556,19 @@ public final class BatchPlanGenerator {
     }
 
     /**
-     * Lowers the chain from {@code top} down to {@code base} into operators over the source, as one pipeline that owns
-     * the source and the operators, on success or failure.
+     * Lowers the chain from {@code top} down to {@code base} into operators over the source, after {@code operators},
+     * as one pipeline that owns the source and the operators, on success or failure.
      */
-    Subplan pipeline(SourceDescriptor<?> source, RecordMetadata metadata, ExplainNode node, int base, int top,
-                     @Nullable ScanPlan scan, @Nullable SegmentDescriptor segment, ObjList<OperatorDescriptor<?>> operators,
-                     ObjList<ExplainNode> explained) throws SqlException {
-        return pipeline(source, metadata, node, base, top, scan, segment, operators, explained, false);
+    Subplan pipeline(SourceDescriptor<?> source, RecordMetadata metadata, int base, int top, @Nullable ScanPlan scan,
+                     @Nullable SegmentDescriptor segment, ObjList<OperatorDescriptor<?>> operators) throws SqlException {
+        return pipeline(source, metadata, base, top, scan, segment, operators, false);
     }
 
     /**
      * {@code segment}: the source, when it is a driver segment that the stages may read, or null.
      */
-    Subplan pipeline(SourceDescriptor<?> source, RecordMetadata metadata, ExplainNode node, int base, int top,
-                     @Nullable ScanPlan scan, @Nullable SegmentDescriptor segment, ObjList<OperatorDescriptor<?>> operators,
-                     ObjList<ExplainNode> explained, boolean distributeGroups) throws SqlException {
+    Subplan pipeline(SourceDescriptor<?> source, RecordMetadata metadata, int base, int top, @Nullable ScanPlan scan,
+                     @Nullable SegmentDescriptor segment, ObjList<OperatorDescriptor<?>> operators, boolean distributeGroups) throws SqlException {
         assert segment == null || segment == source;
         try {
             for (int i = top; i >= base; i--) {
@@ -540,7 +580,7 @@ public final class BatchPlanGenerator {
                 final Fusion distinctFusion;
                 final Fusion partitioned;
                 if (groupTop < i || hasUnionProjection || deferResult) {
-                    metadata = lowering.lowerOrderSensitive(i, groupTop, scan, segment, metadata, operators, explained, hasUnionProjection || deferResult);
+                    metadata = lowering.lowerOrderSensitive(i, groupTop, scan, segment, metadata, operators, hasUnionProjection || deferResult);
                     i = groupTop;
                     distributeGroups = false;
                 } else if (stage instanceof DistinctPlan distinct && distinct.getAlgorithm() == DistinctPlan.Algorithm.HASH
@@ -555,24 +595,21 @@ public final class BatchPlanGenerator {
                     operators = new ObjList<>();
                     // the lanes of a fan-out over the input, one for each driver
                     source = sets.setSegment(input, metadata, directory, distinctFusion, partials);
-                    explained.add(explainer.explain(distinct).workers(drivers).note("workers share hash partitions"));
-                    metadata = distinctFusion.finish(aggregates, metadata, operators, explained, partials, drivers, false);
+                    source.show(explainer.explain(distinct).workers(drivers).note("workers share hash partitions"));
+                    metadata = distinctFusion.finish(aggregates, metadata, operators, partials, drivers, false);
                     scan = null;
                     segment = null;
                     distributeGroups = false;
                     i--;
                 } else if (distributeGroups && state.parallelism().isParallel()
                         && (partitioned = Fusion.choose(stage, FusionInput.ORDERED_ROWS)) != null) {
-                    metadata = partitioned.finish(aggregates, metadata, operators, explained, null, 0, false);
+                    metadata = partitioned.finish(aggregates, metadata, operators, null, 0, false);
                     distributeGroups = false;
                 } else {
-                    metadata = lowering.lower(stage, scan, segment, metadata, operators, explained);
+                    metadata = lowering.lower(stage, scan, segment, metadata, operators, true);
                 }
             }
-            for (int i = 0, n = explained.size(); i < n; i++) {
-                node = explained.getQuick(i).child(node);
-            }
-            return new Subplan(PipelineDescriptor.of(source, operators), metadata, node);
+            return new Subplan(PipelineDescriptor.of(source, operators), metadata);
         } catch (Throwable th) {
             Misc.freeObjList(operators, th);
             Misc.free(source, th);
@@ -581,7 +618,7 @@ public final class BatchPlanGenerator {
     }
 
     boolean feedsResult(LogicalPlan stage) {
-        LogicalPlan plan = deferredResultStage;
+        LogicalPlan plan = state.deferredResultStage;
         while (plan != stage && plan instanceof LimitPlan limit && !isSortLimit(limit)) {
             plan = limit.getChild();
         }
@@ -609,15 +646,15 @@ public final class BatchPlanGenerator {
         if (!hasComputedProjection && !deferStage) {
             return subplan(plan);
         }
-        final LogicalPlan previous = deferredResultStage;
+        final LogicalPlan previous = state.deferredResultStage;
         Subplan input;
         try {
             if (deferStage) {
-                deferredResultStage = leaf;
+                state.deferredResultStage = leaf;
             }
             input = subplan(leaf);
         } finally {
-            deferredResultStage = previous;
+            state.deferredResultStage = previous;
         }
         for (int i = stages.size() - 1; i >= 0; i--) {
             final LogicalPlan stage = stages.getQuick(i);
@@ -628,8 +665,8 @@ public final class BatchPlanGenerator {
                 final ObjList<OperatorDescriptor<?>> operators = new ObjList<>(1);
                 try {
                     operators.add(lowering.limit(limit, null, input.metadata(), operators));
-                    final ExplainNode node = explainer.explain(limit).child(input.node());
-                    input = new Subplan(PipelineDescriptor.of(input.pipeline(), operators), input.metadata(), node);
+                    operators.getQuick(0).show(explainer.explain(limit));
+                    input = new Subplan(PipelineDescriptor.of(input.pipeline(), operators), input.metadata());
                 } catch (Throwable th) {
                     Misc.freeObjList(operators, th);
                     Misc.free(input.pipeline(), th);
@@ -649,9 +686,8 @@ public final class BatchPlanGenerator {
             final LazyProjectionDescriptor projection = new LazyProjectionDescriptor(steps, base.metadata(), memoize, waitsForWal,
                     waitsForWal, !waitsForWal, null);
             operators.add(projection);
-            projection.describe(state.scope());
-            final ExplainNode node = explainer.explain(project).child(base.node());
-            return new Subplan(PipelineDescriptor.of(base.pipeline(), operators), projection.getMetadata(), node);
+            projection.show(explainer.explain(project));
+            return new Subplan(PipelineDescriptor.of(base.pipeline(), operators), projection.getMetadata());
         } catch (Throwable th) {
             Misc.freeObjList(operators, th);
             Misc.free(base.pipeline(), th);
@@ -672,8 +708,9 @@ public final class BatchPlanGenerator {
     }
 
     /**
-     * {@code isBuildInput}: the plan is the input of a hash build, which takes the drivers of its table scan as
-     * {@link Subplan#localBuild()} when every stage of the plan runs in them.
+     * {@code isBuildInput}: the plan is the input of a hash build, which takes the drivers of its scan, of a table or of
+     * a table function whose rows come in page frames, as {@link Subplan#localBuild()} when every stage of the plan runs
+     * in them.
      */
     Subplan subplan(LogicalPlan plan, @Nullable SetScan set, boolean isBuildInput) throws SqlException {
         final int base = state.chain.size();
@@ -693,22 +730,18 @@ public final class BatchPlanGenerator {
             if (read >= 0) {
                 return sharedResults.sharedReadSubplan(read, base);
             }
-            if (leaf instanceof ScanPlan scan && scan.isUpdate()) {
-                updateTable = scan.getTableToken();
-            }
             return switch (leaf) {
                 case ScanPlan scan when scan.getAccessPath() == ScanPlan.AccessPath.UPDATE_STUB && scan.isUpdate() -> segments.updateStubSubplan(scan, base);
                 case ScanPlan scan when scan.getAccessPath() == ScanPlan.AccessPath.UPDATE_STUB -> segments.emptyScanSubplan(scan, base);
                 case ScanPlan scan when scan.getAccessPath() == ScanPlan.AccessPath.POSTING_DISTINCT -> segments.distinctKeysSubplan(scan, base);
                 case ScanPlan scan when isEmpty(scan) -> segments.emptyScanSubplan(scan, base);
                 case ScanPlan scan -> segments.scanSubplan(scan, base, set, isBuildInput);
-                case FunctionSourcePlan source -> segments.functionSourceSubplan(source, base);
+                case FunctionSourcePlan source -> segments.functionSourceSubplan(source, base, isBuildInput);
                 case FilterPlan filter -> {
                     final Subplan input = emptied(subplan(filter.getChild()), filter.getOutput());
-                    yield pipeline(input.pipeline(), input.metadata(), input.node(), base, state.chain.size() - 1, null, null, new ObjList<>(),
-                            new ObjList<>());
+                    yield pipeline(input.pipeline(), input.metadata(), base, state.chain.size() - 1, null, null, new ObjList<>());
                 }
-                case SetOperationPlan operation -> sets.setOperationSubplan(operation, base, operation == deferredResultStage,
+                case SetOperationPlan operation -> sets.setOperationSubplan(operation, base, operation == state.deferredResultStage,
                         set == null ? null : set.aggregate());
                 case JoinPlan join -> joins.joinSubplan(join, base);
                 case WindowJoinPlan join -> timeSeriesJoins.windowJoinSubplan(join, base);
@@ -734,20 +767,17 @@ public final class BatchPlanGenerator {
                     || filtered.metadata().getTimestampIndex() == open.metadata().getTimestampIndex()
                     ? open.metadata() : GenericRecordMetadata.copyOfSansTimestamp(open.metadata());
             source = new GuardedReadDescriptor(filtered.pipeline(), open.pipeline(), read.getGuard(), emptySchema);
-            final ExplainNode filteredNode = filtered.node();
-            final ExplainNode openNode = open.node();
             filtered = null;
             open = null;
-            source.describe(state.scope());
-            final ExplainNode node = subqueries.withSubqueries(
+            source.show(subqueries.withSubqueries(
                     new ExplainNode("Conditional Filter")
                             .predicate("guard", printer.expressionText(read.getGuard()))
                             .output(read.getOutput()),
                     read
-            ).child(filteredNode).child(openNode);
+            ));
             final GuardedReadDescriptor described = source;
             source = null;
-            return pipeline(described, metadata, node, base, state.chain.size() - 1, null, null, new ObjList<>(), new ObjList<>());
+            return pipeline(described, metadata, base, state.chain.size() - 1, null, null, new ObjList<>());
         } catch (Throwable th) {
             Misc.free(source, th);
             if (open != null) {
@@ -766,289 +796,36 @@ public final class BatchPlanGenerator {
      * reads of tables the input holds, see {@link EmptiedDescriptor}. Takes the input.
      */
     Subplan emptied(Subplan input, OutputSchema output) {
-        return new Subplan(PipelineDescriptor.of(new EmptiedDescriptor(input.pipeline()), new ObjList<>()), input.metadata(),
-                new ExplainNode("Empty Scan").output(output));
-    }
-
-    Function recordFunction(BoundExpression expression, OutputSchema input, RecordMetadata metadata) throws SqlException {
-        return BatchExpression.recordFunction(expression, input, metadata, functionInstantiator, state.context(), null);
+        final EmptiedDescriptor emptied = new EmptiedDescriptor(input.pipeline());
+        emptied.show(new ExplainNode("Empty Scan").output(output));
+        return new Subplan(PipelineDescriptor.of(emptied, new ObjList<>()), input.metadata());
     }
 
     /**
-     * The cursor argument of a call over a table function, whose factory the batch engine reads through a batch
-     * source, see {@link CursorBatchSource#of}; any other cursor argument is returned as it is.
+     * The descriptor of a filter of rows of {@code metadata}, which the predicate reads all columns of, see
+     * {@link #describeFilter(BoundExpression, FilterPlan.Algorithm, OutputSchema, RecordMetadata, RecordMetadata, FilterDescriptor.DriverReads)}.
      */
-    public static Function cursorArgument(Function function, BoundExpression expression, SqlExecutionContext context) throws SqlException {
-        if (!(expression instanceof FunctionExpression call) || !(function instanceof CursorFunction cursor)
-                || cursor.getRecordCursorFactory() instanceof BatchRecordCursorFactory) {
-            return function;
-        }
-        final RecordCursorFactory factory = cursor.swapRecordCursorFactory(null);
-        Closeable owned = factory;
-        try {
-            final RecordMetadata metadata = CursorBatchSource.metadataOf(factory, context);
-            final int direction = factory.getScanDirection();
-            final boolean external = factory.usesExternalDataSource();
-            final BatchSource source;
-            final TableScan scan;
-            if (factory instanceof BatchScanProvider provider) {
-                scan = provider.newScan(metadata, null);
-                owned = scan;
-                final ObjList<ObjList<BatchOperator>> stages = new ObjList<>(1);
-                stages.add(new ObjList<>());
-                source = new DriverSegment(context.getCairoEngine().getConfiguration(), scan, metadata, stages, ChainTraits.ofOperators(stages.getQuick(0), 0),
-                        null, BatchRuntime.BATCH_ROW_COUNT, BatchDelivery.RESULT, false, new SegmentSpec());
-            } else {
-                final IntList indexes = new IntList(metadata.getColumnCount());
-                for (int i = 0; i < metadata.getColumnCount(); i++) {
-                    indexes.add(i);
-                }
-                scan = null;
-                source = CursorBatchSource.of(factory, indexes);
-            }
-            owned = source;
-            final BatchPipeline pipeline = BatchPipeline.of(source, new ObjList<>());
-            owned = pipeline;
-            final BatchRecordCursorFactory batch = new BatchRecordCursorFactory(metadata, pipeline, new ExplainNode(call.getName()).output(metadata),
-                    direction, scan, external);
-            cursor.swapRecordCursorFactory(batch);
-            return cursor;
-        } catch (Throwable th) {
-            Misc.free(owned, th);
-            throw th;
-        }
+    FilterDescriptor describeFilter(BoundExpression predicate, @Nullable FilterPlan.Algorithm algorithm, OutputSchema input, RecordMetadata metadata)
+            throws SqlException {
+        return describeFilter(predicate, algorithm, input, metadata, metadata, FilterDescriptor.DriverReads.NONE);
     }
 
     /**
      * The descriptor of a filter of rows of {@code rowMetadata}, whose leading columns {@code metadata} describes the
-     * predicate over, see {@link FilterDescriptor}; the scope keeps the filter of the first execution it builds for
-     * the first driver. Where the plan proves, by {@code algorithm}, that the predicate has one value for the
-     * execution, the predicate reads no row, and the filter evaluates it once when it opens. {@code sharedKeys} and
-     * {@code sharedScalars}: see {@link FilterDescriptor}.
+     * predicate over, see {@link FilterDescriptor}. Where the plan proves, by {@code algorithm}, that the predicate has
+     * one value for the execution, the predicate reads no row, and the filter evaluates it once when it opens.
      */
     FilterDescriptor describeFilter(BoundExpression predicate, @Nullable FilterPlan.Algorithm algorithm, OutputSchema input, RecordMetadata metadata,
-                                    RecordMetadata rowMetadata, @Nullable Handle<ObjList<BatchFilter>> sharedKeys,
-                                    @Nullable Handle<ExpressionPlanData.ScalarResults> sharedScalars, @Nullable IntHashSet lateColumns)
-            throws SqlException {
+                                    RecordMetadata rowMetadata, FilterDescriptor.DriverReads driverReads) throws SqlException {
         // the filter of a non-WAL UPDATE runs no compiled filter
-        final boolean isJitAllowed = updateTable == null || state.context().isWalApplication();
-        final FilterDescriptor descriptor = new FilterDescriptor(predicate, isGate(algorithm), isJitAllowed, input, metadata, rowMetadata, sharedKeys,
-                sharedScalars, lateColumns);
-        try {
-            descriptor.describe(state.scope());
-            return descriptor;
-        } catch (Throwable th) {
-            Misc.free(descriptor, th);
-            throw th;
-        }
+        final boolean isJitAllowed = state.getUpdateTable() == null || state.context().isWalApplication();
+        return FilterDescriptor.of(predicate, isGate(algorithm), isJitAllowed, input, metadata, rowMetadata, driverReads, state.scope());
     }
 
-    private static final class GuardedReadDescriptor extends SourceDescriptor<BatchSource> {
-        private final OutputSchema emptySchema;
-        private final PipelineDescriptor filtered;
-        private final BoundExpression guard;
-        private final boolean isGuardWaiting;
-        private final PipelineDescriptor open;
-
-        private GuardedReadDescriptor(PipelineDescriptor filtered, PipelineDescriptor open, BoundExpression guard, OutputSchema emptySchema) {
-            this.filtered = filtered;
-            this.open = open;
-            this.guard = guard;
-            this.isGuardWaiting = BatchOpen.canSuspend(guard, null);
-            this.emptySchema = emptySchema;
-        }
-
-        @Override
-        public void close() {
-            final Throwable failure = Misc.freeBestEffort(null, filtered);
-            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, open));
-        }
-
-        @Override
-        BatchSource build(ExecutionScope scope, int driver) throws SqlException {
-            BatchPipeline filteredPipeline = null;
-            BatchPipeline openPipeline = null;
-            Function guardFunction = null;
-            try {
-                filteredPipeline = filtered.instantiate(scope);
-                openPipeline = open.instantiate(scope);
-                guardFunction = scope.getFunctionInstantiator().instantiate(guard, emptySchema, scope.getExecutionContext());
-                return new GuardedReadSource(filteredPipeline, openPipeline, guardFunction, isGuardWaiting);
-            } catch (Throwable th) {
-                Misc.free(guardFunction, th);
-                Misc.free(openPipeline, th);
-                Misc.free(filteredPipeline, th);
-                throw th;
-            }
-        }
-
-        @Override
-        boolean hasDeferredProjection() {
-            return filtered.hasDeferredProjection() || open.hasDeferredProjection();
-        }
-    }
-
-    private static final class GuardedReadSource implements BatchSource {
-        private final BatchPipeline filtered;
-        private final Function guard;
-        private final boolean isGuardWaiting;
-        private final BatchPipeline openPipeline;
-        private @Nullable BatchPipeline active;
-        private boolean isGuardOpen;
-
-        private GuardedReadSource(BatchPipeline filtered, BatchPipeline openPipeline, Function guard, boolean isGuardWaiting) {
-            this.filtered = filtered;
-            this.openPipeline = openPipeline;
-            this.guard = guard;
-            this.isGuardWaiting = isGuardWaiting;
-        }
-
-        @Override
-        public void beginOpen(BatchOpen open) throws SqlException {
-            if (isGuardWaiting) {
-                open.await(this::evaluateGuard);
-                open.then(this::openActive);
-            } else {
-                open.then(this::evaluateAndOpen);
-            }
-        }
-
-        private void evaluateAndOpen(BatchOpen open) throws SqlException {
-            evaluateGuard(open);
-            active.beginOpen(open);
-        }
-
-        private void evaluateGuard(BatchOpen open) throws SqlException {
-            isGuardOpen = true;
-            final boolean isApplied;
-            try {
-                isApplied = GuardedFilterFunctionFactory.isFilterApplied(guard, open.getExecutionContext());
-            } catch (QueryPendingException e) {
-                throw e;
-            } catch (Throwable th) {
-                isGuardOpen = false;
-                throw th;
-            }
-            isGuardOpen = false;
-            active = isApplied ? filtered : openPipeline;
-        }
-
-        private void openActive(BatchOpen open) throws SqlException {
-            active.beginOpen(open);
-        }
-
-        @Override
-        public long calculateSize() {
-            return active != null ? active.calculateSize() : -1;
-        }
-
-        @Override
-        public long calculateSizeForCount() {
-            return active != null ? active.calculateSizeForCount() : -1;
-        }
-
-        @Override
-        public void close() {
-            Throwable failure = release(null);
-            failure = Misc.freeBestEffort(failure, guard);
-            failure = Misc.freeBestEffort(failure, filtered);
-            failure = Misc.freeBestEffort(failure, openPipeline);
-            CairoException.rethrowCleanupFailure(failure);
-        }
-
-        @Override
-        public void demand(long rows) {
-            if (active != null) {
-                active.demand(rows);
-            }
-        }
-
-        @Override
-        public void finishRead() {
-            if (active != null) {
-                active.finishRead();
-            }
-        }
-
-        @Override
-        public int getScanDirection() {
-            if (active != null) {
-                return active.getScanDirection();
-            }
-            final int direction = openPipeline.getScanDirection();
-            return filtered.getScanDirection() == direction ? direction : RecordCursorFactory.SCAN_DIRECTION_OTHER;
-        }
-
-        @Override
-        public SymbolTable getSymbolTable(int columnIndex) {
-            return active.getSymbolTable(columnIndex);
-        }
-
-        @Override
-        public boolean hasDeferredProjection() {
-            return filtered.hasDeferredProjection() || openPipeline.hasDeferredProjection();
-        }
-
-        @Override
-        public SymbolTable newSymbolTable(int columnIndex) {
-            return active.newSymbolTable(columnIndex);
-        }
-
-        @Override
-        public @Nullable BatchView next() {
-            return active.next();
-        }
-
-        @Override
-        public @Nullable BatchView nextBuffered() {
-            return active.nextBuffered();
-        }
-
-        @Override
-        public void readEvidence(ExchangeEvidence sink) {
-            if (active != null) {
-                active.readEvidence(sink);
-            }
-        }
-
-        @Override
-        public @Nullable Throwable release(@Nullable Throwable failure) {
-            if (isGuardOpen) {
-                isGuardOpen = false;
-                failure = Function.cursorClosed(failure, guard);
-            }
-            final BatchPipeline current = active;
-            active = null;
-            return current != null ? BatchSource.releaseSafely(current, failure) : failure;
-        }
-
-        @Override
-        public long reportedSize() {
-            return active != null ? active.reportedSize() : -1;
-        }
-
-        @Override
-        public boolean retainsNativePages() {
-            return active != null ? active.retainsNativePages() : filtered.retainsNativePages() && openPipeline.retainsNativePages();
-        }
-
-        @Override
-        public @Nullable ScanAccess scanAccess() {
-            return active != null ? active.scanAccess() : null;
-        }
-
-        @Override
-        public void startScanAhead() {
-            if (active != null) {
-                active.startScanAhead();
-            }
-        }
-
-        @Override
-        public void stop() {
-            if (active != null) {
-                active.stop();
-            }
-        }
+    /**
+     * A plan the generator generated, with the facts of its result: the table an UPDATE writes, or the table whose row
+     * ids the result keeps, or null.
+     */
+    private record GeneratedPlan(BatchPlan plan, RecordMetadata metadata, ObjList<String> notes, int scanDirection, @Nullable TableToken table) {
     }
 }

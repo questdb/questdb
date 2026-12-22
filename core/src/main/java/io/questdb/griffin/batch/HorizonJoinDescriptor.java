@@ -61,6 +61,19 @@ final class HorizonJoinDescriptor extends SourceDescriptor<BatchHorizonJoin> {
         this.inputs = inputs;
     }
 
+    /**
+     * What EXPLAIN shows of the join: its labels over the master, then the input of each slave in order.
+     */
+    @Override
+    ExplainNode explain() {
+        final ObjList<ExplainNode> shown = new ObjList<>(inputs.size() + 1);
+        shown.add(master.explain());
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            shown.add(inputs.getQuick(i).explain());
+        }
+        return explainOver(shown, 0);
+    }
+
     @Override
     public void close() {
         final Throwable failure = Misc.freeObjListBestEffort(null, inputs);
@@ -89,10 +102,14 @@ final class HorizonJoinDescriptor extends SourceDescriptor<BatchHorizonJoin> {
     }
 
     /**
-     * The description of a slave input of a horizon join, which each execution builds; a planner that describes the
-     * plan builds those of the first execution in the order of the join's slaves.
+     * The description of a slave input of a horizon join, which each execution builds in the order of the join's
+     * slaves.
      */
     abstract static class Input extends Described<BatchHorizonJoin.Input> {
+        /**
+         * What EXPLAIN shows of the slave's rows.
+         */
+        abstract ExplainNode explain();
     }
 
     /**
@@ -132,6 +149,11 @@ final class HorizonJoinDescriptor extends SourceDescriptor<BatchHorizonJoin> {
             this.masterOutput = masterOutput;
             this.masterMetadata = masterMetadata;
             this.keys = keys;
+        }
+
+        @Override
+        ExplainNode explain() {
+            return scan.explain();
         }
 
         @Override
@@ -186,6 +208,11 @@ final class HorizonJoinDescriptor extends SourceDescriptor<BatchHorizonJoin> {
             this.keyCheck = keyCheck;
             this.masterOutput = masterOutput;
             this.masterMetadata = masterMetadata;
+        }
+
+        @Override
+        ExplainNode explain() {
+            return slave.explain();
         }
 
         @Override

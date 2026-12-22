@@ -25,6 +25,7 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
@@ -37,11 +38,11 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.DirectLongHashSet;
 import io.questdb.std.DoubleList;
+import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.Vect;
 
 final class BatchNumericIn {
     static FixedWidthKernel compile(FunctionExpression call, OutputSchema input, BatchExpressionCompiler owner) throws SqlException {
@@ -55,15 +56,9 @@ final class BatchNumericIn {
         }
         if (fixed) {
             if (floating) {
-                final DoubleList list = new DoubleList(count);
-                owner.prepare(call, 1, count, (args, positions) -> {
-                    list.clear();
-                    for (int i = 1; i < count; i++) {
-                        list.add(InDoubleFunctionFactory.parseValue(positions, args.getQuick(i), i));
-                    }
-                    list.sort();
-                });
-                return row -> list.binarySearch(key.getDouble(row), Vect.BIN_SEARCH_SCAN_UP) >= 0 ? 1 : 0;
+                final DoubleKeys set = new DoubleKeys(count - 1);
+                owner.prepare(call, 1, count, set::of);
+                return row -> set.contains(key.getDouble(row)) ? 1 : 0;
             }
             final LongKeys set = new LongKeys(count - 1, 3, owner);
             owner.prepare(call, 1, count, (args, positions) -> {
@@ -113,6 +108,25 @@ final class BatchNumericIn {
 
     private interface Element {
         boolean matches(int row, long value);
+    }
+
+    /** The values of a list that hold for an execution, which legacy's IN sorts and searches. */
+    private static final class DoubleKeys {
+        private final DoubleList values;
+        private boolean hasNull;
+
+        DoubleKeys(int count) {
+            values = new DoubleList(count);
+        }
+
+        boolean contains(double key) {
+            return InDoubleFunctionFactory.isIn(values, hasNull, key);
+        }
+
+        void of(ObjList<Function> args, IntList positions) throws SqlException {
+            values.clear();
+            hasNull = InDoubleFunctionFactory.parseToDouble(args, positions, values);
+        }
     }
 
     private static final class LongKeys implements BatchKernel.State {

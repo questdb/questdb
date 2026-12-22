@@ -743,17 +743,27 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
                 );
             }
 
-            // The window context rejects any ROWS frame bound wider than WindowContext.MAX_ROWS_FRAME_BOUND at its literal.
-            for (String fn : new String[]{"count(*)", "sum(x)"}) {
-                final String sql = "select ts, sym, " + fn + " over (partition by sym order by ts "
-                        + "rows between unbounded preceding and 9223372036854775807 preceding) s from base";
-                try {
-                    compileMetadata(sql, 0);
-                    Assert.fail("expected over-int ROWS frame end rejection");
-                } catch (SqlException e) {
-                    Assert.assertEquals(sql.indexOf("9223372036854775807"), e.getPosition());
-                    TestUtils.assertEquals("frame end exceeds maximum supported size [rows=9223372036854775807, max=2147483646]", e.getFlyweightMessage());
-                }
+            // count(*) keeps no row of its frame, so it takes a ROWS end of Long.MAX_VALUE
+            // PRECEDING, which the planner negates to Long.MIN_VALUE + 1. Under an UNBOUNDED
+            // PRECEDING start the classifier reads no finite look-behind in the frame.
+            final Metadata farEnd = compileMetadata(
+                    "select ts, sym, count(*) over (partition by sym order by ts "
+                            + "rows between unbounded preceding and 9223372036854775807 preceding) c from base",
+                    0
+            );
+            Assert.assertEquals(DependencyKind.FOLLOWING_OR_DATA_DEPENDENT, farEnd.dependency.getKind());
+
+            // A frame that keeps rows takes no ROWS end wider than Integer.MAX_VALUE.
+            try {
+                compileMetadata(
+                        "select ts, sym, sum(x) over (partition by sym order by ts "
+                                + "rows between unbounded preceding and 9223372036854775807 preceding) s from base",
+                        0
+                );
+                Assert.fail("expected over-int ROWS frame end rejection");
+            } catch (SqlException e) {
+                Assert.assertEquals(95, e.getPosition());
+                TestUtils.assertEquals("frame end exceeds maximum supported size of 2147483647", e.getFlyweightMessage());
             }
         });
     }

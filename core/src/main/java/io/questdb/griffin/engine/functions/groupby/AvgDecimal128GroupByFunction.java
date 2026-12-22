@@ -206,10 +206,11 @@ class AvgDecimal128GroupByFunction extends Decimal128Function implements GroupBy
                 destValue.addLong(valueIndex + 2, srcCount);
             }
         } else {
-            // both overflown, neither could be null
+            // both overflown, neither could be null; the raw sums share the argument's scale, which the scratch
+            // decimals need not hold, as calc() leaves decimal256A at the result's
             srcValue.getDecimal256(valueIndex, decimal256A);
             destValue.getDecimal256(valueIndex, decimal256B);
-            decimal256B.add(decimal256A);
+            Decimal256.uncheckedAdd(decimal256B, decimal256A);
             destValue.putDecimal256(valueIndex, decimal256B);
             destValue.addLong(valueIndex + 2, srcValue.getLong(valueIndex + 2));
         }

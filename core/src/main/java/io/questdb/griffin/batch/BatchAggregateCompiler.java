@@ -51,6 +51,7 @@ import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -64,6 +65,12 @@ import org.jetbrains.annotations.Nullable;
  * {@link #isRouted}.
  */
 public final class BatchAggregateCompiler {
+    // the most digits of the values of a DECIMAL256 sum that fewer than 2^63 rows add up within 256 bits: a value has
+    // fewer than 10^57 in magnitude, and 10^57 * 2^63 < 2^255
+    private static final int EXACT_WIDE_SUM_DIGITS = 57;
+    // the digits of the largest count of the rows of a group, below 2^63
+    private static final int GROUP_COUNT_DIGITS = 19;
+
     private BatchAggregateCompiler() {
     }
 
@@ -160,11 +167,30 @@ public final class BatchAggregateCompiler {
     static boolean comparesRowOrder(ObjList<FunctionExpression> calls) {
         for (int i = 0, n = calls.size(); i < n; i++) {
             final FunctionExpression call = calls.getQuick(i);
-            if (call.getOverload().getOrderDependence() == FunctionFactory.OrderDependence.TABLE_ORDER || mergeRule(call) == MergeRule.BY_TOKEN) {
+            if (call.getOverload().getOrderDependence() == FunctionFactory.OrderDependence.TABLE_ORDER || mergeRule(call, null) == MergeRule.BY_TOKEN) {
                 return true;
             }
         }
         return false;
+    }
+
+    /**
+     * Whether the aggregate of {@code plan} reads no column of its rows: it has a single group, and every call is a
+     * {@code count(*)} without a filter, whose kernel counts the rows of a batch from their number alone, so that the
+     * aggregate need not read an input that reports its size.
+     */
+    static boolean isRowCountOnly(AggregatePlan plan) {
+        final ObjList<FunctionExpression> calls = plan.getAggregates();
+        if (!plan.isSingleGroup() || calls.size() == 0) {
+            return false;
+        }
+        for (int i = 0, n = calls.size(); i < n; i++) {
+            final FunctionFactoryDescriptor overload = calls.getQuick(i).getOverload();
+            if (overload.getImplementation() instanceof FilteredAggregateFactory || overload.getAggregateLowering() != AggregateLowering.Family.COUNT_STAR) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Whether every call declares a family or supplies its own aggregate kernel. */
@@ -558,10 +584,11 @@ public final class BatchAggregateCompiler {
     }
 
     /**
-     * How the partial states of the family of {@code call} merge, or null for a call that has no kernel yet, whose
-     * legacy function's flags decide.
+     * How the partial states of the family of {@code call}, an aggregate over the output of {@code input}, merge, or
+     * null for a call that has no kernel yet, whose legacy function's flags decide. The digits of the values of its
+     * argument decide some, see {@link #isExactWideSum}, which a null {@code input} reads from the argument's type.
      */
-    static @Nullable MergeRule mergeRule(FunctionExpression call) {
+    static @Nullable MergeRule mergeRule(FunctionExpression call, @Nullable LogicalPlan input) {
         call = call.withoutAggregateFilters();
         final AggregateLowering.Family family = call.getOverload().getAggregateLowering();
         if (family == null) {
@@ -580,8 +607,16 @@ public final class BatchAggregateCompiler {
             case ARG_MAX, ARG_MIN, ARRAY_AGG, FIRST, FIRST_NOT_NULL, LAST, LAST_NOT_NULL, SPARKLINE, TWAP -> MergeRule.BY_TOKEN;
             // the Kahan sums of the positions of the arrays of a group follow the order of its rows, as legacy's do
             case ARRAY_ELEM_AVG, ARRAY_ELEM_MAX, ARRAY_ELEM_MIN, ARRAY_ELEM_SUM -> MergeRule.INPUT_ORDER;
-            case AVG, AVG_RESCALE, CORR, COVAR_POP, COVAR_SAMP, GEOMEAN, KSUM, KURTOSIS_POP, KURTOSIS_SAMP, NSUM, REGR_INTERCEPT, REGR_R2,
-                 REGR_SLOPE, SKEWNESS_POP, SKEWNESS_SAMP, STDDEV_POP, STDDEV_SAMP, VAR_POP, VAR_SAMP, VWAP, WEIGHTED_AVG, WEIGHTED_STDDEV_FREQ,
+            // the state of the average of a DECIMAL is exact where its sum's is, see the sum below, and the average of a
+            // DECIMAL8 or DECIMAL16 sums in a LONG that wraps, which adds up alike in any order: the group divides the
+            // state as it finishes
+            case AVG, AVG_RESCALE -> switch (ColumnType.tagOf(argumentType(call, 0))) {
+                case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128 -> MergeRule.EXACT;
+                case ColumnType.DECIMAL256 -> isExactWideSum(call, input) ? MergeRule.EXACT : MergeRule.PER_GROUP_ORDER;
+                default -> MergeRule.PER_GROUP_ORDER;
+            };
+            case CORR, COVAR_POP, COVAR_SAMP, GEOMEAN, KSUM, KURTOSIS_POP, KURTOSIS_SAMP, NSUM, REGR_INTERCEPT, REGR_R2, REGR_SLOPE,
+                 SKEWNESS_POP, SKEWNESS_SAMP, STDDEV_POP, STDDEV_SAMP, VAR_POP, VAR_SAMP, VWAP, WEIGHTED_AVG, WEIGHTED_STDDEV_FREQ,
                  WEIGHTED_STDDEV_REL -> MergeRule.PER_GROUP_ORDER;
             // the sets of text values live in no state that legacy merges, which plans them on one driver
             case COUNT_DISTINCT -> isText(argumentType(call, 0)) ? MergeRule.NONE : MergeRule.EXACT;
@@ -591,12 +626,69 @@ public final class BatchAggregateCompiler {
             // the order of the values of a group decides the result, which legacy keeps where no merge reaches it
             case IS_ORDERED, STRING_AGG, STRING_DISTINCT_AGG -> MergeRule.NONE;
             case SUM -> switch (ColumnType.tagOf(argumentType(call, 0))) {
-                // a DECIMAL sum outgrows its narrow slot, or fails past 256 bits, at a row that depends on the rows' order
-                case ColumnType.DOUBLE, ColumnType.FLOAT, ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64,
-                     ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> MergeRule.PER_GROUP_ORDER;
+                // a value of a DECIMAL of 32 to 128 bits takes at most 128 bits and a group has fewer than 2^63 rows, so
+                // the sum takes at most 191 bits: it switches from its narrow slot to one at least 64 bits wider, where it
+                // neither wraps nor fails, and adds up to the same exact sum in any order of the rows and the merges
+                case ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128 -> MergeRule.EXACT;
+                case ColumnType.DECIMAL256 -> isExactWideSum(call, input) ? MergeRule.EXACT : MergeRule.PER_GROUP_ORDER;
+                // a DOUBLE or FLOAT sum rounds at each addition, and a DECIMAL8 or DECIMAL16 sum that lands on NULL
+                // restarts at the next value, at a row that depends on the rows' order
+                case ColumnType.DOUBLE, ColumnType.FLOAT, ColumnType.DECIMAL8, ColumnType.DECIMAL16 -> MergeRule.PER_GROUP_ORDER;
                 default -> MergeRule.EXACT;
             };
         };
+    }
+
+    /**
+     * Whether the result of {@code call}, an aggregate over the output of {@code input}, can fail as its group finishes,
+     * which makes the result the error of its cell, see {@link AggregateKernel#finish(long, long, int, ColumnBuffer)}:
+     * an average of a DECIMAL whose sum, rescaled to the scale of the result, can pass the digits of a Decimal256, a sum
+     * of a DECIMAL256 that is not exact, see {@link #isExactWideSum}, a percentile, whose fraction can be out of range,
+     * a sparkline, and a call that has no kernel of its family yet, whose legacy function computes the result. Every
+     * other kernel finishes a group without failing: it counts, compares or copies the values, adds them up where they
+     * neither wrap nor fail, or computes a DOUBLE.
+     */
+    static boolean canFinishFail(FunctionExpression call, @Nullable LogicalPlan input) {
+        call = call.withoutAggregateFilters();
+        final AggregateLowering.Family family = call.getOverload().getAggregateLowering();
+        if (family == null) {
+            return true;
+        }
+        return switch (family) {
+            case AVG, AVG_RESCALE -> ColumnType.isDecimal(argumentType(call, 0)) && !isExactAverage(call, input);
+            case SUM -> ColumnType.tagOf(argumentType(call, 0)) == ColumnType.DECIMAL256 && !isExactWideSum(call, input);
+            case APPROX_MEDIAN, APPROX_PERCENTILE, PERCENTILE_CONT, PERCENTILE_DISC, SPARKLINE -> true;
+            case APPROX_COUNT_DISTINCT, ARG_MAX, ARG_MIN, ARRAY_AGG, ARRAY_ELEM_AVG, ARRAY_ELEM_MAX, ARRAY_ELEM_MIN, ARRAY_ELEM_SUM,
+                 BIT_AND, BIT_OR, BIT_XOR, BOOL_AND, BOOL_OR, CORR, COUNT, COUNT_DISTINCT, COUNT_STAR, COVAR_POP, COVAR_SAMP, FIRST,
+                 FIRST_NOT_NULL, GEOMEAN, GROUPING, HAVERSINE_DIST_DEG, IS_ORDERED, KSUM, KURTOSIS_POP, KURTOSIS_SAMP, LAST,
+                 LAST_NOT_NULL, MAX, MIN, MODE, NSUM, REGR_INTERCEPT, REGR_R2, REGR_SLOPE, SKEWNESS_POP, SKEWNESS_SAMP, STDDEV_POP,
+                 STDDEV_SAMP, STRING_AGG, STRING_DISTINCT_AGG, TWAP, VAR_POP, VAR_SAMP, VWAP, WEIGHTED_AVG, WEIGHTED_STDDEV_FREQ,
+                 WEIGHTED_STDDEV_REL -> false;
+        };
+    }
+
+    /**
+     * Whether {@code call}, an average of a DECIMAL over the output of {@code input}, divides its sum without failing:
+     * the sum of a group of fewer than 2^63 values, of at most the digits of its argument's values, see
+     * {@link DecimalDigits#of}, plus the digits the division at the scale of the result adds, and one of rounding,
+     * fits {@link Decimals#MAX_PRECISION} digits, as does the scale of the result, see {@link DecimalLimbs#average256}.
+     */
+    private static boolean isExactAverage(FunctionExpression call, @Nullable LogicalPlan input) {
+        final int digits = DecimalDigits.of(input, call.argumentAt(0));
+        final int argumentScale = ColumnType.getDecimalScale(argumentType(call, 0));
+        final int resultScale = ColumnType.getDecimalScale(call.getDataType());
+        return digits >= 0 && resultScale < Decimals.MAX_SCALE
+                && digits + GROUP_COUNT_DIGITS + Math.max(0, resultScale - argumentScale) + 1 <= Decimals.MAX_PRECISION;
+    }
+
+    /**
+     * Whether the sum that {@code call}, a sum or an average of a DECIMAL256 over the output of {@code input}, keeps
+     * never passes the 256 bits where it fails at a row that depends on the rows' order: its argument's values have at
+     * most {@link #EXACT_WIDE_SUM_DIGITS} digits, see {@link DecimalDigits#of}, and a group has fewer than 2^63 rows.
+     */
+    private static boolean isExactWideSum(FunctionExpression call, @Nullable LogicalPlan input) {
+        final int digits = DecimalDigits.of(input, call.argumentAt(0));
+        return digits >= 0 && digits <= EXACT_WIDE_SUM_DIGITS;
     }
 
     /**
@@ -747,10 +839,10 @@ public final class BatchAggregateCompiler {
                 final boolean masksInput = AggregateFilters.canMask(call, plan);
                 if (plan == null) {
                     // Only the slave input can establish the provenance of a window predicate's columns.
-                    if (!masksInput || !LogicalPlans.readsOnly(call, input.getOutput()) || BatchAggregatePlanner.canFail(input, predicate)) {
+                    if (!masksInput || !LogicalPlans.readsOnly(call, input.getOutput()) || BatchFallibility.canFail(input, predicate)) {
                         return true;
                     }
-                } else if (!masksInput && (BatchAggregatePlanner.canFail(input, predicate) || !AggregateFilters.canSelect(call, plan))) {
+                } else if (!masksInput && (BatchFallibility.canFail(input, predicate) || !AggregateFilters.canSelect(call, plan))) {
                     return true;
                 }
                 overload = filter.getBase();
@@ -770,7 +862,7 @@ public final class BatchAggregateCompiler {
                 // calculation must run on the demanded rows. A plain input column already carries its cell errors.
                 final BoundExpression value = call.argumentAt(0);
                 if (!(value instanceof ColumnExpression column && !column.isCast())
-                        && (plan == null || BatchAggregatePlanner.canFail(plan.getChild(), value))) {
+                        && (plan == null || BatchFallibility.canFail(plan.getChild(), value))) {
                     return true;
                 }
             }
@@ -801,7 +893,7 @@ public final class BatchAggregateCompiler {
                 return false;
             }
             ordered |= value.isVolatile() || !(value instanceof ColumnExpression column && !column.isCast())
-                    && BatchAggregatePlanner.canFail(plan.getChild(), value);
+                    && BatchFallibility.canFail(plan.getChild(), value);
         }
         return ordered;
     }
@@ -816,7 +908,7 @@ public final class BatchAggregateCompiler {
             return false;
         }
         final BoundExpression value = call.argumentAt(0);
-        if (BatchAggregatePlanner.canFail(plan.getChild(), value)) {
+        if (BatchFallibility.canFail(plan.getChild(), value)) {
             return false;
         }
         if (isPrimitiveReduction(call)) {
@@ -833,7 +925,7 @@ public final class BatchAggregateCompiler {
             final int type = key.getDataType();
             if (ValueFamily.of(type) != ValueFamily.PRIMITIVE || ValueFamily.of(argumentType(call, i)) != ValueFamily.PRIMITIVE
                     || ColumnType.tagOf(type) != argumentType(call, i) && !BatchConversions.convertsWithoutFailure(type)
-                    || key.isVolatile() || BatchAggregatePlanner.canFail(plan.getChild(), key)) {
+                    || key.isVolatile() || BatchFallibility.canFail(plan.getChild(), key)) {
                 return false;
             }
         }
@@ -864,7 +956,7 @@ public final class BatchAggregateCompiler {
             if (!isPrimitiveReduction(call) || !isComputedAhead(call) || PlanRules.readsSubquery(call)) {
                 return false;
             }
-            if (call.isVolatile() && (n > 1 || BatchAggregatePlanner.canFail(plan.getChild(), call.argumentAt(0)))) {
+            if (call.isVolatile() && (n > 1 || BatchFallibility.canFail(plan.getChild(), call.argumentAt(0)))) {
                 ordered = true;
             }
         }

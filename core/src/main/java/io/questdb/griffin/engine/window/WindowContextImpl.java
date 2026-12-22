@@ -132,16 +132,16 @@ public class WindowContextImpl implements WindowContext, Mutable {
     }
 
     /**
-     * Rejects a ROWS frame bound of more rows than {@link #MAX_ROWS_FRAME_BOUND}, at the bound's own position: the
-     * functions keep the rows of a frame in rings of int indexes.
+     * Rejects a bound of a ROWS frame that ends at a bounded FOLLOWING offset when it counts more rows than
+     * {@link #MAX_ROWS_FRAME_BOUND}, at the bound's own position. The functions that keep the rows of any other ROWS
+     * frame check its bounds themselves, as one that keeps none, such as count(*), takes any.
      */
-    public static void checkRowsBound(long bound, int position, CharSequence boundName) throws SqlException {
+    public static void checkFollowingRowsBound(long bound, int position, CharSequence boundName) throws SqlException {
         if (bound > MAX_ROWS_FRAME_BOUND || bound < -MAX_ROWS_FRAME_BOUND) {
-            throw SqlException.$(position, "frame ").put(boundName).put(" exceeds maximum supported size [rows=")
-                    // a literal of Long.MAX_VALUE PRECEDING arrives as Long.MIN_VALUE
-                    .put(bound == Long.MIN_VALUE ? Long.MAX_VALUE : Math.abs(bound)).put(", max=").put(MAX_ROWS_FRAME_BOUND).put(']');
+            throw SqlException.$(position, "frame ").put(boundName).put(" exceeds maximum supported size of ").put(MAX_ROWS_FRAME_BOUND);
         }
     }
+
     @Override
     public void clear() {
         this.empty = true;
@@ -354,14 +354,11 @@ public class WindowContextImpl implements WindowContext, Mutable {
         final long convertedRowsHi = rowsHiUint != 0 && ColumnType.isTimestamp(timestampType)
                 ? toTimestampUnits(timestampType, rowsHi, rowsHiUint, rowsHiExprPos, "end")
                 : rowsHi;
-        // a frame that ends before it starts holds no row, whatever its bounds count
-        if (framingMode == WindowExpression.FRAMING_ROWS && rowsHi >= rowsLo) {
-            if (rowsLo != Long.MIN_VALUE && rowsLo <= 0) {
-                checkRowsBound(rowsLo, rowsLoExprPos, "start");
+        if (!liveView && FollowingRowsFrame.isFollowingRows(framingMode, rowsLo, rowsHi, exclusionKind)) {
+            if (rowsLo != Long.MIN_VALUE) {
+                checkFollowingRowsBound(rowsLo, rowsLoExprPos, "start");
             }
-            if (rowsHi != Long.MAX_VALUE && (rowsHi <= 0 || !liveView && FollowingRowsFrame.isFollowingRows(framingMode, rowsLo, rowsHi, exclusionKind))) {
-                checkRowsBound(rowsHi, rowsHiExprPos, "end");
-            }
+            checkFollowingRowsBound(rowsHi, rowsHiExprPos, "end");
         }
         this.empty = false;
         this.isPartitioned = isPartitioned;

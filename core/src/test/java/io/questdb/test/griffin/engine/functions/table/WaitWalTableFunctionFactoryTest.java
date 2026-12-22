@@ -1666,15 +1666,23 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                            x > 0 OR (wait_wal_table('foo', 10) AND wait_wal_table('foo'))
                     FROM long_sequence(1)
                     """;
-            for (QueryEngine queryEngine : QueryEngine.values()) {
-                try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
-                    context.setQueryEngine(queryEngine);
-                    try (RecordCursorFactory factory = select(sql, context); RecordCursor cursor = factory.getCursor(context)) {
-                        Assert.assertTrue(cursor.hasNext());
-                        Assert.assertTrue(cursor.getRecord().getBool(0));
-                        Assert.assertTrue(cursor.getRecord().getBool(1));
-                        Assert.assertFalse(cursor.hasNext());
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+                // legacy folds a subtree fixed for the execution as the cursor opens, whether or not a row reads its wait
+                context.setQueryEngine(QueryEngine.LEGACY);
+                try (RecordCursorFactory factory = select(sql, context)) {
+                    try (RecordCursor _ = factory.getCursor(context)) {
+                        Assert.fail("legacy must evaluate the wait as the cursor opens");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "table is suspended [tableName=foo]");
                     }
+                }
+                // the batch engine waits only where a row reads the wait
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = select(sql, context); RecordCursor cursor = factory.getCursor(context)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertTrue(cursor.getRecord().getBool(0));
+                    Assert.assertTrue(cursor.getRecord().getBool(1));
+                    Assert.assertFalse(cursor.hasNext());
                 }
             }
         });

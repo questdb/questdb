@@ -33,6 +33,7 @@ import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -47,8 +48,8 @@ import io.questdb.std.ObjList;
  * STRING. Per column it passes the input column on, writes NULL from a NULL column, or computes the cast the plan
  * selected, which each execution compiles again, so that each execution's casts to SYMBOL build dictionaries of their
  * own. A deferred projection, over a branch whose readers compute its rows, see {@link BatchLazyProjection#deferOutput},
- * computes each cast when a reader reads it. The build of the plan's first execution records the traits of the
- * projection and the overloads its kernels select.
+ * computes each cast when a reader reads it. The planner lowers the casts as it constructs the descriptor, see
+ * {@link ExecutionScope#planColumn}, for the traits of the projection and the overloads its kernels select.
  */
 final class CastDescriptor extends OperatorDescriptor<BatchOperator> {
     private final RecordMetadata base;
@@ -62,9 +63,9 @@ final class CastDescriptor extends OperatorDescriptor<BatchOperator> {
     // the input the casts read, its column ids the column indexes of base
     private final OutputSchema schema;
 
-    private CastDescriptor(RecordMetadata base, RecordMetadata metadata, int position, boolean isDeferred, OutputSchema schema,
-                           ObjList<FunctionExpression> casts) {
-        super(null);
+    private CastDescriptor(ExpressionPlanData planData, BatchTraits traits, RecordMetadata base, RecordMetadata metadata, int position, boolean isDeferred,
+                           OutputSchema schema, ObjList<FunctionExpression> casts) {
+        super(planData, traits);
         this.base = base;
         this.metadata = metadata;
         this.position = position;
@@ -74,11 +75,12 @@ final class CastDescriptor extends OperatorDescriptor<BatchOperator> {
     }
 
     /**
-     * Selects the casts from the column types of {@code base} to those of {@code metadata}; an array cast fails at
-     * {@code position}.
+     * Selects the casts from the column types of {@code base} to those of {@code metadata}, which the planner lowers in
+     * {@code scope}; an array cast fails at {@code position}.
      */
-    static CastDescriptor of(RecordMetadata base, RecordMetadata metadata, int position, boolean isDeferred, FunctionInstantiator instantiator,
-                             SqlExecutionContext context) throws SqlException {
+    static CastDescriptor of(RecordMetadata base, RecordMetadata metadata, int position, boolean isDeferred, ExecutionScope scope) throws SqlException {
+        final FunctionInstantiator instantiator = scope.getFunctionInstantiator();
+        final SqlExecutionContext context = scope.getExecutionContext();
         final int count = metadata.getColumnCount();
         final OutputSchema schema = new OutputSchema();
         final ObjList<FunctionExpression> casts = new ObjList<>(count);
@@ -95,7 +97,25 @@ final class CastDescriptor extends OperatorDescriptor<BatchOperator> {
         }
         // the executions of the plan read the schema concurrently
         schema.freeze();
-        return new CastDescriptor(base, metadata, position, isDeferred, schema, casts);
+        final ExpressionPlanData planData = new ExpressionPlanData();
+        if (isDeferred) {
+            // the readers compute each cast through its function, and the projection drops no row
+            return new CastDescriptor(planData, BatchLazyProjection.traits(false), base, metadata, position, true, schema, casts);
+        }
+        // the projection passes the columns of the same type on, and computes the others: a NULL column as a constant
+        final IntList inputIndexes = new IntList(count);
+        boolean canReadAhead = true;
+        for (int i = 0; i < count; i++) {
+            final FunctionExpression cast = casts.getQuick(i);
+            if (cast != null) {
+                inputIndexes.add(-1);
+                canReadAhead &= (cast.getFunctionFlags() & BoundExpression.CONSTANT) != 0 || scope.planColumn(planData, cast, schema, base).canReadAhead();
+            } else {
+                inputIndexes.add(base.getColumnType(i) == metadata.getColumnType(i) ? i : -1);
+            }
+        }
+        return new CastDescriptor(planData, BatchProjection.traits(metadata, inputIndexes, false, canReadAhead, null), base, metadata, position, false,
+                schema, casts);
     }
 
     @Override

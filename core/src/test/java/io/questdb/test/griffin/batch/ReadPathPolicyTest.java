@@ -233,9 +233,11 @@ public class ReadPathPolicyTest extends AbstractCairoTest {
             assertReadPaths(engine, compiler, context, "SELECT t.a, h.offset, u.b FROM t HORIZON JOIN u RANGE FROM -30s TO 0s STEP 30s AS h", explicit, joinFrames);
             assertReadPaths(engine, compiler, context, "SELECT x FROM read_parquet('e.parquet')", isExplicitReadMode ? "MAPPED FUNCTION_FRAMES" : mapped);
 
+            // runtime intervals whose bounds keep no template, which each execution extracts again, read as those that
+            // build from their template
             engine.getBatchTestHooks().setIntervalTemplatesDeclined(true);
             try {
-                assertReadPaths(engine, compiler, context, "SELECT a FROM t WHERE ts >= :lo", isExplicitReadMode ? "MAPPED SINGLE_BUILD_INTERVALS" : mapped);
+                assertReadPaths(engine, compiler, context, "SELECT a FROM t WHERE ts >= :lo", explicit);
             } finally {
                 engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
             }

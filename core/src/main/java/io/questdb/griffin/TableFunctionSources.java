@@ -531,6 +531,30 @@ public final class TableFunctionSources implements Closeable, Mutable {
         return index < showModels.size() ? showModels.getQuick(index) : null;
     }
 
+    /**
+     * The factory of the source {@code plan}, which code generation borrows as it plans the source, to read the columns
+     * the source delivers, whether it serves page frames and how EXPLAIN shows it. The source keeps the factory, the one
+     * binding created or, once a build took that, a new one from the source's call, until the next build of the source
+     * takes it, see {@link #takeSourceFactory}, or the statement's preparations close: the plan's first execution
+     * builds over the factory the call was typed with instead of creating another.
+     */
+    public RecordCursorFactory peekSourceFactory(FunctionSourcePlan plan, SqlExecutionContext executionContext) throws SqlException {
+        final int index = prepared.indexOf(plan);
+        if (index < 0) {
+            throw new IllegalStateException("table-function source was not prepared");
+        }
+        final int slot = slots.getQuick(index);
+        if (slot >= 0 && resources.isOwned(slot)) {
+            return resources.function(slot).getRecordCursorFactory();
+        }
+        final int kept = resources.reserve();
+        final RecordCursorFactory factory = takeSourceFactory(plan, executionContext);
+        // the slot owns the factory from here on, and closePrepared() or clear() frees it on any failure
+        resources.own(kept, new CursorFunction(factory));
+        slots.setQuick(index, kept);
+        return factory;
+    }
+
     public RecordCursorFactory takeSourceFactory(FunctionSourcePlan plan, SqlExecutionContext executionContext) throws SqlException {
         final int index = prepared.indexOf(plan);
         if (index < 0) {

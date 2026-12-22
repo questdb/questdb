@@ -40,7 +40,7 @@ import org.jetbrains.annotations.TestOnly;
  * lateral dependencies the join semantics impose, as parent and child input pairs; the inputs held until nothing
  * else is ready; whether the first input leads the order; and the bound filter conjuncts the order places, each with the inputs whose ON clause
  * states it, -1 for WHERE, and the constant conjuncts, each with the inner input whose ON clause states it, see
- * {@link #addConstantFilter}.
+ * {@link #addConstantFilter}; and the inputs a join_order hint names to lead the order, see {@link #getOrderHint}.
  */
 public final class JoinGraph implements Mutable {
     public static final ObjectFactory<JoinGraph> FACTORY = JoinGraph::new;
@@ -55,6 +55,7 @@ public final class JoinGraph implements Mutable {
     private final ObjList<JoinDependency> dependencies = new ObjList<>();
     private final IntList lateInputs = new IntList();
     private final IntList lateralDependencies = new IntList();
+    private final IntList orderHint = new IntList();
     private final IntList orderingConstraints = new IntList();
     private final IntList residualOwnerEnds = new IntList();
     private final IntList residualOwners = new IntList();
@@ -222,6 +223,7 @@ public final class JoinGraph implements Mutable {
         dependencies.clear();
         lateInputs.clearAndTrim(MAX_RETAINED_CAPACITY);
         lateralDependencies.clearAndTrim(MAX_RETAINED_CAPACITY);
+        orderHint.clearAndTrim(MAX_RETAINED_CAPACITY);
         orderingConstraints.clearAndTrim(MAX_RETAINED_CAPACITY);
         residualOwnerEnds.clearAndTrim(MAX_RETAINED_CAPACITY);
         residualOwners.clearAndTrim(MAX_RETAINED_CAPACITY);
@@ -235,6 +237,7 @@ public final class JoinGraph implements Mutable {
     public int getCapacity() {
         int capacity = Math.max(constantFilterOrigins.capacity(), lateInputs.capacity());
         capacity = Math.max(capacity, Math.max(lateralDependencies.capacity(), orderingConstraints.capacity()));
+        capacity = Math.max(capacity, orderHint.capacity());
         return Math.max(capacity, Math.max(residualOwnerEnds.capacity(), residualOwners.capacity()));
     }
 
@@ -256,6 +259,17 @@ public final class JoinGraph implements Mutable {
 
     public IntList getLateralDependencies() {
         return lateralDependencies;
+    }
+
+    /**
+     * The inputs that the join_order hint of the query names, see {@link io.questdb.griffin.SqlHints#JOIN_ORDER_HINT},
+     * in the order it names them. The list is empty when the query has no such hint or the hint does not apply to this
+     * join: a name spells no input of the join, or two names spell the same input. Binding resolves the names and
+     * makes no ordering decision: the optimiser leads the order with these inputs, unless the join semantics forbid
+     * that order, and then it ignores the hint.
+     */
+    public IntList getOrderHint() {
+        return orderHint;
     }
 
     public IntList getOrderingConstraints() {

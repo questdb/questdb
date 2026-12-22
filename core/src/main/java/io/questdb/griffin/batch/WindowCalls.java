@@ -102,6 +102,12 @@ abstract class WindowCalls implements QuietCloseable {
     abstract @Nullable SymbolTable getResultSymbolTable(int index);
 
     /**
+     * Whether the SYMBOL result of call {@code index} over rows of {@code input} holds the keys of a static symbol
+     * table, as the plan declares it, see {@link io.questdb.griffin.plan.logical.FunctionExpression#isSymbolTableStatic}.
+     */
+    abstract boolean isResultSymbolTableStatic(int index, RecordMetadata input);
+
+    /**
      * The type of the result of call {@code index}.
      */
     int getResultType(int index) {

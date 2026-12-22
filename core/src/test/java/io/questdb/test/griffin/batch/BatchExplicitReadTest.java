@@ -1404,8 +1404,14 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     """);
             // the filter reads every column the scan reads
             assertExplainLacks("SELECT k FROM t WHERE k > 1", "read after filter");
-            // the predicate waits for the value of a sub-query that the first driver loads
-            assertExplainLacks("SELECT k, l FROM t WHERE k > (SELECT min(k) FROM t)", "read after filter");
+            // the only driver loads the value of the sub-query itself, so its predicate waits for no other driver's load
+            final String scalar = "SELECT k, l FROM t WHERE k > (SELECT min(k) FROM t)";
+            assertExplainContains(scalar, "read after filter: l");
+            assertBatchReturns(scalar, """
+                    k\tl
+                    2\t20
+                    3\t30
+                    """);
             // an index read maps the index and the frames of the rows it selects
             assertExplainLacks("SELECT k, l FROM t WHERE s = 'k1' AND k > 0", "read after filter");
             // the sort reads the table rows of the descending scan, which then reads the frames

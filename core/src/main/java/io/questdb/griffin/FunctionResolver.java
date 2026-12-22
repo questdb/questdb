@@ -92,6 +92,7 @@ import io.questdb.griffin.engine.functions.columns.Long256Column;
 import io.questdb.griffin.engine.functions.columns.LongColumn;
 import io.questdb.griffin.engine.functions.columns.RecordColumn;
 import io.questdb.griffin.engine.functions.columns.ShortColumn;
+import io.questdb.griffin.engine.functions.columns.StrArrayColumn;
 import io.questdb.griffin.engine.functions.columns.StrColumn;
 import io.questdb.griffin.engine.functions.columns.SymbolColumn;
 import io.questdb.griffin.engine.functions.columns.TimestampColumn;
@@ -318,10 +319,10 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             case ColumnType.LONG -> LongColumn.newInstance(index);
             case ColumnType.FLOAT -> FloatColumn.newInstance(index);
             case ColumnType.DOUBLE -> DoubleColumn.newInstance(index);
-            // a text array of the pgwire metadata functions reads as its text
-            case ColumnType.STRING, ColumnType.ARRAY_STRING ->
+            case ColumnType.STRING ->
                 // we cannot use a pooled StrColumn instance, because it is not thread-safe
                     new StrColumn(index);
+            case ColumnType.ARRAY_STRING -> new StrArrayColumn(index);
             case ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE ->
                 // we cannot use a pooled VarcharColumn instance, because it is not thread-safe
                     new VarcharColumn(index);
@@ -350,6 +351,14 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
     public static boolean isNotEqualsOperator(CharSequence operator) {
         return Chars.equals(operator, "!=") || Chars.equals(operator, "<>");
+    }
+
+    /**
+     * Whether {@code ce}, thrown by a function factory, keeps its identity: caller policy, a resource limit or the end
+     * of the execution raised it, rather than a bug of the factory, see {@link SqlException#factoryFailure}.
+     */
+    public static boolean isPassthroughFactoryError(CairoException ce) {
+        return ce.isAuthorizationError() || ce.isOutOfMemory() || ce.isInterruption() || ce.isCancellation();
     }
 
     public static void validateColumnType(int position, int columnType) throws SqlException {
@@ -489,6 +498,15 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
+     * The value of a sub-query of one BOOLEAN column, which a predicate or a membership test reads as its one row's
+     * value; null for any other expression.
+     */
+    public static @Nullable BoundExpression maybeWrapBooleanSubquery(BoundExpression expression, PlanNodePools planNodes) {
+        final int type = scalarSubqueryType(expression);
+        return ColumnType.tagOf(type) == ColumnType.BOOLEAN ? wrapScalarSubquery((CursorExpression) expression, type, planNodes) : null;
+    }
+
+    /**
      * Rejects an aggregate passed as the argument at the given index; the error releases every argument.
      */
     public static void rejectAggregateArgument(ObjList<Function> args, int index, int position) throws SqlException {
@@ -513,22 +531,33 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * runtime-constant subtree evaluates once per cursor, not per row. A call is runtime constant when every
      * argument is constant or runtime constant and at least one is runtime constant, so only the topmost node of
      * such a subtree is wrapped.
+     * <p>
+     * A wrapped wait for WAL progress waits as the cursor opens, whether or not a row reads it. The batch engine
+     * leaves the wait in place instead, where it suspends the evaluation of the row that waits.
      */
-    public void wrapRuntimeConstants(ObjList<Function> args) {
-        if (executionRequirements.getLiveWalProgressPosition() >= 0) {
+    public void wrapRuntimeConstants(ObjList<Function> args, SqlExecutionContext executionContext) {
+        if (executionContext.getQueryEngine() == QueryEngine.BATCH && executionRequirements.getLiveWalProgressPosition() >= 0) {
             return;
         }
-        wrapRuntimeConstantsInternal(null, args);
+        RuntimeConstFunction.foldBoundaryArgs(args, args.size());
     }
 
     /**
-     * Wraps the arguments built for {@code call} as {@link #wrapRuntimeConstants(ObjList)} does, reading each
-     * argument's constness from its bound flags instead of walking the built functions. The flags must describe the
-     * built arguments, which a shared scalar subquery bound does not: its reference is runtime constant.
+     * Wraps the arguments built for {@code call} as {@link #wrapRuntimeConstants(ObjList, SqlExecutionContext)} does,
+     * reading each argument's constness from its bound flags instead of walking the built functions. The flags must
+     * describe the built arguments, which a shared scalar subquery bound does not: its reference is runtime constant.
      */
-    public static void wrapRuntimeConstants(FunctionExpression call, ObjList<Function> args) {
-        assert call != null;
-        wrapRuntimeConstantsInternal(call, args);
+    public static void wrapRuntimeConstants(FunctionExpression call, ObjList<Function> args, SqlExecutionContext executionContext) {
+        if (hasMixedRuntimeConstants(call)) {
+            final boolean isWaitInPlace = executionContext.getQueryEngine() == QueryEngine.BATCH;
+            for (int i = 0, n = args.size(); i < n; i++) {
+                final Function arg = args.getQuick(i);
+                if (RuntimeConstFunction.isFoldable(arg, call.argumentAt(i).getFunctionFlags())
+                        && !(isWaitInPlace && SqlExecutionRequirements.requiresLiveWalProgress(call.argumentAt(i)))) {
+                    args.setQuick(i, RuntimeConstFunction.newInstance(arg));
+                }
+            }
+        }
     }
 
     public static boolean hasMixedRuntimeConstants(FunctionExpression call) {
@@ -2246,11 +2275,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         }
     }
 
-    private static @Nullable BoundExpression maybeWrapBooleanSubquery(BoundExpression expression, PlanNodePools planNodes) {
-        final int type = scalarSubqueryType(expression);
-        return ColumnType.tagOf(type) == ColumnType.BOOLEAN ? wrapScalarSubquery((CursorExpression) expression, type, planNodes) : null;
-    }
-
     /**
      * The value of a sub-query of one column whose type has a scalar reading, BOOLEAN or DECIMAL, which an argument
      * reads when no overload takes the cursor itself, see {@link #scalarSubqueryType}; null for any other argument.
@@ -2821,30 +2845,6 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     private void capture(int offset, RequirementFact fact) {
         for (int i = capturedFacts.size() - 2 + offset; i > -1 && capturedFacts.getQuick(i) == null; i -= 2) {
             capturedFacts.setQuick(i, fact);
-        }
-    }
-
-    private static boolean isPassthroughFactoryError(CairoException ce) {
-        return ce.isAuthorizationError() || ce.isOutOfMemory() || ce.isInterruption() || ce.isCancellation();
-    }
-
-    private static void wrapRuntimeConstantsInternal(@Nullable FunctionExpression call, ObjList<Function> args) {
-        final int n = args.size();
-        if (n < 2) {
-            return;
-        }
-        if (call == null) {
-            RuntimeConstFunction.foldBoundaryArgs(args, n);
-            return;
-        }
-        if (hasMixedRuntimeConstants(call)) {
-            for (int i = 0; i < n; i++) {
-                final Function arg = args.getQuick(i);
-                if (RuntimeConstFunction.isFoldable(arg, call.argumentAt(i).getFunctionFlags())
-                        && !SqlExecutionRequirements.requiresLiveWalProgress(call.argumentAt(i))) {
-                    args.setQuick(i, RuntimeConstFunction.newInstance(arg));
-                }
-            }
         }
     }
 

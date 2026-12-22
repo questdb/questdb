@@ -196,15 +196,16 @@ public class IoScanShapeCoverageTest {
         int tablesWithTops = 0;
         int topsInsidePartition = 0;
         int topsPastPartition = 0;
+        int retypedTops = 0;
         for (int t = 0, n = CORPUS.tables.size(); t < n; t++) {
             final FuzzTable table = CORPUS.tables.getQuick(t);
             final ObjList<String> statements = CORPUS.statements.getQuick(t);
             tables++;
-            final ObjList<String> topColumns = new ObjList<>();
+            final ObjList<FuzzColumn> topColumns = new ObjList<>();
             for (int c = 0, m = table.getColumnCount(); c < m; c++) {
                 final FuzzColumn column = table.getColumn(c);
                 if (column.hasColumnTop()) {
-                    topColumns.add(column.getName() + ' ' + column.getType().getDdl());
+                    topColumns.add(column);
                     Assert.assertFalse(table.getName() + " indexes " + column.getName() + " before it exists", column.isIndexed());
                     Assert.assertFalse(table.getName() + " creates " + column.getName() + " before its first rows",
                             Pattern.compile("\\b" + column.getName() + " ").matcher(statements.getQuick(0)).find());
@@ -223,7 +224,15 @@ public class IoScanShapeCoverageTest {
                 final Matcher added = ADD_COLUMN.matcher(statements.getQuick(3 + c));
                 Assert.assertTrue(statements.toString(), added.find());
                 Assert.assertEquals(table.getName(), added.group(1));
-                Assert.assertEquals(topColumns.getQuick(c), added.group(2));
+                final String name = topColumns.getQuick(c).getName();
+                final String type = topColumns.getQuick(c).getType().getDdl();
+                if (!added.group(2).equals(name + ' ' + type)) {
+                    // the factory changed the type of the column once every row was in
+                    Assert.assertTrue(statements.toString(), added.group(2).startsWith(name + ' '));
+                    final int retype = statements.indexOf("ALTER TABLE " + table.getName() + " ALTER COLUMN " + name + " TYPE " + type);
+                    Assert.assertTrue(statements.toString(), retype > 3 + m);
+                    retypedTops++;
+                }
             }
             final Matcher after = INSERT_ROWS.matcher(statements.getQuick(3 + topColumns.size()));
             Assert.assertTrue(statements.toString(), after.find());
@@ -240,6 +249,7 @@ public class IoScanShapeCoverageTest {
         Assert.assertTrue(tablesWithTops + " of " + tables + " tables got columns after their first rows, want a third", 3 * tablesWithTops >= tables);
         Assert.assertTrue(topsInsidePartition + " tables hold a column top inside a partition, want at least 25", topsInsidePartition >= 25);
         Assert.assertTrue(topsPastPartition + " tables hold no file of a column in a partition, want at least 12", topsPastPartition >= 12);
+        Assert.assertTrue(retypedTops + " columns with a top changed their type, want at least 2", retypedTops >= 2);
     }
 
     @Test

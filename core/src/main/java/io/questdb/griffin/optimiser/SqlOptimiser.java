@@ -167,6 +167,8 @@ public final class SqlOptimiser implements Mutable {
         passes.add(new AggregateRewrite(context, projectionMerge, tmpProjection, tmpColumn, tmpKeys));
         passes.add(filterPushdown);
         passes.add(new NullExtendedFilterCopy(context, filterPushdown, nullRowEvaluator, filters));
+        // Reduction reads the inputs placement filtered, before inlining copies the reads it can build again.
+        passes.add(new SemiJoinReduction(context, planNodes));
         // Inlining copies a source after placement moved its filters into it.
         passes.add(new SourceReadInlining(context, planNodes, copier, columnReads, filterPushdown));
         // Nesting comes before pruning, which fills the read sets of the join steps that nesting builds.

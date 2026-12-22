@@ -46,6 +46,8 @@ import org.jetbrains.annotations.Nullable;
  * cancellation or the periodic control check fires the wait. One registration serves every wait of its owner.
  */
 final class ProgressWait implements QuietCloseable {
+    // the longest an owner whose tasks may progress without a signal waits before it looks again, see #awaitBriefly
+    private static final long BRIEF_WAIT_MILLIS = 1;
     private final AsyncQueryProgressState progress;
     private final TaskWaitRegistration registration = new TaskWaitRegistration(this::register);
     private final Runnable signal;
@@ -101,6 +103,18 @@ final class ProgressWait implements QuietCloseable {
         }
         context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
         context.bindTaskWait(registration);
+        throwIfCancelled(awaitInPlace());
+    }
+
+    /**
+     * Waits in place for progress after the version {@link #observe} read, for at most {@link #BRIEF_WAIT_MILLIS}, and
+     * fails when the query was cancelled: the wait of an owner whose tasks may progress without a signal, which parks
+     * its thread or suspends its fiber and looks again that soon rather than spinning.
+     */
+    void awaitBriefly() {
+        context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
+        context.bindTaskWait(registration);
+        registration.capWakeInterval(BRIEF_WAIT_MILLIS);
         throwIfCancelled(awaitInPlace());
     }
 

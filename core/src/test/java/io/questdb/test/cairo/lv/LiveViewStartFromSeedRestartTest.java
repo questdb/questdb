@@ -192,7 +192,8 @@ public class LiveViewStartFromSeedRestartTest extends AbstractLiveViewTest {
                     job.processNotificationsForTest();
                     Assert.assertFalse(fail.get());
                     Assert.assertEquals(1, view.getRefreshFaultCount());
-                    Assert.assertEquals(3, view.getO3ReplayScanRows());
+                    Assert.assertEquals("the failed turn must restore the state it reset from the checkpoint timeline", 1, view.getCheckpointRuntimeRestores());
+                    driveRefreshToQuiescence(job);
                     assertQuery("select s from lv order by ts").noLeakCheck().expectSize().returns("s\n3.0\n7.0\n9.0\n");
                 }
             } finally {
@@ -257,7 +258,7 @@ public class LiveViewStartFromSeedRestartTest extends AbstractLiveViewTest {
                         if (seed) {
                             Assert.assertFalse("the failed turn must rearm the seed", view.isSeedResumeAttempted());
                         } else {
-                            Assert.assertTrue("the failed turn must rebuild from the base", view.getO3ReplayScanRows() >= 9);
+                            Assert.assertEquals("the failed turn must restore the window state from the checkpoint timeline", 1, view.getCheckpointRuntimeRestores());
                         }
                         driveRefreshToQuiescence(job);
                         Assert.assertFalse(view.isInvalid());
@@ -472,10 +473,14 @@ public class LiveViewStartFromSeedRestartTest extends AbstractLiveViewTest {
                 assertSeedTurn("turn 4, the replay", instance, 4, 4, 1);
 
                 runSeedTurn(job);
-                // The turn crosses a partition seam. A batch that begins at the seam
-                // folds both of its rows before the turn can park again.
+                // The turn crosses a partition seam: a batch that begins at the seam holds both of its rows, which the
+                // batch engine folds before the turn can park again
                 final long rows = instance.getLvRowsTotal();
-                Assert.assertTrue("two new rows, plus at most the final row of the fold", rows == 6 || rows == 7);
+                if (configuration.getSqlQueryEngine() == QueryEngine.BATCH) {
+                    Assert.assertTrue("two new rows, plus at most the final row of the fold", rows == 6 || rows == 7);
+                } else {
+                    Assert.assertEquals("two new rows", 6, rows);
+                }
                 assertSeedTurn("turn 5, new output past the floor", instance, rows, rows, 0);
 
                 runSeedTurn(job);

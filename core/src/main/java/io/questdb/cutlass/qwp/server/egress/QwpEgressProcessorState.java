@@ -1035,6 +1035,13 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     }
 
     /**
+     * Whether the stream may read its next rows: its client set no limit, or granted credit the stream has not spent.
+     */
+    public boolean hasStreamingCredit() {
+        return !isStreamingCreditLimited() || getStreamingCreditRemaining() > 0;
+    }
+
+    /**
      * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION}.
      */
     public boolean isErrorPositionRequested() {

@@ -25,22 +25,19 @@
 
 package io.questdb.griffin.batch;
 
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.std.IntList;
-import io.questdb.std.ObjList;
 
 /**
  * The description of a {@link BatchProjection} that selects input columns and computes none: the input column of each
- * output column, the output metadata, and the projection's traits, which the build of the plan's first execution
- * found out as the plan was described.
+ * output column and the output metadata.
  */
 final class ColumnSelectionDescriptor extends OperatorDescriptor<BatchProjection> {
     private final IntList inputIndexes;
     private final RecordMetadata metadata;
 
     ColumnSelectionDescriptor(RecordMetadata metadata, IntList inputIndexes) {
-        super(null);
+        super(BatchProjection.traits(metadata, inputIndexes, true, true, null));
         this.metadata = metadata;
         this.inputIndexes = inputIndexes;
     }

@@ -57,6 +57,14 @@ final class SetFilterDescriptor extends OperatorDescriptor<BatchSetFilter> {
         Misc.free(right);
     }
 
+    /**
+     * What EXPLAIN shows of the filter: its labels over {@code input}, then the right branch, whose tuples it reads.
+     */
+    @Override
+    ExplainNode explain(ExplainNode input, int workers) {
+        return explainOver(input, right != null ? right.explain() : null, workers);
+    }
+
     @Override
     BatchSetFilter build(ExecutionScope scope, int driver) throws SqlException {
         final BatchPipeline input = right != null ? right.instantiate(scope) : null;

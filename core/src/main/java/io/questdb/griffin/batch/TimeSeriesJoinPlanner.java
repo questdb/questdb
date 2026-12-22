@@ -29,13 +29,9 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.codegen.JoinFactoryGenerator;
-import io.questdb.griffin.codegen.JoinKeyLayout;
 import io.questdb.griffin.codegen.ProjectionFactoryGenerator;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
-import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinSlave;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -53,7 +49,6 @@ import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
-import static io.questdb.griffin.batch.BatchJoinPlanner.addJoinColumns;
 import static io.questdb.griffin.batch.BatchRuntime.BATCH_ROW_COUNT;
 import static io.questdb.griffin.batch.JoinStepRules.isAscendingProbeScan;
 import static io.questdb.griffin.batch.JoinStepRules.waitsForWal;
@@ -79,7 +74,7 @@ final class TimeSeriesJoinPlanner {
     }
 
     private int horizonMetadata(HorizonJoinPlan horizon, RecordMetadata masterMetadata, GenericRecordMetadata metadata, ExplainNode node) {
-        addJoinColumns(metadata, masterMetadata, horizon.getMasterAlias());
+        JoinStepLayout.addColumns(metadata, masterMetadata, horizon.getMasterAlias());
         final int masterTimestamp = masterMetadata.getTimestampIndex();
         final int timestampType = masterMetadata.getColumnType(masterTimestamp);
         final StringSink offsets = new StringSink();
@@ -120,12 +115,10 @@ final class TimeSeriesJoinPlanner {
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
         final ObjList<OperatorDescriptor<?>> stages = new ObjList<>(1);
         final RecordMetadata masterMetadata = master.getMetadata();
-        final ExplainNode node;
-        final ExplainNode masterNode;
         final BatchDelivery delivery;
         try {
-            masterNode = generator.explainer.explainScan(left, false, state.context().isOverriddenIntrinsics(left.getTableToken())).workers(drivers);
-            final ExplainNode join = new ExplainNode("Horizon Join").workers(drivers).output(horizon.getOutput()).child(masterNode);
+            master.show(generator.explainer.explainScan(left, false, state.context().isOverriddenIntrinsics(left.getTableToken())));
+            final ExplainNode join = new ExplainNode("Horizon Join").output(horizon.getOutput());
             final int timestampType = horizonMetadata(horizon, masterMetadata, metadata, join);
             for (int i = 0; i < horizon.getSlaves().size(); i++) {
                 final HorizonJoinSlave step = horizon.getSlaves().getQuick(i);
@@ -133,20 +126,19 @@ final class TimeSeriesJoinPlanner {
                 final JoinScan scan = generator.segments.scan(right);
                 scans.add(scan);
                 final RecordMetadata slave = scan.getMetadata();
-                addJoinColumns(metadata, slave, step.getAlias());
-                join.child(generator.explainer.explainScan(right, false, state.context().isOverriddenIntrinsics(right.getTableToken())));
+                JoinStepLayout.addColumns(metadata, slave, step.getAlias());
+                scan.show(generator.explainer.explainScan(right, false, state.context().isOverriddenIntrinsics(right.getTableToken())));
                 if (step.getKeys().size() > 0) {
-                    keys.add(new JoinKeys(JoinKeyLayout.of(left.getOutput(), right.getOutput(), step.getKeys(), masterMetadata, slave, false),
-                            generator.configuration, generator.asm, masterMetadata, slave));
+                    keys.add(generator.joinSteps.keys(left.getOutput(), right.getOutput(), step.getKeys(), masterMetadata, slave, false, null));
                     join.predicate("condition", generator.printer.joinKeysText(step.getKeys()));
                 } else {
                     keys.add(null);
                 }
             }
             stages.add(new HorizonDriverDescriptor(generator.mapConfiguration, masterMetadata, timestampType, horizon.getOffsetValues(), scans, keys));
+            stages.getQuick(0).show(join);
             // the drivers compute the horizon's rows, whose errors a serial execution raises in scan order
             delivery = generator.deliveries.of(horizon).toSerialConsumer(false);
-            node = BatchSegmentPlanner.gather(delivery, drivers, "restores scan order", horizon.getOutput(), join);
         } catch (Throwable th) {
             // the descriptor of the drivers takes the scans
             if (stages.size() > 0) {
@@ -157,13 +149,13 @@ final class TimeSeriesJoinPlanner {
             Misc.free(master, th);
             throw th;
         }
-        final SegmentDescriptor segment = scanSegment(master, masterNode, stages, metadata, delivery);
-        return generator.pipeline(segment, metadata, node, base, state.chain.size() - 1, null, segment, new ObjList<>(), new ObjList<>());
+        final SegmentDescriptor segment = scanSegment(master, stages, metadata, delivery);
+        segment.show(BatchSegmentPlanner.gather(delivery, drivers, "restores scan order", horizon.getOutput()));
+        return generator.pipeline(segment, metadata, base, state.chain.size() - 1, null, segment, new ObjList<>());
     }
 
     /**
-     * Adds the input of a slave of a serial horizon join that reads the rows of a table a filter selects, and builds
-     * the input of the plan's first execution.
+     * Adds the input of a slave of a serial horizon join that reads the rows of a table a filter selects.
      */
     private void addFilteredHorizonInput(HorizonJoinPlan horizon, HorizonJoinSlave step, ScanPlan scan, @Nullable ProjectPlan projection,
                                          RecordMetadata masterMetadata, GenericRecordMetadata metadata, ExplainNode node,
@@ -186,8 +178,7 @@ final class TimeSeriesJoinPlanner {
             }
             final OutputSchema masterOutput = horizon.getMaster().getOutput();
             final JoinKeys keys = step.getKeys().size() > 0
-                    ? new JoinKeys(JoinKeyLayout.of(masterOutput, step.getInput().getOutput(), step.getKeys(), masterMetadata, source, false, mapping),
-                    generator.configuration, generator.asm, masterMetadata, source)
+                    ? generator.joinSteps.keys(masterOutput, step.getInput().getOutput(), step.getKeys(), masterMetadata, source, false, mapping)
                     : null;
             if (keys != null) {
                 node.predicate("condition", generator.printer.joinKeysText(step.getKeys()));
@@ -199,27 +190,26 @@ final class TimeSeriesJoinPlanner {
             throw th;
         }
         inputs.add(input);
-        input.describe(state.scope());
-        addJoinColumns(metadata, projected, step.getAlias());
-        node.child(generator.subqueries.withSubqueries(generator.explainer.explainScan(scan, false, state.context().isOverriddenIntrinsics(scan.getTableToken()))
-                .predicate("match filter", generator.printer.expressionText(expression)), step));
+        JoinStepLayout.addColumns(metadata, projected, step.getAlias());
+        final ExplainNode scanNode = generator.explainer.explainScan(scan, false, state.context().isOverriddenIntrinsics(scan.getTableToken()))
+                .predicate("match filter", generator.printer.expressionText(expression));
+        table.show(generator.subqueries.withSubqueries(generator.subqueries.withSubqueries(scanNode, expression), step));
     }
 
     private WindowSlave windowSlave(LogicalPlan plan) throws SqlException {
         if (plan instanceof ScanPlan scan && scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES && !isEmpty(scan)
                 && scan.getResidual() == null && scan.getScanDirection() != SortDirection.DESCENDING) {
             final JoinScan table = generator.segments.scan(scan);
-            final ExplainNode node = generator.explainer.explainScan(scan, false, state.context().isOverriddenIntrinsics(scan.getTableToken()));
-            return new WindowSlave(new WindowJoinDescriptor.FrameSlave(generator.configuration, table), table.getMetadata(), node);
+            table.show(generator.explainer.explainScan(scan, false, state.context().isOverriddenIntrinsics(scan.getTableToken())));
+            return new WindowSlave(new WindowJoinDescriptor.FrameSlave(generator.configuration, table), table.getMetadata());
         }
         final Subplan slave = generator.subplan(plan);
-        return new WindowSlave(new WindowJoinDescriptor.MaterializedSlave(slave.pipeline(), slave.metadata()), slave.metadata(), slave.node());
+        return new WindowSlave(new WindowJoinDescriptor.MaterializedSlave(slave.pipeline(), slave.metadata()), slave.metadata());
     }
 
     /**
      * Adds the window join of step {@code i} of {@code plan} over rows of {@code metadata} to {@code operators}, and
-     * builds the join of the first driver of the plan's first execution; returns the step's output metadata. Owns the
-     * input of {@code slave}, on success or failure.
+     * returns the step's output metadata. Owns the input of {@code slave}, on success or failure.
      */
     private RecordMetadata addWindowJoin(WindowJoinPlan plan, int i, RecordMetadata metadata, WindowSlave slave,
                                          ObjList<OperatorDescriptor<?>> operators, boolean isEmpty) throws SqlException {
@@ -227,33 +217,15 @@ final class TimeSeriesJoinPlanner {
         final WindowJoinDescriptor join;
         try {
             final GenericRecordMetadata joined = new GenericRecordMetadata();
-            addJoinColumns(joined, metadata, i == 0 ? step.getMasterAlias() : null);
-            addJoinColumns(joined, slave.metadata(), step.getSlaveAlias());
+            JoinStepLayout.addColumns(joined, metadata, i == 0 ? step.getMasterAlias() : null);
+            JoinStepLayout.addColumns(joined, slave.metadata(), step.getSlaveAlias());
             joined.setTimestampIndex(metadata.getTimestampIndex());
-            int keyMasterColumn = -1;
-            int keySlaveColumn = -1;
-            if (!isEmpty && step.getFilter() != null) {
-                BoundExpression first = step.getFilter();
-                while (first instanceof FunctionExpression call && call.isAnd()) {
-                    first = call.argumentAt(0);
-                }
-                final int split = metadata.getColumnCount();
-                final FunctionExpression equality = JoinFactoryGenerator.findWindowJoinSymbolEquality(first, step.getScope(), joined, split);
-                if (equality != null) {
-                    final int left = step.getScope().getColumnIndexById(((ColumnExpression) equality.argumentAt(0)).getColumnId());
-                    final int right = step.getScope().getColumnIndexById(((ColumnExpression) equality.argumentAt(1)).getColumnId());
-                    keyMasterColumn = Math.min(left, right);
-                    keySlaveColumn = Math.max(left, right) - split;
-                }
-            }
-            join = new WindowJoinDescriptor(generator.configuration, plan, i, metadata, joined, slave.input(), slave.metadata(), isEmpty, keyMasterColumn,
-                    keySlaveColumn, waitsForWal(step));
+            join = new WindowJoinDescriptor(generator.configuration, plan, i, metadata, joined, slave.input(), slave.metadata(), isEmpty, waitsForWal(step));
         } catch (Throwable th) {
             Misc.free(slave.input(), th);
             throw th;
         }
         operators.add(join);
-        join.describe(state.scope());
         return join.getMetadata();
     }
 
@@ -267,46 +239,41 @@ final class TimeSeriesJoinPlanner {
                 || step.getLoExpression() != null && isSerial(step.getLoExpression()) || step.getHiExpression() != null && isSerial(step.getHiExpression())) {
             return false;
         }
-        for (int i = 0; i < step.getAggregates().size(); i++) {
-            if (isSerial(step.getAggregates().getQuick(i))) {
-                return false;
-            }
-        }
-        return true;
+        return !isSerial(step.getAggregates());
     }
 
     private Subplan parallelWindowJoin(WindowJoinPlan plan, ScanPlan left, ScanPlan right, int base, int drivers) throws SqlException {
         final ScanDescriptor master = generator.segments.segmentScan(left);
         final ObjList<OperatorDescriptor<?>> stages = new ObjList<>(1);
         final RecordMetadata result;
-        final ExplainNode node;
-        final ExplainNode masterNode;
         final BatchDelivery delivery;
         try {
             final JoinScan scan = generator.segments.scan(right);
-            final ExplainNode slaveNode = generator.explainer.explainScan(right, false, state.context().isOverriddenIntrinsics(right.getTableToken()));
-            final WindowSlave slave = new WindowSlave(new WindowJoinDescriptor.SharedFrameSlave(generator.configuration, scan), scan.getMetadata(), slaveNode);
+            scan.show(generator.explainer.explainScan(right, false, state.context().isOverriddenIntrinsics(right.getTableToken())));
+            final WindowSlave slave = new WindowSlave(new WindowJoinDescriptor.SharedFrameSlave(generator.configuration, scan), scan.getMetadata());
             result = addWindowJoin(plan, 0, master.getMetadata(), slave, stages, false);
             final WindowJoinStep step = plan.getSteps().getQuick(0);
-            masterNode = generator.explainer.explainScan(left, false, state.context().isOverriddenIntrinsics(left.getTableToken())).workers(drivers);
-            final ExplainNode joined = generator.explainer.explainWindowJoin(plan, step, false, result, masterNode, slaveNode).workers(drivers);
+            master.show(generator.explainer.explainScan(left, false, state.context().isOverriddenIntrinsics(left.getTableToken())));
+            stages.getQuick(0).show(generator.explainer.explainWindowJoin(plan, step, result));
             // the drivers aggregate each row's window, whose errors a serial execution raises in scan order
             delivery = generator.deliveries.of(plan).toSerialConsumer(false);
-            node = BatchSegmentPlanner.gather(delivery, drivers, "restores scan order", plan.getOutput(), joined);
         } catch (Throwable th) {
             Misc.freeObjList(stages, th);
             Misc.free(master, th);
             throw th;
         }
-        final SegmentDescriptor segment = scanSegment(master, masterNode, stages, result, delivery);
-        return generator.pipeline(segment, result, node, base, state.chain.size() - 1, null, segment, new ObjList<>(), new ObjList<>());
+        final SegmentDescriptor segment = scanSegment(master, stages, result, delivery);
+        segment.show(BatchSegmentPlanner.gather(delivery, drivers, "restores scan order", plan.getOutput()));
+        return generator.pipeline(segment, result, base, state.chain.size() - 1, null, segment, new ObjList<>());
     }
 
-    /** Takes ownership of the scan and its driver stages. */
-    private SegmentDescriptor scanSegment(ScanDescriptor scan, ExplainNode scanNode, ObjList<OperatorDescriptor<?>> stages, RecordMetadata metadata,
-                                          BatchDelivery delivery) {
-        return new SegmentDescriptor(generator.configuration, scan, scanNode, stages, metadata, BATCH_ROW_COUNT, delivery, true, false, false, null,
-                null, null, false);
+    /**
+     * The segment of the drivers of {@code stages} over {@code scan}, on the drivers of the plan. Takes ownership of the
+     * scan and its driver stages.
+     */
+    private SegmentDescriptor scanSegment(ScanDescriptor scan, ObjList<OperatorDescriptor<?>> stages, RecordMetadata metadata, BatchDelivery delivery) {
+        return new SegmentDescriptor(generator.configuration, scan, stages, metadata, BATCH_ROW_COUNT, delivery, state.parallelism().parallel(null), false,
+                false, null, null, null, false);
     }
 
     /**
@@ -333,7 +300,7 @@ final class TimeSeriesJoinPlanner {
         final RecordMetadata masterMetadata = master.metadata();
         final ObjList<HorizonJoinDescriptor.Input> inputs = new ObjList<>(horizon.getSlaves().size());
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
-        final ExplainNode node = new ExplainNode("Horizon Join").output(horizon.getOutput()).child(master.node());
+        final ExplainNode node = new ExplainNode("Horizon Join").output(horizon.getOutput());
         if (choice != null) {
             node.choice(choice);
         }
@@ -359,8 +326,7 @@ final class TimeSeriesJoinPlanner {
                     final OutputSchema masterOutput = horizon.getMaster().getOutput();
                     JoinKeys keys = null;
                     if (step.getKeys().size() > 0) {
-                        keys = new JoinKeys(JoinKeyLayout.of(masterOutput, step.getInput().getOutput(), step.getKeys(), masterMetadata, slaveMetadata, false),
-                                generator.configuration, generator.asm, masterMetadata, slaveMetadata);
+                        keys = generator.joinSteps.keys(masterOutput, step.getInput().getOutput(), step.getKeys(), masterMetadata, slaveMetadata, false, null);
                         node.predicate("condition", generator.printer.joinKeysText(step.getKeys()));
                     }
                     input = new HorizonJoinDescriptor.SlaveInput(generator.mapConfiguration, slave.pipeline(), slaveMetadata, timestampType, keys,
@@ -370,25 +336,17 @@ final class TimeSeriesJoinPlanner {
                     throw th;
                 }
                 inputs.add(input);
-                // the inputs of the plan's first execution build in the order of the join's slaves
-                input.describe(state.scope());
                 generator.subqueries.withSubqueries(node, step);
-                addJoinColumns(metadata, slaveMetadata, step.getAlias());
-                node.child(slave.node());
+                JoinStepLayout.addColumns(metadata, slaveMetadata, step.getAlias());
             }
             source = new HorizonJoinDescriptor(master.pipeline(), masterMetadata, horizon.getOffsetValues(), inputs);
+            source.show(node);
         } catch (Throwable th) {
             Misc.freeObjList(inputs, th);
             Misc.free(master.pipeline(), th);
             throw th;
         }
-        try {
-            source.describe(state.scope());
-        } catch (Throwable th) {
-            Misc.free(source, th);
-            throw th;
-        }
-        return generator.pipeline(source, metadata, node, base, state.chain.size() - 1, null, null, new ObjList<>(), new ObjList<>());
+        return generator.pipeline(source, metadata, base, state.chain.size() - 1, null, null, new ObjList<>());
     }
 
     Subplan windowJoinSubplan(WindowJoinPlan plan, int base) throws SqlException {
@@ -401,14 +359,13 @@ final class TimeSeriesJoinPlanner {
         final Subplan master = generator.subplan(plan.getMaster());
         final ObjList<OperatorDescriptor<?>> operators = new ObjList<>();
         RecordMetadata metadata = master.metadata();
-        ExplainNode node = master.node();
         try {
             for (int i = 0, n = plan.getSteps().size(); i < n; i++) {
                 final WindowJoinStep step = plan.getSteps().getQuick(i);
                 final WindowSlave slave = windowSlave(step.getSlave());
                 final boolean isEmpty = step.getNullExtension() != WindowJoinStep.NullExtension.NONE;
                 metadata = addWindowJoin(plan, i, metadata, slave, operators, isEmpty);
-                node = generator.explainer.explainWindowJoin(plan, step, isEmpty, metadata, node, slave.node());
+                operators.getLast().show(generator.explainer.explainWindowJoin(plan, step, metadata));
             }
         } catch (Throwable th) {
             Misc.freeObjList(operators, th);
@@ -417,13 +374,12 @@ final class TimeSeriesJoinPlanner {
         }
         if (plan.isEmpty()) {
             // the plan proves the window join empty, so it opens none of its inputs
-            final Subplan joined = generator.emptied(new Subplan(PipelineDescriptor.of(master.pipeline(), operators), metadata, node), plan.getOutput());
-            return generator.pipeline(joined.pipeline(), joined.metadata(), joined.node(), base, state.chain.size() - 1, null, null,
-                    new ObjList<>(), new ObjList<>());
+            final Subplan joined = generator.emptied(new Subplan(PipelineDescriptor.of(master.pipeline(), operators), metadata), plan.getOutput());
+            return generator.pipeline(joined.pipeline(), joined.metadata(), base, state.chain.size() - 1, null, null, new ObjList<>());
         }
-        return generator.pipeline(master.pipeline(), metadata, node, base, state.chain.size() - 1, null, null, operators, new ObjList<>());
+        return generator.pipeline(master.pipeline(), metadata, base, state.chain.size() - 1, null, null, operators);
     }
 
-    private record WindowSlave(WindowJoinDescriptor.Slave input, RecordMetadata metadata, ExplainNode node) {
+    private record WindowSlave(WindowJoinDescriptor.Slave input, RecordMetadata metadata) {
     }
 }

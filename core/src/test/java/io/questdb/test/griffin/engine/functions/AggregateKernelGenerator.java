@@ -34,7 +34,8 @@ import java.util.regex.Pattern;
 /**
  * Writes {@code griffin/batch/kernel/AggregateKernels.java}: a kernel per aggregate family and physical argument type.
  * Each transition of an op is the statements of the legacy function the kernel replaces, over local copies of the
- * fields of the function's map value, which the kernel lays out as the map value does. Run {@link #main} with the core
+ * fields of the function's map value, which the kernel lays out as the map value does. The integer sums differ, see
+ * {@link #addSums}. Run {@link #main} with the core
  * module's directory to regenerate; {@code GeneratedAggregateKernelTest} fails when the file drifts.
  */
 public final class AggregateKernelGenerator {
@@ -345,6 +346,10 @@ public final class AggregateKernelGenerator {
                 }""", "max"));
     }
 
+    /**
+     * The sums. An integer sum keeps a flag past its value, so that a partial sum that passes through
+     * {@code Long.MIN_VALUE} is still a sum; the legacy function keeps the value alone, and takes such a sum for NULL.
+     */
     private static void addSums(List<Op> ops) {
         final String longFields = "sum long, hasValue boolean";
         final String longEmpty = "sum = 0;\nhasValue = false;";
@@ -354,17 +359,19 @@ public final class AggregateKernelGenerator {
                 final long first = Numbers.intToLong(v);
                 sum = first != Numbers.LONG_NULL ? first : 0;
                 hasValue = first != Numbers.LONG_NULL;""", "if (v != Numbers.INT_NULL) {\n    sum += v;\n    hasValue = true;\n}", longMerge, longResult)
-                .withBulk(sumBulk("Int")));
+                .withBulk(sumBulk("Int")).withLegacySize(Long.BYTES));
         ops.add(new Op("SumLong", "Long", "Long", fields(longFields), longEmpty, """
                 sum = v != Numbers.LONG_NULL ? v : 0;
                 hasValue = v != Numbers.LONG_NULL;""", "if (v != Numbers.LONG_NULL) {\n    sum += v;\n    hasValue = true;\n}", longMerge, longResult)
-                .withBulk(sumBulk("Long")));
+                .withBulk(sumBulk("Long")).withLegacySize(Long.BYTES));
         ops.add(new Op("SumShort", "Short", "Long", fields(longFields), longEmpty, "sum = v;\nhasValue = true;", "sum += v;\nhasValue = true;",
-                longMerge, longResult));
+                longMerge, longResult).withLegacySize(Long.BYTES));
         for (String type : List.of("Double", "Float")) {
-            ops.add(new Op("Sum" + type, type, type, fields("sum " + type.toLowerCase()), "sum = " + type + ".NaN;", "sum = v;",
-                    "if (!" + type + ".isNaN(v)) {\n    sum = " + type + ".isNaN(sum) ? v : sum + v;\n}",
-                    "if (!" + type + ".isNaN(sSum)) {\n    dSum = " + type + ".isNaN(dSum) ? sSum : dSum + sSum;\n}", "sum"));
+            final String result = type + ".isNaN(sum) ? " + type + ".NaN : sum";
+            ops.add(new Op("Sum" + type, type, type, fields("sum " + type.toLowerCase()), "sum = " + type + ".NaN;",
+                    "sum = " + type + ".isNaN(v) ? " + type + ".NaN : v;",
+                    "if (!" + type + ".isNaN(v)) {\n    sum = GroupByUtils.sum" + type + "(sum, v);\n}",
+                    "if (GroupByUtils.hasSum(sSum)) {\n    dSum = GroupByUtils.sum" + type + "(dSum, sSum);\n}", result));
         }
         final String compensatedFields = "sum double, c double, count long";
         final String compensatedEmpty = "sum = Double.NaN;\nc = 0;\ncount = 0;";
@@ -386,7 +393,7 @@ public final class AggregateKernelGenerator {
                 }""", """
                 if (sCount > 0) {
                     if (dCount > 0) {
-                        final double y = sSum - sC;
+                        final double y = sSum - sC - dC;
                         final double t = dSum + y;
                         dC = t - dSum - y;
                         dSum = t;
@@ -426,6 +433,7 @@ public final class AggregateKernelGenerator {
                         } else {
                             dC += (sSum - t) + dSum;
                         }
+                        dC += sC;
                         dSum = t;
                         dCount = dCount + sCount;
                     } else {
@@ -455,9 +463,8 @@ public final class AggregateKernelGenerator {
                     "if (v != " + nil + ") {\n    sum = v;\n    count = 1;\n} else {\n    sum = 0;\n    count = 0;\n}",
                     "if (v != " + nil + ") {\n    sum += v;\n    count++;\n}", AVG_MERGE, "count > 0 ? sum / count : Double.NaN"));
         }
-        ops.add(new Op("AvgShort", "Short", "Double", fields("sum long, count long"), "sum = Numbers.LONG_NULL;\ncount = 0;",
-                "sum = v;\ncount = 1;", "sum += v;\ncount++;", AVG_MERGE,
-                "count > 0 && sum != Numbers.LONG_NULL ? (double) sum / count : Double.NaN"));
+        ops.add(new Op("AvgShort", "Short", "Double", fields(doubleFields), doubleEmpty, "sum = v;\ncount = 1;", "sum += v;\ncount++;",
+                AVG_MERGE, "count > 0 ? sum / count : Double.NaN"));
         ops.add(new Op("GeomeanDouble", "Double", "Double", fields("sumLn double, count long"), "sumLn = Double.NaN;\ncount = 0;", """
                 if (Numbers.isNull(v)) {
                     sumLn = 0.0;
@@ -1080,7 +1087,7 @@ public final class AggregateKernelGenerator {
      * instead of the row loop. {@code key}, or null: the type of the second argument, whose value {@code k} reads.
      * {@code order}: the transitions read the row's token {@code t}. {@code demand}, or null for a kernel that reads
      * its first argument at every row: when it reads it. {@code legacySize}: the bytes of the legacy function's map
-     * value, the first fields, or -1 when the fields are all of them.
+     * value, or -1 when the fields take as many.
      */
     private record Op(String name, String arg, String result, List<Field> fields, String empty, String first, String next, String merge,
                       String finish, String bulk, String key, boolean order, Demand demand, int legacySize) {

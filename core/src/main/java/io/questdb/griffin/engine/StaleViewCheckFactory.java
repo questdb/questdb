@@ -53,6 +53,14 @@ public class StaleViewCheckFactory implements RecordCursorFactory {
     }
 
     /**
+     * The factory of the query that {@code factory} checks the views of, or {@code factory} itself when it checks no
+     * view: the plan EXPLAIN shows and the plan that consumes a statement's rows.
+     */
+    public static RecordCursorFactory unwrap(RecordCursorFactory factory) {
+        return factory instanceof StaleViewCheckFactory check ? check.base : factory;
+    }
+
+    /**
      * Throws {@link io.questdb.cairo.sql.TableReferenceOutOfDateException} when a view of {@code views}, the views a plan
      * expanded, has changed since the plan expanded it, so the caller compiles the plan again.
      */
@@ -66,6 +74,15 @@ public class StaleViewCheckFactory implements RecordCursorFactory {
     @Override
     public void close() {
         base.close();
+    }
+
+    /**
+     * Throws {@link io.questdb.cairo.sql.TableReferenceOutOfDateException} when a view the plan expanded has changed
+     * since, see {@link #verifyViews(CairoEngine, ObjList)}: a reader of the plan that opens no cursor, such as
+     * EXPLAIN, checks the views here.
+     */
+    public void verifyViews() {
+        verifyViews(engine, views);
     }
 
     @Override
@@ -103,7 +120,7 @@ public class StaleViewCheckFactory implements RecordCursorFactory {
         // Consult the breaker once at open, so a view read whose base cursor is served from a cached
         // result (and therefore performs no per-frame checks) still observes cancellation.
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-        verifyViews(engine, views);
+        verifyViews();
         return base.getCursor(executionContext);
     }
 

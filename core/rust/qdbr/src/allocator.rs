@@ -21,7 +21,7 @@
  *  limitations under the License.
  *
  ******************************************************************************/
-use std::alloc::{AllocError, Allocator, Global, Layout};
+use std::alloc::{AllocError, Allocator, AllocatorClone, Global, Layout};
 use std::cell::RefCell;
 use std::fmt::{Display, Formatter};
 use std::ptr::NonNull;
@@ -266,6 +266,10 @@ impl QdbAllocator {
         &self.tagged_used
     }
 }
+
+// SAFETY: every allocator allocates from `Global`, and a clone charges the same
+// counters, so a clone frees what the allocator it came from allocated.
+unsafe impl AllocatorClone for QdbAllocator {}
 
 impl QdbAllocator {
     fn aligned_layout(layout: Layout) -> Result<Layout, AllocError> {

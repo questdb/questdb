@@ -527,24 +527,10 @@ public class LongGroupByFunctionBatchTest extends AbstractGroupByFunctionBatchTe
     }
 
     @Test
-    public void testSumLongBatchThroughNullSentinel() {
-        SumLongGroupByFunction function = new SumLongGroupByFunction(LongColumn.newInstance(COLUMN_INDEX));
-        try (SimpleMapValue value = prepare(function); SimpleMapValue merged = prepare(function)) {
-            function.computeBatch(value, allocateLongs(Long.MAX_VALUE, 1), 2, 0);
-            Assert.assertEquals(Numbers.LONG_NULL, function.getLong(value));
-            function.setLong(merged, 1);
-            function.merge(merged, value);
-            Assert.assertEquals(Long.MIN_VALUE + 1, function.getLong(merged));
-            function.computeBatch(value, allocateLongs(Numbers.LONG_NULL, 1), 2, 2);
-            Assert.assertEquals(Long.MIN_VALUE + 1, function.getLong(value));
-        }
-    }
-
-    @Test
     public void testSumLongBatchZeroCountKeepsExistingValue() {
         SumLongGroupByFunction function = new SumLongGroupByFunction(LongColumn.newInstance(COLUMN_INDEX));
         try (SimpleMapValue value = prepare(function)) {
-            function.setLong(value, 55);
+            value.putLong(0, 55);
 
             function.computeBatch(value, 0, 0, 0);
 

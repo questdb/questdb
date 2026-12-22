@@ -4127,6 +4127,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                                                 Row forward scan
                                                 Frame forward scan on: s
                             """);
+            // the constant 1 leaves the lifted sum NULL on a NULL-extended row, so it needs no row marker either
             assertQuery("""
                     SELECT m.k, l.v FROM m
                     LEFT JOIN LATERAL (SELECT s.v + m.n - 1 v FROM s WHERE s.k = m.k) l ON l.v = m.n
@@ -4134,7 +4135,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             VirtualRecord
-                              functions: [m.k,case([l.__qdb_row_marker__1,l.__qdb_lifted_0_v+m.n-1,null])]
+                              functions: [m.k,l.__qdb_lifted_0_v+m.n-1]
                                 Hash Left Outer Join Light
                                   condition: l.__qdb_outer_ref__0_k=m.k
                                   filter: l.__qdb_lifted_0_v+m.n-1=m.n
@@ -4142,8 +4143,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                                         Row forward scan
                                         Frame forward scan on: m
                                     Hash
-                                        VirtualRecord
-                                          functions: [k,v,true]
+                                        SelectedRecord
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: s

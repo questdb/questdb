@@ -42,6 +42,7 @@ import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllIndexedRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllSymbolsFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.LatestByCopyRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByDeferredListValuesFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByLightRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByRecordCursorFactory;
@@ -268,17 +269,22 @@ final class LatestByFactoryGenerator {
             final int timestampIndex = schema.getColumnIndexById(latest.getTimestampColumnId());
             final LatestByPlan.Algorithm algorithm = latest.getAlgorithm();
             final RecordSink rowSink;
-            if (algorithm == LatestByPlan.Algorithm.MATERIALIZED) {
+            if (algorithm == LatestByPlan.Algorithm.COPY) {
                 entityColumnFilter.of(metadata.getColumnCount());
                 rowSink = RecordSinkFactory.getInstance(configuration, asm, metadata, entityColumnFilter);
             } else {
                 rowSink = null;
             }
             frame.commitResources(mark);
-            return rowSink != null
-                    ? new LatestByRecordCursorFactory(configuration, base, recordSink, rowSink, keyTypes, timestampIndex)
-                    : new LatestByLightRecordCursorFactory(configuration, base, recordSink, keyTypes, timestampIndex,
-                    algorithm == LatestByPlan.Algorithm.ASCENDING_LIGHT);
+            return switch (algorithm) {
+                case COPY ->
+                        new LatestByCopyRecordCursorFactory(configuration, base, recordSink, rowSink, keyTypes, timestampIndex);
+                case MATERIALIZED ->
+                        new LatestByRecordCursorFactory(configuration, base, recordSink, keyTypes, timestampIndex);
+                case LIGHT, ASCENDING_LIGHT ->
+                        new LatestByLightRecordCursorFactory(configuration, base, recordSink, keyTypes, timestampIndex,
+                                algorithm == LatestByPlan.Algorithm.ASCENDING_LIGHT);
+            };
         } catch (Throwable th) {
             frame.releaseResources(mark, th);
             throw th;

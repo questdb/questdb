@@ -38,9 +38,9 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.batch.BatchExpression;
-import io.questdb.griffin.batch.BatchPlanGenerator;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.ExpressionPlanData;
+import io.questdb.griffin.batch.SubqueryPlan;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.DeferredScalarBooleanFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
@@ -143,6 +143,10 @@ public final class FunctionInstantiator implements Mutable {
     private TableFunctionSources functionSources;
     private boolean hasOversizedInstantiationFrame;
     private ObjList<WaitWalFunction.Target> walTargets;
+    // the functions built now are never evaluated, and their sub-queries stand in, see #beginSubqueryStandIns
+    private int standInDepth;
+    // learns the sub-queries that stand in, see #beginSubqueryStandIns
+    private @Nullable SubqueryReads standInReads;
     private int workerCloneDepth;
 
     /**
@@ -246,7 +250,11 @@ public final class FunctionInstantiator implements Mutable {
         return new RecordColumn(index, recordMetadata(record));
     }
 
-    private static RecordMetadata recordMetadata(OutputSchema schema) {
+    /**
+     * The metadata of the fields of a RECORD whose fields {@code schema} describes, as the function that reads a RECORD
+     * column reports it, see {@link RecordColumn#getMetadata()}.
+     */
+    public static RecordMetadata recordMetadata(OutputSchema schema) {
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
         for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
             final OutputSchema fields = schema.getMetadata(i);
@@ -255,6 +263,18 @@ public final class FunctionInstantiator implements Mutable {
         }
         metadata.setTimestampIndex(schema.getTimestampIndex());
         return metadata;
+    }
+
+    /**
+     * Builds every sub-query of the functions built until {@link #endSubqueryStandIns} as a stand-in that never opens
+     * and generates nothing: nothing evaluates those functions, such as the bounds of runtime intervals that a planner
+     * extracts only to record their template, from which each execution builds its own. {@code reads} learns each
+     * sub-query that stands in, which the executions read.
+     */
+    public void beginSubqueryStandIns(SubqueryReads reads) {
+        assert standInDepth == 0 || standInReads == reads : "nested stand-ins report to another reader";
+        standInReads = reads;
+        standInDepth++;
     }
 
     public void beginWorkerClones() {
@@ -331,21 +351,37 @@ public final class FunctionInstantiator implements Mutable {
         }
         sharedBounds.clear();
         takeWalTargets();
+        standInDepth = 0;
+        standInReads = null;
         workerCloneDepth = 0;
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    public void endSubqueryStandIns() {
+        if (--standInDepth == 0) {
+            standInReads = null;
+        }
     }
 
     public void endWorkerClones() {
         workerCloneDepth--;
     }
 
-    /** Prepares a physical child using its consumer's page-frame policy. */
-    public BatchRecordCursorFactory prepareBatchSubquery(CursorExpression cursor, SqlExecutionContext context, boolean pageFrames) throws SqlException {
+    /**
+     * The plan of the sub-query {@code cursor} reads, which the batch plan that reads it prepares before it describes
+     * its consumers, read as its consumer reads it, as page frames with {@code pageFrames}; see
+     * {@link io.questdb.griffin.batch.BatchPlanGenerator#prepareSubquery}.
+     */
+    public SubqueryPlan prepareBatchSubquery(CursorExpression cursor, SqlExecutionContext context, boolean pageFrames) throws SqlException {
+        assert batchSubqueryPreparer != null : "the instantiator prepares no batch sub-query";
         final boolean previous = context.isPageFrameRead();
+        final int cloneDepth = workerCloneDepth;
         context.setPageFrameRead(pageFrames);
+        workerCloneDepth = 0;
         try {
-            return (BatchRecordCursorFactory) generateSubquery(cursor, context, true);
+            return batchSubqueryPreparer.prepare(cursor.getSubquery(), context);
         } finally {
+            workerCloneDepth = cloneDepth;
             context.setPageFrameRead(previous);
         }
     }
@@ -388,16 +424,10 @@ public final class FunctionInstantiator implements Mutable {
      * generates, also when a worker clone generates it.
      */
     public RecordCursorFactory generateSubquery(CursorExpression cursor, SqlExecutionContext executionContext) throws SqlException {
-        return generateSubquery(cursor, executionContext, false);
-    }
-
-    private RecordCursorFactory generateSubquery(CursorExpression cursor, SqlExecutionContext executionContext, boolean prepare) throws SqlException {
         final int cloneDepth = workerCloneDepth;
         workerCloneDepth = 0;
         try {
-            return prepare && batchSubqueryPreparer != null
-                    ? batchSubqueryPreparer.prepare(cursor.getSubquery(), executionContext)
-                    : subqueryCompiler.generateSubquery(cursor.getSubquery(), executionContext);
+            return subqueryCompiler.generateSubquery(cursor.getSubquery(), executionContext);
         } finally {
             workerCloneDepth = cloneDepth;
         }
@@ -521,7 +551,7 @@ public final class FunctionInstantiator implements Mutable {
                 args.add(arguments.compile(call.argumentAt(i)));
                 positions.add(call.getArgumentPosition(i));
             }
-            FunctionResolver.wrapRuntimeConstants(call, args);
+            FunctionResolver.wrapRuntimeConstants(call, args, executionContext);
             final FunctionFactoryDescriptor overload = call.getOverload();
             return resolver.createFunction(overload, call.getPosition(), overload.getName(), count == 0 ? null : args,
                     count == 0 ? null : positions, executionContext);
@@ -932,7 +962,7 @@ public final class FunctionInstantiator implements Mutable {
             }
         }
         return expression.getDataType() == ColumnType.CURSOR
-                ? BatchPlanGenerator.cursorArgument(function, expression, executionContext) : function;
+                ? BatchRecordCursorFactory.cursorArgument(function, expression, executionContext) : function;
     }
 
     public Function instantiateWithArguments(FunctionExpression expression, OutputSchema input, RecordMetadata metadata,
@@ -957,10 +987,10 @@ public final class FunctionInstantiator implements Mutable {
         FunctionFactoryDescriptor overload = call.getOverload();
         final boolean hasSharedBound = hasSharedBoundArgument(call, input);
         if (hasSharedBound) {
-            resolver.wrapRuntimeConstants(frame.functions);
+            resolver.wrapRuntimeConstants(frame.functions, executionContext);
             overload = sharedBoundOverload(overload);
         } else {
-            FunctionResolver.wrapRuntimeConstants(call, frame.functions);
+            FunctionResolver.wrapRuntimeConstants(call, frame.functions, executionContext);
         }
         assert FunctionResolver.isTemporalTextConverted(overload, frame.functions) : "bound call does not record the conversion of its text";
         // The resolver empties the argument list once the factory consumes it.
@@ -1286,6 +1316,11 @@ public final class FunctionInstantiator implements Mutable {
     }
 
     Function instantiateSubquery(CursorExpression cursor, OutputSchema scope, SqlExecutionContext executionContext) throws SqlException {
+        if (standInDepth > 0) {
+            assert standInReads != null;
+            standInReads.onRead(cursor.getSubquery(), executionContext.isPageFrameRead());
+            return new CursorFunction(new SubqueryOutputFactory(cursor.getSubquery().getBoundOutput()));
+        }
         final int parked = parkedSubqueries.indexOf(cursor, scope);
         if (parked >= 0) {
             return parkedSubqueries.remove(parked);
@@ -1438,9 +1473,18 @@ public final class FunctionInstantiator implements Mutable {
         }
     }
 
+    /**
+     * Learns the sub-queries that the functions built as stand-ins read, see {@link #beginSubqueryStandIns}: those an
+     * execution generates, read as page frames with {@code pageFrames}.
+     */
+    @FunctionalInterface
+    public interface SubqueryReads {
+        void onRead(Subquery subquery, boolean pageFrames);
+    }
+
     @FunctionalInterface
     interface BatchSubqueryPreparer {
-        RecordCursorFactory prepare(Subquery subquery, SqlExecutionContext executionContext) throws SqlException;
+        SubqueryPlan prepare(Subquery subquery, SqlExecutionContext executionContext) throws SqlException;
     }
 
     @FunctionalInterface

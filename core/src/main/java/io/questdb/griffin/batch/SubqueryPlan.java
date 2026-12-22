@@ -33,18 +33,16 @@ import io.questdb.std.QuietCloseable;
 /**
  * The plan of a sub-query that an expression of a parent plan reads, as the parent's generation described it: the
  * child plan, owned by the parent's plan, and the facts of its result. Each execution of the parent builds the
- * sub-query of each consumer from it, see {@link #instantiate}, unless the child plan is not reusable, which makes the
- * parent generate each later execution again. The execution of the sub-query that an EXPLAIN of the parent samples is
- * the one the parent's execution records under {@link #getSampledExecution()}.
+ * sub-query of each consumer from it, see {@link #instantiate}. The execution of the sub-query that an EXPLAIN of the
+ * parent samples is the one the parent's execution records under {@link #getSampledExecution()}.
  */
-final class SubqueryPlan implements QuietCloseable {
+public final class SubqueryPlan implements QuietCloseable {
     private final Handle<BatchExecution> sampledExecution = new Handle<>("sampled sub-query execution");
     private final boolean hasCompiledFilter;
     private final boolean hasExternalDataSource;
     private final RecordMetadata metadata;
     private final ObjList<String> notes;
     private final BatchPlan plan;
-    private final boolean ownsPlan;
     private final boolean pageFrames;
     private final LogicalPlan root;
     private final int scanDirection;
@@ -54,13 +52,7 @@ final class SubqueryPlan implements QuietCloseable {
      */
     SubqueryPlan(LogicalPlan root, BatchPlan plan, RecordMetadata metadata, ObjList<String> notes, int scanDirection,
                  boolean hasExternalDataSource, boolean hasCompiledFilter, boolean pageFrames) {
-        this(root, plan, metadata, notes, scanDirection, hasExternalDataSource, hasCompiledFilter, pageFrames, true);
-    }
-
-    private SubqueryPlan(LogicalPlan root, BatchPlan plan, RecordMetadata metadata, ObjList<String> notes, int scanDirection,
-                         boolean hasExternalDataSource, boolean hasCompiledFilter, boolean pageFrames, boolean ownsPlan) {
         this.pageFrames = pageFrames;
-        this.ownsPlan = ownsPlan;
         this.root = root;
         this.plan = plan;
         this.metadata = metadata;
@@ -72,9 +64,7 @@ final class SubqueryPlan implements QuietCloseable {
 
     @Override
     public void close() {
-        if (ownsPlan) {
-            plan.close();
-        }
+        plan.close();
     }
 
     /**
@@ -85,14 +75,20 @@ final class SubqueryPlan implements QuietCloseable {
         return sampledExecution;
     }
 
-    /** A separate sampling handle for another consumer of the same reusable child plan. */
-    SubqueryPlan forConsumer() {
-        assert plan.isReusable();
-        return new SubqueryPlan(root, plan, metadata, notes, scanDirection, hasExternalDataSource, hasCompiledFilter, pageFrames, false);
+    public RecordMetadata getMetadata() {
+        return metadata;
     }
 
     BatchPlan getPlan() {
         return plan;
+    }
+
+    boolean hasCompiledFilter() {
+        return hasCompiledFilter;
+    }
+
+    public boolean hasExternalDataSource() {
+        return hasExternalDataSource;
     }
 
     /**

@@ -42,7 +42,9 @@ import org.jetbrains.annotations.Nullable;
  * The transitions are legacy's, so a state holds the bytes the legacy function's map value holds after the same rows:
  * {@link #first} is the function's {@code computeFirst}, applied at the row that creates a group, {@link #next} and
  * {@link #reduce} are its {@code computeNext}, {@link #merge} its {@code merge}, and {@link #empty} its
- * {@code setEmpty}, the state of a group that no row reached.
+ * {@code setEmpty}, the state of a group that no row reached. A sum of integers is the exception: legacy's function
+ * keeps the sum alone and takes a partial sum that passes through {@code Long.MIN_VALUE} for NULL, while the kernel
+ * keeps a flag next to it, and so returns the sum of the rows whatever their order and their split.
  * <p>
  * A kernel of a family whose state grows with the values of a group, such as a set of distinct values, keeps the fixed
  * part in its state and the rest in the {@link StateHeap} of its aggregation, which it binds as it is built; such a
@@ -265,8 +267,8 @@ public interface AggregateKernel {
     int resultType();
 
     /**
-     * The bytes of a group's state: for a generated kernel, the bytes of the legacy function's map value, see
-     * {@link #mapValueSize()}, and any it keeps past them.
+     * The bytes of a group's state, which can be more than those of the legacy function's map value, see
+     * {@link #mapValueSize()}.
      */
     int stateSize();
 }

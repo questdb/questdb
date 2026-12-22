@@ -41,10 +41,6 @@ import io.questdb.std.Vect;
 import org.jetbrains.annotations.NotNull;
 
 public class SumDoubleGroupByFunction extends DoubleFunction implements GroupByFunction, UnaryFunction {
-    // A group holds this NaN once Infinity and -Infinity meet. A plain NaN means no value yet, which later values replace.
-    // They must not replace this one: a group's result would then depend on how the parallel plan split its rows.
-    private static final double INVALID_SUM = Double.longBitsToDouble(0x7FF8_0000_0000_0001L);
-    private static final long NO_VALUE_BITS = Double.doubleToRawLongBits(Double.NaN);
     private final Function arg;
     private final int argColumnIndex;
     private int valueIndex;
@@ -61,7 +57,7 @@ public class SumDoubleGroupByFunction extends DoubleFunction implements GroupByF
             final double batchSum = Vect.sumDoubleAcc(dataAddr, rowCount, mapValue.getAddress(valueIndex));
             // sumDoubleAcc overwrites the value with the batch count, which tells a batch without values from a NaN sum
             final boolean hasValue = mapValue.getLong(valueIndex) > 0;
-            mapValue.putDouble(valueIndex, hasValue ? add(existing, batchSum) : existing);
+            mapValue.putDouble(valueIndex, hasValue ? GroupByUtils.sumDouble(existing, batchSum) : existing);
         }
     }
 
@@ -92,7 +88,7 @@ public class SumDoubleGroupByFunction extends DoubleFunction implements GroupByF
                 if (!Double.isNaN(value)) {
                     final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
                     final double current = Unsafe.getDouble(addr);
-                    Unsafe.putDouble(addr, add(current, value));
+                    Unsafe.putDouble(addr, GroupByUtils.sumDouble(current, value));
                 }
             }
         } else {
@@ -103,7 +99,7 @@ public class SumDoubleGroupByFunction extends DoubleFunction implements GroupByF
                 if (!Double.isNaN(value)) {
                     final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
                     final double current = Unsafe.getDouble(addr);
-                    Unsafe.putDouble(addr, add(current, value));
+                    Unsafe.putDouble(addr, GroupByUtils.sumDouble(current, value));
                 }
             }
         }
@@ -114,7 +110,7 @@ public class SumDoubleGroupByFunction extends DoubleFunction implements GroupByF
         final double value = arg.getDouble(record);
         if (!Double.isNaN(value)) {
             final double sum = mapValue.getDouble(valueIndex);
-            mapValue.putDouble(valueIndex, add(sum, value));
+            mapValue.putDouble(valueIndex, GroupByUtils.sumDouble(sum, value));
         }
     }
 
@@ -173,9 +169,9 @@ public class SumDoubleGroupByFunction extends DoubleFunction implements GroupByF
     @Override
     public void merge(MapValue destValue, MapValue srcValue) {
         final double srcSum = srcValue.getDouble(valueIndex);
-        if (!isNoValue(srcSum)) {
+        if (GroupByUtils.hasSum(srcSum)) {
             final double destSum = destValue.getDouble(valueIndex);
-            destValue.putDouble(valueIndex, add(destSum, srcSum));
+            destValue.putDouble(valueIndex, GroupByUtils.sumDouble(destSum, srcSum));
         }
     }
 
@@ -202,17 +198,5 @@ public class SumDoubleGroupByFunction extends DoubleFunction implements GroupByF
     @Override
     public boolean isStateSelfContained() {
         return true;
-    }
-
-    private static double add(double sum, double value) {
-        final double result = sum + value;
-        if (Double.isNaN(result)) {
-            return isNoValue(sum) && !Double.isNaN(value) ? value : INVALID_SUM;
-        }
-        return result;
-    }
-
-    private static boolean isNoValue(double sum) {
-        return Double.doubleToRawLongBits(sum) == NO_VALUE_BITS;
     }
 }

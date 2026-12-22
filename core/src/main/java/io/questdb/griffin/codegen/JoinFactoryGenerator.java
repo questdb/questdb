@@ -192,26 +192,6 @@ public final class JoinFactoryGenerator implements Mutable {
         this.slaveValueIndexes = slaveValueIndexes;
     }
 
-    public static FunctionExpression findWindowJoinSymbolEquality(BoundExpression predicate, OutputSchema scope, RecordMetadata metadata, int splitIndex) {
-        if (!(predicate instanceof FunctionExpression call)) {
-            return null;
-        }
-        if (call.isAnd() && call.getArgumentCount() == 2) {
-            final FunctionExpression left = findWindowJoinSymbolEquality(call.argumentAt(0), scope, metadata, splitIndex);
-            return left != null ? left : findWindowJoinSymbolEquality(call.argumentAt(1), scope, metadata, splitIndex);
-        }
-        if (!call.isEquality()
-                || !(call.argumentAt(0) instanceof ColumnExpression left) || !(call.argumentAt(1) instanceof ColumnExpression right)) {
-            return null;
-        }
-        final int leftIndex = scope.getColumnIndexById(left.getColumnId());
-        final int rightIndex = scope.getColumnIndexById(right.getColumnId());
-        return leftIndex >= 0 && rightIndex >= 0
-                && metadata.getColumnType(leftIndex) == ColumnType.SYMBOL && metadata.getColumnType(rightIndex) == ColumnType.SYMBOL
-                && (leftIndex < splitIndex) != (rightIndex < splitIndex)
-                && metadata.isSymbolTableStatic(leftIndex) && metadata.isSymbolTableStatic(rightIndex) ? call : null;
-    }
-
     @Override
     public void clear() {
         if (argumentColumns.size() > 0) {

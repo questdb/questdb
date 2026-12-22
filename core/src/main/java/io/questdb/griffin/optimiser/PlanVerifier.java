@@ -159,6 +159,7 @@ public final class PlanVerifier {
     public static final String JOIN_UNORDERED = "join keeps its unordered join graph after join ordering";
     public static final String LATEST_BY_ALGORITHM = "LATEST BY over a table scan has an algorithm for a derived input";
     public static final String LATEST_BY_ORDER = "ascending LATEST BY reads an input whose ascending timestamp order the plan does not prove";
+    public static final String LATEST_BY_REREAD = "LATEST BY reads again an input whose second read may yield other values";
     public static final String LIMIT_APPLICATION = "LIMIT application contradicts the sort, the scan or the join under it";
     public static final String NODE_SHARED = "node is reached through two paths";
     public static final String OPERAND_COLUMN = "LIMIT, SAMPLE BY or FILL operand reads a column";

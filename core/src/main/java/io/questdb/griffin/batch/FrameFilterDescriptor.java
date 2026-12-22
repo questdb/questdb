@@ -30,8 +30,8 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 
 /**
- * The description of a {@link BatchFrameFilter}: its predicate over the input it reads and the traits and overloads the
- * build of the plan's first execution found. Each execution builds the function of the predicate again.
+ * The description of a {@link BatchFrameFilter}: its predicate over the input it reads. Each execution builds the
+ * function of the predicate again.
  */
 final class FrameFilterDescriptor extends OperatorDescriptor<BatchFrameFilter> {
     private final OutputSchema input;
@@ -42,7 +42,8 @@ final class FrameFilterDescriptor extends OperatorDescriptor<BatchFrameFilter> {
      * A filter of rows of {@code metadata} by {@code predicate} over {@code input}, see {@link BatchFrameFilter}.
      */
     FrameFilterDescriptor(BoundExpression predicate, OutputSchema input, RecordMetadata metadata) {
-        super(null);
+        // a filter that calls its predicate's function evaluates only the rows its consumer reads
+        super(BatchFilter.traits(false, false));
         this.predicate = predicate;
         this.input = input;
         this.metadata = metadata;

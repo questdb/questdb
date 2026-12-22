@@ -30,6 +30,7 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.map.OrderedMap;
 import io.questdb.cairo.map.Unordered4Map;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Hash;
 import io.questdb.std.MemoryTag;
@@ -121,7 +122,7 @@ final class GroupSlots implements QuietCloseable {
 
     /**
      * Update each value before the next lookup can move it. Keeping the usual insertion and resize order also
-     * preserves the order of the groups. As in SumDouble, a NaN starts an empty sum and is skipped thereafter.
+     * preserves the order of the groups. The sums are those of the SumDouble kernel.
      */
     void addSums(BatchView input) {
         final long keys = numericKeyAddress(input);
@@ -132,11 +133,21 @@ final class GroupSlots implements QuietCloseable {
             final double value = Unsafe.getDouble(values + ((long) row << 3));
             final MapValue group = directory.keyOf(key).createValue();
             if (group.isNew()) {
-                group.putDouble(0, value);
+                group.putDouble(0, Double.isNaN(value) ? Double.NaN : value);
             } else if (!Double.isNaN(value)) {
-                final double sum = group.getDouble(0);
-                group.putDouble(0, Double.isNaN(sum) ? value : sum + value);
+                group.putDouble(0, GroupByUtils.sumDouble(group.getDouble(0), value));
             }
+        }
+    }
+
+    /**
+     * Turns the {@code count} sums of {@link #addSums} at {@code sums} into results, as the kernel finishes them: a NULL
+     * is the plain NaN, whatever NaN the sum is.
+     */
+    static void finishSums(long sums, int count) {
+        for (long at = sums, hi = sums + ((long) count << 3); at < hi; at += Double.BYTES) {
+            final double sum = Unsafe.getDouble(at);
+            Unsafe.putDouble(at, Double.isNaN(sum) ? Double.NaN : sum);
         }
     }
 

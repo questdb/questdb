@@ -276,7 +276,7 @@ final class CorrelationKeys implements Mutable {
             case CROSS -> input.getPostJoinFilter() != null && LogicalPlans.hasOuterColumn(input.getPostJoinFilter());
             case INNER -> input.getOnResidual() != null && LogicalPlans.hasOuterColumn(input.getOnResidual())
                     || input.getPostJoinFilter() != null && LogicalPlans.hasOuterColumn(input.getPostJoinFilter());
-            case LEFT_OUTER -> input.getOnResidual() != null && LogicalPlans.hasOuterColumn(input.getOnResidual());
+            case LEFT_OUTER, SEMI, ANTI -> input.getOnResidual() != null && LogicalPlans.hasOuterColumn(input.getOnResidual());
             default -> false;
         };
     }
@@ -485,7 +485,7 @@ final class CorrelationKeys implements Mutable {
             final int providerPosition = stepIndex(steps, earlier);
             if (providerPosition < position) {
                 input.addKey(earlier, columnId, name, name, input.getPosition());
-            } else if (!input.getJoinType().isSlaveNulling()) {
+            } else if (!input.getJoinType().isSlaveNulling() && !input.getJoinType().isFiltering()) {
                 final JoinInput provider = steps.getQuick(providerPosition);
                 provider.addKey(columnId, earlier, name, name, provider.getPosition());
                 mapping.setColumnIdAt(mapping.mappedIndex(earlier, base, inputBase), columnId);

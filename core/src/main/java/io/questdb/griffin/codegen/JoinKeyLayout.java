@@ -52,6 +52,8 @@ import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.IntPredicate;
+
 import static io.questdb.cairo.ColumnType.*;
 
 /**
@@ -161,6 +163,20 @@ public final class JoinKeyLayout implements Mutable {
         slaveSymbolColumns.clear();
         slaveTimestampAsMixedKey.clear();
         clearSinks();
+    }
+
+    /**
+     * The column of {@code metadata}, the master's or the slave's, that holds the single key in the key's own type, which
+     * {@code isKeyType} accepts, or -1: its values are the bytes the record sink copies.
+     */
+    public int getSingleKeyColumn(RecordMetadata metadata, boolean master, IntPredicate isKeyType) {
+        if (keyTypes.getColumnCount() == 1 && isKeyType.test(keyTypes.getColumnType(0))) {
+            final int column = (master ? masterColumns : slaveColumns).getColumnIndexFactored(0);
+            if (metadata.getColumnType(column) == keyTypes.getColumnType(0)) {
+                return column;
+            }
+        }
+        return -1;
     }
 
     public int getSingleLongKeyColumn(RecordMetadata metadata, boolean master) {

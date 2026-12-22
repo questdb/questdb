@@ -370,6 +370,14 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
+     * The disjunction of {@code left} and {@code right} by the overload of {@code original}, a disjunction they come from.
+     */
+    public BoundExpression newDisjunction(FunctionExpression original, BoundExpression left, BoundExpression right) {
+        assert original.isOr();
+        return describeBooleanCall(original.getOverload(), left, right);
+    }
+
+    /**
      * The conjunction that evaluates {@code right} also where {@code left} is false, see {@link EagerAndFunctionFactory};
      * {@code right} when {@code left} is null.
      */

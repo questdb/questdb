@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllIndexedRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllSymbolsFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.LatestByCopyRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByRecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -46,14 +47,17 @@ import org.junit.Test;
  * with the LATEST BY hash maps wired alongside them (the dominant allocator on
  * the map-backed paths).
  * <p>
- * Three families are covered:
+ * Four families are covered:
  * <ul>
  *     <li>indexed LATEST BY ({@code LatestByAllIndexedRecordCursor}) - a
  *     {@code rows} list sized to the symbol cardinality;</li>
  *     <li>non-indexed LATEST BY ({@code LatestByAllRecordCursor}) - a per-key
  *     map plus a {@code rows} list, both scaling with key cardinality;</li>
  *     <li>LATEST BY over a sub-query ({@code LatestByRecordCursorFactory}) - a
- *     per-key map plus a {@code rowIndexes} list.</li>
+ *     per-key map plus a {@code rowIndexes} list;</li>
+ *     <li>LATEST BY over a sub-query that draws random values
+ *     ({@code LatestByCopyRecordCursorFactory}) - a per-key map plus copies of
+ *     the latest rows and lists of their offsets.</li>
  * </ul>
  * Each owning cursor binds the active workload's MemoryTracker before the first
  * allocation (lazy construction + reopen) and frees against the same tracker at
@@ -186,6 +190,36 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                             "SELECT * FROM yy LATEST ON ts PARTITION BY k",
                     LatestByRecordCursorFactory.class
             );
+        });
+    }
+
+    @Test
+    public void testLatestByRandomSubQueryFailsOnHighCardinality() throws Exception {
+        // LATEST BY over a projection that draws random values reads it once, so LatestByCopyRecordCursorFactory copies
+        // the latest row of each key: the copies, the map and the offsets are tracker-bound.
+        assertMemoryLeak(() -> assertBreach(
+                "SELECT * FROM ((SELECT (x * 1_000_000L)::timestamp ts, x k, rnd_long() r FROM long_sequence(" + HIGH_CARDINALITY + ")) TIMESTAMP(ts)) "
+                        + "LATEST ON ts PARTITION BY k",
+                LatestByCopyRecordCursorFactory.class
+        ));
+    }
+
+    @Test
+    public void testLatestByRandomSubQuerySucceedsOnManyRowsOfFewKeys() throws Exception {
+        // the copies of superseded rows go, so far more rows than the limit holds copies of pass
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2 * 1024 * 1024L);
+            assertQuery("SELECT k, r IS NOT NULL is_drawn FROM ((SELECT x::timestamp ts, x % 3 k, rnd_long(1, 9, 0) r FROM long_sequence(1_000_000)) TIMESTAMP(ts)) "
+                    + "LATEST ON ts PARTITION BY k")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            k\tis_drawn
+                            2\ttrue
+                            0\ttrue
+                            1\ttrue
+                            """);
         });
     }
 

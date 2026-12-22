@@ -28,17 +28,11 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.FunctionInstantiator;
-import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.codegen.ProjectionFactoryGenerator;
-import io.questdb.griffin.codegen.ProjectionScope;
 import io.questdb.griffin.engine.LimitBounds;
-import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
 import io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory;
 import io.questdb.griffin.engine.functions.window.FollowingRowsFrame;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
@@ -294,16 +288,14 @@ final class BatchOperatorLowering {
         final ScanPlan scan = LogicalPlans.latestByScan(plan);
         final LatestByDescriptor descriptor = new LatestByDescriptor(generator.configuration, generator.mapConfiguration, plan, scan, metadata,
                 choice.isParallel(), segment, segment != null && operators.size() == 0);
-        try {
-            descriptor.describeKeys(state.scope());
-        } catch (Throwable th) {
-            Misc.free(descriptor, th);
-            throw th;
-        }
         operators.add(descriptor);
+        final CursorExpression keys = descriptor.getKeySubquery();
+        if (keys != null) {
+            generator.subqueries.claim(keys.getSubquery(), false);
+        }
         // the WITHIN prefixes on the scan keep the latest row of a key or drop the key, as legacy's index read does
         if (scan != null && scan.getWithin() != null) {
-            operators.add(generator.describeFilter(scan.getWithin(), null, plan.getChild().getOutput(), metadata, metadata, null, null, null));
+            operators.add(generator.describeFilter(scan.getWithin(), null, plan.getChild().getOutput(), metadata));
         }
         final GenericRecordMetadata latest = GenericRecordMetadata.copyOfNew(metadata);
         latest.setTimestampIndex(PhysicalProperties.timestampIndex(plan));
@@ -335,13 +327,8 @@ final class BatchOperatorLowering {
             return lazyProjection(steps, metadata, waitsForWal, waitsForWal, false, null, operators)
                     .getMetadata();
         }
-        final ProjectionDescriptor projection = new ProjectionDescriptor(project, metadata, generator.isTableWriterResult && generator.feedsResult(project));
-        try {
-            projection.describe(state.scope());
-        } catch (Throwable th) {
-            Misc.free(projection, th);
-            throw th;
-        }
+        final ProjectionDescriptor projection = ProjectionDescriptor.of(project, metadata, generator.isTableWriterResult && generator.feedsResult(project),
+                state.scope());
         operators.add(projection);
         return projection.getMetadata();
     }
@@ -355,79 +342,48 @@ final class BatchOperatorLowering {
                                                     boolean isDeferringOutput, @Nullable LazyProjectionDescriptor.StepObserver observer,
                                                     ObjList<OperatorDescriptor<?>> operators) throws SqlException {
         final LazyProjectionDescriptor lazy = new LazyProjectionDescriptor(steps, input, true, emitOneRow, isOpenWaiting, isDeferringOutput, observer);
-        try {
-            lazy.describe(state.scope());
-        } catch (Throwable th) {
-            Misc.free(lazy, th);
-            throw th;
-        }
         operators.add(lazy);
         return lazy;
     }
 
     /**
-     * Lays out the columns of the projection over rows of {@code base} into {@code metadata}, and builds the function of
-     * each computed column into {@code functions}, or, for a projection that computes through kernels, its kernel into
-     * {@code kernels}, which holds null for a column of the input; exactly one of the two lists is null.
-     * {@code hasColumnReads}: a column of the input gets a function that reads it too.
+     * The columns of the projection over rows of {@code base}, and in {@code inputIndexes} the input column each passes
+     * on, -1 for a computed column.
      */
-    static void projectionColumns(ProjectPlan project, RecordMetadata base, GenericRecordMetadata metadata, IntList inputIndexes,
-                                  @Nullable ObjList<Function> functions, boolean hasColumnReads, FunctionInstantiator instantiator,
-                                  SqlExecutionContext executionContext, ObjList<MemoizerFunction> saved, @Nullable ObjList<BatchExpression> kernels)
-            throws SqlException {
+    static RecordMetadata projectionLayout(ProjectPlan project, RecordMetadata base, IntList inputIndexes) {
         assert !project.hasUpdateConversions();
-        assert (functions == null) != (kernels == null) && (kernels == null || !hasColumnReads);
         final OutputSchema input = project.getChild().getOutput();
         final OutputSchema output = project.getOutput();
         final boolean isComputed = LogicalPlans.isComputedProjection(project);
-        final int count = project.getExpressions().size();
-        final int slotCount = isReferencing(project) ? count : 0;
-        final ProjectionScope projectionScope = slotCount > 0 ? new ProjectionScope() : null;
-        if (projectionScope != null) {
-            projectionScope.of(project, base);
-        }
-        final OutputSchema scope = projectionScope != null ? projectionScope.schema : input;
-        final RecordMetadata scopeMetadata = projectionScope != null ? projectionScope.metadata : base;
-        try {
-            for (int i = 0; i < count; i++) {
-                final BoundExpression expression = project.getExpressions().getQuick(i);
-                final String name = uniqueName(metadata, output.getColumnName(i));
-                final int type = output.getColumnType(i);
-                if (expression instanceof ColumnExpression column && input.getColumnIndexById(column.getColumnId()) >= 0) {
-                    final int index = input.getColumnIndexById(column.getColumnId());
-                    inputIndexes.add(index);
-                    if (kernels != null) {
-                        kernels.add(null);
-                    } else {
-                        functions.add(hasColumnReads ? FunctionResolver.createColumn(expression.getPosition(), slotCount + index,
-                                scopeMetadata) : null);
-                    }
-                    if (!isComputed) {
-                        metadata.add(Chars.equals(base.getColumnName(index), name) ? base.getColumnMetadata(index) : TableColumnMetadata.copyOf(base, index, name));
-                    } else {
-                        final TableColumnMetadata columnMetadata = new TableColumnMetadata(name, type, IndexType.NONE, 0, base.isSymbolTableStatic(index), base.getMetadata(index));
-                        columnMetadata.setParquetEncodingConfig(base.getColumnMetadata(index).getParquetEncodingConfig());
-                        metadata.add(columnMetadata);
-                    }
-                    continue;
-                }
-                inputIndexes.add(-1);
-                if (kernels != null) {
-                    kernels.add(BatchExpression.compileColumn(expression, scope, scopeMetadata, instantiator, executionContext));
-                    metadata.add(new TableColumnMetadata(name, type, IndexType.NONE, 0, false, null));
-                } else {
-                    final Function function = BatchExpression.recordFunction(expression, scope, scopeMetadata, instantiator, executionContext, saved);
-                    functions.add(function);
-                    metadata.add(new TableColumnMetadata(name, type, IndexType.NONE, 0, false, function.getMetadata()));
-                }
+        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
+            final String name = uniqueName(metadata, output.getColumnName(i));
+            final int type = output.getColumnType(i);
+            final int index = project.getExpressions().getQuick(i) instanceof ColumnExpression column ? input.getColumnIndexById(column.getColumnId()) : -1;
+            inputIndexes.add(index);
+            if (index >= 0) {
+                addInputColumn(metadata, base, index, name, type, isComputed);
+            } else {
+                metadata.add(PlanMetadata.computedColumn(name, type, output, i));
             }
-            final int timestampIndex = LogicalPlans.projectedTimestampIndex(project, base.getTimestampIndex());
-            assert timestampIndex < 0 || ColumnType.isTimestamp(metadata.getColumnType(timestampIndex));
-            metadata.setTimestampIndex(timestampIndex);
-        } catch (Throwable th) {
-            Misc.freeObjList(kernels, th);
-            Misc.freeObjList(functions, th);
-            throw th;
+        }
+        final int timestampIndex = LogicalPlans.projectedTimestampIndex(project, base.getTimestampIndex());
+        assert timestampIndex < 0 || ColumnType.isTimestamp(metadata.getColumnType(timestampIndex));
+        metadata.setTimestampIndex(timestampIndex);
+        return metadata;
+    }
+
+    /**
+     * Adds the metadata of a projection's column {@code name} of {@code type} that passes on column {@code index} of
+     * {@code base}: the input column's own, unless the projection computes, see {@link LogicalPlans#isComputedProjection}.
+     */
+    private static void addInputColumn(GenericRecordMetadata metadata, RecordMetadata base, int index, String name, int type, boolean isComputed) {
+        if (!isComputed) {
+            metadata.add(Chars.equals(base.getColumnName(index), name) ? base.getColumnMetadata(index) : TableColumnMetadata.copyOf(base, index, name));
+        } else {
+            final TableColumnMetadata columnMetadata = new TableColumnMetadata(name, type, IndexType.NONE, 0, base.isSymbolTableStatic(index), base.getMetadata(index));
+            columnMetadata.setParquetEncodingConfig(base.getColumnMetadata(index).getParquetEncodingConfig());
+            metadata.add(columnMetadata);
         }
     }
 
@@ -441,12 +397,6 @@ final class BatchOperatorLowering {
         // Stage waiting inputs when the window requires complete values before it can visit the row.
         final PreEvaluation stage = windowWaits(plan) ? windowPreEvaluation(plan, base) : null;
         if (stage != null) {
-            try {
-                stage.describe(state.scope());
-            } catch (Throwable th) {
-                Misc.free(stage, th);
-                throw th;
-            }
             operators.add(stage);
         }
         IntHashSet readColumns = stage == null && !isStreamed(plan) ? windowInputColumns(plan, base.getTimestampIndex()) : null;
@@ -456,12 +406,6 @@ final class BatchOperatorLowering {
         final WindowDescriptor window = new WindowDescriptor(generator.configuration, plan, base, stage, cachedWindowProjection(plan), readColumns,
                 readColumns != null && operators.size() == 0 && segment != null ? segment.getHandle() : null,
                 choice.isParallel() ? windowPartitionColumn(plan, base) : -1);
-        try {
-            window.describeFunctions(state.scope());
-        } catch (Throwable th) {
-            Misc.free(window, th);
-            throw th;
-        }
         operators.add(window);
         return window.getMetadata();
     }
@@ -608,11 +552,11 @@ final class BatchOperatorLowering {
 
     /**
      * Lowers a node of the driver segment, for which {@code segment} is null, or of the segment that consumes it, and
-     * adds the description of the operation it builds to {@code explained} unless that is null. The lowering and the
+     * with {@code isShown}, shows the operation it builds in EXPLAIN, see {@link #explain}. The lowering and the
      * description of a stage that chooses how it runs read one choice, see {@link #choice}.
      */
     RecordMetadata lower(LogicalPlan plan, @Nullable ScanPlan scan, @Nullable SegmentDescriptor segment, RecordMetadata metadata,
-                         ObjList<OperatorDescriptor<?>> operators, @Nullable ObjList<ExplainNode> explained) throws SqlException {
+                         ObjList<OperatorDescriptor<?>> operators, boolean isShown) throws SqlException {
         final int operatorCount = operators.size();
         final StageChoice choice = choice(plan, metadata);
         if (!(plan instanceof UnaryPlan stage)) {
@@ -622,8 +566,8 @@ final class BatchOperatorLowering {
         final RecordMetadata lowered = rule.lower(generator, stage, scan, segment, metadata, operators, choice);
         assert !rule.passesDemand(stage) || ChainTraits.ofDescribed(operators, operatorCount, operators.size()).isDemandTransparent()
                 : "a stage stops demand that lowering passes on";
-        if (explained != null && operators.size() > operatorCount) {
-            explain(plan, choice, explained);
+        if (isShown && operators.size() > operatorCount) {
+            explain(plan, choice, operators.getLast());
         }
         return lowered;
     }
@@ -652,25 +596,26 @@ final class BatchOperatorLowering {
     }
 
     /**
-     * Adds to {@code explained} the description of the operations that lowering {@code plan} builds, which shows the
-     * stage as {@code choice}, the choice its lowering read, decided it runs, unless that is null.
+     * Shows the operations that lowering {@code plan} builds in EXPLAIN as {@code owner}, the descriptor that emits the
+     * stage's output, see {@link Described#show}, as {@code choice}, the choice its lowering read, decided it runs,
+     * unless that is null.
      */
-    void explain(LogicalPlan plan, @Nullable StageChoice choice, ObjList<ExplainNode> explained) {
+    void explain(LogicalPlan plan, @Nullable StageChoice choice, Described<?> owner) {
         if (plan instanceof FillPlan fill && !(fill.getChild() instanceof SampleByPlan)) {
             final OutputSchema input = fill.getChild().getOutput();
             generator.sink.clear();
             generator.sink.put('[').put(input.getColumnName(input.getColumnIndexById(fill.getTimestampColumnId()))).put(']');
-            explained.add(new ExplainNode("Sort").detail("keys", generator.sink).output(input));
+            owner.show(new ExplainNode("Sort").detail("keys", generator.sink).output(input));
         }
         final ExplainNode node = generator.explainer.explain(plan);
         if (choice != null) {
             node.choice(choice);
         }
-        explained.add(node);
+        owner.show(node);
         if (plan instanceof SortPlan sort) {
             final ProjectPlan payload = sortPayload(sort);
             if (payload != null) {
-                explained.add(generator.explainer.explain(payload).note("computes the rows the sort below it emits"));
+                owner.show(generator.explainer.explain(payload).note("computes the rows the sort below it emits"));
             }
         }
     }
@@ -773,18 +718,18 @@ final class BatchOperatorLowering {
      * legacy does.
      */
     RecordMetadata lowerOrderSensitive(int bottom, int top, @Nullable ScanPlan scan, @Nullable SegmentDescriptor segment,
-                                       RecordMetadata metadata, ObjList<OperatorDescriptor<?>> operators, ObjList<ExplainNode> explained,
-                                               boolean hasLazyStage) throws SqlException {
+                                       RecordMetadata metadata, ObjList<OperatorDescriptor<?>> operators, boolean hasLazyStage)
+            throws SqlException {
         for (int i = bottom - 1; i >= top; i--) {
             final LogicalPlan plan = state.chain.getQuick(i);
             if (plan instanceof LimitPlan) {
-                metadata = lower(plan, scan, segment, metadata, operators, explained);
+                metadata = lower(plan, scan, segment, metadata, operators, true);
             } else {
                 hasLazyStage = true;
             }
         }
         if (!hasLazyStage) {
-            return lower(state.chain.getQuick(bottom), scan, segment, metadata, operators, explained);
+            return lower(state.chain.getQuick(bottom), scan, segment, metadata, operators, true);
         }
         // the projections and filters bottom up, which the lazy projection evaluates unless it elides a projection
         final ObjList<LogicalPlan> steps = new ObjList<>();
@@ -807,9 +752,14 @@ final class BatchOperatorLowering {
                 steps.add(plan);
             }
         }
-        final int projectionNode = explained.size();
+        // the labels of the steps the lazy projection evaluates, bottom up, which the lazy projection, or the aggregate
+        // that reads it, shows in EXPLAIN
+        final ObjList<ExplainNode> stepNodes = new ObjList<>();
+        final int lazyIndex = operators.size();
         final boolean isOpenWaiting = BatchOpen.canSuspend(evaluated);
-        final LazyProjectionDescriptor.StepObserver explainStep = step -> explained.add(generator.explainer.explain(step));
+        final LazyProjectionDescriptor.StepObserver explainStep = step -> stepNodes.add(generator.explainer.explain(step));
+        // the operations above the first step that read the values it computes
+        int readers = -1;
         if (state.chain.getQuick(top) instanceof AggregatePlan aggregate) {
             if (waitsForWal && !hasComputedColumn) {
                 metadata = lazyProjection(steps, metadata, waitsForWal, isOpenWaiting, false, explainStep, operators).getMetadata();
@@ -818,50 +768,30 @@ final class BatchOperatorLowering {
                 metadata = generator.aggregates.lazyAggregate(aggregate, new LazyProjectionDescriptor(steps, metadata, true, waitsForWal, isOpenWaiting, false,
                         explainStep), operators);
             }
-            explained.add(generator.explainer.explain(aggregate).choice(generator.aggregates.serialChoice(aggregate)));
+            showSteps(stepNodes, operators.getQuick(lazyIndex));
+            operators.getLast().show(generator.explainer.explain(aggregate).choice(generator.aggregates.serialChoice(aggregate)));
+            readers++;
         } else {
             metadata = lazyProjection(steps, metadata, waitsForWal, isOpenWaiting, !waitsForWal && generator.feedsResult(state.chain.getQuick(top)),
                     explainStep, operators).getMetadata();
+            showSteps(stepNodes, operators.getQuick(lazyIndex));
         }
-        final int readers = explained.size() - projectionNode - 1;
+        readers += stepNodes.size();
         if (readers > 0) {
-            explained.getQuick(projectionNode).note(readers == 1 ? "computes each value when the operation above it first reads it"
+            stepNodes.getQuick(0).note(readers == 1 ? "computes each value when the operation above it first reads it"
                     : "computes each value when one of the " + readers + " operations above it first reads it");
         }
         return metadata;
     }
 
     /**
-     * Adds a level of a {@link BatchLazyProjection} for the projection over {@code base}, the metadata of the level
-     * below or of the input, and returns its metadata. The computed values of the first level compute once a row.
+     * Shows {@code steps}, the labels of the steps of a lazy projection, as {@code owner}: the lazy projection, or the
+     * aggregate that reads it.
      */
-    static RecordMetadata lazyLevel(ProjectPlan project, ObjList<BatchLazyProjection.Level> levels, ObjList<MemoizerFunction> memoizers,
-                                    RecordMetadata base, boolean memoize, FunctionInstantiator instantiator, SqlExecutionContext executionContext)
-            throws SqlException {
-        final int count = project.getExpressions().size();
-        final GenericRecordMetadata metadata = new GenericRecordMetadata();
-        final IntList baseIndexes = new IntList(count);
-        final ObjList<Function> functions = new ObjList<>(count);
-        projectionColumns(project, base, metadata, baseIndexes, functions, true, instantiator, executionContext, memoizers, null);
-        final BatchLazyProjection.Level below = levels.size() > 0 ? levels.getLast() : null;
-        final boolean isReferencing = isReferencing(project);
-        final IntList inputIndexes = new IntList(count);
-        for (int i = 0; i < count; i++) {
-            final int baseIndex = baseIndexes.getQuick(i);
-            if (baseIndex >= 0) {
-                inputIndexes.add(below == null ? baseIndex : below.getInputIndex(baseIndex));
-            } else {
-                inputIndexes.add(-1);
-                // a value another column of the level reads computes once a row too
-                final MemoizerFunction memoizer = below == null && memoize || isReferencing ? MemoizerFunction.newInstance(functions.getQuick(i)) : null;
-                if (memoizer != null) {
-                    functions.setQuick(i, memoizer);
-                    memoizers.add(memoizer);
-                }
-            }
+    private static void showSteps(ObjList<ExplainNode> steps, Described<?> owner) {
+        for (int i = 0, n = steps.size(); i < n; i++) {
+            owner.show(steps.getQuick(i));
         }
-        levels.add(new BatchLazyProjection.Level(metadata, functions, inputIndexes, isReferencing));
-        return metadata;
     }
 
     boolean indexOrdersLeadingKey(SortPlan sort, @Nullable ScanPlan scan) {

@@ -345,7 +345,8 @@ public class QwpEgressQueryFlagsResetWireTest extends AbstractQwpBootstrapTest {
                     final QwpEgressMetrics metrics = server.getEngine().getMetrics().qwpEgressMetrics();
                     TestUtils.assertEventually(() -> Assert.assertEquals(1, metrics.creditSuspensionsCount()));
                     hold.set(true);
-                    out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildCreditFrame(7, 65536)));
+                    // more than the first batch took: a stream still in debt suspends again without asking for a grant
+                    out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildCreditFrame(7, 1 << 20)));
                     TestUtils.assertEventually(() -> Assert.assertEquals(1, gate.getHeldCount()), 5);
                     out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.PING, new byte[]{42}));
                     Assert.assertArrayEquals(new byte[]{(byte) (0x80 | WebSocketOpcode.PONG), 1, 42}, in.readNBytes(3));

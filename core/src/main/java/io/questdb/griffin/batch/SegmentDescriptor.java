@@ -50,6 +50,8 @@ final class SegmentDescriptor extends SourceDescriptor<DriverSegment> {
     private final int batchRowCount;
     private final CairoConfiguration configuration;
     private final BatchDelivery delivery;
+    // how many drivers the plan describes the segment's drivers on, which EXPLAIN shows, and why, see #explain
+    private final StageChoice choice;
     private final Handle<DriverSegment> handle = new Handle<>("driver segment");
     private final boolean isLocal;
     private final boolean isParallel;
@@ -64,7 +66,8 @@ final class SegmentDescriptor extends SourceDescriptor<DriverSegment> {
     private final ObjList<OperatorDescriptor<?>> stages;
     // what the stages of the drivers declare together
     private final ChainTraits traits;
-    private boolean isBuilt;
+    // EXPLAIN samples the index read of the scan of the table's frames, see #sampleIndex
+    private boolean isIndexSampled;
     // the scan gives its rows their frame row ids, which a stage of the drivers or a consumer of the segment reads
     private boolean isTrackingFrameRows;
     // the consumer of the drivers' local build runs other builds meanwhile, see SegmentSpec#yieldEachStep
@@ -73,9 +76,9 @@ final class SegmentDescriptor extends SourceDescriptor<DriverSegment> {
     private @Nullable Handle<TableScan> tableScanHandle;
 
     /**
-     * The segment of the drivers of {@code stages} over {@code scan}, which {@code scanNode} shows in EXPLAIN, whose
-     * output {@code metadata} describes and which delivers it as {@code delivery}, or to the local sinks of the drivers
-     * with {@code isLocal}. With {@code isTrackingFrameRows}, the last stage of the drivers reads the frame row id of
+     * The segment of the drivers of {@code stages} over {@code scan}, on as many drivers as {@code choice} chose, one or
+     * each of an execution's, whose output {@code metadata} describes and which delivers it as {@code delivery}, or to
+     * the local sinks of the drivers with {@code isLocal}. With {@code isTrackingFrameRows}, the last stage of the drivers reads the frame row id of
      * each row of the scan, see {@link TableScan.RowIds#FRAME}, which the stages before it pass on. {@code preparation}:
      * the stages over the scan of the preparation that reads the first observation of the execution, which anchors the
      * SAMPLE BY grid of the stages of the drivers that the execution holds under {@code sampleBuckets}, or null.
@@ -83,8 +86,8 @@ final class SegmentDescriptor extends SourceDescriptor<DriverSegment> {
      * or null. With {@code isSetScanAhead}, the segment is a branch of a UNION whose lanes aggregate the rows, which
      * the scan reads ahead of the branch's turn, see {@link SegmentSpec#readAheadInSet()}. Takes the descriptors.
      */
-    SegmentDescriptor(CairoConfiguration configuration, TableScanDescriptor scan, ExplainNode scanNode, ObjList<OperatorDescriptor<?>> stages,
-                      RecordMetadata metadata, int batchRowCount, BatchDelivery delivery, boolean isParallel, boolean isLocal, boolean isTrackingFrameRows,
+    SegmentDescriptor(CairoConfiguration configuration, TableScanDescriptor scan, ObjList<OperatorDescriptor<?>> stages,
+                      RecordMetadata metadata, int batchRowCount, BatchDelivery delivery, StageChoice choice, boolean isLocal, boolean isTrackingFrameRows,
                       @Nullable ObjList<OperatorDescriptor<?>> preparation, @Nullable Handle<ObjList<BatchSampleByBucket>> sampleBuckets,
                       @Nullable BatchLatestPredicate.Descriptor predicate, boolean isSetScanAhead) {
         assert (preparation == null) || sampleBuckets != null;
@@ -94,7 +97,8 @@ final class SegmentDescriptor extends SourceDescriptor<DriverSegment> {
         this.metadata = metadata;
         this.batchRowCount = batchRowCount;
         this.delivery = delivery;
-        this.isParallel = isParallel;
+        this.choice = choice;
+        this.isParallel = choice.workers() > 1;
         this.isLocal = isLocal;
         this.isTrackingFrameRows = isTrackingFrameRows;
         this.preparation = preparation;
@@ -117,7 +121,7 @@ final class SegmentDescriptor extends SourceDescriptor<DriverSegment> {
         }
         // a filter whose predicate waits evaluates no row its consumer does not read, and a late read evaluates the rows
         // of a window whole
-        readPath.readBySegment(scanNode, scan.getMetadata(), stages.size() > 0 && stages.getQuick(0) instanceof FilterDescriptor filter
+        readPath.readBySegment(scan.getMetadata(), stages.size() > 0 && stages.getQuick(0) instanceof FilterDescriptor filter
                 && !filter.waitsForWal() ? filter.getLateColumns() : null);
     }
 
@@ -162,6 +166,24 @@ final class SegmentDescriptor extends SourceDescriptor<DriverSegment> {
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, scan));
     }
 
+    /**
+     * What EXPLAIN shows of the segment: the scan, as the segment's choice runs it, with the index read EXPLAIN samples,
+     * then the stages of the drivers in order on the segment's drivers, then the segment's labels, the gather of the
+     * drivers' output to the owner, if any. The stages of the preparation of a SAMPLE BY repeat those of the drivers,
+     * which EXPLAIN shows once.
+     */
+    @Override
+    ExplainNode explain() {
+        ExplainNode node = scan.explain().choice(choice);
+        if (isIndexSampled) {
+            node.setAdaptiveIndex(tableScanHandle);
+        }
+        for (int i = 0, n = stages.size(); i < n; i++) {
+            node = stages.getQuick(i).explain(node, choice.workers());
+        }
+        return explainOver(node, null);
+    }
+
     Handle<DriverSegment> getHandle() {
         return handle;
     }
@@ -176,7 +198,7 @@ final class SegmentDescriptor extends SourceDescriptor<DriverSegment> {
     void requireFrameRowIds(ObjList<OperatorDescriptor<?>> consumerStages) {
         assert traits.isStream() && ChainTraits.ofDescribed(consumerStages).isStream()
                 : "a stage drops the row ids a consumer of the segment reads";
-        assert !isBuilt : "segment built its scan in the read path it chose";
+        checkDescribing();
         scan.getReadPath().require(ReadPathPolicy.Reason.SCAN_FRAMES);
         isTrackingFrameRows = true;
     }
@@ -189,12 +211,22 @@ final class SegmentDescriptor extends SourceDescriptor<DriverSegment> {
     }
 
     /**
+     * Samples the index read of the segment's scan in the execution that renders EXPLAIN, which reads the scan of the
+     * table's frames under the handle this returns, see {@link #getTableScanHandle}.
+     */
+    Handle<TableScan> sampleIndex() {
+        checkDescribing();
+        isIndexSampled = true;
+        return getTableScanHandle();
+    }
+
+    /**
      * The handle under which each execution holds the scan of the table's frames of the segment, for a consumer that
      * reads that scan itself, which keeps the scan on the frames, see {@link ReadPathPolicy.Reason#SCAN_FRAMES}. Call
-     * it as the plan is described, before the segment builds an execution.
+     * it as the plan is described.
      */
     Handle<TableScan> getTableScanHandle() {
-        assert !isBuilt : "segment built its scan in the read path it chose";
+        checkDescribing();
         scan.getReadPath().require(ReadPathPolicy.Reason.SCAN_FRAMES);
         if (tableScanHandle == null) {
             tableScanHandle = new Handle<>("table scan");
@@ -208,6 +240,7 @@ final class SegmentDescriptor extends SourceDescriptor<DriverSegment> {
      * {@link BatchHashBuilds}. Call it while the plan describes the segment.
      */
     void yieldEachStep() {
+        checkDescribing();
         isYieldingEachStep = true;
     }
 
@@ -235,7 +268,6 @@ final class SegmentDescriptor extends SourceDescriptor<DriverSegment> {
     }
 
     private DriverSegment newSegment(ExecutionScope scope) throws SqlException {
-        isBuilt = true;
         final MorselScan morselScan = scan.instantiate(scope);
         // the frames that the drivers and the consumers of the segment's table scan read, which their read path keeps
         final TableScan tableScan = morselScan.getFrameScan();

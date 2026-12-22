@@ -52,7 +52,7 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class BatchAggregate implements BatchOperator {
     // an aggregate of the row count alone reads no input row when its input reports its size
-    private static final BatchTraits ROW_COUNT_TRAITS = BatchTraits.BLOCKING.earlyEnd();
+    static final BatchTraits ROW_COUNT_TRAITS = BatchTraits.BLOCKING.earlyEnd();
     private final ObjList<ColumnBuffer> buffers = new ObjList<>();
     private final ObjList<Function> columns;
     private final AsyncQueryErrorState error = new AsyncQueryErrorState();
@@ -63,6 +63,8 @@ public final class BatchAggregate implements BatchOperator {
     private final RecordMetadata metadata;
     private final AggregateInput rows;
     private final AggregateState state;
+    // the aggregate counts the rows of its single group and reads no column, see BatchAggregateCompiler#isRowCountOnly
+    private final boolean isRowCountOnly;
     private final IntList symbolColumnIndexes;
     private final ObjList<SymbolTable> symbolTables = new ObjList<>();
     private final BatchTraits traits;
@@ -79,15 +81,18 @@ public final class BatchAggregate implements BatchOperator {
      * the input column whose symbol table each output column keeps, or -1. {@code isOpenWaiting}: a function of the
      * state or of the input can wait for WAL progress as it initializes, see {@link #waitsAtOpen}.
      * {@code interpolation}, which the aggregate appends each group to, holds the values a linear fill interpolates
-     * between, or is null.
+     * between, or is null. {@code isRowCountOnly}: the plan counts the rows of the single group of {@code state},
+     * whose kernels then read no column, see {@link BatchAggregateCompiler#isRowCountOnly}.
      */
     BatchAggregate(RecordMetadata metadata, ObjList<Function> columns, IntList symbolColumnIndexes, AggregateState state, AggregateInput rows,
-                   GroupFinalizer finalizer, boolean isOpenWaiting, @Nullable BatchInterpolation interpolation) {
+                   GroupFinalizer finalizer, boolean isOpenWaiting, @Nullable BatchInterpolation interpolation, boolean isRowCountOnly) {
+        assert !isRowCountOnly || state.isRowCountOnly() : "an aggregate of the row count reads its rows";
         this.metadata = metadata;
         this.columns = columns;
         this.symbolColumnIndexes = symbolColumnIndexes;
         this.state = state;
-        this.traits = state.isRowCountOnly() ? ROW_COUNT_TRAITS : BatchTraits.BLOCKING;
+        this.isRowCountOnly = isRowCountOnly;
+        this.traits = isRowCountOnly ? ROW_COUNT_TRAITS : BatchTraits.BLOCKING;
         this.rows = rows;
         this.finalizer = finalizer;
         this.isOpenWaiting = isOpenWaiting;
@@ -139,7 +144,7 @@ public final class BatchAggregate implements BatchOperator {
 
     @Override
     public boolean isInputSizeCalculated() {
-        return state.isRowCountOnly();
+        return isRowCountOnly;
     }
 
     @Override
@@ -167,7 +172,7 @@ public final class BatchAggregate implements BatchOperator {
         error.clear();
         emittedCount = 0;
         isAggregated = false;
-        isInputNeeded = inputSize < 0 || !state.isRowCountOnly();
+        isInputNeeded = inputSize < 0 || !isRowCountOnly;
         if (!isInputNeeded) {
             state.aggregateRows(inputSize);
         }

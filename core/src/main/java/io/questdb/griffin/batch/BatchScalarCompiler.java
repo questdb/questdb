@@ -65,7 +65,7 @@ final class BatchScalarCompiler {
     static BatchKernel compile(FunctionExpression call, OutputSchema input, BatchExpressionCompiler owner) throws SqlException {
         return switch (call.getOverload().getImplementation()) {
             case BatchKernelFactory<?> extension -> owner.extension(call, input, extension);
-            case RndFunctionFactory _ -> random(call, input, owner);
+            case RndFunctionFactory _ -> random(call, owner);
             case RecordFreeFunctionFactory _ -> recordFree(call, owner);
             case TemporalTextFunctionFactory factory -> BatchPrimitiveComparison.temporalText(call, factory, input, owner);
             case PolicyTextFunctionFactory _ -> BatchPrimitiveComparison.policyText(call, input, owner);
@@ -88,22 +88,33 @@ final class BatchScalarCompiler {
             case TemporalTextFunctionFactory factory -> factory.isFallible(call.getArguments());
             // EagerAndFunctionFactory only appears inside guarded_filter guards (instantiated as a Function)
             case PolicyTextFunctionFactory _, EagerAndFunctionFactory _, GuardedFilterFunctionFactory _ -> false;
-            default -> canFail(call, operation(call));
+            default -> {
+                // a call that no kernel computes, such as a cursor argument, the function of the call that reads it
+                // computes, which can fail
+                final ScalarLowering.Operation operation = call.getOverload().getScalarLowering();
+                yield operation == null || canFail(call, operation);
+            }
         };
     }
 
     private static boolean canFail(FunctionExpression call, ScalarLowering.Operation operation) {
         return switch (operation) {
-            case ABS_DECIMAL, ADD_DECIMAL, ARRAY_ADD, ARRAY_BUILD, ARRAY_CUM_SUM, ARRAY_DIM_LENGTH, ARRAY_DIV,
+            case ARRAY_ADD, ARRAY_BUILD, ARRAY_CUM_SUM, ARRAY_DIM_LENGTH, ARRAY_DIV,
                  ARRAY_DOT_PRODUCT, ARRAY_ELEMENTWISE, ARRAY_FLATTEN, ARRAY_LITERAL, ARRAY_MATMUL, ARRAY_MUL, ARRAY_NEG,
                  ARRAY_REVERSE, ARRAY_ROUND, ARRAY_SHIFT, ARRAY_SORT, ARRAY_SUB, ARRAY_SUBSCRIPT, ARRAY_TRANSPOSE,
-                 CANCEL_QUERY, CEIL_DECIMAL, DATEADD_WITH_TIMEZONE, DIV_DECIMAL, EQ_DECIMAL, EQ_SYMBOL_TIMESTAMP,
+                 CANCEL_QUERY, CEIL_DECIMAL, DATEADD_WITH_TIMEZONE, DIV_DECIMAL, EQ_SYMBOL_TIMESTAMP,
                  FLOOR_DECIMAL, FROM_BASE64, GEO_DISTANCE_METERS, GEO_WITHIN_RADIUS_LATLON, L2PRICE_ARRAY,
-                 LATERAL_LIMIT, LT_DECIMAL, MUL_DECIMAL, NEG_DECIMAL, REGEXP_REPLACE, REM_DECIMAL, ROUND_DECIMAL,
-                 ROUND_DOWN_DECIMAL, ROUND_HALF_EVEN_DECIMAL, ROUND_UP_DECIMAL, SIGN_DECIMAL, STRING_ARRAY_SUBSCRIPT,
-                 SUB_DECIMAL -> true;
-            case CAST -> ColumnType.isDecimal(call.getDataType()) || ColumnType.isDecimal(call.getOverload().getArgType(0))
-                    || FunctionFactoryDescriptor.isArray(call.getOverload().getArgTypeWithFlags(0));
+                 LATERAL_LIMIT, REGEXP_REPLACE, REM_DECIMAL, ROUND_DECIMAL,
+                 ROUND_DOWN_DECIMAL, ROUND_HALF_EVEN_DECIMAL, ROUND_UP_DECIMAL, SIGN_DECIMAL, STRING_ARRAY_SUBSCRIPT -> true;
+            // a sum, a difference or a product overflows only where its result has no room for its operands' digits, and
+            // a negation or an absolute value of a decimal, whose range is symmetric, never
+            case ABS_DECIMAL, ADD_DECIMAL, MUL_DECIMAL, NEG_DECIMAL, SUB_DECIMAL -> !DecimalDigits.isExact(call);
+            // a cast to a decimal fails only where its value has no room in the decimal, see DecimalDigits
+            case CAST -> ColumnType.isDecimal(call.getDataType()) ? !DecimalDigits.isExact(call)
+                    : ColumnType.isDecimal(call.getOverload().getArgType(0)) || FunctionFactoryDescriptor.isArray(call.getOverload().getArgTypeWithFlags(0));
+            // two decimals compare at the larger scale, where an operand that has no room is past the other one, see
+            // Decimal256#compareTo, so a comparison never fails
+            case EQ_DECIMAL, LT_DECIMAL -> false;
             case DATEADD -> !(call.argumentAt(0) instanceof ConstantExpression);
             // a decimal of another scale rescales to the scale of the result, which can overflow its precision
             case GREATEST, LEAST -> ColumnType.isDecimal(call.getDataType()) && hasRescaledArgument(call);
@@ -275,16 +286,15 @@ final class BatchScalarCompiler {
         return row -> Numbers.getIPv4NetmaskOrNull(subnet.ascii(row));
     }
 
-    /** The values the generator of a random function draws from the execution's random source. */
-    private static BatchKernel random(FunctionExpression call, OutputSchema input, BatchExpressionCompiler owner) throws SqlException {
-        final Function generator = owner.generator(call, input);
-        if (generator instanceof RndFunctionFactory.Utf16 || generator instanceof RndFunctionFactory.Utf8
-                || generator instanceof RndFunctionFactory.Binary || generator instanceof RndFunctionFactory.Symbol) {
-            return BatchRandom.text(generator, owner);
-        }
+    /** The values the generator of a random function draws from the execution's random source, by the type of the call. */
+    private static BatchKernel random(FunctionExpression call, BatchExpressionCompiler owner) {
         return switch (ValueFamily.of(call.getDataType())) {
-            case PRIMITIVE, TEXT, SYMBOL, FUNCTION -> BatchRandom.compile(generator, owner);
-            case GEOHASH, FIXED_DECIMAL, DECIMAL, BINARY, VALUE128, LONG256, INTERVAL, ARRAY, NULL -> BatchRandomWide.compile(generator, call, owner);
+            case PRIMITIVE, FUNCTION -> BatchRandom.compile(call, owner);
+            case TEXT, SYMBOL, BINARY -> BatchRandom.text(call, owner);
+            case GEOHASH, FIXED_DECIMAL, DECIMAL, VALUE128, LONG256, INTERVAL, ARRAY -> BatchRandomWide.compile(call, owner);
+            // a NULL of no type, which no value is written for
+            case NULL -> (BatchKernel) (row, output) -> {
+            };
         };
     }
 

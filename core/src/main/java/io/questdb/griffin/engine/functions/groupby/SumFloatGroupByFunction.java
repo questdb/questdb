@@ -40,10 +40,6 @@ import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
 
 public class SumFloatGroupByFunction extends FloatFunction implements GroupByFunction, UnaryFunction {
-    // A group holds this NaN once Infinity and -Infinity meet. A plain NaN means no value yet, which later values replace.
-    // They must not replace this one: a group's result would then depend on how the parallel plan split its rows.
-    private static final float INVALID_SUM = Float.intBitsToFloat(0x7FC0_0001);
-    private static final int NO_VALUE_BITS = Float.floatToRawIntBits(Float.NaN);
     private final Function arg;
     private final int argColumnIndex;
     private int valueIndex;
@@ -68,7 +64,7 @@ public class SumFloatGroupByFunction extends FloatFunction implements GroupByFun
             }
             if (hasValue) {
                 final float existing = mapValue.getFloat(valueIndex);
-                mapValue.putFloat(valueIndex, add(existing, acc));
+                mapValue.putFloat(valueIndex, GroupByUtils.sumFloat(existing, acc));
             }
         }
     }
@@ -100,7 +96,7 @@ public class SumFloatGroupByFunction extends FloatFunction implements GroupByFun
                 if (!Float.isNaN(value)) {
                     final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
                     final float current = Unsafe.getFloat(addr);
-                    Unsafe.putFloat(addr, add(current, value));
+                    Unsafe.putFloat(addr, GroupByUtils.sumFloat(current, value));
                 }
             }
         } else {
@@ -111,7 +107,7 @@ public class SumFloatGroupByFunction extends FloatFunction implements GroupByFun
                 if (!Float.isNaN(value)) {
                     final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
                     final float current = Unsafe.getFloat(addr);
-                    Unsafe.putFloat(addr, add(current, value));
+                    Unsafe.putFloat(addr, GroupByUtils.sumFloat(current, value));
                 }
             }
         }
@@ -122,7 +118,7 @@ public class SumFloatGroupByFunction extends FloatFunction implements GroupByFun
         final float value = arg.getFloat(record);
         if (!Float.isNaN(value)) {
             final float sum = mapValue.getFloat(valueIndex);
-            mapValue.putFloat(valueIndex, add(sum, value));
+            mapValue.putFloat(valueIndex, GroupByUtils.sumFloat(sum, value));
         }
     }
 
@@ -181,9 +177,9 @@ public class SumFloatGroupByFunction extends FloatFunction implements GroupByFun
     @Override
     public void merge(MapValue destValue, MapValue srcValue) {
         final float srcSum = srcValue.getFloat(valueIndex);
-        if (!isNoValue(srcSum)) {
+        if (GroupByUtils.hasSum(srcSum)) {
             final float destSum = destValue.getFloat(valueIndex);
-            destValue.putFloat(valueIndex, add(destSum, srcSum));
+            destValue.putFloat(valueIndex, GroupByUtils.sumFloat(destSum, srcSum));
         }
     }
 
@@ -210,17 +206,5 @@ public class SumFloatGroupByFunction extends FloatFunction implements GroupByFun
     @Override
     public boolean isStateSelfContained() {
         return true;
-    }
-
-    private static float add(float sum, float value) {
-        final float result = sum + value;
-        if (Float.isNaN(result)) {
-            return isNoValue(sum) && !Float.isNaN(value) ? value : INVALID_SUM;
-        }
-        return result;
-    }
-
-    private static boolean isNoValue(float sum) {
-        return Float.floatToRawIntBits(sum) == NO_VALUE_BITS;
     }
 }

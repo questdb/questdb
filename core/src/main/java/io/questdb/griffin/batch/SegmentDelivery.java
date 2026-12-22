@@ -32,7 +32,7 @@ import org.jetbrains.annotations.Nullable;
  * How the drivers of one execution of a {@link DriverSegment} hand their output to its consumer, which the segment
  * chooses as the execution opens, from the plan's {@link BatchDelivery}, whether its operators deliver locally and its
  * driver count: an {@link OrderedGather} restores serial order, a {@link ReadyGather} hands batches over as they
- * arrive, a {@link DirectHandoff} passes the one driver's batches straight to the consumer, and {@link LocalSinks} take
+ * arrive, in order for one driver, and {@link LocalSinks} take
  * the rows of drivers that keep their consumer's state. A producer admits each unit of its morsel through the
  * delivery before it produces it, has the delivery run its pipeline, publishes the batches, and completes or fails
  * the morsel; the consumer takes the batches. The delivery also sizes the morsels and decode windows of the drivers.

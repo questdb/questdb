@@ -445,8 +445,11 @@ public class FiberPoolSchedulingFuzzTest {
                     Assert.assertTrue("orphaned local work was never taken", runtime.getStolenSelectionCount() >= 1);
                 }
             }
-            // wake attempts: one per external or fallback publication, one per orphan transition
-            Assert.assertTrue(runtime.getWakeClaimCount() <= globalPublications + fallbackPublications + orphanTransitions);
+            // wake attempts: at most one per publication, as a local one wakes a peer when it waits behind other work or
+            // for the Fiber that published it, and one per orphan transition
+            final long wakeClaims = runtime.getWakeClaimCount();
+            final long wakeAttemptLimit = localPublications + fallbackPublications + globalPublications + orphanTransitions;
+            Assert.assertTrue(wakeClaims + " wakes, want at most " + wakeAttemptLimit, wakeClaims <= wakeAttemptLimit);
 
             long stepCount = 0;
             for (int i = 0; i < taskCount; i++) {

@@ -2724,6 +2724,22 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLatestByRereadsOnlyAStableInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lr (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            for (String input : new String[]{
+                    "SELECT ts, k, rnd_int() x FROM lr",
+                    "SELECT a.ts, a.k FROM lr a CROSS JOIN (SELECT k FROM lr WHERE rnd_boolean()) b"
+            }) {
+                assertAlgorithmContradicts("SELECT * FROM (" + input + ") LATEST ON ts PARTITION BY k", LatestByPlan.class, latest -> {
+                    Assert.assertEquals(LatestByPlan.Algorithm.COPY, latest.getAlgorithm());
+                    latest.setAlgorithm(LatestByPlan.Algorithm.MATERIALIZED);
+                }, PlanVerifier.LATEST_BY_REREAD);
+            }
+        });
+    }
+
+    @Test
     public void testLatestByAscendingOrderUnproved() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lt (k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");

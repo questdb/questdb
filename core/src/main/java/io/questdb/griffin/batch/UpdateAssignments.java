@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
@@ -32,7 +33,6 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -43,10 +43,9 @@ import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 
 /**
- * The description of the assignments of an UPDATE: the values its SET computes from the rows the UPDATE writes, and what
- * the build of the plan's first execution found out, the output metadata and the overloads the values selected. Each
- * execution builds the functions of the values again, which its result delivers to the table writer with the row ids
- * of the rows, see {@link BatchExecution}.
+ * The description of the assignments of an UPDATE: the values its SET computes from the rows the UPDATE writes, and
+ * their metadata, which the planner lays out from the SET. Each execution builds the functions of the values again,
+ * which its result delivers to the table writer with the row ids of the rows, see {@link BatchExecution}.
  */
 final class UpdateAssignments extends Described<UpdateAssignments.Values> {
     private final OutputSchema input;
@@ -61,10 +60,17 @@ final class UpdateAssignments extends Described<UpdateAssignments.Values> {
         this.set = set;
         this.input = set.getChild().getOutput();
         this.metadata = metadata;
+        final OutputSchema schema = set.getOutput();
+        for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
+            final int type = schema.getColumnType(i);
+            // a value keeps the static symbol table its function reports
+            output.add(new TableColumnMetadata(Chars.toString(schema.getColumnName(i)), type, IndexType.NONE, 0,
+                    ColumnType.isSymbol(type) && schema.isSymbolTableStatic(i), PlanMetadata.computedFields(type, schema, i)));
+        }
     }
 
     /**
-     * The metadata of the values, in the order of the SET, which the first build lays out.
+     * The metadata of the values, in the order of the SET.
      */
     RecordMetadata getMetadata() {
         return output;
@@ -96,16 +102,16 @@ final class UpdateAssignments extends Described<UpdateAssignments.Values> {
     }
 
     /**
-     * Lays out the metadata of the values.
+     * Whether the functions of {@code values} report the metadata the SET declares, see {@link PlanMetadata#isComputedAs}.
      */
     @Override
-    void learn(Values first) {
-        final OutputSchema schema = set.getOutput();
-        for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
-            final Function function = first.functions.getQuick(i);
-            output.add(new TableColumnMetadata(Chars.toString(schema.getColumnName(i)), schema.getColumnType(i), IndexType.NONE, 0,
-                    function instanceof SymbolFunction symbol && symbol.isSymbolTableStatic(), function.getMetadata()));
+    boolean describes(Values values) {
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (!PlanMetadata.isComputedAs(output, i, values.functions.getQuick(i))) {
+                return false;
+            }
         }
+        return true;
     }
 
     /**

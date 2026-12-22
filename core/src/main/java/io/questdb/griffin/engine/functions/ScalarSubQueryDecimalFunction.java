@@ -103,6 +103,11 @@ public final class ScalarSubQueryDecimalFunction extends DecimalFunction {
     }
 
     @Override
+    public int getOwnComplexity() {
+        return cursorFunction.getComplexity();
+    }
+
+    @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         final BatchOpen open = BatchOpen.current();
         if (isStateInherited || open != null && open == readOpen) {

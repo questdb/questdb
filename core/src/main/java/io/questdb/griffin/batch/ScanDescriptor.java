@@ -42,6 +42,7 @@ import io.questdb.griffin.engine.functions.regex.SymbolKeySetProvider;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ParquetPushdown;
@@ -57,11 +58,9 @@ import org.jetbrains.annotations.Nullable;
  * table that planning read, so that a scan builds without the compilation's copy of the table, and its read path,
  * which builds a {@link TableScan} of the table's frames or an {@link IoTableScan} of explicit reads, see
  * {@link ReadPathPolicy}.
- * A scan builds for every execution: its frames, over intervals that planning computed or that the template of its
- * runtime intervals builds, the sub-query of its keys, which the execution builds from the sub-query's plan, and the
- * functions of its keys and of its Parquet pushdown. The scan of the plan's first execution builds over what planning
- * built for it: the frames over the runtime intervals the planner extracted, and the sub-query of the keys the planner
- * generated, which shows in EXPLAIN; a scan whose runtime intervals have no template builds that once. Each build adds
+ * A scan builds for every execution: its frames, over intervals that planning computed or runtime intervals of the
+ * execution's own, see {@link #frames}, the sub-query of its keys, which the execution builds from the sub-query's
+ * plan, and the functions of its keys and of its Parquet pushdown; the first execution as every other. Each build adds
  * the frames of its scan to the table scans of the execution, see {@link ExecutionScope#addTableScan}.
  */
 final class ScanDescriptor extends TableScanDescriptor {
@@ -69,7 +68,8 @@ final class ScanDescriptor extends TableScanDescriptor {
     private final IntList columnSizeShifts;
     private final CairoConfiguration configuration;
     private final @Nullable Index index;
-    // the template of the runtime intervals of the scan, or null for a scan without them
+    // the template of the runtime intervals of the scan, or null for a scan without them or one whose executions
+    // extract them again, see #frames
     private final @Nullable IntervalModelTemplate intervals;
     private final boolean isBackward;
     // the runtime intervals of the frames can wait for WAL progress, see TableScan#waitsAtOpen
@@ -82,31 +82,23 @@ final class ScanDescriptor extends TableScanDescriptor {
     private final long partitionTableVersion;
     private final ScanPlan scan;
     private final TableDescriptor table;
-    // the frames over the runtime intervals the planner extracted and the sub-query of the keys it generated, which the
-    // first build takes, or null
-    private @Nullable PartitionFrameCursorFactory firstFrames;
-    private @Nullable KeySubquery firstKeys;
 
     /**
      * The scan whose read path {@code readPaths} chooses. {@code liveView}: the live view whose frames the scan routes
      * through its in-memory tier, or null. {@code index}: the index read of the scan, or null. {@code isUpdate}: the
      * scan reads the rows that an UPDATE writes, or keeps their row ids. {@code intervals}: the template of the runtime
      * intervals of the scan, from which each execution builds its intervals, or null for a scan without runtime
-     * intervals or one that cannot build them so; {@code isIntervalWaiting}: they can wait for WAL progress.
-     * {@code firstFrames}: the frames over the runtime intervals the planner extracted, and {@code firstKeys}: the
-     * sub-query of the keys of the index read it generated, or null; the first build takes them, and the descriptor
-     * owns them until then.
+     * intervals or one whose executions extract them again, see {@link #frames}; {@code isIntervalWaiting}: they can
+     * wait for WAL progress.
      */
     ScanDescriptor(ReadPathPolicy readPaths, CairoConfiguration configuration, ScanPlan scan, TableDescriptor table, int partitionBy,
                    boolean hasParquetPartitions, long partitionTableVersion, RecordMetadata metadata, IntList columnIndexes, IntList columnSizeShifts,
                    @Nullable Index index, @Nullable TableToken liveView, boolean isUpdate, @Nullable IntervalModelTemplate intervals,
-                   boolean isIntervalWaiting, @Nullable PartitionFrameCursorFactory firstFrames, @Nullable KeySubquery firstKeys) {
+                   boolean isIntervalWaiting) {
         super(readPaths.ofTableScan(index != null, liveView != null || scan.getTableToken().isLiveView(), isUpdate, hasParquetPartitions,
-                buildsEachExecution(scan, intervals), isIntervalWaiting));
+                isIntervalWaiting));
         this.intervals = intervals;
         this.isIntervalWaiting = isIntervalWaiting;
-        this.firstFrames = firstFrames;
-        this.firstKeys = firstKeys;
         this.configuration = configuration;
         this.scan = scan;
         this.table = table;
@@ -123,26 +115,20 @@ final class ScanDescriptor extends TableScanDescriptor {
     }
 
     /**
-     * Whether the frames of {@code scan} build for every execution, see {@link #frames}: unless runtime values bound
-     * its intervals and {@code intervals}, the template that the first execution's extraction recorded, is null, as
-     * for an extraction that built a bound the template cannot build again. Such a scan builds once, for the plan's
-     * first execution, and its plan generates every later execution again.
-     */
-    static boolean buildsEachExecution(ScanPlan scan, @Nullable IntervalModelTemplate intervals) {
-        return scan.getIntervalScan() != ScanPlan.IntervalScan.RUNTIME || intervals != null;
-    }
-
-    /**
      * The frames of {@code scan} for the execution of {@code scope}, over the table that {@code table} describes,
-     * partitioned by {@code partitionBy}, which the caller owns: over the intervals planning computed, or over intervals
-     * of the execution's own, which {@code intervals}, the template of the scan's runtime intervals, builds.
+     * partitioned by {@code partitionBy}, which the caller owns: over the intervals planning computed, or over runtime
+     * intervals of the execution's own, which {@code intervals}, the template of the scan's runtime intervals, builds,
+     * or, for bounds the planning's extraction could not record a template of, the extraction builds again, see
+     * {@link ExecutionScope#extractIntervals}. Every execution of a plan therefore builds its own intervals from the
+     * plan.
      */
     static PartitionFrameCursorFactory frames(ExecutionScope scope, ScanPlan scan, TableDescriptor table, int partitionBy,
                                               @Nullable IntervalModelTemplate intervals) throws SqlException {
-        assert buildsEachExecution(scan, intervals) : "the frames of runtime intervals without a template build once, as planning extracts them";
         final PartitionFrameCursorFactory frames;
-        if (intervals != null) {
-            final RuntimeIntrinsicIntervalModel model = intervals.instantiate(scope.getFunctionInstantiator(), scope.getExecutionContext());
+        if (scan.getIntervalScan() == ScanPlan.IntervalScan.RUNTIME) {
+            final RuntimeIntrinsicIntervalModel model = intervals != null
+                    ? intervals.instantiate(scope.getFunctionInstantiator(), scope.getExecutionContext())
+                    : scope.extractIntervals(scan, partitionBy);
             try {
                 frames = ScanFactoryGenerator.newFrames(scan, model, table, scan.getScanDirection() == SortDirection.DESCENDING
                         ? PartitionFrameCursorFactory.ORDER_DESC : PartitionFrameCursorFactory.ORDER_ASC);
@@ -157,19 +143,12 @@ final class ScanDescriptor extends TableScanDescriptor {
     }
 
     @Override
-    public void close() {
-        firstFrames = Misc.free(firstFrames);
-        firstKeys = Misc.free(firstKeys);
-    }
-
-    @Override
     public RecordMetadata getMetadata() {
         return metadata;
     }
 
     /**
-     * Builds the scan of the execution of {@code scope}, which the caller owns, in the path of its read path, over what
-     * planning built for the first execution, see {@link ScanDescriptor}.
+     * Builds the scan of the execution of {@code scope}, which the caller owns, in the path of its read path.
      */
     @Override
     MorselScan buildScan(ExecutionScope scope) throws SqlException {
@@ -177,26 +156,12 @@ final class ScanDescriptor extends TableScanDescriptor {
     }
 
     /**
-     * The scan of the execution of {@code scope}, which the caller owns, for a consumer that reads its frames, whose read
-     * path keeps it on them, see {@link ReadPathPolicy.Reason#JOIN_FRAMES}.
-     */
-    TableScan instantiateFrames(ExecutionScope scope) throws SqlException {
-        assert !getReadPath().isExplicit() : "a consumer reads the frames of a scan of explicit reads";
-        return instantiate(scope).getFrameScan();
-    }
-
-    /**
      * Builds the scan of the execution of {@code scope} that reads the column files with explicit reads, whose frames
-     * join the execution's table scans: the first build takes the frames over the runtime intervals the planner
-     * extracted.
+     * join the execution's table scans.
      */
     private IoTableScan newExplicitScan(ExecutionScope scope) throws SqlException {
-        assert firstKeys == null;
-        PartitionFrameCursorFactory frames = firstFrames;
-        firstFrames = null;
-        if (frames == null) {
-            frames = frames(scope, scan, table, partitionBy, intervals);
-        }
+        assert !readsSubquery() : "an index read reads the frames of the table";
+        final PartitionFrameCursorFactory frames = frames(scope, scan, table, partitionBy, intervals);
         try {
             scope.addTableScan((AbstractPartitionFrameCursorFactory) frames);
             // as for a scan of frames: the residual's bounds publish here, and the frames learn the partition table
@@ -211,26 +176,19 @@ final class ScanDescriptor extends TableScanDescriptor {
     }
 
     /**
-     * Builds the scan of the frames of the table for the execution of {@code scope}, over what planning built for the
-     * first execution, see {@link ScanDescriptor}.
+     * Builds the scan of the frames of the table for the execution of {@code scope}, with the sub-query of the keys of
+     * its index read, which the execution builds from the sub-query's plan.
      */
     private TableScan newMappedScan(ExecutionScope scope) throws SqlException {
         final FunctionInstantiator instantiator = scope.getFunctionInstantiator();
         final SqlExecutionContext context = scope.getExecutionContext();
-        KeySubquery keys = firstKeys;
-        firstKeys = null;
-        if (keys == null && readsSubquery()) {
-            keys = KeySubquery.of(scan.getKeySubquery(), instantiator, context);
-        }
-        PartitionFrameCursorFactory frames = firstFrames;
-        firstFrames = null;
-        if (frames == null) {
-            try {
-                frames = frames(scope, scan, table, partitionBy, intervals);
-            } catch (Throwable th) {
-                Misc.free(keys, th);
-                throw th;
-            }
+        final KeySubquery keys = readsSubquery() ? KeySubquery.of(scan.getKeySubquery(), instantiator, context) : null;
+        final PartitionFrameCursorFactory frames;
+        try {
+            frames = frames(scope, scan, table, partitionBy, intervals);
+        } catch (Throwable th) {
+            Misc.free(keys, th);
+            throw th;
         }
         final TableScan tableScan = newScan(frames, keys, instantiator, context);
         try {
@@ -307,10 +265,16 @@ final class ScanDescriptor extends TableScanDescriptor {
     }
 
     /**
-     * Whether building the scan reads the plan of a sub-query: the planner generates the sub-query of the first
-     * execution, and the scan of that execution builds as the plan is described.
+     * The sub-query that lists the keys of the scan's index read, whose plan each build reads, or null.
      */
-    boolean readsSubquery() {
+    @Nullable CursorExpression getKeySubquery() {
+        return readsSubquery() ? scan.getKeySubquery() : null;
+    }
+
+    /**
+     * Whether building the scan reads the plan of a sub-query, the sub-query that lists the keys of its index read.
+     */
+    private boolean readsSubquery() {
         return index != null && index.kind == IndexScan.KEYS_SUBQUERY;
     }
 

@@ -30,12 +30,10 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.batch.BatchAggregatePlanner.Fusion;
 import io.questdb.griffin.batch.BatchAggregatePlanner.FusionInput;
 import io.questdb.griffin.batch.JoinStepRules.StepAlgorithm;
 import io.questdb.griffin.batch.JoinStepRules.StepChoice;
-import io.questdb.griffin.codegen.JoinKeyLayout;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
@@ -48,26 +46,21 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
-import io.questdb.griffin.plan.logical.UnnestSpec;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
-import static io.questdb.griffin.batch.BatchOperatorLowering.isReferencing;
 import static io.questdb.griffin.batch.JoinStepRules.buildSide;
-import static io.questdb.griffin.batch.JoinStepRules.canDriveProbeScan;
-import static io.questdb.griffin.batch.JoinStepRules.drivingScan;
+import static io.questdb.griffin.batch.JoinStepRules.drivingInput;
 import static io.questdb.griffin.batch.JoinStepRules.emitsUnmatchedBuildRows;
 import static io.questdb.griffin.batch.JoinStepRules.isMasterBuildable;
 import static io.questdb.griffin.batch.JoinStepRules.isRightBlockJoin;
 import static io.questdb.griffin.batch.JoinStepRules.isSlaveBuilt;
+import static io.questdb.griffin.batch.JoinStepRules.keySetBuild;
 import static io.questdb.griffin.batch.JoinStepRules.scanUnderFilter;
 import static io.questdb.griffin.batch.JoinStepRules.stepFilter;
-import static io.questdb.griffin.batch.PlanRules.hasDynamicSymbol;
-import static io.questdb.griffin.batch.PlanRules.hasWalWait;
-import static io.questdb.griffin.batch.PlanRules.isSerial;
+import static io.questdb.griffin.batch.PlanRules.runsInDrivers;
 import static io.questdb.griffin.batch.PlanRules.uniqueName;
 
 /**
@@ -100,16 +93,40 @@ final class BatchJoinPlanner {
     }
 
     /**
-     * The aggregate over the join that the drivers of its last segment can compute when that segment is a table scan's
-     * and ends with a hash probe: a global aggregate in a partial state per driver that the owner merges, a keyed one in
-     * partitions, and over a RIGHT or FULL last step only a global {@code count()}, which adds the build rows nothing
-     * matched once.
+     * The aggregate at {@code position} in the chain above the join that the drivers of its last segment can compute
+     * when that segment ends with a hash probe, see {@link ProbeSegmentPlanner#isAggregating}, after the projections
+     * between them, see {@link #drivenAggregatePosition}: a global aggregate in a partial state per driver that the
+     * owner merges, a keyed one in partial states as well where it reads its input in any order, as a consumer that
+     * reads no layout of its groups lets it, see {@link DeliveryPlanning}, and in partitions otherwise, behind no
+     * projection, and over a RIGHT or FULL last step only a global {@code count()} directly above the join, which adds
+     * the build rows nothing matched once. The drivers evaluate the projections in no serial order, so a global
+     * aggregate follows only projections that compute nothing that can fail, whose errors a serial execution raises in
+     * its order.
      */
-    private @Nullable Fusion drivenAggregate(JoinPlan join, int base) {
+    private @Nullable Fusion drivenAggregate(JoinPlan join, int position) {
+        final AggregatePlan plan = (AggregatePlan) state.chain.getQuick(position);
+        final boolean isProjected = position < state.chain.size() - 1;
         final JoinInput last = join.getOrderedInputs().getLast();
-        return base < state.chain.size() && state.chain.getLast() instanceof AggregatePlan plan
-                && (!emitsUnmatchedBuildRows(last) || LogicalPlans.isCount(plan) && last.getJoinedRowFilter() == null)
-                ? Fusion.choose(plan, FusionInput.JOIN_PROBES) : null;
+        if (emitsUnmatchedBuildRows(last) && (isProjected || !LogicalPlans.isCount(plan) || last.getJoinedRowFilter() != null)) {
+            return null;
+        }
+        final boolean isOrderFree = !plan.isSingleGroup() && generator.deliveries.of(plan.getChild()).mode() == BatchDelivery.Mode.UNORDERED;
+        final Fusion fusion = Fusion.choose(plan, isOrderFree ? FusionInput.UNORDERED_LANES : FusionInput.JOIN_PROBES);
+        return fusion == null || !isProjected || !fusion.isPartitioned() && (!plan.isSingleGroup() || projectsInfallibly(position + 1))
+                ? fusion : null;
+    }
+
+    /**
+     * The position in the chain of the aggregate above the join whose drivers may compute it, see
+     * {@link #drivenAggregate}: directly above the join, or with {@code canProject} above projections that the
+     * drivers run, see {@link PlanRules#runsInDrivers}, down to {@code base}, or -1 for none.
+     */
+    private int drivenAggregatePosition(int base, boolean canProject) {
+        int position = state.chain.size() - 1;
+        while (canProject && position >= base && state.chain.getQuick(position) instanceof ProjectPlan project && runsInDrivers(project)) {
+            position--;
+        }
+        return position >= base && state.chain.getQuick(position) instanceof AggregatePlan ? position : -1;
     }
 
     /**
@@ -119,7 +136,7 @@ final class BatchJoinPlanner {
     private int parallelProjections(int base, int top) {
         int first = top + 1;
         for (int i = top; i >= base && state.chain.getQuick(i) instanceof ProjectPlan project; i--) {
-            if (isSerial(project.getExpressions()) || hasWalWait(project) || isReferencing(project) || hasDynamicSymbol(project.getOutput())) {
+            if (!runsInDrivers(project)) {
                 break;
             }
             if (benefitsFromFanOut(project)) {
@@ -130,18 +147,31 @@ final class BatchJoinPlanner {
     }
 
     /**
+     * Whether no expression of the projections of the chain from {@code first} down to the join can fail, see
+     * {@link BatchFallibility#canFail}.
+     */
+    private boolean projectsInfallibly(int first) {
+        for (int i = first, n = state.chain.size(); i < n; i++) {
+            if (BatchFallibility.canFailOverRows(state.chain.getQuick(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * The segment that RIGHT block join step {@code position} starts: its drivers read the step's right input, by its
-     * table scan, or behind a fan-out of a right input that runs on one driver, and join each right row to the step's
-     * copy of {@code master}, the rows of the steps before it, or of the join's first input when null. Owns
-     * {@code master}, on success or failure.
+     * scan, see {@link BatchSegmentPlanner#drivingScan}, or behind a fan-out of a right input that runs on one driver,
+     * and join each right row to the step's copy of {@code master}, the rows of the steps before it, or of the join's
+     * first input when null. Owns {@code master}, on success or failure.
      */
     private ProbeSegmentPlanner rightBlockSegment(JoinPlan join, int position, @Nullable Subplan master, int drivers) throws SqlException {
         final LogicalPlan input = join.getOrderedInputs().getQuick(position).getInput();
         final LogicalPlan right = PlanRules.joinInput(input);
-        final ScanPlan rightScan = canDriveProbeScan(right) ? scanUnderFilter(right) : null;
         final ProbeSegmentPlanner segment;
         try {
-            segment = rightScan != null && !generator.sharedResults.isSharedUpTo(input, rightScan)
+            final DrivingScan rightScan = generator.sharedResults.isSharedUpTo(input, right) ? null : generator.segments.drivingScan(right, drivers);
+            segment = rightScan != null
                     ? new ProbeSegmentPlanner(generator, join, rightScan, drivers)
                     : new ProbeSegmentPlanner(generator, join, generator.subplan(input), drivers);
         } catch (Throwable th) {
@@ -219,6 +249,8 @@ final class BatchJoinPlanner {
         // the join evaluates the match or slave filter on each pair it finds, and the filter after it filters the joined rows
         final BoundExpression stepFilter = stepFilter(step);
         final BoundExpression filter = step.getJoinedRowFilter();
+        // a SEMI or ANTI step with keys builds a key set, see KeySetBuild
+        final KeySetBuild keySet = keySetBuild(step, masterOutput, masterMetadata, slaveMetadata);
         final RecordMetadata logicalMasterMetadata;
         if (isConsumingMark || isCarryingMark) {
             final int logicalMasterCount = masterMetadata.getColumnCount() - 1;
@@ -231,50 +263,42 @@ final class BatchJoinPlanner {
         } else {
             logicalMasterMetadata = masterMetadata;
         }
-        final GenericRecordMetadata metadata = new GenericRecordMetadata();
+        final GenericRecordMetadata metadata = JoinStepLayout.joined(join, position, logicalMasterMetadata, slaveMetadata);
+        if (isMarkout) {
+            metadata.setTimestampIndex(-1);
+        }
         final GenericRecordMetadata probeMetadata;
-        final ExecutionScope scope = state.scope();
-        ExplainNode masterNode = master.node();
         PipelineDescriptor masterInput = master.pipeline();
-        final ExplainNode slaveNode = slave.node();
         PipelineDescriptor slaveInput = slave.pipeline();
         final ObjList<OperatorDescriptor<?>> operators = new ObjList<>();
         SourceDescriptor<?> source = null;
+        // the descriptor EXPLAIN shows the step as, and the build of a hash step
+        Described<?> stepOwner;
+        HashBuildDescriptor stepBuild = null;
         try {
             if (isMasterMarked && gate != null) {
                 final ObjList<OperatorDescriptor<?>> gating = new ObjList<>(1);
                 final RowsGateDescriptor rowsGate = new RowsGateDescriptor(gate, masterMetadata);
                 gating.add(rowsGate);
                 masterInput = PipelineDescriptor.of(masterInput, gating);
-                rowsGate.describe(scope);
                 final CharSequence alias = steps.getQuick(position + 1).getBindingAlias();
-                masterNode = new ExplainNode("Filter").predicate("filter", "exists(" + alias + ")").output(masterOutput).child(masterNode);
+                rowsGate.show(new ExplainNode("Filter").predicate("filter", "exists(" + alias + ")").output(masterOutput));
             }
-            addJoinColumns(metadata, logicalMasterMetadata, position == 1 ? steps.getQuick(0).getBindingAlias() : null);
-            addJoinColumns(metadata, slaveMetadata, step.getBindingAlias());
-            metadata.setTimestampIndex(!isMarkout && LogicalPlans.isMasterTimestampKept(join, position) ? logicalMasterMetadata.getTimestampIndex() : -1);
             if (isCarryingMark) {
                 probeMetadata = new GenericRecordMetadata();
-                addJoinColumns(probeMetadata, masterMetadata, null);
-                addJoinColumns(probeMetadata, slaveMetadata, step.getBindingAlias());
+                JoinStepLayout.addColumns(probeMetadata, masterMetadata, null);
+                JoinStepLayout.addColumns(probeMetadata, slaveMetadata, step.getBindingAlias());
                 probeMetadata.setTimestampIndex(metadata.getTimestampIndex());
             } else {
                 probeMetadata = metadata;
             }
-            JoinKeys keys = null;
-            if (isKeyed) {
-                final ScanPlan left = position == 1 ? scanUnderFilter(steps.getQuick(0).getInput()) : null;
-                final ScanPlan right = scanUnderFilter(step.getInput());
-                final boolean sameTable = left != null && right != null && left.getTableToken().equals(right.getTableToken());
-                keys = new JoinKeys(JoinKeyLayout.of(masterOutput, slaveOutput, step.getKeys(), masterMetadata, slaveMetadata, sameTable),
-                        generator.configuration, generator.asm, masterMetadata, slaveMetadata);
-            }
+            final JoinKeys keys = isKeyed ? generator.joinSteps.keys(steps, position, masterMetadata, slaveMetadata) : null;
             if (isMarkout) {
                 final MarkoutJoinDescriptor markout = new MarkoutJoinDescriptor(slaveInput, masterMetadata, slaveMetadata,
                         masterOutput.getColumnIndexById(step.getMarkoutTimestampColumnId()), slaveOutput.getColumnIndexById(step.getMarkoutSequenceColumnId()));
                 slaveInput = null;
                 operators.add(markout);
-                markout.describe(scope);
+                stepOwner = markout;
                 source = masterInput;
                 masterInput = null;
             } else if (kind.isTemporal()) {
@@ -285,19 +309,20 @@ final class BatchJoinPlanner {
                             slaveMetadata, kind == JoinKind.LT, keys, step.getKeyCheck(), step.getToleranceInterval());
                     masterInput = slaveInput = null;
                     source = asof;
-                    asof.describe(scope);
+                    stepOwner = asof;
                 } else {
                     final SpliceJoinDescriptor splice = new SpliceJoinDescriptor(generator.mapConfiguration, masterInput, slaveInput, masterMetadata,
                             slaveMetadata, keys);
                     masterInput = slaveInput = null;
                     source = splice;
-                    splice.describe(scope);
+                    stepOwner = splice;
                 }
             } else {
                 final RecordMetadata buildMasterMetadata = isConsumingMark ? logicalMasterMetadata : masterMetadata;
-                final BoundExpression probeFilter = isCarryingMark ? null : stepFilter;
+                // the probe over a summary of the keys evaluates no filter, which the summary of a row's key decides
+                final BoundExpression probeFilter = isCarryingMark || keySet != null && keySet.isFilterSummarized() ? null : stepFilter;
                 final HashBuildDescriptor build = new HashBuildDescriptor(generator.mapConfiguration, slaveInput, buildMasterMetadata, slaveMetadata, kind,
-                        buildSide(step), keys, joinValueTypes(), step.visitsNewestMatchFirst(), false, false, step.getNullKeyMatch(),
+                        buildSide(step), keys, keySet, joinValueTypes(), step.visitsNewestMatchFirst(), false, false, step.getNullKeyMatch(),
                         isMasterMarked, null, localBuild != null ? localBuild.getHandle() : null, null);
                 slaveInput = null;
                 final HashJoinDescriptor hashStep;
@@ -309,7 +334,8 @@ final class BatchJoinPlanner {
                 }
                 masterInput = null;
                 source = hashStep;
-                hashStep.describe(scope);
+                stepOwner = hashStep;
+                stepBuild = build;
                 // the mark behind the columns of the RIGHT or FULL step (or carried past intervening INNER steps),
                 // whose rows without a master row join the NULL row without evaluating the residual
                 final int markColumn = isConsumingMark ? logicalMasterMetadata.getColumnCount() : -1;
@@ -317,7 +343,6 @@ final class BatchJoinPlanner {
                         step.getOutput(), markColumn, step.getNullKeyCheck(), masterOutput, buildMasterMetadata, step.getSlaveNullKeyCheck(), slaveOutput,
                         slaveMetadata, keys, null);
                 operators.add(probe);
-                probe.describe(scope);
             }
         } catch (Throwable th) {
             Misc.freeObjList(operators, th);
@@ -326,24 +351,13 @@ final class BatchJoinPlanner {
             Misc.free(slaveInput, th);
             throw th;
         }
-        String operation = isMarkout ? "Markout Horizon Join" : joinOperation(kind, isKeyed);
-        if (isAsof && !isMarkout) {
-            operation += " Sweep";
-        }
-        ExplainNode node = generator.subqueries.withJoinSubqueries(new ExplainNode(operation).output(step.getOutput()), step).choice(stage);
-        if (isKeyed) {
-            node.predicate("condition", generator.printer.joinKeysText(step.getKeys()));
-        }
-        if (step.getToleranceInterval() != Numbers.LONG_NULL) {
-            node.predicate("tolerance", generator.explainer.toleranceText(step.getToleranceInterval(), ColumnType.getHigherPrecisionTimestampType(
-                    masterMetadata.getColumnType(masterMetadata.getTimestampIndex()), slaveMetadata.getColumnType(slaveMetadata.getTimestampIndex()))));
-        }
-        if (stepFilter != null) {
-            node.predicate("filter", generator.printer.expressionText(stepFilter));
-        }
+        stepOwner.show(generator.joinSteps.explainStep(step, isAsof && !isMarkout ? " Sweep" : "", isKeyed, keySet, masterMetadata, slaveMetadata)
+                .choice(stage));
         // the drivers of a local build are those of the scan the build reads, which run as the query's workers
-        node.child(masterNode).child(localBuild != null
-                ? new ExplainNode("Hash Build").workers(state.parallelism().getDrivers()).output(slaveOutput).child(slaveNode) : slaveNode);
+        if (localBuild != null) {
+            assert stepBuild != null : "a local build feeds a hash step";
+            stepBuild.show(generator.joinSteps.explainBuild(step, keySet, false, state.parallelism().getDrivers()));
+        }
         RecordMetadata rowMetadata = metadata;
         try {
             if (isMasterMarked) {
@@ -363,23 +377,22 @@ final class BatchJoinPlanner {
                 inputIndexes.add(markIndex);
                 final ColumnSelectionDescriptor carry = new ColumnSelectionDescriptor(reordered, inputIndexes);
                 operators.add(carry);
-                carry.describe(state.scope());
                 rowMetadata = reordered;
                 if (stepFilter != null) {
-                    operators.add(generator.describeFilter(stepFilter, FilterPlan.Algorithm.SERIAL, step.getOutput(), metadata, rowMetadata, null, null, null));
+                    operators.add(generator.describeFilter(stepFilter, FilterPlan.Algorithm.SERIAL, step.getOutput(), metadata, rowMetadata, FilterDescriptor.DriverReads.NONE));
                 }
             }
             if (filter != null) {
                 operators.add(generator.describeFilter(filter, step.getFilterAlgorithm(), step.getOutput(),
-                        isMasterMarked || isCarryingMark ? metadata : rowMetadata, rowMetadata, null, null, null));
-                node = generator.subqueries.withSubqueries(new ExplainNode("Filter").predicate("filter", generator.printer.expressionText(filter)).output(step.getOutput()), filter).child(node);
+                        isMasterMarked || isCarryingMark ? metadata : rowMetadata, rowMetadata, FilterDescriptor.DriverReads.NONE));
+                operators.getLast().show(generator.joinSteps.explainFilter(step));
             }
         } catch (Throwable th) {
             Misc.freeObjList(operators, th);
             Misc.free(source, th);
             throw th;
         }
-        return filtered(step, new Subplan(PipelineDescriptor.of(source, operators), rowMetadata, node));
+        return filtered(step, new Subplan(PipelineDescriptor.of(source, operators), rowMetadata));
     }
 
     /**
@@ -393,71 +406,23 @@ final class BatchJoinPlanner {
     private Subplan unnestStep(JoinPlan join, int position, Subplan master, StageChoice stage) throws SqlException {
         final ObjList<JoinInput> steps = join.getOrderedInputs();
         final JoinInput step = steps.getQuick(position);
-        final UnnestSpec spec = step.getUnnest();
-        final OutputSchema masterOutput = steps.getQuick(position - 1).getOutput();
-        final RecordMetadata masterMetadata = master.metadata();
-        final ObjList<BoundExpression> expressions = spec.getExpressions();
-        final OutputSchema elements = spec.getOutput();
-        final GenericRecordMetadata metadata = new GenericRecordMetadata();
-        final GenericRecordMetadata elementMetadata = new GenericRecordMetadata();
+        final JoinStepLayout.Unnest layout = JoinStepLayout.unnest(join, position, master.metadata());
+        final RecordMetadata metadata = layout.joined();
         final ObjList<OperatorDescriptor<?>> operators = new ObjList<>();
         try {
-            if (!spec.isStandalone()) {
-                addJoinColumns(metadata, masterMetadata, position == 1 ? steps.getQuick(0).getBindingAlias() : null);
-                metadata.setTimestampIndex(LogicalPlans.isMasterTimestampKept(join, position) ? masterMetadata.getTimestampIndex() : -1);
-            }
-            final CharSequence alias = step.getBindingAlias();
-            for (int i = 0, n = elements.getColumnCount(); i < n; i++) {
-                final String name = SqlUtil.toColumnName(elements.getColumnName(i));
-                elementMetadata.add(new TableColumnMetadata(name, elements.getColumnType(i)));
-                metadata.add(new TableColumnMetadata(uniqueName(metadata, alias != null ? alias + "." + name : name), elements.getColumnType(i)));
-            }
-            final UnnestDescriptor unnest = new UnnestDescriptor(spec, masterOutput, masterMetadata, elementMetadata,
-                    spec.isStandalone() ? 0 : masterMetadata.getColumnCount(), generator.configuration.getJsonUnnestMaxValueSize());
-            operators.add(unnest);
-            unnest.describe(state.scope());
-            ExplainNode node = generator.subqueries.withSubqueries(new ExplainNode("Unnest")
-                    .detail("expressions", generator.printer.expressionsText(expressions))
-                    .detail("columns", generator.printer.outputNamesText(elements)), spec);
-            if (spec.hasOrdinality()) {
-                node.detail("ordinality", "true");
-            }
-            node.choice(stage).output(step.getOutput()).child(master.node());
+            operators.add(layout.descriptor(generator.configuration.getJsonUnnestMaxValueSize()));
+            operators.getLast().show(generator.joinSteps.explainUnnest(step).choice(stage));
             final BoundExpression filter = step.getJoinedRowFilter();
             if (filter != null) {
-                operators.add(generator.describeFilter(filter, step.getFilterAlgorithm(), step.getOutput(), metadata, metadata, null, null, null));
-                node = generator.subqueries.withSubqueries(new ExplainNode("Filter").predicate("filter", generator.printer.expressionText(filter)).output(step.getOutput()), filter).child(node);
+                operators.add(generator.describeFilter(filter, step.getFilterAlgorithm(), step.getOutput(), metadata));
+                operators.getLast().show(generator.joinSteps.explainFilter(step));
             }
-            return new Subplan(PipelineDescriptor.of(master.pipeline(), operators), metadata, node);
+            return new Subplan(PipelineDescriptor.of(master.pipeline(), operators), metadata);
         } catch (Throwable th) {
             Misc.freeObjList(operators, th);
             Misc.free(master.pipeline(), th);
             throw th;
         }
-    }
-
-    /**
-     * Adds the columns of an input of a join step, named as legacy's join metadata names them.
-     */
-    static void addJoinColumns(GenericRecordMetadata metadata, RecordMetadata input, @Nullable CharSequence alias) {
-        for (int i = 0, n = input.getColumnCount(); i < n; i++) {
-            final String name = input.getColumnName(i);
-            metadata.add(TableColumnMetadata.copyOf(input, i, alias != null ? alias + "." + name : name));
-        }
-    }
-
-    static String joinOperation(JoinKind kind, boolean isKeyed) {
-        return switch (kind) {
-            case ASOF -> "Asof Join";
-            case LT -> "Lt Join";
-            case SPLICE -> "Splice Join";
-            case LEFT_OUTER -> isKeyed ? "Hash Left Join" : "Nested Loop Left Join";
-            case RIGHT_OUTER -> isKeyed ? "Hash Right Join" : "Nested Loop Right Join";
-            case FULL_OUTER -> isKeyed ? "Hash Full Join" : "Nested Loop Full Join";
-            case OUTER_CROSS -> "Outer Cross Join";
-            case OUTER_LEFT -> "Outer Left Join";
-            default -> isKeyed ? "Hash Join" : "Cross Join";
-        };
     }
 
     /**
@@ -494,8 +459,10 @@ final class BatchJoinPlanner {
             final boolean isRightShared = rightScan != null && generator.sharedResults.isSharedUpTo(stepInput, rightScan);
             choices.add(JoinStepRules.choose(steps, position, state.parallelism(), chainReason, generator.planTables, isRightShared));
         }
-        final Fusion aggregate = drivenAggregate(join, base);
         final int top = state.chain.size() - 1;
+        // the aggregate the drivers of the join's last segment may compute, above the projections they run ahead of it
+        final int aggregated = drivenAggregatePosition(base, drivers > 1 && chainReason == null);
+        final Fusion aggregate = aggregated >= 0 ? drivenAggregate(join, aggregated) : null;
         // the projections above the join worth running in parallel: in the drivers of the join's last segment, where
         // every row reaches them, else on the owner, and behind a fan-out of a serial stage that ends the join, unless
         // the demand those plans pass on bounds a waiting filter of the join
@@ -505,10 +472,9 @@ final class BatchJoinPlanner {
         try {
             final StepAlgorithm firstAlgorithm = n > 1 ? choices.getQuick(1).algorithm() : StepAlgorithm.SERIAL;
             final boolean isFirstRightBlockJoin = n > 1 && isRightBlockJoin(steps.getQuick(1), firstAlgorithm);
-            final ScanPlan candidateDriving = n > 1 && !isFirstRightBlockJoin ? drivingScan(steps, firstAlgorithm) : null;
-            final ScanPlan driving = candidateDriving != null
-                    && !generator.sharedResults.isSharedUpTo(steps.getQuick(0).getInput(), candidateDriving)
-                    ? candidateDriving : null;
+            final LogicalPlan drivingInput = n > 1 && !isFirstRightBlockJoin ? drivingInput(steps, firstAlgorithm) : null;
+            final DrivingScan driving = drivingInput != null && !generator.sharedResults.isSharedUpTo(steps.getQuick(0).getInput(), drivingInput)
+                    ? generator.segments.drivingScan(drivingInput, choices.getQuick(1).stage().workers()) : null;
             if (driving != null) {
                 segment = new ProbeSegmentPlanner(generator, join, driving, choices.getQuick(1).stage().workers());
             } else if (n > 1 && steps.getQuick(1).getJoinType() == JoinKind.SPLICE) {
@@ -564,9 +530,12 @@ final class BatchJoinPlanner {
                         joined = null;
                         segment = new ProbeSegmentPlanner(generator, join, master, choice.stage().workers());
                     }
-                    // the drivers of the scan count the rows the last probe would join for a global count() over the join
+                    // the drivers of the scan count the rows the last probe would join for a global count() over the join; a SEMI
+                    // or ANTI probe selects its rows, which the aggregate counts
                     segment.add(algorithm, position, aggregate != null && !aggregate.isPartitioned() && LogicalPlans.isCount(aggregate.plan())
-                            && step.getJoinedRowFilter() == null && position == n - 1 && segment.canCount() && algorithm == StepAlgorithm.HASH_PROBE);
+                            && aggregated == top && step.getJoinedRowFilter() == null && position == n - 1 && segment.canCount()
+                            && algorithm == StepAlgorithm.HASH_PROBE
+                            && !step.getJoinType().isFiltering());
                     // the last segment finishes below, where its drivers may aggregate
                     if (segment.isEnded() && position < n - 1) {
                         final ProbeSegmentPlanner probes = segment;
@@ -578,14 +547,13 @@ final class BatchJoinPlanner {
             if (segment != null) {
                 final ProbeSegmentPlanner probes = segment;
                 segment = null;
-                if (aggregate != null && probes.isAggregating()) {
-                    return probes.finish(aggregate, base, top + 1);
+                if (aggregate != null && probes.isAggregating() && (aggregated == top || probes.canProject())) {
+                    return probes.finish(aggregate, base, aggregated + 1);
                 }
                 final int lowered = probes.canProject() ? projections : top + 1;
                 // the pipeline owns the finished segment, on success or failure
                 final Subplan finished = probes.finish(null, base, lowered);
-                return generator.pipeline(finished.pipeline(), finished.metadata(), finished.node(), base, lowered - 1, null, null,
-                        new ObjList<>(), new ObjList<>(), true);
+                return generator.pipeline(finished.pipeline(), finished.metadata(), base, lowered - 1, null, null, new ObjList<>(), true);
             }
         } catch (Throwable th) {
             // the subplan of the steps so far passes to the next step or segment before anything can fail
@@ -597,7 +565,6 @@ final class BatchJoinPlanner {
         if (distribute && projections <= top) {
             return generator.segments.parallelProjection(joined, base, top, projections, drivers);
         }
-        return generator.pipeline(joined.pipeline(), joined.metadata(), joined.node(), base, top, null, null,
-                new ObjList<>(), new ObjList<>(), distribute);
+        return generator.pipeline(joined.pipeline(), joined.metadata(), base, top, null, null, new ObjList<>(), distribute);
     }
 }

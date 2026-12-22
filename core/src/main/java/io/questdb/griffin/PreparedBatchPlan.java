@@ -34,7 +34,6 @@ import io.questdb.griffin.batch.BatchPlan;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
-import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.PlanTables;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.std.CharSequenceHashSet;
@@ -45,26 +44,16 @@ import org.jetbrains.annotations.Nullable;
 
 public final class PreparedBatchPlan implements QuietCloseable {
     private final @Nullable ObjList<Parameter> parameters;
-    // the code the plan's generations compile, which each execution generated after the first reuses
+    // the code the plan's generation compiled, which each execution reuses
     final BatchArtifactCache artifacts;
-    // the consumer of the plan reads the page frames of its scan, see SqlExecutionContext#isPageFrameRead
-    final boolean isPageFrameRead;
-    // the result feeds a table writer, see BatchPlanGenerator#generate
-    final boolean isTableWriterResult;
-    final LogicalPlan root;
     final PlanTables tables;
     final @Nullable TableFunctionSources.Templates sources;
     final ObjList<Subquery> subqueries;
     final ObjList<QueryModel> subqueryModels = new ObjList<>();
 
-    PreparedBatchPlan(LogicalPlan root, boolean isTableWriterResult, boolean isPageFrameRead, PlanTables tables, TableFunctionSources functionSources,
-                      ObjList<QueryModel> models, ObjList<Subquery> subqueries,
-                      ObjectPool<BindVariableExpression> bindings, BindVariableService bindService,
-                      BatchArtifactCache artifacts) throws SqlException {
+    PreparedBatchPlan(PlanTables tables, TableFunctionSources functionSources, ObjList<QueryModel> models, ObjList<Subquery> subqueries,
+                      ObjectPool<BindVariableExpression> bindings, BindVariableService bindService, BatchArtifactCache artifacts) throws SqlException {
         this.artifacts = artifacts;
-        this.root = root;
-        this.isTableWriterResult = isTableWriterResult;
-        this.isPageFrameRead = isPageFrameRead;
         this.tables = tables;
         this.subqueries = new ObjList<>(subqueries);
         for (int i = 0, n = models.size(); i < n; i++) {
@@ -107,16 +96,11 @@ public final class PreparedBatchPlan implements QuietCloseable {
 
     /**
      * Builds another execution of the plan, whose descriptors {@code descriptors} are, in a compiler of its own: it
-     * instantiates the descriptors when they are reusable, concurrently with other executions, and generates the plan
-     * again otherwise, one generation at a time, see {@link BatchPlan#isReusable()}.
+     * instantiates the descriptors, concurrently with other executions, see {@link BatchPlan#instantiate}.
      */
     public BatchExecution newExecution(BatchPlan descriptors, SqlExecutionContext context) throws SqlException {
-        if (descriptors.isReusable()) {
-            return newExecution0(descriptors, context);
-        }
-        // a generation reads the plan's tables and logical plan as it describes them again
-        synchronized (this) {
-            return newExecution0(descriptors, context);
+        try (SqlCompiler compiler = context.getCairoEngine().getSqlCompiler()) {
+            return compiler.newBatchExecution(this, descriptors, context);
         }
     }
 
@@ -144,12 +128,6 @@ public final class PreparedBatchPlan implements QuietCloseable {
         collectParameters(expression.rhs, names);
         for (int i = 0, n = expression.args.size(); i < n; i++) {
             collectParameters(expression.args.getQuick(i), names);
-        }
-    }
-
-    private BatchExecution newExecution0(BatchPlan descriptors, SqlExecutionContext context) throws SqlException {
-        try (SqlCompiler compiler = context.getCairoEngine().getSqlCompiler()) {
-            return compiler.newBatchExecution(this, descriptors, context);
         }
     }
 

@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
@@ -51,6 +52,8 @@ final class SubqueryCatalog implements PlanExpressionVisitor, ExpressionVisitor 
     private final ObjList<Read> reads = new ObjList<>();
     private final LongList displayOrder = new LongList();
     private final BatchPlanGenerator generator;
+    // the reads of sub-queries that a planner's extraction of runtime intervals declares, see #claim
+    private final FunctionInstantiator.SubqueryReads claims = this::claim;
     private final ObjHashSet<Subquery> referenced = new ObjHashSet<>();
     private @Nullable PlanFactSource currentOwner;
     private boolean discovering;
@@ -71,12 +74,19 @@ final class SubqueryCatalog implements PlanExpressionVisitor, ExpressionVisitor 
         return failure;
     }
 
-    @Nullable SubqueryPlan describedSubquery(LogicalPlan root, boolean pageFrames) {
+    /**
+     * The plan of {@code subquery} that a consumer in the execution the generator builds instantiates, read as page
+     * frames with {@code pageFrames}: one whose sampled execution the execution has not built yet, or the first. Null
+     * where the generator builds the stages of a live view, which have no plan, see {@link #hasPlans}: a plan holds the
+     * plan of each sub-query its executions build once the planners described the node that reads it, see {@link #claim}.
+     */
+    @Nullable SubqueryPlan describedSubquery(Subquery subquery, boolean pageFrames) {
+        final LogicalPlan root = subquery.getRoot();
         SubqueryPlan first = null;
         if (subqueryPlans != null) {
             for (int i = 0, n = subqueryPlans.size(); i < n; i++) {
                 final SubqueryPlan plan = subqueryPlans.getQuick(i);
-                if (plan.isPlanOf(root, pageFrames) && plan.getPlan().isReusable()) {
+                if (plan.isPlanOf(root, pageFrames)) {
                     if (generator.state.scope().find(plan.getSampledExecution()) == null) {
                         return plan;
                     }
@@ -86,8 +96,38 @@ final class SubqueryCatalog implements PlanExpressionVisitor, ExpressionVisitor 
                 }
             }
         }
-        // An execution with more drivers than the prepared plan can build further executions of the same child.
+        // a further copy of a stage, such as the one that prepares SAMPLE BY buckets, builds a further execution of the plan
         return first;
+    }
+
+    /**
+     * Declares that a node the planners construct reads {@code subquery}, as page frames with {@code pageFrames}: the
+     * plans the generation prepared for those reads join the plan's sub-queries, which EXPLAIN shows under the node, as
+     * it shows the sub-queries a node evaluates, and from which each execution builds the node's, see
+     * {@link #describedSubquery}.
+     */
+    void claim(Subquery subquery, boolean pageFrames) {
+        for (int i = 0, n = reads.size(); i < n; i++) {
+            final Read read = reads.getQuick(i);
+            if (read.prepared != null && read.matches(subquery, pageFrames)) {
+                register(read);
+            }
+        }
+    }
+
+    /**
+     * The claims of the sub-queries that stand in as a planner extracts runtime intervals, see
+     * {@link FunctionInstantiator#beginSubqueryStandIns}.
+     */
+    FunctionInstantiator.SubqueryReads claims() {
+        return claims;
+    }
+
+    /**
+     * Whether the generator describes a plan, or builds an execution of one, which holds the plans of its sub-queries.
+     */
+    boolean hasPlans() {
+        return subqueryPlans != null;
     }
 
     boolean isShown() {
@@ -104,25 +144,24 @@ final class SubqueryCatalog implements PlanExpressionVisitor, ExpressionVisitor 
         subqueryPlans = plans;
     }
 
-    void prepareDrivers(CursorExpression cursor, int drivers) throws SqlException {
-        final Read first = findRead(null, cursor.getSubquery(), false);
-        assert first != null;
-        final SubqueryPlan plan = register(first);
-        for (int driver = 1; driver < drivers; driver++) {
-            final Read copy = new Read(first.owner, cursor, false);
-            copy.filterOwner = first.filterOwner;
-            reads.add(copy);
-            if (plan.getPlan().isReusable()) {
-                copy.plan = plan.forConsumer();
-                subqueryPlans.add(copy.plan);
-            } else {
-                prepare(copy);
-                register(copy);
-            }
+    /**
+     * Registers the read of each sub-query of {@code predicate}, whose values the drivers of a stage share, see
+     * {@link PlanRules#isParallelScalarPredicate}: the first of them reads each sub-query.
+     */
+    void prepareShared(BoundExpression predicate) {
+        predicate.walk(this);
+        for (int i = 0, n = referenced.size(); i < n; i++) {
+            final Read read = findRead(null, referenced.get(i), false);
+            assert read != null;
+            register(read);
         }
+        referenced.clear();
     }
 
-    /** Prepares children in their SQL scope, before the parent builds functions or adopts any of their scans. */
+    /**
+     * Prepares the plan of each sub-query the plan of {@code root} reads, in its SQL scope, before the parent describes
+     * any consumer of it: the plan the parent's executions build the sub-query from, see {@link #describedSubquery}.
+     */
     void preparePlan(LogicalPlan root) throws SqlException {
         discovering = true;
         try {
@@ -138,24 +177,6 @@ final class SubqueryCatalog implements PlanExpressionVisitor, ExpressionVisitor 
         for (int i = 0, n = reads.size(); i < n; i++) {
             prepare(reads.getQuick(i));
         }
-    }
-
-    /** The child factory and its table reads move together into the first execution that consumes it. */
-    @Nullable BatchRecordCursorFactory takePrepared(Subquery subquery, boolean pageFrames) {
-        for (int i = 0, n = reads.size(); i < n; i++) {
-            final Read read = reads.getQuick(i);
-            if (read.first != null && read.matches(subquery, pageFrames)) {
-                final SubqueryPlan plan = register(read);
-                final BatchRecordCursorFactory first = read.first;
-                final ExecutionScope scope = generator.state.scope();
-                scope.put(plan.getSampledExecution(), first.firstExecution);
-                scope.adoptReads(read.tableReads);
-                read.first = null;
-                read.tableReads = null;
-                return first;
-            }
-        }
-        return null;
     }
 
     @Override
@@ -219,7 +240,7 @@ final class SubqueryCatalog implements PlanExpressionVisitor, ExpressionVisitor 
             final Subquery subquery = read.cursor.getSubquery();
             if (!read.shown && read.matchesOwner(owner) && (read.plan != null || claimPrepared) && referenced.contains(subquery)) {
                 register(read);
-                // Preserve SQL numbering and driver order for copies with the same number.
+                // the numbers of SQL order the sub-queries, and the order of their reads those with the same number
                 displayOrder.add(Numbers.encodeLowHighInts(i, generator.printer.subqueryNumber(subquery)));
             }
         }
@@ -274,30 +295,23 @@ final class SubqueryCatalog implements PlanExpressionVisitor, ExpressionVisitor 
     }
 
     private void prepare(Read read) throws SqlException {
-        final ExecutionScope scope = generator.state.scope();
-        scope.beginDescription();
-        try {
-            read.first = generator.functionInstantiator.prepareBatchSubquery(read.cursor, generator.state.context(), read.pageFrames);
-        } finally {
-            read.tableReads = scope.endDescription();
-        }
+        read.prepared = generator.functionInstantiator.prepareBatchSubquery(read.cursor, generator.state.context(), read.pageFrames);
     }
 
-    private SubqueryPlan register(Read read) {
+    /**
+     * Adds the plan prepared for {@code read} to the plan's sub-queries, which then own it, as the planners describe the
+     * node that reads it.
+     */
+    private void register(Read read) {
         if (read.plan == null) {
-            final BatchRecordCursorFactory factory = read.first;
-            final SubqueryPlan plan = factory.lendPlan(read.cursor.getPlan(), read.pageFrames);
-            try {
-                subqueryPlans.add(plan);
-            } catch (Throwable th) {
-                Misc.free(plan, th);
-                throw th;
-            }
+            final SubqueryPlan plan = read.prepared;
+            assert plan != null : "a read of a sub-query registered with no plan";
+            subqueryPlans.add(plan);
+            read.prepared = null;
             read.plan = plan;
-            generator.hasCompiledFilter |= factory.usesCompiledFilter();
-            generator.hasExternalDataSource |= factory.usesExternalDataSource();
+            generator.state.hasCompiledFilter |= plan.hasCompiledFilter();
+            generator.state.hasExternalDataSource |= plan.hasExternalDataSource();
         }
-        return read.plan;
     }
 
     private void visitReads(PlanFactSource source) {
@@ -313,10 +327,10 @@ final class SubqueryCatalog implements PlanExpressionVisitor, ExpressionVisitor 
         final @Nullable PlanFactSource owner;
         final boolean pageFrames;
         @Nullable PlanFactSource filterOwner;
-        BatchRecordCursorFactory first;
+        // the plan prepared for the read, which the read owns until it joins the plan's sub-queries as plan
+        @Nullable SubqueryPlan prepared;
         SubqueryPlan plan;
         boolean shown;
-        ExecutionScope.Reads tableReads;
 
         Read(@Nullable PlanFactSource owner, CursorExpression cursor, boolean pageFrames) {
             this.owner = owner;
@@ -326,7 +340,7 @@ final class SubqueryCatalog implements PlanExpressionVisitor, ExpressionVisitor 
 
         @Override
         public void close() {
-            first = Misc.free(first);
+            prepared = Misc.free(prepared);
         }
 
         boolean matches(Subquery subquery, boolean pageFrames) {

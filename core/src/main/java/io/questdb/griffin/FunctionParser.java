@@ -224,7 +224,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                 mutableArgPositions.setQuick(n, pos);
                 FunctionResolver.rejectAggregateArgument(mutableArgs, n, pos);
             }
-            resolver.wrapRuntimeConstants(mutableArgs);
+            resolver.wrapRuntimeConstants(mutableArgs, sqlExecutionContext);
             functionStack.push(createFunction(node, mutableArgs, mutableArgPositions));
         }
         positionStack.push(node.position);

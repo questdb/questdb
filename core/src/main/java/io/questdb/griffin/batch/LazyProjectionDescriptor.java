@@ -30,9 +30,12 @@ import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.codegen.ProjectionScope;
 import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -41,9 +44,9 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * The description of a {@link BatchLazyProjection} over rows of {@code input}: its steps bottom up, each a projection,
- * which becomes a level unless it passes the level below on unchanged, or a filter over the level below it, and what
- * the build of the plan's first execution found out as the plan was described, the output metadata and the overloads
- * its kernels select. Each execution builds the levels' functions and the filters' predicates again.
+ * which becomes a level unless it passes the level below on unchanged, or a filter over the level below it, and the
+ * columns of each level, which the planner lays out from the steps. Each execution builds the levels' functions and the
+ * filters' predicates again.
  */
 final class LazyProjectionDescriptor extends OperatorDescriptor<BatchLazyProjection> {
     private final boolean emitOneRow;
@@ -53,26 +56,118 @@ final class LazyProjectionDescriptor extends OperatorDescriptor<BatchLazyProject
     // the computed values of the first level compute once a row
     private final boolean isMemoized;
     private final boolean isOpenWaiting;
+    // the columns of each level, bottom up
+    private final ObjList<LevelLayout> levels = new ObjList<>();
+    private final RecordMetadata metadata;
+    // the steps the projection evaluates, without the projections that pass the level below on unchanged
     private final ObjList<LogicalPlan> steps;
-    private RecordMetadata metadata;
-    // told of each step the first build evaluates, once it built the step, or null
-    private @Nullable StepObserver observer;
 
     /**
      * {@code steps}: the projections and filters bottom up, each a {@link ProjectPlan} or a {@link FilterPlan}.
      * {@code emitOneRow} and {@code isOpenWaiting}: see {@link BatchLazyProjection}. {@code observer}: told of each step
-     * the first build evaluates, once it built the step, or null.
+     * the projection evaluates, as the planner lays the steps out, or null.
      */
     LazyProjectionDescriptor(ObjList<LogicalPlan> steps, RecordMetadata input, boolean isMemoized, boolean emitOneRow, boolean isOpenWaiting,
                              boolean isDeferringOutput, @Nullable StepObserver observer) {
-        super(null);
-        this.observer = observer;
-        this.steps = steps;
+        super(BatchLazyProjection.traits(hasFilter(steps)));
+        this.steps = new ObjList<>(steps.size());
         this.input = input;
         this.isMemoized = isMemoized;
         this.emitOneRow = emitOneRow;
         this.isOpenWaiting = isOpenWaiting;
         this.isDeferringOutput = isDeferringOutput;
+        this.metadata = layOut(steps, observer);
+    }
+
+    private static boolean hasFilter(ObjList<LogicalPlan> steps) {
+        for (int i = 0, n = steps.size(); i < n; i++) {
+            if (steps.getQuick(i) instanceof FilterPlan) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Lays out the levels of the projection over its input, whose columns the top level puts out, and tells
+     * {@code observer} of each step the projection evaluates.
+     */
+    private RecordMetadata layOut(ObjList<LogicalPlan> described, @Nullable StepObserver observer) {
+        RecordMetadata columns = input;
+        for (int i = 0, n = described.size(); i < n; i++) {
+            final LogicalPlan step = described.getQuick(i);
+            if (step instanceof ProjectPlan project) {
+                final LevelLayout below = levels.size() > 0 ? levels.getLast() : null;
+                if (below != null && BatchOperatorLowering.isElided(project, columns)) {
+                    continue;
+                }
+                final IntList belowIndexes = new IntList(project.getExpressions().size());
+                columns = BatchOperatorLowering.projectionLayout(project, columns, belowIndexes);
+                IntList inputIndexes = belowIndexes;
+                if (below != null) {
+                    inputIndexes = new IntList(belowIndexes.size());
+                    for (int j = 0, m = belowIndexes.size(); j < m; j++) {
+                        final int index = belowIndexes.getQuick(j);
+                        inputIndexes.add(index >= 0 ? below.inputIndexes.getQuick(index) : -1);
+                    }
+                }
+                levels.add(new LevelLayout(columns, belowIndexes, inputIndexes, BatchOperatorLowering.isReferencing(project)));
+            }
+            steps.add(step);
+            if (observer != null) {
+                observer.onStep(step);
+            }
+        }
+        return columns;
+    }
+
+    /**
+     * Builds the functions of the columns of a level that computes {@code project} over rows of {@code base}. The
+     * computed values of a level compute once a row with {@code isMemoized}, and those of a level whose columns read one
+     * another always.
+     */
+    private static BatchLazyProjection.Level newLevel(ProjectPlan project, LevelLayout layout, RecordMetadata base, boolean isMemoized,
+                                                      ObjList<MemoizerFunction> memoizers, FunctionInstantiator instantiator, SqlExecutionContext context)
+            throws SqlException {
+        final int count = project.getExpressions().size();
+        OutputSchema schema = project.getChild().getOutput();
+        RecordMetadata row = base;
+        int slotCount = 0;
+        if (layout.isReferencing) {
+            // the columns of the level, which its expressions read too, come before those of the level below
+            final ProjectionScope scope = new ProjectionScope();
+            scope.of(project, base);
+            schema = scope.schema;
+            row = scope.metadata;
+            slotCount = count;
+        }
+        final ObjList<Function> functions = new ObjList<>(count);
+        try {
+            for (int i = 0; i < count; i++) {
+                final BoundExpression expression = project.getExpressions().getQuick(i);
+                final int index = layout.belowIndexes.getQuick(i);
+                if (index >= 0) {
+                    functions.add(FunctionResolver.createColumn(expression.getPosition(), slotCount + index, row));
+                    continue;
+                }
+                final Function function = BatchExpression.recordFunction(expression, schema, row, instantiator, context, memoizers);
+                functions.add(function);
+                assert PlanMetadata.hasFieldsOf(layout.metadata, i, function) : "lazy projection built other columns than it declares";
+            }
+        } catch (Throwable th) {
+            Misc.freeObjList(functions, th);
+            throw th;
+        }
+        if (isMemoized || layout.isReferencing) {
+            for (int i = 0; i < count; i++) {
+                final MemoizerFunction memoizer = layout.belowIndexes.getQuick(i) < 0 ? MemoizerFunction.newInstance(functions.getQuick(i)) : null;
+                if (memoizer != null) {
+                    functions.setQuick(i, memoizer);
+                    memoizers.add(memoizer);
+                }
+            }
+        }
+        return new BatchLazyProjection.Level(layout.metadata, functions, layout.inputIndexes, layout.isReferencing);
     }
 
     @Override
@@ -88,7 +183,7 @@ final class LazyProjectionDescriptor extends OperatorDescriptor<BatchLazyProject
     BatchLazyProjection build(ExecutionScope scope, int driver) throws SqlException {
         final FunctionInstantiator instantiator = scope.getFunctionInstantiator();
         final SqlExecutionContext context = scope.getExecutionContext();
-        final ObjList<BatchLazyProjection.Level> levels = new ObjList<>(steps.size());
+        final ObjList<BatchLazyProjection.Level> built = new ObjList<>(steps.size());
         final ObjList<Function> predicates = new ObjList<>();
         final IntList predicateLevels = new IntList();
         final ObjList<MemoizerFunction> memoizers = new ObjList<>();
@@ -98,42 +193,35 @@ final class LazyProjectionDescriptor extends OperatorDescriptor<BatchLazyProject
             for (int i = 0, n = steps.size(); i < n; i++) {
                 final LogicalPlan step = steps.getQuick(i);
                 if (step instanceof ProjectPlan project) {
-                    if (levels.size() > 0 && BatchOperatorLowering.isElided(project, columns)) {
-                        continue;
-                    }
-                    columns = BatchOperatorLowering.lazyLevel(project, levels, memoizers, columns, isMemoized, instantiator, context);
+                    final LevelLayout layout = levels.getQuick(built.size());
+                    built.add(newLevel(project, layout, columns, isMemoized && built.size() == 0, memoizers, instantiator, context));
+                    columns = layout.metadata;
                 } else {
                     final FilterPlan filter = (FilterPlan) step;
                     predicates.add(BatchExpression.recordFunction(filter.getPredicate(), filter.getChild().getOutput(), columns, instantiator, context, memoizers));
-                    predicateLevels.add(levels.size() - 1);
-                }
-                if (observer != null) {
-                    observer.onStep(step);
+                    predicateLevels.add(built.size() - 1);
                 }
             }
-            if (levels.size() == 0) {
+            if (built.size() == 0) {
                 final ObjList<Function> functions = new ObjList<>(columns.getColumnCount());
                 final IntList indexes = new IntList(columns.getColumnCount());
                 for (int i = 0, n = columns.getColumnCount(); i < n; i++) {
                     functions.add(FunctionResolver.createColumn(0, i, columns));
                     indexes.add(i);
                 }
-                levels.add(new BatchLazyProjection.Level(columns, functions, indexes, false));
+                built.add(new BatchLazyProjection.Level(columns, functions, indexes, false));
             }
-            projection = new BatchLazyProjection(levels, predicates, predicateLevels, memoizers, emitOneRow, isOpenWaiting);
+            projection = new BatchLazyProjection(built, predicates, predicateLevels, memoizers, emitOneRow, isOpenWaiting);
             if (isDeferringOutput) {
                 projection.deferOutput(input);
-            }
-            if (!isDescribed()) {
-                metadata = columns;
             }
             return projection;
         } catch (Throwable th) {
             if (projection != null) {
                 Misc.free(projection, th);
             } else {
-                for (int i = 0, n = levels.size(); i < n; i++) {
-                    Misc.freeObjList(levels.getQuick(i).getFunctions(), th);
+                for (int i = 0, n = built.size(); i < n; i++) {
+                    Misc.freeObjList(built.getQuick(i).getFunctions(), th);
                 }
                 Misc.freeObjList(predicates, th);
             }
@@ -141,17 +229,18 @@ final class LazyProjectionDescriptor extends OperatorDescriptor<BatchLazyProject
         }
     }
 
-    @Override
-    void learn(BatchLazyProjection first) {
-        super.learn(first);
-        observer = null;
-    }
-
     /**
-     * Told of each step of the projection that its build evaluates, once it built the step.
+     * Told of each step of the projection that it evaluates, as the planner lays the steps out.
      */
     @FunctionalInterface
     interface StepObserver {
         void onStep(LogicalPlan step);
+    }
+
+    /**
+     * The columns of a level: their metadata, the column of the level below and of the projection's input that each
+     * passes on, or -1 for a computed column. {@code isReferencing}: a column of the level reads another one.
+     */
+    private record LevelLayout(RecordMetadata metadata, IntList belowIndexes, IntList inputIndexes, boolean isReferencing) {
     }
 }
