@@ -32,7 +32,8 @@ import java.util.jar.Attributes;
 import java.util.jar.Manifest;
 
 public class BuildInformationHolder implements BuildInformation, CharSequence {
-    private static final String UNKNOWN = "unknown";
+    public static final String DEVELOPMENT_VERSION = "[DEVELOPMENT]";
+    public static final String UNKNOWN = "unknown";
     private final String buildKey;
     private final String commitHash;
     private final String jdkVersion;
@@ -50,7 +51,7 @@ public class BuildInformationHolder implements BuildInformation, CharSequence {
         String jdkVersion;
         try {
             final Attributes manifestAttributes = getManifestAttributes(clazz);
-            swVersion = getAttr(manifestAttributes, "Implementation-Version", "[DEVELOPMENT]");
+            swVersion = getAttr(manifestAttributes, "Implementation-Version", DEVELOPMENT_VERSION);
             swName = getAttr(manifestAttributes, "Implementation-Title", UNKNOWN);
             commitHash = getAttr(manifestAttributes, "Build-Commit-Hash", UNKNOWN);
             jdkVersion = getAttr(manifestAttributes, "Build-Jdk", UNKNOWN);

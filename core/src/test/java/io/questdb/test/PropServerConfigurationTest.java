@@ -29,6 +29,9 @@ import io.questdb.BuildInformationHolder;
 import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.ServerConfigurationException;
+import io.questdb.TelemetryConfiguration;
+import io.questdb.TelemetryConfigurationWrapper;
+import io.questdb.TelemetryEndpoint;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.ColumnType;
@@ -4490,6 +4493,246 @@ public class PropServerConfigurationTest {
             Assert.fail();
         } catch (ServerConfigurationException e) {
             TestUtils.assertContains(e.getMessage(), "must be between 1 and");
+        }
+    }
+
+    @Test
+    public void testTelemetrySendEndpointDefaultsWrapperAndParsing() throws Exception {
+        final Properties props = new Properties();
+        final PropServerConfiguration releaseConfig = newPropServerConfiguration(
+                root,
+                props,
+                null,
+                new BuildInformationHolder("10.3.1", "abc", "25", "QuestDB")
+        );
+        final TelemetryConfiguration releaseTelemetry = releaseConfig.getCairoConfiguration().getTelemetryConfiguration();
+        Assert.assertEquals(TelemetryEndpoint.parse(TelemetryConfiguration.DEFAULT_SEND_ENDPOINT), releaseTelemetry.getSendEndpoint());
+
+        // Wrap a stub with distinct non-default values so deleting any TelemetryConfigurationWrapper
+        // forwarding override falls back to TelemetryConfiguration's interface default and fails.
+        final TelemetryEndpoint customEndpoint = TelemetryEndpoint.parse("https://custom.example.com:8443/custom");
+        final TelemetryConfiguration customStub = new TelemetryConfiguration() {
+            @Override
+            public long getDbSizeEstimateTimeout() {
+                return 1_111L;
+            }
+
+            @Override
+            public boolean getDisableCompletely() {
+                return true;
+            }
+
+            @Override
+            public boolean getEnabled() {
+                return false;
+            }
+
+            @Override
+            public int getQueueCapacity() {
+                return 222;
+            }
+
+            @Override
+            public int getSendConnectTimeoutMillis() {
+                return 1_234;
+            }
+
+            @Override
+            public long getSendConsoleWindowMicros() {
+                return 2_345L;
+            }
+
+            @Override
+            public TelemetryEndpoint getSendEndpoint() {
+                return customEndpoint;
+            }
+
+            @Override
+            public long getSendFirstDelayMaxMicros() {
+                return 3_456L;
+            }
+
+            @Override
+            public long getSendFirstDelayMinMicros() {
+                return 4_567L;
+            }
+
+            @Override
+            public long getSendHeartbeatIntervalMicros() {
+                return 5_678L;
+            }
+
+            @Override
+            public long getSendInitialBackoffMicros() {
+                return 6_789L;
+            }
+
+            @Override
+            public long getSendIntervalJitterMicros() {
+                return 7_890L;
+            }
+
+            @Override
+            public long getSendIntervalMicros() {
+                return 8_901L;
+            }
+
+            @Override
+            public long getSendMaxBackoffMicros() {
+                return 9_012L;
+            }
+
+            @Override
+            public int getSendMaxRequestBodyBytes() {
+                return 10_123;
+            }
+
+            @Override
+            public int getSendMaxResponseBodyBytes() {
+                return 11_234;
+            }
+
+            @Override
+            public long getSendQueryTimeoutMillis() {
+                return 12_345L;
+            }
+
+            @Override
+            public int getSendRequestTimeoutMillis() {
+                return 13_456;
+            }
+
+            @Override
+            public int getSendStopCheckIntervalMillis() {
+                return 14_567;
+            }
+
+            @Override
+            public int getSendTlsTimeoutMillis() {
+                return 15_678;
+            }
+
+            @Override
+            public long getThrottleIntervalMicros() {
+                return 16_789L;
+            }
+
+            @Override
+            public int getTtlWeeks() {
+                return 17;
+            }
+
+            @Override
+            public boolean hideTables() {
+                return true;
+            }
+        };
+        final TelemetryConfigurationWrapper wrapper = new TelemetryConfigurationWrapper(customStub);
+        Assert.assertNotEquals(releaseTelemetry.getSendEndpoint(), wrapper.getSendEndpoint());
+        Assert.assertEquals(customEndpoint, wrapper.getSendEndpoint());
+        Assert.assertNotEquals(releaseTelemetry.getSendConnectTimeoutMillis(), wrapper.getSendConnectTimeoutMillis());
+        Assert.assertEquals(1_234, wrapper.getSendConnectTimeoutMillis());
+        Assert.assertNotEquals(releaseTelemetry.getSendConsoleWindowMicros(), wrapper.getSendConsoleWindowMicros());
+        Assert.assertEquals(2_345L, wrapper.getSendConsoleWindowMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendFirstDelayMaxMicros(), wrapper.getSendFirstDelayMaxMicros());
+        Assert.assertEquals(3_456L, wrapper.getSendFirstDelayMaxMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendFirstDelayMinMicros(), wrapper.getSendFirstDelayMinMicros());
+        Assert.assertEquals(4_567L, wrapper.getSendFirstDelayMinMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendHeartbeatIntervalMicros(), wrapper.getSendHeartbeatIntervalMicros());
+        Assert.assertEquals(5_678L, wrapper.getSendHeartbeatIntervalMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendInitialBackoffMicros(), wrapper.getSendInitialBackoffMicros());
+        Assert.assertEquals(6_789L, wrapper.getSendInitialBackoffMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendIntervalJitterMicros(), wrapper.getSendIntervalJitterMicros());
+        Assert.assertEquals(7_890L, wrapper.getSendIntervalJitterMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendIntervalMicros(), wrapper.getSendIntervalMicros());
+        Assert.assertEquals(8_901L, wrapper.getSendIntervalMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendMaxBackoffMicros(), wrapper.getSendMaxBackoffMicros());
+        Assert.assertEquals(9_012L, wrapper.getSendMaxBackoffMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendMaxRequestBodyBytes(), wrapper.getSendMaxRequestBodyBytes());
+        Assert.assertEquals(10_123, wrapper.getSendMaxRequestBodyBytes());
+        Assert.assertNotEquals(releaseTelemetry.getSendMaxResponseBodyBytes(), wrapper.getSendMaxResponseBodyBytes());
+        Assert.assertEquals(11_234, wrapper.getSendMaxResponseBodyBytes());
+        Assert.assertNotEquals(releaseTelemetry.getSendQueryTimeoutMillis(), wrapper.getSendQueryTimeoutMillis());
+        Assert.assertEquals(12_345L, wrapper.getSendQueryTimeoutMillis());
+        Assert.assertNotEquals(releaseTelemetry.getSendRequestTimeoutMillis(), wrapper.getSendRequestTimeoutMillis());
+        Assert.assertEquals(13_456, wrapper.getSendRequestTimeoutMillis());
+        Assert.assertNotEquals(releaseTelemetry.getSendStopCheckIntervalMillis(), wrapper.getSendStopCheckIntervalMillis());
+        Assert.assertEquals(14_567, wrapper.getSendStopCheckIntervalMillis());
+        Assert.assertNotEquals(releaseTelemetry.getSendTlsTimeoutMillis(), wrapper.getSendTlsTimeoutMillis());
+        Assert.assertEquals(15_678, wrapper.getSendTlsTimeoutMillis());
+        Assert.assertEquals(releaseTelemetry.getSendEndpoint(), new TelemetryConfigurationWrapper(releaseTelemetry).getSendEndpoint());
+
+        final Properties emptyOverride = new Properties();
+        emptyOverride.setProperty(PropertyKey.TELEMETRY_SEND_ENDPOINT.getPropertyPath(), "");
+        final PropServerConfiguration disabledByEmpty = newPropServerConfiguration(
+                root,
+                emptyOverride,
+                null,
+                new BuildInformationHolder("10.3.1", "abc", "25", "QuestDB")
+        );
+        Assert.assertNull(disabledByEmpty.getCairoConfiguration().getTelemetryConfiguration().getSendEndpoint());
+
+        for (String version : new String[]{null, "", "   ", "[DEVELOPMENT]", "unknown", "10.3.1-SNAPSHOT"}) {
+            final PropServerConfiguration devConfig = newPropServerConfiguration(
+                    root,
+                    props,
+                    null,
+                    new BuildInformationHolder(version, "abc", "25", "QuestDB")
+            );
+            Assert.assertNull(devConfig.getCairoConfiguration().getTelemetryConfiguration().getSendEndpoint());
+        }
+
+        final TelemetryEndpoint https = TelemetryEndpoint.parse("HTTPS://Fara.QuestDB.io/v1/telemetry///");
+        Assert.assertTrue(https.isHttps());
+        Assert.assertEquals("fara.questdb.io", https.getHost());
+        Assert.assertEquals(443, https.getPort());
+        Assert.assertEquals("/v1/telemetry", https.getBasePath());
+        Assert.assertEquals("https://fara.questdb.io:443/v1/telemetry", https.toString());
+        Assert.assertEquals(https, TelemetryEndpoint.parse("https://fara.questdb.io:443/v1/telemetry"));
+        Assert.assertEquals(https.hashCode(), TelemetryEndpoint.parse("https://fara.questdb.io:443/v1/telemetry").hashCode());
+
+        final TelemetryEndpoint http = TelemetryEndpoint.parse("http://127.0.0.1:8080/");
+        Assert.assertFalse(http.isHttps());
+        Assert.assertEquals("127.0.0.1", http.getHost());
+        Assert.assertEquals(8080, http.getPort());
+        Assert.assertEquals("", http.getBasePath());
+        Assert.assertNotEquals(https, http);
+        Assert.assertNotEquals(https, "not-an-endpoint");
+
+        final String[][] invalid = {
+                {"", "empty URL"},
+                {"http://bad host", "printable ASCII"},
+                {"http://bad\u0080host", "printable ASCII"},
+                {"http://host?a=1", "query, fragment and backslash"},
+                {"http://host#frag", "query, fragment and backslash"},
+                {"http://host\\path", "query, fragment and backslash"},
+                {"ftp://host", "unsupported or missing scheme"},
+                {"http://", "missing host"},
+                {"http://user@host", "userinfo is not supported"},
+                {"http://[::1]:80", "IPv6 addresses are not supported"},
+                {"http://:80", "missing host"},
+                {"http://" + "a".repeat(256), "host is too long"},
+                {"http://host:", "empty port"},
+                {"http://host:0", "invalid port"},
+                {"http://host:080", "invalid port"},
+                {"http://host:abc", "invalid port"},
+                {"http://host:65536", "port out of range"},
+                {"http://.host", "invalid host"},
+                {"http://host.", "invalid host"},
+                {"http://-host", "invalid host"},
+                {"http://host-", "invalid host"},
+                {"http://a..b", "invalid host"},
+                {"http://___", "invalid host"},
+                {"http://bad!host", "invalid host"},
+                {"http://host/a//b", "empty path segment"}
+        };
+        for (String[] c : invalid) {
+            try {
+                TelemetryEndpoint.parse(c[0]);
+                Assert.fail("expected ServerConfigurationException for: " + c[0]);
+            } catch (ServerConfigurationException expected) {
+                TestUtils.assertContains(expected.getMessage(), c[1]);
+            }
         }
     }
 
