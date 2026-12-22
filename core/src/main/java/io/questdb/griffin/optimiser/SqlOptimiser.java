@@ -229,7 +229,6 @@ public final class SqlOptimiser implements Mutable {
         clearPasses();
         context.of(executionContext, isTimestampRequired);
         final BoundExpressionRewriter rewriter = context.getRewriter();
-        rewriter.markInAllColumns(root);
         final PlanVerifier activeVerifier = verifier();
         if (activeVerifier != null) {
             reachStage(activeVerifier, root, PlanStage.BOUND, BINDING);
@@ -239,7 +238,7 @@ public final class SqlOptimiser implements Mutable {
             final int inAllCount = rewriter.getInAllFoldedColumnCount();
             plan = apply(activeVerifier, passes.getQuick(i), plan);
             if (rewriter.getInAllFoldedColumnCount() > inAllCount) {
-                rewriter.markInAllColumns(plan);
+                rewriter.markInAllColumns(plan, inAllCount);
             }
         }
         return plan;

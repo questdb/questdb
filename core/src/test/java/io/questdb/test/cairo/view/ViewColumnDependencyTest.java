@@ -1022,6 +1022,48 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     }
 
     @Test
+    public void testOverridableAllDoesNotLendColumnsEliminatedByUnconditionalFalse() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // A plain FALSE ON residual combined with an IN ALL WHERE filter in JoinOrdering.place must keep
+            // the FALSE constant non-inAllFolded, so an outer multi-table predicate folded by that FALSE does
+            // not lend dead columns (a, c) into the view's dependencies.
+            final String deadJoinSql = """
+                    DECLARE OVERRIDABLE @d := ALL
+                    SELECT k FROM (
+                        SELECT x.k, x.a, y.c
+                        FROM x
+                        JOIN y ON x.k = y.k AND NOT (true OR y.k = 'z')
+                        WHERE y.d IN @d
+                    )
+                    WHERE a + c > 0""";
+            assertReads(false, deadJoinSql, "{x=[k], y=[d, k]}", "SELECT * FROM v", "DECLARE @d := (6,) SELECT * FROM v");
+
+            // A UNION ALL view with an OVERRIDABLE expression must not lend x(b) from the dead join branch.
+            final String unionSql = """
+                    DECLARE OVERRIDABLE @d := ALL, OVERRIDABLE @out := 0L
+                    SELECT a, @out AS val FROM x
+                    UNION ALL
+                    SELECT a, 0L AS val FROM (
+                        SELECT x.a, x.b, y.c
+                        FROM x
+                        JOIN y ON x.k = y.k AND NOT (true OR y.k = 'z')
+                        WHERE y.d IN @d
+                    )
+                    WHERE b + c > 0""";
+            execute("CREATE VIEW v_dead_join AS (" + unionSql + ")");
+            drainWalAndViewQueues();
+            TestUtils.assertEquals("{x=[a, k], y=[d, k]}", dependenciesOf("v_dead_join"));
+            try (SqlExecutionContext reader = denyBaseTableSelectContext()) {
+                assertQuery("DECLARE @out := b SELECT * FROM v_dead_join")
+                        .withContext(reader)
+                        .noLeakCheck()
+                        .failsWith("permission denied [table=x, columns=b]");
+            }
+        });
+    }
+
+    @Test
     public void testOverridableAllFilterLendsItsColumn() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -1104,6 +1146,43 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE (b IN @b) IS NOT FALSE OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE (b IN @b) = false AND k = 'k1'", "{x=[a, b, k, ts]}", readsB);
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE CASE WHEN b IN @b THEN true ELSE false END OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+
+            // Implicit constant conversions, temporal coercions, temporal comparison folds, and non-foldable constant
+            // FunctionExpressions (such as array_build) wrapping IN @b preserve column lending.
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE CAST(b IN @b AS INT) = 1.0m OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE CAST(b IN @b AS INT) = 0x01 OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE year(CASE WHEN b IN @b THEN '2024-01-01' ELSE '2023-01-01' END) = 2024 OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE '2024-01-01T00:00:00.000000Z'::TIMESTAMP = (CASE WHEN b IN @b THEN '2024-01-01' ELSE '2024-01-02' END) OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE ts = (CASE WHEN b IN @b THEN '1970-01-01T00:00:00.000000001Z'::TIMESTAMP_NS ELSE '1970-01-01T01:00:00.000000000Z'::TIMESTAMP_NS END) AND k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE ts = (CASE WHEN b IN @b THEN '1970-01-01T00:00:00.000000001Z'::TIMESTAMP_NS ELSE '1970-01-01T01:00:00.000000000Z'::TIMESTAMP_NS END)", "{x=[a, b, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE array_build(1, 1, CASE WHEN b IN @b THEN 1.0 ELSE 0.0 END) = array_build(1, 1, 1.0) OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+
+            // Optimiser-time BoundExpressionRewriter folds over computed derived-table projections and LATERAL outer columns.
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @k := ALL SELECT d FROM (SELECT d, k, cp FROM (SELECT d, k, c + 1 AS cp FROM y) WHERE cp > 1) WHERE k NOT IN @k",
+                    "{y=[c, d, k]}",
+                    readsK
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT o.ts, o.a, l.c FROM x o CROSS JOIN LATERAL (SELECT c FROM (SELECT c, d FROM y WHERE o.b > 1) WHERE d NOT IN @d) l",
+                    "{x=[a, b, ts], y=[c, d]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT o.ts, o.a, l.c FROM (SELECT ts, a, b + 1 AS bp FROM x) o CROSS JOIN LATERAL (SELECT c FROM (SELECT c, d FROM y WHERE o.bp > 1) WHERE d NOT IN @d) l",
+                    "{x=[a, b, ts], y=[c, d]}",
+                    readsD
+            );
+            // Multi-use CTE clones its ScanPlan along with its IN ALL-folded column indexes.
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL WITH c AS (SELECT a FROM x WHERE b NOT IN @b AND k = 'k1') SELECT c1.a, c2.a AS a2 FROM c c1 JOIN c c2 ON c1.a = c2.a",
+                    "{x=[a, b, k]}",
+                    readsB
+            );
         });
     }
 

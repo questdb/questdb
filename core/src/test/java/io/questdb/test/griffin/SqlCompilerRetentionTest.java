@@ -1036,6 +1036,51 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWideInAllFoldedRewriterReturnsRoom() throws Exception {
+        assertMemoryLeak(() -> {
+            final int colCount = OutputSchema.MAX_RETAINED_CAPACITY + 88;
+            final StringSink create = new StringSink();
+            create.put("CREATE TABLE in_all_wide (");
+            for (int i = 0; i < colCount; i++) {
+                if (i > 0) {
+                    create.put(", ");
+                }
+                create.put('c').put(i).put(" INT");
+            }
+            create.put(')');
+            execute(create);
+
+            final StringSink viewSql = new StringSink();
+            viewSql.put("CREATE VIEW v_in_all_wide AS (DECLARE OVERRIDABLE @a := ALL SELECT c0 FROM (SELECT * FROM in_all_wide WHERE ");
+            for (int i = 1; i < colCount; i++) {
+                if (i > 1) {
+                    viewSql.put(" + ");
+                }
+                viewSql.put('c').put(i);
+            }
+            viewSql.put(" > 0) WHERE c0 NOT IN @a)");
+
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()
+            ) {
+                final int floor = compiler.getRewriterInAllFoldedColumnIdsCapacity();
+                compiler.execute(op, sqlExecutionContext);
+                final int peak = compiler.getRewriterInAllFoldedColumnIdsCapacity();
+                Assert.assertTrue("expected peak > MAX_RETAINED_CAPACITY, got " + peak, peak > OutputSchema.MAX_RETAINED_CAPACITY);
+                for (int i = 0; i < RetainedCapacity.WINDOW_USES - 1; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                Assert.assertEquals(peak, compiler.getRewriterInAllFoldedColumnIdsCapacity());
+                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                Assert.assertEquals(floor, compiler.getRewriterInAllFoldedColumnIdsCapacity());
+            }
+        });
+    }
+
+    @Test
     public void testWideNullRejectingFilterReturnsRoom() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE nr_a (x LONG)");

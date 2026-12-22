@@ -197,11 +197,14 @@ public final class SqlBinder implements Mutable {
         this.parserCallback = parserCallback;
         ctx.scope().hintAliasRoot = model;
         final int outerModelDepth = modelDepth;
+        final int inAllCount = ctx.expressionRewriter.getInAllFoldedColumnCount();
         modelDepth = 0;
         try {
             final LogicalPlan plan = model.isUpdate() ? updateBinder.bind(model, executionContext) : bindQuery(model, executionContext);
             referencedColumns.mark(plan, ctx.functionBinder);
-            ctx.expressionRewriter.markInAllColumns(plan);
+            if (ctx.expressionRewriter.getInAllFoldedColumnCount() > inAllCount) {
+                ctx.expressionRewriter.markInAllColumns(plan, inAllCount);
+            }
             return plan;
         } finally {
             modelDepth = outerModelDepth;

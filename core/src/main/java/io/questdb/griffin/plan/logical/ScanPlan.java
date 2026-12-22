@@ -28,6 +28,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.cairo.view.ViewRead;
+import io.questdb.std.BitSet;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
@@ -58,6 +59,7 @@ public final class ScanPlan extends LeafPlan {
     private final IntList authorizedOrigins = new IntList();
     private final ObjList<BoundExpression> excludedKeys = new ObjList<>();
     private final IntList inAllColumnIndexes = new IntList();
+    private final BitSet inAllColumnSet = new BitSet();
     private final IntList indexedColumnIds = new IntList();
     private final ObjList<BoundExpression> indexKeys = new ObjList<>();
     private final LongList joinIntervals = new LongList();
@@ -110,6 +112,19 @@ public final class ScanPlan extends LeafPlan {
     private ViewRead viewRead;
     private FunctionExpression within;
 
+    /**
+     * Copies {@code sourceIndexes} into this scan's {@code IN ALL}-folded columns while keeping its deduplication
+     * bitset synchronized.
+     */
+    public void addInAllColumnIndexes(IntList sourceIndexes) {
+        for (int i = 0, n = sourceIndexes.size(); i < n; i++) {
+            final int sourceIndex = sourceIndexes.getQuick(i);
+            if (!inAllColumnSet.getAndSet(sourceIndex)) {
+                inAllColumnIndexes.add(sourceIndex);
+            }
+        }
+    }
+
     @Override
     public void clear() {
         super.clear();
@@ -117,6 +132,7 @@ public final class ScanPlan extends LeafPlan {
         authorizedColumns.clear();
         authorizedOrigins.clear();
         inAllColumnIndexes.clear();
+        inAllColumnSet.clear();
         indexedColumnIds.clear();
         referencedColumnIndexes.clear();
         referencedColumnNames.clear();
@@ -724,7 +740,7 @@ public final class ScanPlan extends LeafPlan {
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             if (inAllIds.contains(output.getColumnId(i))) {
                 final int sourceIndex = sourceColumnIndexes.getQuick(i);
-                if (inAllColumnIndexes.indexOf(sourceIndex, 0, inAllColumnIndexes.size()) < 0) {
+                if (!inAllColumnSet.getAndSet(sourceIndex)) {
                     inAllColumnIndexes.add(sourceIndex);
                 }
             }

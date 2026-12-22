@@ -380,7 +380,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
 
     private ScanPlan cloneScan(ScanPlan scan) {
         final ScanPlan clone = planNodes.scans.next().of(scan.getTableToken(), scan.getMetadataVersion(), scan.getPosition(), scan.isUpdate());
-        clone.getInAllColumnIndexes().addAll(scan.getInAllColumnIndexes());
+        clone.addInAllColumnIndexes(scan.getInAllColumnIndexes());
         clone.getIndexedColumnIds().addAll(scan.getIndexedColumnIds());
         clone.getReferencedColumnIndexes().addAll(scan.getReferencedColumnIndexes());
         clone.getReferencedColumnNames().addAll(scan.getReferencedColumnNames());

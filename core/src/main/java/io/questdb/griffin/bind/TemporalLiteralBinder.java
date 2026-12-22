@@ -539,6 +539,9 @@ final class TemporalLiteralBinder implements Mutable {
         final ConstantExpression replacement = type == ColumnType.DATE
                 ? ctx.planNodes.constants.next().ofDate(value, position)
                 : ctx.planNodes.constants.next().ofTimestamp(value, type, position);
+        if (ctx.isViewDefinitionCompile && ctx.valueSubqueryDepth == 0 && binder.hasInAllFolded(argument)) {
+            replacement.markInAllFolded();
+        }
         final CharSequence text = literalText(argument);
         if (text != null && argumentInstants.getQuick(index).isLiteralOf(value, type)) {
             FunctionBinder.markSource(replacement, argument);

@@ -1930,6 +1930,9 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     private static ConstantExpression copyConstantSource(ConstantExpression target, ConstantExpression original) {
+        if (original.isInAllFolded()) {
+            target.markInAllFolded();
+        }
         target.withAdministrativeFact(original.getAdministrativeFact());
         return original.isLiteral() ? target.markLiteral(original.getSource()) : target.withSource(original.getSource());
     }

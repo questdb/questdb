@@ -480,6 +480,31 @@ public class InAllTest extends AbstractCairoTest {
                     "SELECT * FROM t JOIN b ON t.s = b.s WHERE t.x > 1 AND b.y IN ALL AND t.s IN ALL"
             );
             assertFoldsTo("SELECT * FROM t LEFT JOIN b ON t.s = b.s", "SELECT * FROM t LEFT JOIN b ON t.s = b.s WHERE b.y IN ALL");
+            // Unkeyed outer joins reduced to INNER by FilterPushdown drop their IN ALL ON residual identically to ON true.
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON true) WHERE y > 10",
+                    "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON b.y IN ALL) WHERE y > 10"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON true) WHERE y > 10",
+                    "DECLARE @v := ALL SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON b.y IN @v) WHERE y > 10"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON true) WHERE y > 10",
+                    "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON true AND b.y IN ALL) WHERE y > 10"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t RIGHT JOIN b ON true) WHERE x > 1",
+                    "SELECT * FROM (SELECT t.x, b.y FROM t RIGHT JOIN b ON t.x IN ALL) WHERE x > 1"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t FULL JOIN b ON true) WHERE x > 1 AND y > 10",
+                    "SELECT * FROM (SELECT t.x, b.y FROM t FULL JOIN b ON b.y IN ALL) WHERE x > 1 AND y > 10"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON true WHERE substring(t.s, 1, t.x) = 'a') WHERE y > 10",
+                    "SELECT * FROM (SELECT t.x, b.y FROM t LEFT JOIN b ON b.y IN ALL WHERE substring(t.s, 1, t.x) = 'a') WHERE y > 10"
+            );
         });
     }
 

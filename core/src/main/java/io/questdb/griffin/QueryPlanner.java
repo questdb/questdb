@@ -85,6 +85,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private final CairoConfiguration configuration;
     private final OutputSchema emptySchema = new OutputSchema();
     private final BoundExpressionRewriter expressionRewriter;
+    private final Mutable expressionRewriterReset;
     private final OutputSchema expressionScope = new OutputSchema();
     private final FunctionInstantiator functionInstantiator;
     private final Mutable functionInstantiatorReset;
@@ -152,6 +153,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             this.planNodePools = new PlanNodePools(configuration);
             this.updateTarget = new UpdateTarget(temporaries.names);
             this.expressionRewriter = newExpressionRewriter(functionParser);
+            this.expressionRewriterReset = expressionRewriter::reset;
             this.functionInstantiator = newFunctionInstantiator(functionParser);
             this.functionInstantiatorReset = functionInstantiator::reset;
             this.functionSources = new TableFunctionSources(functionResolver, functionInstantiator, planNodePools);
@@ -540,6 +542,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     @TestOnly
+    int getRewriterInAllFoldedColumnIdsCapacity() {
+        return expressionRewriter.getInAllFoldedColumnIdsCapacity();
+    }
+
+    @TestOnly
     int getSelectOverrideCapacity() {
         return binder.getSelectOverrideCapacity();
     }
@@ -810,7 +817,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             functionInstantiator.reset();
         } finally {
             binder.resetExpressions();
-            expressionRewriter.clear();
+            expressionRewriter.reset();
         }
     }
 
@@ -834,7 +841,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }
-        failure = Misc.clearBestEffort(failure, expressionRewriter);
+        failure = Misc.clearBestEffort(failure, expressionRewriterReset);
         try {
             planNodePools.resetExpressions();
         } catch (Throwable th) {

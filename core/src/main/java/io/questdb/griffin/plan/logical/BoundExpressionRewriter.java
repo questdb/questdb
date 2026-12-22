@@ -44,6 +44,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.RetainedRoom;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Rewrites bound expression trees into new descriptions over already-selected overloads: column remapping and
@@ -117,6 +118,7 @@ public final class BoundExpressionRewriter implements Mutable {
     private final ObjectPool<TypeExpression> types;
     private final ExpressionVisitor foldedSubqueryCollector = this::collectFoldedSubquery;
     private final IntList inAllFoldedColumnIds = new IntList();
+    private final RetainedRoom inAllFoldedColumnIdsRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
     private final ExpressionVisitor inAllFoldedColumnRecorder = expression -> {
         final int columnId = referencedColumnId(expression);
         if (columnId > -1) {
@@ -206,39 +208,36 @@ public final class BoundExpressionRewriter implements Mutable {
 
     @Override
     public void clear() {
+        reset();
         rewriteArguments.clear();
-        columnRemap.of(null);
-        projectionRemap.of(null, false);
-        projectionSubstitution.of(null);
-        remappedCopy.of(null);
-        rewrittenArguments.of(null, null, false);
-        substitution.of(null, null);
-        substitutedColumnId.clear();
-        substitutedValue.clear();
-        inAllFoldedColumnIds.clear();
+        inAllFoldedColumnIdsRoom.clearAndTrim(inAllFoldedColumnIds);
         inAllIdsRoom.clearAndTrim(inAllIds);
-        foldedSubqueryTarget = null;
-        guardedFilterProbe.clear();
-        isReplacementPlaced = false;
     }
 
     public int getInAllFoldedColumnCount() {
         return inAllFoldedColumnIds.size();
     }
 
+    @TestOnly
+    public int getInAllFoldedColumnIdsCapacity() {
+        return inAllFoldedColumnIds.capacity();
+    }
+
     /**
      * Walks {@code plan} top-down to record on each {@link ScanPlan} the table column indexes dropped by folding
-     * {@code IN ALL} conjunctions through this rewriter during a view definition compile.
+     * {@code IN ALL} conjunctions recorded from {@code fromIndex} onward during a view definition compile, and drains
+     * those recorded column ids back to {@code fromIndex}.
      */
-    public void markInAllColumns(LogicalPlan plan) {
+    public void markInAllColumns(LogicalPlan plan, int fromIndex) {
         final int count = inAllFoldedColumnIds.size();
-        if (count == 0) {
+        if (count <= fromIndex) {
             return;
         }
         inAllIds.clear();
-        for (int i = 0; i < count; i++) {
+        for (int i = fromIndex; i < count; i++) {
             inAllIds.add(inAllFoldedColumnIds.getQuick(i));
         }
+        inAllFoldedColumnIds.setPos(fromIndex);
         plan.walkTopDown(inAllReads);
     }
 
@@ -316,10 +315,11 @@ public final class BoundExpressionRewriter implements Mutable {
                 return result;
             }
             if (constant.getAdministrativeFact() == null) {
-                final boolean propagateInAll = constant.isInAllFolded()
+                final boolean isPropagateInAll = constant.isInAllFolded()
                         && filter instanceof ConstantExpression filterConst
+                        && filterConst.getLongValue() != 0
                         && !filterConst.isInAllFolded();
-                if (!constant.hasFoldedSubqueries() && !propagateInAll) {
+                if (!constant.hasFoldedSubqueries() && !isPropagateInAll) {
                     return filter;
                 }
                 if (filter == null) {
@@ -329,7 +329,7 @@ public final class BoundExpressionRewriter implements Mutable {
                 if (constant.hasFoldedSubqueries()) {
                     result.copyFoldedSubqueriesFrom(constant);
                 }
-                if (propagateInAll) {
+                if (isPropagateInAll) {
                     ((ConstantExpression) result).markInAllFolded();
                 }
                 return result;
@@ -534,6 +534,26 @@ public final class BoundExpressionRewriter implements Mutable {
             return original;
         }
         return conjunction(original.getOverload(), left, right, original.getPosition());
+    }
+
+    /**
+     * Resets transient rewrite state between expressions of a statement without advancing retention windows.
+     */
+    public void reset() {
+        rewriteArguments.rewind(0);
+        columnRemap.of(null);
+        projectionRemap.of(null, false);
+        projectionSubstitution.of(null);
+        remappedCopy.of(null);
+        rewrittenArguments.of(null, null, false);
+        substitution.of(null, null);
+        substitutedColumnId.clear();
+        substitutedValue.clear();
+        inAllFoldedColumnIds.clear();
+        inAllIds.clear();
+        foldedSubqueryTarget = null;
+        guardedFilterProbe.clear();
+        isReplacementPlaced = false;
     }
 
     /**
@@ -997,17 +1017,17 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     private BoundExpression trueConjunction(ConstantExpression constant, BoundExpression other) {
-        final boolean propagateInAll = constant.isInAllFolded()
+        final boolean isPropagateInAll = constant.isInAllFolded()
                 && other instanceof ConstantExpression otherConst
                 && !otherConst.isInAllFolded();
-        if (!constant.hasFoldedSubqueries() && !propagateInAll) {
+        if (!constant.hasFoldedSubqueries() && !isPropagateInAll) {
             return other;
         }
         final BoundExpression result = copy(other);
         if (constant.hasFoldedSubqueries()) {
             result.copyFoldedSubqueriesFrom(constant);
         }
-        if (propagateInAll) {
+        if (isPropagateInAll) {
             ((ConstantExpression) result).markInAllFolded();
         }
         return result;

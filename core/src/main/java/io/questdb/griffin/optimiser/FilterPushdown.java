@@ -1126,7 +1126,15 @@ final class FilterPushdown implements OptimiserPass {
         final BoundExpression onResidual = step.getOnResidual();
         if (!step.getJoinType().isOuter() && onResidual != null) {
             final BoundExpressionRewriter rewriter = context.getRewriter();
-            step.setPostJoinFilter(rewriter.combineConjunction(rewriter.retainConjuncts(onResidual, INFALLIBLE_CONJUNCTS), step.getPostJoinFilter(), step.getPosition()));
+            final BoundExpression infallible = rewriter.retainConjuncts(onResidual, INFALLIBLE_CONJUNCTS);
+            final BoundExpression effectiveInfallible = step.getPostJoinFilter() == null
+                    && infallible instanceof ConstantExpression constant
+                    && constant.isInAllFolded()
+                    && constant.getLongValue() != 0
+                    && constant.getAdministrativeFact() == null
+                    && !constant.hasFoldedSubqueries()
+                    ? null : infallible;
+            step.setPostJoinFilter(rewriter.combineConjunction(effectiveInfallible, step.getPostJoinFilter(), step.getPosition()));
             step.setOnResidual(rewriter.retainConjuncts(onResidual, FALLIBLE_CONJUNCTS));
         }
     }
