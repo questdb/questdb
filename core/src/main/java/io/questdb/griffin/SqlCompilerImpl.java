@@ -1535,11 +1535,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     // returns number of copied rows
-    // Accepted, a smaller capacity would suspend the table when the WAL applies it. There is no upper check: ALTER
-    // has always stored capacities above CREATE TABLE's maximum.
+    // Accepted, a smaller capacity would suspend the table when the WAL applies it. A WAL written by an older version
+    // can hold such a statement, so its replay skips it. There is no upper check: ALTER has always stored capacities
+    // above CREATE TABLE's maximum.
     private static void checkMinIndexCapacity(int position, int capacity) throws SqlException {
         if (capacity < TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE) {
-            throw SqlException.$(position, "min index block capacity is ").put(TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE);
+            throw SqlException.walRecoverable(position).put("min index block capacity is ").put(TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE);
         }
     }
 
@@ -2314,7 +2315,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 } catch (NumericException e) {
                     throw SqlException.$(lexer.lastTokenPosition(), "numeric capacity expected");
                 }
-                checkMinIndexCapacity(lexer.lastTokenPosition(), indexValueBlockCapacity);
+                if (indexed && addColumn != null) {
+                    // Without an index, or for a column that exists already, the capacity is not used.
+                    checkMinIndexCapacity(lexer.lastTokenPosition(), indexValueBlockCapacity);
+                }
                 SqlUtil.fetchNext(lexer);
             } else {
                 indexValueBlockCapacity = configuration.getIndexValueBlockSize();

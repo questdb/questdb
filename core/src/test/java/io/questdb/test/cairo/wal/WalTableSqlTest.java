@@ -406,6 +406,27 @@ public class WalTableSqlTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAlterIgnoresUnusedIndexCapacity() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (s SYMBOL, v VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // No index is created, so the capacity below the minimum has no effect.
+            execute("ALTER TABLE t ADD COLUMN c SYMBOL CACHE CAPACITY 1");
+            execute("ALTER TABLE t ADD COLUMN IF NOT EXISTS s SYMBOL INDEX CAPACITY 1");
+            execute("ALTER TABLE t ALTER COLUMN v TYPE SYMBOL CACHE CAPACITY 1");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("t")));
+            assertQuery("SELECT \"column\", type, indexed FROM table_columns('t') ORDER BY \"column\"")
+                    .returns("""
+                            column\ttype\tindexed
+                            c\tSYMBOL\tfalse
+                            s\tSYMBOL\tfalse
+                            ts\tTIMESTAMP\tfalse
+                            v\tSYMBOL\tfalse
+                            """);
+        });
+    }
+
+    @Test
     public void testAlterRefusesIndexCapacityBelowMinimum() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -2112,6 +2133,33 @@ public class WalTableSqlTest extends AbstractCairoTest {
                             1\tabc\t2022-02-25T00:00:00.000000Z
                             1\tabc\t2022-02-25T00:00:00.000000Z
                             """);
+        });
+    }
+
+    @Test
+    public void testReplaySkipsIndexCapacityBelowMinimum() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (a SYMBOL INDEX, b SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("t");
+            // Older versions accepted this statement, so their WAL can still hold it after an upgrade.
+            for (String column : new String[]{"a", "b"}) {
+                try (
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        AlterOperation alter = compiler.compile("ALTER TABLE t ALTER COLUMN b ADD INDEX CAPACITY 2", sqlExecutionContext).getAlterOperation();
+                        WalWriter writer = engine.getWalWriter(token)
+                ) {
+                    alter.withSqlStatement("ALTER TABLE t ALTER COLUMN " + column + " ADD INDEX CAPACITY 1");
+                    alter.withContext(sqlExecutionContext);
+                    writer.apply(alter, true);
+                }
+            }
+            execute("INSERT INTO t VALUES ('x', 'y', '2024-01-01')");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            assertQuery("t").timestamp("ts").expectSize().returns("""
+                    a\tb\tts
+                    x\ty\t2024-01-01T00:00:00.000000Z
+                    """);
         });
     }
 
