@@ -32,6 +32,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 import java.util.concurrent.locks.Lock;
+import java.util.function.LongSupplier;
 
 public interface TableWriterAPI extends Closeable {
 
@@ -164,6 +165,14 @@ public interface TableWriterAPI extends Closeable {
     }
 
     /**
+     * Returns whether one more row may take the uncommitted rows over the writer's byte limit, which they share with
+     * {@code otherBytes} that other writers of the table hold. A commit past the limit fails and loses the rows.
+     */
+    default boolean isUncommittedBytesLimitNear(long otherBytes) {
+        return false;
+    }
+
+    /**
      * Attempts to commit ingress data while excluding a role change without blocking on
      * exclusive table writer contention. Returns {@code true} if committed, or {@code false}
      * if the writer is currently contended and buffered rows were kept intact for retry.
@@ -225,6 +234,13 @@ public interface TableWriterAPI extends Closeable {
     @NotNull
     TableToken getTableToken();
 
+    /**
+     * Returns the native bytes that the uncommitted rows hold, or 0 for a writer without a byte limit.
+     */
+    default long getUncommittedBytes() {
+        return 0;
+    }
+
     long getUncommittedRowCount();
 
     /**
@@ -266,6 +282,14 @@ public interface TableWriterAPI extends Closeable {
      * The default preserves existing writers' behavior. Equal timestamps are valid.
      */
     default void setBatchOrdered(boolean isOrdered) {
+    }
+
+    /**
+     * Makes every later wait for a busy table end at the {@link System#nanoTime()} that {@code deadlineNanos} returns
+     * when the wait starts, or at the writer's own timeout if that is sooner. Null leaves only the writer's timeout.
+     * It holds until the writer returns to its pool. Writers that never wait ignore it.
+     */
+    default void setWaitDeadline(@Nullable LongSupplier deadlineNanos) {
     }
 
     /**

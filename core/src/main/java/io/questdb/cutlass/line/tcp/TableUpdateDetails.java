@@ -90,7 +90,7 @@ public class TableUpdateDetails implements Closeable {
     private final long writerTickRowsCountMod;
     protected TableWriterAPI writerAPI;
     private boolean assignedToJob = false;
-    private long deferredCloseDeadlineMillis;
+    private long deferredBytes;
     // Number of rows processed since the last reshuffle, this is an estimate because it is incremented by
     // multiple threads without synchronisation
     private long eventsProcessedSinceReshuffle = 0;
@@ -301,7 +301,10 @@ public class TableUpdateDetails implements Closeable {
         } catch (EntryUnavailableException retryable) {
             return false;
         } catch (CairoException ex) {
-            if (!ex.isTableDropped() && !ex.isReadOnlyAccessRefusal()) {
+            if (ex.isTableDropped() && tableToken.isDelta()) {
+                final long droppedRows = writerAPI.getUncommittedRowCount();
+                LOG.info().$("dropping uncommitted ILP/TCP rows, the table was dropped [table=").$(tableToken).$(", uncommittedRows=").$(droppedRows).I$();
+            } else if (!ex.isTableDropped() && !ex.isReadOnlyAccessRefusal()) {
                 putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), ex).I$();
             }
             writerAPI = Misc.free(writerAPI);
@@ -350,8 +353,11 @@ public class TableUpdateDetails implements Closeable {
         return lastMeasurementMillis;
     }
 
-    long getDeferredCloseDeadlineMillis() {
-        return deferredCloseDeadlineMillis;
+    /**
+     * The bytes that this entry's rows held when its close was deferred.
+     */
+    long getDeferredBytes() {
+        return deferredBytes;
     }
 
     long getNextDeferredCommitMillis() {
@@ -362,8 +368,16 @@ public class TableUpdateDetails implements Closeable {
         return ownSecurityContext;
     }
 
-    void setDeferredCloseDeadlineMillis(long deferredCloseDeadlineMillis) {
-        this.deferredCloseDeadlineMillis = deferredCloseDeadlineMillis;
+    /**
+     * Whether closing this entry has to commit rows. A refused line marks the entry in error, but leaves the rows
+     * before it valid in a Delta writer.
+     */
+    boolean hasRowsToCommitOnClose() {
+        return writerAPI != null && (!writerInError || tableToken.isDelta()) && writerAPI.hasPendingDataToCommit();
+    }
+
+    void setDeferredBytes(long deferredBytes) {
+        this.deferredBytes = deferredBytes;
     }
 
     void setLastMeasurementMillis(long lastMeasurementMillis) {
