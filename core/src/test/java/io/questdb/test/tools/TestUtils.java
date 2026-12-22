@@ -70,7 +70,9 @@ import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.CheckWalTransactionsJob;
 import io.questdb.cairo.wal.WalPurgeJob;
+import io.questdb.cutlass.http.client.Fragment;
 import io.questdb.cutlass.http.client.HttpClient;
+import io.questdb.cutlass.http.client.Response;
 import io.questdb.cutlass.text.CopyImportRequestJob;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.PlanSink;
@@ -1849,6 +1851,13 @@ public final class TestUtils {
         }
     }
 
+    public static void drainHttpResponse(Response response, DirectUtf8Sink sink) {
+        Fragment fragment;
+        while ((fragment = response.recv(2_000)) != null) {
+            sink.putNonAscii(fragment.lo(), fragment.hi());
+        }
+    }
+
     public static void drainPurgeJob(CairoEngine engine) {
         drainPurgeJob(engine, engine.getConfiguration().getFilesFacade());
     }
@@ -2015,6 +2024,15 @@ public final class TestUtils {
                 locks
         );
         return locks;
+    }
+
+    public static @Nullable Thread findThread(String name) {
+        for (Thread t : Thread.getAllStackTraces().keySet()) {
+            if (name.equals(t.getName()) && t.isAlive()) {
+                return t;
+            }
+        }
+        return null;
     }
 
     @NotNull
