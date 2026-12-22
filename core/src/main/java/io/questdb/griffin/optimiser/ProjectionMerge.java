@@ -93,25 +93,8 @@ final class ProjectionMerge implements OptimiserPass {
         return "projection merge";
     }
 
-    /**
-     * A column projection that only selects columns, keeping their values.
-     */
     private static ProjectPlan absorbableProject(LogicalPlan input) {
-        if (!(input instanceof ProjectPlan inner) || !LogicalPlans.isColumnProjection(inner) || inner.hasTimestampDeclaration()) {
-            return null;
-        }
-        final OutputSchema innerInput = inner.getChild().getOutput();
-        if (innerInput.hasColumnQualifiers()) {
-            return null;
-        }
-        for (int i = 0, n = inner.getExpressions().size(); i < n; i++) {
-            final ColumnExpression column = (ColumnExpression) inner.getExpressions().getQuick(i);
-            final int index = innerInput.getColumnIndexById(column.getColumnId());
-            if (column.isCast() || index < 0) {
-                return null;
-            }
-        }
-        return inner;
+        return input instanceof ProjectPlan inner && LogicalPlans.isPassThroughProjection(inner) ? inner : null;
     }
 
     /**

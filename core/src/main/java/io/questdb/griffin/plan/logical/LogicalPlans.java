@@ -914,6 +914,27 @@ public final class LogicalPlans {
     }
 
     /**
+     * True when the projection only passes columns of its input on, uncast, and declares no timestamp: a consumer that
+     * names its own output can read the input in the projection's place.
+     */
+    public static boolean isPassThroughProjection(ProjectPlan project) {
+        if (!isColumnProjection(project) || project.hasTimestampDeclaration()) {
+            return false;
+        }
+        final OutputSchema input = project.getChild().getOutput();
+        if (input.hasColumnQualifiers()) {
+            return false;
+        }
+        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
+            final ColumnExpression column = (ColumnExpression) project.getExpressions().getQuick(i);
+            if (column.isCast() || input.getColumnIndexById(column.getColumnId()) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * True when every expression of the projection is a plain, uncast column reference.
      */
     public static boolean isPlainColumnProjection(ProjectPlan project) {
@@ -1364,6 +1385,19 @@ public final class LogicalPlans {
     public static ColumnExpression passedColumn(ProjectPlan project, int columnId) {
         final int index = project.getOutput().getColumnIndexById(columnId);
         return index >= 0 && project.getExpressions().getQuick(index) instanceof ColumnExpression column ? column : null;
+    }
+
+    /**
+     * The table read the plan only filters and selects columns of, which an aggregate over the plan reads in the plan's
+     * place: the scan under filters and {@link #isPassThroughProjection pass-through projections} that select no
+     * column twice. Null for any other plan.
+     */
+    public static @Nullable ScanPlan passThroughScan(LogicalPlan plan, IntHashSet columnIds) {
+        while (plan instanceof FilterPlan
+                || plan instanceof ProjectPlan project && isPassThroughProjection(project) && !hasRepeatedColumn(project, columnIds)) {
+            plan = plan.inputAt(0);
+        }
+        return plan instanceof ScanPlan scan ? scan : null;
     }
 
     public static int projectedColumnIndex(ProjectPlan project, int columnId) {

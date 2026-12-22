@@ -2093,7 +2093,7 @@ public class SampleByFillPrevTest extends AbstractCairoTest {
                     string_distinct_agg(vc, ',') vd, count() c FROM""";
             final String sampleBy = " SAMPLE BY 1h FILL(PREV, PREV, PREV, PREV, 0)";
             final String groupBy = select + " t WHERE sym = 'a'" + sampleBy;
-            final String cursor = select + " (SELECT * FROM t WHERE sym = 'a')" + sampleBy;
+            final String cursor = select + " (SELECT * FROM t WHERE sym = 'a' ORDER BY ts)" + sampleBy;
             final String expected = """
                     ts\tsa\tva\tsd\tvd\tc
                     2024-01-01T02:00:00.000000Z\ta1\ta1\ta1\ta1\t1

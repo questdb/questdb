@@ -59,11 +59,13 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
+import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.Chars;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.Numbers;
@@ -86,6 +88,7 @@ final class SampleByBinder {
     private final BindContext ctx;
     private final Long256Impl fillLong256 = new Long256Impl();
     private final Uuid fillUuid = new Uuid();
+    private final IntHashSet tmpColumnIds = new IntHashSet();
     private final WindowBinder windowBinder;
 
     SampleByBinder(
@@ -119,9 +122,12 @@ final class SampleByBinder {
         return source.getNestedModel() != null ? source.getNestedModel().getModelPosition() : source.getModelPosition();
     }
 
-    private static boolean isPlainTableRead(QueryModel source, LogicalPlan input) {
-        return source.getTableNameExpr() != null
-                && LogicalPlans.expiringScan(input instanceof JoinPlan join ? join.getInputs().getQuick(0).getInput() : input) == null;
+    private static boolean isPlainTableRead(QueryModel source, LogicalPlan input, IntHashSet tmpColumnIds) {
+        if (source.getTableNameExpr() == null) {
+            final ScanPlan scan = LogicalPlans.passThroughScan(input, tmpColumnIds);
+            return scan != null && !scan.isExpiringRead();
+        }
+        return LogicalPlans.expiringScan(input instanceof JoinPlan join ? join.getInputs().getQuick(0).getInput() : input) == null;
     }
 
     private static boolean hasLinearFill(QueryModel source) {
@@ -230,14 +236,14 @@ final class SampleByBinder {
      * optimiser picks the operator, see {@link GroupingPlan#isSampleByCursorRequired()}.
      */
     private static void setSampleByFacts(
-            QueryModel source, LogicalPlan sourcePlan, GroupingPlan sampleBy, boolean isCursorRequired, int timestampType
+            QueryModel source, LogicalPlan sourcePlan, GroupingPlan sampleBy, boolean isCursorRequired, int timestampType, IntHashSet tmpColumnIds
     ) {
         sampleBy.setSampleByCursorRequired(isCursorRequired);
         sampleBy.setSampleByDesignatedInput(sourcePlan.getOutput().getTimestampColumnId() >= 0);
         sampleBy.setSampleByFill(hasFill(source));
         sampleBy.setSampleByRange(source.getSampleByFrom() != null || source.getSampleByTo() != null);
         sampleBy.setSampleBySteppableStride(TimestampSamplerFactory.isSteppableStride(timestampType, sampleBy.getStride(), sampleBy.getPeriodUnit()));
-        sampleBy.setSampleByTableInput(isPlainTableRead(source, sourcePlan));
+        sampleBy.setSampleByTableInput(isPlainTableRead(source, sourcePlan, tmpColumnIds));
         sampleBy.setSampleByTimestampDeclaration(source.getTimestamp() != null);
     }
 
@@ -1156,7 +1162,7 @@ final class SampleByBinder {
                 sample.setBucket(bindLinearBucket(source, input, executionContext));
             }
         }
-        setSampleByFacts(source, sourcePlan, sampleBy, isCursorRequired, timestampType);
+        setSampleByFacts(source, sourcePlan, sampleBy, isCursorRequired, timestampType, tmpColumnIds);
         return bucket;
     }
 

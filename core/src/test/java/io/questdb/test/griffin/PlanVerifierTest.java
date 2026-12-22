@@ -2676,7 +2676,7 @@ public class PlanVerifierTest extends AbstractCairoTest {
     public void testSampleByCursorContradictsInputFacts() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE sampled (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            final String query = "SELECT ts, sum(x) s FROM (SELECT * FROM sampled) SAMPLE BY 1h FILL(NULL)";
+            final String query = "SELECT ts, sum(x) s FROM (SELECT * FROM sampled ORDER BY ts) SAMPLE BY 1h FILL(NULL)";
             assertAlgorithmContradicts(query, SampleByPlan.class, sample -> {
                 Assert.assertTrue(sample.hasSampleByDesignatedInput());
                 sample.setSampleByDesignatedInput(false);

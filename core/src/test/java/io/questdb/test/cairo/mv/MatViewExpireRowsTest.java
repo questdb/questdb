@@ -3069,10 +3069,12 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                     final String midnight = "T00:00:00.000000" + getTimestampSuffix(timestampType.getTypeName()) + "\t";
                     for (int jitMode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
                         sqlExecutionContext.setJitMode(jitMode);
-                        assertSampleByCursor("val", "ts\tc\n"
+                        final String valRows = "ts\tc\n"
                                 + "2024-01-01" + midnight + "2\n"
                                 + "2024-01-03" + midnight + "1\n"
-                                + "2024-01-04" + midnight + "1\n");
+                                + "2024-01-04" + midnight + "1\n";
+                        assertSampleByCursor("val", valRows);
+                        assertSampleByCursor("(SELECT ts FROM val)", valRows);
                         assertSampleByCursor("tim", "ts\tc\n"
                                 + "2024-01-02" + midnight + "1\n"
                                 + "2024-01-03" + midnight + "1\n"

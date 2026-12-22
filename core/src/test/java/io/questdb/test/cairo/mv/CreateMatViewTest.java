@@ -1854,11 +1854,21 @@ public class CreateMatViewTest extends AbstractCairoTest {
 
             bindVariableService.clear();
             bindVariableService.setStr(0, "Europe/Berlin");
-            final String query = "select ts, avg(v) avg from (select ts, v from " + TABLE1 + " where v > 0) sample by 1h align to calendar time zone $1";
+            final String query = "select ts, avg(v) avg from (select ts, v from " + TABLE1 + " where v > 0 order by ts) sample by 1h align to calendar time zone $1";
             assertQuery("create materialized view test as (" + query + ")")
                     .noLeakCheck()
-                    .fails(141, "SAMPLE BY in a materialized view requires a constant offset and time zone");
+                    .fails(153, "SAMPLE BY in a materialized view requires a constant offset and time zone");
             assertNull(getMatViewDefinition("test"));
+
+            // a sub-query that only filters the table samples as the table does, and fails as the table does, at the stride
+            final String prefix = "create materialized view test as (select ts, avg(v) avg from ";
+            final String sampleBy = " sample by 1h align to calendar time zone $1)";
+            for (String source : new String[]{TABLE1, "(select ts, v from " + TABLE1 + " where v > 0)"}) {
+                assertQuery(prefix + source + sampleBy)
+                        .noLeakCheck()
+                        .fails(prefix.length() + source.length() + sampleBy.indexOf("1h"), "non-deterministic function cannot be used in materialized view: timestamp_floor_utc");
+                assertNull(getMatViewDefinition("test"));
+            }
         });
     }
 
@@ -2027,7 +2037,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "Europe/Berlin");
             assertTimestampFloorRejected(
                     TABLE1,
-                    "select ts, sum(s) s from (select ts, sum(v) s from (select * from " + TABLE1 + " where v > 0) "
+                    "select ts, sum(s) s from (select ts, sum(v) s from (select * from " + TABLE1 + " where v > 0 order by ts) "
                             + "sample by 1h align to calendar time zone $1) sample by 1d",
                     "$1",
                     message
@@ -2043,7 +2053,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "00:30");
             assertTimestampFloorRejected(
                     TABLE1,
-                    "select ts, sum(s) s from (select ts, sum(v) s from (select * from " + TABLE1 + " where v > 0) "
+                    "select ts, sum(s) s from (select ts, sum(v) s from (select * from " + TABLE1 + " where v > 0 order by ts) "
                             + "sample by 1h align to calendar with offset $1) sample by 1d",
                     "$1",
                     "non-deterministic function cannot be used in materialized view: coalesce"

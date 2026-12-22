@@ -40,12 +40,19 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 /**
- * GROUP BY over a view, subquery or CTE that renames the columns of a filtered table runs the plan of the same query
- * written on the table: a parallel GROUP BY that applies the filter in its workers.
+ * GROUP BY and SAMPLE BY over a view, subquery or CTE that only filters a table and selects its columns, renamed or
+ * not, run the plan of the same query written on the table: a parallel GROUP BY that applies the filter in its
+ * workers.
  */
 public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     // 2026-12-09T12:00:00Z
     private static final long NOW_MICROS = 1_796_817_600_000_000L;
+    private static final String XLON_HOURLY = """
+            ts\ts
+            2026-12-08T10:00:00.000000Z\t100
+            2026-12-09T09:00:00.000000Z\t40
+            2026-12-09T10:00:00.000000Z\t100
+            """;
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
@@ -82,6 +89,39 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             client\tv
                             CL0\t210.0
                             CL1\t30.0
+                            """);
+            // a cast to the column's own type binds as a column reference
+            assertQuery("""
+                    SELECT client, sum(px) v
+                    FROM (SELECT client, last_px::DOUBLE AS px FROM trades WHERE venue = 'XLON')
+                    GROUP BY client ORDER BY client""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("GroupBy vectorized: false", "VirtualRecord\n")
+                    .returns("""
+                            client\tv
+                            CL0\t12.5
+                            CL1\t3.0
+                            """);
+        });
+    }
+
+    @Test
+    public void testColumnsOfJoinAggregateWithTheJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            assertQuery("""
+                    SELECT account, sum(volume) v
+                    FROM (SELECT a.client AS account, b.last_qty AS volume FROM trades a JOIN trades b ON (exec_id))
+                    GROUP BY account ORDER BY account""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async Hash Join Group By workers: 1", "keys: [account]", "values: [sum(b.last_qty)]")
+                    .returns("""
+                            account\tv
+                            CL0\t230
+                            CL1\t230
+                            CL2\t50
                             """);
         });
     }
@@ -232,6 +272,15 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
         for (int i = 0; i < 4; i++) {
             expected.append("CL").append(i).append('\t').append(sums[i]).append('\t').append(counts[i]).append('\n');
         }
+        // 1,000 rows a day
+        final StringBuilder expectedDaily = new StringBuilder("event_ts\tvolume\n");
+        for (int day = 0; day < 4; day++) {
+            long sum = 0;
+            for (int x = day * 1_000 + 1; x <= (day + 1) * 1_000; x++) {
+                sum += x % 5 != 0 ? x : 0;
+            }
+            expectedDaily.append("2026-12-0").append(day + 1).append("T00:00:00.000000Z\t").append(sum).append('\n');
+        }
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(4);
             executeWithPool(pool, (engine, compiler, ctx) -> {
@@ -242,7 +291,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                                CASE WHEN x % 5 = 0 THEN 'CHIX' ELSE 'XLON' END::SYMBOL, x
                         FROM long_sequence(4_000)""", ctx);
                 execute(compiler, "ALTER TABLE fills CONVERT PARTITION TO PARQUET WHERE ts < '2026-12-03'", ctx);
-                execute(compiler, "CREATE VIEW fills_xlon AS (SELECT last_qty AS size, client AS account FROM fills WHERE venue = 'XLON')", ctx);
+                execute(compiler, "CREATE VIEW fills_xlon AS (SELECT last_qty AS size, client AS account, ts AS event_ts FROM fills WHERE venue = 'XLON')", ctx);
                 final int[] jitModes = JitUtil.isJitSupported()
                         ? new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}
                         : new int[]{SqlJitMode.JIT_MODE_DISABLED};
@@ -260,6 +309,19 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             )
                             .withPlanNotContaining("SelectedRecord")
                             .returns(expected);
+                    assertQuery("SELECT event_ts, sum(size) volume FROM fills_xlon SAMPLE BY 1d")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("event_ts")
+                            .withEngine(engine)
+                            .withContext(ctx)
+                            .withPlanContaining(
+                                    "Stream Group By workers: 4",
+                                    "values: [sum(last_qty)]",
+                                    "filter: venue='XLON'"
+                            )
+                            .withPlanNotContaining("SelectedRecord")
+                            .returns(expectedDaily);
                 }
             });
         });
@@ -415,6 +477,267 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByDashboardChart() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            createTradesDash();
+            assertQuery("DECLARE @clients := ('CL0',) SELECT ts, count() c, sum(size) s FROM trades_dash SAMPLE BY 5m")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlan("""
+                            Async Stream Group By workers: 1
+                              keys: [ts]
+                              keyFunctions: [timestamp_floor_utc('5m',ts)]
+                              values: [count(*),sum(last_qty)]
+                              filter: client in [CL0]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: trades
+                                      intervals: [("2026-12-09T00:00:00.000000Z","2026-12-09T12:00:00.000000Z")]
+                            """)
+                    .returns("""
+                            ts\tc\ts
+                            2026-12-09T09:00:00.000000Z\t1\t10
+                            2026-12-09T09:05:00.000000Z\t1\t20
+                            2026-12-09T10:00:00.000000Z\t1\t40
+                            2026-12-09T10:05:00.000000Z\t1\t60
+                            """);
+            assertQuery("SELECT ts, count() c FROM trades_dash SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlan("""
+                            Async Stream Group By workers: 1
+                              keys: [ts]
+                              keyFunctions: [timestamp_floor_utc('1h',ts)]
+                              values: [count(*)]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: trades
+                                      intervals: [("2026-12-09T00:00:00.000000Z","2026-12-09T12:00:00.000000Z")]
+                            """)
+                    .returns("""
+                            ts\tc
+                            2026-12-09T09:00:00.000000Z\t3
+                            2026-12-09T10:00:00.000000Z\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByFillRangeAndTimeZone() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            execute("CREATE VIEW xlon_plain AS (SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON')");
+            final String[][] fills = {{"NULL", "null", "null"}, {"PREV", "prev", "40"}, {"0", "value", "0"}};
+            for (String[] fill : fills) {
+                assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(" + fill[0] + ")")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .timestamp("ts")
+                        .withPlanContaining(
+                                "Sample By Fill\n  stride: '30m'\n  fill: " + fill[1] + "\n",
+                                "    Async Stream Group By workers: 1\n",
+                                "      filter: venue='XLON'\n"
+                        )
+                        .withPlanNotContaining("SelectedRecord")
+                        .returns("ts\ts\n"
+                                + "2026-12-09T09:00:00.000000Z\t40\n"
+                                + "2026-12-09T09:30:00.000000Z\t" + fill[2] + "\n"
+                                + "2026-12-09T10:00:00.000000Z\t100\n");
+            }
+            assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h FROM '2026-12-09T08:00' TO '2026-12-09T11:00' FILL(NULL)")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "Sample By Fill\n  range: ('2026-12-09T08:00','2026-12-09T11:00')\n",
+                            "    Async Stream Group By workers: 1\n",
+                            "      filter: venue='XLON'\n"
+                    )
+                    .withPlanNotContaining("SelectedRecord")
+                    .returns("""
+                            ts\ts
+                            2026-12-09T08:00:00.000000Z\tnull
+                            2026-12-09T09:00:00.000000Z\t40
+                            2026-12-09T10:00:00.000000Z\t100
+                            """);
+            // Tokyo days start at 15:00 UTC
+            assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Asia/Tokyo'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .withPlan("""
+                            Encode sort light
+                              keys: [ts]
+                                Async Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1d',ts,null,'00:00','Asia/Tokyo')]
+                                  values: [sum(last_qty)]
+                                  filter: venue='XLON'
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: trades
+                            """)
+                    .returns("""
+                            ts\ts
+                            2026-12-07T15:00:00.000000Z\t100
+                            2026-12-08T15:00:00.000000Z\t140
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByOverViewSubqueryAndCte() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            createXlonView();
+            execute("CREATE VIEW xlon_plain AS (SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON')");
+            final String plan = """
+                    Async Stream Group By workers: 1
+                      keys: [ts]
+                      keyFunctions: [timestamp_floor_utc('1h',ts)]
+                      values: [sum(last_qty)]
+                      filter: venue='XLON'
+                        PageFrame
+                            Row forward scan
+                            Frame forward scan on: trades
+                    """;
+            assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h")
+                    .noLeakCheck().noRandomAccess().timestamp("ts").withPlan(plan).returns(XLON_HOURLY);
+            assertQuery("SELECT ts, sum(last_qty) s FROM (SELECT ts, last_qty FROM trades WHERE venue = 'XLON') SAMPLE BY 1h")
+                    .noLeakCheck().noRandomAccess().timestamp("ts").withPlan(plan).returns(XLON_HOURLY);
+            assertQuery("WITH x AS (SELECT ts, last_qty FROM trades WHERE venue = 'XLON') SELECT ts, sum(last_qty) s FROM x SAMPLE BY 1h")
+                    .noLeakCheck().noRandomAccess().timestamp("ts").withPlan(plan).returns(XLON_HOURLY);
+            assertQuery("SELECT event_ts ts, sum(volume) s FROM xlon SAMPLE BY 1h")
+                    .noLeakCheck().noRandomAccess().timestamp("ts").withPlan(plan).returns(XLON_HOURLY);
+
+            assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain WHERE client = 'CL0' SAMPLE BY 1h ORDER BY ts DESC LIMIT 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestampDesc("ts")
+                    .withPlanContaining("Async Stream Group By workers: 1", "filter: (venue='XLON' and client='CL0')")
+                    .withPlanNotContaining("SelectedRecord")
+                    .returns("""
+                            ts\ts
+                            2026-12-09T10:00:00.000000Z\t100
+                            2026-12-09T09:00:00.000000Z\t10
+                            """);
+            assertQuery("SELECT event_ts, account, sum(volume) s FROM xlon SAMPLE BY 1h ORDER BY event_ts, account")
+                    .noLeakCheck()
+                    .timestamp("event_ts")
+                    .withPlanContaining(
+                            "Async Stream Group By workers: 1",
+                            "keys: [event_ts,account]",
+                            "values: [sum(last_qty)]",
+                            "filter: venue='XLON'"
+                    )
+                    .withPlanNotContaining("SelectedRecord")
+                    .returns("""
+                            event_ts\taccount\ts
+                            2026-12-08T10:00:00.000000Z\tCL0\t100
+                            2026-12-09T09:00:00.000000Z\tCL0\t10
+                            2026-12-09T09:00:00.000000Z\tCL1\t30
+                            2026-12-09T10:00:00.000000Z\tCL0\t100
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByShapesThatKeepTheCursor() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            execute("CREATE VIEW xlon_plain AS (SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON')");
+            execute("CREATE VIEW xlon_ids AS (SELECT ts, exec_id FROM trades WHERE venue = 'XLON')");
+            assertQuery("SELECT ts, sum(q) s FROM trades JOIN (SELECT exec_id, last_qty q FROM trades) ON (exec_id) SAMPLE BY 1d")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .timestamp("ts")
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
+                            ts\ts
+                            2026-12-08T00:00:00.000000Z\t300
+                            2026-12-09T00:00:00.000000Z\t210
+                            """);
+            assertSampleByCursor(
+                    "SELECT ts, sum(last_qty) s FROM (SELECT ts, last_qty FROM trades WHERE venue = 'XLON' LIMIT 100) SAMPLE BY 1h",
+                    XLON_HOURLY
+            );
+            assertSampleByCursor(
+                    "SELECT ts, sum(last_qty) s FROM (SELECT ts, last_qty FROM trades WHERE venue = 'XLON' ORDER BY ts) SAMPLE BY 1h",
+                    XLON_HOURLY
+            );
+            assertSampleByCursor(
+                    """
+                            SELECT ts, sum(last_qty) s
+                            FROM (SELECT ts, last_qty FROM trades WHERE venue = 'XLON' AND ts IN '2026-12-09') TIMESTAMP(ts)
+                            SAMPLE BY 30m FILL(NULL)""",
+                    """
+                            ts\ts
+                            2026-12-09T09:00:00.000000Z\t40
+                            2026-12-09T09:30:00.000000Z\tnull
+                            2026-12-09T10:00:00.000000Z\t100
+                            """
+            );
+            assertSampleByCursor(
+                    "SELECT ts, sum(q) s FROM (SELECT ts, last_qty * 2 q FROM trades WHERE venue = 'XLON') SAMPLE BY 1h",
+                    """
+                            ts\ts
+                            2026-12-08T10:00:00.000000Z\t200
+                            2026-12-09T09:00:00.000000Z\t80
+                            2026-12-09T10:00:00.000000Z\t200
+                            """
+            );
+            assertSampleByCursor(
+                    "SELECT ts, sum(q) s FROM (SELECT ts, last_qty::DOUBLE q FROM trades WHERE venue = 'XLON') SAMPLE BY 1h",
+                    """
+                            ts\ts
+                            2026-12-08T10:00:00.000000Z\t100.0
+                            2026-12-09T09:00:00.000000Z\t40.0
+                            2026-12-09T10:00:00.000000Z\t100.0
+                            """
+            );
+            assertSampleByCursor(
+                    "SELECT ts, c1, c2, sum(last_qty) s FROM (SELECT ts, client c1, client c2, last_qty FROM trades WHERE venue = 'XLON') SAMPLE BY 1h",
+                    """
+                            ts\tc1\tc2\ts
+                            2026-12-08T10:00:00.000000Z\tCL0\tCL0\t100
+                            2026-12-09T09:00:00.000000Z\tCL0\tCL0\t10
+                            2026-12-09T09:00:00.000000Z\tCL1\tCL1\t30
+                            2026-12-09T10:00:00.000000Z\tCL0\tCL0\t100
+                            """
+            );
+            assertSampleByCursor(
+                    "SELECT ts, sum(px) s FROM (SELECT ts, last_px::DOUBLE px FROM trades WHERE venue = 'XLON') SAMPLE BY 1h",
+                    """
+                            ts\ts
+                            2026-12-08T10:00:00.000000Z\t1.5
+                            2026-12-09T09:00:00.000000Z\t4.0
+                            2026-12-09T10:00:00.000000Z\t10.0
+                            """
+            );
+            assertSampleByCursor(
+                    "SELECT ts, sum(q) s FROM xlon_ids JOIN (SELECT exec_id, last_qty q FROM trades) ON (exec_id) SAMPLE BY 1h",
+                    XLON_HOURLY
+            );
+            assertSampleByCursor("SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h ALIGN TO FIRST OBSERVATION", XLON_HOURLY);
+            assertSampleByCursor(
+                    "SELECT ts, sum(last_qty) s FROM xlon_plain WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(LINEAR)",
+                    """
+                            ts\ts
+                            2026-12-09T09:00:00.000000Z\t40
+                            2026-12-09T09:30:00.000000Z\t70
+                            2026-12-09T10:00:00.000000Z\t100
+                            """
+            );
+        });
+    }
+
+    @Test
     public void testSwappedAndShadowingColumns() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
@@ -487,12 +810,43 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                                 CL0\t210
                                 CL1\t30
                                 """);
+                assertQuery("SELECT event_ts, sum(volume) v FROM xlon SAMPLE BY 1h")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("event_ts")
+                        .withContext(viewOnly)
+                        .withPlan("""
+                                Async Stream Group By workers: 1
+                                  keys: [event_ts]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [sum(last_qty)]
+                                  filter: venue='XLON'
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: trades
+                                """)
+                        .returns(XLON_HOURLY.replace("ts\ts", "event_ts\tv"));
                 assertQuery("SELECT client, sum(last_qty) v FROM trades GROUP BY client")
+                        .noLeakCheck()
+                        .withContext(viewOnly)
+                        .failsWith("Access denied to table trades");
+                assertQuery("SELECT ts, sum(last_qty) v FROM trades SAMPLE BY 1h")
                         .noLeakCheck()
                         .withContext(viewOnly)
                         .failsWith("Access denied to table trades");
             }
         });
+    }
+
+    private void assertSampleByCursor(String sql, String expected) throws Exception {
+        assertQuery(sql)
+                .noLeakCheck()
+                .inferRandomAccess()
+                .sizeMayVary()
+                .timestamp("ts")
+                .withPlanContaining("Sample By\n")
+                .withPlanNotContaining("Async Stream Group By", "Async Group By")
+                .returns(expected);
     }
 
     private void createTrades() throws Exception {
