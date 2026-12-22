@@ -610,6 +610,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         // no-op reloadConditionally() and miss writer republishes). genLookup.reopen()
         // clears the mirrored genLookup freeze. See setFrozen().
         this.frozen = false;
+        this.lastPickedPinnedTxn = Long.MIN_VALUE;
         genLookup.reopen();
         final int pLen = path.size();
 
@@ -688,6 +689,11 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             // intended.
             return;
         }
+        final boolean pinChanged = lastPickedPinnedTxn != pinnedTableTxn;
+        if (!pinChanged && pinnedTableTxn != Long.MAX_VALUE) {
+            // Complete already: the writer publishes before it commits. A remap would break the open cursors.
+            return;
+        }
         // Cheap pre-check: peek at the header's seqlock. If the writer
         // hasn't republished since our last pick, nothing to do. The
         // sequence advances on every publish — both appendNewEntry (new
@@ -702,7 +708,6 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         // A pin change can move the picker to a different entry even when
         // the chain hasn't been republished.
         boolean chainAdvanced = headerScratch.sequence != chainSequence;
-        boolean pinChanged = lastPickedPinnedTxn != pinnedTableTxn;
         if (!chainAdvanced && !pinChanged) {
             return;
         }
@@ -2185,6 +2190,8 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                     valueFileTxn
             );
             if (!ff.exists(pcFile)) {
+                // The purge can delete files replaced by a seal at this same pin: pick again on the next use.
+                lastPickedPinnedTxn = Long.MIN_VALUE;
                 // The writer published bytes for this slot, so the file must exist: a miss would read as NULLs.
                 // No ENOENT errno: callers treat that as a transient or dropped-file condition, and this is neither.
                 throw CairoException.critical(0)

@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.std.LongList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.Path;
 import org.junit.After;
@@ -122,6 +123,57 @@ public class CoveringIndexFastPathConcurrentReadFuzzTest extends AbstractFuzzTes
     @Test
     public void testO3PreLagConcurrentReadFuzzLegacyFormat0() throws Exception {
         runConcurrentReadFuzz(generateRandom(LOG), true, false, true);
+    }
+
+    // Every snapshot holds ids 1..N without gaps, so the values read tell which others must be there.
+    private static void assertMultiKeyRead(
+            SqlCompiler compiler,
+            SqlExecutionContextImpl ctx,
+            String hint,
+            int symbolCardinality,
+            int nullMod
+    ) throws Exception {
+        final String tail = " FROM t WHERE sym IN ('S0', 'S1', 'S2')";
+        try (
+                RecordCursorFactory f = compiler.compile("SELECT " + hint + "value" + tail, ctx).getRecordCursorFactory();
+                RecordCursor cur = f.getCursor(ctx)
+        ) {
+            final LongList ids = new LongList();
+            while (cur.hasNext()) {
+                final double value = cur.getRecord().getDouble(0);
+                if (!Double.isNaN(value)) {
+                    ids.add((long) value);
+                }
+            }
+            ids.sort();
+            long id = 0;
+            for (int i = 0, n = ids.size(); i < n; i++) {
+                id = nextMultiKeyId(id, symbolCardinality, nullMod);
+                Assert.assertEquals("multi-key row read [hint=" + hint + ", index=" + i + ", size=" + n + ']', id, ids.getQuick(i));
+            }
+        }
+        try (
+                RecordCursorFactory f = compiler.compile("SELECT " + hint + "sum(value), count(value)" + tail, ctx).getRecordCursorFactory();
+                RecordCursor cur = f.getCursor(ctx)
+        ) {
+            Assert.assertTrue(cur.hasNext());
+            final long count = cur.getRecord().getLong(1);
+            if (count > 0) {
+                double sum = 0;
+                for (long i = 0, id = 0; i < count; i++) {
+                    id = nextMultiKeyId(id, symbolCardinality, nullMod);
+                    sum += id;
+                }
+                Assert.assertEquals("multi-key aggregate [hint=" + hint + ", count=" + count + ']', sum, cur.getRecord().getDouble(0), 0);
+            }
+        }
+    }
+
+    private static long nextMultiKeyId(long id, int symbolCardinality, int nullMod) {
+        do {
+            id++;
+        } while (id % symbolCardinality > 2 || id % nullMod == 0);
+        return id;
     }
 
     private void resetCoveringCounters() {
@@ -230,6 +282,9 @@ public class CoveringIndexFastPathConcurrentReadFuzzTest extends AbstractFuzzTes
                                 throw new AssertionError("covered read disagrees with base column at snapshot for "
                                         + sym + ": EXCEPT returned " + diff + " rows");
                             }
+
+                            assertMultiKeyRead(compiler, ctx, "", symbolCardinality, nullMod);
+                            assertMultiKeyRead(compiler, ctx, "/*+ no_covering */ ", symbolCardinality, nullMod);
 
                             // (2) Snapshot-safe bounds via the covering index.
                             final long total;
