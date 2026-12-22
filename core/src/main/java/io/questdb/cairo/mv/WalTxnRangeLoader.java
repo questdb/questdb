@@ -53,6 +53,7 @@ public class WalTxnRangeLoader implements QuietCloseable {
     // the data intervals of the scanned transactions as triples: min timestamp, max timestamp, transaction index
     private final LongList txnIntervals = new LongList(TXN_INTERVALS_RETAINED_CAPACITY);
     private final WalEventReader walEventReader;
+    private boolean hasSql;
     private boolean hasTruncate;
     private long maxTimestamp;
     private long minTimestamp;
@@ -78,6 +79,11 @@ public class WalTxnRangeLoader implements QuietCloseable {
     @TestOnly
     public int getTxnIntervalsCapacity() {
         return txnIntervals.capacity();
+    }
+
+    // True when the last scan saw an SQL transaction in the scanned (txnLo, txnHi] range, such as a DROP PARTITION.
+    public boolean hasSql() {
+        return hasSql;
     }
 
     // True when the last load() scan saw a base-table TRUNCATE in the scanned (txnLo, txnHi] range. The scan
@@ -155,6 +161,7 @@ public class WalTxnRangeLoader implements QuietCloseable {
 
         minTimestamp = Long.MAX_VALUE;
         maxTimestamp = Long.MIN_VALUE;
+        hasSql = false;
         hasTruncate = false;
         txnIntervals.clear();
         // WalTxnDetails.loadTxns() sorts the transactions by WAL and segment, so the scan reads them out of their
@@ -203,6 +210,7 @@ public class WalTxnRangeLoader implements QuietCloseable {
 
                         final byte txnType = walEventCursor.getType();
                         if (!WalTxnType.isDataType(txnType)) {
+                            hasSql |= txnType == WalTxnType.SQL;
                             if (isRowIntervals) {
                                 // The OSS types other than data write no rows. A downstream type may.
                                 if (WalTxnType.isDownstreamType(txnType)) {

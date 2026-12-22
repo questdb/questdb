@@ -44,14 +44,17 @@ import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.cairo.wal.WalTxnTypeHandler;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.mp.Job;
 import io.questdb.std.Files;
 import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
@@ -1250,6 +1253,62 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIncrementalRefreshWithUnappliedViewWal() throws Exception {
+        // A refresh that finds earlier refresh commits unapplied in the view's WAL still leaves the sealed day out, since
+        // no such commit can drop it. When it cannot read the WAL, it cannot rule out a drop: it recomputes the late
+        // rows of the sealed day too, and the WAL apply of its commit skips them.
+        final AtomicBoolean isEventReadFailing = new AtomicBoolean();
+        final AtomicBoolean hasEventReadFailed = new AtomicBoolean();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (isEventReadFailing.get() && Utf8s.containsAscii(name, "price_1h") && Utf8s.endsWithAscii(name, WalUtils.EVENT_FILE_NAME)) {
+                    hasEventReadFailed.set(true);
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBaseAndView();
+            seal("price_1h", "2024-01-02");
+            final long viewTxns = walTxnCount("price_1h");
+            insertLateRowsIntoDaysTwoAndThree();
+            applyBaseWal();
+            drainMatViewQueue(engine);
+            execute("INSERT INTO base VALUES ('b', 23.0, '2024-01-02T00:30:00.000000Z'), ('c', 34.0, '2024-01-03T00:30:00.000000Z')");
+            applyBaseWal();
+            drainMatViewQueue(engine);
+            execute("INSERT INTO base VALUES ('b', 24.0, '2024-01-02T00:40:00.000000Z'), ('c', 35.0, '2024-01-03T00:40:00.000000Z')");
+            applyBaseWal();
+            isEventReadFailing.set(true);
+            drainMatViewQueue(engine);
+            isEventReadFailing.set(false);
+            Assert.assertTrue("the refresh must read the view's WAL", hasEventReadFailed.get());
+            assertViewTxns("price_1h", viewTxns, """
+                    minTimestamp\tmaxTimestamp\trowCount
+                    \t\tnull
+                    2024-01-03T00:00:00.000000Z\t2024-01-03T00:00:00.000000Z\t1
+                    \t\tnull
+                    2024-01-03T00:00:00.000000Z\t2024-01-03T00:00:00.000000Z\t1
+                    \t\tnull
+                    2024-01-02T00:00:00.000000Z\t2024-01-03T00:00:00.000000Z\t2
+                    """);
+
+            drainWalQueue();
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t35.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
+        });
+    }
+
+    @Test
     public void testIncrementalRefreshWithViewReaderFailureInvalidatesView() throws Exception {
         // Every refresh opens the view's reader to find its read-only partitions. Any other failure there invalidates
         // the view, as a failure of the base table's reader does, before the refresh writes a row. RESUME refreshes
@@ -1406,6 +1465,50 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                     2024-01-04T00:00:00.000000Z\td\t4.0
                     """);
             assertViewValid("price_1h");
+        });
+    }
+
+    @Test
+    public void testRefreshBehindUnappliedDropRecomputesSealedPartition() throws Exception {
+        // DROP PARTITION and a REFRESH ... RANGE right after it are the repair path of a sealed day. The refresh job can
+        // run before the view's WAL applies the drop, while the view's _txn still lists the sealed partition. The drop
+        // applies first, so a refresh of any kind that left the day out would lose its rows.
+        assertMemoryLeak(() -> {
+            // A fixed clock keeps the view's refresh timestamps, and so its status, deterministic.
+            currentMicros = parseFloorPartialTimestamp("2024-01-05T00:00:00.000000Z");
+            for (String refresh : new String[]{"RANGE FROM '2024-01-02' TO '2024-01-03'", "FULL", "INCREMENTAL"}) {
+                createBaseAndView();
+                seal("price_1h", "2024-01-02");
+                execute("ALTER MATERIALIZED VIEW price_1h DROP PARTITION LIST '2024-01-02'");
+                execute("INSERT INTO base VALUES ('b', 22.0, '2024-01-02T00:20:00.000000Z')");
+                applyBaseWal();
+                final TableToken viewToken = engine.verifyTableName("price_1h");
+                final SeqTxnTracker viewTracker = engine.getTableSequencerAPI().getTxnTracker(viewToken);
+                Assert.assertTrue("the drop must wait in the view's WAL", viewTracker.getWriterTxn() < viewTracker.getSeqTxn());
+                execute("REFRESH MATERIALIZED VIEW price_1h " + refresh);
+                drainMatViewQueue(engine);
+                Assert.assertTrue("the drop must wait in the view's WAL", viewTracker.getWriterTxn() < viewTracker.getSeqTxn());
+                drainWalAndMatViewQueues();
+                assertViewRows("price_1h", """
+                        ts\tsym\tprice
+                        2024-01-01T00:00:00.000000Z\ta\t1.0
+                        2024-01-02T00:00:00.000000Z\tb\t22.0
+                        2024-01-03T00:00:00.000000Z\tc\t3.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0
+                        """);
+                assertPartitions("price_1h", """
+                        name\treadOnly
+                        2024-01-01\tfalse
+                        2024-01-02\tfalse
+                        2024-01-03\tfalse
+                        2024-01-04\tfalse
+                        """);
+                assertViewValid("price_1h");
+                assertViewCaughtUp("price_1h");
+                execute("DROP MATERIALIZED VIEW price_1h");
+                execute("DROP TABLE base");
+                drainWalAndMatViewQueues();
+            }
         });
     }
 
@@ -2096,6 +2199,13 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     // Applies the partition event of the given type to the table's partition of the given day.
+    // Applies the WAL of table base alone, so that the view's WAL waits.
+    private static void applyBaseWal() {
+        try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+            walApplyJob.applyWalDirect(engine.verifyTableName("base"), Job.RUNNING_STATUS);
+        }
+    }
+
     private void applyPartitionEvent(String tableName, byte walTxnType, String day) {
         appendPartitionEvent(tableName, walTxnType, ts(day + "T00:00:00"));
         drainWalQueue();

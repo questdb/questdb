@@ -1461,13 +1461,19 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * <p>
      * The read-only flags come from the view's applied {@code _txn}. A seal that the view's WAL holds but has not
      * applied yet is not visible there; the apply skips the rows the refresh writes into its partition. The apply is
-     * also what a refresh relies on when the view's reader pool is exhausted: it recomputes the whole range, as a
-     * refresh of a view without read-only partitions does, rather than wait for a reader or fail.
+     * also what a refresh relies on in two cases, where it recomputes the whole range, as a refresh of a view without
+     * read-only partitions does:
+     * <ul>
+     * <li>The view's WAL holds an unapplied SQL transaction, which can be the DROP PARTITION of a read-only partition.
+     * The drop applies before the refresh's commits, so leaving the partition out would lose its rows.</li>
+     * <li>The view's reader pool is exhausted. The refresh neither waits for a reader nor fails.</li>
+     * </ul>
      *
      * @param workingIntervals the refresh's working intervals, sorted, disjoint, inclusive and within
      *                         {@code [minTs, maxTs]}, or null when the refresh recomputes the whole range
      * @return the working intervals without the sealed zone, {@code clusteredIntervals} for a refresh that had
-     * none, or null when no read-only partition holds a bucket in {@code [minTs, maxTs]} or the view's reader is busy
+     * none, or null when no read-only partition holds a bucket in {@code [minTs, maxTs]} or the refresh leaves the
+     * read-only partitions to the apply
      */
     private @Nullable LongList clipSealedPartitions(
             @NotNull MatViewDefinition viewDefinition,
@@ -1547,6 +1553,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // The ranges come out sorted, and those of contiguous partitions touch without overlapping, which
                 // the subtraction below accepts.
                 sealedIntervals.add(sealedLo, sealedHi);
+            }
+            if (sealedIntervals.size() > 0 && isPartitionDropPossible(viewToken, viewReader.getSeqTxn())) {
+                return null;
             }
         } catch (EntryUnavailableException e) {
             LOG.info().$("materialized view reader is busy, refresh does not leave out read-only partitions [view=").$(viewToken)
@@ -4002,6 +4011,35 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             // No cascade to the views built on this one: they stay valid, consistent with this view's rows, and
             // follow its commits once it is valid again.
         }
+    }
+
+    // Whether the view's WAL past the given applied seqTxn holds an SQL transaction, which can drop a partition that the
+    // view's _txn still lists, or cannot be read. The refresh's own events in it are not SQL.
+    private boolean isPartitionDropPossible(TableToken viewToken, long appliedSeqTxn) {
+        final long viewSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+        if (appliedSeqTxn >= viewSeqTxn) {
+            return false;
+        }
+        boolean isDropPossible;
+        try {
+            // the scan's data intervals are of no use here
+            unappliedViewRowIntervals.clear();
+            txnRangeLoader.load(engine, Path.PATH.get(), viewToken, unappliedViewRowIntervals, appliedSeqTxn, viewSeqTxn);
+            isDropPossible = txnRangeLoader.hasSql();
+        } catch (CairoException e) {
+            LOG.info().$("could not read materialized view WAL events [view=").$(viewToken)
+                    .$(", msg=").$safe(e.getFlyweightMessage())
+                    .$(", errno=").$(e.getErrno())
+                    .I$();
+            isDropPossible = true;
+        }
+        if (isDropPossible) {
+            LOG.info().$("materialized view WAL can hold an unapplied partition drop, refresh does not leave out read-only partitions [view=").$(viewToken)
+                    .$(", appliedSeqTxn=").$(appliedSeqTxn)
+                    .$(", viewSeqTxn=").$(viewSeqTxn)
+                    .I$();
+        }
+        return isDropPossible;
     }
 
     // Whether a full refresh must keep the view's read-only partitions, so that it does not truncate the view: the
