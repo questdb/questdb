@@ -49,6 +49,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
+import io.questdb.std.Trimmable;
 
 /**
  * Symbol key intrinsics of one native scan occurrence: the included and excluded key sets of a
@@ -57,6 +58,7 @@ import io.questdb.std.ObjList;
 public final class SymbolKeyExtractor implements Mutable {
     private static final ExpressionVisitor WITHIN_CALLS = expression -> expression instanceof FunctionExpression call
             && "within".equals(call.getName()) ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private final ObjList<BoundExpression> conjuncts = new ObjList<>();
     private final KeySet excluded = new KeySet();
     private final ObjList<BoundExpression> excludedConjuncts;
     private final KeySet included = new KeySet();
@@ -64,6 +66,7 @@ public final class SymbolKeyExtractor implements Mutable {
     private final ObjHashSet<BoundExpression> intrinsics = new ObjHashSet<>();
     private final KeySet merged = new KeySet();
     private final KeySet pending = new KeySet();
+    private final BoundExpressionRewriter.ConjunctTest residualConjuncts = conjunct -> !this.intrinsics.contains(conjunct);
     private int columnId = -1;
     private boolean hasKey;
     private boolean isFalse;
@@ -132,6 +135,7 @@ public final class SymbolKeyExtractor implements Mutable {
         excluded.clear();
         pending.clear();
         merged.clear();
+        conjuncts.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         includedConjuncts.clear();
         excludedConjuncts.clear();
         intrinsics.clear();
@@ -140,6 +144,7 @@ public final class SymbolKeyExtractor implements Mutable {
     public BoundExpression extract(BoundExpression predicate, int candidateColumnId, BoundExpressionRewriter rewriter) throws SqlException {
         clear();
         columnId = candidateColumnId;
+        LogicalPlans.collectConjuncts(predicate, conjuncts);
         final boolean isKeyOrRewritable = columnId >= 0 && predicate != null && predicate.walk(WITHIN_CALLS);
         return extractKeys(isKeyOrRewritable ? keyEqualityOrsToIn(predicate, rewriter) : predicate, rewriter);
     }
@@ -147,7 +152,10 @@ public final class SymbolKeyExtractor implements Mutable {
     public BoundExpression extractIndexed(BoundExpression predicate, OutputSchema input, IntList indexes,
                                           TableAccessInfo table, BoundExpressionRewriter rewriter) throws SqlException {
         clear();
-        selectColumn(predicate, input, indexes, table);
+        LogicalPlans.collectConjuncts(predicate, conjuncts);
+        for (int i = conjuncts.size() - 1; i > -1; i--) {
+            selectColumn(conjuncts.getQuick(i), input, indexes, table);
+        }
         return extractKeys(predicate, rewriter);
     }
 
@@ -263,22 +271,8 @@ public final class SymbolKeyExtractor implements Mutable {
         markExcluded(call);
     }
 
-    private void analyze(BoundExpression predicate) {
-        if (!(predicate instanceof FunctionExpression call)) {
-            return;
-        }
-        if (call.isAnd()) {
-            // A right leaf comes before its left subtree, so the last conjunct of a chain is the first key candidate.
-            if (call.argumentAt(1) instanceof FunctionExpression nested && nested.isAnd()) {
-                analyze(call.argumentAt(0));
-                analyze(call.argumentAt(1));
-            } else {
-                analyze(call.argumentAt(1));
-                analyze(call.argumentAt(0));
-            }
-            return;
-        }
-        if (subquery != null) {
+    private void analyze(BoundExpression conjunct) {
+        if (!(conjunct instanceof FunctionExpression call) || subquery != null) {
             return;
         }
         if (isKeySubquery(call)) {
@@ -483,13 +477,19 @@ public final class SymbolKeyExtractor implements Mutable {
         }
     }
 
+    /**
+     * Extracts the keys from the {@link #conjuncts} of the predicate, the last of which is the first key candidate, and
+     * returns the conjuncts the keys do not implement.
+     */
     private BoundExpression extractKeys(BoundExpression predicate, BoundExpressionRewriter rewriter) throws SqlException {
         if (columnId < 0) {
             return predicate;
         }
-        analyze(predicate);
+        for (int i = conjuncts.size() - 1; i > -1; i--) {
+            analyze(conjuncts.getQuick(i));
+        }
         applyExclusions();
-        return intrinsics.size() == 0 ? predicate : residual(predicate, rewriter);
+        return intrinsics.size() == 0 ? predicate : rewriter.retainConjuncts(predicate, residualConjuncts);
     }
 
     private boolean hasRejectedValue(FunctionExpression call, boolean isBindRejected) {
@@ -523,19 +523,25 @@ public final class SymbolKeyExtractor implements Mutable {
         return leftText == null ? rightText == null : rightText != null && Chars.equals(leftText, rightText);
     }
 
+    /**
+     * Puts an IN in place of each of the {@link #conjuncts} that is an OR of equalities of the key and returns the
+     * predicate over them.
+     */
     private BoundExpression keyEqualityOrsToIn(BoundExpression predicate, BoundExpressionRewriter rewriter) throws SqlException {
-        if (!(predicate instanceof FunctionExpression call)) {
+        boolean isChanged = false;
+        for (int i = 0, n = conjuncts.size(); i < n; i++) {
+            if (conjuncts.getQuick(i) instanceof FunctionExpression call && call.isOr() && LogicalPlans.isKeyEqualityOr(call, columnId)) {
+                final FunctionExpression in = rewriter.keyEqualityOrToIn(call, columnId);
+                if (in != null) {
+                    conjuncts.setQuick(i, in);
+                    isChanged = true;
+                }
+            }
+        }
+        if (!isChanged) {
             return predicate;
         }
-        if (call.isAnd()) {
-            return rewriter.replaceConjunction(call, keyEqualityOrsToIn(call.argumentAt(0), rewriter),
-                    keyEqualityOrsToIn(call.argumentAt(1), rewriter));
-        }
-        if (!call.isOr() || !LogicalPlans.isKeyEqualityOr(call, columnId)) {
-            return predicate;
-        }
-        final FunctionExpression in = rewriter.keyEqualityOrToIn(call, columnId);
-        return in != null ? in : predicate;
+        return predicate instanceof FunctionExpression call && call.isAnd() ? rewriter.replaceConjuncts(call, conjuncts) : conjuncts.getQuick(0);
     }
 
     private void mark(BoundExpression conjunct) {
@@ -563,16 +569,6 @@ public final class SymbolKeyExtractor implements Mutable {
         }
     }
 
-    private BoundExpression residual(BoundExpression predicate, BoundExpressionRewriter rewriter) throws SqlException {
-        if (intrinsics.contains(predicate)) {
-            return null;
-        }
-        if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            return rewriter.replaceConjunction(call, residual(call.argumentAt(0), rewriter), residual(call.argumentAt(1), rewriter));
-        }
-        return predicate;
-    }
-
     private void revert(ObjList<BoundExpression> conjuncts) {
         for (int i = 0, n = conjuncts.size(); i < n; i++) {
             intrinsics.remove(conjuncts.getQuick(i));
@@ -580,18 +576,8 @@ public final class SymbolKeyExtractor implements Mutable {
         conjuncts.clear();
     }
 
-    private void selectColumn(BoundExpression expression, OutputSchema input, IntList indexes, TableAccessInfo table) {
-        if (expression instanceof FunctionExpression call) {
-            if (call.isAnd()) {
-                if (call.argumentAt(1) instanceof FunctionExpression nested && nested.isAnd()) {
-                    selectColumn(call.argumentAt(0), input, indexes, table);
-                    selectColumn(call.argumentAt(1), input, indexes, table);
-                } else {
-                    selectColumn(call.argumentAt(1), input, indexes, table);
-                    selectColumn(call.argumentAt(0), input, indexes, table);
-                }
-                return;
-            }
+    private void selectColumn(BoundExpression conjunct, OutputSchema input, IntList indexes, TableAccessInfo table) {
+        if (conjunct instanceof FunctionExpression call) {
             final ColumnExpression column = selectorColumn(call);
             if (column != null && table.isIndexed(indexes.getQuick(input.getColumnIndexById(column.getColumnId())))) {
                 if (columnId < 0) {

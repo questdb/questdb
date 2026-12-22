@@ -849,11 +849,12 @@ final class AccessPathPlanning implements Mutable {
 
     private BoundExpression restoreExclusions(BoundExpression residual) throws SqlException {
         final ObjList<BoundExpression> excluded = keys.getExcludedConjuncts();
-        BoundExpression root = excluded.getQuick(0);
-        for (int i = 1, n = excluded.size(); i < n; i++) {
-            root = context.getRewriter().combineConjunction(excluded.getQuick(i), root, 0);
+        BoundExpression restored = residual;
+        // the extraction reads the conjuncts from the last to the first
+        for (int i = excluded.size() - 1; i > -1; i--) {
+            restored = context.getRewriter().combineConjunction(restored, excluded.getQuick(i), 0);
         }
-        return context.getRewriter().combineConjunction(residual, root, 0);
+        return restored;
     }
 
     /**

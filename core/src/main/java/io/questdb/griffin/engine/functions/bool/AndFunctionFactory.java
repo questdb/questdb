@@ -34,6 +34,7 @@ import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.MultiArgFunction;
 import io.questdb.griffin.engine.functions.QuaternaryFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
@@ -46,6 +47,10 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
+/**
+ * AND, over the two arguments a statement gives it, or over every conjunct of a conjunction, which the planner passes
+ * as the arguments of one call, see {@link io.questdb.griffin.plan.logical.FunctionExpression#ofConjunction}.
+ */
 public class AndFunctionFactory implements FunctionFactory {
 
     /**
@@ -69,6 +74,11 @@ public class AndFunctionFactory implements FunctionFactory {
                 collectConjuncts(and.func1, sink);
                 collectConjuncts(and.func2, sink);
                 collectConjuncts(and.func3, sink);
+            }
+            case MultiAndBooleanFunction and -> {
+                for (int i = 0, n = and.conjuncts.size(); i < n; i++) {
+                    collectConjuncts(and.conjuncts.getQuick(i), sink);
+                }
             }
             default -> sink.add(filter);
         }
@@ -95,7 +105,11 @@ public class AndFunctionFactory implements FunctionFactory {
 
     @Override
     public int getResultType(IntList argTypes) {
-        return ResultTypes.booleanConnective(argTypes.getQuick(0), argTypes.getQuick(1));
+        int type = argTypes.getQuick(0);
+        for (int i = 1, n = argTypes.size(); i < n; i++) {
+            type = ResultTypes.booleanConnective(type, argTypes.getQuick(i));
+        }
+        return type;
     }
 
     /**
@@ -103,7 +117,11 @@ public class AndFunctionFactory implements FunctionFactory {
      */
     @Override
     public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
-        return NullValue.and(argValues.getQuick(0), argValues.getQuick(1));
+        int value = argValues.getQuick(0);
+        for (int i = 1, n = argValues.size(); i < n; i++) {
+            value = NullValue.and(value, argValues.getQuick(i));
+        }
+        return value;
     }
 
     @Override
@@ -119,6 +137,9 @@ public class AndFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
+        if (args.size() > 2) {
+            return newConjunction(args);
+        }
         Function leftFunc = args.getQuick(0);
         Function rightFunc = args.getQuick(1);
         if (leftFunc.isConstant()) {
@@ -163,6 +184,55 @@ public class AndFunctionFactory implements FunctionFactory {
         }
 
         return new AndBooleanFunction(leftFunc, rightFunc);
+    }
+
+    /**
+     * The function that joins the one to four conjuncts from {@code lo} to {@code hi}.
+     */
+    private static Function join(ObjList<Function> conjuncts, int lo, int hi) {
+        int complexity = 0;
+        boolean isRuntimeConstant = true;
+        for (int i = lo; i < hi; i++) {
+            final Function conjunct = conjuncts.getQuick(i);
+            complexity = Function.addComplexity(complexity, conjunct.getComplexity());
+            isRuntimeConstant &= conjunct.isRuntimeConstant();
+        }
+        final Function first = conjuncts.getQuick(lo);
+        return switch (hi - lo) {
+            case 1 -> first;
+            case 2 -> new AndBooleanFunction(first, conjuncts.getQuick(lo + 1));
+            case 3 ->
+                    new TernaryAndBooleanFunction(first, conjuncts.getQuick(lo + 1), conjuncts.getQuick(lo + 2), complexity, isRuntimeConstant);
+            default -> new QuaternaryAndBooleanFunction(first, conjuncts.getQuick(lo + 1), conjuncts.getQuick(lo + 2),
+                    conjuncts.getQuick(lo + 3), complexity, isRuntimeConstant);
+        };
+    }
+
+    /**
+     * The conjunction of the arguments, which it owns: FALSE when one is constant false, else the conjunction of those
+     * that are not constant, TRUE for none. The conjuncts of an argument that is itself a conjunction join the others.
+     */
+    private static Function newConjunction(ObjList<Function> args) {
+        final ObjList<Function> conjuncts = new ObjList<>(args.size());
+        for (int i = 0, n = args.size(); i < n; i++) {
+            final Function arg = args.getQuick(i);
+            if (!arg.isConstant()) {
+                collectConjuncts(arg, conjuncts);
+            } else if (!arg.getBool(null)) {
+                Misc.freeObjList(args);
+                return BooleanConstant.FALSE;
+            }
+        }
+        for (int i = 0, n = args.size(); i < n; i++) {
+            if (args.getQuick(i).isConstant()) {
+                args.setQuick(i, Misc.free(args.getQuick(i)));
+            }
+        }
+        return switch (conjuncts.size()) {
+            case 0 -> BooleanConstant.TRUE;
+            case 1, 2, 3, 4 -> join(conjuncts, 0, conjuncts.size());
+            default -> new MultiAndBooleanFunction(conjuncts);
+        };
     }
 
     private static class AndBooleanFunction extends BooleanFunction implements BinaryFunction {
@@ -223,6 +293,104 @@ public class AndFunctionFactory implements FunctionFactory {
             sink.val(" and ");
             sink.val(right);
             sink.val(')');
+        }
+    }
+
+    /**
+     * AND of more conjuncts than the other functions hold as fields. It reads them in groups of up to four, through
+     * functions that borrow them, and the first groups through fields: the JVM inlines such calls, but not those of a
+     * loop, nor those of a function that nests in another of its class.
+     */
+    private static class MultiAndBooleanFunction extends BooleanFunction implements MultiArgFunction {
+        private static final int GROUP_SIZE = 4;
+        private final int complexity;
+        private final ObjList<Function> conjuncts;
+        private final Function group0;
+        private final Function group1;
+        private final Function group2;
+        private final Function group3;
+        private final boolean isRuntimeConstant;
+        // the groups past the fourth, null for none
+        private final ObjList<Function> moreGroups;
+
+        private MultiAndBooleanFunction(ObjList<Function> conjuncts) {
+            this.conjuncts = conjuncts;
+            this.group0 = groupAt(conjuncts, 0);
+            this.group1 = groupAt(conjuncts, 1);
+            this.group2 = groupAt(conjuncts, 2);
+            this.group3 = groupAt(conjuncts, 3);
+            final int groupCount = (conjuncts.size() + GROUP_SIZE - 1) / GROUP_SIZE;
+            this.moreGroups = groupCount > 4 ? new ObjList<>(groupCount - 4) : null;
+            for (int i = 4; i < groupCount; i++) {
+                moreGroups.add(groupAt(conjuncts, i));
+            }
+            int complexity = 0;
+            boolean isRuntimeConstant = true;
+            for (int i = 0, n = conjuncts.size(); i < n; i++) {
+                final Function conjunct = conjuncts.getQuick(i);
+                complexity = Function.addComplexity(complexity, conjunct.getComplexity());
+                isRuntimeConstant &= conjunct.isRuntimeConstant();
+            }
+            this.complexity = complexity;
+            this.isRuntimeConstant = isRuntimeConstant;
+        }
+
+        @Override
+        public ObjList<Function> args() {
+            return conjuncts;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            return group0.getBool(rec) && group1.getBool(rec) && group2.getBool(rec) && group3.getBool(rec)
+                    && (moreGroups == null || areMoreGroupsTrue(rec));
+        }
+
+        @Override
+        public int getComplexity() {
+            return complexity;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_NONE;
+        }
+
+        @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return isRuntimeConstant;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val('(');
+            for (int i = 0, n = conjuncts.size(); i < n; i++) {
+                if (i > 0) {
+                    sink.val(" and ");
+                }
+                sink.val(conjuncts.getQuick(i));
+            }
+            sink.val(')');
+        }
+
+        private static Function groupAt(ObjList<Function> conjuncts, int index) {
+            final int lo = GROUP_SIZE * index;
+            final int hi = Math.min(lo + GROUP_SIZE, conjuncts.size());
+            return lo < hi ? join(conjuncts, lo, hi) : BooleanConstant.TRUE;
+        }
+
+        private boolean areMoreGroupsTrue(Record rec) {
+            for (int i = 0, n = moreGroups.size(); i < n; i++) {
+                if (!moreGroups.getQuick(i).getBool(rec)) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 

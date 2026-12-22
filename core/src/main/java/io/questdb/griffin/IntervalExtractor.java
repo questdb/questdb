@@ -55,6 +55,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjList;
 import io.questdb.std.Trimmable;
 import io.questdb.std.datetime.microtime.Micros;
 import org.jetbrains.annotations.Nullable;
@@ -65,6 +66,7 @@ import org.jetbrains.annotations.Nullable;
 public final class IntervalExtractor implements Mutable {
     private static final int MAX_SPECULATIVE_SCALAR_BOUND_DEPTH = 4;
     private final CairoConfiguration configuration;
+    private final ObjList<BoundExpression> conjuncts = new ObjList<>();
     private final ColumnExpression identityColumn = new ColumnExpression();
     private final Interval interval;
     private final RuntimeIntervalModelBuilder intervals = new RuntimeIntervalModelBuilder();
@@ -100,6 +102,7 @@ public final class IntervalExtractor implements Mutable {
         bounds = null;
         isBoundSpeculationAllowed = false;
         timestampType = 0;
+        conjuncts.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         identityColumn.clear();
         points.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
         Throwable failure = Misc.clearBestEffort(null, offsetIntervals);
@@ -293,9 +296,19 @@ public final class IntervalExtractor implements Mutable {
     }
 
     private static boolean isSameResidual(BoundExpression residual, BoundExpression other) {
-        return residual == other || residual instanceof FunctionExpression call && other instanceof FunctionExpression that
-                && call.isAnd() && that.isAnd() && isSameResidual(call.argumentAt(0), that.argumentAt(0))
-                && isSameResidual(call.argumentAt(1), that.argumentAt(1));
+        if (residual == other) {
+            return true;
+        }
+        if (!(residual instanceof FunctionExpression call) || !(other instanceof FunctionExpression that)
+                || !call.isAnd() || !that.isAnd() || call.getArgumentCount() != that.getArgumentCount()) {
+            return false;
+        }
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            if (!isSameResidual(call.argumentAt(i), that.argumentAt(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isTimestampCursor(CursorExpression cursor) {
@@ -340,19 +353,35 @@ public final class IntervalExtractor implements Mutable {
         of(timestampType);
         this.isBoundSpeculationAllowed = isBoundSpeculationAllowed;
         this.bounds = bounds;
-        return intersect(predicate, timestampColumnId, input, rewriter, executionContext);
+        if (!(predicate instanceof FunctionExpression call) || !call.isAnd()) {
+            return intersect(predicate, timestampColumnId, input, rewriter, executionContext);
+        }
+        LogicalPlans.collectConjuncts(call, conjuncts);
+        boolean isChanged = false;
+        // Match intrinsic extraction's last-to-first order: an earlier interval prevents a later OR from becoming a
+        // union.
+        for (int i = conjuncts.size() - 1; i > -1; i--) {
+            final BoundExpression conjunct = conjuncts.getQuick(i);
+            final BoundExpression residual = intersect(conjunct, timestampColumnId, input, rewriter, executionContext);
+            conjuncts.setQuick(i, residual);
+            isChanged |= residual != conjunct;
+        }
+        // Rewrite descriptions only. The original preparation still owns its
+        // complete closure; generation independently instantiates the residual.
+        return isChanged ? rewriter.replaceConjuncts(call, conjuncts) : call;
     }
 
-    private BoundExpression intersect(BoundExpression predicate, int timestampColumnId, OutputSchema input,
+    /**
+     * Intersects the intervals with those of the conjunct and returns what they leave of it.
+     */
+    private BoundExpression intersect(BoundExpression conjunct, int timestampColumnId, OutputSchema input,
                                       BoundExpressionRewriter rewriter, SqlExecutionContext executionContext) throws SqlException {
-        if (!(predicate instanceof FunctionExpression call)) {
-            return predicate;
+        if (!(conjunct instanceof FunctionExpression call)) {
+            return conjunct;
         }
-        if (!call.isAnd()) {
-            final FunctionExpression offset = findProjectedOffset(call);
-            if (offset != null) {
-                return intersectOffset(call, offset, timestampColumnId, input, rewriter, executionContext);
-            }
+        final FunctionExpression offset = findProjectedOffset(call);
+        if (offset != null) {
+            return intersectOffset(call, offset, timestampColumnId, input, rewriter, executionContext);
         }
         final String operator = call.getName();
         if ("between".equals(operator) && call.getArgumentCount() == 3) {
@@ -371,28 +400,12 @@ public final class IntervalExtractor implements Mutable {
             } else if (negated.getArgumentCount() == 2 && FunctionResolver.isOrderingOperator(negated.getName())) {
                 remaining = intersectComparison(negated, true, timestampColumnId, input, executionContext);
             } else {
-                return predicate;
+                return conjunct;
             }
-            return remaining == null ? null : predicate;
+            return remaining == null ? null : conjunct;
         }
         if (call.getArgumentCount() != 2) {
-            return predicate;
-        }
-        if (call.isAnd()) {
-            final BoundExpression left;
-            final BoundExpression right;
-            // Match intrinsic extraction's right-leaf-first order: an earlier
-            // interval prevents a later OR from becoming a union.
-            if (call.argumentAt(1) instanceof FunctionExpression nested && nested.isAnd()) {
-                left = intersect(call.argumentAt(0), timestampColumnId, input, rewriter, executionContext);
-                right = intersect(call.argumentAt(1), timestampColumnId, input, rewriter, executionContext);
-            } else {
-                right = intersect(call.argumentAt(1), timestampColumnId, input, rewriter, executionContext);
-                left = intersect(call.argumentAt(0), timestampColumnId, input, rewriter, executionContext);
-            }
-            // Rewrite descriptions only. The original preparation still owns its
-            // complete closure; generation independently instantiates the residual.
-            return rewriter.replaceConjunction(call, left, right);
+            return conjunct;
         }
         if (call.isOr()) {
             // A union must not widen bounds already extracted from another conjunct.
@@ -401,7 +414,7 @@ public final class IntervalExtractor implements Mutable {
                 isIntrinsicFalse |= intervals.isEmptySet();
                 return null;
             }
-            return predicate;
+            return conjunct;
         }
         return intersectComparison(call, false, timestampColumnId, input, executionContext);
     }

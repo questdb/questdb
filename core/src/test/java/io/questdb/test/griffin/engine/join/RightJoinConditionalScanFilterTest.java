@@ -741,6 +741,110 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGuardOfConjunctionUnderDisjunction() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, v INT, w INT)");
+            execute("CREATE TABLE b (k INT)");
+            execute("INSERT INTO a VALUES (1, 1, 5), (2, 3, 9), (9, 7, 7)");
+            execute("INSERT INTO b VALUES (1), (2), (3)");
+            // The conjuncts over a are true on its NULL row, which leaves those over the bind variables to the guard.
+            final String sql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE (a.v IS NULL AND $1 = 3 AND $2 = 9 AND a.w IS NULL) OR a.v > 2 ORDER BY b.k";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 3);
+            bindVariableService.setInt(1, 9);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Filter guard: ($0::int=3 and $1::int=9)");
+            final String matched = "id\tk\n2\t2\n";
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("both true", matched + "null\t3\n", s -> {
+                                s.setInt(0, 3);
+                                s.setInt(1, 9);
+                            }),
+                            BindVarTuple.ok("second false", matched, s -> {
+                                s.setInt(0, 3);
+                                s.setInt(1, 8);
+                            }),
+                            BindVarTuple.ok("first false", matched, s -> {
+                                s.setInt(0, 4);
+                                s.setInt(1, 9);
+                            }),
+                            BindVarTuple.ok("first NULL", matched, s -> {
+                                s.setInt(0, Numbers.INT_NULL);
+                                s.setInt(1, 9);
+                            })
+                    ));
+
+            final String singleSql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k"
+                    + " WHERE (a.v IS NULL AND a.w IS NULL AND $1 = 4) OR a.v > 2 ORDER BY b.k";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 4);
+            assertQuery(singleSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Filter guard: $0::int=4\n");
+            assertQuery(singleSql)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("true", matched + "null\t3\n", s -> s.setInt(0, 4)),
+                            BindVarTuple.ok("false", matched, s -> s.setInt(0, 5))
+                    ));
+        });
+    }
+
+    @Test
+    public void testGuardReadsEveryThrowingConjunct() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, v INT, w INT)");
+            execute("CREATE TABLE b (k INT)");
+            // The last row of a matches no row of b, so the filter over the join does not read it.
+            execute("INSERT INTO a VALUES (1, 1, 5), (2, 3, 9), (9, 7, 7)");
+            execute("INSERT INTO b VALUES (1), (2), (3)");
+            final String sql = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.v > $1 AND a.w > $2 AND a.id > $3 ORDER BY b.k";
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2");
+            bindVariableService.setStr(1, "5");
+            bindVariableService.setStr(2, "0");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Conditional Filter guard: ($0::string<null and $1::string<null and $2::string<null)");
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("numbers", "id\tk\n2\t2\n", s -> {
+                                s.setStr(0, "2");
+                                s.setStr(1, "5");
+                                s.setStr(2, "0");
+                            }),
+                            // The first conjunct is false on the NULL row, so a guard that stops there lets the scan
+                            // of a read the last row, on which the bad text fails.
+                            BindVarTuple.ok("second reads no joined row", "id\tk\n", s -> {
+                                s.setStr(0, "3");
+                                s.setStr(1, "bad");
+                                s.setStr(2, "0");
+                            }),
+                            BindVarTuple.ok("third reads no joined row", "id\tk\n", s -> {
+                                s.setStr(0, "3");
+                                s.setStr(1, "5");
+                                s.setStr(2, "bad");
+                            }),
+                            BindVarTuple.fails("third reads a joined row", "inconvertible value: `bad` [STRING -> INT]", s -> {
+                                s.setStr(0, "2");
+                                s.setStr(1, "5");
+                                s.setStr(2, "bad");
+                            }),
+                            BindVarTuple.ok("numbers again", "id\tk\n2\t2\n", s -> {
+                                s.setStr(0, "2");
+                                s.setStr(1, "5");
+                                s.setStr(2, "0");
+                            })
+                    ));
+        });
+    }
+
+    @Test
     public void testGuardedFilterFailuresPassTheRowOrStopTheExecution() throws Exception {
         assertMemoryLeak(() -> {
             final TestBoolean guard = new TestBoolean(false);

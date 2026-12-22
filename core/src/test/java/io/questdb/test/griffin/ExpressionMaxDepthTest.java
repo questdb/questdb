@@ -25,20 +25,27 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.griffin.ExpressionParserListener;
 import io.questdb.griffin.ExpressionTreeBuilder;
+import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
+import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.Subquery;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
-import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -50,11 +57,17 @@ import org.junit.Test;
  * {@code cairo.sql.expression.max.depth}, at the first node past the limit, so that the recursive walkers of the
  * expression in binding, optimisation, code generation and execution stay within the stack of a thread of the JVM's
  * default stack size. It regroups a chain of AND or OR operators that would nest past the limit into a balanced tree
- * first.
+ * first. The planner takes conjunctions apart and combines their conjuncts anew, into one AND that holds them all, so
+ * a conjunction nests no deeper the more conjuncts it has.
  */
 public class ExpressionMaxDepthTest extends AbstractCairoTest {
     private static final Log LOG = LogFactory.getLog(ExpressionMaxDepthTest.class);
+    // half the smallest default stack, which a walker that recurses once per conjunct of LONG_CONJUNCTION overflows
+    private static final long CONJUNCTION_STACK_SIZE = 512 * 1024;
+    private static final int LONG_CONJUNCTION = 3_000;
     private static final int MAX_DEPTH = 1000;
+    // the most predicates that a conjunction of ON clause predicates nests one inside the other
+    private static final int MAX_PREDICATE_CHAIN = 128;
     private static final String TOO_DEEP = "expression is too deeply nested [max=" + MAX_DEPTH + ']';
     // the default thread stack size of the JVM on Linux x64 and Windows, the smallest among the supported platforms
     private static final long WORKER_STACK_SIZE = 1024 * 1024;
@@ -264,6 +277,92 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
             assertRowsOnly("SELECT x FROM t WHERE b", "x\n1\n3\n");
             assertExceptionNoLeakCheck("SELECT x + 1 + 1 y FROM t", 13, "expression is too deeply nested [max=1]");
             assertExceptionNoLeakCheck("SELECT x FROM t WHERE x = 1 OR x = 3", 28, "expression is too deeply nested [max=1]");
+        });
+    }
+
+    @Test
+    public void testConjunctionKeepsFoldedSubqueries() throws Exception {
+        assertMemoryLeak(() -> {
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))) {
+                final BoundExpressionRewriter rewriter = binder.getRewriter();
+                for (boolean isAppended : new boolean[]{true, false}) {
+                    final BoundExpression folded = combineColumns(rewriter, 0, 3);
+                    final Subquery subquery = new Subquery();
+                    folded.addFoldedSubquery(subquery);
+                    BoundExpression conjunction = folded;
+                    for (int i = 3; i < 10; i++) {
+                        conjunction = isAppended
+                                ? rewriter.combineConjunction(conjunction, booleanColumn(i), 0)
+                                : rewriter.combineConjunction(booleanColumn(i), conjunction, 0);
+                    }
+                    assertFoldedSubqueries(conjunction, subquery);
+
+                    final BoundExpression first = ((FunctionExpression) conjunction).argumentAt(0);
+                    assertFoldedSubqueries(rewriter.removeConjunct(conjunction, first), subquery);
+                    assertFoldedSubqueries(rewriter.retainConjuncts(conjunction, conjunct -> conjunct == first), subquery);
+                    final BoundExpressionRewriter.ConjunctSplit split = new BoundExpressionRewriter.ConjunctSplit();
+                    rewriter.splitConjuncts(conjunction, conjunct -> ((ColumnExpression) conjunct).getColumnId() % 2 == 0, split);
+                    assertFoldedSubqueries(split.getMatched(), subquery);
+                    assertFoldedSubqueries(split.getRemainder(), subquery);
+                }
+
+                // an AND that is an argument of another, as a rewrite can leave it
+                final BoundExpression nested = combineColumns(rewriter, 0, 3);
+                final Subquery subquery = new Subquery();
+                nested.addFoldedSubquery(subquery);
+                final ObjList<BoundExpression> arguments = new ObjList<>();
+                arguments.add(booleanColumn(3));
+                arguments.add(nested);
+                final BoundExpression outer = new FunctionExpression().of((FunctionExpression) combineColumns(rewriter, 3, 2), arguments, 0);
+                assertFoldedSubqueries(rewriter.removeConjunct(outer, arguments.getQuick(0)), subquery);
+                assertFoldedSubqueries(rewriter.removeConjunct(outer, ((FunctionExpression) nested).argumentAt(1)), subquery);
+            }
+        });
+    }
+
+    @Test
+    public void testConjunctionStaysFlat() throws Exception {
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        assertMemoryLeak(() -> {
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, new FunctionParser(configuration, engine.getFunctionFactoryCache()))) {
+                final BoundExpressionRewriter rewriter = binder.getRewriter();
+                // combines neighbours of a list of conjunctions until one is left: the first one grows to the right, the
+                // last one to the left, and random ones between them
+                for (int run = 0; run < 50; run++) {
+                    final int count = 2 + rnd.nextInt(500);
+                    final int firstShare = rnd.nextInt(101);
+                    final int lastShare = rnd.nextInt(101 - firstShare);
+                    final ObjList<BoundExpression> conjunctions = new ObjList<>();
+                    for (int i = 0; i < count; i++) {
+                        conjunctions.add(booleanColumn(i));
+                    }
+                    while (conjunctions.size() > 1) {
+                        final int size = conjunctions.size();
+                        final int share = rnd.nextInt(100);
+                        final int at = share < firstShare ? 0 : share < firstShare + lastShare ? size - 2 : rnd.nextInt(size - 1);
+                        conjunctions.setQuick(at, rewriter.combineConjunction(conjunctions.getQuick(at), conjunctions.getQuick(at + 1), 0));
+                        conjunctions.remove(at + 1);
+                    }
+                    assertConjuncts(conjunctions.getQuick(0), 0, count);
+                }
+
+                // two conjunctions extend one, which does not change, whichever extends it first
+                final BoundExpression shared = combineColumns(rewriter, 0, 5);
+                final BoundExpression longer = rewriter.combineConjunction(shared, combineColumns(rewriter, 5, 4), 0);
+                final BoundExpression shorter = rewriter.combineConjunction(shared, booleanColumn(5), 0);
+                final BoundExpression longest = rewriter.combineConjunction(longer, booleanColumn(9), 0);
+                assertConjuncts(shared, 0, 5);
+                assertConjuncts(longer, 0, 9);
+                assertConjuncts(shorter, 0, 6);
+                assertConjuncts(longest, 0, 10);
+                final FunctionExpression copy = new FunctionExpression().of((FunctionExpression) shared, 7);
+                Assert.assertEquals(7, copy.getPosition());
+                assertConjuncts(copy, 0, 5);
+                Assert.assertSame(shared, rewriter.retainConjuncts(shared, _ -> true));
+                Assert.assertNull(rewriter.retainConjuncts(shared, _ -> false));
+                assertConjuncts(rewriter.retainConjuncts(longest, conjunct -> ((ColumnExpression) conjunct).getColumnId() > 2), 3, 7);
+                Assert.assertEquals(3, ((ColumnExpression) rewriter.retainConjuncts(longest, conjunct -> ((ColumnExpression) conjunct).getColumnId() == 3)).getColumnId());
+            }
         });
     }
 
@@ -586,6 +685,157 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLongConjunctionErrors() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyedTables();
+            final String[] queries = {
+                    "SELECT a.k FROM a ASOF JOIN b ON a.k = b.k AND #", "unsupported ASOF join expression [expr='a.x != 1001 and a.x != 1002",
+                    "SELECT a.k FROM a LT JOIN b ON a.k = b.k AND #", "unsupported LT join expression [expr='a.x != 1001 and a.x != 1002",
+                    "SELECT a.k FROM a SPLICE JOIN b ON a.k = b.k AND #", "unsupported SPLICE join expression [expr='a.x != 1001 and a.x != 1002",
+            };
+            TestUtils.runOnStack(CONJUNCTION_STACK_SIZE, () -> {
+                for (int i = 0; i < queries.length; i += 2) {
+                    for (int count : new int[]{MAX_PREDICATE_CHAIN, MAX_PREDICATE_CHAIN + 1, LONG_CONJUNCTION}) {
+                        final String sql = queries[i].replace("#", exclusions("a.x", 1_001, count));
+                        // the error points at the operator of the last conjunct
+                        assertExceptionNoLeakCheck(sql, sql.lastIndexOf("!="), queries[i + 1]);
+                    }
+                }
+                final String[] sources = {
+                        "a", "a JOIN b ON a.k = b.k", "a LEFT JOIN b ON a.k = b.k", "a RIGHT JOIN b ON a.k = b.k", "a FULL JOIN b ON a.k = b.k",
+                        "a CROSS JOIN b", "a ASOF JOIN b ON a.k = b.k", "a LT JOIN b ON a.k = b.k", "a SPLICE JOIN b ON a.k = b.k"
+                };
+                for (String source : sources) {
+                    for (int count : new int[]{2, LONG_CONJUNCTION}) {
+                        final String sql = "SELECT a.k FROM " + source + " WHERE " + exclusions("a.x", 1_001, count) + " AND a.x";
+                        assertExceptionNoLeakCheck(sql, sql.lastIndexOf("a.x"), "expression type mismatch, expected: BOOLEAN, actual: LONG");
+                    }
+                }
+            });
+            final String shape = "SELECT a.k FROM a ASOF JOIN b ON a.k = b.k AND ";
+            final String ten = exclusions("a.x", 1, 10);
+            assertExceptionNoLeakCheck(shape + ten, (shape + ten).lastIndexOf("!="), "unsupported ASOF join expression [expr='" + ten.replace("AND", "and") + "']");
+        });
+    }
+
+    @Test
+    public void testLongConjunctions() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyedTables();
+            // a.x is 1 to 8, and b matches each row of a, so the filter keeps 1, 3, 4, 6 and 8
+            final String[] queries = {
+                    "SELECT a.k FROM a WHERE # ORDER BY k",
+                    "SELECT a.k, b.y FROM a JOIN b ON a.k = b.k WHERE # ORDER BY k",
+                    "SELECT a.k, b.y FROM a JOIN b ON a.k = b.k AND # ORDER BY k",
+                    "SELECT a.k, b.y FROM a LEFT JOIN b ON a.k = b.k WHERE # ORDER BY k",
+                    "SELECT a.k, b.y FROM a LEFT JOIN b ON a.k = b.k AND # ORDER BY k",
+                    "SELECT a.k, b.y FROM a RIGHT JOIN b ON a.k = b.k WHERE # ORDER BY k",
+                    "SELECT a.k, b.y FROM a RIGHT JOIN b ON a.k = b.k AND # ORDER BY y",
+                    "SELECT a.k, b.y FROM a FULL JOIN b ON a.k = b.k WHERE # ORDER BY k",
+                    "SELECT a.k, b.y FROM a ASOF JOIN b ON a.k = b.k WHERE # ORDER BY k",
+                    "SELECT a.k, b.y FROM a LT JOIN b ON a.k = b.k WHERE # ORDER BY k",
+                    "SELECT a.k, b.y FROM a SPLICE JOIN b ON a.k = b.k WHERE # ORDER BY k",
+                    "SELECT a.k, b.y FROM a CROSS JOIN b WHERE # ORDER BY k, y",
+                    "SELECT a.k, b.y, c.y cy FROM a JOIN b ON a.k = b.k RIGHT JOIN b c ON a.k = c.k WHERE # ORDER BY k",
+                    "SELECT a.k, sum(b.y) FROM a WINDOW JOIN b ON (a.k = b.k) RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING WHERE # ORDER BY k",
+                    "SELECT h.offset / 1_000_000 o, sum(b.y) FROM a HORIZON JOIN b ON (a.k = b.k) RANGE FROM 0s TO 2s STEP 1s AS h WHERE # ORDER BY o",
+                    "SELECT a.k FROM (SELECT k, x FROM a WHERE k != 4) a WHERE # ORDER BY k",
+                    "SELECT a.k, b.y FROM (SELECT k, x FROM a WHERE k != 4) a RIGHT JOIN b ON a.k = b.k WHERE # ORDER BY k",
+                    "SELECT a.k, b.y FROM (SELECT DISTINCT k, x FROM a) a JOIN b ON a.k = b.k WHERE # ORDER BY k",
+                    "SELECT a.k, a.x FROM (SELECT k, x FROM a UNION ALL SELECT k, y FROM b) a WHERE # ORDER BY k",
+                    "SELECT b.k, l.x FROM b JOIN LATERAL (SELECT a.x FROM a WHERE a.k = b.k AND #) l ORDER BY k",
+                    "SELECT b.k, l.c FROM b CROSS JOIN LATERAL (SELECT count(*) c FROM a WHERE a.k = b.k AND #) l ORDER BY k",
+                    "SELECT b.k FROM b WHERE b.s IN (SELECT a.s FROM a JOIN b ON a.k = b.k WHERE #) ORDER BY k",
+                    "SELECT count() FROM a JOIN b ON a.k = b.k WHERE NOT (#)",
+            };
+            final String[] slaveQueries = {
+                    "SELECT a.k, b.x FROM a LEFT JOIN b2 b ON a.k = b.k AND # ORDER BY k",
+                    "SELECT a.k, sum(b.x) FROM a WINDOW JOIN b2 b ON (a.k = b.k AND #) RANGE BETWEEN 1 second PRECEDING AND 1 second FOLLOWING ORDER BY k",
+                    "SELECT h.offset / 1_000_000 o, sum(b.x) FROM a HORIZON JOIN b2 b ON (a.k = b.k AND #) RANGE FROM 0s TO 2s STEP 1s AS h ORDER BY o",
+            };
+            final int jitMode = sqlExecutionContext.getJitMode();
+            try {
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                    sqlExecutionContext.setJitMode(mode);
+                    TestUtils.runOnStack(CONJUNCTION_STACK_SIZE, () -> {
+                        assertRowsOnly("SELECT a.k FROM a JOIN b ON a.k = b.k WHERE " + longExclusions("a.x") + " ORDER BY k", "k\n1\n3\n4\n6\n8\n");
+                        for (String query : queries) {
+                            assertLongConjunction(query, "a.x");
+                        }
+                        for (String query : slaveQueries) {
+                            assertLongConjunction(query, "b.x");
+                        }
+                    });
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
+
+            TestUtils.runOnStack(CONJUNCTION_STACK_SIZE, () -> {
+                // conjuncts that read both sides
+                final StringBuilder bothSides = new StringBuilder("a.x != b.y + 1");
+                for (int i = 1; i < LONG_CONJUNCTION; i++) {
+                    bothSides.append(" AND a.x > b.y - ").append(i);
+                }
+                bothSides.append(" AND a.x + b.y != 6");
+                for (String join : new String[]{"JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "ASOF JOIN"}) {
+                    assertRowsOnly("SELECT a.k FROM a " + join + " b ON a.k = b.k WHERE " + bothSides + " ORDER BY k", "k\n1\n2\n4\n5\n6\n7\n8\n");
+                }
+
+                execute("UPDATE a SET k = -a.k FROM b WHERE a.k = b.k AND " + longExclusions("a.x"));
+                assertRowsOnly("SELECT k FROM a", "k\n-1\n2\n-3\n-4\n5\n-6\n7\n-8\n");
+            });
+        });
+    }
+
+    @Test
+    public void testLongConjunctionPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyedTables();
+            for (int count : new int[]{2, 4, 5, 16, 17, 200}) {
+                final String filter = "filter: (" + exclusions("k", 1, count).replace("AND", "and").replace(" != ", "!=") + ")\n";
+                assertQuery("SELECT k FROM a WHERE " + exclusions("k", 1, count))
+                        .noLeakCheck()
+                        .assertsPlanContaining(filter);
+                assertQuery("SELECT k FROM a WHERE k != 1 AND (" + exclusions("k", 2, count - 1) + ")")
+                        .noLeakCheck()
+                        .assertsPlanContaining(filter);
+            }
+        });
+    }
+
+    @Test
+    public void testLongMixedConjunctions() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyedTables();
+            // a conjunct or a disjunct for each value from 1001, which no row holds, around ones that reject the rows 2
+            // and 5
+            final StringBuilder orsInAnd = new StringBuilder("(a.x != 2 OR a.k < 0)");
+            final StringBuilder andsInOr = new StringBuilder("(a.x > 2 AND a.k != 5) OR a.x = 1");
+            final StringBuilder notOr = new StringBuilder("NOT (a.x = 2");
+            final StringBuilder longOrs = new StringBuilder("(a.x != 2 OR a.x = 1001");
+            for (int i = 0; i < LONG_CONJUNCTION; i++) {
+                final int value = 1_001 + i;
+                orsInAnd.append(" AND (a.x != ").append(value).append(" OR a.k < 0)");
+                andsInOr.append(" OR (a.x = ").append(value).append(" AND a.k > 0)");
+                notOr.append(" OR a.x = ").append(value);
+                longOrs.append(" OR a.x = ").append(value);
+            }
+            orsInAnd.append(" AND (a.x != 5 OR a.k < 0)");
+            notOr.append(" OR a.x = 5)");
+            longOrs.append(") AND (a.x != 5 OR a.k < 0) AND ").append(exclusions("a.x", 1_001, LONG_CONJUNCTION));
+            final String expected = "k\n1\n3\n4\n6\n7\n8\n";
+            TestUtils.runOnStack(CONJUNCTION_STACK_SIZE, () -> {
+                for (CharSequence filter : new CharSequence[]{orsInAnd, andsInOr, notOr, longOrs}) {
+                    assertRowsOnly("SELECT a.k FROM a WHERE " + filter + " ORDER BY k", expected);
+                    assertRowsOnly("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE " + filter + " ORDER BY k", expected);
+                    assertRowsOnly("SELECT a.k FROM a RIGHT JOIN b ON a.k = b.k WHERE " + filter + " ORDER BY k", expected);
+                }
+            });
+        });
+    }
+
+    @Test
     public void testMixedChainPastLimit() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
@@ -757,6 +1007,37 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     }
 
     /**
+     * Asserts that one AND holds the {@code count} columns from {@code firstId}, in order.
+     */
+    private static void assertConjuncts(BoundExpression conjunction, int firstId, int count) {
+        final FunctionExpression and = (FunctionExpression) conjunction;
+        Assert.assertTrue(and.isAnd());
+        Assert.assertEquals(count, and.getArgumentCount());
+        Assert.assertEquals(count, and.getArguments().size());
+        Assert.assertEquals(count, and.getArgumentPositions().size());
+        for (int i = 0; i < count; i++) {
+            Assert.assertEquals(firstId + i, ((ColumnExpression) and.argumentAt(i)).getColumnId());
+            Assert.assertSame(and.argumentAt(i), and.getArguments().getQuick(i));
+            Assert.assertEquals(and.argumentAt(i).getPosition(), and.getArgumentPosition(i));
+        }
+    }
+
+    /**
+     * Asserts that the expression records the sub-query folded into it, once and in no other part of it.
+     */
+    private static void assertFoldedSubqueries(BoundExpression expression, Subquery subquery) {
+        final ObjList<Subquery> subqueries = new ObjList<>();
+        expression.walk(part -> {
+            if (part.hasFoldedSubqueries()) {
+                subqueries.addAll(part.getFoldedSubqueries());
+            }
+            return TreeWalk.CONTINUE;
+        });
+        Assert.assertEquals(1, subqueries.size());
+        Assert.assertSame(subquery, subqueries.getQuick(0));
+    }
+
+    /**
      * The offset of the n-th operator, counted from 1, in an {@link #alternatingChain} of at least n operators.
      */
     private static int alternatingOperatorOffset(String chain, int n) {
@@ -873,12 +1154,27 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
         }
     }
 
+    private static ColumnExpression booleanColumn(int columnId) {
+        return new ColumnExpression().of(columnId, ColumnType.BOOLEAN, 10 * columnId, true, false);
+    }
+
     private static String chain(String operand, String operator, int operandCount) {
         final StringBuilder sb = new StringBuilder(operand);
         for (int i = 1; i < operandCount; i++) {
             sb.append(operator).append(operand);
         }
         return sb.toString();
+    }
+
+    /**
+     * Combines {@code count} columns from {@code lo}, one at a time.
+     */
+    private static BoundExpression combineColumns(BoundExpressionRewriter rewriter, int lo, int count) throws SqlException {
+        BoundExpression conjunction = null;
+        for (int i = lo; i < lo + count; i++) {
+            conjunction = rewriter.combineConjunction(conjunction, booleanColumn(i), 0);
+        }
+        return conjunction;
     }
 
     private static void createCorrelatedTables() throws Exception {
@@ -896,6 +1192,16 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                     (1, 6, '2024-01-02T00:00:00.000000Z'),
                     (2, 7, '2024-01-03T00:00:00.000000Z')
                 """);
+    }
+
+    /**
+     * Two tables with a row for each key from 1 to 8, which every other column but the time repeats, and a third that
+     * names the value of the second x.
+     */
+    private static void createKeyedTables() throws Exception {
+        execute("CREATE TABLE a AS (SELECT x::INT k, x, x::STRING::SYMBOL s, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(8)) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE b AS (SELECT k, x y, s, (ts::LONG - 1)::TIMESTAMP ts FROM a) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("CREATE TABLE b2 AS (SELECT k, y x, ts FROM b) TIMESTAMP(ts) PARTITION BY DAY");
     }
 
     private static void createTable() throws Exception {
@@ -931,6 +1237,17 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     }
 
     /**
+     * Conjuncts the column to none of {@code count} values from {@code lo}.
+     */
+    private static String exclusions(String column, int lo, int count) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            sb.append(i > 0 ? " AND " : "").append(column).append(" != ").append(lo + i);
+        }
+        return sb.toString();
+    }
+
+    /**
      * A chain of {@code terms} ORs over the operand {@code deep} and b: left-deep after a deep first operand (shape 0),
      * right-nested around a deep last operand (shape 1), right-nested over AND conjunctions (shape 2), left-deep around
      * a deep operand in the middle (shape 3), or left-deep after a deep first operand over groups that each start with
@@ -944,6 +1261,16 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
             case 3 -> "b OR ".repeat(terms / 2) + deep + " OR b".repeat(terms - terms / 2);
             default -> deep + " OR ((b AND b) OR b)".repeat(terms / 2);
         };
+    }
+
+    /**
+     * {@link #LONG_CONJUNCTION} conjuncts, of which the first, the one in the middle and the last reject the values 2,
+     * 5 and 7 and the others no value of the column.
+     */
+    private static String longExclusions(String column) {
+        final int half = LONG_CONJUNCTION / 2;
+        return column + " != 2 AND " + exclusions(column, 1_001, half) + " AND " + column + " != 5 AND "
+                + exclusions(column, 1_001 + half, half) + " AND " + column + " != 7";
     }
 
     private static String nest(String open, String inner, String close, int count) {
@@ -1016,24 +1343,7 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     }
 
     private static void runOnWorkerStack(TestUtils.LeakProneCode code) throws Exception {
-        final Throwable[] failure = new Throwable[1];
-        final Thread thread = new Thread(null, () -> {
-            try {
-                code.run();
-            } catch (Throwable th) {
-                failure[0] = th;
-            } finally {
-                Path.clearThreadLocals();
-            }
-        }, "expression-depth", WORKER_STACK_SIZE);
-        thread.start();
-        thread.join();
-        if (failure[0] instanceof Exception e) {
-            throw e;
-        }
-        if (failure[0] instanceof Error e) {
-            throw e;
-        }
+        TestUtils.runOnStack(WORKER_STACK_SIZE, code);
     }
 
     /**
@@ -1047,6 +1357,21 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
             }
         }
         return values;
+    }
+
+    /**
+     * Asserts that the query, whose filter # stands for, returns the same rows, at least one, for
+     * {@link #longExclusions} as for the three conjuncts of it that reject a value.
+     */
+    private void assertLongConjunction(String query, String column) throws Exception {
+        final StringSink expected = new StringSink();
+        printSql(query.replace("#", column + " != 2 AND " + column + " != 5 AND " + column + " != 7"), expected);
+        Assert.assertTrue(query, Chars.indexOf(expected, '\n') < expected.length() - 1);
+        try {
+            assertRowsOnly(query.replace("#", longExclusions(column)), expected.toString());
+        } catch (Throwable th) {
+            throw new AssertionError(query + ": " + th, th);
+        }
     }
 
     /**
