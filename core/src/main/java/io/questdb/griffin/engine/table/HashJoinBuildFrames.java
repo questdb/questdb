@@ -631,7 +631,9 @@ public final class HashJoinBuildFrames implements HashJoinPayloadSource, Mutable
         while ((frame = frameCursor.next()) != null) {
             final long frameRows = frame.getPartitionHi() - frame.getPartitionLo();
             frameRowCounts.add(frameRows);
-            addressCache.add(frameIndex++, frame);
+            addressCache.add(frameIndex, frame);
+            assert addressCache.getCoveredIndexReader(frameIndex) == null : "hash join build over metadata-only covered frames";
+            frameIndex++;
             rowCount += frameRows;
             maxFrameRows = Math.max(maxFrameRows, frameRows);
         }

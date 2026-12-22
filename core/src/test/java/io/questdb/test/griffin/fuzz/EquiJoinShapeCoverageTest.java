@@ -24,8 +24,13 @@
 
 package io.questdb.test.griffin.fuzz;
 
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.StringSink;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.ParallelHashJoinTestUtils;
 import io.questdb.test.griffin.fuzz.clauses.EquiJoinClause;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.types.DoubleType;
@@ -36,10 +41,14 @@ import io.questdb.test.griffin.fuzz.types.SymbolType;
 import io.questdb.test.griffin.fuzz.types.TimestampType;
 import io.questdb.test.griffin.fuzz.types.VarcharKeyType;
 import io.questdb.test.griffin.fuzz.types.VarcharType;
+import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Arrays;
+import java.util.List;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -57,13 +66,22 @@ import java.util.regex.Pattern;
  * stage runs as its right row filter, and those that stay after them. And pins
  * {@link EquiJoinClause#unwrapLimitForm(String)} and {@link EquiJoinClause#closing(String, int)},
  * through which this test and {@link EquiJoinStarShapeCoverageTest} read a query of a LIMIT form
- * and the parentheses of any query.
+ * and the parentheses of any query. Pins the inputs that scan a covering index too, over tables that
+ * have one: their forms, on either side of a join, their keys, and their plans over real tables.
  * <p>
  * The generator is random, so each assertion runs over a corpus; the seed is fixed so a failure
  * is reproducible.
  */
-public class EquiJoinShapeCoverageTest {
+public class EquiJoinShapeCoverageTest extends AbstractCairoTest {
     private static final int CORPUS_SIZE = 4_000;
+    // The inputs that scan a covering index, see EquiJoinClause: the columns they expose, the indexed
+    // SYMBOL column and the input's alias. The bare one, and those that filter a window sub-query by an
+    // included column and by the timestamp.
+    private static final Pattern[] COVERING_INPUTS = {
+            Pattern.compile("\\(SELECT ([\\w, ]+) FROM \\w+ WHERE (\\w+) = 's1'\\) (l|r\\d*) "),
+            Pattern.compile("\\(SELECT ([\\w, ]+) FROM \\(SELECT \\1, lag\\(ts\\) OVER \\(PARTITION BY (\\w+) ORDER BY ts\\) unread FROM \\w+\\) WHERE \\2 = 's1' AND \\w+ IS NOT NULL\\) (l|r\\d*) "),
+            Pattern.compile("\\(SELECT ([\\w, ]+) FROM \\(SELECT \\1, lag\\(ts\\) OVER \\(PARTITION BY (\\w+) ORDER BY ts\\) unread FROM \\w+\\) WHERE \\2 = 's1' AND ts >= '2024-01-01T06:00:00\\.000000Z'\\) (l|r\\d*) "),
+    };
     private static final int GENERATOR_DRAWS = 20_000;
     // Queries of the corpus that pins the conjuncts of a swap-prone first join's WHERE: a third of the
     // star's INNER first joins are swap-prone, a fourth of those compare the two inputs in the WHERE,
@@ -537,6 +555,154 @@ public class EquiJoinShapeCoverageTest {
     }
 
     @Test
+    public void testCoveringInputsKeyOnColumnsTheyExpose() {
+        // A covering input exposes its SYMBOL column, the columns that the index includes and the timestamp.
+        // A join that draws a key of these columns keeps it, whichever side the input is on. Any other key
+        // gives way to the SYMBOL column that the tables share, or to the timestamps when the input lacks
+        // that column too. A seed's first draws take the inputs and the key, so its query over tables
+        // without an index shows the key that it drew.
+        final String[][] indexes = {
+                {"sym", "c0", "c2"},
+                {"sym", "k", "c1"},
+                {"c3", "lk", "vk"},
+        };
+        for (String[] index : indexes) {
+            final Set<String> covered = Set.of(index[0], index[1], index[2], "ts");
+            final String fallback = covered.contains("sym") ? "l\\.sym(?:_v)? = r\\.sym(?:_v)?" : "l\\.ts = r\\.ts";
+            final ObjList<FuzzTable> plainTables = tables(null);
+            final ObjList<FuzzTable> coveringTables = tables(index[0], index[1], index[2]);
+            final Rnd rnd = new Rnd(0x5eed, 0xc0e5);
+            int kept = 0;
+            int replaced = 0;
+            for (int i = 0; i < CORPUS_SIZE; i++) {
+                final long s0 = rnd.nextLong();
+                final long s1 = rnd.nextLong();
+                final String sql = EquiJoinClause.generate(new Rnd(s0, s1), coveringTables.getQuick(0), coveringTables.getQuick(1), null, false).sql();
+                final String aliases = coveringAlias(sql, "l") + coveringAlias(sql, "r");
+                if (aliases.isEmpty()) {
+                    continue;
+                }
+                final String drawnKey = firstKey(EquiJoinClause.generate(new Rnd(s0, s1), plainTables.getQuick(0), plainTables.getQuick(1), null, false).sql());
+                boolean isExposed = true;
+                final Matcher column = Pattern.compile("([" + aliases + "])\\.(\\w+)").matcher(drawnKey);
+                while (column.find()) {
+                    isExposed &= covered.contains(column.group(2));
+                }
+                final String key = firstKey(sql);
+                if (isExposed) {
+                    Assert.assertEquals(sql, drawnKey, key);
+                    kept++;
+                } else {
+                    Assert.assertTrue(sql + "\ndrew " + drawnKey, key.matches(fallback));
+                    replaced++;
+                }
+            }
+            final String counts = Arrays.toString(index) + ": kept " + kept + ", replaced " + replaced;
+            Assert.assertTrue(counts, kept > 0);
+            Assert.assertTrue(counts, replaced > 0);
+        }
+    }
+
+    @Test
+    public void testCoveringInputsOnEitherSide() {
+        // An input over a table whose index covers other columns takes each covering form now and then, on
+        // the left, in the first join and in a later one, and the query reads no column of it that the
+        // index does not cover. An input over a table whose index covers none takes no such form: a seed
+        // draws the same query over it as over a table without an index. The forms draw nothing of their
+        // own, so a seed whose query takes none draws the same query over either kind of table.
+        final ObjList<FuzzTable> plainTables = tables(null);
+        final ObjList<FuzzTable> bareIndexTables = tables("sym");
+        final ObjList<FuzzTable> coveringTables = tables("sym", "c0", "c2");
+        final Set<String> covered = Set.of("sym", "c0", "c2", "ts");
+        final Rnd rnd = new Rnd(0x5eed, 0xc0e4);
+        final int[][] inputs = new int[COVERING_INPUTS.length][3];
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            final long s0 = rnd.nextLong();
+            final long s1 = rnd.nextLong();
+            final Rnd plainRnd = new Rnd(s0, s1);
+            final String plain = EquiJoinClause.generate(plainRnd, plainTables.getQuick(0), plainTables.getQuick(1), plainTables, null, false).sql();
+            final Rnd bareIndexRnd = new Rnd(s0, s1);
+            Assert.assertEquals(plain, EquiJoinClause.generate(bareIndexRnd, bareIndexTables.getQuick(0), bareIndexTables.getQuick(1), bareIndexTables, null, false).sql());
+            Assert.assertEquals(plain, plainRnd.getSeed0(), bareIndexRnd.getSeed0());
+            Assert.assertEquals(plain, plainRnd.getSeed1(), bareIndexRnd.getSeed1());
+            final Rnd coveringRnd = new Rnd(s0, s1);
+            final String sql = EquiJoinClause.generate(coveringRnd, coveringTables.getQuick(0), coveringTables.getQuick(1), coveringTables, null, false).sql();
+            boolean hasCoveringInput = false;
+            for (int form = 0; form < COVERING_INPUTS.length; form++) {
+                Assert.assertFalse(plain, COVERING_INPUTS[form].matcher(plain).find());
+                final Matcher input = COVERING_INPUTS[form].matcher(EquiJoinClause.unwrapLimitForm(sql));
+                while (input.find()) {
+                    hasCoveringInput = true;
+                    Assert.assertEquals(sql, covered, Set.copyOf(List.of(input.group(1).split(", "))));
+                    final String alias = input.group(3);
+                    inputs[form][alias.equals("l") ? 0 : alias.equals("r") ? 1 : 2]++;
+                    // Past the names that FuzzNames garbles.
+                    final Matcher column = Pattern.compile("\\b" + alias + "\\.(?!bork_)(\\w+)").matcher(sql);
+                    while (column.find()) {
+                        Assert.assertTrue(alias + '.' + column.group(1) + " in " + sql, covered.contains(column.group(1)));
+                    }
+                }
+            }
+            if (!hasCoveringInput) {
+                Assert.assertEquals(plain, sql);
+                Assert.assertEquals(plain, plainRnd.getSeed0(), coveringRnd.getSeed0());
+                Assert.assertEquals(plain, plainRnd.getSeed1(), coveringRnd.getSeed1());
+            }
+        }
+        for (int form = 0; form < COVERING_INPUTS.length; form++) {
+            for (int side = 0; side < 3; side++) {
+                Assert.assertTrue("no covering input " + form + " on side " + side + " in " + Arrays.deepToString(inputs), inputs[form][side] > 0);
+            }
+        }
+    }
+
+    @Test
+    public void testCoveringInputsScanTheIndexUnderAnOrdinaryJoin() throws Exception {
+        // Over real tables, each covering form on each side compiles to a scan of the covering index, and
+        // the only join of its query to the ordinary plan, though the parallel hash join is on. The other
+        // side reads a table without an index, so the scan is the covering input's. A condition of the
+        // query that contradicts the input's leaves no scan.
+        assertMemoryLeak(() -> {
+            sqlExecutionContext.setParallelHashJoinEnabled(true);
+            final FuzzTable covering = tables("sym", "c0", "c2").getQuick(0);
+            final FuzzTable plain = tables(null).getQuick(1);
+            createTable(covering);
+            createTable(plain);
+            final Rnd rnd = new Rnd(0x5eed, 0xc0e6);
+            final int[][] scans = new int[COVERING_INPUTS.length][2];
+            for (int side = 0; side < 2; side++) {
+                final FuzzTable left = side == 0 ? covering : plain;
+                final FuzzTable right = side == 0 ? plain : covering;
+                for (int i = 0; i < CORPUS_SIZE; i++) {
+                    final String sql = EquiJoinClause.generate(rnd, left, right, null, false).sql();
+                    for (int form = 0; form < COVERING_INPUTS.length; form++) {
+                        if (!COVERING_INPUTS[form].matcher(sql).find()) {
+                            continue;
+                        }
+                        final String plan;
+                        try (RecordCursorFactory factory = select(sql)) {
+                            plan = ParallelHashJoinTestUtils.plan(factory, sqlExecutionContext);
+                        } catch (SqlException e) {
+                            // A generated condition that does not compile fails the query in every plan.
+                            continue;
+                        }
+                        if (!plan.contains("Empty table")) {
+                            TestUtils.assertContains(plan, "CoveringIndex ");
+                            Assert.assertFalse(sql + '\n' + plan, plan.contains("Hash Join workers:"));
+                            scans[form][side]++;
+                        }
+                    }
+                }
+            }
+            for (int form = 0; form < COVERING_INPUTS.length; form++) {
+                for (int side = 0; side < 2; side++) {
+                    Assert.assertTrue("no scan of covering input " + form + " on side " + side + " in " + Arrays.deepToString(scans), scans[form][side] > 0);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testFaultFunctionReachesEverySite() {
         // A fault query carries test_fault() at the head of its WHERE clause, in a join's ON
         // residual, which a LEFT join runs for each pair on the workers, or in the WHERE clause of a
@@ -867,6 +1033,19 @@ public class EquiJoinShapeCoverageTest {
         }
     }
 
+    // The alias itself when a covering form is its input, and an empty string otherwise.
+    private static String coveringAlias(String sql, String alias) {
+        for (Pattern input : COVERING_INPUTS) {
+            final Matcher matcher = input.matcher(sql);
+            while (matcher.find()) {
+                if (matcher.group(3).equals(alias)) {
+                    return alias;
+                }
+            }
+        }
+        return "";
+    }
+
     private static String corpus() {
         final Rnd rnd = new Rnd(0x5eed, 0xe7a1);
         final FuzzTable left = table("t0");
@@ -877,6 +1056,29 @@ public class EquiJoinShapeCoverageTest {
             corpus.append(query.sql()).append('\n');
         }
         return corpus.toString();
+    }
+
+    // Creates the table with its index and 150 rows, as FuzzTableFactory creates one.
+    private static void createTable(FuzzTable table) throws SqlException {
+        final StringSink ddl = new StringSink();
+        final StringSink values = new StringSink();
+        for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+            final FuzzColumn column = table.getColumn(i);
+            ddl.put(i > 0 ? ", " : "").put(column.getName()).put(' ').put(column.getType().getDdl());
+            if (column.isIndexed()) {
+                column.getIndex().appendDdl(ddl);
+            }
+            values.put(i > 0 ? ", " : "").put(column.getName().equals("ts") ? "timestamp_sequence('2024-01-01', 1_800_000_000L)" : column.getType().getRndCall());
+        }
+        execute("CREATE TABLE " + table.getName() + " (" + ddl + ") TIMESTAMP(ts) PARTITION BY DAY");
+        execute("INSERT INTO " + table.getName() + " SELECT " + values + " FROM long_sequence(150)");
+    }
+
+    // The key of the query's first join: the equalities that its ON condition starts with.
+    private static String firstKey(String sql) {
+        final Matcher key = Pattern.compile("[lr]\\.\\w+ = [lr]\\.\\w+(?: AND [lr]\\.\\w+ = [lr]\\.\\w+)*").matcher(sql);
+        Assert.assertTrue(sql, key.find(sql.indexOf(" ON ") + 4) && key.start() == sql.indexOf(" ON ") + 4);
+        return key.group();
     }
 
     // The query from its FROM to its ON condition: the inputs and the keys, which a bind variable
@@ -997,6 +1199,25 @@ public class EquiJoinShapeCoverageTest {
         final FuzzTable plain = table(name);
         return new FuzzTable(name, plain.getColumns(), "ts", FuzzTableFactory.ParquetMode.NONE, null, null, null,
                 new FuzzStorage(true, true, new ObjList<>(), 0, -1, true));
+    }
+
+    // t0 and t1, each table()'s columns and a second SYMBOL column, c3. Both have a posting index on the
+    // given column, which includes the others given, or none.
+    private static ObjList<FuzzTable> tables(@Nullable String indexedColumn, String... included) {
+        final ObjList<FuzzTable> tables = new ObjList<>();
+        for (String name : new String[]{"t0", "t1"}) {
+            final ObjList<FuzzColumn> columns = table(name).getColumns();
+            columns.insert(columns.size() - 1, 1, new FuzzColumn("c3", SymbolType.INSTANCE));
+            for (int i = 0, n = columns.size(); i < n; i++) {
+                final FuzzColumn column = columns.getQuick(i);
+                if (column.getName().equals(indexedColumn)) {
+                    final ObjList<String> coveringColumns = new ObjList<>(included);
+                    columns.setQuick(i, new FuzzColumn(column.getName(), column.getType(), new FuzzIndex(FuzzIndex.Kind.POSTING, coveringColumns)));
+                }
+            }
+            tables.add(new FuzzTable(name, columns, "ts"));
+        }
+        return tables;
     }
 
     private static FuzzTable table(String name) {

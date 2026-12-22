@@ -747,6 +747,29 @@ public class HashJoinBuildFramesTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMetadataOnlyCoveredFramesAreRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            // The covering scan of one symbol hands out frames without addresses, which name the posting
+            // reader to decode them through; that of several symbols decodes its frames first. The build
+            // reads addresses alone, and would take the former for frames that lack every column.
+            execute("CREATE TABLE covered (s SYMBOL INDEX TYPE POSTING INCLUDE (k, v), k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO covered SELECT ('s' || (x % 2))::SYMBOL, x::INT, x, timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(10)");
+            try (RecordCursorFactory oneSymbol = select("SELECT k, v FROM covered WHERE s = 's1'");
+                 RecordCursorFactory twoSymbols = select("SELECT k, v FROM covered WHERE s IN ('s0', 's1')");
+                 HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, ints(1), oneSymbol.getMetadata())) {
+                final AssertionError error = Assert.assertThrows(AssertionError.class, () -> frames.of(oneSymbol, sqlExecutionContext));
+                Assert.assertEquals("hash join build over metadata-only covered frames", error.getMessage());
+                // The caller's cleanup leaves no reader behind, and the frames serve another build.
+                frames.clear();
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+                frames.of(twoSymbols, sqlExecutionContext);
+                Assert.assertEquals(10, frames.getRowCount());
+                frames.clear();
+            }
+        });
+    }
+
+    @Test
     public void testOpenInScanOrderBuildsChainsAsLongChain() throws Exception {
         assertMemoryLeak(() -> {
             for (String sql : FrameBuilds.SCAN_ORDER_TABLES) {

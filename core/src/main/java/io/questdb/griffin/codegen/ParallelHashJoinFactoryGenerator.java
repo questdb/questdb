@@ -66,6 +66,7 @@ import io.questdb.griffin.plan.logical.MatchFilterScope;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
+import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
@@ -85,7 +86,8 @@ import org.jetbrains.annotations.Nullable;
  * alone, a star join, as a stage of its own. The generator decides it from the plan that operator planning settled,
  * before it builds the inputs, since the operator steals the parallel filters of its inputs: each input is a table
  * scan, possibly under a filter the operator steals and under column projections, see {@link #frameSource}, which it
- * reads as {@link HashJoinAggregationPlanning#inputRead} says, as the GROUP BY fused into a hash join does.
+ * reads as {@link HashJoinAggregationPlanning#inputRead} says, as the GROUP BY fused into a hash join does. An input
+ * that reads its table through a symbol index, covering or not, keeps the serial join, see {@link #isTableFrameSource}.
  * <p>
  * The operator keeps the order and the designated timestamp of the serial joins it replaces, and answers the questions
  * about its order as the plan derives the answers for them, see
@@ -100,6 +102,8 @@ import org.jetbrains.annotations.Nullable;
  * the operator's last, and that filter runs over the operator's rows as the serial plan runs it.
  */
 final class ParallelHashJoinFactoryGenerator {
+    private static final PlanVisitor PAGE_FRAME_SCANS = plan -> plan instanceof ScanPlan scan
+            && scan.getAccessPath() != ScanPlan.AccessPath.PAGE_FRAMES ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final BytecodeAssembler asm;
     private final SqlCodeGenerator codeGenerator;
     private final CairoConfiguration configuration;
@@ -323,9 +327,10 @@ final class ParallelHashJoinFactoryGenerator {
 
     /**
      * How the operator reads the page frames of a frame source, see {@link HashJoinAggregationPlanning#inputRead}: those
-     * of a table scan, possibly under a filter it steals, or those of any other plan whose factory serves page frames,
-     * such as {@code read_parquet()}, possibly under a parallel filter it steals; null when it can read neither. A frame
-     * source without a copy of its rows serves its page frames in the order its record cursor returns their rows.
+     * of a table scan, possibly under a filter it steals, or those of any other plan whose factory serves the page frames
+     * of its tables, see {@link #isTableFrameSource}, such as {@code read_parquet()}, possibly under a parallel filter it
+     * steals; null when it can read neither, as for a source that reads a table through a symbol index, covering or not. A
+     * frame source without a copy of its rows serves its page frames in the order its record cursor returns their rows.
      */
     private static HashJoinAggregation.@Nullable InputRead inputRead(LogicalPlan source) {
         if (source.getOutputCopy() != null) {
@@ -339,7 +344,7 @@ final class ParallelHashJoinFactoryGenerator {
         if (frameScan != null) {
             return isLimitedFilterStolen(source, frameScan) ? HashJoinAggregation.InputRead.STOLEN_FILTER : null;
         }
-        if (PhysicalProperties.supportsPageFrameCursor(source) == PhysicalProperties.Capability.YES) {
+        if (isTableFrameSource(source)) {
             return HashJoinAggregation.InputRead.PAGE_FRAMES;
         }
         if (source instanceof FilterPlan filter && !PlanToFactoryRules.isFusedFilter(filter)) {
@@ -348,7 +353,7 @@ final class ParallelHashJoinFactoryGenerator {
             // AsyncHashJoinRecordCursorFactory.setLimitRows().
             return PlanToFactoryRules.stolenFilter(filter) == filter
                     && child.getOutputCopy() == null
-                    && PhysicalProperties.supportsPageFrameCursor(child) == PhysicalProperties.Capability.YES
+                    && isTableFrameSource(child)
                     && filter.getAlgorithm() != null && filter.getAlgorithm().isParallel()
                     && HashJoinAggregationPlanning.isParallelStable(filter.getPredicate())
                     ? HashJoinAggregation.InputRead.STOLEN_FILTER : null;
@@ -378,6 +383,17 @@ final class ParallelHashJoinFactoryGenerator {
         final FilterPlan.Algorithm algorithm = scan.getResidualAlgorithm();
         return residual != null && algorithm != null && algorithm.isParallel() && algorithm.isFiltering()
                 && HashJoinAggregationPlanning.isParallelStable(residual);
+    }
+
+    /**
+     * True when the factory of the plan serves page frames, and every scan under it reads the frames of its table. The
+     * frames of a covering index scan name rows of a posting index: their consumer decodes them, through an index reader
+     * that it freezes first, so that no commit remaps it under the workers. The operator does neither: over such frames,
+     * it would return NULL for the covered columns, or crash. Asks for the frames first, so that the walk visits only the
+     * plans that pass frames on, rather than every join under a join.
+     */
+    private static boolean isTableFrameSource(LogicalPlan plan) {
+        return PhysicalProperties.supportsPageFrameCursor(plan) == PhysicalProperties.Capability.YES && plan.walkTopDown(PAGE_FRAME_SCANS);
     }
 
     /**

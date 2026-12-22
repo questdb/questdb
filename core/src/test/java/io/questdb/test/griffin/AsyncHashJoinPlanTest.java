@@ -292,6 +292,11 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
             assertOrdinaryPlan("SELECT t.k, d.w FROM t LEFT JOIN '*!*d' d ON t.k = d.k", sqlExecutionContext);
             // A build that reads through a covering index.
             assertOrdinaryPlan("SELECT t.k, c.v FROM t LEFT JOIN (SELECT k, v FROM c WHERE s = 's1') c ON t.k = c.k", sqlExecutionContext);
+            // One that does so under the parallel filter the planner leaves over the scan: it moves the symbol's
+            // equality below a window function, and drops the window, whose column the query does not read.
+            for (String joinType : new String[]{"JOIN", "LEFT JOIN"}) {
+                assertOrdinaryPlan("SELECT t.k, c2.v FROM t " + joinType + " (SELECT * FROM (SELECT ts, s, k, v, lag(v) OVER (PARTITION BY s ORDER BY ts) prev FROM c) WHERE s = 's1' AND ts IN '2024-01-01') c2 ON t.k = c2.k", sqlExecutionContext);
+            }
         });
     }
 
@@ -319,6 +324,8 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
             // sort fixes it, so that the two executions that assertOrdinaryPlan() compares agree.
             assertOrdinaryPlan("SELECT t2.k, d.w FROM (SELECT k, max(v) v FROM t ORDER BY k) t2 LEFT JOIN d ON t2.k = d.k", sqlExecutionContext);
             assertOrdinaryPlan("SELECT t2.k, d.w FROM (SELECT * FROM t WHERE v > 2 LIMIT 5) t2 LEFT JOIN d ON t2.k = d.k", sqlExecutionContext);
+            // A probe input that reads through a covering index.
+            assertOrdinaryPlan("SELECT c2.k, c2.v, d.w FROM (SELECT k, v FROM c WHERE s = 's1') c2 JOIN d ON c2.k = d.k", sqlExecutionContext);
             // An input whose projection computes a column, which no page frame holds.
             assertOrdinaryPlan("SELECT t2.k, t2.v1, d.w FROM (SELECT k, v + 1 v1 FROM t) t2 JOIN d ON t2.k = d.k", sqlExecutionContext);
             assertOrdinaryPlan("SELECT t.k, d2.w2 FROM t LEFT JOIN (SELECT k, w * 2 w2 FROM d) d2 ON t.k = d2.k", sqlExecutionContext);

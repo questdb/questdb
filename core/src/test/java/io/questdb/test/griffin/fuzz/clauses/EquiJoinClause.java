@@ -29,6 +29,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.FuzzColumn;
+import io.questdb.test.griffin.fuzz.FuzzIndex;
 import io.questdb.test.griffin.fuzz.FuzzNames;
 import io.questdb.test.griffin.fuzz.FuzzStorage;
 import io.questdb.test.griffin.fuzz.FuzzTable;
@@ -98,7 +99,12 @@ import java.util.regex.Pattern;
  * the right), or a {@code LIMIT} sub-query (a barrier that keeps the ordinary plan). A joined
  * input over a table whose {@code sym} dictionary its storage pads is now and then the table under
  * a filter that keeps two of its {@code sym} texts: a build that holds two keys of a dictionary of
- * 60,000 texts and more, whose texts alone the operator's SYMBOL key translation looks up. A third of a
+ * 60,000 texts and more, whose texts alone the operator's SYMBOL key translation looks up. An input
+ * over a table with a covering index is now and then the columns that the index covers, for one value
+ * of its SYMBOL column, see {@link #coveringInput}: a scan that serves page frames which the operator
+ * cannot read, so that the join over it must keep the ordinary plan. Such an input lacks the shared
+ * key columns that its index does not cover, so a key, a filter or a window function that would read
+ * one reads the designated timestamp instead, or, in the key of a first join, {@code sym}. A third of a
  * star's INNER first joins read their two tables unfiltered, which lets the join swap its inputs
  * unless a parent of the join asks for its order, and the first join of a star joins the left table
  * with itself now and then, so its two inputs have the same size; the fuzz tables' sizes otherwise
@@ -131,8 +137,8 @@ import java.util.regex.Pattern;
  * A third of the {@code LIMIT}s are ranges, whose literal lower bound comes before the value: a
  * positive range reads at most its larger bound's rows, which the parallel hash join narrows its
  * first window to, and one whose upper bound is negative counts rows from the end. A query with a
- * {@code LIMIT} and a projection list projects the left input's INT key plus the {@code LIMIT}'s
- * value last. The bind form reads both through the positional {@code $1}, see
+ * {@code LIMIT} and a projection list projects the left input's INT key, if it has one, plus the
+ * {@code LIMIT}'s value last. The bind form reads both through the positional {@code $1}, see
  * {@link BindContext#bindLimit(String)}, which the runner leaves undefined at compile: the SELECT
  * list types it INT before the {@code LIMIT} reads it, whichever plan runs, as a PostgreSQL client
  * that sends untyped parameters relies on.
@@ -177,6 +183,9 @@ public final class EquiJoinClause {
     private static final String AS_OF_LIMIT_FORM_HEAD = " ASOF JOIN ";
     // Operators that never turn a comparison of two inputs into a join key.
     private static final String[] CROSS_INPUT_OPS = {"<", "<=", ">", ">=", "!="};
+    // The value of the SYMBOL column whose rows a covering input reads, see coveringInput(): one of
+    // SymbolType.DOMAIN.
+    private static final String COVERED_SYMBOL_VALUE = "s1";
     // The optimiser moves a constant conjunct into the join model's constant WHERE clause; only a
     // false one shows an operator that ignores it, so three in four are false.
     private static final String[] CONSTANT_PREDICATES = {"1 = 0", "false", "2 < 1", "1 = 1"};
@@ -201,6 +210,10 @@ public final class EquiJoinClause {
     // Interval widths in hours. The fuzz tables start at FuzzConfig's 2024-01-01 and span 30 to
     // 75 hours, so an interval selects anything from no row to every row of a table.
     private static final int[] INTERVAL_HOURS = {1, 3, 12, 48};
+    // What makes appendKey() replace a join's key, see appendKeyEquality(): a column that the join's
+    // input adds late, and one that the join's source or its input does not expose.
+    private static final int KEY_OVER_COLUMN_TOPS = 1;
+    private static final int KEY_UNEXPOSED = 2;
     // The key picks: 0-11 INT and 12-23 SYMBOL, which the operator reads off the frames; 24-29
     // LONG, 30-35 VARCHAR and 36-37 SYMBOL against VARCHAR; the composite keys 38-45 INT and
     // SYMBOL, 46-50 LONG and VARCHAR and 51-55 INT and LONG; 56-57 INT against LONG and 58-59 the
@@ -561,7 +574,7 @@ public final class EquiJoinClause {
             final String sign = rnd.nextBoolean() ? "" : "-";
             final String value = Integer.toString(1 + rnd.nextInt(30));
             final String lowerBound = rnd.nextInt(3) == 0 ? rnd.nextInt(10) + ", " : "";
-            if (isSelectStar) {
+            if (isSelectStar || !l.has(INT_KEY)) {
                 sql.put(" LIMIT ").put(lowerBound).put(sign).put(value);
             } else {
                 // The projection reuses the LIMIT's value, which the bind form reads as $1.
@@ -654,60 +667,67 @@ public final class EquiJoinClause {
      * says (see {@link #KEY_PICKS}). A later join whose key reads a column that its input's table
      * adds late, whose first rows hold NULL column tops of it, or one past the fan-out budget, keys on
      * the designated timestamps instead, once the key it replaces has made its draws, so that every
-     * later draw stays the same.
+     * later draw stays the same. So does a join whose key reads a column that a covering input lacks,
+     * see {@link #coveringInput}, unless it is the first join and both of its inputs expose the SYMBOL
+     * key, on which it then keys: a first join may pair any rows of its two inputs.
      */
     private static void appendKey(StringSink sql, Rnd rnd, int keyPick, String sourceAlias, Input source, String alias, Input input, boolean isLaterJoin, boolean isPastBudget) {
         final int keyStart = sql.length();
-        boolean isOverColumnTops;
+        int flaws;
         if (keyPick >= 46 && keyPick < 51) {
-            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(LONG_KEY), alias, input, LONG_KEY);
+            flaws = appendKeyEquality(sql, rnd, sourceAlias, source, LONG_KEY, alias, input, LONG_KEY);
             sql.put(" AND ");
-            isOverColumnTops |= appendKeyEquality(sql, rnd, sourceAlias, source.name(VARCHAR_KEY), alias, input, VARCHAR_KEY);
+            flaws |= appendKeyEquality(sql, rnd, sourceAlias, source, VARCHAR_KEY, alias, input, VARCHAR_KEY);
         } else if (keyPick >= 51 && keyPick < 56) {
-            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(INT_KEY), alias, input, INT_KEY);
+            flaws = appendKeyEquality(sql, rnd, sourceAlias, source, INT_KEY, alias, input, INT_KEY);
             sql.put(" AND ");
-            isOverColumnTops |= appendKeyEquality(sql, rnd, sourceAlias, source.name(LONG_KEY), alias, input, LONG_KEY);
+            flaws |= appendKeyEquality(sql, rnd, sourceAlias, source, LONG_KEY, alias, input, LONG_KEY);
         } else if (keyPick >= 56 && keyPick < 58) {
-            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(INT_KEY), alias, input, LONG_KEY);
+            flaws = appendKeyEquality(sql, rnd, sourceAlias, source, INT_KEY, alias, input, LONG_KEY);
         } else if (keyPick >= 58) {
-            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, TS, alias, input, TS);
+            flaws = appendKeyEquality(sql, rnd, sourceAlias, source, TS, alias, input, TS);
         } else if (keyPick < 12 || keyPick >= 38) {
-            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(INT_KEY), alias, input, INT_KEY);
+            flaws = appendKeyEquality(sql, rnd, sourceAlias, source, INT_KEY, alias, input, INT_KEY);
         } else if (keyPick < 24) {
-            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(SYMBOL_KEY), alias, input, SYMBOL_KEY);
+            flaws = appendKeyEquality(sql, rnd, sourceAlias, source, SYMBOL_KEY, alias, input, SYMBOL_KEY);
         } else if (keyPick < 30) {
-            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(LONG_KEY), alias, input, LONG_KEY);
+            flaws = appendKeyEquality(sql, rnd, sourceAlias, source, LONG_KEY, alias, input, LONG_KEY);
         } else if (keyPick < 36) {
-            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(VARCHAR_KEY), alias, input, VARCHAR_KEY);
+            flaws = appendKeyEquality(sql, rnd, sourceAlias, source, VARCHAR_KEY, alias, input, VARCHAR_KEY);
         } else {
             // vk holds sym's texts, so the pair matches rows; both sides stage their text.
-            isOverColumnTops = appendKeyEquality(sql, rnd, sourceAlias, source.name(SYMBOL_KEY), alias, input, VARCHAR_KEY);
+            flaws = appendKeyEquality(sql, rnd, sourceAlias, source, SYMBOL_KEY, alias, input, VARCHAR_KEY);
         }
         if (keyPick >= 38 && keyPick < 46) {
             sql.put(" AND ");
-            isOverColumnTops |= appendKeyEquality(sql, rnd, sourceAlias, source.name(SYMBOL_KEY), alias, input, SYMBOL_KEY);
+            flaws |= appendKeyEquality(sql, rnd, sourceAlias, source, SYMBOL_KEY, alias, input, SYMBOL_KEY);
         }
-        if (isLaterJoin && (isOverColumnTops || isPastBudget)) {
+        if (isLaterJoin ? flaws != 0 || isPastBudget : (flaws & KEY_UNEXPOSED) != 0) {
             // The timestamps of a fuzz table are unique, so the join matches one row at most per row
-            // of the joins before it, whatever the key's source holds.
+            // of the joins before it, whatever the key's source holds. A first join takes duplicate
+            // keys where it can.
+            final String key = !isLaterJoin && source.has(SYMBOL_KEY) && input.has(SYMBOL_KEY) ? SYMBOL_KEY : TS;
             sql.clear(keyStart);
-            sql.put(sourceAlias).put('.').put(TS).put(" = ").put(alias).put('.').put(TS);
+            sql.put(sourceAlias).put('.').put(source.name(key)).put(" = ").put(alias).put('.').put(input.name(key));
         }
     }
 
     /**
-     * Appends the equality of the source's column with the given base column of the join's input, in
-     * either operand order: the join context records the key per model either way. Returns true when
-     * the input's table adds the column late, see {@link FuzzStorage}.
+     * Appends the equality of the given base columns of the key's source and of the join's input, in
+     * either operand order: the join context records the key per model either way. Returns the KEY_*
+     * bits that say what is wrong with the key: the input's table adds the column late, see
+     * {@link FuzzStorage}, or either side does not expose its column, see {@link Input#has}.
      */
-    private static boolean appendKeyEquality(StringSink sql, Rnd rnd, String sourceAlias, String sourceColumn, String alias, Input input, String baseColumn) {
+    private static int appendKeyEquality(StringSink sql, Rnd rnd, String sourceAlias, Input source, String sourceBaseColumn, String alias, Input input, String baseColumn) {
+        final String sourceColumn = source.name(sourceBaseColumn);
         final String column = input.name(baseColumn);
         if (rnd.nextBoolean()) {
             sql.put(sourceAlias).put('.').put(sourceColumn).put(" = ").put(alias).put('.').put(column);
         } else {
             sql.put(alias).put('.').put(column).put(" = ").put(sourceAlias).put('.').put(sourceColumn);
         }
-        return input.storage.isLate(baseColumn);
+        return (input.storage.isLate(baseColumn) ? KEY_OVER_COLUMN_TOPS : 0)
+                | (source.has(sourceBaseColumn) && input.has(baseColumn) ? 0 : KEY_UNEXPOSED);
     }
 
     /**
@@ -766,10 +786,10 @@ public final class EquiJoinClause {
      * and otherwise leaves the query as it is: the LIMIT of a sub-query over the query, or of a CTE
      * of it; of a UNION ALL of the query with itself, unless it has an ORDER BY, which a branch
      * would have to keep; of the query whose joins are the master of an ASOF join, keyed on the left
-     * input's SYMBOL key or not, under a TOLERANCE or not, or of an LT join, both of which need the
-     * joins' rows in ascending timestamp order; or of the query under a WHERE that reads no column,
-     * which runs once per execution, unless the query has a WHERE. A query without a LIMIT takes
-     * the same forms without one.
+     * input's SYMBOL key, if it exposes one, or not, under a TOLERANCE or not, or of an LT join, both
+     * of which need the joins' rows in ascending timestamp order; or of the query under a WHERE that
+     * reads no column, which runs once per execution, unless the query has a WHERE. A query without a
+     * LIMIT takes the same forms without one.
      *
      * @param fromEnd    the end of the query's FROM clause, the joins included
      * @param limitStart the start of the query's LIMIT, its last clause, or the query's length
@@ -803,7 +823,7 @@ public final class EquiJoinClause {
                 }
                 final StringSink join = new StringSink();
                 join.put(form == LIMIT_FORM_AS_OF ? AS_OF_LIMIT_FORM_HEAD : LT_LIMIT_FORM_HEAD).put(slave.getName()).put(' ').put(TIME_SERIES_ALIAS);
-                if (formRnd.nextBoolean()) {
+                if (formRnd.nextBoolean() && l.has(SYMBOL_KEY)) {
                     join.put(" ON ").put(TIME_SERIES_ALIAS).put('.').put(SYMBOL_KEY)
                             .put(" = ").put(LEFT_ALIAS).put('.').put(l.name(SYMBOL_KEY));
                 }
@@ -822,22 +842,23 @@ public final class EquiJoinClause {
     /**
      * A comparison of two inputs that is never an equality, so that it stays a filter over the
      * joined pairs: the designated timestamps, the INT key against the LONG one, or two numeric
-     * columns, one of each input.
+     * columns, one of each input. A covering input may lack the columns of the last two, see
+     * {@link #coveringInput}, which then compare the timestamps as well.
      */
     private static String crossPredicate(Rnd rnd, Input a, String aliasA, Input b, String aliasB) {
         final String op = CROSS_INPUT_OPS[rnd.nextInt(CROSS_INPUT_OPS.length)];
         final int pick = rnd.nextInt(3);
-        if (pick == 0) {
-            return aliasA + '.' + TS + ' ' + op + ' ' + aliasB + '.' + TS;
-        }
-        if (pick == 1) {
+        if (pick == 1 && a.has(INT_KEY) && b.has(LONG_KEY)) {
             return aliasA + '.' + a.name(INT_KEY) + ' ' + op + ' ' + aliasB + '.' + b.name(LONG_KEY);
         }
-        final FuzzColumn columnA = pickNumeric(rnd, a.columns);
-        final FuzzColumn columnB = pickNumeric(rnd, b.columns);
-        final String nameA = columnA != null ? columnA.getName() : a.name(LONG_KEY);
-        final String nameB = columnB != null ? columnB.getName() : b.name(LONG_KEY);
-        return aliasA + '.' + nameA + ' ' + op + ' ' + aliasB + '.' + nameB;
+        if (pick == 2) {
+            final FuzzColumn columnA = pickNumeric(rnd, a.columns);
+            final FuzzColumn columnB = pickNumeric(rnd, b.columns);
+            if (columnA != null && columnB != null) {
+                return aliasA + '.' + columnA.getName() + ' ' + op + ' ' + aliasB + '.' + columnB.getName();
+            }
+        }
+        return aliasA + '.' + TS + ' ' + op + ' ' + aliasB + '.' + TS;
     }
 
     // The literal of the given hour after 2024-01-01T00:00, within January.
@@ -896,6 +917,47 @@ public final class EquiJoinClause {
     }
 
     /**
+     * An input that reads its table through the covering index of a SYMBOL column, for one value of the
+     * column: the column itself, the columns the index includes, and the designated timestamp, which
+     * every such index covers. The bare form is a projection over the covering scan. The window forms
+     * put the symbol's equality, and a filter on the timestamp or on an included column, over a window
+     * function, whose column the input does not expose: the planner moves the equality below the
+     * window and drops the window, which leaves the filter between the covering scan and the join. An
+     * interval may narrow the input as it narrows the table, and the table's rows bound its rows, so it
+     * makes the draws of the table itself, but for those that depend on the columns.
+     */
+    private static Input coveringInput(String tableName, FuzzTable table, FuzzColumn symbol, CoveringForm form) {
+        final ObjList<String> included = symbol.getIndex().coveringColumns();
+        final ObjList<FuzzColumn> exposed = new ObjList<>();
+        final StringSink columns = new StringSink();
+        for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+            final FuzzColumn c = table.getColumn(i);
+            if (c == symbol || c.getName().equals(TS) || included.indexOf(c.getName()) > -1) {
+                columns.put(exposed.size() > 0 ? ", " : "").put(c.getName());
+                exposed.add(c);
+            }
+        }
+        final String equality = symbol.getName() + " = '" + COVERED_SYMBOL_VALUE + '\'';
+        final String window = "(SELECT " + columns + ", lag(" + TS + ") OVER (PARTITION BY " + symbol.getName() + " ORDER BY " + TS + ") unread FROM " + tableName + ')';
+        return new Input("(SELECT " + columns + " FROM " + switch (form) {
+            case BARE -> tableName + " WHERE " + equality;
+            case WINDOW_UNDER_INCLUDED_FILTER -> window + " WHERE " + equality + " AND " + included.getQuick(0) + " IS NOT NULL";
+            case WINDOW_UNDER_TS_FILTER -> window + " WHERE " + equality + " AND " + TS + " >= " + hourOf2024(6);
+        } + ')', exposed, table.getStorage());
+    }
+
+    // The first SYMBOL column of the table whose index includes other columns, or null for none.
+    private static @Nullable FuzzColumn coveringSymbol(FuzzTable table) {
+        for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+            final FuzzIndex index = table.getColumn(i).getIndex();
+            if (index != null && index.coveringColumns() != null && index.coveringColumns().size() > 0) {
+                return table.getColumn(i);
+            }
+        }
+        return null;
+    }
+
+    /**
      * A dimension narrowed to its table's first one to six hours by an interval, which keeps the
      * input a page frame scan the operator takes as a build, and keeps between two and twelve of its
      * rows, so that a later join's duplicate keys stay within the fan-out budget.
@@ -931,7 +993,9 @@ public final class EquiJoinClause {
      * timestamp order, the same set in every storage layout. A joined input over a table whose
      * {@code sym} dictionary the factory padded, see {@link FuzzStorage}, takes the table's
      * selective filter, see {@link #selectiveInput}, on one of the table's 30 draws, with no draw of
-     * its own, so that every query keeps the draws it made before.
+     * its own, so that every query keeps the draws it made before. An input over a table with a
+     * covering index, joined or not, takes each form of the covering input, see
+     * {@link #coveringInput}, on one of the 30 draws in the same way.
      */
     private static Input pickInput(Rnd rnd, FuzzTable table, boolean isJoined, BindContext ctx) {
         final String tableName = FuzzNames.table(rnd, table.getName());
@@ -939,6 +1003,10 @@ public final class EquiJoinClause {
         if (pick < 30) {
             if (isJoined && pick == 29 && table.getStorage().isJoinKeyDictionaryPadded()) {
                 return selectiveInput(tableName, table);
+            }
+            final FuzzColumn symbol = pick < CoveringForm.values().length ? coveringSymbol(table) : null;
+            if (symbol != null) {
+                return coveringInput(tableName, table, symbol, CoveringForm.values()[pick]);
             }
             return new Input(tableName, table.getColumns(), table.getStorage(), true, false, false, 1);
         }
@@ -1077,6 +1145,16 @@ public final class EquiJoinClause {
     }
 
     /**
+     * The forms of a covering input, see {@link #coveringInput}, in the order of the draws that take
+     * them, see {@link #pickInput}.
+     */
+    private enum CoveringForm {
+        BARE,
+        WINDOW_UNDER_INCLUDED_FILTER,
+        WINDOW_UNDER_TS_FILTER
+    }
+
+    /**
      * One join input: the SQL after {@code FROM} (or after the join keyword), the columns it
      * exposes, under the names it exposes them by, its table's storage shape, and the share of its
      * table's rows it reads at most.
@@ -1086,17 +1164,37 @@ public final class EquiJoinClause {
         final String fromSql;
         // The table scanned in descending timestamp order.
         final boolean isBackward;
+        // The columns of a covering index, see coveringInput(), which may lack the shared key columns.
+        final boolean isCovering;
         // A projection with a WHERE clause, or the selective filter of a table, which the input's
-        // filter runs.
+        // filter runs, or a covering input.
         final boolean isFiltered;
-        // The table's own columns in its own order, which an interval on its designated timestamp may
-        // narrow: the table itself, or its selective filter.
+        // The table's rows in its own order, which an interval on its designated timestamp may narrow:
+        // the table itself, its selective filter, or a covering input.
         final boolean isTable;
         final double rowShare;
         // The storage shape of the input's table, which names the columns it adds late.
         final FuzzStorage storage;
 
         Input(String fromSql, ObjList<FuzzColumn> columns, FuzzStorage storage, boolean isTable, boolean isFiltered, boolean isBackward, double rowShare) {
+            this(fromSql, columns, storage, isTable, isFiltered, isBackward, rowShare, false);
+        }
+
+        // A covering input.
+        Input(String fromSql, ObjList<FuzzColumn> columns, FuzzStorage storage) {
+            this(fromSql, columns, storage, true, true, false, 1, true);
+        }
+
+        private Input(
+                String fromSql,
+                ObjList<FuzzColumn> columns,
+                FuzzStorage storage,
+                boolean isTable,
+                boolean isFiltered,
+                boolean isBackward,
+                double rowShare,
+                boolean isCovering
+        ) {
             this.fromSql = fromSql;
             this.columns = columns;
             this.storage = storage;
@@ -1104,17 +1202,32 @@ public final class EquiJoinClause {
             this.isFiltered = isFiltered;
             this.isBackward = isBackward;
             this.rowShare = rowShare;
+            this.isCovering = isCovering;
         }
 
-        // The exposed name of a base column: a projection input may have renamed it.
+        // Whether the input exposes a base column, which only a covering input may not.
+        boolean has(String baseName) {
+            return exposedName(baseName) != null;
+        }
+
+        // The exposed name of a base column: a projection input may have renamed it. The designated
+        // timestamp stands in for a column that a covering input lacks.
         String name(String baseName) {
+            final String name = exposedName(baseName);
+            if (name == null && !isCovering) {
+                throw new AssertionError("every fuzz table carries the column " + baseName);
+            }
+            return name != null ? name : TS;
+        }
+
+        private @Nullable String exposedName(String baseName) {
             for (int i = 0, n = columns.size(); i < n; i++) {
                 final String name = columns.getQuick(i).getName();
                 if (name.equals(baseName) || name.equals(baseName + "_v")) {
                     return name;
                 }
             }
-            throw new AssertionError("every fuzz table carries the column " + baseName);
+            return null;
         }
     }
 

@@ -199,6 +199,75 @@ public class PGAsyncHashJoinTest extends BasePGTest {
     }
 
     @Test
+    public void testCoveringIndexInputPreparedTwice() throws Exception {
+        assertMemoryLeak(() -> {
+            // The joined sub-query scans a covering index under a parallel filter with a bind variable, once the
+            // planner drops its window column, which the statement does not read. The operator does not read such a
+            // scan, so the join keeps the ordinary plan, and each execution returns the covered prices.
+            execute("CREATE TABLE orders (ts TIMESTAMP, id INT, qty LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO orders VALUES
+                        ('2024-01-01T00:00:00.000000Z', 1, 10),
+                        ('2024-01-01T00:01:00.000000Z', 2, 20),
+                        ('2024-01-01T00:02:00.000000Z', 3, 30)
+                    """);
+            execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING INCLUDE (id, price), id INT, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trades VALUES
+                        ('2024-01-01T00:00:00.000000Z', 'BTC', 1, 100.5),
+                        ('2024-01-01T00:00:10.000000Z', 'ETH', 1, 7.5),
+                        ('2024-01-01T00:00:20.000000Z', 'BTC', 2, 200.5)
+                    """);
+            final String sql = """
+                    SELECT o.qty, t.price FROM orders o LEFT JOIN (
+                        SELECT * FROM (SELECT ts, sym, id, price, lag(price) OVER (PARTITION BY sym ORDER BY ts) prev FROM trades)
+                        WHERE sym = 'BTC' AND price > ?
+                    ) t ON o.id = t.id ORDER BY o.ts""";
+            withServer(true, WorkerPoolMode.LEGACY, port -> {
+                for (boolean isBinary : new boolean[]{true, false}) {
+                    // A prepare threshold of 1 makes pgjdbc parse a named statement once and bind it again on
+                    // every later execution.
+                    try (
+                            Connection connection = getConnection(Mode.EXTENDED, port, isBinary, 1);
+                            PreparedStatement statement = connection.prepareStatement(sql);
+                            PreparedStatement explain = connection.prepareStatement("EXPLAIN " + sql)
+                    ) {
+                        for (int execution = 0; execution < 2; execution++) {
+                            statement.setDouble(1, 50);
+                            try (ResultSet resultSet = statement.executeQuery()) {
+                                assertResultSet("""
+                                        qty[BIGINT],price[DOUBLE]
+                                        10,100.5
+                                        20,200.5
+                                        30,null
+                                        """, sink, resultSet);
+                            }
+                            statement.setDouble(1, 150);
+                            try (ResultSet resultSet = statement.executeQuery()) {
+                                assertResultSet("""
+                                        qty[BIGINT],price[DOUBLE]
+                                        10,null
+                                        20,200.5
+                                        30,null
+                                        """, sink, resultSet);
+                            }
+                        }
+                        explain.setDouble(1, 50);
+                        try (ResultSet resultSet = explain.executeQuery()) {
+                            final StringBuilder plan = new StringBuilder();
+                            while (resultSet.next()) {
+                                plan.append(resultSet.getString(1)).append('\n');
+                            }
+                            TestUtils.assertContains(plan, "CoveringIndex on: sym with: ");
+                            Assert.assertEquals(plan.toString(), -1, plan.indexOf("Hash Join workers:"));
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    @Test
     public void testExecuteRowLimitsBoundTheFirstWindow() throws Exception {
         assertMemoryLeak(() -> {
             // f8 holds 96 probe rows, twelve frames of eight rows, each meeting the three rows of its
