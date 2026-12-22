@@ -52,6 +52,46 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCountDistinctLongCardinalityEnablesSharding() throws Exception {
+        // With 4 keys, only more than 100 distinct values (10x the threshold) can enable sharding.
+        // v_104 exceeds that by one value per key, so missing a single value of each key fails the test.
+        assertMemoryLeak(() -> TestUtils.execute(null, (engine, compiler, ctx) -> {
+            createCountDistinctShardingTable(compiler, ctx);
+            for (String sql : new String[]{
+                    "SELECT k, count_distinct(%s) cd FROM t ORDER BY k",
+                    "SELECT k, count_distinct(%s + 0L) cd FROM t ORDER BY k",
+                    "SELECT k, count_distinct(%s) cd FROM t WHERE k >= 0 ORDER BY k"
+            }) {
+                assertCountDistinctSharding(compiler, ctx, sql.formatted("v_100"), 25, false);
+                assertCountDistinctSharding(compiler, ctx, sql.formatted("v_104"), 26, true);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testCountDistinctLongCardinalityKeepsReusedQuerySharded() throws Exception {
+        // A reused query starts sharded when its previous run counted enough distinct values.
+        assertMemoryLeak(() -> TestUtils.execute(null, (engine, compiler, ctx) -> {
+            createCountDistinctShardingTable(compiler, ctx);
+            for (String sql : new String[]{
+                    "SELECT k, count_distinct(v_104 % $1) cd FROM t ORDER BY k",
+                    "SELECT k, count_distinct(v_104) cd FROM t WHERE v_104 < $1 ORDER BY k"
+            }) {
+                ctx.getBindVariableService().setLong(0, 104);
+                try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+                    assertCountDistinctSharding(factory, ctx, sql, 26, true);
+                    // This run starts sharded, so the sharded path does the counting.
+                    assertCountDistinctSharding(factory, ctx, sql, 26, true);
+                    // 4 values cannot enable sharding, only the previous run's count can.
+                    ctx.getBindVariableService().setLong(0, 4);
+                    assertCountDistinctSharding(factory, ctx, sql, 1, true);
+                    assertCountDistinctSharding(factory, ctx, sql, 1, false);
+                }
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
     public void testCountDistinctLongKeyedBatchValuesAndFallback() throws Exception {
         assertMemoryLeak(() -> {
             for (int threshold : new int[]{10, 100_000}) {
@@ -1027,6 +1067,40 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
         }));
     }
 
+    private void assertCountDistinctSharding(
+            SqlCompiler compiler,
+            SqlExecutionContext ctx,
+            String sql,
+            int expectedCount,
+            boolean isShardingExpected
+    ) throws Exception {
+        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+            assertCountDistinctSharding(factory, ctx, sql, expectedCount, isShardingExpected);
+        }
+    }
+
+    private void assertCountDistinctSharding(
+            RecordCursorFactory factory,
+            SqlExecutionContext ctx,
+            String sql,
+            int expectedCount,
+            boolean isShardingExpected
+    ) throws Exception {
+        final String expected = """
+                k\tcd
+                0\t%1$d
+                1\t%1$d
+                2\t%1$d
+                3\t%1$d
+                """.formatted(expectedCount);
+        final AsyncGroupByAtom atom = (AsyncGroupByAtom) TestUtils.findAtom(factory, sql);
+        try (RecordCursor cursor = factory.getCursor(ctx)) {
+            TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, sink);
+            // Closing the cursor resets the flag.
+            Assert.assertEquals(sql, isShardingExpected, atom.isSharded());
+        }
+    }
+
     private void assertParallel(SqlCompiler compiler, SqlExecutionContext ctx, String sql, String expected) throws Exception {
         assertQuery(sql).noLeakCheck().withCompiler(compiler).withContext(ctx).assertsPlanContaining("Group By workers:");
         assertQuery(sql).noLeakCheck().withCompiler(compiler).withContext(ctx).expectSize().returns(expected);
@@ -1055,6 +1129,23 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
                 }
             }
         }
+    }
+
+    private void createCountDistinctShardingTable(SqlCompiler compiler, SqlExecutionContext ctx) throws Exception {
+        // The last 500 rows hold NULLs, which must not count.
+        execute(
+                compiler,
+                """
+                        CREATE TABLE t AS (
+                            SELECT (x % 4)::INT k,
+                                   CASE WHEN x <= 2_000 THEN x % 100 END v_100,
+                                   CASE WHEN x <= 2_000 THEN x % 104 END v_104,
+                                   (x * 1_000_000)::TIMESTAMP ts
+                            FROM long_sequence(2_500)
+                        ) TIMESTAMP(ts) PARTITION BY HOUR
+                        """,
+                ctx
+        );
     }
 
     private void runParallel(int workers, CustomisableRunnable runnable) throws Exception {
