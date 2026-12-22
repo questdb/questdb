@@ -25,6 +25,7 @@
 package io.questdb.cairo;
 
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.vm.MemoryCMRImpl;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.cairo.vm.api.MemoryMA;
@@ -148,6 +149,20 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
         transitionMeta = Misc.free(transitionMeta);
         path = Misc.free(path);
         isCopy = false;
+    }
+
+    /**
+     * Fills a writer's metadata from the _meta this reader holds. Unlike a load from the table directory,
+     * it cannot see a file that another writer has put there since.
+     */
+    public void copyTo(TableWriterMetadata target) {
+        if (!isCopy) {
+            target.reload(path, metaMem);
+        } else {
+            try (CopiedMetaMemory mem = new CopiedMetaMemory(metaCopyMem)) {
+                target.reload(path, mem);
+            }
+        }
     }
 
     /**
@@ -688,6 +703,21 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
                     break;
                 }
             }
+        }
+    }
+
+    /** Presents a copied _meta as mapped memory, which is what metadata validation takes. */
+    private static final class CopiedMetaMemory extends MemoryCMRImpl {
+        CopiedMetaMemory(MemoryCARW copy) {
+            pageAddress = copy.addressOf(0);
+            size = copy.getAppendOffset();
+        }
+
+        @Override
+        public void close() {
+            // The reader owns the memory.
+            pageAddress = 0;
+            size = 0;
         }
     }
 }
