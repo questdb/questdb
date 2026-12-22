@@ -86,6 +86,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cutlass.text.SqlExecutionContextStub;
+import io.questdb.test.griffin.GroupByTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.BindVarTuple;
@@ -7732,7 +7733,7 @@ public class SampleByTest extends AbstractCairoTest {
     public void testSampleByDistinctWithoutBucket() throws Exception {
         // the buckets repeat the selected values unless the select list holds the bucket
         assertMemoryLeak(() -> {
-            createSampleByHavingTable();
+            GroupByTest.createHavingTable();
             assertQuery("SELECT DISTINCT sym, count() > 0 ok FROM t SAMPLE BY 1d ORDER BY sym")
                     .noLeakCheck()
                     .expectSize()
@@ -7769,6 +7770,51 @@ public class SampleByTest extends AbstractCairoTest {
                             c\ttrue\t2024-01-01T00:00:00.000000Z
                             \ttrue\t2024-01-02T00:00:00.000000Z
                             b\ttrue\t2024-01-02T00:00:00.000000Z
+                            """);
+            // the computed bucket stays the designated timestamp, so the rows can be sampled again
+            for (String align : new String[]{"", " ALIGN TO FIRST OBSERVATION"}) {
+                for (String value : new String[]{"count() > 0", "count()", "max(x) - min(x)"}) {
+                    final String distinct = "SELECT DISTINCT dateadd('h', 1, ts) ts, " + value + " v FROM t SAMPLE BY 1d" + align;
+                    assertQuery("SELECT ts FROM (" + distinct + ")")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts
+                                    2024-01-01T01:00:00.000000Z
+                                    2024-01-02T01:00:00.000000Z
+                                    """);
+                    assertQuery("SELECT ts, count() n FROM (" + distinct + ") SAMPLE BY 1M")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tn
+                                    2024-01-01T00:00:00.000000Z\t2
+                                    """);
+                }
+            }
+            // two symbols of the first day and two of the second have the same count
+            assertQuery("SELECT ts, count() n FROM (SELECT DISTINCT ts, count() c FROM t SAMPLE BY 1d ROLLUP(sym)) SAMPLE BY 1d")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tn
+                            2024-01-01T00:00:00.000000Z\t3
+                            2024-01-02T00:00:00.000000Z\t2
+                            """);
+            // 00:30Z and 01:30Z are both 02:30 in Berlin on the day the clocks go back
+            execute("CREATE TABLE clocks AS (SELECT timestamp_sequence('2021-10-30T22:30:00', 3_600_000_000) ts FROM long_sequence(5)) TIMESTAMP(ts)");
+            assertQuery("SELECT DISTINCT to_timezone(ts, 'Europe/Berlin') ts, count() > 0 ok FROM clocks SAMPLE BY 1h LIMIT 3")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tok
+                            2021-10-31T00:00:00.000000Z\ttrue
+                            2021-10-31T01:00:00.000000Z\ttrue
+                            2021-10-31T02:00:00.000000Z\ttrue
                             """);
         });
     }
@@ -8515,6 +8561,76 @@ public class SampleByTest extends AbstractCairoTest {
                             2024-01-01T00:01:00.000000Z\t10.0
                             2024-01-01T00:31:00.000000Z\t20.0
                             """);
+        });
+    }
+
+    @Test
+    public void testSampleByFilteredAboveComputedBucket() throws Exception {
+        // a WHERE over the sub-query keeps its designated timestamp, the bucket an hour later
+        assertMemoryLeak(() -> {
+            GroupByTest.createHavingTable();
+            for (String buckets : new String[]{
+                    "SELECT to_timezone(ts, 'Europe/Berlin') ts, sum(x) c FROM (SELECT * FROM t WHERE x > 0) SAMPLE BY 1h",
+                    "SELECT dateadd('h', 1, ts) ts, sum(x) c FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION"
+            }) {
+                final String filtered = "(SELECT * FROM (" + buckets + ") WHERE c > 1)";
+                assertQuery(filtered)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tc
+                                2024-01-01T02:00:00.000000Z\t2
+                                2024-01-01T03:00:00.000000Z\t5
+                                2024-01-02T05:00:00.000000Z\t7
+                                2024-01-02T06:00:00.000000Z\t3
+                                """);
+                assertQuery("SELECT ts, sum(c) s FROM " + filtered + " SAMPLE BY 1d")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\ts
+                                2024-01-01T00:00:00.000000Z\t7
+                                2024-01-02T00:00:00.000000Z\t10
+                                """);
+                assertQuery("SELECT f.ts, f.c, t.x FROM " + filtered + " f ASOF JOIN t")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tc\tx
+                                2024-01-01T02:00:00.000000Z\t2\t5
+                                2024-01-01T03:00:00.000000Z\t5\tnull
+                                2024-01-02T05:00:00.000000Z\t7\t3
+                                2024-01-02T06:00:00.000000Z\t3\t3
+                                """);
+                assertQuery("SELECT t.ts, t.x, f.c FROM t ASOF JOIN " + filtered + " f")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tx\tc
+                                2024-01-01T00:00:00.000000Z\t1\tnull
+                                2024-01-01T01:00:00.000000Z\t2\tnull
+                                2024-01-01T02:00:00.000000Z\t5\t2
+                                2024-01-01T03:00:00.000000Z\tnull\t5
+                                2024-01-02T04:00:00.000000Z\t7\t5
+                                2024-01-02T05:00:00.000000Z\t3\t7
+                                """);
+                assertQuery("SELECT ts, sum(c) OVER (ORDER BY ts RANGE BETWEEN '1' HOUR PRECEDING AND CURRENT ROW) s FROM " + filtered)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\ts
+                                2024-01-01T02:00:00.000000Z\t2.0
+                                2024-01-01T03:00:00.000000Z\t7.0
+                                2024-01-02T05:00:00.000000Z\t7.0
+                                2024-01-02T06:00:00.000000Z\t10.0
+                                """);
+            }
         });
     }
 
@@ -11090,7 +11206,7 @@ public class SampleByTest extends AbstractCairoTest {
     @Test
     public void testSampleByHavingAggregateOnlyInHaving() throws Exception {
         assertMemoryLeak(() -> {
-            createSampleByHavingTable();
+            GroupByTest.createHavingTable();
             assertQuery("SELECT ts FROM t SAMPLE BY 1d HAVING count() > 2")
                     .noLeakCheck()
                     .noRandomAccess()
@@ -11124,7 +11240,13 @@ public class SampleByTest extends AbstractCairoTest {
                     .returns("sym\n\nb\n");
             assertQuery("SELECT ts, sym FROM t SAMPLE BY 1d HAVING sym = 'a'")
                     .noLeakCheck()
-                    .fails(32, "at least one aggregation function must be present in 'select' clause");
+                    .fails(32, "at least one aggregation function must be present in 'select' or 'having' clause");
+            assertQuery("SELECT ts, row_number() OVER () r FROM t SAMPLE BY 1d")
+                    .noLeakCheck()
+                    .fails(51, "at least one aggregation function must be present in 'select' or 'having' clause");
+            assertQuery("SELECT ts, sum(x) OVER () r FROM t SAMPLE BY 1d")
+                    .noLeakCheck()
+                    .fails(45, "at least one aggregation function must be present in 'select' or 'having' clause");
             assertQuery("SELECT * FROM t SAMPLE BY 1d HAVING count() > 1")
                     .noLeakCheck()
                     .fails(7, "wildcard column select is not allowed in sample-by queries");
@@ -11371,7 +11493,7 @@ public class SampleByTest extends AbstractCairoTest {
     @Test
     public void testSampleByHaving() throws Exception {
         assertMemoryLeak(() -> {
-            createSampleByHavingTable();
+            GroupByTest.createHavingTable();
             assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d HAVING count() > 2")
                     .noLeakCheck()
                     .noRandomAccess()
@@ -11432,7 +11554,7 @@ public class SampleByTest extends AbstractCairoTest {
     @Test
     public void testSampleByHavingAlignToFirstObservation() throws Exception {
         assertMemoryLeak(() -> {
-            createSampleByHavingTable();
+            GroupByTest.createHavingTable();
             // the SAMPLE BY cursor emits its buckets in order, so no sort runs above the filter of its groups
             assertQuery("SELECT ts, sym, count() FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION HAVING count() > 1")
                     .noLeakCheck()
@@ -11450,6 +11572,14 @@ public class SampleByTest extends AbstractCairoTest {
                     .returns("""
                             ts\tsym\tcount
                             2024-01-01T00:00:00.000000Z\ta\t2
+                            """);
+            assertQuery("SELECT ts, sym, max(x) - min(x) d FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION HAVING d > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym\td
+                            2024-01-01T00:00:00.000000Z\ta\t1
                             """);
             assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION HAVING count() > 1 ORDER BY ts DESC")
                     .noLeakCheck()
@@ -11469,7 +11599,7 @@ public class SampleByTest extends AbstractCairoTest {
     @Test
     public void testSampleByHavingRejectsFill() throws Exception {
         assertMemoryLeak(() -> {
-            createSampleByHavingTable();
+            GroupByTest.createHavingTable();
             assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d FILL(NULL) HAVING count() > 2")
                     .noLeakCheck()
                     .fails(50, "HAVING is not supported with SAMPLE BY FILL, use a sub-query");
@@ -28404,19 +28534,6 @@ public class SampleByTest extends AbstractCairoTest {
                     ('2024-01-01T00:00:00.000000Z', 'a', 1.0),
                     (NULL, 'b', 2.0),
                     ('2024-01-01T02:30:00.000000Z', 'a', 4.0)
-                """);
-    }
-
-    private static void createSampleByHavingTable() throws SqlException {
-        execute("CREATE TABLE t (sym SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-        execute("""
-                INSERT INTO t VALUES
-                ('a', 1, '2024-01-01T00:00:00Z'),
-                ('a', 2, '2024-01-01T01:00:00Z'),
-                ('b', 5, '2024-01-01T02:00:00Z'),
-                ('c', null, '2024-01-01T03:00:00Z'),
-                ('b', 7, '2024-01-02T04:00:00Z'),
-                (null, 3, '2024-01-02T05:00:00Z')
                 """);
     }
 

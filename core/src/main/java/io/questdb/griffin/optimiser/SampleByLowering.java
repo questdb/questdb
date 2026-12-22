@@ -133,7 +133,8 @@ final class SampleByLowering implements OptimiserPass {
             case SampleByPlan sample -> isCursor(sample) ? lowerToCursor(sample) : lowerToAggregate(sample);
             case SortPlan sort when sort.isSampleByBucketOrder() && sampledGrouping(sort) instanceof SampleByPlan ->
                     dropSort(sort);
-            case FilterPlan having when having.getChild() instanceof ProjectPlan groups && groups.getChild() instanceof SampleByPlan sample -> {
+            case FilterPlan having when having.isHaving() && having.getChild() instanceof ProjectPlan groups
+                    && groups.getChild() instanceof SampleByPlan sample -> {
                 // The cursor designates its timestamp in place, which no input replacement tells the nodes above.
                 groups.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(groups, sample.getOutput().getTimestampColumnId()));
                 having.deriveOutput();

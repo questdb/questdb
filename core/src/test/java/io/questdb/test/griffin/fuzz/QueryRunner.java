@@ -2468,8 +2468,9 @@ public class QueryRunner {
             return switch (query.shape()) {
                 case GROUPING_SETS -> reconcilePair(query.sql(), bJ, reference, rowsB, rowsG, query.deterministic(),
                         "grouping sets reference divergence", "grouping sets", "union all    ");
-                case GROUP_BY, SAMPLE_BY -> reconcilePair(query.sql(), bJ, reference, rowsB, rowsG, query.deterministic(),
-                        "having reference divergence", "having", "where ");
+                case GROUP_BY, SAMPLE_BY ->
+                        reconcilePair(query.sql(), bJ, reference, rowsB, rowsG, query.deterministic(),
+                                "having reference divergence", "having", "where ");
                 default -> reconcilePair(query.sql(), bJ, reference, rowsB, rowsG, query.deterministic(),
                         "repeated key reference divergence", "repeated key", "single key  ");
             };

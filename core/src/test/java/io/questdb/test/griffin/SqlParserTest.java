@@ -17546,21 +17546,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertSyntaxError(
                 "(t1 sample by 1m align to first observation)",
                 14,
-                "at least one aggregation function must be present in 'select' clause",
+                "at least one aggregation function must be present in 'select' or 'having' clause",
                 modelOf("t1").col("ts", ColumnType.TIMESTAMP).col("x", ColumnType.INT)
         );
 
         assertSyntaxError(
                 "(t1 sample by 1m)",
                 14,
-                "at least one aggregation function must be present in 'select' clause",
+                "at least one aggregation function must be present in 'select' or 'having' clause",
                 modelOf("t1").col("ts", ColumnType.TIMESTAMP).col("x", ColumnType.INT)
         );
 
         assertSyntaxError(
                 "(t1 sample by 1m align to calendar)",
                 14,
-                "at least one aggregation function must be present in 'select' clause",
+                "at least one aggregation function must be present in 'select' or 'having' clause",
                 modelOf("t1").col("ts", ColumnType.TIMESTAMP).col("x", ColumnType.INT)
         );
     }
@@ -17593,7 +17593,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                 ) timestamp (timestamp) PARTITION BY DAY WAL;""");
 
         assertQuery("select * from cpu sample by 1d align to first observation")
-                .fails(28, "at least one aggregation function must be present in 'select' clause");
+                .fails(28, "at least one aggregation function must be present in 'select' or 'having' clause");
         assertQuery("select * from cpu sample by 1d align to calendar")
                 .fails(7, "wildcard column select is not allowed in sample-by queries");
         assertQuery("select cpu.* from cpu sample by 1d align to calendar")

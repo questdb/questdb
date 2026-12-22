@@ -4477,6 +4477,9 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             assertDependencies("SELECT a FROM (SELECT DISTINCT *, row_number() OVER () rn FROM x)", "{x=[*]}");
             assertDependencies("SELECT a FROM (SELECT DISTINCT a, b, k, ts, row_number() OVER () rn FROM x)", "{x=[a, b, k, ts]}");
             assertDependencies("SELECT a FROM (SELECT *, count() AS n FROM x)", "{x=[*]}");
+            assertDependencies("SELECT a FROM (SELECT *, count() AS n FROM x HAVING count() > 1)", "{x=[*]}");
+            assertDependencies("SELECT a FROM (SELECT *, count() AS n FROM x HAVING n > 1 AND max(b) > 0)", "{x=[*]}");
+            assertDependencies("SELECT a FROM (SELECT a, count() AS n FROM x GROUP BY a HAVING max(b) > 0)", "{x=[a, b]}");
             // an aggregate groups the rows of its SELECT wherever it sits in an expression
             assertDependencies("SELECT a FROM (SELECT *, CASE WHEN count() > 1 THEN 1 ELSE 0 END AS n FROM x)", "{x=[*]}");
             assertDependencies("SELECT a FROM (SELECT *, coalesce(a, b, count()) AS n FROM x)", "{x=[*]}");

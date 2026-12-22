@@ -5193,6 +5193,11 @@ public class MatViewTest extends AbstractCairoTest {
             execute("CREATE MATERIALIZED VIEW mv2 AS (SELECT ts, sum(c) total FROM mv0 SAMPLE BY 1M HAVING sum(c) > 3) PARTITION BY MONTH");
             execute("CREATE MATERIALIZED VIEW mv3 REFRESH MANUAL AS (SELECT ts, sym, count() c, max(v) m FROM base SAMPLE BY 1d HAVING max(v) < 5) PARTITION BY DAY");
             execute("REFRESH MATERIALIZED VIEW mv3 FULL");
+            execute("""
+                    CREATE MATERIALIZED VIEW mv4 AS (
+                        SELECT timestamp_floor('1d', ts) ts, sym, count() c, max(v) m FROM base GROUP BY timestamp_floor('1d', ts), sym HAVING max(v) < 5
+                    ) PARTITION BY DAY
+                    """);
             // mv2 refreshes once the WAL of mv0, its base, applies
             drainQueues();
             drainQueues();
@@ -16420,6 +16425,7 @@ public class MatViewTest extends AbstractCairoTest {
     private void assertHavingViews(String expected, String expectedTotals) throws Exception {
         assertHavingView("mv0", expected);
         assertHavingView("mv1", expected);
+        assertHavingView("mv4", expected);
         assertQuery("SELECT ts, total FROM mv2")
                 .timestamp("ts")
                 .expectSize()

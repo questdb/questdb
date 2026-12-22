@@ -792,7 +792,7 @@ final class SampleByBinder {
             throw SqlException.$(wildcard.position, "wildcard column select is not allowed in sample-by queries");
         }
         if (!hasAggregate) {
-            throw SqlException.$(sampleBy.position, "at least one aggregation function must be present in 'select' clause");
+            throw SqlException.$(sampleBy.position, "at least one aggregation function must be present in 'select' or 'having' clause");
         }
         if (timestampIndex < 0) {
             throw SqlException.$(source.hasGroupingSets() ? groupingSetsSourcePosition(source) : source.getModelPosition(), source.getJoinModels().size() > 1

@@ -1042,7 +1042,7 @@ public class GroupingSetsTest extends AbstractCairoTest {
                     ('A', 20.0),
                     ('B', 30.0)
                     """);
-            // QuestDB has no HAVING, so filter subtotal/grand total rows via subquery
+            // a sub-query filters out the subtotal and grand total rows
             assertGroupingSetsQuery(
                     "sym\ts\tgs\n" +
                             "A\t30.0\t0\n" +

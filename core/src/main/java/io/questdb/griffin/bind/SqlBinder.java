@@ -817,7 +817,7 @@ public final class SqlBinder implements Mutable {
         if (hasWindows) {
             input = windowBinder.bindWindows(model, source, input, executionContext);
             if (sampleByBucket != null && windowBinder.isAggregationFree(model, source)) {
-                throw SqlException.$(source.getSampleBy().position, "at least one aggregation function must be present in 'select' clause");
+                throw SqlException.$(source.getSampleBy().position, "at least one aggregation function must be present in 'select' or 'having' clause");
             }
             sourcePlan = input;
             bindScope.resetAliases();

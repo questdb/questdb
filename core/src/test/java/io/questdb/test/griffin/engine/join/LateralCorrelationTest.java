@@ -3149,6 +3149,59 @@ public class LateralCorrelationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHorizonJoinAggregateReadsOuterColumn() throws Exception {
+        // the slave has a row for six of the eight rows of e, whose bids sum to 150
+        assertMemoryLeak(() -> {
+            createCorrelationPointTables();
+            final String join = " FROM e HORIZON JOIN q ON (s) LIST (0) AS h ";
+            assertQuery("SELECT o.id, d.a, d.n, d.b FROM o JOIN LATERAL (SELECT o.k + 1 a, count() n, sum(q.bid) b" + join + "GROUP BY o.k + 1) d ORDER BY o.id")
+                    .noLeakCheck()
+                    .returns("""
+                            id\ta\tn\tb
+                            1\t2\t8\t150.0
+                            2\t3\t8\t150.0
+                            3\t4\t8\t150.0
+                            4\t11\t8\t150.0
+                            """);
+            assertQuery("SELECT o.id, d.b FROM o JOIN LATERAL (SELECT sum(q.bid + o.k) b" + join + ") d ORDER BY o.id")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tb
+                            1\t156.0
+                            2\t162.0
+                            3\t168.0
+                            4\t210.0
+                            """);
+            assertQuery("SELECT o.id, d.s, d.b FROM o JOIN LATERAL (SELECT e.s, max(q.bid) + o.k b" + join + "GROUP BY e.s) d WHERE o.id < 3 ORDER BY o.id, d.s")
+                    .noLeakCheck()
+                    .returns("""
+                            id\ts\tb
+                            1\ta\t31.0
+                            1\tb\t41.0
+                            2\ta\t32.0
+                            2\tb\t42.0
+                            """);
+            assertQuery("SELECT o.id, d.a, d.b FROM o JOIN LATERAL (SELECT o.k a, sum(q.bid) b" + join + "GROUP BY o.k HAVING sum(q.bid) > o.k * 50) d ORDER BY o.id")
+                    .noLeakCheck()
+                    .returns("""
+                            id\ta\tb
+                            1\t1\t150.0
+                            2\t2\t150.0
+                            """);
+            // the outer row filters the rows of e, and no row of e has the k of the last one
+            assertQuery("SELECT o.id, d.a, d.n, d.b FROM o LEFT JOIN LATERAL (SELECT o.k + 1 a, count() n, sum(q.bid) b" + join + "WHERE e.k = o.k GROUP BY o.k + 1) d ORDER BY o.id")
+                    .noLeakCheck()
+                    .returns("""
+                            id\ta\tn\tb
+                            1\t2\t3\t30.0
+                            2\t3\t3\t70.0
+                            3\t4\t2\t50.0
+                            4\tnull\tnull\tnull
+                            """);
+        });
+    }
+
+    @Test
     public void testHorizonJoinOverCorrelatedSlave() throws Exception {
         assertMemoryLeak(() -> {
             createCorrelationPointTables();
@@ -5957,6 +6010,33 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                             id\tots\tol\tts1\tv
                             1\t2024-01-01T00:00:01.000000Z\t1704067201000000\t2024-01-01T00:00:01.000001Z\t10
                             2\t2024-01-01T00:00:02.000000Z\t1704067202000000\t2024-01-01T00:00:02.000001Z\t20
+                            """);
+        });
+    }
+
+    @Test
+    public void testPivotOuterColumnSpellings() throws Exception {
+        // o.k and k are one outer column, which the GROUP BY keys and the measures of a PIVOT may spell either way
+        assertMemoryLeak(() -> {
+            createCorrelationPointTables();
+            final String pivot = "SELECT * FROM o, LATERAL (SELECT * FROM (SELECT x, s FROM e) PIVOT (";
+            assertQuery(pivot + "sum(x) FOR s IN ('a') GROUP BY o.k + 1, k + 1)) ORDER BY id")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk\to.k + 1\tk + 1\ta
+                            1\t1\t2\t2\t16
+                            2\t2\t3\t3\t16
+                            3\t3\t4\t4\t16
+                            4\t10\t11\t11\t16
+                            """);
+            assertQuery(pivot + "sum(x) * (k + 1) FOR s IN ('a') GROUP BY o.k + 1)) ORDER BY id")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tk\to.k + 1\ta
+                            1\t1\t2\t32
+                            2\t2\t3\t48
+                            3\t3\t4\t64
+                            4\t10\t11\t176
                             """);
         });
     }

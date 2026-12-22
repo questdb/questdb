@@ -1059,6 +1059,7 @@ final class PivotBinder implements Mutable {
         final BindScope.PivotScope pivotScope = scope.pivot();
         aggregateScope.groupingNodes.clear();
         aggregateScope.clearNodes();
+        aggregateScope.model = null;
         scope.resetAliases();
         pivotScope.keyAliases.clear();
         pivotScope.keyIndexes.clear();
