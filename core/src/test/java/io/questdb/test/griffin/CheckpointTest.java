@@ -5631,6 +5631,11 @@ public class CheckpointTest extends AbstractCairoTest {
             server1.execute("CHECKPOINT RELEASE");
         }
 
+        // Remove the live preferences store in dir2 so server2 can only load them from the checkpoint
+        try (Path livePrefsPath = new Path().of(dir2.getAbsolutePath()).concat("db").concat(SettingsStore.PREFERENCES_FILE_NAME)) {
+            Assert.assertTrue(Files.remove(livePrefsPath.$()));
+        }
+
         // Restore the checkpoint under default limits: all 3 preferences must survive
         try (Path triggerPath = new Path().of(dir2.getAbsolutePath()).concat(TableUtils.RESTORE_FROM_CHECKPOINT_TRIGGER_FILE_NAME)) {
             Files.touch(triggerPath.$());

@@ -28,9 +28,12 @@ import io.questdb.*;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.client.DefaultHttpClientConfiguration;
+import io.questdb.client.cutlass.http.client.Fragment;
 import io.questdb.client.cutlass.http.client.HttpClient;
 import io.questdb.client.cutlass.http.client.HttpClientFactory;
+import io.questdb.client.cutlass.http.client.Response;
 import io.questdb.client.cutlass.line.http.AbstractLineHttpSender;
+import io.questdb.mp.SOCountDownLatch;
 import io.questdb.preferences.PreferencesMap;
 import io.questdb.preferences.PreferencesUpdateListener;
 import io.questdb.preferences.SettingsStore;
@@ -41,6 +44,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.tools.LogCapture;
@@ -49,10 +53,16 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.PropServerConfiguration.JsonPropertyValueFormatter.*;
 import static io.questdb.PropertyKey.DEBUG_FORCE_RECV_FRAGMENTATION_CHUNK_SIZE;
@@ -190,6 +200,47 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
             preferences.append(i > 0 ? "," : "").append("\"key").append(i).append("\":\"value").append(i).append('"');
         }
         return preferences.append('}').toString();
+    }
+
+    private static String readHttpResponse(InputStream in, int firstByte) throws IOException {
+        final ByteArrayOutputStream headerBytes = new ByteArrayOutputStream();
+        if (firstByte >= 0) {
+            headerBytes.write(firstByte);
+        }
+        int matched = 0;
+        while (matched < 4) {
+            final int b = in.read();
+            if (b < 0) {
+                Assert.fail("unexpected EOF while reading HTTP headers: " + headerBytes.toString(StandardCharsets.UTF_8));
+            }
+            headerBytes.write(b);
+            if ((matched == 0 || matched == 2) && b == '\r') {
+                matched++;
+            } else if ((matched == 1 || matched == 3) && b == '\n') {
+                matched++;
+            } else {
+                matched = b == '\r' ? 1 : 0;
+            }
+        }
+        final String headers = headerBytes.toString(StandardCharsets.US_ASCII);
+        int contentLength = -1;
+        for (String line : headers.split("\r\n")) {
+            if (line.regionMatches(true, 0, "Content-Length:", 0, "Content-Length:".length())) {
+                contentLength = Integer.parseInt(line.substring("Content-Length:".length()).trim());
+                break;
+            }
+        }
+        Assert.assertTrue("missing Content-Length header: " + headers, contentLength >= 0);
+        final byte[] body = new byte[contentLength];
+        int offset = 0;
+        while (offset < contentLength) {
+            final int n = in.read(body, offset, contentLength - offset);
+            if (n < 0) {
+                Assert.fail("unexpected EOF while reading HTTP body (" + offset + "/" + contentLength + "): " + headers);
+            }
+            offset += n;
+        }
+        return headers + new String(body, StandardCharsets.UTF_8);
     }
 
     private static void savePreferences(HttpClient httpClient, String preferences, SettingsStore.Mode mode, long version) {
@@ -563,6 +614,110 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testPreferencesConcurrentPutRequests() throws Exception {
+        // Each HTTP worker/fiber selector must own its own SettingsProcessor so concurrent
+        // PUT /settings requests cannot clobber each other's buffered payload or size counter.
+        final int rounds = 30;
+        final String payloadA = "{\"a\":\"" + "A".repeat(16_000) + "\"}";
+        final String payloadB = "{\"b\":\"" + "B".repeat(16_000) + "\"}";
+        final String oversized = "{\"big\":\"" + "X".repeat(70_000) + "\"}";
+        assertMemoryLeak(() -> {
+            try (final ServerMain serverMain = ServerMain.create(root)) {
+                serverMain.start();
+                final SettingsStore settingsStore = serverMain.getEngine().getSettingsStore();
+
+                // Part 1: concurrent valid PUT requests must never corrupt stored preferences
+                final AtomicReference<Throwable> error = new AtomicReference<>();
+                for (int r = 0; r < rounds; r++) {
+                    final long version = settingsStore.getVersion();
+                    final CyclicBarrier barrier = new CyclicBarrier(2);
+                    final SOCountDownLatch done = new SOCountDownLatch(2);
+                    final AtomicInteger okCount = new AtomicInteger();
+                    final AtomicInteger conflictCount = new AtomicInteger();
+                    for (int t = 0; t < 2; t++) {
+                        final String payload = t == 0 ? payloadA : payloadB;
+                        new Thread(() -> {
+                            try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
+                                TestUtils.await(barrier);
+                                final HttpClient.Request req = httpClient.newRequest("localhost", HTTP_PORT).PUT();
+                                req.url("/settings?version=" + version).withContent().putAscii(payload);
+                                try (HttpClient.ResponseHeaders headers = req.send()) {
+                                    headers.await();
+                                    final int status = Integer.parseInt(headers.getStatusCode().toString());
+                                    final StringSink body = new StringSink();
+                                    final Response response = headers.getResponse();
+                                    Fragment fragment;
+                                    while ((fragment = response.recv()) != null) {
+                                        Utf8s.utf8ToUtf16(fragment.lo(), fragment.hi(), body);
+                                    }
+                                    if (status == HTTP_OK) {
+                                        assertEquals("{\"status\":\"OK\"}\r\n", body);
+                                        okCount.incrementAndGet();
+                                    } else if (status == HTTP_CONFLICT) {
+                                        TestUtils.assertContains(body, "preferences view is out of date");
+                                        conflictCount.incrementAndGet();
+                                    } else {
+                                        Assert.fail("unexpected status " + status + ", body=" + body);
+                                    }
+                                }
+                            } catch (Throwable th) {
+                                error.compareAndSet(null, th);
+                            } finally {
+                                done.countDown();
+                            }
+                        }).start();
+                    }
+                    done.await();
+                    if (error.get() != null) {
+                        throw new AssertionError("concurrent valid PUT failed on round " + r, error.get());
+                    }
+                    Assert.assertEquals("round " + r + " okCount", 1, okCount.get());
+                    Assert.assertEquals("round " + r + " conflictCount", 1, conflictCount.get());
+                    sink.clear();
+                    settingsStore.exportPreferences(sink);
+                    final String exported = sink.toString();
+                    Assert.assertTrue(
+                            "corrupted preferences on round " + r + " (len=" + exported.length() + ")",
+                            exported.equals("\"preferences\":" + payloadA) || exported.equals("\"preferences\":" + payloadB)
+                    );
+                }
+
+                // Part 2: concurrent oversized PUT and small valid PUT must enforce 413 and 200 independently
+                final String expectedTooLarge = "{\"error\":\"preferences request is too large [size="
+                        + oversized.length() + ", maxSize=65536] (raise cairo.preferences.max.size)\"}\r\n";
+                for (int r = 0; r < rounds; r++) {
+                    final long version = settingsStore.getVersion();
+                    final String small = "{\"ok\":\"r" + r + "\"}";
+                    final CyclicBarrier barrier = new CyclicBarrier(2);
+                    final SOCountDownLatch done = new SOCountDownLatch(2);
+                    for (int t = 0; t < 2; t++) {
+                        final boolean isOversized = t == 0;
+                        new Thread(() -> {
+                            try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
+                                TestUtils.await(barrier);
+                                if (isOversized) {
+                                    assertPreferencesRequest(httpClient, oversized, OVERWRITE, version, HTTP_ENTITY_TOO_LARGE, expectedTooLarge);
+                                } else {
+                                    savePreferences(httpClient, small, OVERWRITE, version);
+                                }
+                            } catch (Throwable th) {
+                                error.compareAndSet(null, th);
+                            } finally {
+                                done.countDown();
+                            }
+                        }).start();
+                    }
+                    done.await();
+                    if (error.get() != null) {
+                        throw new AssertionError("concurrent oversized+valid PUT failed on round " + r, error.get());
+                    }
+                    assertPreferencesStore(settingsStore, (int) version + 1, "\"preferences\":" + small);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testPreferencesDroppedOnStartupBeyondLimits() throws Exception {
         // preferences stored beyond the limits, such as by an earlier version, do not load: the
         // server starts with the ones that fit, and the next save deletes the rest
@@ -860,6 +1015,113 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                 try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
                     assertPreferencesRequest(httpClient, "{\"instance_name\":\"instance1\"}", OVERWRITE, 0L,
                             HTTP_UNAUTHORIZED, "{\"error\":\"The /settings endpoint is read-only\"}\r\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPreferencesSlowReaderResumeSend() throws Exception {
+        // PostPutProcessor.resumeSend must reload per-connection state from LV_POST_STATE so
+        // interleaving another PUT /settings request on the same worker cannot clobber a parked response.
+        final String over54 = "{\"instance_name\":\"instance1\",\"instance_desc\":\"desc12\"}";
+        final String over60 = "{\"instance_name\":\"instance1\",\"instance_desc\":\"desc12345678\"}";
+        assertMemoryLeak(() -> {
+            try (final ServerMain serverMain = ServerMain.create(root, new HashMap<>() {{
+                put(PropertyKey.HTTP_WORKER_COUNT.getEnvVarName(), "1");
+                put(PropertyKey.CAIRO_PREFERENCES_MAX_SIZE.getEnvVarName(), "53");
+                put(DEBUG_FORCE_SEND_FRAGMENTATION_CHUNK_SIZE.getEnvVarName(), "1");
+            }})) {
+                serverMain.start();
+
+                for (int i = 0; i < 5; i++) {
+                    // Case 1: parked HTTP 400 (version=v1) interleaved with another HTTP 400 (version=v2)
+                    try (
+                            Socket socketA = new Socket("localhost", HTTP_PORT);
+                            Socket socketB = new Socket("localhost", HTTP_PORT)
+                    ) {
+                        socketA.setSoTimeout(30_000);
+                        socketB.setSoTimeout(30_000);
+                        final OutputStream outA = socketA.getOutputStream();
+                        final OutputStream outB = socketB.getOutputStream();
+
+                        outA.write(("PUT /settings?version=v1 HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\nContent-Length: 2\r\n\r\n{}")
+                                .getBytes(StandardCharsets.US_ASCII));
+                        outA.flush();
+                        final int firstByteA = socketA.getInputStream().read();
+                        Assert.assertEquals('H', firstByteA);
+
+                        outB.write(("PUT /settings?version=v2 HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\nContent-Length: 2\r\n\r\n{}")
+                                .getBytes(StandardCharsets.US_ASCII));
+                        outB.flush();
+                        final String respB = readHttpResponse(socketB.getInputStream(), -1);
+                        TestUtils.assertContains(respB, "HTTP/1.1 400");
+                        TestUtils.assertContains(respB, "version='v2'");
+
+                        final String respA = readHttpResponse(socketA.getInputStream(), firstByteA);
+                        TestUtils.assertContains(respA, "HTTP/1.1 400");
+                        TestUtils.assertContains(respA, "version='v1'");
+                    }
+
+                    // Case 2: parked HTTP 413 (size=54) interleaved with another HTTP 413 (size=60)
+                    try (
+                            Socket socketA = new Socket("localhost", HTTP_PORT);
+                            Socket socketB = new Socket("localhost", HTTP_PORT)
+                    ) {
+                        socketA.setSoTimeout(30_000);
+                        socketB.setSoTimeout(30_000);
+                        final OutputStream outA = socketA.getOutputStream();
+                        final OutputStream outB = socketB.getOutputStream();
+
+                        outA.write(("PUT /settings?version=0 HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\nContent-Length: " + over54.length() + "\r\n\r\n" + over54)
+                                .getBytes(StandardCharsets.US_ASCII));
+                        outA.flush();
+                        final int firstByteA = socketA.getInputStream().read();
+                        Assert.assertEquals('H', firstByteA);
+
+                        outB.write(("PUT /settings?version=0 HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\nContent-Length: " + over60.length() + "\r\n\r\n" + over60)
+                                .getBytes(StandardCharsets.US_ASCII));
+                        outB.flush();
+                        final String respB = readHttpResponse(socketB.getInputStream(), -1);
+                        TestUtils.assertContains(respB, "HTTP/1.1 413");
+                        TestUtils.assertContains(respB, "[size=60, maxSize=53]");
+
+                        final String respA = readHttpResponse(socketA.getInputStream(), firstByteA);
+                        TestUtils.assertContains(respA, "HTTP/1.1 413");
+                        TestUtils.assertContains(respA, "[size=54, maxSize=53]");
+                    }
+
+                    // Case 3: parked HTTP 200 interleaved with an in-flight partial PUT (statusCode == -1)
+                    try (
+                            Socket socketA = new Socket("localhost", HTTP_PORT);
+                            Socket socketB = new Socket("localhost", HTTP_PORT)
+                    ) {
+                        socketA.setSoTimeout(30_000);
+                        socketB.setSoTimeout(30_000);
+                        final OutputStream outA = socketA.getOutputStream();
+                        final OutputStream outB = socketB.getOutputStream();
+
+                        // Socket B starts a partial PUT whose state has statusCode == -1 and a partial body
+                        final String partialBodyB = "{\"secret\":\"from_b";
+                        outB.write(("PUT /settings?version=0 HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\nContent-Length: 40\r\n\r\n" + partialBodyB)
+                                .getBytes(StandardCharsets.US_ASCII));
+                        outB.flush();
+
+                        final String okBody = "{\"k\":\"v" + i + "\"}";
+                        outA.write(("PUT /settings?version=" + i + " HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\nContent-Length: " + okBody.length() + "\r\n\r\n" + okBody)
+                                .getBytes(StandardCharsets.US_ASCII));
+                        outA.flush();
+                        final int firstByteA = socketA.getInputStream().read();
+                        Assert.assertEquals('H', firstByteA);
+
+                        // Send one more byte on Socket B so the worker runs resumeRecv(B) while A is parked
+                        outB.write('X');
+                        outB.flush();
+
+                        final String respA = readHttpResponse(socketA.getInputStream(), firstByteA);
+                        TestUtils.assertContains(respA, "HTTP/1.1 200 OK");
+                        TestUtils.assertContains(respA, "{\"status\":\"OK\"}");
+                    }
                 }
             }
         });

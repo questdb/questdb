@@ -238,6 +238,46 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMergeSizeLimitAfterReload() throws Exception {
+        final String atLimit = "{\"a\":\"1\",\"b\":\"22\"}";
+        final int maxSize = utf8Length(atLimit);
+        assertMemoryLeak(() -> {
+            try (SettingsStore store = newStore(UNLIMITED, maxSize)) {
+                store.init();
+                save(store, atLimit, OVERWRITE, 0);
+            }
+
+            // reloading from disk must restore keyValueSize for subsequent MERGE checks
+            try (SettingsStore store = newStore(UNLIMITED, maxSize)) {
+                store.init();
+                assertPreferences(store, 1, atLimit);
+                assertRejected(store, "{\"c\":\"\"}", MERGE, 1,
+                        "preferences are too large [size=" + utf8Length("{\"a\":\"1\",\"b\":\"22\",\"c\":\"\"}") + ", maxSize=" + maxSize + "] (raise cairo.preferences.max.size)");
+                assertRejected(store, "{\"a\":\"11\"}", MERGE, 1,
+                        "preferences are too large [size=" + (maxSize + 1) + ", maxSize=" + maxSize + "] (raise cairo.preferences.max.size)");
+
+                save(store, "{\"a\":\"11\",\"b\":\"2\"}", MERGE, 1);
+                assertPreferences(store, 2, "{\"a\":\"11\",\"b\":\"2\"}");
+            }
+
+            // multi-byte UTF-8 size must also survive reload for subsequent MERGE checks
+            final String utf8AtLimit = "{\"név\":\"é\"}";
+            final int utf8MaxSize = utf8Length(utf8AtLimit);
+            try (SettingsStore store = newStore(UNLIMITED, utf8MaxSize)) {
+                store.init();
+                save(store, utf8AtLimit, OVERWRITE, 2);
+            }
+            try (SettingsStore store = newStore(UNLIMITED, utf8MaxSize)) {
+                store.init();
+                assertPreferences(store, 3, utf8AtLimit);
+                // "é" (2B) -> "金" (3B): +1 UTF-8 byte with equal UTF-16 length
+                assertRejected(store, "{\"név\":\"金\"}", MERGE, 3,
+                        "preferences are too large [size=" + (utf8MaxSize + 1) + ", maxSize=" + utf8MaxSize + "] (raise cairo.preferences.max.size)");
+            }
+        });
+    }
+
+    @Test
     public void testOverwriteEntryLimit() throws Exception {
         assertMemoryLeak(() -> {
             try (SettingsStore store = newStore(3, UNLIMITED)) {
@@ -310,10 +350,10 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getFlyweightMessage(), "could not copy preferences store");
                 }
 
-                // once a save rewrites the store, persistTo writes the saved subset
+                // once a save rewrites the store, persistTo writes the saved subset without copying the file
                 save(store, "{\"a\":\"11\"}", MERGE, 1);
                 dstPath.of(afterSaveRoot).concat(SettingsStore.PREFERENCES_FILE_NAME).$();
-                store.persistTo(dstPath.$(), configuration.getFilesFacade(), CommitMode.NOSYNC);
+                store.persistTo(dstPath.$(), failingCopyFf, CommitMode.NOSYNC);
             }
 
             try (SettingsStore restored = new SettingsStore(newConfiguration(checkpointRoot, UNLIMITED, UNLIMITED))) {

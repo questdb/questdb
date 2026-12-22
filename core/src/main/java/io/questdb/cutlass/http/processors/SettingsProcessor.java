@@ -185,6 +185,7 @@ public class SettingsProcessor implements HttpRequestHandler {
 
         @Override
         public void resumeSend(HttpConnectionContext context) throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
+            transientState = LV_POST_STATE.get(context);
             transientState.send(context);
         }
 

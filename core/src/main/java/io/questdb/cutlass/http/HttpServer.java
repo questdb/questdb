@@ -302,7 +302,6 @@ public class HttpServer implements Closeable {
             });
         }
 
-        final SettingsProcessor settingsProcessor = new SettingsProcessor(cairoEngine, serverConfiguration);
         server.bind(new HttpRequestHandlerFactory() {
             @Override
             public ObjHashSet<String> getUrls() {
@@ -311,7 +310,7 @@ public class HttpServer implements Closeable {
 
             @Override
             public HttpRequestHandler newInstance() {
-                return settingsProcessor;
+                return new SettingsProcessor(cairoEngine, serverConfiguration);
             }
         });
 
