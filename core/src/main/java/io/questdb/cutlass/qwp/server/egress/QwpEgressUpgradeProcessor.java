@@ -1396,8 +1396,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                         "COPY ... FROM is not supported on egress", 0);
                 return;
             }
+            case CompiledQuery.SET:
+                // SET and RESET take effect at compile time. Save the selection before the reply can park.
+                state.setSessionResourceGroup(sqlCtx.getSessionResourceGroup());
+                break;
             default: {
-                // Parse-time-executed statements (TRUNCATE, RENAME TABLE, SET,
+                // Parse-time-executed statements (TRUNCATE, RENAME TABLE,
                 // VACUUM, CHECKPOINT, BEGIN / COMMIT / ROLLBACK, DEALLOCATE,
                 // TABLE_RESUME / SUSPEND / SET_TYPE, CREATE/ALTER USER, etc.)
                 // need no further execute -- the compiler already did the work.
@@ -1683,6 +1687,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     context.getFd(),
                     circuitBreaker.of(context.getFd())
             );
+            sqlCtx.setSessionResourceGroup(state.getSessionResourceGroup());
             sqlCtx.initNow();
             // For the log lines of the statements the query runs: the next query of the
             // connection replaces them, as the end of a request clears them for /exec.
@@ -1730,18 +1735,21 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     }
                     if (factory == null) {
                         try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                            final long compileStartNanos = nanosecondClock.getTicks();
+                            final CompiledQuery cq;
+                            // Scope the compiler's session support to QWP SQL on the shared HTTP context.
+                            sqlCtx.setSessionScoped(true);
                             // The variables reach this statement's compile and nothing else, as
                             // they do for /exec: an operation that parses SQL when it executes,
                             // such as CREATE TABLE AS, reads the text alone.
                             sqlCtx.setQueryVariables(decoder.variables, decoder.sql);
-                            final CompiledQuery cq;
                             try {
+                                final long compileStartNanos = nanosecondClock.getTicks();
                                 cq = compiler.compile(decoder.sql, sqlCtx);
+                                state.addQueryCompileNanos(nanosecondClock.getTicks() - compileStartNanos);
                             } finally {
                                 sqlCtx.setQueryVariables(null, null);
+                                sqlCtx.setSessionScoped(false);
                             }
-                            state.addQueryCompileNanos(nanosecondClock.getTicks() - compileStartNanos);
                             selectCacheKey.ofCompiled(cq);
                             short type = cq.getType();
                             compiledQueryType = type;
