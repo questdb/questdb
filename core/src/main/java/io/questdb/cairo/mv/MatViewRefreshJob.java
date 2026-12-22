@@ -33,6 +33,7 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NativeTimestampFinder;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -1877,7 +1878,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * the refresh's SQL.
      *
      * @param isKeepingSealedZone true for a full refresh that keeps the view's read-only partitions and so does not
-     *                            truncate the view, see {@link #isSealedZonePossible(TableToken)}
+     *                            truncate the view, see {@link #isSealedZonePossible(TableToken, int)}
      */
     private RefreshContext findRefreshIntervals(
             @NotNull TableReader baseTableReader,
@@ -2024,11 +2025,12 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             if (isKeepingSealedZone) {
                 // The refresh did not truncate the view, so it also recomputes the view's rows outside the base
                 // table's range: its replace commits remove those in writable partitions, as the truncate would.
-                try (TableReader viewReader = engine.getReader(viewToken)) {
-                    if (viewReader.size() > 0) {
-                        final int viewTimestampType = viewReader.getMetadata().getTimestampType();
-                        minTs = Math.min(minTs, driver.from(viewReader.getMinTimestamp(), viewTimestampType));
-                        maxTs = Math.max(maxTs, driver.from(viewReader.getMaxTimestamp(), viewTimestampType));
+                final int viewTimestampType = walWriter.getMetadata().getTimestampType();
+                try (TxReader viewTxReader = new TxReader(configuration.getFilesFacade())) {
+                    loadViewTxn(viewTxReader, viewToken, viewTimestampType);
+                    if (viewTxReader.getRowCount() > 0) {
+                        minTs = Math.min(minTs, driver.from(viewTxReader.getMinTimestamp(), viewTimestampType));
+                        maxTs = Math.max(maxTs, driver.from(viewTxReader.getMaxTimestamp(), viewTimestampType));
                     }
                 }
             }
@@ -2602,7 +2604,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     // A limit that an ALTER adds once readFullRefreshDefinition() read none
                     // meets the floor below every row that it published, so the backfill
                     // check accepts no row that this truncate deletes.
-                    final boolean isKeepingSealedZone = isSealedZonePossible(viewToken);
+                    final boolean isKeepingSealedZone = isSealedZonePossible(viewToken, walWriter.getMetadata().getTimestampType());
                     if (isKeepingSealedZone) {
                         LOG.info().$("full refresh keeps the read-only partitions of materialized view, no truncate [view=")
                                 .$(viewToken).I$();
@@ -4005,18 +4007,29 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     // Whether a full refresh must keep the view's read-only partitions, so that it does not truncate the view: the
     // view's applied _txn has one, or the engine says that a seal in the view's WAL can make one, see
     // CairoEngine.isMatViewSealable().
-    private boolean isSealedZonePossible(TableToken viewToken) {
+    private boolean isSealedZonePossible(TableToken viewToken, int viewTimestampType) {
         if (engine.isMatViewSealable(viewToken)) {
             return true;
         }
-        boolean hasReadOnlyPartition = false;
-        try (TableReader viewReader = engine.getReader(viewToken)) {
-            final TxReader txFile = viewReader.getTxFile();
-            for (int i = 0, n = txFile.getPartitionCount(); i < n && !hasReadOnlyPartition; i++) {
-                hasReadOnlyPartition = txFile.isPartitionReadOnly(i);
+        try (TxReader viewTxReader = new TxReader(configuration.getFilesFacade())) {
+            loadViewTxn(viewTxReader, viewToken, viewTimestampType);
+            for (int i = 0, n = viewTxReader.getPartitionCount(); i < n; i++) {
+                if (viewTxReader.isPartitionReadOnly(i)) {
+                    return true;
+                }
             }
         }
-        return hasReadOnlyPartition;
+        return false;
+    }
+
+    // Loads the view's applied _txn into the given reader. A full refresh reads the file directly rather than through a
+    // pooled table reader: it cannot go on without the flags, as clipSealedPartitions() does when the pool is
+    // exhausted, and a failure invalidates the view.
+    private void loadViewTxn(TxReader viewTxReader, TableToken viewToken, int viewTimestampType) {
+        final Path path = Path.PATH2.get().of(configuration.getDbRoot()).concat(viewToken).concat(TableUtils.TXN_FILE_NAME);
+        // Any PartitionBy does, as long as it is partitioned: the callers walk the partitions by index.
+        viewTxReader.ofRO(path.$(), viewTimestampType, PartitionBy.DAY);
+        TableUtils.safeReadTxn(viewTxReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
     }
 
     // A refresh reads the view's state before it takes the view lock, and a holder that released the lock

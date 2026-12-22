@@ -126,7 +126,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     // As DELTA_SWITCH_TXN_TYPE, makes the partition read-only, as Enterprise's PARTITION_SEAL does.
     private static final byte SEAL_TXN_TYPE = 64;
     private static final String VIEW_SQL = "SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h";
-    // The failure that the next engine.getReader() of view price_1h throws once, or null, see the engine's getReader().
+    // The failure that the next engine.getReader() of view price_1h throws, or null, see the engine's getReader().
     private static final AtomicReference<Supplier<CairoException>> viewReaderFailure = new AtomicReference<>();
     private static volatile String sealableViewName;
     private final TestTimestampType timestampType;
@@ -865,6 +865,54 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFullRefreshWithBusyViewReaderCompletes() throws Exception {
+        // A full refresh does not depend on the view's reader pool, which queries over the view can exhaust: every
+        // refresh here meets a busy reader. Of a view without a read-only partition, it truncates and rebuilds. Of a
+        // view with one, it keeps the sealed day, rebuilds the rest and removes the rows of the day its base dropped.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01'");
+            drainWalAndMatViewQueues();
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            failViewReaders();
+            drainMatViewQueue(engine);
+            viewReaderFailure.set(null);
+            drainWalQueue();
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
+
+            seal("price_1h", "2024-01-03");
+            execute("ALTER TABLE base DROP PARTITION LIST '2024-01-02'");
+            execute("INSERT INTO base VALUES ('c', 33.0, '2024-01-03T00:20:00.000000Z'), ('d', 44.0, '2024-01-04T00:20:00.000000Z')");
+            // the full refresh covers the late rows too
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            failViewReaders();
+            drainMatViewQueue(engine);
+            viewReaderFailure.set(null);
+            drainWalQueue();
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t44.0
+                    """);
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-03\ttrue
+                    2024-01-04\tfalse
+                    """);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
+        });
+    }
+
+    @Test
     public void testFullRefreshWithRefreshLimitAndWithoutSealedPartitionKeepsRowsOutsideBase() throws Exception {
         // Without a read-only partition, a full refresh of a view with REFRESH LIMIT neither truncates the view nor
         // recomputes its rows outside the base table's range: the view keeps the row of the day its base dropped.
@@ -882,22 +930,34 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testFullRefreshWithViewReaderFailureKeepsViewRows() throws Exception {
+    public void testFullRefreshWithUnreadableViewTxnKeepsViewRows() throws Exception {
         // A full refresh of a view that the engine does not call sealable reads the view's read-only partitions before
-        // it decides whether to truncate. A failure of the view's reader there fails the refresh before it writes
+        // it decides whether to truncate. When it cannot read the view's _txn there, the refresh fails before it writes
         // anything: the view keeps every row, the sealed day and the rows of the day its base dropped, and turns
         // invalid with the failure as the reason. The next full refresh keeps the sealed day and rebuilds the rest.
-        assertMemoryLeak(() -> {
+        final AtomicBoolean isFailureArmed = new AtomicBoolean();
+        final StringSink viewTxnFile = new StringSink();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long length(LPSZ name) {
+                if (viewTxnFile.length() > 0 && Utf8s.endsWithAscii(name, viewTxnFile) && isFailureArmed.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.length(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
             createBaseAndView();
+            viewTxnFile.put(engine.verifyTableName("price_1h").getDirName()).put(Files.SEPARATOR).put(TableUtils.TXN_FILE_NAME);
             seal("price_1h", "2024-01-01");
             execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01', '2024-01-02'");
             drainWalAndMatViewQueues();
             final long viewTxns = walTxnCount("price_1h");
 
             execute("REFRESH MATERIALIZED VIEW price_1h FULL");
-            failNextViewReader(false);
+            isFailureArmed.set(true);
             drainMatViewQueue(engine);
-            Assert.assertNull("the full refresh must open the view's reader", viewReaderFailure.get());
+            Assert.assertFalse("the full refresh must read the view's _txn", isFailureArmed.get());
             drainWalQueue();
             // the view state event of the invalidation, and no truncate
             assertViewTxns("price_1h", viewTxns, """
@@ -912,7 +972,15 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                     2024-01-03\tfalse
                     2024-01-04\tfalse
                     """);
-            assertViewStatus("invalid", "[-1]: simulated view reader failure");
+            try (
+                    RecordCursorFactory factory = select("SELECT view_status, invalidation_reason FROM materialized_views()");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertTrue(cursor.hasNext());
+                TestUtils.assertEquals("invalid", cursor.getRecord().getStrA(0));
+                TestUtils.assertContains(cursor.getRecord().getStrA(1), "could not open txn file");
+                TestUtils.assertContains(cursor.getRecord().getStrA(1), viewTxnFile);
+            }
 
             execute("REFRESH MATERIALIZED VIEW price_1h FULL");
             drainWalAndMatViewQueues();
@@ -2533,6 +2601,17 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         viewReaderFailure.set(isRetriable
                 ? () -> EntryUnavailableException.instance("simulated busy view reader")
                 : () -> CairoException.nonCritical().put("simulated view reader failure"));
+    }
+
+    // Makes every engine.getReader() of view price_1h fail as a busy reader pool, until viewReaderFailure is cleared.
+    private static void failViewReaders() {
+        viewReaderFailure.set(new Supplier<>() {
+            @Override
+            public CairoException get() {
+                viewReaderFailure.set(this);
+                return EntryUnavailableException.instance("simulated busy view reader");
+            }
+        });
     }
 
     private static void insertLateRowsIntoDaysTwoAndThree() throws Exception {
