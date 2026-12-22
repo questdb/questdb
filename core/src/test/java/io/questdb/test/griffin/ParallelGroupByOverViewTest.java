@@ -733,6 +733,51 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSubQueryInAggregateArgumentAndKey() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            createXlonView();
+            final String sellers = "(SELECT client FROM trades WHERE side = 'SELL' AND venue = 'XLON')";
+            assertQuery("SELECT account, sum(CASE WHEN account IN " + sellers + " THEN volume ELSE 0 END) v FROM xlon GROUP BY account ORDER BY account")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async Group By workers: 1", "keys: [account]")
+                    .withPlanNotContaining("GroupBy vectorized")
+                    .returns("""
+                            account\tv
+                            CL0\t0
+                            CL1\t30
+                            """);
+            assertQuery("SELECT account IN " + sellers + " seller, sum(volume) v FROM xlon GROUP BY seller ORDER BY seller")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async Group By workers: 1", "keys: [seller]")
+                    .withPlanNotContaining("GroupBy vectorized")
+                    .returns("""
+                            seller\tv
+                            false\t210
+                            true\t30
+                            """);
+            assertQuery("SELECT event_ts, sum(CASE WHEN account IN " + sellers + " THEN volume ELSE 0 END) v FROM xlon SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("event_ts")
+                    .withPlanContaining("Async Stream Group By workers: 1", "keys: [event_ts]")
+                    .returns("""
+                            event_ts\tv
+                            2026-12-08T10:00:00.000000Z\t0
+                            2026-12-09T09:00:00.000000Z\t30
+                            2026-12-09T10:00:00.000000Z\t0
+                            """);
+            // a sub-query cannot read the columns of the view it would otherwise be remapped with
+            final String correlated = "SELECT account, sum(CASE WHEN volume IN (SELECT last_qty FROM trades WHERE client = xlon.account) THEN volume ELSE 0 END) v FROM xlon GROUP BY account";
+            assertQuery(correlated)
+                    .noLeakCheck()
+                    .fails(correlated.indexOf("xlon.account"), "Invalid table name or alias");
+        });
+    }
+
+    @Test
     public void testSwappedAndShadowingColumns() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();

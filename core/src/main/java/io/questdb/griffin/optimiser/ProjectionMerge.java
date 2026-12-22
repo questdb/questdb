@@ -264,13 +264,14 @@ final class ProjectionMerge implements OptimiserPass {
         }
         final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();
         final ObjList<FunctionExpression> calls = aggregate.getAggregates();
+        // A sub-query binds in a scope of its own, so it reads no column of the projection.
         for (int i = 0, n = keys.size(); i < n; i++) {
-            if (!LogicalPlans.readsOnly(keys.getQuick(i), inner.getOutput())) {
+            if ((LogicalPlans.columnReads(keys.getQuick(i), inner.getOutput()) & LogicalPlans.READS_OTHER_COLUMN) != 0) {
                 return;
             }
         }
         for (int i = 0, n = calls.size(); i < n; i++) {
-            if (!LogicalPlans.readsOnly(calls.getQuick(i), inner.getOutput())) {
+            if ((LogicalPlans.columnReads(calls.getQuick(i), inner.getOutput()) & LogicalPlans.READS_OTHER_COLUMN) != 0) {
                 return;
             }
         }
