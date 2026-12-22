@@ -206,7 +206,8 @@ public class MatViewState implements QuietCloseable {
     private final AtomicLong pendingRefreshWalSeqTxn = new AtomicLong(-1);
     // The highest pendingRefreshWalSeqTxn whose wait MatViewRefreshJob logged, or -1.
     private final AtomicLong refreshWalWaitLoggedSeqTxn = new AtomicLong(-1);
-    // Protected by this.latch.
+    // Protected by this.latch. A change also takes the list's monitor, for copyRefreshIntervals(), which reads it
+    // without the latch.
     // Holds cached txn intervals read from WAL transactions (_event files) of the base table.
     // Lets WalPurgeJob to make progress and delete applied WAL segments of a base table without
     // having to wait for all dependent mat views to be refreshed.
@@ -457,6 +458,11 @@ public class MatViewState implements QuietCloseable {
     // materialized_views().backfill_max_ts cap their floor at it. Base table's timestamp driver
     // units. Written under this.latch, read without it. Kept in memory only.
     private volatile long runningRefreshFrozenBoundaryFloor = Numbers.LONG_NULL;
+    // The start of the lowest bucket that the refresh holding this.latch replaces, or LONG_NULL while there is no
+    // refresh or it has not planned its range yet. Unlike runningRefreshFrozenBoundaryFloor, every refresh publishes it,
+    // and a REFRESH LIMIT does not pull it below the buckets the refresh replaces. Base table's timestamp driver units.
+    // Written under this.latch, read without it. Kept in memory only.
+    private volatile long runningRefreshLo = Numbers.LONG_NULL;
     private volatile MatViewDefinition viewDefinition;
 
     public MatViewState(
@@ -902,6 +908,15 @@ public class MatViewState implements QuietCloseable {
         return pendingRefreshWalSeqTxn.compareAndSet(expected, -1);
     }
 
+    /**
+     * Drops the cached refresh intervals. The caller holds the latch.
+     */
+    public void clearRefreshIntervals() {
+        synchronized (refreshIntervals) {
+            refreshIntervals.clear();
+        }
+    }
+
     public boolean compareAndSetViewDefinition(MatViewDefinition expected, MatViewDefinition updated) {
         return VIEW_DEFINITION_UPDATER.compareAndSet(this, expected, updated);
     }
@@ -1044,6 +1059,19 @@ public class MatViewState implements QuietCloseable {
             } finally {
                 unlock();
             }
+        }
+    }
+
+    /**
+     * Copies the cached refresh intervals, in base table's timestamp driver units, over the content of {@code dest}.
+     * Unlike {@link #getRefreshIntervals()}, it does not need the latch. The cache covers the base table transactions up
+     * to {@link MatViewBacklog#getCachePosition(MatViewState)}, so a caller without the latch reads that first: a
+     * refresh that commits in between empties the cache, and by then the view holds the rows of its intervals.
+     */
+    public void copyRefreshIntervals(@NotNull LongList dest) {
+        dest.clear();
+        synchronized (refreshIntervals) {
+            dest.addAll(refreshIntervals);
         }
     }
 
@@ -1507,6 +1535,22 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Returns true while the latch holder may still write view rows below {@code timestampHi}, in base table's timestamp
+     * driver units: a refresh that replaces a bucket that starts below it, or a holder that has not published the range
+     * it replaces, see {@link #setRunningRefreshLo(long)}. A refresh commits its range in batches, so until it ends the
+     * view can hold a part of a partition's rows alone. The answer needs no latch, and covers no refresh that starts
+     * after it.
+     */
+    public boolean hasRunningRefreshBelow(long timestampHi) {
+        if (!latch.get()) {
+            return false;
+        }
+        // The release of the latch clears the range first, so a race with it reads as a range not published yet.
+        final long refreshLo = runningRefreshLo;
+        return refreshLo == Numbers.LONG_NULL || refreshLo < timestampHi;
+    }
+
+    /**
      * Returns true when the view keeps a backlog that is not known to be lost: it has completed a refresh, its state
      * knows the id of its base table, and no lost cause is set. While such a view is invalid, it keeps recording its
      * base table's changes in its refresh-interval cache, and holds back base WAL purging at its cache position, see
@@ -1535,8 +1579,7 @@ public class MatViewState implements QuietCloseable {
         this.lastRefreshFinishTimestampUs = reader.getLastRefreshTimestampUs();
         this.lastPeriodHi = reader.getLastPeriodHi();
         this.refreshIntervalsBaseTxn = reader.getRefreshIntervalsBaseTxn();
-        refreshIntervals.clear();
-        refreshIntervals.addAll(reader.getRefreshIntervals());
+        setRefreshIntervals(reader.getRefreshIntervals());
         // Restore the frozen-zone runtime state. Defaults (MIN_VALUE / LONG_NULL) when the
         // state file predates the frozen-zone feature or no backfill/refresh has persisted it.
         final long frontier = reader.getBackfillFrontier();
@@ -2136,7 +2179,7 @@ public class MatViewState implements QuietCloseable {
         this.lastPeriodHi = periodHi;
         // Successful incremental refresh means that cached intervals were applied and should be evicted.
         this.refreshIntervalsBaseTxn = -1;
-        refreshIntervals.clear();
+        clearRefreshIntervals();
         telemetryFacade.store(
                 MAT_VIEW_REFRESH_SUCCESS,
                 viewDefinition.getMatViewToken(),
@@ -2159,7 +2202,7 @@ public class MatViewState implements QuietCloseable {
         this.lastPeriodHi = periodHi;
         // Successful incremental refresh means that cached intervals were applied and should be evicted.
         this.refreshIntervalsBaseTxn = -1;
-        refreshIntervals.clear();
+        clearRefreshIntervals();
         telemetryFacade.store(
                 MAT_VIEW_REFRESH_SUCCESS,
                 viewDefinition.getMatViewToken(),
@@ -2253,7 +2296,7 @@ public class MatViewState implements QuietCloseable {
         this.baseTableId = baseTableId;
         if (!isCatchUp) {
             this.refreshIntervalsBaseTxn = -1;
-            refreshIntervals.clear();
+            clearRefreshIntervals();
         }
         telemetryFacade.store(MAT_VIEW_RESUME, viewDefinition.getMatViewToken(), lastRefreshBaseTxn, mode, 0);
     }
@@ -2616,6 +2659,16 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Publishes the start of the lowest bucket that the refresh holding the latch replaces, before the refresh commits
+     * its first rows. {@link #unlock()} clears it. The caller holds the latch. See
+     * {@link #hasRunningRefreshBelow(long)}.
+     */
+    public void setRunningRefreshLo(long refreshLo) {
+        assert latch.get();
+        runningRefreshLo = refreshLo;
+    }
+
+    /**
      * Records that the {@code _mv.s} state file now holds {@code frontier} as the persisted
      * backfill frontier. Called by the WAL apply path right after it (re)writes the state file.
      * Apply thread only.
@@ -2941,8 +2994,10 @@ public class MatViewState implements QuietCloseable {
     }
 
     public void setRefreshIntervals(LongList refreshIntervals) {
-        this.refreshIntervals.clear();
-        this.refreshIntervals.addAll(refreshIntervals);
+        synchronized (this.refreshIntervals) {
+            this.refreshIntervals.clear();
+            this.refreshIntervals.addAll(refreshIntervals);
+        }
     }
 
     public void setRefreshIntervalsBaseTxn(long refreshIntervalsBaseTxn) {
@@ -3014,6 +3069,7 @@ public class MatViewState implements QuietCloseable {
         // The refresh that published the floor ends with this release, whether it committed, deferred or failed. Clear
         // the floor before the latch frees, so that no later holder starts with it.
         runningRefreshFrozenBoundaryFloor = Numbers.LONG_NULL;
+        runningRefreshLo = Numbers.LONG_NULL;
         if (!latch.compareAndSet(true, false)) {
             throw new IllegalStateException("cannot unlock, not locked");
         }

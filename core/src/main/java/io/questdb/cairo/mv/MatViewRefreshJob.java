@@ -114,6 +114,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     private static final int RANGE_DROPPED = 0;
     private static final int RANGE_MERGED = 1;
     private static final int RANGE_MERGED_INTO_CLEARED_CACHE = 2;
+    // The error of a user REFRESH ... RANGE whose base table is catching up, see isBaseTableCatchingUp().
+    private static final String BASE_TABLE_CATCHING_UP_RANGE_ERROR = "base table has not applied the transactions the view already holds yet, run the REFRESH ... RANGE again";
     private static final String DEFERRED_INVALIDATION_NEEDS_REASON = "a deferred invalidation must carry a reason (null is the full-refresh marker)";
     // Elapsed-time budget for a single run(). See processNotifications().
     private static final long MAX_RUN_DURATION_NANOS = 1_000_000_000L;
@@ -919,6 +921,16 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return true;
         }
         return false;
+    }
+
+    // Debug, since the refresh of a base commit comes back until the base table's reader reaches it.
+    private static void logBaseTableCatchingUp(TableToken viewToken, MatViewState viewState, TableReader baseTableReader, String refreshKind) {
+        LOG.debug().$("skipping materialized view refresh, base table has not applied the transactions the view holds [view=").$(viewToken)
+                .$(", baseTable=").$(baseTableReader.getTableToken())
+                .$(", refresh=").$(refreshKind)
+                .$(", viewBaseTxn=").$(viewState.getLastRefreshBaseTxn())
+                .$(", appliedBaseTxn=").$(baseTableReader.getSeqTxn())
+                .I$();
     }
 
     // Logs that a refresh waits for a pending definition, once per definition event, whichever refresh meets it first.
@@ -3292,6 +3304,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             refreshSucceeded(viewState, failureMode);
             return refreshNoIntervals(viewState, walWriter, refreshContext, prevRefreshStartTimestamp, refreshTriggerTimestamp);
         }
+        viewState.setRunningRefreshLo(intervalIterator.getMinTimestamp());
 
         boolean hasIntervals = true;
         try {
@@ -4616,6 +4629,17 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         }
     }
 
+    // Whether the base table's reader lacks transactions that the view already holds, but the base table's WAL has them.
+    // An instance that takes over the WAL of its tables from another one, as a recovered database or a promoted replica
+    // does, applies the view's WAL and the base table's independently, so the view can be ahead for a while. The refresh
+    // then leaves the view as it is, and the base table's WAL apply notifies the view as it goes on. A view ahead of the
+    // base table's WAL cannot be synchronized.
+    private boolean isBaseTableCatchingUp(TableReader baseTableReader, MatViewState viewState) {
+        final long lastRefreshBaseTxn = viewState.getLastRefreshBaseTxn();
+        return lastRefreshBaseTxn > baseTableReader.getSeqTxn()
+                && lastRefreshBaseTxn <= engine.getTableSequencerAPI().lastTxn(baseTableReader.getTableToken());
+    }
+
     private boolean isDefinitionPendingForRange(TableToken viewToken, MatViewState viewState) {
         if (viewState.isDefinitionPending()) {
             return true;
@@ -4826,6 +4850,17 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     }
                 } else if (isDefinitionPendingForRange(viewToken, viewState)) {
                     rangeRefreshFailState(viewState, prevRefreshStartTimestamp, PENDING_DEFINITION_RANGE_ERROR);
+                    return false;
+                }
+                if (isBaseTableCatchingUp(baseTableReader, viewState)) {
+                    // The refresh would replace the view's rows with those of a base table that lacks transactions the
+                    // view has, and no incremental refresh would read these transactions again. A period refresh leaves
+                    // the period to the next one, or to the next incremental refresh, which includes every complete
+                    // period since the last refreshed one.
+                    logBaseTableCatchingUp(viewToken, viewState, baseTableReader, periodRefresh ? "period" : "range");
+                    if (!periodRefresh) {
+                        rangeRefreshFailState(viewState, prevRefreshStartTimestamp, BASE_TABLE_CATCHING_UP_RANGE_ERROR);
+                    }
                     return false;
                 }
                 viewDefinition = syncViewDefinition(viewToken, viewState);
@@ -5402,6 +5437,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 return toBaseTxn << 1;
             }
             final MatViewDefinition viewDefinition = syncViewDefinition(viewToken, viewState);
+            if (isBaseTableCatchingUp(baseTableReader, viewState)) {
+                logBaseTableCatchingUp(viewToken, viewState, baseTableReader, "incremental");
+                return toBaseTxn << 1;
+            }
             if (fromBaseTxn > toBaseTxn) {
                 throw CairoException.nonCritical().put("unexpected txn numbers, base table may have been renamed [view=").put(viewToken.getTableName())
                         .put(", fromBaseTxn=").put(fromBaseTxn)
@@ -5583,7 +5622,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         viewState.clearBacklogLost();
         viewState.setLastRefreshBaseTableTxn(-1);
         viewState.setRefreshIntervalsBaseTxn(-1);
-        viewState.getRefreshIntervals().clear();
+        viewState.clearRefreshIntervals();
         viewState.setLastRefreshTimestampUs(Numbers.LONG_NULL);
         viewState.setLastPeriodHi(Numbers.LONG_NULL);
         fencedResetMatViewState(
@@ -5931,7 +5970,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                             .$(", fromTxn=").$(lastRefreshTxn)
                             .$(", toTxn=").$(lastBaseTxn)
                             .I$();
-                    viewState.getRefreshIntervals().clear();
+                    viewState.clearRefreshIntervals();
                 }
                 if (intervals.size() > 0) {
                     mergeIntoCachedIntervals(viewState, intervals);
@@ -5960,7 +5999,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         .$(", ex=").$safe(ex.getFlyweightMessage())
                         .$(", errno=").$(ex.getErrno())
                         .I$();
-                viewState.getRefreshIntervals().clear();
+                viewState.clearRefreshIntervals();
                 viewState.setRefreshIntervalsBaseTxn(-1);
             }
         }
