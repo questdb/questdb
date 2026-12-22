@@ -38,7 +38,7 @@ import io.questdb.test.griffin.fuzz.expr.FuzzExpr;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 
 /**
- * {@code SELECT keyExpr [, keyExpr2], aggExpr FROM t [WHERE p]
+ * {@code SELECT [DISTINCT] keyExpr [, keyExpr2], aggExpr FROM t [WHERE p]
  * [GROUP BY ...] [HAVING c] [ORDER BY ...] [LIMIT N]}.
  * <p>
  * Key slots are {@link FuzzExpr}s of a groupable kind; the aggregate
@@ -52,8 +52,9 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  * A third of the queries filter their groups with {@code HAVING}, in one of three forms: an
  * aggregate that only HAVING reads, the select list's aggregate by alias or re-emitted, and a key
  * by alias or re-emitted next to an aggregate. A BOOLEAN key, which is never NULL, is the condition
- * itself, also under NOT. Each carries a reference query that reads the same grouping as a derived
- * table and filters it with {@code WHERE}.
+ * itself, also under NOT and as the condition of a CASE, and a re-emitted one may spell {@code <>}
+ * as {@code !=}. Each carries a reference query that reads the same grouping as a derived table and
+ * filters it with {@code WHERE}.
  */
 public final class GroupByClause {
 
@@ -92,14 +93,15 @@ public final class GroupByClause {
         if (rnd.nextBoolean()) {
             int nKeys = 1 + rnd.nextInt(2);
             for (int i = 0; i < nKeys; i++) {
-                keys.add(rnd.nextInt(5) == 0 ? generateComparison(rnd, exprGen) : exprGen.generateOfKind(pickGroupableKind(rnd, exprGen)));
+                keys.add(rnd.nextInt(3) == 0 ? generateComparison(rnd, exprGen) : exprGen.generateOfKind(pickGroupableKind(rnd, exprGen)));
             }
         }
         Aggregate agg = pickAggregate(rnd, exprGen);
 
+        final String select = rnd.nextInt(4) == 0 ? "SELECT DISTINCT " : "SELECT ";
         StringSink sql = new StringSink();
         sql.put(source.getPrefixSql());
-        sql.put("SELECT ");
+        sql.put(select);
         final int selectListLo = sql.length();
         final ObjList<String> keySqls = new ObjList<>();
         for (int i = 0, n = keys.size(); i < n; i++) {
@@ -159,7 +161,9 @@ public final class GroupByClause {
 
         final StringSink reference = rnd.nextInt(3) == 0 ? new StringSink() : null;
         if (reference != null) {
-            appendHaving(sql, reference, rnd, ctx, keys, keySqls, agg, source.getPrefixSql(), selectListLo, selectListHi);
+            // which groups an order-dependent aggregate over an unordered source keeps changes between runs
+            final boolean isAggregateStable = !agg.isOrderDependent() || source.isOrderStable();
+            appendHaving(sql, reference, rnd, ctx, keys, keySqls, agg, isAggregateStable, source.getPrefixSql() + select, selectListLo, selectListHi);
         }
         final int tailLo = sql.length();
 
@@ -218,7 +222,11 @@ public final class GroupByClause {
         return kind != null ? kind : exprGen.pickIdentifierKind();
     }
 
-    private static void appendCountTest(StringSink sql, StringSink reference, Rnd rnd) {
+    /**
+     * Appends a test of {@code count()} to {@code sql} and the same test of {@code h0}, the column that holds it in the
+     * derived table, to {@code reference}.
+     */
+    static void appendCountTest(StringSink sql, StringSink reference, Rnd rnd) {
         final String operator = HAVING_COUNT_OPERATORS[rnd.nextInt(HAVING_COUNT_OPERATORS.length)];
         final int count = HAVING_COUNTS[rnd.nextInt(HAVING_COUNTS.length)];
         sql.put("count()").put(operator).put(count);
@@ -240,14 +248,17 @@ public final class GroupByClause {
             ObjList<FuzzExpr> keys,
             ObjList<String> keySqls,
             Aggregate agg,
-            String prefixSql,
+            boolean isAggregateStable,
+            String referenceLo,
             int selectListLo,
             int selectListHi
     ) {
         final int keyCount = keys.size();
-        final int form = rnd.nextInt(keyCount > 0 ? 3 : 2);
+        // half of the conditions over a keyed grouping read a key, which has the most spellings
+        final int drawnForm = Math.min(rnd.nextInt(keyCount > 0 ? 4 : 2), HAVING_KEY);
+        final int form = drawnForm == HAVING_AGGREGATE && !isAggregateStable ? HAVING_COUNT : drawnForm;
         final int fromLo = sql.length();
-        reference.put(prefixSql).put("SELECT ");
+        reference.put(referenceLo);
         for (int i = 0; i < keyCount; i++) {
             reference.put('e').put(i).put(", ");
         }
@@ -282,20 +293,29 @@ public final class GroupByClause {
                     }
                 }
                 final boolean isCondition = keys.getQuick(key).getKind() == ColumnKind.BOOLEAN;
+                final boolean isCase = isCondition && rnd.nextInt(3) == 0;
                 final boolean isNegated = rnd.nextBoolean();
-                final String lo = isCondition && isNegated ? "NOT " : "";
+                final String lo = (isCase ? "CASE WHEN " : "") + (isCondition && isNegated ? "NOT " : "");
                 final String hi = isCondition ? "" : (isNegated ? " IS NULL" : " IS NOT NULL");
-                final String operator = rnd.nextBoolean() ? " AND " : " OR ";
+                final String operator = isCase ? " THEN " : rnd.nextBoolean() ? " AND " : " OR ";
                 sql.put(lo);
                 if (rnd.nextBoolean()) {
                     sql.put('e').put(key);
                 } else {
                     // the text of the select list, whose bind variables a second appendSql() would not repeat
-                    sql.put('(').put(keySqls.getQuick(key)).put(')');
+                    final String keySql = keySqls.getQuick(key);
+                    sql.put('(').put(rnd.nextBoolean() ? keySql.replace(" <> ", " != ") : keySql).put(')');
                 }
                 sql.put(hi).put(operator);
                 reference.put(lo).put('e').put(key).put(hi).put(operator);
                 appendCountTest(sql, reference, rnd);
+                if (isCase) {
+                    sql.put(" ELSE ");
+                    reference.put(" ELSE ");
+                    appendCountTest(sql, reference, rnd);
+                    sql.put(" END");
+                    reference.put(" END");
+                }
             }
         }
     }
@@ -357,10 +377,10 @@ public final class GroupByClause {
     private static Aggregate pickAggregate(Rnd rnd, ExpressionGenerator gen) {
         int pick = rnd.nextInt(8);
         return switch (pick) {
-            case 0 -> Aggregate.noArg("count");
-            case 1 -> Aggregate.withArg("count", gen.generateAnyKind());
+            case 0 -> Aggregate.noArg("count").addingOne(rnd.nextInt(4) == 0);
+            case 1 -> Aggregate.withArg("count", gen.generateAnyKind()).addingOne(rnd.nextInt(4) == 0);
             case 2 -> Aggregate.withArg(rnd.nextBoolean() ? "sum" : "avg",
-                    gen.generateOfKind(ColumnKind.NUMERIC));
+                    gen.generateOfKind(ColumnKind.NUMERIC)).addingOne(rnd.nextInt(4) == 0);
             case 3 -> Aggregate.withArg(rnd.nextBoolean() ? "min" : "max", gen.generateAnyKind());
             case 4 -> Aggregate.withArg(rnd.nextBoolean() ? "first" : "last", gen.generateAnyKind());
             case 5 -> Aggregate.withArg("count_distinct", gen.generateAnyKind());
@@ -381,6 +401,8 @@ public final class GroupByClause {
         private final FuzzExpr guard;
         private final boolean isNullCheck;
         private final String name;
+        // When set, the select list computes the aggregate plus one.
+        private boolean isOneAdded;
 
         private Aggregate(String name, FuzzExpr arg, FuzzExpr guard, boolean isNullCheck) {
             this.name = name;
@@ -401,6 +423,11 @@ public final class GroupByClause {
             return new Aggregate(name, arg, null, false);
         }
 
+        Aggregate addingOne(boolean isOneAdded) {
+            this.isOneAdded = isOneAdded;
+            return this;
+        }
+
         void appendSql(StringSink sink, BindContext ctx) {
             sink.put(name).put('(');
             if (guard != null) {
@@ -415,6 +442,9 @@ public final class GroupByClause {
                 sink.put(" END");
             }
             sink.put(')');
+            if (isOneAdded) {
+                sink.put(" + 1");
+            }
             if (isNullCheck) {
                 sink.put(" IS NULL");
             }

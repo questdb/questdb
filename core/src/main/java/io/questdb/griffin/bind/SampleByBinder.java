@@ -778,7 +778,7 @@ final class SampleByBinder {
                     : groupByPosition;
             throw SqlException.$(errorPosition, "SELECT query must not contain both GROUP BY and SAMPLE BY");
         }
-        boolean hasAggregate = false;
+        boolean hasAggregate = ctx.hasAggregate(source.getHavingClause());
         ExpressionNode wildcard = null;
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             final ExpressionNode expression = ctx.selectAst(model, i);

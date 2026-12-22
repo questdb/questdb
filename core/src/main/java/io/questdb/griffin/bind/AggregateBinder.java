@@ -25,6 +25,7 @@
 package io.questdb.griffin.bind;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
@@ -55,6 +56,7 @@ import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.Chars;
 import io.questdb.std.GenericLexer;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.IntObjHashMap;
 import io.questdb.std.Mutable;
@@ -76,9 +78,15 @@ final class AggregateBinder implements Mutable {
     private final StringSink groupingSetForm = new StringSink();
     private final CharSequenceHashSet groupingSetForms = new CharSequenceHashSet();
     private final IntList groupingSetKeys = new IntList();
-    private final ObjList<ExpressionNode> havingNodes = new ObjList<>();
+    // the names of select aliases the HAVING clause reads, each with its select column in havingAliasColumns
+    private final IntList havingAliasColumns = new IntList();
+    private final ObjList<ExpressionNode> havingAliases = new ObjList<>();
+    // the column of the HAVING clause's projection that computes each select column, -1 for the others
+    private final IntList havingColumnIds = new IntList();
     private final ObjHashSet<ExpressionNode> havingValues = new ObjHashSet<>();
     private final ObjList<ExpressionNode> horizonGroupingKeys = new ObjList<>();
+    // the calls and operators whose operands a walk of an expression has yet to visit
+    private final ObjList<ExpressionNode> operandNodes = new ObjList<>();
     private final OrderBinder orderBinder;
     private final SampleByBinder sampleByBinder;
 
@@ -96,9 +104,12 @@ final class AggregateBinder implements Mutable {
         groupingSetForm.clear();
         groupingSetForms.clear();
         groupingSetKeys.clear();
-        havingNodes.clear();
+        havingAliasColumns.clear();
+        havingAliases.clear();
+        havingColumnIds.clear();
         havingValues.clear();
         horizonGroupingKeys.clear();
+        operandNodes.clear();
     }
 
     /**
@@ -136,6 +147,43 @@ final class AggregateBinder implements Mutable {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether two constants spell one value: quoted text the same way, and a number, a type or a keyword such as TRUE in
+     * any case, a number with any digit separators as well.
+     */
+    private static boolean equalConstants(CharSequence left, CharSequence right) {
+        if (Chars.indexOf(left, '\'') > -1 || Chars.indexOf(right, '\'') > -1) {
+            return Chars.equals(left, right);
+        }
+        final boolean isNumber = isNumberSpelling(left) && isNumberSpelling(right);
+        final int leftLength = left.length();
+        final int rightLength = right.length();
+        int i = 0;
+        int k = 0;
+        while (true) {
+            while (isNumber && i < leftLength && left.charAt(i) == '_') {
+                i++;
+            }
+            while (isNumber && k < rightLength && right.charAt(k) == '_') {
+                k++;
+            }
+            if (i == leftLength || k == rightLength) {
+                return i == leftLength && k == rightLength;
+            }
+            if (Character.toLowerCase(left.charAt(i++)) != Character.toLowerCase(right.charAt(k++))) {
+                return false;
+            }
+        }
+    }
+
+    /**
+     * Whether two calls or operators name one function: the same name in any case, or the two spellings of inequality.
+     */
+    private static boolean equalOperators(CharSequence left, CharSequence right) {
+        return Chars.equalsIgnoreCase(left, right)
+                || FunctionResolver.isNotEqualsOperator(left) && FunctionResolver.isNotEqualsOperator(right);
     }
 
     private static int findAggregateProjection(ProjectPlan project, BoundExpression expression) {
@@ -176,6 +224,14 @@ final class AggregateBinder implements Mutable {
             }
         }
         return false;
+    }
+
+    private static boolean isEquality(ExpressionNode expression) {
+        return expression.type == ExpressionNode.OPERATION && Chars.equals(expression.token, '=');
+    }
+
+    private static boolean isNumberSpelling(CharSequence constant) {
+        return constant.length() > 0 && constant.charAt(0) >= '0' && constant.charAt(0) <= '9';
     }
 
     /**
@@ -242,6 +298,10 @@ final class AggregateBinder implements Mutable {
         for (int i = 0, n = expression.operandCount(); i < n; i++) {
             rejectAmbiguousColumns(expression.operandAt(i), input, inputAlias);
         }
+    }
+
+    private static SqlException ungroupedColumn(ExpressionNode expression) {
+        return SqlException.$(expression.position, "column must appear in GROUP BY clause or aggregate function");
     }
 
     /**
@@ -582,13 +642,8 @@ final class AggregateBinder implements Mutable {
         return ctx.functionBinder.bind(order, project.getOutput(), null, substitution.nodes, agg.substitutions, executionContext);
     }
 
-    /**
-     * Binds the DISTINCT of an aggregating block over {@code groupedRows}, the rows of {@code aggregate} that its
-     * HAVING clause keeps, or {@code aggregate} itself without one.
-     */
     private LogicalPlan bindDistinctAggregation(
-            QueryModel model, QueryModel source, GroupingPlan aggregate, LogicalPlan groupedRows, ProjectPlan selected,
-            SqlExecutionContext executionContext
+            QueryModel model, QueryModel source, GroupingPlan aggregate, ProjectPlan selected, SqlExecutionContext executionContext
     ) throws SqlException {
         final BindScope scope = ctx.scope();
         final BindScope.AggregateScope agg = scope.aggregate();
@@ -599,7 +654,7 @@ final class AggregateBinder implements Mutable {
         if (hasOuterProjection) {
             tuple = selected;
         } else {
-            tuple = ctx.planNodes.projects.next().of(groupedRows, selected.getPosition());
+            tuple = ctx.planNodes.projects.next().of(aggregate, selected.getPosition());
             scope.resetAliases();
             final OutputSchema output = aggregate.getOutput();
             for (int i = 0, n = output.getColumnCount(); i < n; i++) {
@@ -839,24 +894,27 @@ final class AggregateBinder implements Mutable {
     }
 
     /**
-     * Binds {@code having}, the HAVING clause of the block as {@link #copyHaving} copies it, as a predicate over the
-     * outputs of {@code aggregate}: its grouping keys and aggregate calls read their output columns, and any other
-     * column of the input is rejected as neither grouped nor aggregated.
+     * Binds {@code having}, the HAVING clause of the block as {@link #copyHaving} copies it, as a filter over
+     * {@code groups}, see {@link #projectGroups}: its grouping keys and aggregate calls read the outputs of
+     * {@code aggregate}, its select aliases the selected values, and any other column of the input is rejected as neither
+     * grouped nor aggregated.
      */
-    private BoundExpression bindHaving(ExpressionNode having, QueryModel source, GroupingPlan aggregate, SqlExecutionContext executionContext)
-            throws SqlException {
+    private FilterPlan bindHaving(
+            ExpressionNode having, int position, QueryModel source, GroupingPlan aggregate, ProjectPlan groups, SqlExecutionContext executionContext
+    ) throws SqlException {
         final BindScope scope = ctx.scope();
         final ObjList<ExpressionNode> nodes = scope.substitution().nodes;
         final ObjList<BoundExpression> substitutions = scope.aggregate().substitutions;
         collectAggregateOutputs(having, source, aggregate);
         final BoundExpression bound = nodes.size() == 1 && nodes.getQuick(0) == having
                 ? substitutions.getQuick(0)
-                : ctx.functionBinder.bindPredicate(having, aggregate.getOutput(), null, nodes, substitutions, executionContext);
+                : ctx.functionBinder.bindPredicate(having, groups.getOutput(), null, nodes, substitutions, executionContext);
         final BoundExpression predicate = ctx.functionBinder.toBooleanSubquery(bound);
         if (predicate.getDataType() != ColumnType.BOOLEAN) {
             throw nonBooleanConjunct(predicate.getDataType(), having.position, false);
         }
-        return predicate;
+        groups.getOutput().showColumns();
+        return ctx.planNodes.filters.next().of(groups, predicate, position);
     }
 
     private void collectAggregateOrderSubstitutions(
@@ -1043,33 +1101,29 @@ final class AggregateBinder implements Mutable {
     }
 
     /**
-     * Copies {@code having}, the HAVING clause of the block, for {@link #bindHaving}, with each name outside an
-     * aggregate call or a sub-query that {@link #havingAlias} resolves replaced by the selected expression it names, and
-     * then with NOT pushed down as a WHERE clause has it. The push-down keeps the grouping keys and the selected
-     * expressions whole, as it does the columns of a derived table: rewritten, {@code x <> 1} or {@code NOT (x = 1)}
-     * would no longer match the key it repeats.
+     * Copies {@code having}, the HAVING clause of the block, for {@link #bindHaving}, records in {@link #havingAliases}
+     * the names outside an aggregate call or a sub-query that {@link #havingAliasIndex} resolves, and pushes NOT down as
+     * a WHERE clause has it. The push-down keeps the grouping keys whole: rewritten, {@code x <> 1} or
+     * {@code NOT (x = 1)} would no longer match the key it repeats.
      */
     private ExpressionNode copyHaving(ExpressionNode having, QueryModel model, QueryModel source, GroupingPlan aggregate) throws SqlException {
         final OutputSchema groupingScope = groupingScope(ctx, aggregate);
-        havingNodes.clear();
+        havingAliasColumns.clear();
+        havingAliases.clear();
+        operandNodes.clear();
         havingValues.clear();
         try {
-            final ExpressionNode root = resolveHavingOperand(ExpressionNode.deepClone(ctx.bindingExpressions, having), model, source, aggregate, groupingScope);
-            while (havingNodes.size() > 0) {
-                final ExpressionNode node = havingNodes.popLast();
-                if (node.paramCount < 3) {
-                    node.lhs = resolveHavingOperand(node.lhs, model, source, aggregate, groupingScope);
-                    node.rhs = resolveHavingOperand(node.rhs, model, source, aggregate, groupingScope);
-                } else {
-                    final ObjList<ExpressionNode> args = node.args;
-                    for (int i = 0, n = args.size(); i < n; i++) {
-                        args.setQuick(i, resolveHavingOperand(args.getQuick(i), model, source, aggregate, groupingScope));
-                    }
+            final ExpressionNode root = ExpressionNode.deepClone(ctx.bindingExpressions, having);
+            resolveHavingOperand(root, model, source, aggregate, groupingScope);
+            while (operandNodes.size() > 0) {
+                final ExpressionNode node = operandNodes.popLast();
+                for (int i = 0, n = node.operandCount(); i < n; i++) {
+                    resolveHavingOperand(node.operandAt(i), model, source, aggregate, groupingScope);
                 }
             }
             return SqlUtil.optimiseBooleanNot(root, ctx.bindingExpressions, havingValues);
         } finally {
-            havingNodes.clear();
+            operandNodes.clear();
             havingValues.clear();
         }
     }
@@ -1092,7 +1146,12 @@ final class AggregateBinder implements Mutable {
         return aggregate.getOutput().getColumnName(index);
     }
 
-    private boolean equalGroupingExpressions(ExpressionNode left, ExpressionNode right, QueryModel source, OutputSchema input) {
+    /**
+     * Whether two expressions over {@code input}, the input of the grouping of {@code model}, spell one grouping key.
+     * An outer column may be qualified in one of them only, unless the select list gives its name to a column: ORDER BY,
+     * and without GROUP BY a later select expression, reads that column by the unqualified name.
+     */
+    private boolean equalGroupingExpressions(ExpressionNode left, ExpressionNode right, QueryModel model, QueryModel source, OutputSchema input) {
         if (left == right) {
             return true;
         }
@@ -1106,18 +1165,18 @@ final class AggregateBinder implements Mutable {
             final CharSequence alias = sourceAlias(source);
             final int leftIndex = FunctionBinder.findColumn(left, input, alias);
             final int rightIndex = FunctionBinder.findColumn(right, input, alias);
-            final boolean isLeftOuter = leftIndex == -1 && ctx.functionBinder.isOuterScopeColumn(left);
-            final boolean isRightOuter = rightIndex == -1 && ctx.functionBinder.isOuterScopeColumn(right);
-            if (isLeftOuter || isRightOuter) {
-                return isLeftOuter && isRightOuter && Chars.equalsIgnoreCase(left.token, right.token);
+            if (leftIndex == -1 && rightIndex == -1) {
+                final int outerId = ctx.functionBinder.outerScopeColumnId(left);
+                return outerId > -1 && outerId == ctx.functionBinder.outerScopeColumnId(right)
+                        && (Chars.equalsIgnoreCase(left.token, right.token) || !isSelectAlias(left, model) && !isSelectAlias(right, model));
             }
             return leftIndex >= 0 && leftIndex == rightIndex;
         }
-        if (left.type == ExpressionNode.CONSTANT ? !Chars.equals(left.token, right.token) : !Chars.equalsIgnoreCase(left.token, right.token)) {
+        if (left.type == ExpressionNode.CONSTANT ? !equalConstants(left.token, right.token) : !equalOperators(left.token, right.token)) {
             return false;
         }
         for (int i = 0, n = left.operandCount(); i < n; i++) {
-            if (!equalGroupingExpressions(left.operandAt(i), right.operandAt(i), source, input)) {
+            if (!equalGroupingExpressions(left.operandAt(i), right.operandAt(i), model, source, input)) {
                 return false;
             }
         }
@@ -1146,7 +1205,10 @@ final class AggregateBinder implements Mutable {
         agg.projectionIndexes.setAll(input.getColumnCount(), -1);
         for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
             if (project.getExpressions().getQuick(i) instanceof ColumnExpression column) {
-                agg.projectionIndexes.setQuick(input.getColumnIndexById(column.getColumnId()), i);
+                final int index = input.getColumnIndexById(column.getColumnId());
+                if (index >= 0) {
+                    agg.projectionIndexes.setQuick(index, i);
+                }
             }
         }
         for (int i = 0, n = input.getColumnCount(); i < n; i++) {
@@ -1160,6 +1222,24 @@ final class AggregateBinder implements Mutable {
         for (int i = 0, n = input.getColumnCount(); i < n; i++) {
             agg.columnMappings.put(input.getColumnId(i), project.getOutput().getColumnId(agg.projectionIndexes.getQuick(i)));
         }
+    }
+
+    /**
+     * The grouping key that compares {@code left} and {@code right} for equality, in either order, or null.
+     */
+    private ExpressionNode findEqualityKey(ExpressionNode left, ExpressionNode right, QueryModel source, OutputSchema groupingScope) {
+        final BindScope.AggregateScope agg = ctx.scope().aggregate();
+        for (int i = 0, n = agg.groupingNodes.size(); i < n; i++) {
+            final ExpressionNode key = agg.groupingNodes.getQuick(i);
+            if (key != null && isEquality(key)
+                    && (equalGroupingExpressions(left, key.lhs, agg.model, source, groupingScope)
+                    && equalGroupingExpressions(right, key.rhs, agg.model, source, groupingScope)
+                    || equalGroupingExpressions(left, key.rhs, agg.model, source, groupingScope)
+                    && equalGroupingExpressions(right, key.lhs, agg.model, source, groupingScope))) {
+                return key;
+            }
+        }
+        return null;
     }
 
     private ExpressionNode findGroupByViolation(ExpressionNode expression) {
@@ -1186,15 +1266,9 @@ final class AggregateBinder implements Mutable {
      */
     private int findGroupingExpression(ExpressionNode expression, QueryModel source, GroupingPlan aggregate, OutputSchema groupingScope)
             throws SqlException {
-        final BindScope.AggregateScope agg = ctx.scope().aggregate();
-        final int identity = agg.groupingNodes.indexOf(expression);
-        if (identity >= 0) {
-            return identity;
-        }
-        for (int i = 0, n = agg.groupingNodes.size(); i < n; i++) {
-            if (agg.groupingNodes.getQuick(i) != null && equalGroupingExpressions(expression, agg.groupingNodes.getQuick(i), source, groupingScope)) {
-                return i;
-            }
+        final int nodeIndex = findGroupingNode(expression, source, groupingScope);
+        if (nodeIndex >= 0) {
+            return nodeIndex;
         }
         if (expression.type == ExpressionNode.LITERAL && !expression.isWildcard()
                 && !ctx.functionBinder.isOuterColumn(expression, groupingScope, sourceAlias(source))) {
@@ -1202,6 +1276,29 @@ final class AggregateBinder implements Mutable {
             return LogicalPlans.groupingColumnIndex(aggregate, groupingScope.getColumnId(index));
         }
         return -1;
+    }
+
+    /**
+     * The index of the grouping key that {@code expression} spells, or -1.
+     */
+    private int findGroupingNode(ExpressionNode expression, QueryModel source, OutputSchema groupingScope) {
+        final BindScope.AggregateScope agg = ctx.scope().aggregate();
+        final int identity = agg.groupingNodes.indexOf(expression);
+        if (identity >= 0) {
+            return identity;
+        }
+        for (int i = 0, n = agg.groupingNodes.size(); i < n; i++) {
+            final ExpressionNode key = agg.groupingNodes.getQuick(i);
+            if (key != null && equalGroupingExpressions(expression, key, agg.model, source, groupingScope)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private ColumnExpression groupColumn(ProjectPlan groups, int columnId, int position) {
+        final OutputSchema output = groups.getOutput();
+        return ctx.planNodes.columns.next().of(columnId, output.getColumnType(output.getColumnIndexById(columnId)), position);
     }
 
     /**
@@ -1239,6 +1336,17 @@ final class AggregateBinder implements Mutable {
         final ObjList<ExpressionNode> cursorNodes = cursor.nodes;
         for (int i = 0, n = cursorNodes.size(); i < n; i++) {
             if (containsNode(expression, cursorNodes.getQuick(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasEqualityKey() {
+        final ObjList<ExpressionNode> groupingNodes = ctx.scope().aggregate().groupingNodes;
+        for (int i = 0, n = groupingNodes.size(); i < n; i++) {
+            final ExpressionNode key = groupingNodes.getQuick(i);
+            if (key != null && isEquality(key)) {
                 return true;
             }
         }
@@ -1305,22 +1413,21 @@ final class AggregateBinder implements Mutable {
     }
 
     /**
-     * The selected expression a HAVING name that is not a grouping key reads: the expression of the select alias the
-     * unqualified name spells, unless the name reads a column of an enclosing lateral scope, as it does in WHERE; null
-     * for any other node.
+     * The select column a HAVING name that is not a grouping key reads: the one whose alias the unqualified name spells,
+     * unless the name reads a column of an enclosing lateral scope, as it does in WHERE; -1 for any other node.
      */
-    private @Nullable ExpressionNode havingAlias(ExpressionNode node, QueryModel model, QueryModel source, OutputSchema groupingScope) {
+    private int havingAliasIndex(ExpressionNode node, QueryModel model, QueryModel source, OutputSchema groupingScope) {
         if (node.type != ExpressionNode.LITERAL || FunctionBinder.qualifierEnd(node, null) >= 0
                 || ctx.functionBinder.isOuterColumn(node, groupingScope, sourceAlias(source))) {
-            return null;
+            return -1;
         }
         final CharSequence name = GenericLexer.unquote(node.token);
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             if (isNameSpelling(ctx.selectAlias(model, i), name)) {
-                return ctx.scope().aggregate().selectExpressions.getQuick(i);
+                return i;
             }
         }
-        return null;
+        return -1;
     }
 
     private boolean isConstantGroupingExpression(ExpressionNode expression) {
@@ -1429,12 +1536,18 @@ final class AggregateBinder implements Mutable {
         return false;
     }
 
+    /**
+     * Whether the DISTINCT of an aggregating block keys its rows by the selected values, rather than by the outputs of
+     * {@code aggregate}: they differ, or the outputs hold values that only the HAVING clause reads.
+     */
     private boolean needsDistinctAggregateProjection(
             QueryModel model, QueryModel source, GroupingPlan aggregate, ProjectPlan selected
     ) throws SqlException {
         final BindScope.AggregateScope agg = ctx.scope().aggregate();
-        final ObjList<ExpressionNode> groupBy = groupingBlock(model, source).getGroupBy();
-        if (groupBy.size() == 0 || aggregate.hasGroupingSets() || hasUnprojectedGroupingKey(aggregate, selected)) {
+        final QueryModel groupingBlock = groupingBlock(model, source);
+        final ObjList<ExpressionNode> groupBy = groupingBlock.getGroupBy();
+        if (groupBy.size() == 0 || groupingBlock.getHavingClause() != null || aggregate.hasGroupingSets()
+                || hasUnprojectedGroupingKey(aggregate, selected)) {
             return true;
         }
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
@@ -1648,34 +1761,79 @@ final class AggregateBinder implements Mutable {
     }
 
     /**
-     * {@code operand} of the HAVING clause the {@link #copyHaving} copy reads. An operand that is a grouping key reads
-     * the key, as standard SQL has it, whatever alias a name in it spells. A name of a select alias, see
-     * {@link #havingAlias}, reads the selected expression, at the position of the name, where an error over it belongs.
-     * Any other operand is itself, and the copy then resolves its operands, unless it is an aggregate call or a
-     * sub-query, whose names read their own input.
+     * Resolves {@code operand} of the HAVING clause for {@link #copyHaving}. An operand that is a grouping key reads the
+     * key, as standard SQL has it, whatever alias a name in it spells. A name of a select alias, see
+     * {@link #havingAliasIndex}, reads the selected value. Any other operand leaves its own operands to resolve, unless
+     * it is an aggregate call or a sub-query, whose names read their own input.
+     *
+     * @throws SqlException when the operand names a column of the input that is neither grouped nor aggregated
      */
-    private ExpressionNode resolveHavingOperand(
+    private void resolveHavingOperand(
             ExpressionNode operand, QueryModel model, QueryModel source, GroupingPlan aggregate, OutputSchema groupingScope
     ) throws SqlException {
         if (operand == null) {
-            return null;
+            return;
         }
         if ((operand.type != ExpressionNode.LITERAL || FunctionBinder.findColumn(operand, groupingScope, sourceAlias(source)) >= 0)
                 && findGroupingExpression(operand, source, aggregate, groupingScope) >= 0) {
             havingValues.add(operand);
-            return operand;
+            return;
         }
-        final ExpressionNode selected = havingAlias(operand, model, source, groupingScope);
-        if (selected != null) {
-            final ExpressionNode value = ctx.bindingExpressions.next().copyFrom(selected);
-            value.position = operand.position;
-            havingValues.add(value);
-            return value;
+        if (operand.type == ExpressionNode.LITERAL) {
+            final int aliasIndex = havingAliasIndex(operand, model, source, groupingScope);
+            if (aliasIndex >= 0) {
+                havingAliases.add(operand);
+                havingAliasColumns.add(aliasIndex);
+            } else if (!ctx.functionBinder.isOuterColumn(operand, groupingScope, sourceAlias(source))) {
+                ctx.bindColumnIndex(operand, groupingScope, source);
+                throw ungroupedColumn(operand);
+            }
+            return;
         }
         if (operand.type != ExpressionNode.QUERY && !ctx.isAggregate(operand)) {
-            havingNodes.add(operand);
+            spellCaseConditions(operand, source, groupingScope);
+            operandNodes.add(operand);
         }
-        return operand;
+    }
+
+    /**
+     * The projection of the groups of {@code aggregate} that its HAVING clause filters. It passes the outputs of
+     * {@code aggregate} through, under the ids the block reads them by, and computes each selected value the clause
+     * names by its alias, which the select list then reads there, see {@link #havingColumnIds}, rather than compute it
+     * once more. The clause so filters what a WHERE clause over the groups as a derived table filters, and the
+     * optimiser treats the two alike.
+     */
+    private ProjectPlan projectGroups(QueryModel model, QueryModel source, GroupingPlan aggregate, SqlExecutionContext executionContext) throws SqlException {
+        final BindScope scope = ctx.scope();
+        final BindScope.AggregateScope agg = scope.aggregate();
+        final OutputSchema input = aggregate.getOutput();
+        final ProjectPlan groups = ctx.planNodes.projects.next().of(aggregate, aggregate.getPosition());
+        final OutputSchema output = groups.getOutput();
+        for (int i = 0, n = input.getColumnCount(); i < n; i++) {
+            groups.getExpressions().add(ctx.planNodes.columns.next().of(input.getColumnId(i), input.getColumnType(i), aggregate.getPosition()));
+            output.addColumnFrom(input, i);
+        }
+        output.setTimestampIndex(input.getTimestampIndex());
+        havingColumnIds.setAll(agg.selectExpressions.size(), -1);
+        scope.resetAliases(output);
+        for (int i = 0, n = havingAliases.size(); i < n; i++) {
+            final ExpressionNode alias = havingAliases.getQuick(i);
+            final int selectIndex = havingAliasColumns.getQuick(i);
+            int columnId = havingColumnIds.getQuick(selectIndex);
+            if (columnId < 0) {
+                final BoundExpression value = bindAggregateOutput(agg.selectExpressions.getQuick(selectIndex), source, aggregate, executionContext);
+                if (value instanceof ColumnExpression column && !column.isCast()) {
+                    columnId = column.getColumnId();
+                } else {
+                    ctx.addProjection(groups, value, null, ctx.selectName(model, selectIndex), false);
+                    columnId = output.getColumnId(output.getColumnCount() - 1);
+                    havingColumnIds.setQuick(selectIndex, columnId);
+                }
+            }
+            agg.projectionExpressions.put(alias, groupColumn(groups, columnId, alias.position));
+        }
+        scope.resetAliases();
+        return groups;
     }
 
     private boolean rewriteCountDistinct(
@@ -1753,6 +1911,26 @@ final class AggregateBinder implements Mutable {
         return -1;
     }
 
+    /**
+     * Gives the outputs of {@code aggregate} ids of their own once the block is bound, which read them as columns of
+     * {@code groups}, see {@link #projectGroups}, so that no two columns of the plan share an id.
+     */
+    private void separateGroupIds(GroupingPlan aggregate, ProjectPlan groups) {
+        final IntIntHashMap columnIds = ctx.scope().aggregate().columnMappings;
+        columnIds.clear();
+        final OutputSchema output = aggregate.getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final int columnId = ctx.planNodes.nextColumnId();
+            columnIds.put(output.getColumnId(i), columnId);
+            output.setColumnId(i, columnId);
+        }
+        final ObjList<BoundExpression> expressions = groups.getExpressions();
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            expressions.setQuick(i, ctx.expressionRewriter.remapColumns(expressions.getQuick(i), columnIds));
+        }
+        columnIds.clear();
+    }
+
     private boolean substituteAggregateNode(ExpressionNode expression, QueryModel source, GroupingPlan aggregate) throws SqlException {
         final BindScope scope = ctx.scope();
         final BindScope.AggregateScope agg = scope.aggregate();
@@ -1772,14 +1950,74 @@ final class AggregateBinder implements Mutable {
         }
         final BindScope.CursorScope cursor = scope.cursorOrNull();
         if (cursor != null && cursor.nodes.indexOf(expression) >= 0) {
-            throw SqlException.$(expression.position, "column must appear in GROUP BY clause or aggregate function");
+            throw ungroupedColumn(expression);
         }
         if (expression.type == ExpressionNode.LITERAL) {
             if (!ctx.functionBinder.isOuterColumn(expression, groupingScope(ctx, aggregate), sourceAlias(source))) {
-                throw SqlException.$(expression.position, "column must appear in GROUP BY clause or aggregate function");
+                throw ungroupedColumn(expression);
             }
         }
         return false;
+    }
+
+    /**
+     * Turns {@code node}, a CASE that compares one value, back into the CASE over conditions it abbreviates when one of
+     * the conditions is a grouping key, so that the condition reads the key: {@code CASE x WHEN 5 THEN ...}, which the
+     * parser also makes of {@code CASE WHEN x = 5 THEN ...}, reads the column {@code x}, which a key {@code x = 5} does
+     * not group.
+     */
+    private void spellCaseConditions(ExpressionNode node, QueryModel source, OutputSchema groupingScope) {
+        if (node.type != ExpressionNode.FUNCTION || !Chars.equalsIgnoreCase(node.token, "switch") || node.paramCount < 3) {
+            return;
+        }
+        // The arguments are in reverse order: the value, then each WHEN before its THEN, then the ELSE, if any.
+        final ObjList<ExpressionNode> args = node.args;
+        final int valueIndex = args.size() - 1;
+        final ExpressionNode value = args.getQuick(valueIndex);
+        boolean hasKey = false;
+        for (int i = valueIndex - 1; i > 0 && !hasKey; i -= 2) {
+            hasKey = findEqualityKey(value, args.getQuick(i), source, groupingScope) != null;
+        }
+        if (!hasKey) {
+            return;
+        }
+        for (int i = valueIndex - 1; i > 0; i -= 2) {
+            final ExpressionNode when = args.getQuick(i);
+            final ExpressionNode key = findEqualityKey(value, when, source, groupingScope);
+            final ExpressionNode condition = key != null ? ExpressionNode.deepClone(ctx.bindingExpressions, key)
+                    : ctx.binaryNode(ExpressionNode.OPERATION, "=", 0, ExpressionNode.deepClone(ctx.bindingExpressions, value), when, when.position);
+            condition.position = when.position;
+            args.setQuick(i, condition);
+        }
+        args.remove(valueIndex);
+        node.token = "case";
+        node.paramCount = valueIndex;
+        if (valueIndex < 3) {
+            node.rhs = args.getQuick(0);
+            node.lhs = args.getQuick(1);
+            args.clear();
+        }
+    }
+
+    /**
+     * Applies {@link #spellCaseConditions(ExpressionNode, QueryModel, OutputSchema)} to every CASE of {@code expression}
+     * that reads the grouping keys.
+     */
+    private void spellCaseConditions(ExpressionNode expression, QueryModel source, GroupingPlan aggregate) {
+        final OutputSchema groupingScope = groupingScope(ctx, aggregate);
+        operandNodes.clear();
+        operandNodes.add(expression);
+        while (operandNodes.size() > 0) {
+            final ExpressionNode node = operandNodes.popLast();
+            if (node == null || node.type == ExpressionNode.LITERAL || node.type == ExpressionNode.QUERY || ctx.isAggregate(node)
+                    || findGroupingNode(node, source, groupingScope) >= 0) {
+                continue;
+            }
+            spellCaseConditions(node, source, groupingScope);
+            for (int i = 0, n = node.operandCount(); i < n; i++) {
+                operandNodes.add(node.operandAt(i));
+            }
+        }
     }
 
     private void validateDistinctOrder(
@@ -1894,6 +2132,7 @@ final class AggregateBinder implements Mutable {
         agg.clearNodes();
         agg.projectionExpressions.clear();
         agg.groupingNodes.clear();
+        agg.model = model;
         final QueryModel groupingBlock = groupingBlock(model, source);
         final ObjList<IntList> groupingSets = groupingBlock.getGroupingSets();
         // DISTINCT stays over grouping sets: a set's row repeats another's when a key that the first set groups by is NULL.
@@ -1963,6 +2202,14 @@ final class AggregateBinder implements Mutable {
                         referenceScope.addColumnAs(schema, index, schema.getColumnId(index), GenericLexer.unquote(name), true);
                     }
                 }
+            }
+        }
+        if (isGroupingExplicit && hasEqualityKey()) {
+            for (int i = 0, n = agg.selectExpressions.size(); i < n; i++) {
+                spellCaseConditions(agg.selectExpressions.getQuick(i), source, aggregate);
+            }
+            for (int i = 0, n = agg.orderExpressions.size(); i < n; i++) {
+                spellCaseConditions(agg.orderExpressions.getQuick(i), source, aggregate);
             }
         }
         // ORDER expressions act as SELECT expressions during grouping
@@ -2066,11 +2313,11 @@ final class AggregateBinder implements Mutable {
 
         scope.resetAliases();
         LogicalPlan aggregation = aggregate;
+        ProjectPlan groups = null;
         if (having != null) {
-            aggregation = ctx.planNodes.filters.next().of(aggregate, bindHaving(having, source, aggregate, executionContext),
-                    groupingBlock.getHavingPosition());
+            groups = projectGroups(model, source, aggregate, executionContext);
+            aggregation = bindHaving(having, groupingBlock.getHavingPosition(), source, aggregate, groups, executionContext);
         }
-        final LogicalPlan groupedRows = aggregation;
         if (sampleBy != null && SampleByBinder.isFillPlanned(source)) {
             aggregation = sampleByBinder.bindFill(source, aggregate, agg.nodes, executionContext);
         }
@@ -2113,7 +2360,9 @@ final class AggregateBinder implements Mutable {
                     ctx.addWildcardColumn(project.getOutput().getColumnId(project.getOutput().getColumnCount() - 1));
                 }
             } else {
-                BoundExpression bound = bindAggregateOutput(expression, source, aggregate, executionContext);
+                final int havingColumnId = groups == null ? -1 : havingColumnIds.getQuick(i);
+                BoundExpression bound = havingColumnId < 0 ? bindAggregateOutput(expression, source, aggregate, executionContext)
+                        : groupColumn(groups, havingColumnId, expression.position);
                 final CharSequence columnName = ctx.selectName(model, i);
                 if (ColumnType.isCursor(bound.getDataType())) {
                     throw SqlException.$(ctx.selectAst(model, i).position, "cursor function cannot be used as a column [column=").put(columnName).put(']');
@@ -2133,11 +2382,13 @@ final class AggregateBinder implements Mutable {
                 project.getOutput().setTimestampIndex(i);
             }
         }
-        final boolean isDistinctBound = isDistinctRetained
-                || model.isDistinct() && groupBy.size() > 0 && hasUnprojectedGroupingKey(aggregate, project);
+        final boolean isDistinctBound = isDistinctRetained || model.isDistinct() && hasUnprojectedGroupingKey(aggregate, project);
         final LogicalPlan result = isDistinctBound
-                ? bindDistinctAggregation(model, source, aggregate, groupedRows, project, executionContext)
+                ? bindDistinctAggregation(model, source, aggregate, project, executionContext)
                 : bindAggregateOrder(model, source, aggregate, project, orders, executionContext);
+        if (groups != null) {
+            separateGroupIds(aggregate, groups);
+        }
         if (groupingSets != null) {
             rejectCorrelatedGroupingSets(result, model, source, groupBy);
         }
@@ -2327,7 +2578,7 @@ final class AggregateBinder implements Mutable {
         for (int i = 0, n = keys.size(); i < n; i++) {
             boolean isSelected = false;
             for (int k = 0, m = columns.size(); k < m && !isSelected; k++) {
-                isSelected = equalGroupingExpressions(keys.getQuick(i), ctx.selectAst(model, k), source, input);
+                isSelected = equalGroupingExpressions(keys.getQuick(i), ctx.selectAst(model, k), model, source, input);
             }
             if (!isSelected) {
                 throw SqlException.$(groupBy.getQuick(i).position, "HORIZON JOIN GROUP BY column must match a non-aggregate SELECT column");
@@ -2337,7 +2588,7 @@ final class AggregateBinder implements Mutable {
             final ExpressionNode ast = ctx.selectAst(model, i);
             boolean isGrouped = ctx.hasAggregate(ast);
             for (int k = 0, m = keys.size(); k < m && !isGrouped; k++) {
-                isGrouped = equalGroupingExpressions(keys.getQuick(k), ast, source, input);
+                isGrouped = equalGroupingExpressions(keys.getQuick(k), ast, model, source, input);
             }
             if (!isGrouped) {
                 throw SqlException.$(ast.position, "non-aggregate column must be included in HORIZON JOIN GROUP BY clause");

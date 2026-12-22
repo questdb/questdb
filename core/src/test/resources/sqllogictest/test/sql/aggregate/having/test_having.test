@@ -137,6 +137,35 @@ SELECT b = 21 AS k, SUM(a) FROM test GROUP BY b = 21 HAVING NOT (b = 21);
 ----
 false	24
 
+query TR
+SELECT b <> 21 AS k, SUM(a) FROM test GROUP BY b <> 21 HAVING b != 21;
+----
+true	24
+
+# a CASE over a boolean grouping expression reads the key
+query IR
+SELECT CASE WHEN b = 21 THEN 1 ELSE 0 END AS k, SUM(a) FROM test GROUP BY b = 21 ORDER BY k;
+----
+0	24
+1	12
+
+query TR
+SELECT b = 21 AS k, SUM(a) FROM test GROUP BY b = 21 HAVING CASE WHEN b = 21 THEN SUM(a) > 20 ELSE SUM(a) > 0 END;
+----
+false	24
+
+# DISTINCT returns the selected columns, not the aggregate that only HAVING reads
+query IR
+SELECT DISTINCT b, SUM(a) FROM test GROUP BY b HAVING COUNT(*) > 1;
+----
+22	24
+
+# HAVING reads the computed value of an alias
+query II
+SELECT b, COUNT(*) + 1 AS n FROM test GROUP BY b HAVING n > 2 OR n < 0 ORDER BY b;
+----
+22	3
+
 # QuestDB difference: HAVING needs GROUP BY, SAMPLE BY or an aggregate function, where PostgreSQL
 # groups all rows
 statement error HAVING requires GROUP BY, SAMPLE BY or an aggregate function

@@ -5191,19 +5191,23 @@ public class MatViewTest extends AbstractCairoTest {
                     ) PARTITION BY DAY
                     """);
             execute("CREATE MATERIALIZED VIEW mv2 AS (SELECT ts, sum(c) total FROM mv0 SAMPLE BY 1M HAVING sum(c) > 3) PARTITION BY MONTH");
+            execute("CREATE MATERIALIZED VIEW mv3 REFRESH MANUAL AS (SELECT ts, sym, count() c, max(v) m FROM base SAMPLE BY 1d HAVING max(v) < 5) PARTITION BY DAY");
+            execute("REFRESH MATERIALIZED VIEW mv3 FULL");
             // mv2 refreshes once the WAL of mv0, its base, applies
             drainQueues();
             drainQueues();
             assertValidViews();
-            assertHavingViews("""
+            final String created = """
                     ts\tsym\tc\tm
                     2024-01-01T00:00:00.000000Z\ta\t2\t3.0
                     2024-01-02T00:00:00.000000Z\ta\t1\t2.0
                     2024-01-02T00:00:00.000000Z\tb\t1\t4.0
-                    """, """
+                    """;
+            assertHavingViews(created, """
                     ts\ttotal
                     2024-01-01T00:00:00.000000Z\t4
                     """);
+            assertHavingView("mv3", created);
 
             // a bucket that stops meeting the HAVING clause leaves the views
             execute("INSERT INTO base VALUES ('2024-01-01T05:00:00', 'a', 7), ('2024-01-03T01:00:00', 'b', 1)");
@@ -5218,11 +5222,18 @@ public class MatViewTest extends AbstractCairoTest {
             assertValidViews();
             assertHavingViews(refreshed, "ts\ttotal\n");
 
-            execute("REFRESH MATERIALIZED VIEW mv0 RANGE FROM '2024-01-01' TO '2024-01-03'");
-            execute("REFRESH MATERIALIZED VIEW mv1 FULL");
+            // a manual view keeps its rows until each refresh, of a range of the buckets and then of all
+            assertHavingView("mv3", created);
+            execute("REFRESH MATERIALIZED VIEW mv3 RANGE FROM '2024-01-01' TO '2024-01-01T23:59:59'");
             drainQueues();
+            assertHavingView("mv3", """
+                    ts\tsym\tc\tm
+                    2024-01-02T00:00:00.000000Z\ta\t1\t2.0
+                    2024-01-02T00:00:00.000000Z\tb\t1\t4.0
+                    """);
+            execute("REFRESH MATERIALIZED VIEW mv3 FULL");
             drainQueues();
-            assertHavingViews(refreshed, "ts\ttotal\n");
+            assertHavingView("mv3", refreshed);
 
             assertQuery("SHOW CREATE MATERIALIZED VIEW mv0")
                     .noLeakCheck()
@@ -16398,14 +16409,17 @@ public class MatViewTest extends AbstractCairoTest {
         }
     }
 
+    private void assertHavingView(String viewName, String expected) throws Exception {
+        assertQuery("SELECT ts, sym, c, m FROM " + viewName + " ORDER BY ts, sym")
+                .timestamp("ts")
+                .expectSize()
+                .noLeakCheck()
+                .returns(replaceExpectedTimestamp(expected));
+    }
+
     private void assertHavingViews(String expected, String expectedTotals) throws Exception {
-        for (int i = 0; i < 2; i++) {
-            assertQuery("SELECT ts, sym, c, m FROM mv" + i + " ORDER BY ts, sym")
-                    .timestamp("ts")
-                    .expectSize()
-                    .noLeakCheck()
-                    .returns(replaceExpectedTimestamp(expected));
-        }
+        assertHavingView("mv0", expected);
+        assertHavingView("mv1", expected);
         assertQuery("SELECT ts, total FROM mv2")
                 .timestamp("ts")
                 .expectSize()

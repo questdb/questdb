@@ -165,8 +165,9 @@ import java.util.regex.Pattern;
  *       a wrong GROUPING_ID, which every other axis would reproduce on both of its sides.
  *       {@code HorizonJoinClause} writes one for a keyed HORIZON JOIN that repeats its key: the
  *       same query with the single key. Catches keys that the code generator encodes wrongly
- *       when one column sits at two key positions. {@code GroupByClause} writes one for a
- *       query with HAVING: its grouping as a derived table that an outer WHERE filters. Catches
+ *       when one column sits at two key positions. {@code GroupByClause} and
+ *       {@code SampleByClause} write one for a query with HAVING: its grouping as a derived
+ *       table that an outer WHERE filters. Catches
  *       a HAVING condition that reads the wrong aggregate or key, that filter pushdown moves
  *       below the aggregation when it reads an aggregate, or that does not compile while its
  *       rewrite runs.</li>
@@ -867,6 +868,13 @@ public class QueryRunner {
             return false;
         }
         return erroring.failure instanceof ImplicitCastException;
+    }
+
+    /**
+     * Whether a reference rewrite of the shape moves a HAVING clause to a WHERE clause over a derived table.
+     */
+    private static boolean isHavingShape(QueryShape shape) {
+        return shape == QueryShape.GROUP_BY || shape == QueryShape.SAMPLE_BY;
     }
 
     /**
@@ -2452,7 +2460,7 @@ public class QueryRunner {
         Outcome reference = runOnce(query.referenceSql(), rowsG, primaryHasAnyParquet, query.deterministic());
         try {
             if (bJ.failure != null || reference.failure != null) {
-                return query.shape() == QueryShape.GROUP_BY && bJ.failure instanceof SqlException && reference.failure == null
+                return isHavingShape(query.shape()) && bJ.failure instanceof SqlException && reference.failure == null
                         ? Result.failed(query.sql(), divergence("having rejected, reference accepted", bJ, reference, rowsB, rowsG, "having", "where "))
                         : null;
             }
@@ -2460,7 +2468,7 @@ public class QueryRunner {
             return switch (query.shape()) {
                 case GROUPING_SETS -> reconcilePair(query.sql(), bJ, reference, rowsB, rowsG, query.deterministic(),
                         "grouping sets reference divergence", "grouping sets", "union all    ");
-                case GROUP_BY -> reconcilePair(query.sql(), bJ, reference, rowsB, rowsG, query.deterministic(),
+                case GROUP_BY, SAMPLE_BY -> reconcilePair(query.sql(), bJ, reference, rowsB, rowsG, query.deterministic(),
                         "having reference divergence", "having", "where ");
                 default -> reconcilePair(query.sql(), bJ, reference, rowsB, rowsG, query.deterministic(),
                         "repeated key reference divergence", "repeated key", "single key  ");

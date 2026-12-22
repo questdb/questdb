@@ -32,10 +32,10 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
-import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanRewriter;
@@ -133,10 +133,11 @@ final class SampleByLowering implements OptimiserPass {
             case SampleByPlan sample -> isCursor(sample) ? lowerToCursor(sample) : lowerToAggregate(sample);
             case SortPlan sort when sort.isSampleByBucketOrder() && sampledGrouping(sort) instanceof SampleByPlan ->
                     dropSort(sort);
-            case ForwardingPlan forwarding when forwarding.getChild() instanceof SampleByPlan -> {
-                // The cursor designates its timestamp in place, which no input replacement tells the node above.
-                forwarding.deriveOutput();
-                yield forwarding;
+            case FilterPlan having when having.getChild() instanceof ProjectPlan groups && groups.getChild() instanceof SampleByPlan sample -> {
+                // The cursor designates its timestamp in place, which no input replacement tells the nodes above.
+                groups.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(groups, sample.getOutput().getTimestampColumnId()));
+                having.deriveOutput();
+                yield having;
             }
             default -> plan;
         };

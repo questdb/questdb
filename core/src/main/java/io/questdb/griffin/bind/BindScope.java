@@ -476,6 +476,7 @@ final class BindScope implements Mutable {
         final ObjList<BoundExpression> substitutions = new ObjList<>();
         private final IntList hashes = new IntList();
         boolean isImplicitAggregation;
+        QueryModel model;
 
         @Override
         public void clear() {
@@ -489,6 +490,7 @@ final class BindScope implements Mutable {
             selectExpressions.clear();
             substitutions.clear();
             isImplicitAggregation = false;
+            model = null;
         }
 
         /**

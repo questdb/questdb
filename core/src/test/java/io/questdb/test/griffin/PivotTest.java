@@ -891,6 +891,31 @@ public class PivotTest extends AbstractSqlParserTest {
                             grp\tin_s\tand_s
                             A\t10\t20
                             """);
+            // the clauses after PIVOT read its output under the alias of the PIVOT
+            final String aliased = "SELECT p.grp, max(p.in_s) m FROM data PIVOT (SUM(val) AS s FOR cat IN ('in', 'and') GROUP BY grp) p ";
+            assertQuery(aliased + "HAVING max(p.in_s) > 10")
+                    .noLeakCheck()
+                    .returns("""
+                            grp\tm
+                            B\t30
+                            """);
+            assertQuery(aliased + "GROUP BY p.grp HAVING max(p.in_s) < 30")
+                    .noLeakCheck()
+                    .returns("""
+                            grp\tm
+                            A\t10
+                            """);
+            assertQuery(aliased + "GROUP BY p.grp ORDER BY p.grp")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            grp\tm
+                            A\t10
+                            B\t30
+                            """);
+            assertQuery(aliased + "HAVING max(data.in_s) > 10")
+                    .noLeakCheck()
+                    .fails(111, "Invalid table name or alias");
             assertQuery("SELECT * FROM data PIVOT (SUM(val) AS s FOR cat IN ('in', 'and') GROUP BY grp) HAVING val > 0")
                     .noLeakCheck()
                     .fails(79, "HAVING requires GROUP BY, SAMPLE BY or an aggregate function");
@@ -1361,6 +1386,32 @@ public class PivotTest extends AbstractSqlParserTest {
                             a\tb
                             15.0\t10.0
                             """);
+
+            // the PIVOT reads the window past the GROUP BY and HAVING after it. The sums of each row and the one before
+            // it are 1, 3, 5, 7 and 9.
+            final String perSymbol = "SELECT s, max(m) x FROM t PIVOT (SUM(sum(v) OVER w) FOR v % 2 IN (0 AS e, 1 AS m) GROUP BY s) ";
+            final String window = " WINDOW w AS (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)";
+            assertQuery(perSymbol + "GROUP BY s" + window + " ORDER BY s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tx
+                            a\t15.0
+                            b\tnull
+                            """);
+            assertQuery(perSymbol + "HAVING max(m) > 10" + window)
+                    .noLeakCheck()
+                    .returns("""
+                            s\tx
+                            a\t15.0
+                            """);
+            // a sub-query does not read the windows of the query around it
+            assertQuery("SELECT * FROM (t PIVOT (SUM(sum(v) OVER w) FOR s IN ('a', 'b')))" + window)
+                    .noLeakCheck()
+                    .fails(40, "window 'w' is not defined");
+            assertQuery("SELECT * FROM (SELECT * FROM t PIVOT (SUM(sum(v) OVER w) FOR s IN ('a', 'b')) HAVING max(a) > 0)" + window)
+                    .noLeakCheck()
+                    .fails(54, "window 'w' is not defined");
         });
     }
 

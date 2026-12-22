@@ -376,6 +376,49 @@ public class LateralCorrelationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAggregateProjectionAliasesHideOuterColumns() throws Exception {
+        // the alias a and the outer column m.a are different values, although both can be read as a
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE alias_values (x LONG, y LONG)");
+            execute("INSERT INTO alias_values VALUES (1, 9), (1, 9), (2, 5), (3, 3)");
+            // a later select expression reads the alias
+            assertQuery("""
+                    SELECT m.a, l.b, l.c, l.n FROM (SELECT 10 AS a) m
+                    CROSS JOIN LATERAL (SELECT x AS a, a+1 AS b, m.a+1 AS c, count() AS n FROM alias_values) l ORDER BY l.b
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            a\tb\tc\tn
+                            10\t2\t11\t2
+                            10\t3\t11\t1
+                            10\t4\t11\t1
+                            """);
+            // so does ORDER BY: a+y is -y, where m.a+y would return the smallest y
+            assertQuery("""
+                    SELECT l.y, l.n FROM (SELECT 10 AS a) m
+                    CROSS JOIN LATERAL (SELECT -2*y AS a, y, count() AS n FROM alias_values GROUP BY y, m.a+y ORDER BY a+y LIMIT 1) l
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            y\tn
+                            9\t2
+                            """);
+            // without the alias the unqualified name reads the outer column
+            assertQuery("""
+                    SELECT l.y, l.n FROM (SELECT 10 AS a) m
+                    CROSS JOIN LATERAL (SELECT y, count() AS n FROM alias_values GROUP BY y, m.a+y ORDER BY a+y LIMIT 1) l
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            y\tn
+                            3\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testAggregateProjectionAliasesPreserveNullsAndSourcePrecedence() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE alias_values (x LONG)");

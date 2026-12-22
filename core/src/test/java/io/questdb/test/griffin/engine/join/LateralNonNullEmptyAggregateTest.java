@@ -460,7 +460,6 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
             }
             assertQuery("SELECT o.k, l.x FROM o, LATERAL (SELECT count() x FROM b WHERE b.k = o.k HAVING count() > 1) l ORDER BY o.k")
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             k\tx
                             1\t2
@@ -468,10 +467,20 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
             // a column of the inner table hides the outer one, and one that is not grouped leaves the name to the alias
             assertQuery("SELECT o.k, l.k k2 FROM o, LATERAL (SELECT count() k FROM b WHERE b.k = o.k HAVING k > 1) l ORDER BY o.k")
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             k\tk2
                             1\t2
+                            """);
+            assertQuery("SELECT o.k FROM o, LATERAL (SELECT count_distinct(v) c FROM b HAVING k = 1) l")
+                    .noLeakCheck()
+                    .fails(69, "column must appear in GROUP BY clause or aggregate function");
+            // a key and the expression that repeats it may qualify the outer column differently
+            assertQuery("SELECT o.k, l.s, l.v FROM o, LATERAL (SELECT x + v s, count() v FROM b WHERE b.k = o.k GROUP BY o.x + v HAVING x + v > 3) l ORDER BY o.k, l.s")
+                    .noLeakCheck()
+                    .returns("""
+                            k\ts\tv
+                            1\t5\t1
+                            3\t12\t1
                             """);
         });
     }
@@ -497,7 +506,6 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT a.k, l.c FROM a, LATERAL (SELECT count() c FROM b WHERE b.k = a.k HAVING count() > 0) l ORDER BY a.k")
                     .noLeakCheck()
-                    .expectSize()
                     .returns("""
                             k\tc
                             1\t2

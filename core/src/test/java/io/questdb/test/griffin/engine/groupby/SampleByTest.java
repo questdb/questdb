@@ -7729,6 +7729,51 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByDistinctWithoutBucket() throws Exception {
+        // the buckets repeat the selected values unless the select list holds the bucket
+        assertMemoryLeak(() -> {
+            createSampleByHavingTable();
+            assertQuery("SELECT DISTINCT sym, count() > 0 ok FROM t SAMPLE BY 1d ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\tok
+                            \ttrue
+                            a\ttrue
+                            b\ttrue
+                            c\ttrue
+                            """);
+            assertQuery("SELECT DISTINCT count() > 0 ok FROM t SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ok
+                            true
+                            """);
+            assertQuery("SELECT DISTINCT count() > 0 ok FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ok
+                            true
+                            """);
+            assertQuery("SELECT DISTINCT sym, count() > 0 ok, ts FROM t SAMPLE BY 1d ORDER BY ts, sym")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            sym\tok\tts
+                            a\ttrue\t2024-01-01T00:00:00.000000Z
+                            b\ttrue\t2024-01-01T00:00:00.000000Z
+                            c\ttrue\t2024-01-01T00:00:00.000000Z
+                            \ttrue\t2024-01-02T00:00:00.000000Z
+                            b\ttrue\t2024-01-02T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleByDstFallBackNotKeyedFirstLast() throws Exception {
         // Not keyed over DST_FALL_BACK_ROWS: S3 at 01:14Z and S4 at 01:51Z share the UTC bucket at 01:00Z, and
         // first() and last() read them in row order.
@@ -11043,6 +11088,53 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByHavingAggregateOnlyInHaving() throws Exception {
+        assertMemoryLeak(() -> {
+            createSampleByHavingTable();
+            assertQuery("SELECT ts FROM t SAMPLE BY 1d HAVING count() > 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts
+                            2024-01-01T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT ts, sym FROM t SAMPLE BY 1d HAVING max(x) > 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym
+                            2024-01-01T00:00:00.000000Z\tb
+                            2024-01-02T00:00:00.000000Z\tb
+                            2024-01-02T00:00:00.000000Z\t
+                            """);
+            assertQuery("SELECT ts, sym FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION HAVING count() > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym
+                            2024-01-01T00:00:00.000000Z\ta
+                            """);
+            // b passes on both days
+            assertQuery("SELECT DISTINCT sym FROM t SAMPLE BY 1d HAVING max(x) > 2 ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("sym\n\nb\n");
+            assertQuery("SELECT ts, sym FROM t SAMPLE BY 1d HAVING sym = 'a'")
+                    .noLeakCheck()
+                    .fails(32, "at least one aggregation function must be present in 'select' clause");
+            assertQuery("SELECT * FROM t SAMPLE BY 1d HAVING count() > 1")
+                    .noLeakCheck()
+                    .fails(7, "wildcard column select is not allowed in sample-by queries");
+            assertQuery("SELECT ts, row_number() OVER () FROM t SAMPLE BY 1d HAVING count() > 1")
+                    .noLeakCheck()
+                    .fails(11, "Window function is not allowed in context of aggregation. Use sub-query.");
+        });
+    }
+
+    @Test
     public void testSampleByYearGridSameForEverySpelling() throws Exception {
         assertMemoryLeak(() -> {
             final StringBuilder values = new StringBuilder();
@@ -11296,7 +11388,8 @@ public class SampleByTest extends AbstractCairoTest {
                             ts\tsym\tcount
                             2024-01-01T00:00:00.000000Z\ta\t2
                             """);
-            assertQuery("SELECT ts, count() c FROM t SAMPLE BY 1d HAVING ts > '2024-01-01T12:00:00Z'")
+            // ts is the bucket: a filter of the rows would keep two of the first day
+            assertQuery("SELECT ts, count() c FROM t SAMPLE BY 1d HAVING ts > '2024-01-01T01:30:00Z'")
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")

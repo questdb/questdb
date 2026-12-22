@@ -217,6 +217,15 @@ final class PivotBinder implements Mutable {
     }
 
     /**
+     * The model whose WINDOW clause names the windows of {@code pivot}: {@code block}, the block binding its source,
+     * when it reads the PIVOT itself or the model of the clauses after it, and the PIVOT otherwise.
+     */
+    private static QueryModel windowScope(QueryModel pivot, @Nullable QueryModel block) {
+        final QueryModel source = block == null ? null : block.getNestedModel();
+        return source != null && (source == pivot || source.getNestedModel() == pivot) ? block : pivot;
+    }
+
+    /**
      * Adds grouping key {@code key} of the PIVOT, a GROUP BY key or, when {@code forColumn} is not negative, the key of
      * that FOR column of {@code columns}, to the inner aggregation, unless the aggregation already groups by it.
      */
@@ -1022,8 +1031,7 @@ final class PivotBinder implements Mutable {
 
     LogicalPlan bindPivot(QueryModel pivot, SqlExecutionContext executionContext) throws SqlException {
         final BindScope scope = ctx.scope();
-        final QueryModel windowScope = scope.namedWindowScope != null && scope.namedWindowScope.getNestedModel() == pivot
-                ? scope.namedWindowScope : pivot;
+        final QueryModel windowScope = windowScope(pivot, scope.namedWindowScope);
         final QueryModel input = pivot.getNestedModel();
         final ForColumns columns = forColumnsPool.next().of(pivot.getPivotForColumns());
         final int combinations = preparePivotValues(pivot, columns, executionContext);

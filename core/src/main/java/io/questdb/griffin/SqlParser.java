@@ -8610,20 +8610,13 @@ public class SqlParser {
     }
 
     /**
-     * Gives an expression that reads declared variables a model of its own for each sub-query their
-     * values hold: the first read of a sub-query takes the model its declaration parsed, and every
-     * later read parses a copy (see {@link #parseDeclaredQuery}), which this registers as an
-     * expression model of {@code model}, as the expression parser registers a sub-query written in
-     * place.
-     * <p>
-     * An expression without a model sits in a clause that has no place for a sub-query. The
-     * expression parser refuses a sub-query written in such a clause, and this refuses a declared
-     * one on every read, the first included, which would otherwise hand the clause a sub-query it
-     * cannot run.
+     * The model of the clauses after {@code pivot}: they read its output as a derived table under its alias, and the
+     * declared variables it reads.
      */
     private QueryModel pivotParent(QueryModel pivot) throws SqlException {
         final QueryModel parent = queryModelPool.next();
         parent.copyDeclsFrom(pivot, false);
+        parent.setAlias(pivot.getAlias());
         parent.setModelPosition(pivot.getModelPosition());
         parent.setSourcePosition(pivot.getSourcePosition());
         parent.setNestedModel(pivot);
@@ -8639,6 +8632,18 @@ public class SqlParser {
         return tok;
     }
 
+    /**
+     * Gives an expression that reads declared variables a model of its own for each sub-query their
+     * values hold: the first read of a sub-query takes the model its declaration parsed, and every
+     * later read parses a copy (see {@link #parseDeclaredQuery}), which this registers as an
+     * expression model of {@code model}, as the expression parser registers a sub-query written in
+     * place.
+     * <p>
+     * An expression without a model sits in a clause that has no place for a sub-query. The
+     * expression parser refuses a sub-query written in such a clause, and this refuses a declared
+     * one on every read, the first included, which would otherwise hand the clause a sub-query it
+     * cannot run.
+     */
     private ExpressionNode readDeclaredQueries(
             ExpressionNode node,
             @Nullable QueryModel model,
