@@ -180,6 +180,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             // do not set random for a new request to avoid copying random from previous request into next one
             // the only time we need to copy random from the state is when we resume request execution
             sqlExecutionContext.with(context.getSecurityContext(), null, null, context.getFd(), circuitBreaker.of(context.getFd()));
+            sqlExecutionContext.setSessionResourceGroup(state.getResourceGroup());
             sqlExecutionContext.initNow();
             if (state.getStatementTimeout() > 0L) {
                 circuitBreaker.setTimeout(state.getStatementTimeout());
@@ -921,6 +922,13 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
         } catch (SqlException e) {
             state.info().$("invalid variables [msg=").$safe(e.getFlyweightMessage()).I$();
             state.storeVariablesError(e.getPosition(), e.getFlyweightMessage());
+            header(context.getChunkedResponse(), context, keepAliveHeader, HTTP_BAD_REQUEST);
+            state.onResumeError(context.getChunkedResponse());
+            return false;
+        }
+        if (!state.parseResourceGroup(header)) {
+            state.info().$("resource_group is not valid UTF-8").$();
+            state.storeError("resource_group is not valid UTF-8");
             header(context.getChunkedResponse(), context, keepAliveHeader, HTTP_BAD_REQUEST);
             state.onResumeError(context.getChunkedResponse());
             return false;
