@@ -267,11 +267,11 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
         for (int i = 0; i < 4; i++) {
             expected.append("CL").append(i).append('\t').append(sums[i]).append('\t').append(counts[i]).append('\n');
         }
-        // 1,000 rows a day
+        final int rowsPerDay = 1_000;
         final StringBuilder expectedDaily = new StringBuilder("event_ts\tvolume\n");
-        for (int day = 0; day < 4; day++) {
+        for (int day = 0; day < rowCount / rowsPerDay; day++) {
             long sum = 0;
-            for (int x = day * 1_000 + 1; x <= (day + 1) * 1_000; x++) {
+            for (int x = day * rowsPerDay + 1; x <= (day + 1) * rowsPerDay; x++) {
                 sum += x % 5 != 0 ? x : 0;
             }
             expectedDaily.append("2026-12-0").append(day + 1).append("T00:00:00.000000Z\t").append(sum).append('\n');

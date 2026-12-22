@@ -1860,7 +1860,6 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     .fails(153, "SAMPLE BY in a materialized view requires a constant offset and time zone");
             assertNull(getMatViewDefinition("test"));
 
-            // a sub-query that only filters the table samples as the table does, and fails as the table does, at the stride
             final String prefix = "create materialized view test as (select ts, avg(v) avg from ";
             final String sampleBy = " sample by 1h align to calendar time zone $1)";
             for (String source : new String[]{TABLE1, "(select ts, v from " + TABLE1 + " where v > 0)"}) {

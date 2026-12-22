@@ -261,8 +261,7 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
 
     /**
      * True when the first FROM item of the SAMPLE BY's query level reads a table, other than through the view of an
-     * EXPIRE ROWS policy: by name, or as a view or sub-query that only filters the table and selects its columns,
-     * see {@link LogicalPlans#passThroughScan}.
+     * EXPIRE ROWS policy: by name, or through a sub-query that only filters the table and selects its columns.
      */
     public boolean hasSampleByTableInput() {
         return hasSampleByTableInput;

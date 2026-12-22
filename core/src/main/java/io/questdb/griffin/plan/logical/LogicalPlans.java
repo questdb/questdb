@@ -913,10 +913,6 @@ public final class LogicalPlans {
                 || plan instanceof ProjectPlan project && !project.hasTimestampDeclaration() && !project.hasUpdateConversions();
     }
 
-    /**
-     * True when the projection only passes columns of its input on, uncast, and declares no timestamp: a consumer that
-     * names its own output can read the input in the projection's place.
-     */
     public static boolean isPassThroughProjection(ProjectPlan project) {
         if (!isColumnProjection(project) || project.hasTimestampDeclaration()) {
             return false;
@@ -1388,9 +1384,8 @@ public final class LogicalPlans {
     }
 
     /**
-     * The table read the plan only filters and selects columns of, which an aggregate over the plan reads in the plan's
-     * place: the scan under filters and {@link #isPassThroughProjection pass-through projections} that select no
-     * column twice. Null for any other plan.
+     * Accepts only what the optimiser lets an aggregate read past, so that a SAMPLE BY over anything else keeps its
+     * cursor.
      */
     public static @Nullable ScanPlan passThroughScan(LogicalPlan plan, IntHashSet columnIds) {
         while (plan instanceof FilterPlan
