@@ -55,6 +55,7 @@ import io.questdb.std.Rows;
 import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -603,6 +604,19 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
     public boolean isRecordingKnownDecodedBytes() {
         return isKnownDecodedBytesRecordingEnabled && decodeHint == ParquetDecodeHint.SCATTERED && isAccountingEnabled();
+    }
+
+    /**
+     * Narrows the declared {@code recordAt()} row set to a subset of the rows already covered by
+     * cached buffers (from an earlier declaration or full-frame decodes). Cached row-filtered
+     * buffers already hold a superset of {@code source} and stay warm for cache hits, while
+     * {@code recordAtSlices} is updated so any cache-miss decode reads only the narrowed subset.
+     */
+    public void narrowRecordAtRows(@NotNull RecordCursor.RowIdSource source) {
+        if (recordAtSlices.size() > 0) {
+            clearLastDecodedFrameBytes();
+        }
+        installRecordAtRows(source);
     }
 
     /**
@@ -1391,69 +1405,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         if (hasRowFiltered) {
             clearLastDecodedFrameBytes();
         }
-        recordAtSlices.clear();
-        if (recordAtRows != null) {
-            recordAtRows.clear();
-        }
-        if (source == null || !addressCache.hasDecodedFrames()) {
-            return;
-        }
-        if (recordAtRows == null) {
-            recordAtRows = new DirectLongList(256, MemoryTag.NATIVE_DEFAULT);
-        }
-        source.copyParquetRowIdsTo(recordAtRows, addressCache);
-        final long kept = recordAtRows.size();
-        if (kept == 0 || kept > Integer.MAX_VALUE) {
-            recordAtRows = Misc.free(recordAtRows);
-            return;
-        }
-        // First pass: per-frame declared-row counts plus a sortedness probe. When no
-        // frame is sparse enough for row-filtered decode (e.g. an unfiltered sort
-        // declares every row of every frame), bail out before paying for the sort.
-        final int frameCount = addressCache.getFrameCount();
-        declaredFrameRowCounts.setAll(frameCount, 0);
-        boolean isSorted = true;
-        long prevRowId = recordAtRows.get(0);
-        for (long i = 0; i < kept; i++) {
-            final long rowId = recordAtRows.get(i);
-            isSorted &= Long.compareUnsigned(prevRowId, rowId) <= 0;
-            prevRowId = rowId;
-            declaredFrameRowCounts.increment(Rows.toPartitionIndex(rowId));
-        }
-        boolean hasEligibleFrame = false;
-        for (int f = 0; f < frameCount; f++) {
-            final int declared = declaredFrameRowCounts.getQuick(f);
-            if (declared > 0 && isRowFilterEligible(f, declared)) {
-                hasEligibleFrame = true;
-                break;
-            }
-        }
-        if (!hasEligibleFrame) {
-            recordAtRows = Misc.free(recordAtRows);
-            return;
-        }
-        clearLastDecodedFrameBytes();
-        if (!isSorted) {
-            Vect.sortULongAscInPlace(recordAtRows.getAddress(), kept);
-        }
-        // Strip the frame bits in place (each frame's segment stays ascending within
-        // the frame) and index the segments, so a decode can hand its segment straight
-        // to the decoder without a local-row scratch copy.
-        int runStart = 0;
-        int runFrame = -1;
-        for (int i = 0, n = (int) kept; i < n; i++) {
-            final long rowId = recordAtRows.get(i);
-            final int frameIndex = Rows.toPartitionIndex(rowId);
-            if (frameIndex != runFrame) {
-                if (runFrame >= 0) {
-                    recordAtSlices.put(runFrame, Numbers.encodeLowHighInts(runStart, i));
-                }
-                runFrame = frameIndex;
-                runStart = i;
-            }
-            recordAtRows.set(i, Rows.toLocalRowID(rowId));
-        }
-        recordAtSlices.put(runFrame, Numbers.encodeLowHighInts(runStart, (int) kept));
+        installRecordAtRows(source);
     }
 
     public void touchCachedFrame(int frameIndex) {
@@ -2102,6 +2054,72 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             nullColumnAddresses.setPos(columnCount);
         }
         return nullColumnAddresses;
+    }
+
+    private void installRecordAtRows(@Nullable RecordCursor.RowIdSource source) {
+        recordAtSlices.clear();
+        if (recordAtRows != null) {
+            recordAtRows.clear();
+        }
+        if (source == null || !addressCache.hasDecodedFrames()) {
+            return;
+        }
+        if (recordAtRows == null) {
+            recordAtRows = new DirectLongList(256, MemoryTag.NATIVE_DEFAULT);
+        }
+        source.copyParquetRowIdsTo(recordAtRows, addressCache);
+        final long kept = recordAtRows.size();
+        if (kept == 0 || kept > Integer.MAX_VALUE) {
+            recordAtRows = Misc.free(recordAtRows);
+            return;
+        }
+        // First pass: per-frame declared-row counts plus a sortedness probe. When no
+        // frame is sparse enough for row-filtered decode (e.g. an unfiltered sort
+        // declares every row of every frame), bail out before paying for the sort.
+        final int frameCount = addressCache.getFrameCount();
+        declaredFrameRowCounts.setAll(frameCount, 0);
+        boolean isSorted = true;
+        long prevRowId = recordAtRows.get(0);
+        for (long i = 0; i < kept; i++) {
+            final long rowId = recordAtRows.get(i);
+            isSorted &= Long.compareUnsigned(prevRowId, rowId) <= 0;
+            prevRowId = rowId;
+            declaredFrameRowCounts.increment(Rows.toPartitionIndex(rowId));
+        }
+        boolean hasEligibleFrame = false;
+        for (int f = 0; f < frameCount; f++) {
+            final int declared = declaredFrameRowCounts.getQuick(f);
+            if (declared > 0 && isRowFilterEligible(f, declared)) {
+                hasEligibleFrame = true;
+                break;
+            }
+        }
+        if (!hasEligibleFrame) {
+            recordAtRows = Misc.free(recordAtRows);
+            return;
+        }
+        clearLastDecodedFrameBytes();
+        if (!isSorted) {
+            Vect.sortULongAscInPlace(recordAtRows.getAddress(), kept);
+        }
+        // Strip the frame bits in place (each frame's segment stays ascending within
+        // the frame) and index the segments, so a decode can hand its segment straight
+        // to the decoder without a local-row scratch copy.
+        int runStart = 0;
+        int runFrame = -1;
+        for (int i = 0, n = (int) kept; i < n; i++) {
+            final long rowId = recordAtRows.get(i);
+            final int frameIndex = Rows.toPartitionIndex(rowId);
+            if (frameIndex != runFrame) {
+                if (runFrame >= 0) {
+                    recordAtSlices.put(runFrame, Numbers.encodeLowHighInts(runStart, i));
+                }
+                runFrame = frameIndex;
+                runStart = i;
+            }
+            recordAtRows.set(i, Rows.toLocalRowID(rowId));
+        }
+        recordAtSlices.put(runFrame, Numbers.encodeLowHighInts(runStart, (int) kept));
     }
 
     // Zero-budget pools (per-worker parallel reduce slots, new PageFrameMemoryPool(0L)) never

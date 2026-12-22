@@ -181,7 +181,7 @@ final class LatestByFactoryGenerator {
             @Nullable Function filter,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        final int workerCount = ParallelWorkers.count(executionContext);
+        final int workerCount = Math.min(ParallelWorkers.count(executionContext), AsyncLatestByRecordCursorFactory.MAX_WORKERS);
         assert workerCount > 0;
         assert frames.getOrder() == PartitionFrameCursorFactory.ORDER_ASC;
         final ListColumnFilter keyColumnFilter = frame.listColumnFilterA.copy();
@@ -209,7 +209,7 @@ final class LatestByFactoryGenerator {
                 // popPreparedFilter frees it exactly once if filter preparation fails.
                 frame.untrack(mark, filter);
                 prepared.of(scan.getResidual(), scan.getOutput(), filter, scan.isResidualJitEligible());
-                filterGenerator.prepareParallel(frame, prepared, base, executionContext);
+                filterGenerator.prepareParallel(frame, prepared, base, workerCount, executionContext);
                 filterResources = prepared.adopt();
             } catch (Throwable th) {
                 primary = th;

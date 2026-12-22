@@ -452,11 +452,17 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
                 destMap.reopen();
             }
         } else if (!destMap.isOpen()) {
-            GroupByMapStats stats = lastShardStats.getQuick(shardIndex);
-            int keyCapacity = GroupByMapFragment.targetKeyCapacity(configuration, perWorkerFragments.size(), stats, true, initKeyCapacity);
-            long heapSize = GroupByMapFragment.targetHeapSize(configuration, perWorkerFragments.size(), stats, true, initHeapSize);
             destMap.setMemoryTracker(memoryTracker);
-            destMap.reopen(keyCapacity, heapSize);
+            if (minKeys == 0) {
+                // No source fragment contributed keys to this shard; skip prior-run presizing so
+                // an empty or sparse cached reuse does not allocate Run-1-sized destination shards.
+                destMap.reopen(shardKeyCapacity, shardPageSize);
+            } else {
+                GroupByMapStats stats = lastShardStats.getQuick(shardIndex);
+                int keyCapacity = GroupByMapFragment.targetKeyCapacity(configuration, perWorkerFragments.size(), stats, true, initKeyCapacity);
+                long heapSize = GroupByMapFragment.targetHeapSize(configuration, perWorkerFragments.size(), stats, true, initHeapSize);
+                destMap.reopen(keyCapacity, heapSize);
+            }
         }
         return destMap;
     }
@@ -504,6 +510,19 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             return ownerFunctionUpdater;
         }
         return perWorkerFunctionUpdaters.getQuick(slotId);
+    }
+
+    boolean hasNonEmptyFragments() {
+        if (!ownerFragment.isNotSharded() || ownerFragment.getMap().size() > 0) {
+            return true;
+        }
+        for (int i = 0, n = perWorkerFragments.size(); i < n; i++) {
+            final GroupByMapFragment fragment = perWorkerFragments.getQuick(i);
+            if (!fragment.isNotSharded() || fragment.getMap().size() > 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

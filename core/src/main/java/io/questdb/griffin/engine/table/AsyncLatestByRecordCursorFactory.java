@@ -70,6 +70,9 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
  * functions and the per-worker filters from the moment it is called, and frees them on its own failure.
  */
 public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactory {
+    // Cap per-query map fragments so high-core hosts (16-64 cores) do not replicate recurring keys
+    // across dozens of 256-shard maps or bloat shard merge fan-in.
+    public static final int MAX_WORKERS = 8;
     private static final UnorderedPageFrameReducer FILTER_AND_LATEST_BY = AsyncLatestByRecordCursorFactory::filterAndLatestBy;
     private static final UnorderedPageFrameReducer LATEST_BY = AsyncLatestByRecordCursorFactory::latestBy;
     // Check whether sharding should engage mid-frame so workers shard in parallel instead of

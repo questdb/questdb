@@ -107,13 +107,14 @@ public class WorkerPoolUtils {
             sharedPoolQuery.assign(new GroupByLongTopKJob(messageBus));
         }
 
-        if (configuration.isSqlParallelGroupByEnabled() || configuration.isSqlParallelLatestByEnabled()) {
-            sharedPoolQuery.assign(new GroupByMergeShardJob(messageBus));
-        }
-
+        // Register shard merge alongside the page-frame reduce jobs so
+        // cairo.sql.parallel.latest.by.enabled can be dynamically enabled via config reload
+        // when the query pool is active for parallel filters or group-by.
         if (configuration.isSqlParallelFilterEnabled()
                 || configuration.isSqlParallelGroupByEnabled()
                 || configuration.isSqlParallelLatestByEnabled()) {
+            sharedPoolQuery.assign(new GroupByMergeShardJob(messageBus));
+
             if (isFiberDispatcherAllowed && sharedPoolQuery.isFiberHost()) {
                 final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
                         cairoEngine,

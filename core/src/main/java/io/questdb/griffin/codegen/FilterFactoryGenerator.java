@@ -856,6 +856,16 @@ final class FilterFactoryGenerator implements Mutable {
      */
     void prepareParallel(GenerationFrame frame, PreparedFilter target, RecordCursorFactory leaf, SqlExecutionContext executionContext)
             throws SqlException {
+        prepareParallel(frame, target, leaf, ParallelWorkers.count(executionContext), executionContext);
+    }
+
+    void prepareParallel(
+            GenerationFrame frame,
+            PreparedFilter target,
+            RecordCursorFactory leaf,
+            int workerCount,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
         final BoundExpression predicate = target.getPredicate();
         final OutputSchema input = target.getInput();
         final IntHashSet columns = new IntHashSet();
@@ -871,7 +881,7 @@ final class FilterFactoryGenerator implements Mutable {
         final FunctionExpression pattern = target.getPattern();
         target.setWorkers(pattern == null
                 ? ParallelWorkers.cloneFunction(functionInstantiator, predicate, input, leaf.getMetadata(), target.getFilter(),
-                ParallelWorkers.count(executionContext), executionContext)
+                workerCount, executionContext)
                 : instantiatePatternWorkers(frame, pattern, target.getPatternResidual(), input, leaf.getMetadata(),
                 target.getFilter(), executionContext));
         shareResidual(target);

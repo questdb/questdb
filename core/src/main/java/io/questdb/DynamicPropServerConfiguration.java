@@ -112,6 +112,7 @@ public class DynamicPropServerConfiguration implements ServerConfiguration, Conf
             PropertyKey.CAIRO_PARQUET_EXPORT_COPY_REPORT_FREQUENCY_LINES,
             PropertyKey.CAIRO_SQL_COPY_EXPORT_ROOT,
             PropertyKey.CAIRO_SQL_COPIER_CHUNKED,
+            PropertyKey.CAIRO_SQL_PARALLEL_LATEST_BY_ENABLED,
             PropertyKey.CAIRO_SQL_WINDOW_MAP_FUSION_ENABLED,
             PropertyKey.CAIRO_TABLE_STORAGE_CACHE_TTL,
             PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES,
