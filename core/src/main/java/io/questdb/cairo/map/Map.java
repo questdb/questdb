@@ -156,6 +156,15 @@ public interface Map extends Mutable, Closeable, Reopenable {
     void merge(Map srcMap, MapValueMergeFunction mergeFunc);
 
     /**
+     * Merges the source map and closes it, which lets a map take over the memory of the source instead of copying it.
+     * When the call throws, the source map is of no use other than to be closed.
+     */
+    default void mergeAndClose(Map srcMap, MapValueMergeFunction mergeFunc) {
+        merge(srcMap, mergeFunc);
+        srcMap.close();
+    }
+
+    /**
      * Creates an independent cursor over the same materialized data.
      * Each cursor has its own iteration state (position, record) but
      * shares the underlying data store.
