@@ -3264,6 +3264,22 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         }
                         break;
                     }
+                    if (WalTxnType.isDownstreamType(eventCursor.getType())) {
+                        // A downstream WAL event (such as PARTITION_SEAL) can freeze a partition
+                        // read-only so later DATA commits aimed at it are dropped during apply.
+                        // Wait for apply to process it before draining past it from raw WAL; if
+                        // apply leaves read-only partitions present, stop here so the next turn
+                        // routes through the applied-base check.
+                        final SeqTxnTracker baseTracker = engine.getTableSequencerAPI().getTxnTracker(baseToken);
+                        if (baseTracker.getWriterTxn() < txn
+                                || baseTracker.getReadOnlyPartitionsState() == SeqTxnTracker.READ_ONLY_PARTITIONS_PRESENT) {
+                            advanceTo = advanceToBeforeCommit;
+                            if (advanceTo < 0 && baseTracker.getWriterTxn() < txn) {
+                                ensureBaseApplied(baseToken, txn);
+                            }
+                            break;
+                        }
+                    }
                     // Non-data commit (schema change / DROP PARTITION / TRUNCATE / TTL) —
                     // walked past, no rewrite to the in-memory tier or LV WAL. Schema
                     // changes that touch referenced columns invalidate via
@@ -4931,6 +4947,29 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         }
         final long nowUs = engine.getConfiguration().getMicrosecondClock().getTicks();
         return nowUs < notBeforeUs && notBeforeUs - nowUs <= REFRESH_RETRY_BACKOFF_MAX_US;
+    }
+
+    private boolean isReadOnlyPartitionBase(LiveViewInstance instance) {
+        final TableToken baseToken = instance.getDefinition().getBaseTableToken();
+        if (baseToken == null) {
+            return false;
+        }
+        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(baseToken);
+        final int state = tracker.getReadOnlyPartitionsState();
+        if (state != SeqTxnTracker.READ_ONLY_PARTITIONS_UNKNOWN) {
+            return state == SeqTxnTracker.READ_ONLY_PARTITIONS_PRESENT;
+        }
+        // Cold after restart before any TableWriter has opened this table: inspect _txn once.
+        try (TableReader reader = engine.getReader(baseToken)) {
+            final boolean hasReadOnly = reader.getTxFile().hasReadOnlyPartitions();
+            tracker.initReadOnlyPartitions(hasReadOnly);
+            return hasReadOnly;
+        } catch (CairoException e) {
+            if (!e.isTableDoesNotExist() && !e.isTableDropped()) {
+                throw e;
+            }
+            return false;
+        }
     }
 
     private boolean isDedupBase(LiveViewInstance instance) {
@@ -20406,11 +20445,15 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     // isDedupBase re-derives each cycle (mutable via ALTER). A dedup base
                     // additionally reads the applied (post-dedup) base instead of raw WAL.
                     final boolean dedupBase = isDedupBase(instance);
+                    // A base table with read-only (sealed or soft-linked) partitions can drop rows
+                    // aimed at them during WAL apply, so raw WAL may hold rows the applied table
+                    // discarded. Route it through the same applied-base signal gate as a dedup base.
+                    final boolean readOnlyBase = !dedupBase && isReadOnlyPartitionBase(instance);
                     // A read-only replica reads the applied base (see prefersAppliedBaseRefresh) via the
                     // coupled drainAppliedBase path, exactly like a DEDUP base: no un-flushed in-RAM lead,
                     // the tier stays a subset of disk. So it is never lead-eligible.
                     final boolean appliedBase = prefersAppliedBaseRefresh();
-                    final boolean leadEligible = ensureLeadEligible(instance) && !dedupBase && !appliedBase;
+                    final boolean leadEligible = ensureLeadEligible(instance) && !dedupBase && !readOnlyBase && !appliedBase;
                     final long nowUs = engine.getConfiguration().getMicrosecondClock().getTicks();
                     final long lastFlushUs = instance.getLastFlushTimeUs();
                     final long flushEveryMicros = instance.getDefinition().getFlushEveryMicros();
@@ -20472,14 +20515,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 // symmetric refresh. Deliberately bypasses the dedup isRangeProvablyClean
                                 // raw-WAL shortcut: a replica has no settled raw WAL to fast-path against.
                                 drainAppliedBase(instance, lastSeqTxn, seqTxn);
-                            } else if (dedupBase) {
+                            } else if (dedupBase || readOnlyBase) {
                                 if (isRangeProvablyClean(instance.getDefinition().getBaseTableToken(), lastSeqTxn, seqTxn)) {
                                     // The applied base provably equals the raw WAL over this
-                                    // range (nothing deduped / skipped / removed). Take the
-                                    // proven raw-WAL path -- it appends additive same-ts rows without
-                                    // the applied-reader over-trigger, and drainBaseWal's own O3
-                                    // detection still routes a genuine below-frontier late row through
-                                    // o3Replay over the applied base.
+                                    // range (nothing deduped / skipped / read-only-dropped / removed).
+                                    // Take the proven raw-WAL path -- it appends additive same-ts rows
+                                    // without the applied-reader over-trigger, and drainBaseWal's own
+                                    // O3 detection still routes a genuine below-frontier late row
+                                    // through o3Replay over the applied base.
                                     incrementalRefresh(instance, lastSeqTxn, seqTxn, false);
                                     // Coupled invariant: keep refreshedUpTo == lastProcessed (which
                                     // incrementalRefresh, unlike drainAppliedBase, does not set) so a
@@ -20490,11 +20533,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                     instance.setRefreshedUpToSeqTxn(instance.getLastProcessedSeqTxn());
                                     // Coupled invariant: no un-flushed lead on the clean raw-WAL path.
                                     instance.setLeadRowCount(0);
-                                    instance.bumpDedupRawWalCleanCycles();
+                                    if (dedupBase) {
+                                        instance.bumpDedupRawWalCleanCycles();
+                                    }
                                 } else {
-                                    // Cold signal, apply lag, or a divergence (dedup / skip / non-DATA
-                                    // op) in range: read the applied, post-dedup base via a TableReader
-                                    // and route any timestamp-overlap batch through o3Replay.
+                                    // Cold signal, apply lag, or a divergence (dedup / skip /
+                                    // read-only drop / non-DATA op) in range: read the applied base
+                                    // via a TableReader and route any timestamp-overlap batch through
+                                    // o3Replay.
                                     drainAppliedBase(instance, lastSeqTxn, seqTxn);
                                 }
                             } else {

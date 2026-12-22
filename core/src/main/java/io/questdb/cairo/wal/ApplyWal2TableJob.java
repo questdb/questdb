@@ -1093,12 +1093,16 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // Decrement pending WAL row count and track dedup after successful processing
                 final long dedupRowsRemoved = writer.getDedupRowsRemovedSinceLastCommit();
                 engine.getRecentWriteTracker().recordWalProcessed(writer.getTableToken(), lastCommittedSeqTxn, pendingRowsProcessed, dedupRowsRemoved);
-                // Dedup-base signal: a DATA batch matches its raw WAL stream only if it skipped
-                // nothing (a skipped DATA commit's rows never materialise), deduped nothing
-                // (a dedup replaced/removed a row the raw append would keep) and expired nothing
-                // (the commit's own housekeeping runs enforceTtl, which drops whole partitions
-                // the raw stream still carries). Any of the three diverges.
-                lastCommitDiverged = skipped || dedupRowsRemoved > 0 || writer.hasTtlEvictedPartitionsSinceLastCommit();
+                // Applied-base divergence signal: a DATA batch matches its raw WAL stream only
+                // if it skipped nothing (a skipped DATA commit's rows never materialise),
+                // deduped nothing (a dedup replaced/removed a row the raw append would keep),
+                // expired nothing (housekeeping's enforceTtl drops whole partitions the raw
+                // stream still carries), and discarded no rows for a read-only (sealed)
+                // partition. Any of the four diverges.
+                lastCommitDiverged = skipped
+                        || dedupRowsRemoved > 0
+                        || writer.hasTtlEvictedPartitionsSinceLastCommit()
+                        || writer.hasReadOnlySkippedRowsSinceLastCommit();
 
                 if (writer.getTableToken().isMatView()) {
                     final TableToken token = writer.getTableToken();

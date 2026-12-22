@@ -41,7 +41,11 @@ import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.TestOnly;
 
 public class SeqTxnTracker {
+    public static final int READ_ONLY_PARTITIONS_ABSENT = 1;
+    public static final int READ_ONLY_PARTITIONS_PRESENT = 2;
+    public static final int READ_ONLY_PARTITIONS_UNKNOWN = 0;
     public static final long UNINITIALIZED_TXN = -1;
+    private static final long READ_ONLY_PARTITIONS_STATE_OFFSET = Unsafe.getFieldOffset(SeqTxnTracker.class, "readOnlyPartitionsState");
     private static final long SEQ_TXN_OFFSET = Unsafe.getFieldOffset(SeqTxnTracker.class, "seqTxn");
     private static final long WAITER_REGISTRATION_COUNT_OFFSET = Unsafe.getFieldOffset(SeqTxnTracker.class, "waiterRegistrationCount");
     private static final long WRITER_TXN_OFFSET = Unsafe.getFieldOffset(SeqTxnTracker.class, "writerTxn");
@@ -182,6 +186,11 @@ public class SeqTxnTracker {
     // visible, so a reader that sees the attached rows sees the raised value too. In memory only:
     // a live view that trusts it holds a match it recorded in this process.
     private volatile long partitionAttachTruncateVersion = Numbers.LONG_NULL;
+    // Live-view read-only partition state: UNKNOWN until first observed from _txn or published by
+    // TableWriter, ABSENT when no attached partition is read-only, PRESENT when at least one is.
+    // A base table with read-only partitions can drop rows aimed at them during WAL apply, so a
+    // live view gates on the applied-base signal instead of draining raw WAL ahead of apply.
+    private volatile int readOnlyPartitionsState = READ_ONLY_PARTITIONS_UNKNOWN;
     @SuppressWarnings("FieldMayBeFinal")
     private volatile long seqTxn = UNINITIALIZED_TXN;
     // Published by TableSequencerImpl under its lock, after the txn log entry and
@@ -261,6 +270,23 @@ public class SeqTxnTracker {
      */
     public long getPartitionAttachTruncateVersion() {
         return partitionAttachTruncateVersion;
+    }
+
+    public int getReadOnlyPartitionsState() {
+        return readOnlyPartitionsState;
+    }
+
+    public void initReadOnlyPartitions(boolean hasReadOnly) {
+        Unsafe.cas(
+                this,
+                READ_ONLY_PARTITIONS_STATE_OFFSET,
+                READ_ONLY_PARTITIONS_UNKNOWN,
+                hasReadOnly ? READ_ONLY_PARTITIONS_PRESENT : READ_ONLY_PARTITIONS_ABSENT
+        );
+    }
+
+    public void setHasReadOnlyPartitions(boolean hasReadOnly) {
+        readOnlyPartitionsState = hasReadOnly ? READ_ONLY_PARTITIONS_PRESENT : READ_ONLY_PARTITIONS_ABSENT;
     }
 
     public long getDurableEpochSeqTxn() {

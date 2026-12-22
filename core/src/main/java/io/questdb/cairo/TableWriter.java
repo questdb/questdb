@@ -586,6 +586,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // commit00() only takes the global metadata-cache write lock when the flag flips.
     private boolean hasNotifiedParquetPartitions;
     private boolean hasPostingIndexers;
+    // True once the writer dropped rows aimed at a read-only partition since the last
+    // WAL apply counter reset. The raw WAL still holds those rows, so the apply worker
+    // ORs this into the live-view divergence signal to make live views refresh from
+    // the applied base instead of raw WAL.
+    private boolean hasReadOnlySkippedRowsSinceLastCommit;
     private boolean hasTrimmedPartitionFile;
     // True once housekeeping's TTL pass has evicted a partition since the last WAL
     // apply counter reset. The eviction runs INSIDE a DATA commit, so its row loss
@@ -1003,6 +1008,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             recoverSpilledPostingSealPurges();
             // The last statement of the try: from here on the columns, symbol maps and indexers are fully
             // populated. Anything that throws above reaches doClose(false) with them only partly built.
+            publishHasReadOnlyPartitions();
             this.fullyConstructed = true;
         } catch (Throwable e) {
             doClose(false);
@@ -1868,6 +1874,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             if (keepsAttachable) {
                 attachablesAfterSavePoint.add(timestamp, getTxn());
             }
+            if (isSoftLink) {
+                publishHasReadOnlyPartitions();
+            }
 
             if (parquetFileSize > -1) {
                 try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
@@ -2366,6 +2375,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     public void commitSeqTxn(long seqTxn) {
         txWriter.setSeqTxn(seqTxn);
         commitTxWriter();
+        publishHasReadOnlyPartitions();
     }
 
     public void commitSeqTxn() {
@@ -2402,6 +2412,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         o3RewriteCopiedRows.reset();
         o3RewriteTouchedRows.reset();
         dedupRowsRemovedSinceLastCommit.reset();
+        hasReadOnlySkippedRowsSinceLastCommit = false;
         hasTtlEvictedPartitionsSinceLastCommit = false;
         txWriter.beginPartitionSizeUpdate();
         final long firstSeqTxn = seqTxn;
@@ -2458,6 +2469,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         o3RewriteCopiedRows.reset();
                         o3RewriteTouchedRows.reset();
                         dedupRowsRemovedSinceLastCommit.reset();
+                        hasReadOnlySkippedRowsSinceLastCommit = false;
                         hasTtlEvictedPartitionsSinceLastCommit = false;
                         walRowsProcessed = 0;
                         isBlockCutByRowLimit = false;
@@ -4562,6 +4574,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * live-view dedup-base divergence signal, which is what stops a coupled view from
      * routing over rows the base has dropped.
      */
+    public boolean hasReadOnlySkippedRowsSinceLastCommit() {
+        return hasReadOnlySkippedRowsSinceLastCommit;
+    }
+
     public boolean hasTtlEvictedPartitionsSinceLastCommit() {
         return hasTtlEvictedPartitionsSinceLastCommit;
     }
@@ -5804,6 +5820,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     public void resetWalApplyCounters() {
         physicallyWrittenRowsSinceLastCommit.reset();
         dedupRowsRemovedSinceLastCommit.reset();
+        hasReadOnlySkippedRowsSinceLastCommit = false;
         hasTtlEvictedPartitionsSinceLastCommit = false;
     }
 
@@ -9047,6 +9064,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         .$(", timestamp=").$ts(timestampDriver, lastOpenPartitionTs)
                         .$(", numRows=").$(noOpRowCount)
                         .$();
+                hasReadOnlySkippedRowsSinceLastCommit = true;
             }
 
 
@@ -9155,6 +9173,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
             metadataRW.setHasParquetPartitions(tableToken, txWriter.hasParquetPartitions());
         }
+        publishHasReadOnlyPartitions();
     }
 
     /**
@@ -16200,6 +16219,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     .$(", timestamp=").$ts(timestampDriver, partitionTimestamp)
                     .$(", numRows=").$(srcOooHi - srcOooLo + 1)
                     .$();
+            if (srcOooHi >= srcOooLo) {
+                hasReadOnlySkippedRowsSinceLastCommit = true;
+            }
             return;
         }
         assert txWriter.getPartitionHasDeltaByRawIndex(partitionIndexRaw);
@@ -17328,6 +17350,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                                 .$(", timestamp=").$ts(timestampDriver, partitionTimestamp)
                                 .$(", numRows=").$(srcOooBatchRowSize)
                                 .$();
+                        if (srcOooBatchRowSize > 0) {
+                            hasReadOnlySkippedRowsSinceLastCommit = true;
+                        }
                         isBatchHeadDropped |= srcOooLo == rowLo;
                         isBatchTailDropped = srcOooHi == srcOooMax - 1;
                         partitionTimestamp = txWriter.getNextExistingPartitionTimestamp(partitionTimestamp);
@@ -19729,6 +19754,15 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     /**
      * Refreshes the metadata cache's has-parquet-partitions flag only on a flip: its write lock is global.
      */
+    private void publishHasReadOnlyPartitions() {
+        if (tableToken.isWal()) {
+            final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken);
+            if (tracker != null) {
+                tracker.setHasReadOnlyPartitions(txWriter.hasReadOnlyPartitions());
+            }
+        }
+    }
+
     private void publishHasParquetPartitions() {
         final boolean hasParquetPartitions = txWriter.hasParquetPartitions();
         if (hasParquetPartitions != hasNotifiedParquetPartitions) {
@@ -25061,6 +25095,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private void truncateTxWriter(ObjList<? extends SymbolCountProvider> symbolCountProviders) {
         txWriter.truncate(columnVersionWriter.getVersion(), symbolCountProviders);
         committedActivePartitionFloor = Long.MIN_VALUE;
+        publishHasReadOnlyPartitions();
     }
 
     /**

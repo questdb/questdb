@@ -753,6 +753,15 @@ public class TxReader implements Closeable, Mutable {
         return false;
     }
 
+    public boolean hasReadOnlyPartitions() {
+        for (int i = 0, n = attachedPartitions.size(); i < n; i += LONGS_PER_TX_ATTACHED_PARTITION) {
+            if (isPartitionReadOnlyByRawIndex(i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Whether a partition carries a remote copy or a seal stamp: local evidence that cold storage
      * holds objects keyed by this table's seqTxns.
