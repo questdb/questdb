@@ -57,6 +57,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -459,6 +460,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         return sqlExecutionContext.getCircuitBreaker();
     }
 
+    @TestOnly
     public SOUnboundedCountDownLatch getDoneLatch() {
         return doneLatch;
     }

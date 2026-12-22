@@ -352,7 +352,8 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     /**
      * Returns the Resource Group this session switched to, or null to run in the group assigned
-     * to the login user. Binding another security context clears it.
+     * to the login user. Binding another security context clears it. The context reuses the
+     * sequence, so a caller that keeps the name copies it.
      */
     default @Nullable CharSequence getSessionResourceGroup() {
         return null;
@@ -838,6 +839,10 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     default void setReaderPoolSupervisor(@Nullable ResourcePoolSupervisor<TableReader> supervisor) {
     }
 
+    /**
+     * Switches the session to a Resource Group, or back to the login user's group with null, see
+     * {@link #getSessionResourceGroup()}. The context keeps a copy of the name.
+     */
     default void setSessionResourceGroup(@Nullable CharSequence resourceGroup) {
         throw new UnsupportedOperationException("this execution context has no session");
     }

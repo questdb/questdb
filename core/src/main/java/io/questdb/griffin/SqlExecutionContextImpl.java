@@ -49,7 +49,6 @@ import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
 import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.SuspensionScope;
-import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
@@ -88,6 +87,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private final ObjList<PageFrameSequence<?>> pageFrameSequences = new ObjList<>();
     // see getRequestVariables(), empty for none
     private final StringSink requestVariables = new StringSink();
+    private final StringSink sessionResourceGroup = new StringSink();
     private final int sharedQueryWorkerCount;
     private final AtomicBooleanCircuitBreaker simpleCircuitBreaker;
     private final Telemetry<TelemetryTask> telemetry;
@@ -107,6 +107,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private CharSequence expiryMaterializingViewName;
     private TableToken expiryRawReadTable;
     private ExpiryReadPolicy expiryReadPolicy = ExpiryReadPolicy.FILTER;
+    private boolean hasSessionResourceGroup;
     // See hasViewSqlGeneratedColumnNames(): true, positional copy, until the parser reports.
     private boolean hasViewSqlGeneratedColumnNames = true;
     private int intervalFunctionType;
@@ -142,7 +143,6 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private Rnd random;
     private ResourcePoolSupervisor<TableReader> readerPoolSupervisor;
     private long requestFd = -1;
-    private @Nullable String sessionResourceGroup;
     private boolean streamGroupByEnabled;
     private TableFunctionView tableFunctionView;
     private boolean useSimpleCircuitBreaker;
@@ -474,7 +474,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     @Override
     public @Nullable CharSequence getSessionResourceGroup() {
-        return sessionResourceGroup;
+        return hasSessionResourceGroup ? sessionResourceGroup : null;
     }
 
     @Override
@@ -935,7 +935,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     @Override
     public void setSessionResourceGroup(@Nullable CharSequence resourceGroup) {
-        this.sessionResourceGroup = Chars.toString(resourceGroup);
+        hasSessionResourceGroup = resourceGroup != null;
+        sessionResourceGroup.clear();
+        if (resourceGroup != null) {
+            sessionResourceGroup.put(resourceGroup);
+        }
     }
 
     public void setSessionScoped(boolean isSessionScoped) {
@@ -1024,7 +1028,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         this.securityContext = securityContext;
         this.bindVariableService = bindVariableService;
         this.random = rnd;
-        this.sessionResourceGroup = null;
+        setSessionResourceGroup(null);
         resetState();
         return this;
     }
@@ -1066,7 +1070,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         this.bindVariableService = bindVariableService;
         this.random = rnd;
         this.requestFd = requestFd;
-        this.sessionResourceGroup = null;
+        setSessionResourceGroup(null);
         this.circuitBreaker = circuitBreaker == null ? SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER : circuitBreaker;
         this.pageFrameMaxRows = defaultPageFrameMaxRows;
         this.pageFrameMinRows = defaultPageFrameMinRows;

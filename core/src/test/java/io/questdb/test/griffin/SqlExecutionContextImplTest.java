@@ -248,6 +248,10 @@ public class SqlExecutionContextImplTest extends AbstractCairoTest {
             Assert.assertNull(context.getSessionResourceGroup());
 
             context.setSessionResourceGroup("alerts");
+            context.setSessionResourceGroup("etl");
+            TestUtils.assertEquals("etl", context.getSessionResourceGroup());
+            context.setSessionResourceGroup("");
+            TestUtils.assertEquals("an empty name does not select the login user's group", "", context.getSessionResourceGroup());
             context.setSessionResourceGroup(null);
             Assert.assertNull(context.getSessionResourceGroup());
 

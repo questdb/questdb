@@ -926,6 +926,13 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             state.onResumeError(context.getChunkedResponse());
             return false;
         }
+        if (!state.parseResourceGroup(header)) {
+            state.info().$("resource_group is not valid UTF-8").$();
+            state.storeError("resource_group is not valid UTF-8");
+            header(context.getChunkedResponse(), context, keepAliveHeader, HTTP_BAD_REQUEST);
+            state.onResumeError(context.getChunkedResponse());
+            return false;
+        }
         // for the log lines of the statements the request runs; the connection clears them
         context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount).setRequestVariables(state.getQueryVariables());
         return true;
