@@ -173,8 +173,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                 false
         ));
 
-        // No host owns an address in 192.0.2.0/24 (RFC 5737), so the bind fails on every platform. An occupied
-        // port is not enough: Windows lets the server bind 0.0.0.0 while another socket holds the port on 127.0.0.1.
+        // No host owns 192.0.2.1 (RFC 5737), so the bind fails on every platform.
         createDummyConfigurationWithTelemetryEnable(
                 HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, true,
                 TEST_ENDPOINT,

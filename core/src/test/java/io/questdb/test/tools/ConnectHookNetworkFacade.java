@@ -27,32 +27,25 @@ package io.questdb.test.tools;
 import io.questdb.network.NetworkFacadeImpl;
 
 /**
- * Runs {@link #onConnect()} after connect() and before the caller reads its errno, and keeps
- * that errno for the read. The hook may wait: on macOS a successful native sleep leaves
- * ETIMEDOUT in errno, which would hide the EINPROGRESS of a non-blocking connect.
- * <p>
- * Serves one client on one thread.
+ * Runs a hook between connect() and the caller's read of its errno. Keeps that errno, because
+ * a native sleep in the hook overwrites it on macOS.
  */
 public abstract class ConnectHookNetworkFacade extends NetworkFacadeImpl {
     private int connectErrno;
-    private boolean isConnectErrnoPending;
 
     @Override
     public int connectAddrInfo(long fd, long pAddrInfo) {
         final int rc = super.connectAddrInfo(fd, pAddrInfo);
-        connectErrno = super.errno();
-        isConnectErrnoPending = rc != 0;
+        connectErrno = rc != 0 ? super.errno() : 0;
         onConnect();
         return rc;
     }
 
     @Override
     public int errno() {
-        if (isConnectErrnoPending) {
-            isConnectErrnoPending = false;
-            return connectErrno;
-        }
-        return super.errno();
+        final int errno = connectErrno != 0 ? connectErrno : super.errno();
+        connectErrno = 0;
+        return errno;
     }
 
     protected abstract void onConnect();

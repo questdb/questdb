@@ -280,8 +280,7 @@ public class HttpClientReconnectTest {
                 @Override
                 protected void onConnect() {
                     if (stopAfterConnect.get()) {
-                        // macOS completes a loopback connect asynchronously, and a client that closes its
-                        // socket first aborts it. Stop only once the fixture has accepted the connection.
+                        // On macOS, a stop before the server accepts would abort the connection.
                         TestUtils.unchecked(() -> Assert.assertTrue(
                                 "fixture did not accept the connection",
                                 postConnectStopAccepted.await(10, TimeUnit.SECONDS)
@@ -490,7 +489,7 @@ public class HttpClientReconnectTest {
             stopAfterConnect.set(false);
             try (HttpClient client = HttpClientFactory.newPlainTextInstance(cfg)) {
                 try {
-                    // Windows retries a refused connect for about 2 seconds before it reports the failure.
+                    // Windows takes about 2 seconds to report a refused connect.
                     client.connect("localhost", closedPort, closedAddr, 10_000, 2_000);
                     Assert.fail("expected connect refused");
                 } catch (HttpClientException expected) {
