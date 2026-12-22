@@ -36,7 +36,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.parquet.ParquetEncoding;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetMetadataWriter;
@@ -49,6 +49,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.QueryAssertion;
 import org.junit.Assert;
 
@@ -124,6 +125,19 @@ public final class ParquetTestUtils {
                 }
             }
         }));
+    }
+
+    /**
+     * Asserts the Parquet field ids of the file's columns, in column order.
+     */
+    public static void assertColumnIds(String parquetFilePath, FilesFacade ff, String expectedColumnIds) {
+        withDecoder(parquetFilePath, ff, decoder -> {
+            final StringSink actual = new StringSink();
+            for (int i = 0, n = decoder.metadata().getColumnCount(); i < n; i++) {
+                actual.put(i > 0 ? "," : "").put(decoder.metadata().getColumnId(i));
+            }
+            TestUtils.assertEquals("field ids of " + parquetFilePath, expectedColumnIds, actual);
+        });
     }
 
     /**
@@ -299,9 +313,9 @@ public final class ParquetTestUtils {
     ) {
         final boolean[] canSkip = new boolean[1];
         withDecoder(parquetFilePath, ff, decoder -> {
-            final ObjList<PushdownFilterExtractor.PushdownFilterCondition> conditions = new ObjList<>();
+            final ObjList<PushdownFilterCondition> conditions = new ObjList<>();
             try (
-                    PushdownFilterExtractor.PushdownFilterCondition condition = new PushdownFilterExtractor.PushdownFilterCondition(columnName, -1, ColumnType.SYMBOL);
+                    PushdownFilterCondition condition = new PushdownFilterCondition(columnName, -1, ColumnType.SYMBOL);
                     DirectLongList filterList = new DirectLongList(ParquetRowGroupFilter.LONGS_PER_FILTER, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
                     MemoryCARWImpl filterValues = new MemoryCARWImpl(
                             ParquetRowGroupFilter.FILTER_BUFFER_PAGE_SIZE,

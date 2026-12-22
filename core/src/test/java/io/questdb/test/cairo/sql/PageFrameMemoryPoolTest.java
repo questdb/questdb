@@ -51,6 +51,8 @@ import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rows;
 import io.questdb.std.Unsafe;
@@ -114,6 +116,65 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testColumnTopsOfAColumnSubset() throws Exception {
+        // A compiled filter checks the column tops of its own columns: a Parquet frame decoded for
+        // a column subset publishes address 0 for the other columns, which are not column tops.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE c (a INT, s VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO c
+                    SELECT x::INT, 'v' || x, timestamp_sequence('2020-01-01', 86_400_000L)
+                    FROM long_sequence(2_000)
+                    """);
+            // The first day predates n, so n has a column top there.
+            execute("ALTER TABLE c ADD COLUMN n DOUBLE");
+            execute("INSERT INTO c VALUES (2_001, 'w', '2020-01-02T12:00', 1.5), (2_002, 'x', '2020-01-03', 2.5)");
+            execute("ALTER TABLE c CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-03'");
+            try (RecordCursorFactory factory = select("c");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration)) {
+                loadFrames(factory, frameCursor, addressCache);
+                final int a = factory.getMetadata().getColumnIndex("a");
+                final int s = factory.getMetadata().getColumnIndex("s");
+                final int n = factory.getMetadata().getColumnIndex("n");
+                for (int frameIndex = 0; frameIndex < 2; frameIndex++) {
+                    Assert.assertEquals(PartitionFormat.PARQUET, addressCache.getFrameFormat(frameIndex));
+                    final boolean hasTopN = frameIndex == 0;
+
+                    // Decoded for a alone, s and n read address 0. A new query, as of() starts,
+                    // decodes the frame again for the next subset.
+                    pool.of(addressCache);
+                    PageFrameMemory frameMemory = pool.navigateTo(frameIndex, columns(a));
+                    Assert.assertTrue(frameMemory.hasColumnTops());
+                    Assert.assertTrue(frameMemory.hasColumnTops(null));
+                    Assert.assertFalse(frameMemory.hasColumnTops(columns(a)));
+                    Assert.assertTrue(frameMemory.hasColumnTops(columns(a, s)));
+
+                    // A VARCHAR column counts as a top only if both of its vectors are absent.
+                    pool.of(addressCache);
+                    frameMemory = pool.navigateTo(frameIndex, columns(a, s));
+                    Assert.assertFalse(frameMemory.hasColumnTops(columns(a, s)));
+
+                    // n has a real column top on the first day only.
+                    pool.of(addressCache);
+                    frameMemory = pool.navigateTo(frameIndex, columns(a, n));
+                    Assert.assertEquals(hasTopN, frameMemory.hasColumnTops(columns(a, n)));
+                    Assert.assertEquals(hasTopN, frameMemory.hasColumnTops(columns(n)));
+                    Assert.assertFalse(frameMemory.hasColumnTops(columns(a)));
+
+                    // Fully decoded, only n's top remains.
+                    pool.of(addressCache);
+                    frameMemory = pool.navigateTo(frameIndex);
+                    Assert.assertEquals(hasTopN, frameMemory.hasColumnTops());
+                    Assert.assertEquals(hasTopN, frameMemory.hasColumnTops(null));
+                    Assert.assertFalse(frameMemory.hasColumnTops(columns(a, s)));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testConvertedColumnSharedByTwoQueryColumns() throws Exception {
         // ALTER COLUMN TYPE leaves the Parquet days of pt with b in its old type, which the pool decodes and
         // converts on read. b and b2 read the same file column; tw is the native twin.
@@ -150,6 +211,65 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                 drainWalQueue();
             });
         }
+    }
+
+    @Test
+    public void testNativeBytesMatchMemoryTracker() throws Exception {
+        assertMemoryLeak(() -> {
+            // five fixed-size columns in a single page each, so that the native vectors of a decode hold no spare capacity
+            execute("CREATE TABLE f (a INT, b DOUBLE, c LONG, d SHORT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO f
+                    SELECT x::INT, x * 0.5, x, (x % 100)::SHORT, timestamp_sequence('2020-01-01', 86_400_000L)
+                    FROM long_sequence(3_000)
+                    """);
+            execute("ALTER TABLE f CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-03'");
+            final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(sqlExecutionContext.getSecurityContext(), 1, MemoryTrackerWorkload.QUERY);
+            try (RecordCursorFactory factory = select("f");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE)) {
+                loadFrames(factory, frameCursor, addressCache);
+                Assert.assertEquals(PartitionFormat.PARQUET, addressCache.getFrameFormat(0));
+                Assert.assertEquals(PartitionFormat.PARQUET, addressCache.getFrameFormat(1));
+                pool.setMemoryTracker(tracker);
+                pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                final long usedBytes = tracker.getUsed();
+                // the decoded columns of a Parquet day and a descriptor for each of the five
+                pool.navigateTo(0);
+                Assert.assertEquals(ROWS_PER_DAY * (Integer.BYTES + Double.BYTES + Long.BYTES + Short.BYTES + Long.BYTES) + 5 * RowGroupBuffers.CHUNK_STRUCT_SIZE, pool.getCachedNativeBytes());
+                Assert.assertEquals(tracker.getUsed() - usedBytes, pool.getCachedNativeBytes());
+                pool.navigateTo(1);
+                Assert.assertEquals(2, pool.getCachedFrameCount());
+                Assert.assertEquals(tracker.getUsed() - usedBytes, pool.getCachedNativeBytes());
+                // a cap below the two days leaves the one the frame memory reads
+                final long frameBytes = pool.getCachedNativeBytes() / 2;
+                pool.setParquetDecodeHint(ParquetDecodeHint.SCATTERED, 2 * frameBytes - 1);
+                Assert.assertEquals(1, pool.getCachedFrameCount());
+                Assert.assertEquals(frameBytes, pool.getCachedNativeBytes());
+                Assert.assertEquals(tracker.getUsed() - usedBytes, pool.getCachedNativeBytes());
+                // a hint alone keeps the cap: the other day takes the memory of the cached one
+                pool.setParquetDecodeHint(ParquetDecodeHint.CYCLIC);
+                pool.navigateTo(0);
+                Assert.assertEquals(1, pool.getCachedFrameCount());
+                Assert.assertEquals(frameBytes, pool.getCachedNativeBytes());
+                Assert.assertEquals(tracker.getUsed() - usedBytes, pool.getCachedNativeBytes());
+                // a query binds the pool without a cap
+                pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                Assert.assertEquals(0, pool.getCachedNativeBytes());
+                Assert.assertEquals(usedBytes, tracker.getUsed());
+                pool.navigateTo(0);
+                pool.navigateTo(1);
+                Assert.assertEquals(2, pool.getCachedFrameCount());
+                Assert.assertEquals(2 * frameBytes, pool.getCachedNativeBytes());
+                Assert.assertEquals(tracker.getUsed() - usedBytes, pool.getCachedNativeBytes());
+                pool.releaseDecodedFrameBuffers();
+                Assert.assertEquals(0, pool.getCachedNativeBytes());
+                Assert.assertEquals(usedBytes, tracker.getUsed());
+            } finally {
+                tracker.close();
+            }
+        });
     }
 
     @Test
@@ -2250,6 +2370,66 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                 Assert.assertTrue(fullHighFm.populateRemainingColumns(highFilterCols, wideRows, true));
                 Assert.assertTrue(fullHighFm.getFullWindowDecodedBytes() > 0L);
                 Assert.assertEquals(fullHighFm.getFullWindowDecodedBytes(), widePool.getKnownFrameDecodedBytes(0));
+            }
+        });
+    }
+
+    @Test
+    public void testScatteredWalkKeepsNarrowFramesAfterWiderOnes() throws Exception {
+        assertMemoryLeak(() -> {
+            // four narrow Parquet days, then two wide ones, a row group each
+            execute("CREATE TABLE w (p VARCHAR, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO w
+                    SELECT CASE WHEN x <= 4_000 THEN 'a' ELSE rpad(x::VARCHAR, 300, ' compressible log line') END, timestamp_sequence('2020-01-01', 86_400_000L)
+                    FROM long_sequence(7_000)
+                    """);
+            execute("ALTER TABLE w CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-07'");
+            try (RecordCursorFactory factory = select("w");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache()) {
+                loadFrames(factory, frameCursor, addressCache);
+                final long wideBytes;
+                final long narrowBytes;
+                try (PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE)) {
+                    pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    pool.navigateTo(0);
+                    narrowBytes = pool.getCachedBytes();
+                    pool.navigateTo(4);
+                    wideBytes = pool.getCachedBytes() - narrowBytes;
+                }
+                Assert.assertTrue(wideBytes > 8 * narrowBytes);
+                final long budget = 2 * wideBytes + narrowBytes / 2;
+                try (PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, budget)) {
+                    pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    pool.navigateTo(4);
+                    pool.navigateTo(5);
+                    Assert.assertEquals(2, pool.getCachedFrameCount());
+                    // the narrow days push the wide ones out, and all of them then fit the budget
+                    for (int frame = 0; frame < 4; frame++) {
+                        pool.navigateTo(frame);
+                        Assert.assertTrue(pool.getCachedBytes() <= budget);
+                    }
+                    Assert.assertEquals(4, pool.getCachedFrameCount());
+                    Assert.assertEquals(4 * narrowBytes, pool.getCachedBytes());
+                    final long decodeCount = pool.getDecodeCount();
+                    for (int pass = 0; pass < 3; pass++) {
+                        for (int frame = 3; frame >= 0; frame--) {
+                            pool.navigateTo(frame);
+                        }
+                    }
+                    Assert.assertEquals(decodeCount, pool.getDecodeCount());
+                    Assert.assertEquals(6, decodeCount);
+                }
+                // a walk that does not come back reuses the memory of the wide day, whose peak the narrow days then count at
+                try (PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, budget)) {
+                    pool.of(addressCache, ParquetDecodeHint.CYCLIC);
+                    pool.navigateTo(4);
+                    pool.navigateTo(5);
+                    pool.navigateTo(0);
+                    Assert.assertEquals(2, pool.getCachedFrameCount());
+                    Assert.assertEquals(2 * wideBytes, pool.getCachedBytes());
+                }
             }
         });
     }

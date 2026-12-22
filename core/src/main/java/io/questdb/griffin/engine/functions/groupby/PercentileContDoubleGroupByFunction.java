@@ -28,7 +28,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlUtil;
 import org.jetbrains.annotations.NotNull;
 
@@ -82,11 +81,6 @@ public class PercentileContDoubleGroupByFunction extends PercentileDiscDoubleGro
     @Override
     public void setEmpty(MapValue mapValue) {
         mapValue.putLong(valueIndex, 0L);
-    }
-
-    @Override
-    public void toPlan(PlanSink sink) {
-        sink.val("percentile_cont(").val(arg).val(',').val(percentileFunc).val(')');
     }
 
 }

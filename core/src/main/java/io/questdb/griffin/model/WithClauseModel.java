@@ -32,7 +32,7 @@ import org.jetbrains.annotations.Nullable;
 public class WithClauseModel implements Mutable {
     public static final ObjectFactory<WithClauseModel> FACTORY = WithClauseModel::new;
     private boolean isViewReadOverridden;
-    private IQueryModel model;
+    private QueryModel model;
     private int position;
     // The CTEs visible at the definition, as they stood there, which every parse of the body
     // reads; see of().
@@ -78,7 +78,7 @@ public class WithClauseModel implements Mutable {
     public void of(
             int position,
             @Nullable LowerCaseCharSequenceObjHashMap<WithClauseModel> withClauses,
-            IQueryModel model,
+            QueryModel model,
             boolean isViewReadOverridden
     ) {
         this.isViewReadOverridden = isViewReadOverridden;
@@ -87,8 +87,8 @@ public class WithClauseModel implements Mutable {
         this.withClauses = withClauses;
     }
 
-    public IQueryModel popModel() {
-        IQueryModel m = model;
+    public QueryModel popModel() {
+        QueryModel m = model;
         model = null;
         return m;
     }

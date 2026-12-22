@@ -36,7 +36,6 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Misc;
-import org.jetbrains.annotations.Nullable;
 
 // This exec plan is filter-less Nested Loop
 public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
@@ -49,7 +48,12 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
             int columnSplit
     ) {
         super(metadata, null, masterFactory, slaveFactory);
-        this.cursor = new CrossJoinRecordCursor(columnSplit);
+        try {
+            this.cursor = new CrossJoinRecordCursor(columnSplit);
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override
@@ -79,24 +83,8 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
     }
 
     @Override
-    public @Nullable RecordCursorFactory getTailWindowBase() {
-        return !slaveFactory.isRewindRecomputing() && slaveFactory.isStableWithinExecution() ? masterFactory : null;
-    }
-
-    @Override
-    public boolean isTailWindowBlocking() {
-        return cursor.keyFilterGate.hasFilter();
-    }
-
-    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return false;
-    }
-
-    // Skips the master rows whose key the INNER hash join that reads this join's rows cannot match, see
-    // SqlCodeGenerator.generateJoins().
-    public void setJoinKeyFilter(JoinKeyFilter filter) {
-        cursor.keyFilterGate.setFilter(filter);
     }
 
     @Override
@@ -107,9 +95,6 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
     @Override
     public void toPlan(PlanSink sink) {
         sink.type("Cross Join");
-        if (cursor.keyFilterGate.hasFilter()) {
-            sink.attr("joinKeyCheck").val(true);
-        }
         sink.child(masterFactory);
         sink.child(slaveFactory);
     }
@@ -121,11 +106,9 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
     }
 
     private static class CrossJoinRecordCursor extends AbstractJoinCursor {
-        private final JoinKeyFilterGate keyFilterGate = new JoinKeyFilterGate();
         private final JoinRecord record;
         private final RecordCursor.Counter tmpCounter;
         private SqlExecutionCircuitBreaker circuitBreaker;
-        private boolean isKnownEmpty;
         private boolean isMasterHasNextPending;
         private boolean isMasterSizeCalculated;
         private boolean isSlaveEmpty;
@@ -135,9 +118,8 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
         private boolean masterHasNext;
         private long masterSize;
         private long slavePartialSize;
-        // the slave rows of the current master row so far, which JoinKeyFilterGate takes as the slave's row
-        // count once a scan finishes
-        private long slaveRowsInPass;
+        // The slave rows the cursor returned or skipped for the current master row.
+        private long slaveRowsRead;
         private long slaveSize;
 
         public CrossJoinRecordCursor(int columnSplit) {
@@ -148,14 +130,7 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
 
         @Override
         public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
-            if (isKnownEmpty || (!isMasterHasNextPending && !masterHasNext)) {
-                return;
-            }
-            if (keyFilterGate.hasFilter()) {
-                // the master rows that the filter drops do not count, so count the rows themselves
-                while (hasNext()) {
-                    counter.inc();
-                }
+            if (isKnownEmpty() || !isMasterHasNextPending && !masterHasNext) {
                 return;
             }
 
@@ -164,6 +139,15 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
                 slavePartialSize = tmpCounter.get();
                 isSlavePartialSizeCalculated = true;
                 tmpCounter.clear();
+            }
+            if (!isSlaveSizeCalculated) {
+                // The slave stands at its top on a master-row boundary, and past the rows it returned for the current
+                // master row otherwise, so the slave rows left give its size without a second pass over the slave.
+                slaveSize = isMasterHasNextPending ? slavePartialSize : slaveRowsRead + slavePartialSize;
+                isSlaveSizeCalculated = true;
+            }
+            if (isMasterHasNextPending && slavePartialSize == 0) {
+                return;
             }
             if (!isMasterSizeCalculated) {
                 masterCursor.calculateSize(circuitBreaker, tmpCounter);
@@ -174,24 +158,14 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
 
             if (masterSize == 0) {
                 if (!isMasterHasNextPending) {
-                    counter.add(slavePartialSize);
+                    addSaturating(counter, slavePartialSize);
                 }
             } else {
-                if (!isSlaveSizeCalculated) {
-                    if (!isSlaveReset) {
-                        slaveCursor.toTop();
-                        isSlaveReset = true;
-                    }
-                    slaveCursor.calculateSize(circuitBreaker, tmpCounter);
-                    slaveSize = tmpCounter.get();
-                    isSlaveSizeCalculated = true;
-                }
-
-                long size = masterSize * slaveSize;
+                long size = multiplySaturating(masterSize, slaveSize);
                 if (!isMasterHasNextPending) {
-                    size += slavePartialSize; // slave cursor was in the middle of the data set
+                    size = size > Long.MAX_VALUE - slavePartialSize ? Long.MAX_VALUE : size + slavePartialSize; // slave cursor was in the middle of the data set
                 }
-                counter.add(size);
+                addSaturating(counter, size);
             }
         }
 
@@ -204,10 +178,9 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
         public boolean hasNext() {
             while (true) {
                 if (isMasterHasNextPending) {
-                    // no master row has a slave row to join with, so the master goes unread
-                    masterHasNext = !isSlaveEmpty && nextMasterRow();
+                    masterHasNext = !isSlaveEmpty && masterCursor.hasNext();
                     isMasterHasNextPending = false;
-                    slaveRowsInPass = 0;
+                    slaveRowsRead = 0;
                 }
 
                 if (!masterHasNext) {
@@ -216,13 +189,10 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
 
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 if (slaveCursor.hasNext()) {
-                    slaveRowsInPass++;
+                    slaveRowsRead++;
                     return true;
                 }
 
-                if (keyFilterGate.isCountingSlaveRows()) {
-                    keyFilterGate.setSlaveRowCount(slaveRowsInPass);
-                }
                 slaveCursor.toTop();
                 isMasterHasNextPending = true;
             }
@@ -230,7 +200,7 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
 
         @Override
         public boolean isKnownEmpty() {
-            return isKnownEmpty;
+            return isSlaveEmpty || masterCursor.isKnownEmpty();
         }
 
         @Override
@@ -245,17 +215,46 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
         }
 
         @Override
+        public long remainingMasterRowCount() {
+            // A slave whose size costs a pass over its rows, as a hash join's does, leaves the count to the rows.
+            final long slaveRowCount = isSlaveSizeCalculated ? slaveSize : slaveCursor.isSizeCheap() ? slaveCursor.size() : -1;
+            final long masterRowsLeft = masterCursor.remainingMasterRowCount();
+            if (isMasterHasNextPending
+                    || !masterHasNext
+                    || slaveRowCount < 0
+                    || slaveRowCount == Long.MAX_VALUE
+                    || masterRowsLeft < 0) {
+                return -1;
+            }
+            final long slaveLeft = slaveRowCount - slaveRowsRead;
+            if (slaveLeft < 0) {
+                return -1;
+            }
+            if (masterRowsLeft == 0 || slaveRowCount == 0) {
+                return slaveLeft;
+            }
+            if (masterRowsLeft > Long.MAX_VALUE / slaveRowCount) {
+                return -1;
+            }
+            final long remainingFromMaster = masterRowsLeft * slaveRowCount;
+            if (slaveLeft > Long.MAX_VALUE - remainingFromMaster) {
+                return -1;
+            }
+            return slaveLeft + remainingFromMaster;
+        }
+
+        @Override
         public long size() {
-            if (keyFilterGate.hasFilter()) {
+            // The slave's size may cost a pass over its rows, so a master without a size or without rows leaves it unasked.
+            final long sizeA = masterCursor.size();
+            if (sizeA <= 0) {
+                return sizeA;
+            }
+            final long sizeB = slaveCursor.size();
+            if (sizeB < 0) {
                 return -1;
             }
-            long sizeA = masterCursor.size();
-            long sizeB = slaveCursor.size();
-            if (sizeA == -1 || sizeB == -1) {
-                return -1;
-            }
-            final long result = sizeA * sizeB;
-            return result < sizeA && sizeB > 0 ? Long.MAX_VALUE : result;
+            return multiplySaturating(sizeA, sizeB);
         }
 
         @Override
@@ -265,8 +264,7 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
             if (sizeA < 0 || sizeB < 0) {
                 return -1;
             }
-            final long result = sizeA * sizeB;
-            return result < sizeA && sizeB > 0 ? Long.MAX_VALUE : result;
+            return multiplySaturating(sizeA, sizeB);
         }
 
         @Override
@@ -276,22 +274,12 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
             if (sizeA < 0 || sizeB < 0) {
                 return -1;
             }
-            if (sizeA == 0 || sizeB == 0) {
-                return 0;
-            }
-            return sizeA > Long.MAX_VALUE / sizeB ? Long.MAX_VALUE : sizeA * sizeB;
+            return multiplySaturating(sizeA, sizeB);
         }
 
         @Override
         public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
-            if (rowCount.get() == 0) {
-                return;
-            }
-            if (keyFilterGate.hasFilter()) {
-                // the master rows that the filter drops do not count, so skip the rows themselves
-                while (rowCount.get() > 0 && hasNext()) {
-                    rowCount.dec();
-                }
+            if (rowCount.get() == 0 || isKnownEmpty()) {
                 return;
             }
 
@@ -305,7 +293,9 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
                 if (!masterHasNext) {
                     return; // the cursor is already exhausted
                 }
+                final long rowsBeforeSkip = rowCount.get();
                 slaveCursor.skipRows(rowCount, UNBOUNDED_ROW_COUNT);
+                slaveRowsRead += rowsBeforeSkip - rowCount.get();
                 if (rowCount.get() == 0) {
                     return; // skipped entirely within the current master row
                 }
@@ -343,7 +333,9 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
                 slaveCursor.toTop();
                 isSlaveReset = true;
             }
+            final long rowsBeforeSkip = rowCount.get();
             slaveCursor.skipRows(rowCount, UNBOUNDED_ROW_COUNT);
+            slaveRowsRead = rowsBeforeSkip - rowCount.get();
         }
 
         @Override
@@ -362,14 +354,19 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
             slavePartialSize = 0;
         }
 
-        private boolean nextMasterRow() {
-            while (masterCursor.hasNext()) {
-                if (!keyFilterGate.isRowDropped(record)) {
-                    return true;
-                }
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+        private static void addSaturating(Counter counter, long delta) {
+            if (counter.get() > Long.MAX_VALUE - delta) {
+                counter.set(Long.MAX_VALUE);
+            } else {
+                counter.add(delta);
             }
-            return false;
+        }
+
+        private static long multiplySaturating(long a, long b) {
+            if (a == 0 || b == 0) {
+                return 0;
+            }
+            return a > Long.MAX_VALUE / b ? Long.MAX_VALUE : a * b;
         }
 
         void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionCircuitBreaker circuitBreaker) {
@@ -377,12 +374,7 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
             this.slaveCursor = slaveCursor;
             record.of(masterCursor.getRecord(), slaveCursor.getRecord());
             isMasterHasNextPending = true;
-            // the cursors of EmptyTableRecordCursorFactory and of a false RuntimeConstGateRecordCursorFactory know
-            // that they have no rows, as do the joins that they empty, see RecordCursor.isKnownEmpty()
             isSlaveEmpty = slaveCursor.isKnownEmpty();
-            isKnownEmpty = isSlaveEmpty || masterCursor.isKnownEmpty();
-            // not the slave's size: a parent may still be opening its other cursors, see JoinKeyFilterGate
-            keyFilterGate.of(slaveCursor);
             this.circuitBreaker = circuitBreaker;
 
             isSlavePartialSizeCalculated = false;

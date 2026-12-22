@@ -39,7 +39,7 @@ import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -66,7 +66,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     private final MemoryCARWImpl filterValues;
     private final ReadParquetPageFrame frame = new ReadParquetPageFrame();
     private final RecordMetadata metadata;
-    private final @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions;
+    private final @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
     private long addr = 0;
     private long fd = -1;
     private long fileSize = 0;
@@ -81,7 +81,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     private long rowCount;
     private int rowGroupCount;
 
-    public ReadParquetPageFrameCursor(FilesFacade ff, RecordMetadata metadata, @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions) {
+    public ReadParquetPageFrameCursor(FilesFacade ff, RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions) {
         this.ff = ff;
         this.metadata = metadata;
         this.decoder = new ParquetFileDecoder();

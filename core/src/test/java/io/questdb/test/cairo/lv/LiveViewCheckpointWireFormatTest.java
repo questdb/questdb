@@ -38,6 +38,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointRowPositionDeltaReader;
 import io.questdb.cairo.lv.LiveViewCheckpointStatePageRef;
 import io.questdb.cairo.lv.LiveViewCheckpointWindowRoot;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -1337,7 +1338,7 @@ public class LiveViewCheckpointWireFormatTest extends AbstractLiveViewTest {
      */
     private ObjList<byte[]> compileIdentities() throws Exception {
         final ObjList<byte[]> identities = new ObjList<>();
-        sqlExecutionContext.setLiveViewCompile(true);
+        sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.EXPLAIN);
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = select(compiler, RELEASED_VIEW_SQL, sqlExecutionContext)
@@ -1357,7 +1358,7 @@ public class LiveViewCheckpointWireFormatTest extends AbstractLiveViewTest {
                 identities.add(identity.getEncoded());
             }
         } finally {
-            sqlExecutionContext.setLiveViewCompile(false);
+            sqlExecutionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
         }
         return identities;
     }

@@ -666,7 +666,8 @@ public class WalReader implements Closeable {
         if (mem != null && mem != NullMemoryCMR.INSTANCE) {
             mem.of(ff, path.$(), columnSize, columnSize, MemoryTag.MMAP_TABLE_WAL_READER);
         } else {
-            mem = Vm.getCMRInstance(ff, path.$(), columnSize, MemoryTag.MMAP_TABLE_WAL_READER);
+            mem = Vm.getCMRInstance(configuration.getBypassWalFdCache());
+            mem.of(ff, path.$(), columnSize, columnSize, MemoryTag.MMAP_TABLE_WAL_READER);
             columns.setQuick(primaryIndex, mem);
         }
         return mem;

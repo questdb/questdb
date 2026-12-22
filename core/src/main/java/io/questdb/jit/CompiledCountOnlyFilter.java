@@ -26,11 +26,14 @@ package io.questdb.jit;
 
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.SqlException;
-import io.questdb.std.MemoryTag;
 import io.questdb.std.CarrierLocal;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * A wrapper for a JIT-compiled count-only filter function that evaluates SQL WHERE clause
@@ -50,7 +53,13 @@ import java.io.Closeable;
  */
 public class CompiledCountOnlyFilter implements Closeable {
     private static final CarrierLocal<FiltersCompiler.JitError> tlJitError = new CarrierLocal<>(FiltersCompiler.JitError::new);
+    private static volatile AtomicLong testCallCounter;
     private long fnAddress;
+
+    @TestOnly
+    public static void setTestCallCounter(@Nullable AtomicLong counter) {
+        testCallCounter = counter;
+    }
 
     /**
      * Executes the compiled count-only filter function on the given data.
@@ -71,6 +80,10 @@ public class CompiledCountOnlyFilter implements Closeable {
             long varsSize,
             long rowsCount
     ) {
+        final AtomicLong counter = testCallCounter;
+        if (counter != null) {
+            counter.incrementAndGet();
+        }
         return FiltersCompiler.callCountOnlyFunction(
                 fnAddress,
                 dataAddress,

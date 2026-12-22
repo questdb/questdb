@@ -52,7 +52,7 @@ use parquet_format_safe::{
     Statistics, Type,
 };
 use qdb_core::col_type::{ColumnType, ColumnTypeTag};
-use qdb_parquet_meta::convert::resolve_column_id;
+use qdb_parquet_meta::convert::{is_written_by_questdb, resolve_column_id};
 use rapidhash::RapidHashMap;
 use std::collections::HashSet;
 use std::fs::File;
@@ -207,7 +207,7 @@ pub struct ParquetUpdater {
     displaced_row_groups: HashSet<usize>,
 }
 
-fn publish_parquet_meta_with_sync<S>(
+pub(crate) fn publish_parquet_meta_with_sync<S>(
     parquet_meta_file: &mut File,
     new_file_size: u64,
     sync: bool,
@@ -2076,6 +2076,7 @@ impl ParquetUpdater {
                     bloom_bitsets,
                     self.result_unused_bytes,
                     self.seq_txn,
+                    is_written_by_questdb(self.file_metadata.created_by.as_deref()),
                     self.is_index_row_map_dropped,
                     &dedup_sorts,
                     is_kept_header_ascii_checked,
@@ -2121,6 +2122,7 @@ impl ParquetUpdater {
                         self.result_unused_bytes,
                         qdb_meta.squash_tracker,
                         self.seq_txn,
+                        is_written_by_questdb(self.file_metadata.created_by.as_deref()),
                         &dedup_sorts,
                         &is_chunk_ascii,
                     )?;
@@ -3150,16 +3152,18 @@ fn is_byte_array_chunk_ascii(
         chunk.len(),
     )?;
     let mut decompress_buffer = Vec::new();
+    let mut zstd_dctx = None;
     for page in pages {
         let is_ascii = match page? {
             // the dictionary holds every distinct value; data pages hold only keys
             SlicedPage::Dict(dict) => are_plain_byte_arrays_ascii(
-                decompress_sliced_dict(dict, &mut decompress_buffer)?.buffer,
+                decompress_sliced_dict(dict, &mut decompress_buffer, &mut zstd_dctx)?.buffer,
             ),
             SlicedPage::Data(data) => match data.encoding() {
                 Encoding::RleDictionary | Encoding::PlainDictionary => true,
                 encoding @ (Encoding::Plain | Encoding::DeltaLengthByteArray) => {
-                    let page = decompress_sliced_data(&data, &mut decompress_buffer)?;
+                    let page =
+                        decompress_sliced_data(&data, &mut decompress_buffer, &mut zstd_dctx)?;
                     let (_, _, values) = crate::parquet_read::page::split_buffer(&page)?;
                     if encoding == Encoding::Plain {
                         are_plain_byte_arrays_ascii(values)

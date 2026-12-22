@@ -51,8 +51,18 @@ public class DoubleArraySortFunctionFactory implements FunctionFactory {
     private static final int INITIAL_BUFFER_SIZE = 64;
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return argTypes.getQuick(0);
+    }
+
+    @Override
     public String getSignature() {
         return FUNCTION_NAME + "(D[])";
+    }
+
+    @Override
+    public boolean isNullPropagating() {
+        return true;
     }
 
     @Override
@@ -165,8 +175,8 @@ public class DoubleArraySortFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            UnaryFunction.super.close();
             Misc.free(array);
+            UnaryFunction.super.close();
         }
 
         @Override
