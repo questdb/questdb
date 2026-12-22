@@ -27,6 +27,7 @@ package io.questdb.test.cutlass.http.client;
 
 import io.questdb.cutlass.http.client.AbstractResponse;
 import io.questdb.cutlass.http.client.Fragment;
+import io.questdb.cutlass.http.client.HttpClientException;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
@@ -36,6 +37,50 @@ import org.junit.Assert;
 import org.junit.Test;
 
 public class ResponseTest {
+
+    @Test
+    public void testMaxResponseBodySizeAndTrailingTrim() {
+        final long memSize = 64;
+        final long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
+        try {
+            final AbstractResponse rsp = new AbstractResponse(mem, mem + memSize, -1) {
+                @Override
+                protected int recvOrDie(long bufLo, long bufHi, int timeout) {
+                    throw HttpClientException.instance("unexpected recv");
+                }
+            };
+            try {
+                rsp.begin(mem, mem, 65, 64);
+                Assert.fail("expected max response body size failure");
+            } catch (HttpClientException expected) {
+                TestUtils.assertContains(expected.getMessage(), "response body exceeds the limit");
+            }
+
+            final String payload = "helloEXTRA";
+            for (int i = 0; i < payload.length(); i++) {
+                Unsafe.putByte(mem + i, (byte) payload.charAt(i));
+            }
+            rsp.begin(mem, mem + payload.length(), 5, 64);
+            final Fragment f = rsp.recv(1_000);
+            Assert.assertNotNull(f);
+            final StringSink sink = new StringSink();
+            for (long p = f.lo(); p < f.hi(); p++) {
+                sink.put((char) Unsafe.getByte(p));
+            }
+            TestUtils.assertEquals("hello", sink);
+            Assert.assertNull(rsp.recv(1_000));
+
+            rsp.begin(mem, mem, 5, 64);
+            try {
+                rsp.recv(0);
+                Assert.fail("expected zero-ms timeout");
+            } catch (HttpClientException expected) {
+                Assert.assertTrue(expected.isTimeout());
+            }
+        } finally {
+            Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
 
     @Test
     public void testNoSplit() {
