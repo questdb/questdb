@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.functions.table;
 
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.IndexReader;
+import io.questdb.cairo.map.Map;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameCursor;
@@ -51,6 +52,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.LPSZ;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.engine.functions.table.ReadParquetRecordCursor.canProjectMetadata;
 
@@ -59,6 +61,11 @@ import static io.questdb.griffin.engine.functions.table.ReadParquetRecordCursor.
  */
 public class ReadParquetPageFrameCursor implements PageFrameCursor {
     private static final Log LOG = LogFactory.getLog(ReadParquetPageFrameCursor.class);
+    // Batched GROUP BY packs a frame-relative row index into 24 bits, so a row group above
+    // that splits into several frames. A smaller row group stays one frame: each sub-frame
+    // would decompress the pages it shares with its neighbour again.
+    private static final int MAX_FRAME_ROWS = Map.BATCH_ROW_INDEX_MASK + 1;
+    private static int maxFrameRowsOverride = -1;
     private final ColumnMapping columnMapping = new ColumnMapping();
     private final ParquetFileDecoder decoder;
     private final FilesFacade ff;
@@ -74,6 +81,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     private boolean isFilterListPrepared;
     private boolean isParquetPrefixCapped;
     private boolean isReenteringRowGroup;
+    private int maxFrameRows = MAX_FRAME_ROWS;
     private int rampFirstFrameRowCount;
     private long rampRowCount;
     private int reenterRowGroupLo;
@@ -101,6 +109,16 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             this.filterList = null;
             this.filterValues = null;
         }
+    }
+
+    /**
+     * Test-only hook that lowers the row cap of a frame, so tests can split row groups
+     * without writing files above 16M rows. Cursors read it when they open a file.
+     * Pass {@code -1} to restore the default.
+     */
+    @TestOnly
+    public static void setMaxFrameRowsForTesting(int maxFrameRows) {
+        maxFrameRowsOverride = maxFrameRows;
     }
 
     @Override
@@ -157,14 +175,10 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     public @Nullable PageFrame next(long skipTarget) {
         if (isReenteringRowGroup) {
             final int rowGroupLo = reenterRowGroupLo;
-            final int rowGroupHi = reenterRowGroupSize;
-            isReenteringRowGroup = false;
-            frame.rowGroupLo = rowGroupLo;
-            frame.rowGroupHi = rowGroupHi;
-            frame.partitionLo = frame.partitionHi;
-            frame.partitionHi = frame.partitionLo + (rowGroupHi - rowGroupLo);
-            rampRowCount += rowGroupHi - rowGroupLo;
-            return frame;
+            final int rowGroupHi = (int) Math.min(reenterRowGroupSize, (long) rowGroupLo + maxFrameRows);
+            isReenteringRowGroup = rowGroupHi < reenterRowGroupSize;
+            reenterRowGroupLo = rowGroupHi;
+            return nextFrame(rowGroupLo, rowGroupHi);
         }
         while (true) {
             final int rowGroupIndex = ++frame.rowGroupIndex;
@@ -188,17 +202,15 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
                 final long localBudget = rampFirstFrameRowCount - rampRowCount;
                 if (rgSize > localBudget * 2L) {
                     rowGroupHi = (int) localBudget;
-                    isReenteringRowGroup = true;
-                    reenterRowGroupLo = rowGroupHi;
-                    reenterRowGroupSize = rgSize;
                 }
             }
-            frame.rowGroupLo = 0;
-            frame.rowGroupHi = rowGroupHi;
-            frame.partitionLo = frame.partitionHi;
-            frame.partitionHi = frame.partitionLo + rowGroupHi;
-            rampRowCount += rowGroupHi;
-            return frame;
+            rowGroupHi = Math.min(rowGroupHi, maxFrameRows);
+            if (rowGroupHi < rgSize) {
+                isReenteringRowGroup = true;
+                reenterRowGroupLo = rowGroupHi;
+                reenterRowGroupSize = rgSize;
+            }
+            return nextFrame(0, rowGroupHi);
         }
     }
 
@@ -235,6 +247,7 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
             }
         }
 
+        this.maxFrameRows = maxFrameRowsOverride > 0 ? maxFrameRowsOverride : MAX_FRAME_ROWS;
         this.rampFirstFrameRowCount = 0;
         this.isParquetPrefixCapped = false;
         toTop();
@@ -269,6 +282,15 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
         reenterRowGroupLo = 0;
         reenterRowGroupSize = 0;
         frame.clear();
+    }
+
+    private PageFrame nextFrame(int rowGroupLo, int rowGroupHi) {
+        frame.rowGroupLo = rowGroupLo;
+        frame.rowGroupHi = rowGroupHi;
+        frame.partitionLo = frame.partitionHi;
+        frame.partitionHi = frame.partitionLo + (rowGroupHi - rowGroupLo);
+        rampRowCount += rowGroupHi - rowGroupLo;
+        return frame;
     }
 
     private class ReadParquetPageFrame implements PageFrame, Mutable {
