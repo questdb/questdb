@@ -1896,6 +1896,16 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             LOG.debug().$("WebSocket frame refused, connection pipeline broken by a prior error [fd=").$(context.getFd())
                     .$(", seq=").$(seq).I$();
             state.markSequenceUnresolved(seq);
+            if (state.hasUnreplicablePendingWork()
+                    && !state.isUnreplicableErrorSent()
+                    && !state.hasSentClose()
+                    && engine.isReadOnlyMode()
+                    && !engine.getConfiguration().isReadOnlyInstance()) {
+                // In-place demote may have already happened while unreplicable work was
+                // awaiting other tables' durable progress. Arm or advance the role-change
+                // close instead of dropping data frames forever without closing.
+                roleChangeCloseWithUploadGrace(context, state, CairoException.READ_ONLY_ACCESS_MESSAGE);
+            }
             return;
         }
 
@@ -2794,6 +2804,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         long pos = buffer;
         boolean hasPolledDurableProgress = false;
         boolean hasProcessedFrame = false;
+        boolean wasAwaitingCloseEchoAtEntry = state.isAwaitingCloseEcho();
         closeEchoDiscardedFrames = 0;
 
         try {
@@ -2966,7 +2977,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             // must not repeat that scan without a meaningful frame event.
             flushPendingAck(context, state, hasProcessedFrame && !hasPolledDurableProgress);
             trySendUnreplicableDurableError(context, state);
-            if (state.isCloseDraining()) {
+            if (state.isCloseDraining() || (!wasAwaitingCloseEchoAtEntry && state.isAwaitingCloseEcho())) {
                 pos = bufferEnd;
             }
         } catch (ServerDisconnectException e) {
@@ -3386,17 +3397,31 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
     private void trySendUnreplicableDurableError(HttpConnectionContext context, QwpIngressProcessorState state)
             throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
         if (state.isUnreplicableErrorSent()
-                || !state.isDurableProgressSnapshotFullyUploaded()
                 || !state.isSendReady()
                 || state.hasSentClose()
                 || state.isRoleChangeCloseDeferred()) {
             return;
         }
         if (state.hasUnreplicablePendingWork()) {
+            if (engine.isReadOnlyMode() && !engine.getConfiguration().isReadOnlyInstance()) {
+                // In-place demote switches the durable-ack registry to a frozen snapshot (for
+                // example, excluding pending SET REPLICATION changes on disabled tables). Route
+                // through the role-change close — even when other tables on this connection still
+                // have lagging durable uploads — so upload grace is armed and we never wedge or
+                // emit a terminal SCHEMA_MISMATCH that would halt a store-and-forward sender.
+                roleChangeCloseWithUploadGrace(context, state, CairoException.READ_ONLY_ACCESS_MESSAGE);
+                return;
+            }
+            if (!state.isDurableProgressSnapshotFullyUploaded()) {
+                return;
+            }
             final long seq = state.getUnreplicableSequence();
             state.markSequenceUnresolved(seq);
             state.markUnreplicableErrorSent();
             sendErrorResponse(context, state, seq, STATUS_SCHEMA_MISMATCH, state.buildUnreplicableDurableErrorMessage());
+            return;
+        }
+        if (!state.isDurableProgressSnapshotFullyUploaded()) {
             return;
         }
         if (state.isPipelineBrokenByUnreplicableWork() && state.hasUnresolvedSequence() && !state.hasPendingDurableWork()) {

@@ -53,6 +53,7 @@ import io.questdb.network.PeerIsSlowToReadException;
 import io.questdb.network.PeerIsSlowToWriteException;
 import io.questdb.network.PlainSocket;
 import io.questdb.network.ServerDisconnectException;
+import io.questdb.std.Chars;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
@@ -430,6 +431,258 @@ public class QwpIngressDeferredCloseDurableAckTest extends AbstractCairoTest {
                             durableIdx >= 0 && closeIdx > durableIdx);
                 } finally {
                     buffers.close();
+                }
+            }
+        });
+    }
+
+    /**
+     * Idle keepalive PING after an in-place demote must trigger the role-change
+     * CLOSE rather than a terminal {@code STATUS_SCHEMA_MISMATCH} when the
+     * demoted node's frozen durable-ack snapshot reports previously-accepted
+     * pending work as unreplicable (for example, a table with a sequenced but
+     * unapplied {@code SET REPLICATION TO (default, ...)} whose apply was
+     * skipped during demote).
+     */
+    @Test
+    public void testIdlePingAfterInPlaceDemoteSendsRoleChangeCloseInsteadOfSchemaMismatch() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean readOnly = new AtomicBoolean(false);
+            final AtomicLong durableWatermark = new AtomicLong(-1L);
+            final AtomicLong replicatedCeiling = new AtomicLong(Long.MAX_VALUE);
+            final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
+
+            execute("create table tab_ping_demote (v long, ts timestamp) timestamp(ts) partition by day wal");
+
+            try (CairoEngine testEngine = newEngineWithCeilingRegistry(readOnly, durableWatermark, replicatedCeiling)) {
+                QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(testEngine, httpConfig);
+
+                byte[] frame0 = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_ping_demote", 10L, 1_000_000L));
+                byte[] ping = createMaskedFrame(WebSocketOpcode.PING, new byte[0]);
+                byte[] wire = concat(frame0, ping);
+
+                PhasedNetworkFacade nf = new PhasedNetworkFacade(wire) {
+                    @Override
+                    public int shutdown(long fd, int how) {
+                        return 0;
+                    }
+                };
+                NativeSocketBuffers buffers = new NativeSocketBuffers();
+                BlockingRecordingRawSocket rawSocket = buffers.socket;
+                try (TestableContext context = new TestableContext(httpConfig, nf, rawSocket, buffers.recvBuffer, RECV_BUFFER_SIZE)) {
+                    QwpIngressProcessorState state = setupState(httpConfig, context, testEngine);
+
+                    // Phase A: PRIMARY. Commit frame0; cumulative ACK drains cleanly.
+                    drive(processor, context, nf, frame0.length);
+                    Assert.assertTrue("test setup: cumulative ACK must have drained", state.isSendReady());
+                    Assert.assertTrue("test setup: durable work must be pending", state.hasPendingDurableWork());
+
+                    // Phase B: in-place demote swaps in a frozen snapshot whose ceiling is -1
+                    // (e.g., pending SET REPLICATION excluded from FrozenSnapshot). No data frame
+                    // arrives; the idle client sends only a keepalive PING.
+                    replicatedCeiling.set(-1L);
+                    readOnly.set(true);
+
+                    drive(processor, context, nf, ping.length);
+
+                    Assert.assertTrue("idle PING after in-place demote must send role-change CLOSE",
+                            state.hasSentClose());
+                    Assert.assertFalse("terminal STATUS_SCHEMA_MISMATCH must never fire after in-place demote",
+                            state.isUnreplicableErrorSent());
+                    Assert.assertTrue("CLOSE frame must be written on the wire",
+                            indexOfCloseFrame(rawSocket.sentFrames) >= 0);
+                    for (int i = 0, n = rawSocket.sentFrames.size(); i < n; i++) {
+                        final byte[] sent = rawSocket.sentFrames.getQuick(i);
+                        if (sent.length >= 3 && (sent[0] & 0x0F) == WebSocketOpcode.BINARY) {
+                            Assert.assertNotEquals(
+                                    "STATUS_SCHEMA_MISMATCH must not be emitted on keepalive PING after demote",
+                                    QwpConstants.STATUS_SCHEMA_MISMATCH,
+                                    sent[2]
+                            );
+                        }
+                    }
+                } finally {
+                    buffers.close();
+                }
+            }
+        });
+    }
+
+    /**
+     * Regression for multi-table B1-1: when one table on a connection becomes
+     * unreplicable ({@code ceiling == -1}) after an in-place demote while a
+     * second table still has lagging durable uploads ({@code frontier < pending}),
+     * both a keepalive PING and a subsequent data frame must arm the role-change
+     * close deferral (never wedging or emitting {@code STATUS_SCHEMA_MISMATCH}),
+     * flush the replicable table's {@code STATUS_DURABLE_ACK} once uploaded, and
+     * emit the clean role-change CLOSE.
+     */
+    @Test
+    public void testMultiTableUnreplicableAndLaggingAfterInPlaceDemoteArmsUploadGraceInsteadOfWedging() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean readOnly = new AtomicBoolean(false);
+            final AtomicLong rejCeiling = new AtomicLong(Long.MAX_VALUE);
+            final AtomicLong okWatermark = new AtomicLong(-1L);
+            final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
+
+            execute("create table tab_multi_rej (v long, ts timestamp) timestamp(ts) partition by day wal");
+            execute("create table tab_multi_ok (v long, ts timestamp) timestamp(ts) partition by day wal");
+            final String rejDir = engine.verifyTableName("tab_multi_rej").getDirName();
+
+            try (CairoEngine testEngine = new CairoEngine(new DefaultTestCairoConfiguration(root)) {
+                private final DurableAckRegistry testRegistry = new DurableAckRegistry() {
+                    @Override
+                    public long getLocalDurableSeqTxn(CharSequence tableDirName) {
+                        return -1L;
+                    }
+
+                    @Override
+                    public long getReplicatedDurableCeiling(CharSequence tableDirName) {
+                        return Chars.equals(rejDir, tableDirName) ? rejCeiling.get() : Long.MAX_VALUE;
+                    }
+
+                    @Override
+                    public long getReplicatedDurableSeqTxn(CharSequence tableDirName) {
+                        return Chars.equals(rejDir, tableDirName) ? -1L : okWatermark.get();
+                    }
+
+                    @Override
+                    public boolean isEnabled() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean isTierSetAvailable(int tiers) {
+                        return !DurabilityTier.hasLocal(tiers);
+                    }
+
+                    @Override
+                    public void onTableDropped(TableToken tableToken) {
+                    }
+                };
+
+                @Override
+                public @NotNull DurableAckRegistry getDurableAckRegistry() {
+                    return testRegistry;
+                }
+
+                @Override
+                public boolean isReadOnlyMode() {
+                    return readOnly.get();
+                }
+            }) {
+                // Variant 1: idle keepalive PING arrives first after demote, then a data frame,
+                // then tab_multi_ok finishes uploading.
+                {
+                    QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(testEngine, httpConfig);
+                    byte[] frameRej = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_multi_rej", 1L, 1_000_000L));
+                    byte[] frameOk = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_multi_ok", 2L, 2_000_000L));
+                    byte[] ping1 = createMaskedFrame(WebSocketOpcode.PING, new byte[0]);
+                    byte[] frameAfter = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_multi_ok", 3L, 3_000_000L));
+                    byte[] ping2 = createMaskedFrame(WebSocketOpcode.PING, new byte[0]);
+                    byte[] wire = concat(frameRej, frameOk, ping1, frameAfter, ping2);
+
+                    PhasedNetworkFacade nf = new PhasedNetworkFacade(wire) {
+                        @Override
+                        public int shutdown(long fd, int how) {
+                            return 0;
+                        }
+                    };
+                    NativeSocketBuffers buffers = new NativeSocketBuffers();
+                    BlockingRecordingRawSocket rawSocket = buffers.socket;
+                    try (TestableContext context = new TestableContext(httpConfig, nf, rawSocket, buffers.recvBuffer, RECV_BUFFER_SIZE)) {
+                        QwpIngressProcessorState state = setupState(httpConfig, context, testEngine);
+
+                        drive(processor, context, nf, frameRej.length);
+                        drive(processor, context, nf, frameOk.length);
+                        Assert.assertTrue(state.isSendReady());
+                        Assert.assertTrue(state.hasPendingDurableWork());
+
+                        // Demote: tab_multi_rej ceiling becomes -1 while tab_multi_ok still lags.
+                        rejCeiling.set(-1L);
+                        readOnly.set(true);
+
+                        drive(processor, context, nf, ping1.length);
+                        Assert.assertTrue("PING must arm role-change close deferral while tab_multi_ok lags",
+                                state.isRoleChangeCloseDeferred());
+                        Assert.assertFalse("CLOSE must wait for tab_multi_ok upload grace", state.hasSentClose());
+                        Assert.assertFalse("SCHEMA_MISMATCH must never fire after demote",
+                                state.isUnreplicableErrorSent());
+
+                        // Subsequent data frame while deferred must be refused without wedging.
+                        drive(processor, context, nf, frameAfter.length);
+                        Assert.assertTrue(state.isRoleChangeCloseDeferred());
+                        Assert.assertFalse(state.hasSentClose());
+
+                        // tab_multi_ok finishes uploading: next PING flushes STATUS_DURABLE_ACK and closes cleanly.
+                        okWatermark.set(Long.MAX_VALUE);
+                        drive(processor, context, nf, ping2.length);
+                        Assert.assertTrue("role-change CLOSE must be sent once tab_multi_ok uploads",
+                                state.hasSentClose());
+                        Assert.assertFalse("SCHEMA_MISMATCH must never fire", state.isUnreplicableErrorSent());
+                        int durableIdx = indexOfDurableAckFrame(rawSocket.sentFrames);
+                        int closeIdx = indexOfCloseFrame(rawSocket.sentFrames);
+                        Assert.assertTrue("STATUS_DURABLE_ACK must precede role-change CLOSE",
+                                durableIdx >= 0 && closeIdx > durableIdx);
+                    } finally {
+                        buffers.close();
+                    }
+                }
+
+                // Variant 2: tab_multi_rej already became unreplicable before demote while tab_multi_ok
+                // lagged; after demote, a BINARY frame arrives before any PING.
+                readOnly.set(false);
+                rejCeiling.set(Long.MAX_VALUE);
+                okWatermark.set(-1L);
+                {
+                    QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(testEngine, httpConfig);
+                    byte[] frameRej = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_multi_rej", 10L, 10_000_000L));
+                    byte[] frameOk = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_multi_ok", 20L, 20_000_000L));
+                    byte[] pingPreDemote = createMaskedFrame(WebSocketOpcode.PING, new byte[0]);
+                    byte[] framePostDemote = createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("tab_multi_ok", 30L, 30_000_000L));
+                    byte[] pingFinish = createMaskedFrame(WebSocketOpcode.PING, new byte[0]);
+                    byte[] wire = concat(frameRej, frameOk, pingPreDemote, framePostDemote, pingFinish);
+
+                    PhasedNetworkFacade nf = new PhasedNetworkFacade(wire) {
+                        @Override
+                        public int shutdown(long fd, int how) {
+                            return 0;
+                        }
+                    };
+                    NativeSocketBuffers buffers = new NativeSocketBuffers();
+                    BlockingRecordingRawSocket rawSocket = buffers.socket;
+                    try (TestableContext context = new TestableContext(httpConfig, nf, rawSocket, buffers.recvBuffer, RECV_BUFFER_SIZE)) {
+                        QwpIngressProcessorState state = setupState(httpConfig, context, testEngine);
+
+                        drive(processor, context, nf, frameRej.length);
+                        drive(processor, context, nf, frameOk.length);
+
+                        // Mark tab_multi_rej unreplicable while still primary and tab_multi_ok lags.
+                        rejCeiling.set(-1L);
+                        drive(processor, context, nf, pingPreDemote.length);
+                        Assert.assertTrue("test setup: unreplicable work must be observed before demote",
+                                state.hasUnreplicablePendingWork());
+                        Assert.assertFalse(state.isUnreplicableErrorSent());
+                        Assert.assertFalse(state.isRoleChangeCloseDeferred());
+
+                        // Now demote and immediately send a BINARY frame (no PING first).
+                        readOnly.set(true);
+                        drive(processor, context, nf, framePostDemote.length);
+                        Assert.assertTrue("BINARY frame after demote must arm role-change close deferral instead of wedging",
+                                state.isRoleChangeCloseDeferred());
+                        Assert.assertFalse(state.isUnreplicableErrorSent());
+
+                        okWatermark.set(Long.MAX_VALUE);
+                        drive(processor, context, nf, pingFinish.length);
+                        Assert.assertTrue(state.hasSentClose());
+                        Assert.assertFalse(state.isUnreplicableErrorSent());
+                        int durableIdx = indexOfDurableAckFrame(rawSocket.sentFrames);
+                        int closeIdx = indexOfCloseFrame(rawSocket.sentFrames);
+                        Assert.assertTrue("STATUS_DURABLE_ACK must precede role-change CLOSE",
+                                durableIdx >= 0 && closeIdx > durableIdx);
+                    } finally {
+                        buffers.close();
+                    }
                 }
             }
         });
