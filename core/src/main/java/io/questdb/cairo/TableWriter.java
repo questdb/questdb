@@ -5485,23 +5485,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                                 // nothing itself, but it commits through
                                 // bumpMetadataAndColumnStructureVersion rather
                                 // than commit00, so syncColumns never re-arms
-                                // the writer. The next data commit then
-                                // publishes on it before anything does:
-                                // commit00 runs updateIndexes() first and
-                                // syncColumns() second, and updateIndexes both
-                                // rolls back through rollbackConditionally and
-                                // flushes mid-stream once the add() loop crosses
-                                // the indexer spill budget. Left unset, either
-                                // publish takes publishToChain's
-                                // pendingTxnAtSeal<0 fallback and lands tagged 0
-                                // -- visible to every pinned reader and
-                                // undroppable by the writer-open recovery walk.
+                                // the writer. Data commits arm it again, see
+                                // armIndexersForUpcomingTxn.
                                 // getTxn()+1, matching addIndex and
                                 // openNewColumnFiles: this is a
                                 // commit-in-progress path, and
                                 // bumpMetadataAndColumnStructureVersion below is
-                                // about to assign that txn. Pinned by
-                                // PostingIndexCriticalIssuesTest#testAlterRenameColumnRebindCarriesArmedTxnAtSeal.
+                                // about to assign that txn.
                                 indexer.getWriter().setNextTxnAtSeal(txWriter.getTxn() + 1L);
                             }
                         } finally {
@@ -7458,6 +7448,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // openPartition. Restore it here so spill-flushed generations carry
             // their covered data; otherwise a covered read over-reads the .pc.
             configureCoveringForLastPartitionFastLag();
+            armIndexersForUpcomingTxn();
             updateIndexesParallel(initialTransientRowCount, newTransientRowCount);
             try {
                 publishPostingIndexesForLastPartitionFastLag();
@@ -7487,6 +7478,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // Otherwise, lag will be copied out and ok to truncate to the transient row count.
         long partitionTruncateRowCount = txWriter.getTransientRowCount();
         setAppendPosition(partitionTruncateRowCount, false);
+    }
+
+    // Tags what the indexers publish from here on with the txn the open commit will get. Indexing itself can publish and
+    // seal, when it spills. A seal tagged with the committed txn lets the purge job delete the files it replaced while
+    // readers of that txn still use them.
+    private void armIndexersForUpcomingTxn() {
+        final long upcomingTxn = txWriter.getTxn() + 1L;
+        for (int i = 0, n = denseIndexers.size(); i < n; i++) {
+            denseIndexers.getQuick(i).getWriter().setNextTxnAtSeal(upcomingTxn);
+        }
     }
 
     private boolean assertColumnPositionIncludeWalLag() {
@@ -16197,17 +16198,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 // rows on this partition -- but addColumn commits through
                 // clearTodoAndCommitMetaStructureVersion, NOT through commit00,
                 // so syncColumns never runs and the writer would leave the ALTER
-                // still unset. The next data commit publishes on it before
-                // anything arms it: commit00 runs updateIndexes() first and
-                // syncColumns() second, and updateIndexes' add() loop flushes
-                // mid-stream once it crosses the indexer spill budget
-                // (compactIfOverBudget -> flushAllPending -> publishToChain).
-                // The column's chain is still empty then, so that flush takes
-                // the newEntry branch at gen index 0 -- no predecessor slot to
-                // clamp against -- and publishToChain's pendingTxnAtSeal<0
-                // fallback would tag it 0: visible to every pinned reader and
-                // undroppable by the writer-open recovery walk. Pinned by
-                // PostingIndexCriticalIssuesTest#testAddColumnIndexMidCommitSpillFlushCarriesArmedTxnAtSeal.
+                // still unset. Data commits arm it again, see
+                // armIndexersForUpcomingTxn.
                 indexer.getWriter().setNextTxnAtSeal(txWriter.getTxn() + 1L);
             }
 
@@ -19421,12 +19413,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                                 metadata.getTimestampIndex());
                         indexer.setCoveredColumnNameTxns(o3SealNameTxns);
                         indexer.setCoveredColumnAddrSizes(o3SealMappedSizes, o3SealAuxMappedSizes);
-                        // WAL fast-lag uses getTxn() (NOT getTxn()+1L like the
-                        // O3 seal paths). See publishToChain javadoc: the
-                        // partition stays attached and openPartition's
-                        // rollbackConditionally evicts orphans on reopen,
-                        // so the chain walk is not the recovery path here.
-                        indexer.getWriter().setNextTxnAtSeal(txWriter.getTxn());
                         indexer.getWriter().commit();
                         if (PostingIndexWriter.COVERING_COUNTERS_ENABLED) {
                             PostingIndexWriter.COVERING_FASTLAG_COMMIT_COUNT.incrementAndGet();
@@ -19438,8 +19424,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         // drops an unpublished outbox, leaking the staged .pv/.pc.
                         // Idempotent no-op on an empty outbox. Nested so the
                         // covering-column unmap still runs if the publish throws.
+                        // Deferred: the rest of this commit can reopen the indexer,
+                        // which drops its outbox.
                         try {
-                            indexer.publishPendingPurges(messageBus, tableToken, partitionBy, timestampType, txWriter.getTxn());
+                            deferPendingPostingSealPurges(indexer, txWriter.getTxn());
                         } finally {
                             unmapCoveringColumns(coverCount);
                             // Same pattern as sealPostingIndexesForO3Partitions: drop
@@ -19454,16 +19442,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     }
                     continue;
                 }
-                // Non-covering branch of the WAL fast-lag path. See the
-                // covering branch above for why getTxn() (not getTxn()+1L).
-                indexer.getWriter().setNextTxnAtSeal(txWriter.getTxn());
                 try {
                     indexer.getWriter().commit();
                 } finally {
                     // Publish staged seal-purge entries even when commit()'s
                     // MAX_GEN_COUNT auto-seal threw post-switch; see the covering
                     // branch. Idempotent no-op on an empty outbox.
-                    indexer.publishPendingPurges(messageBus, tableToken, partitionBy, timestampType, txWriter.getTxn());
+                    deferPendingPostingSealPurges(indexer, txWriter.getTxn());
                 }
             }
         } finally {
@@ -21581,21 +21566,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 // close(), which resets pendingTxnAtSeal to -1. This method
                 // publishes nothing itself, but the squash caller runs from
                 // housekeep(), i.e. after the current commit's syncColumns, so
-                // nothing re-arms the writer before the NEXT commit -- and
-                // commit00 runs updateIndexes() first and syncColumns() second.
-                // updateIndexes publishes on that writer both through
-                // rollbackConditionally and through the add() loop's mid-stream
-                // spill flush; left unset, either lands on publishToChain's
-                // pendingTxnAtSeal<0 fallback and tags the entry 0 -- visible to
-                // every pinned reader and undroppable by the writer-open
-                // recovery walk. getTxn()+1 for the same reason
+                // nothing re-arms the writer before the NEXT commit, see
+                // armIndexersForUpcomingTxn. getTxn()+1 for the same reason
                 // sealPostingIndexForPartition uses it: both callers of this
                 // method are mid-operation and commit right after
                 // (finishO3Commit's txWriter.commit, the squash's
                 // commitTxWriterAndPublishPendingPostingSealPurges), so that is
                 // the txn the entry belongs to and the value that lets recovery
-                // drop it if the commit never lands. Pinned by
-                // PostingIndexCriticalIssuesTest#testSquashRestoreIndexersCarriesArmedTxnAtSeal.
+                // drop it if the commit never lands.
                 indexer.getWriter().setNextTxnAtSeal(txWriter.getTxn() + 1L);
             }
         } finally {
@@ -24652,6 +24630,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (hi == lo) {
             return;
         }
+        armIndexersForUpcomingTxn();
         if (indexCount > 1 && parallelIndexerEnabled && hi - lo > configuration.getParallelIndexThreshold()) {
             updateIndexesParallel(lo, hi);
         } else {

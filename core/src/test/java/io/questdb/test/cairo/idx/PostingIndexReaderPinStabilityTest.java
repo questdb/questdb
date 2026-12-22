@@ -33,6 +33,7 @@ import io.questdb.cairo.idx.PostingIndexFwdReader;
 import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.RowCursor;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
@@ -55,7 +56,7 @@ public class PostingIndexReaderPinStabilityTest extends AbstractCairoTest {
         ff = new TestFilesFacadeImpl() {
             @Override
             public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
-                if (memoryTag == io.questdb.std.MemoryTag.MMAP_INDEX_READER) {
+                if (memoryTag == MemoryTag.MMAP_INDEX_READER) {
                     remaps.incrementAndGet();
                 }
                 return super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
@@ -124,6 +125,13 @@ public class PostingIndexReaderPinStabilityTest extends AbstractCairoTest {
         writer.commit();
     }
 
+    private static LongList drain(RowCursor cursor, LongList rows) {
+        while (cursor.hasNext()) {
+            rows.add(cursor.next());
+        }
+        return rows;
+    }
+
     private static LongList expected(int key, boolean isForward) {
         final LongList rows = new LongList();
         for (int i = 0, n = GENS * ROWS_PER_GEN; i < n; i++) {
@@ -183,12 +191,5 @@ public class PostingIndexReaderPinStabilityTest extends AbstractCairoTest {
                 }
             }
         });
-    }
-
-    private static LongList drain(RowCursor cursor, LongList rows) {
-        while (cursor.hasNext()) {
-            rows.add(cursor.next());
-        }
-        return rows;
     }
 }

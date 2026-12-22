@@ -183,14 +183,12 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                     """);
             execute("ALTER TABLE t_add_col_spill_txn ADD COLUMN sym SYMBOL INDEX TYPE POSTING");
             final TableToken token = engine.verifyTableName("t_add_col_spill_txn");
-            // The txn the ADD COLUMN committed at. openNewColumnFiles arms
-            // getTxn() + 1 before clearTodoAndCommitMetaStructureVersion assigns
-            // that txn, so this is the exact value the mid-commit flush below has
-            // to carry. Pinning the value rather than merely "non-zero" is what
-            // discriminates getTxn() + 1 from a plain getTxn(): the latter tags
-            // the entry one txn low, which reads as already committed, so the
-            // writer-open recovery walk can no longer drop it when the commit it
-            // belongs to never lands.
+            // The txn the ADD COLUMN committed at. The insert below commits at the
+            // next one, the exact value its mid-commit flush has to carry. The
+            // value openNewColumnFiles armed is one txn low: it reads as already
+            // committed, so the writer-open recovery walk could not drop the entry
+            // when the commit it belongs to never lands, and the purge would
+            // delete the files the entry replaced under the readers of that txn.
             final long addColumnTxn;
             try (TableReader reader = engine.getReader(token)) {
                 addColumnTxn = reader.getTxFile().getTxn();
@@ -234,13 +232,13 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             tags.getQuick(i)
                     );
                 }
-                Assert.assertTrue(
-                        "no chain entry carries the txn openNewColumnFiles armed, so the arm is not the"
-                                + " one this publish consumed: expected txWriter.getTxn() + 1, i.e. the txn"
-                                + " the ADD COLUMN commits at"
-                                + " [tags=" + tags + ", addColumnTxn=" + addColumnTxn + ']',
-                        tags.indexOf(addColumnTxn) >= 0
-                );
+                for (int i = 0, n = tags.size(); i < n; i++) {
+                    Assert.assertEquals(
+                            "a chain entry does not carry the txn of the commit that published it [tags=" + tags + ']',
+                            addColumnTxn + 1,
+                            tags.getQuick(i)
+                    );
+                }
             }
 
             // The index must still answer predicates over every indexed row.
@@ -315,10 +313,9 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             execute("ALTER TABLE t_rename_col_txn ADD COLUMN sym SYMBOL INDEX TYPE POSTING");
             execute("ALTER TABLE t_rename_col_txn RENAME COLUMN sym TO sym2");
             final TableToken token = engine.verifyTableName("t_rename_col_txn");
-            // The txn the RENAME committed at. The indexer rebind arms
-            // getTxn() + 1 before bumpMetadataAndColumnStructureVersion assigns
-            // that txn, so this is the exact value the mid-commit flush below has
-            // to carry. See testAddColumnIndexMidCommitSpillFlushCarriesArmedTxnAtSeal
+            // The txn the RENAME committed at. The insert below commits at the
+            // next one, the exact value its mid-commit flush has to carry. See
+            // testAddColumnIndexMidCommitSpillFlushCarriesArmedTxnAtSeal
             // for why the value, and not just "non-zero", is the thing to pin.
             final long renameTxn;
             try (TableReader reader = engine.getReader(token)) {
@@ -359,13 +356,13 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             tags.getQuick(i)
                     );
                 }
-                Assert.assertTrue(
-                        "no chain entry carries the txn renameColumn's indexer rebind armed, so the arm is"
-                                + " not the one this publish consumed: expected txWriter.getTxn() + 1, i.e."
-                                + " the txn the RENAME commits at"
-                                + " [tags=" + tags + ", renameTxn=" + renameTxn + ']',
-                        tags.indexOf(renameTxn) >= 0
-                );
+                for (int i = 0, n = tags.size(); i < n; i++) {
+                    Assert.assertEquals(
+                            "a chain entry does not carry the txn of the commit that published it [tags=" + tags + ']',
+                            renameTxn + 1,
+                            tags.getQuick(i)
+                    );
+                }
             }
 
             assertQuery("SELECT count() FROM t_rename_col_txn WHERE sym2 = 'A'")
@@ -12276,11 +12273,9 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             final long squashTxn;
             try (TableWriter w = TestUtils.getWriter(engine, token)) {
                 w.squashPartitions();
-                // The txn the squash committed at.
-                // restorePostingIndexersToLastPartition arms getTxn() + 1 before
-                // commitTxWriterAndPublishPendingPostingSealPurges assigns that
-                // txn, so this is the exact value the next commit's mid-stream
-                // spill flush has to carry. See
+                // The txn the squash committed at. The rows below commit at the
+                // next one, the exact value that commit's mid-stream spill flush
+                // has to carry. See
                 // testAddColumnIndexMidCommitSpillFlushCarriesArmedTxnAtSeal for
                 // why the value, and not just "non-zero", is the thing to pin.
                 squashTxn = w.getTxn();
@@ -12324,13 +12319,13 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             tags.getQuick(i)
                     );
                 }
-                Assert.assertTrue(
-                        "no chain entry carries the txn restorePostingIndexersToLastPartition armed, so the"
-                                + " arm is not the one this publish consumed: expected txWriter.getTxn() + 1,"
-                                + " i.e. the txn the squash commits at"
-                                + " [tags=" + tags + ", squashTxn=" + squashTxn + ']',
-                        tags.indexOf(squashTxn) >= 0
-                );
+                for (int i = 0, n = tags.size(); i < n; i++) {
+                    Assert.assertEquals(
+                            "a chain entry does not carry the txn of the commit that published it [tags=" + tags + ']',
+                            squashTxn + 1,
+                            tags.getQuick(i)
+                    );
+                }
             }
 
             assertQuery("SELECT count() FROM t_squash_restore_txn WHERE sym = 'A'")

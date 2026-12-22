@@ -691,7 +691,8 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         }
         final boolean pinChanged = lastPickedPinnedTxn != pinnedTableTxn;
         if (!pinChanged && pinnedTableTxn != Long.MAX_VALUE) {
-            // Complete already: the writer publishes before it commits. A remap would break the open cursors.
+            // Complete already: the writer publishes before it commits, and the purge keeps the files for as long as a
+            // reader holds this txn. A remap would break the open cursors.
             return;
         }
         // Cheap pre-check: peek at the header's seqlock. If the writer
@@ -2190,8 +2191,6 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
                     valueFileTxn
             );
             if (!ff.exists(pcFile)) {
-                // The purge can delete files replaced by a seal at this same pin: pick again on the next use.
-                lastPickedPinnedTxn = Long.MIN_VALUE;
                 // The writer published bytes for this slot, so the file must exist: a miss would read as NULLs.
                 // No ENOENT errno: callers treat that as a transient or dropped-file condition, and this is neither.
                 throw CairoException.critical(0)
