@@ -26,6 +26,7 @@ package io.questdb.test.cairo.wal;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
@@ -37,6 +38,7 @@ import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -96,8 +98,11 @@ public class DeltaTableSequencerTest extends AbstractCairoTest {
                 mem.putInt(0, WAL_SEQUENCER_FORMAT_VERSION_V2 + 1);
                 mem.close(false);
                 path.trimTo(seqPathLen);
-                Assert.assertThrows(UnsupportedOperationException.class, () -> TableTransactionLog.readMaxStructureVersion(configuration.getFilesFacade(), path));
-                Assert.assertThrows(UnsupportedOperationException.class, () -> engine.getTableSequencerAPI().lastTxn(token));
+                final String expected = "unsupported transaction log version [version=" + (WAL_SEQUENCER_FORMAT_VERSION_V2 + 1);
+                TestUtils.assertContains(Assert.assertThrows(CairoException.class,
+                        () -> TableTransactionLog.readMaxStructureVersion(configuration.getFilesFacade(), path)).getFlyweightMessage(), expected);
+                TestUtils.assertContains(Assert.assertThrows(CairoException.class,
+                        () -> engine.getTableSequencerAPI().lastTxn(token)).getFlyweightMessage(), expected);
             }
         });
     }
