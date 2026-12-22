@@ -2215,14 +2215,15 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
 
     @Test
     public void testOnDurableAckSentPrunesCaughtUpTables() throws Exception {
-        // The per-connection pending maps pendingDurableSeqTxns and
-        // lastDurableSeqTxns must not grow one entry per unique table name for
-        // the connection's lifetime. When the durable watermark catches up to
-        // the committed seqTxn for a table, onDurableAckSent prunes both, and a
-        // later commit to the same name re-populates them via
-        // recordCommittedTable. tableIncarnations keeps one small entry per
-        // name, as the client keeps one watermark per name: it places a
-        // re-created table's seqTxns above that watermark.
+        // The per-connection pending map pendingDurableSeqTxns must not grow
+        // one entry per unique table name for the connection's lifetime. When
+        // the durable watermark catches up to the committed seqTxn for a table,
+        // onDurableAckSent prunes its pending entry, and a later commit to the
+        // same name re-populates it via recordCommittedTable. tableIncarnations
+        // keeps one small entry per name, as the client keeps one watermark per
+        // name: it places a re-created table's seqTxns above that watermark and
+        // retains the last-reported durable watermarks so a later deferred
+        // commit does not re-emit the already-acknowledged frontier.
         assertMemoryLeak(() -> {
             LineHttpProcessorConfiguration lineConfig =
                     new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
@@ -2234,8 +2235,8 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
 
                 // Commit 500 distinct rotating tables. Each one catches up
                 // immediately (durable watermark == committed seqTxn) so
-                // onDurableAckSent should prune each one and leave the maps
-                // empty. Without the fix, all 500 entries would accumulate.
+                // onDurableAckSent should prune each one and leave the pending
+                // map empty. Without pruning, all 500 entries would accumulate.
                 FakeDurableAckRegistry registry = new FakeDurableAckRegistry();
                 for (int i = 0; i < 500; i++) {
                     String tableName = "t" + i;
@@ -2259,24 +2260,168 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                         500, fieldSize(state, "tableIncarnations")
                 );
                 Assert.assertEquals(0, fieldSize(state, "retiredIncarnations"));
-                Assert.assertEquals(
-                        "lastDurableSeqTxns must be pruned alongside pending entries",
-                        0, fieldSize(state, "lastDurableSeqTxns")
-                );
 
-                // Sanity: a fresh commit to a previously-pruned table name
-                // still produces a durable ack for positive progress.
+                // A fresh commit to a previously-pruned table while the durable
+                // frontier has not moved past the already-acknowledged seqTxn 10
+                // must not re-emit 10.
                 fake.queueCommit(new String[]{"t0"}, new String[]{"t0~1"}, new long[]{999L});
                 state.setHighestProcessedSequence(500);
                 state.commit();
-                registry.set("t0~1", 999L);
                 io.questdb.std.CharSequenceLongHashMap progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(0, progress.size());
+                Assert.assertFalse(state.isDurableProgressSnapshotFullyUploaded());
+
+                // Once the frontier advances past 10, the new progress is reported.
+                registry.set("t0~1", 999L);
+                progress = state.collectDurableProgress(registry);
                 Assert.assertEquals(1, progress.size());
                 Assert.assertEquals(999L, progress.get("t0"));
 
                 state.onDisconnected();
                 Assert.assertEquals(0, fieldSize(state, "tableIncarnations"));
                 Assert.assertEquals(0, fieldSize(state, "pendingDurableSeqTxns"));
+            } finally {
+                state.onDisconnected();
+                state.close();
+            }
+        });
+    }
+
+    @Test
+    public void testOnDurableAckSentRetainsWatermarksAcrossCatchUpAndRecreate() throws Exception {
+        // Regression for #71: catching up and pruning pendingDurableSeqTxns must
+        // not reset the per-table last-reported durable watermarks. Otherwise:
+        // 1. A subsequent deferred commit (M + 1) before the frontier advances
+        //    re-emits the already-acknowledged frontier M on both primary and
+        //    additive LOCAL streams (including at the seqTxn == 0 boundary).
+        // 2. Dropping and recreating the table while another writer has flushed
+        //    a lower seqTxn on the new directory would emit a backward watermark.
+        // 3. Disconnecting and reusing the pooled QwpIngressProcessorState on a
+        //    new connection must reset the pooled TableIncarnation watermarks.
+        assertMemoryLeak(() -> {
+            LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, lineConfig);
+            try {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                state.setDurableAckEnabled(true);
+                state.setDurableAckTiers(DurabilityTier.LOCAL | DurabilityTier.REPLICATED);
+                FakeConsumerTudCache fake = installFakeTudCache(state, engine, lineConfig);
+                TwoTierDurableAckRegistry registry = new TwoTierDurableAckRegistry();
+
+                // 1. Dual-tier catch-up at seqTxn 0 (boundary against -1 sentinel).
+                fake.queueCommit(new String[]{"t"}, new String[]{"t~1"}, new long[]{0L});
+                state.setHighestProcessedSequence(0);
+                state.commit();
+                registry.setLocal("t~1", 0L);
+                registry.setReplicated("t~1", 0L);
+
+                CharSequenceLongHashMap progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(1, progress.size());
+                Assert.assertEquals(0L, progress.get("t"));
+                Assert.assertEquals(1, state.getLocalDurableProgressSnapshot().size());
+                Assert.assertEquals(0L, state.getLocalDurableProgressSnapshot().get("t"));
+                Assert.assertTrue(state.isDurableProgressSnapshotFullyUploaded());
+
+                state.setSendingLocalDurableAck(true);
+                state.onDurableAckSent();
+                state.setSendingLocalDurableAck(false);
+                state.onDurableAckSent();
+                Assert.assertFalse(state.hasPendingDurableWork());
+
+                // 2. Next deferred commit (seqTxn 1) lands before either frontier
+                // advances past 0: neither stream may re-emit 0.
+                fake.queueCommit(new String[]{"t"}, new String[]{"t~1"}, new long[]{1L});
+                state.setHighestProcessedSequence(1);
+                state.commit();
+                progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(0, progress.size());
+                Assert.assertEquals(0, state.getLocalDurableProgressSnapshot().size());
+                Assert.assertFalse(state.isDurableProgressSnapshotFullyUploaded());
+
+                // Local advances to 1 while replicated stays at 0: only LOCAL emits 1.
+                registry.setLocal("t~1", 1L);
+                progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(0, progress.size());
+                Assert.assertEquals(1, state.getLocalDurableProgressSnapshot().size());
+                Assert.assertEquals(1L, state.getLocalDurableProgressSnapshot().get("t"));
+                state.setSendingLocalDurableAck(true);
+                state.onDurableAckSent();
+
+                // Replicated advances to 1: primary emits 1, LOCAL does not re-emit 1.
+                registry.setReplicated("t~1", 1L);
+                progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(1, progress.size());
+                Assert.assertEquals(1L, progress.get("t"));
+                Assert.assertEquals(0, state.getLocalDurableProgressSnapshot().size());
+                Assert.assertTrue(state.isDurableProgressSnapshotFullyUploaded());
+                state.setSendingLocalDurableAck(false);
+                state.onDurableAckSent();
+                Assert.assertFalse(state.hasPendingDurableWork());
+
+                // 3. Catch up at seqTxn 10, then drop+recreate into t~2 where another
+                // writer already flushed seqTxn 2 (wire 2 + offset 6 = 8 <= 10).
+                // Neither stream may emit the backward watermark 8.
+                fake.queueCommit(new String[]{"t"}, new String[]{"t~1"}, new long[]{10L});
+                state.setHighestProcessedSequence(2);
+                state.commit();
+                registry.setLocal("t~1", 10L);
+                registry.setReplicated("t~1", 10L);
+                progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(10L, progress.get("t"));
+                Assert.assertEquals(10L, state.getLocalDurableProgressSnapshot().get("t"));
+                state.setSendingLocalDurableAck(true);
+                state.onDurableAckSent();
+                state.setSendingLocalDurableAck(false);
+                state.onDurableAckSent();
+                Assert.assertFalse(state.hasPendingDurableWork());
+
+                fake.queueCommit(new String[]{"t"}, new String[]{"t~2"}, new long[]{5L});
+                state.setHighestProcessedSequence(3);
+                state.commit();
+                Assert.assertEquals(11L, state.getPendingAckSeqTxns().get("t"));
+                registry.setLocal("t~2", 2L);
+                registry.setReplicated("t~2", 2L);
+                progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(0, progress.size());
+                Assert.assertEquals(0, state.getLocalDurableProgressSnapshot().size());
+                Assert.assertFalse(state.isDurableProgressSnapshotFullyUploaded());
+
+                // Advancing t~2 to 5 reaches wire 11 (> 10) on both streams.
+                registry.setLocal("t~2", 5L);
+                registry.setReplicated("t~2", 5L);
+                progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(1, progress.size());
+                Assert.assertEquals(11L, progress.get("t"));
+                Assert.assertEquals(1, state.getLocalDurableProgressSnapshot().size());
+                Assert.assertEquals(11L, state.getLocalDurableProgressSnapshot().get("t"));
+                state.setSendingLocalDurableAck(true);
+                state.onDurableAckSent();
+                state.setSendingLocalDurableAck(false);
+                state.onDurableAckSent();
+                Assert.assertFalse(state.hasPendingDurableWork());
+
+                // 4. Re-sending on an already-pruned snapshot is a safe no-op.
+                state.onDurableAckSent();
+                Assert.assertFalse(state.hasPendingDurableWork());
+
+                // 5. Disconnect and reuse pooled QwpIngressProcessorState + pooled
+                // TableIncarnation on a new connection: lower seqTxn 0 must be reported.
+                state.onDisconnected();
+
+                state.of(2, AllowAllSecurityContext.INSTANCE);
+                state.setDurableAckEnabled(true);
+                state.setDurableAckTiers(DurabilityTier.LOCAL | DurabilityTier.REPLICATED);
+                fake.queueCommit(new String[]{"t"}, new String[]{"t~2"}, new long[]{0L});
+                state.setHighestProcessedSequence(0);
+                state.commit();
+                registry.setLocal("t~2", 0L);
+                registry.setReplicated("t~2", 0L);
+                progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(1, progress.size());
+                Assert.assertEquals(0L, progress.get("t"));
+                Assert.assertEquals(1, state.getLocalDurableProgressSnapshot().size());
+                Assert.assertEquals(0L, state.getLocalDurableProgressSnapshot().get("t"));
             } finally {
                 state.onDisconnected();
                 state.close();
@@ -2309,7 +2454,6 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 }
 
                 Assert.assertEquals(0, fieldSize(state, "tableIncarnations"));
-                Assert.assertEquals(0, fieldSize(state, "lastDurableSeqTxns"));
                 Assert.assertEquals(0, fieldSize(state, "pendingDurableSeqTxns"));
             } finally {
                 state.onDisconnected();
@@ -2360,9 +2504,11 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 state.commit();
 
                 Assert.assertEquals(11L, state.getPendingAckSeqTxns().get("orders"));
+                // Wire 4 + offset 6 = 10 does not advance past the already-acknowledged 10.
                 registry.set("orders~2", 4L);
                 progress = state.collectDurableProgress(registry);
-                Assert.assertEquals(10L, progress.get("orders"));
+                Assert.assertEquals(0, progress.size());
+                Assert.assertFalse(state.isDurableProgressSnapshotFullyUploaded());
 
                 // 4. Upload completes for new incarnation
                 registry.set("orders~2", 5L);
@@ -2372,6 +2518,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                         1, progress.size()
                 );
                 Assert.assertEquals(11L, progress.get("orders"));
+                Assert.assertTrue(state.isDurableProgressSnapshotFullyUploaded());
             } finally {
                 state.onDisconnected();
                 state.close();
@@ -6688,8 +6835,8 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
     @Test
     public void testOnResumeDurableAckCompleteSimplePath() throws Exception {
         // Simple path: durable-ack blocked → resume complete (no error).
-        // Verifies that lastDurableSeqTxns is updated so the next
-        // collectDurableProgress only reports further advances.
+        // Verifies that each table's last-reported durable watermark is updated
+        // so the next collectDurableProgress only reports further advances.
         assertMemoryLeak(() -> {
             LineHttpProcessorConfiguration lineConfig =
                     new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);

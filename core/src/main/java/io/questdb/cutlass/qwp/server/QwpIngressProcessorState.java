@@ -160,12 +160,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     private final StringSink error = new StringSink();
     // Released TableIncarnation objects, reused so steady-state durable-ack tracking allocates nothing.
     private final ObjList<TableIncarnation> incarnationPool = new ObjList<>();
-    private final CharSequenceLongHashMap lastDurableSeqTxns = new CharSequenceLongHashMap();
-    // Watermark of the additive LOCAL stream (LOCAL|REPLICATED grants only):
-    // highest local-fsync seqTxn already reported per table via
-    // STATUS_LOCAL_DURABLE_ACK. Never consulted for coverage and never pruned
-    // by the local stream itself -- see onDurableAckSent.
-    private final CharSequenceLongHashMap lastLocalDurableSeqTxns = new CharSequenceLongHashMap();
     // Snapshot of the additive LOCAL stream's progress, sibling of
     // durableProgressSnapshot; populated by collectDurableProgress when both
     // tiers are granted.
@@ -189,9 +183,10 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     // scratch for the table name decoded from a DESCRIBE control message
     private final StringSink schemaControlTableName = new StringSink();
     private final ConnectionSymbolCache symbolCache = new ConnectionSymbolCache();
-    // Per table name, the directory this connection last committed to and how that incarnation's
-    // seqTxns map onto the wire. Kept for the connection's lifetime -- the client keeps its per-name
-    // watermarks just as long -- and populated only when durable ack is enabled.
+    // Per table name, the directory this connection last committed to, how that incarnation's
+    // seqTxns map onto the wire, and the highest wire seqTxns already reported by the primary
+    // and additive LOCAL durable-ack streams. Kept for the connection's lifetime -- the client
+    // keeps its per-name watermarks just as long -- and populated only when durable ack is enabled.
     private final CharSequenceObjHashMap<TableIncarnation> tableIncarnations = new CharSequenceObjHashMap<>();
     private long bufferAddress;
     private int bufferPosition;
@@ -583,12 +578,12 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             if (coveredSeqTxn < pendingSeqTxn) {
                 isDurableProgressSnapshotFullyUploaded = false;
             }
-            if (coveredSeqTxn > lastDurableSeqTxns.get(tableName)) {
+            if (coveredSeqTxn > incarnation.lastDurableSeqTxn) {
                 durableProgressSnapshot.put(tableName, coveredSeqTxn);
             }
             if (hasAdditiveLocalStream) {
                 final long localSeqTxn = resolveCoveredSeqTxn(registry, false, tableName, incarnation, pendingSeqTxn);
-                if (localSeqTxn > lastLocalDurableSeqTxns.get(tableName)) {
+                if (localSeqTxn > incarnation.lastLocalDurableSeqTxn) {
                     localDurableProgressSnapshot.put(tableName, localSeqTxn);
                 }
             }
@@ -1612,7 +1607,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     /**
      * Records that a durable-ack send was blocked by a full OS buffer.
      * Transitions from READY to RESUME_DURABLE_ACK. The durableProgressSnapshot
-     * is retained so onDurableAckSent() can update lastDurableSeqTxns on resume.
+     * is retained so onDurableAckSent() can update each table's last-reported
+     * durable watermark on resume.
      */
     public void onDurableAckBlocked() {
         sendState = SEND_STATE_RESUME_DURABLE_ACK;
@@ -1628,8 +1624,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     /**
-     * Records a successful durable-ack send. Updates lastDurableSeqTxns
-     * from the current durableProgressSnapshot so that the next
+     * Records a successful durable-ack send. Updates each reported table's
+     * last-reported durable watermark from the current snapshot so that the next
      * collectDurableProgress() only reports further advances. Removes
      * tables from the pending set when the durable watermark has caught
      * up to or exceeded the committed seqTxn.
@@ -1642,7 +1638,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             ObjList<CharSequence> localKeys = localDurableProgressSnapshot.keys();
             for (int i = 0, n = localKeys.size(); i < n; i++) {
                 CharSequence tableName = localKeys.getQuick(i);
-                lastLocalDurableSeqTxns.put(tableName, localDurableProgressSnapshot.get(tableName));
+                TableIncarnation incarnation = tableIncarnations.get(tableName);
+                assert incarnation != null;
+                incarnation.lastLocalDurableSeqTxn = localDurableProgressSnapshot.get(tableName);
             }
             isSendingLocalDurableAck = false;
             return;
@@ -1654,30 +1652,19 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             if (retiredIncarnations.size() > 0) {
                 releaseReportedIncarnations(tableName, durableSeqTxn);
             }
-            if (durableSeqTxn >= pendingDurableSeqTxns.get(tableName)) {
-                // Watermark caught up: prune the per-table pending
-                // tracking so these maps don't grow one entry per unique
-                // table name for the connection's lifetime. A later commit
-                // to the same table re-populates via recordCommittedTable.
-                // tableIncarnations keeps its entry: it anchors the name's
-                // wire seqTxns for as long as the client keeps its watermark.
-                int seqIdx = pendingDurableSeqTxns.keyIndex(tableName);
-                if (seqIdx < 0) {
-                    pendingDurableSeqTxns.removeAt(seqIdx);
-                }
-                int ldsIdx = lastDurableSeqTxns.keyIndex(tableName);
-                if (ldsIdx < 0) {
-                    lastDurableSeqTxns.removeAt(ldsIdx);
-                }
-                int llsIdx = lastLocalDurableSeqTxns.keyIndex(tableName);
-                if (llsIdx < 0) {
-                    lastLocalDurableSeqTxns.removeAt(llsIdx);
-                }
-            } else {
-                // Pending still ahead of durable watermark — remember
-                // what we reported so the next collectDurableProgress
-                // only reports further advances.
-                lastDurableSeqTxns.put(tableName, durableSeqTxn);
+            TableIncarnation incarnation = tableIncarnations.get(tableName);
+            assert incarnation != null;
+            incarnation.lastDurableSeqTxn = durableSeqTxn;
+            int seqIdx = pendingDurableSeqTxns.keyIndex(tableName);
+            if (seqIdx < 0 && durableSeqTxn >= pendingDurableSeqTxns.valueAt(seqIdx)) {
+                // Watermark caught up: prune the pending entry so
+                // collectDurableProgress only visits tables with outstanding
+                // durable work. tableIncarnations keeps its entry (including
+                // lastDurableSeqTxn / lastLocalDurableSeqTxn) for the
+                // connection's lifetime, matching the client's per-name
+                // watermarks, so a later deferred commit does not re-emit the
+                // already-acknowledged frontier.
+                pendingDurableSeqTxns.removeAt(seqIdx);
             }
         }
         if ((hasUnresolvedSequence() || isRoleChangeCloseDeferred())
@@ -1739,8 +1726,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         deferredSchemaFeedback.clear();
         pendingDurableSeqTxns.clear();
         resumeAckSeqTxns.clear();
-        lastDurableSeqTxns.clear();
-        lastLocalDurableSeqTxns.clear();
         durableProgressSnapshot.clear();
         localDurableProgressSnapshot.clear();
         isDurableProgressSnapshotFullyUploaded = false;
@@ -3157,22 +3142,32 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     /**
-     * One table directory written under a table name on this connection, and where its seqTxns sit on
-     * the wire. {@code highestWireSeqTxn} is the highest wire value recorded for it -- for a retired
-     * incarnation, the pending value it is still owed an ack for.
+     * One table directory written under a table name on this connection, where its seqTxns sit on
+     * the wire, and the highest wire seqTxns already reported for the name on the primary and
+     * additive LOCAL durable-ack streams. {@code highestWireSeqTxn} is the highest wire value
+     * recorded for it -- for a retired incarnation, the pending value it is still owed an ack for.
+     * The last-reported watermarks belong to the table name for the connection's lifetime and are
+     * preserved across directory transitions in {@link #of}; only {@link #clear()} resets them on
+     * disconnect.
      */
     private static final class TableIncarnation {
         String dirName;
         long highestWireSeqTxn;
+        long lastDurableSeqTxn = -1;
+        long lastLocalDurableSeqTxn = -1;
         long seqTxnOffset;
         int tableId;
         // Set only on retired incarnations, which live outside the per-name map.
         CharSequence tableName;
 
         TableIncarnation clear() {
+            this.lastDurableSeqTxn = -1;
+            this.lastLocalDurableSeqTxn = -1;
             return of(null, null, -1, 0);
         }
 
+        // Retargets this incarnation to a table directory without resetting the per-name
+        // last-reported watermarks, which belong to the table name for the connection's lifetime.
         TableIncarnation of(CharSequence tableName, String dirName, int tableId, long seqTxnOffset) {
             this.tableName = tableName;
             this.dirName = dirName;

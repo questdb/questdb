@@ -311,6 +311,7 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
 
                 final long crashAt = ops / 2 + rnd.nextLong(Math.max(1, ops / 2));
                 long ackHits = 0;
+                long lastEmittedAckSeqTxn = -1;
                 for (long op = 0; op < ops; op++) {
                     final int roll = rnd.nextInt(100);
                     if (roll < 65) {
@@ -359,6 +360,13 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
                     final int ackKey = ackSnapshot.keyIndex(table);
                     if (ackKey < 0) {
                         final long ackSeqTxn = ackSnapshot.valueAt(ackKey);
+                        Assert.assertTrue(
+                                seedMsg("ack-snapshot RE-EMIT at op " + op + ": STATUS_LOCAL_DURABLE_ACK value ("
+                                        + ackSeqTxn + ") did not advance past last emitted ("
+                                        + lastEmittedAckSeqTxn + ")"),
+                                ackSeqTxn > lastEmittedAckSeqTxn
+                        );
+                        lastEmittedAckSeqTxn = ackSeqTxn;
                         if (ackSeqTxn > baseDurableSeqTxn) {
                             ackHits++;
                         }
