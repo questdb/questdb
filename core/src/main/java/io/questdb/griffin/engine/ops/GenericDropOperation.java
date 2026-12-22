@@ -44,15 +44,17 @@ public class GenericDropOperation implements Operation {
         final CairoEngine engine = sqlExecutionContext.getCairoEngine();
         switch (operationCode) {
             case DROP_TABLE, DROP_MAT_VIEW, DROP_VIEW -> {
-                final DdlListener ddlListener = engine.getDdlListener(entityName);
-                ddlListener.onTableOrViewOrMatViewDropStarted(entityName);
+                final DdlListener startListener = engine.getDdlListener(entityName);
+                startListener.onTableOrViewOrMatViewDropStarted(entityName);
                 try {
                     final TableToken tableToken = engine.getTableTokenIfExists(entityName);
                     if (executeWithCompiler(engine, sqlExecutionContext) && tableToken != null) {
-                        ddlListener.onTableOrViewOrMatViewDropped(tableToken);
+                        // Re-fetch the live listener: a role switch can replace the engine's DdlListener
+                        // while an unfenced DROP is in flight between DropStarted and executeWithCompiler().
+                        engine.getDdlListener(entityName).onTableOrViewOrMatViewDropped(tableToken);
                     }
                 } finally {
-                    ddlListener.onTableOrViewOrMatViewDropFinished(entityName);
+                    startListener.onTableOrViewOrMatViewDropFinished(entityName);
                 }
             }
             // CairoEngine.dropLiveView() tells the DDL listener of the drop of a live view itself, once it has fenced

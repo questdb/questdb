@@ -773,6 +773,93 @@ public class DdlListenerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDdlListenerReplacesListenerMidDrop() throws Exception {
+        // A DROP statement can run across a listener replacement (for example, a role switch that replaces the
+        // engine's DDL listener between onTableOrViewOrMatViewDropStarted() and completion of the drop). The
+        // drop notification must be dispatched to the live listener, while DropFinished stays paired with the
+        // listener that received DropStarted.
+        assertMemoryLeak(() -> {
+            final StringSink calls = new StringSink();
+            final DefaultDdlListener replacementListener = new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                    calls.put("new:finished ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                    calls.put("new:started ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                    calls.put("new:dropped ").put(tableToken.getTableName()).put('\n');
+                }
+            };
+            final DefaultDdlListener startListener = new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                    calls.put("start:finished ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                    calls.put("start:started ").put(name).put('\n');
+                    engine.setDdlListener(replacementListener);
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                    calls.put("start:dropped ").put(tableToken.getTableName()).put('\n');
+                }
+            };
+
+            execute("CREATE TABLE tab (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE tab_nw (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, avg(x) AS avg FROM tab SAMPLE BY 1m) PARTITION BY DAY");
+            execute("CREATE VIEW v AS (SELECT ts, avg(x) FROM tab SAMPLE BY 1m)");
+            drainWalQueue();
+
+            engine.setDdlListener(startListener);
+            execute("DROP VIEW v");
+            engine.setDdlListener(startListener);
+            execute("DROP MATERIALIZED VIEW mv");
+            engine.setDdlListener(startListener);
+            execute("DROP TABLE tab_nw");
+            engine.setDdlListener(startListener);
+            execute("DROP TABLE IF EXISTS missing");
+            engine.setDdlListener(startListener);
+            assertException("DROP TABLE missing", 11, "table does not exist [table=missing]");
+            engine.setDdlListener(startListener);
+            execute("DROP TABLE tab");
+            drainWalQueue();
+
+            assertEquals(
+                    """
+                            start:started v
+                            new:dropped v
+                            start:finished v
+                            start:started mv
+                            new:dropped mv
+                            start:finished mv
+                            start:started tab_nw
+                            new:dropped tab_nw
+                            start:finished tab_nw
+                            start:started missing
+                            start:finished missing
+                            start:started missing
+                            start:finished missing
+                            start:started tab
+                            new:dropped tab
+                            start:finished tab
+                            """,
+                    calls
+            );
+        });
+    }
+
+    @Test
     public void testFailedCreateTableAsSelectLeavesTheNameLockOfAnotherCreate() throws Exception {
         // The drop that undoes a CREATE TABLE AS SELECT whose copy fails frees the name, and a CREATE of the name in
         // another session can lock it before the undo ends. The undo leaves that lock alone: the CREATE TABLE AS SELECT
