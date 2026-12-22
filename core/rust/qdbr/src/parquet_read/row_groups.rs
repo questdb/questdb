@@ -3,10 +3,11 @@ use crate::parquet::error::{fmt_err, ParquetErrorExt, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMeta, QdbMetaCol};
 use crate::parquet_read::column_sink::var::fixup_varchar_slice_spill_pointers;
 use crate::parquet_read::decode::{
-    decode_page, decode_page_filtered, decompress_sliced_data, decompress_sliced_data_into,
-    decompress_sliced_dict, page_row_count, resize_decompress_buffer,
-    sliced_data_requires_decompression, sliced_page_row_count,
+    decode_page, decode_page_filtered, decompress_sliced_data, decompress_sliced_data_append,
+    decompress_sliced_dict, page_row_count, sliced_data_requires_decompression,
+    sliced_page_row_count,
 };
+use crate::parquet_read::decompress::decompress_append;
 use crate::parquet_read::page::{DataPage, DictPage};
 use crate::parquet_read::{
     ColumnChunkBuffers, ColumnFilterPacked, ColumnFilterValues, ColumnMeta, DecodeContext,
@@ -198,10 +199,11 @@ pub(crate) fn decompress_varchar_slice_data<'a>(
     persistent_bufs: &'a mut Vec<Vec<u8>>,
     buf_pool: &mut PageBufferPool,
     owner: &mut ColumnChunkBuffers,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
 ) -> ParquetResult<DataPage<'a>> {
     match page.encoding() {
         Encoding::RleDictionary | Encoding::PlainDictionary | Encoding::DeltaByteArray => {
-            decompress_sliced_data(page, reusable_buf)
+            decompress_sliced_data(page, reusable_buf, zstd_dctx)
         }
         _ if sliced_data_requires_decompression(page) => {
             let pooled = buf_pool.pooled_capacity();
@@ -209,7 +211,7 @@ pub(crate) fn decompress_varchar_slice_data<'a>(
             owner.reserve_page_buffer(reserved)?;
             let mut buf = buf_pool.take(owner);
             buf.clear();
-            if let Err(error) = decompress_sliced_data_into(page, &mut buf, true) {
+            if let Err(error) = decompress_sliced_data_append(page, &mut buf, zstd_dctx) {
                 drop(buf);
                 owner.cancel_page_buffer_reservation(reserved + pooled);
                 return Err(error);
@@ -221,7 +223,7 @@ pub(crate) fn decompress_varchar_slice_data<'a>(
                 descriptor: &page.descriptor,
             })
         }
-        _ => decompress_sliced_data(page, reusable_buf),
+        _ => decompress_sliced_data(page, reusable_buf, zstd_dctx),
     }
 }
 
@@ -1837,6 +1839,7 @@ pub(super) fn decompress_varchar_slice_dict<'bufs>(
     persistent_bufs: &'bufs mut Vec<Vec<u8>>,
     buf_pool: &mut PageBufferPool,
     owner: &mut ColumnChunkBuffers,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
 ) -> ParquetResult<DictPage<'bufs>> {
     let num_values = dict_page.num_values;
     let is_sorted = dict_page.is_sorted;
@@ -1847,16 +1850,17 @@ pub(super) fn decompress_varchar_slice_dict<'bufs>(
         let reserved = dict_page.uncompressed_size.saturating_sub(pooled);
         owner.reserve_page_buffer(reserved)?;
         let mut buf = buf_pool.take(owner);
-        // The grow-only resize_decompress_buffer won't zero a reused pool buffer;
-        // clear so a malformed under-filling dict page can't expose stale tail bytes
-        // (aux entries retain pointers into this dict for the whole column-chunk decode).
+        // Clear so a malformed under-filling dict page can't expose stale bytes of a reused
+        // pool buffer: decompress_append zero-fills whatever the codec leaves unwritten (aux
+        // entries retain pointers into this dict for the whole column-chunk decode).
         buf.clear();
-        if let Err(error) = resize_decompress_buffer(&mut buf, dict_page.uncompressed_size, true)
-            .and_then(|_| {
-                parquet2::compression::decompress(dict_page.compression, dict_page.buffer, &mut buf)
-                    .map_err(Into::into)
-            })
-        {
+        if let Err(error) = decompress_append(
+            dict_page.compression,
+            dict_page.buffer,
+            &mut buf,
+            dict_page.uncompressed_size,
+            zstd_dctx,
+        ) {
             drop(buf);
             owner.cancel_page_buffer_reservation(reserved + pooled);
             return Err(error);
@@ -2427,6 +2431,7 @@ impl ParquetDecoder {
             varchar_slice_buf_pool,
             varchar_slice_page_bufs_scratch: varchar_slice_page_bufs,
             varchar_slice_dict_bufs_scratch: varchar_slice_dict_bufs,
+            zstd_dctx,
             ..
         } = ctx;
 
@@ -2450,9 +2455,10 @@ impl ParquetDecoder {
                             varchar_slice_dict_bufs,
                             varchar_slice_buf_pool,
                             column_chunk_bufs,
+                            zstd_dctx,
                         )?
                     } else {
-                        decompress_sliced_dict(dict_page, dict_decompress_buffer)?
+                        decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
                     };
                     dict = Some(page);
                 }
@@ -2491,9 +2497,10 @@ impl ParquetDecoder {
                                     varchar_slice_page_bufs,
                                     varchar_slice_buf_pool,
                                     column_chunk_bufs,
+                                    zstd_dctx,
                                 )?
                             } else {
-                                decompress_sliced_data(&page, decompress_buffer)?
+                                decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
                             };
                             decode_page_filtered::<true>(
                                 &page,
@@ -2527,9 +2534,10 @@ impl ParquetDecoder {
                                     varchar_slice_page_bufs,
                                     varchar_slice_buf_pool,
                                     column_chunk_bufs,
+                                    zstd_dctx,
                                 )?
                             } else {
-                                decompress_sliced_data(&page, decompress_buffer)?
+                                decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
                             };
                             decode_page_filtered::<false>(
                                 &page,
@@ -2571,9 +2579,10 @@ impl ParquetDecoder {
                                 varchar_slice_page_bufs,
                                 varchar_slice_buf_pool,
                                 column_chunk_bufs,
+                                zstd_dctx,
                             )?
                         } else {
-                            decompress_sliced_data(&page, decompress_buffer)?
+                            decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
                         };
                         let page_row_count = page_row_count(&page, col_info.column_type)?;
                         let page_end = page_row_start + page_row_count;
@@ -2726,6 +2735,7 @@ impl ParquetDecoder {
             varchar_slice_buf_pool,
             varchar_slice_page_bufs_scratch: varchar_slice_page_bufs,
             varchar_slice_dict_bufs_scratch: varchar_slice_dict_bufs,
+            zstd_dctx,
             ..
         } = ctx;
 
@@ -2749,9 +2759,10 @@ impl ParquetDecoder {
                             varchar_slice_dict_bufs,
                             varchar_slice_buf_pool,
                             column_chunk_bufs,
+                            zstd_dctx,
                         )?
                     } else {
-                        decompress_sliced_dict(dict_page, dict_decompress_buffer)?
+                        decompress_sliced_dict(dict_page, dict_decompress_buffer, zstd_dctx)?
                     };
                     dict = Some(page);
                 }
@@ -2767,9 +2778,10 @@ impl ParquetDecoder {
                                     varchar_slice_page_bufs,
                                     varchar_slice_buf_pool,
                                     column_chunk_bufs,
+                                    zstd_dctx,
                                 )?
                             } else {
-                                decompress_sliced_data(&page, decompress_buffer)?
+                                decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
                             };
                             decode_page(
                                 &page,
@@ -2801,9 +2813,10 @@ impl ParquetDecoder {
                                 varchar_slice_page_bufs,
                                 varchar_slice_buf_pool,
                                 column_chunk_bufs,
+                                zstd_dctx,
                             )?
                         } else {
-                            decompress_sliced_data(&page, decompress_buffer)?
+                            decompress_sliced_data(&page, decompress_buffer, zstd_dctx)?
                         };
                         let page_row_count = page_row_count(&page, col_info.column_type)?;
 
@@ -4698,8 +4711,9 @@ mod multi_dict_tests {
     use super::*;
     use crate::allocator::TestAllocatorState;
     use parquet2::compression::Compression;
+    use parquet2::compression::CompressionOptions;
     use parquet2::metadata::Descriptor;
-    use parquet2::page::{DataPageHeader, DataPageHeaderV1};
+    use parquet2::page::{DataPageHeader, DataPageHeaderV1, DataPageHeaderV2};
     use parquet2::schema::types::PrimitiveType;
 
     fn make_snappy_data(compressed: &[u8], uncompressed_size: usize) -> SlicedDataPage<'_> {
@@ -4781,9 +4795,14 @@ mod multi_dict_tests {
         let mut owner = ColumnChunkBuffers::new(tas.allocator());
 
         let dict1_page = make_snappy_dict(&dict1_compressed, dict1_raw.len(), 4);
-        let page1 =
-            decompress_varchar_slice_dict(dict1_page, &mut persistent, &mut pool, &mut owner)
-                .unwrap();
+        let page1 = decompress_varchar_slice_dict(
+            dict1_page,
+            &mut persistent,
+            &mut pool,
+            &mut owner,
+            &mut None,
+        )
+        .unwrap();
         let page1_ptr = page1.buffer.as_ptr();
         let page1_len = page1.buffer.len();
         // Capture the bytes via raw pointer so the borrow is released for the next call.
@@ -4793,9 +4812,14 @@ mod multi_dict_tests {
         let _ = page1;
 
         let dict2_page = make_snappy_dict(&dict2_compressed, dict2_raw.len(), 4);
-        let page2 =
-            decompress_varchar_slice_dict(dict2_page, &mut persistent, &mut pool, &mut owner)
-                .unwrap();
+        let page2 = decompress_varchar_slice_dict(
+            dict2_page,
+            &mut persistent,
+            &mut pool,
+            &mut owner,
+            &mut None,
+        )
+        .unwrap();
         assert_eq!(page2.buffer, dict2_raw.as_slice());
         // dict1 must still be intact after dict2 was decompressed.
         assert_eq!(page1_view, dict1_raw.as_slice());
@@ -5440,6 +5464,7 @@ mod multi_dict_tests {
             &mut persistent,
             &mut pool,
             &mut owner,
+            &mut None,
         )
         .unwrap();
         let page1_ptr = page1.buffer.as_ptr();
@@ -5453,6 +5478,7 @@ mod multi_dict_tests {
             &mut persistent,
             &mut pool,
             &mut owner,
+            &mut None,
         )
         .unwrap();
         assert_eq!(page2.buffer, dict2_bytes.as_slice());
@@ -5486,8 +5512,14 @@ mod multi_dict_tests {
         // uncompressed_size (32) over-claims the real decompressed length (16), so
         // the codec under-fills: it writes 16 bytes and never touches the last 16.
         let dict_page = make_snappy_dict(&compressed, 32, 4);
-        let page = decompress_varchar_slice_dict(dict_page, &mut persistent, &mut pool, &mut owner)
-            .unwrap();
+        let page = decompress_varchar_slice_dict(
+            dict_page,
+            &mut persistent,
+            &mut pool,
+            &mut owner,
+            &mut None,
+        )
+        .unwrap();
 
         assert_eq!(page.buffer.len(), 32);
         assert_eq!(&page.buffer[..payload.len()], payload.as_slice());
@@ -5522,8 +5554,15 @@ mod multi_dict_tests {
         let pooled_ptr = pool.bufs()[0].as_ptr();
         assert_eq!(tas.tracker_used(), 256);
 
-        decompress_varchar_slice_data(&page, &mut reusable, &mut persistent, &mut pool, &mut owner)
-            .unwrap();
+        decompress_varchar_slice_data(
+            &page,
+            &mut reusable,
+            &mut persistent,
+            &mut pool,
+            &mut owner,
+            &mut None,
+        )
+        .unwrap();
 
         assert!(pool.is_empty());
         assert_eq!(persistent.len(), 1);
@@ -5558,6 +5597,7 @@ mod multi_dict_tests {
             &mut persistent,
             &mut pool,
             &mut owner,
+            &mut None,
         )
         .unwrap_err();
 
@@ -5597,6 +5637,7 @@ mod multi_dict_tests {
             &mut persistent,
             &mut pool,
             &mut owner,
+            &mut None,
         )
         .unwrap_err();
 
@@ -5635,6 +5676,7 @@ mod multi_dict_tests {
             &mut persistent,
             &mut pool,
             &mut owner,
+            &mut None,
         );
 
         assert!(result.is_err());
@@ -5642,6 +5684,240 @@ mod multi_dict_tests {
         assert!(pool.is_empty());
         assert_eq!(owner.page_buffers_charged, 0);
         assert_eq!(tas.tracker_used(), 0);
+    }
+
+    const CODECS: [CompressionOptions; 5] = [
+        CompressionOptions::Lz4Raw,
+        CompressionOptions::Zstd(None),
+        CompressionOptions::Snappy,
+        CompressionOptions::Gzip(None),
+        CompressionOptions::Brotli(None),
+    ];
+
+    fn compress_with(c: CompressionOptions, input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        parquet2::compression::compress(c, input, &mut out).unwrap();
+        out
+    }
+
+    /// A VARCHAR data page: V1 compresses all of `buffer`; V2 stores `levels` uncompressed
+    /// ahead of the compressed values, as `buffer` already holds them.
+    fn make_data_page(
+        compression: Compression,
+        buffer: &[u8],
+        uncompressed_size: usize,
+        levels: Option<usize>,
+    ) -> SlicedDataPage<'_> {
+        let header = match levels {
+            None => DataPageHeader::V1(DataPageHeaderV1 {
+                num_values: 1,
+                encoding: Encoding::Plain.into(),
+                definition_level_encoding: Encoding::Rle.into(),
+                repetition_level_encoding: Encoding::Rle.into(),
+                statistics: None,
+            }),
+            Some(levels) => DataPageHeader::V2(DataPageHeaderV2 {
+                num_values: 1,
+                num_nulls: 0,
+                num_rows: 1,
+                encoding: Encoding::Plain.into(),
+                definition_levels_byte_length: levels as i32,
+                repetition_levels_byte_length: 0,
+                is_compressed: Some(true),
+                statistics: None,
+            }),
+        };
+        SlicedDataPage {
+            header,
+            buffer,
+            compression,
+            uncompressed_size,
+            descriptor: Descriptor {
+                primitive_type: PrimitiveType::from_physical(
+                    "c".to_string(),
+                    PhysicalType::ByteArray,
+                ),
+                max_def_level: 1,
+                max_rep_level: 0,
+            },
+        }
+    }
+
+    /// Decompresses `page` the way the VarcharSlice decoder does, from a pool holding
+    /// `pooled` (a dirty buffer of a previous page) or from an empty pool.
+    fn decompress_varchar_page(
+        page: &SlicedDataPage<'_>,
+        pooled: Option<Vec<u8>>,
+    ) -> (ParquetResult<Vec<u8>>, ColumnChunkBuffers, PageBufferPool) {
+        let mut owner = ColumnChunkBuffers::new(TestAllocatorState::new().allocator());
+        let mut reusable: Vec<u8> = Vec::new();
+        let mut persistent: Vec<Vec<u8>> = Vec::new();
+        let mut pool = PageBufferPool::default();
+        if let Some(buf) = pooled {
+            pool.park(buf);
+        }
+        let result = decompress_varchar_slice_data(
+            page,
+            &mut reusable,
+            &mut persistent,
+            &mut pool,
+            &mut owner,
+            &mut None,
+        )
+        .map(|p| p.buffer.to_vec());
+        if result.is_ok() {
+            assert_eq!(persistent.len(), 1);
+            assert!(
+                reusable.is_empty(),
+                "VarcharSlice pages need their own buffer"
+            );
+        } else {
+            assert!(persistent.is_empty());
+        }
+        (result, owner, pool)
+    }
+
+    #[test]
+    fn varchar_data_pages_decompress_for_every_codec() {
+        let payload: Vec<u8> = (0..5000u32).map(|x| (x * 31 % 97) as u8).collect();
+        let levels = [0x03u8, 0x02, 0x01, 0x07];
+        for c in CODECS {
+            let compressed = compress_with(c, &payload);
+            let mut v2 = levels.to_vec();
+            v2.extend_from_slice(&compressed);
+            let v1_page = make_data_page(c.into(), &compressed, payload.len(), None);
+            let v2_page = make_data_page(
+                c.into(),
+                &v2,
+                levels.len() + payload.len(),
+                Some(levels.len()),
+            );
+            let mut expected_v2 = levels.to_vec();
+            expected_v2.extend_from_slice(&payload);
+            // A fresh buffer, a dirty pooled buffer longer than the page and a shorter one.
+            for pooled in [None, Some(vec![0xABu8; 8192]), Some(vec![0xABu8; 16])] {
+                let (out, ..) = decompress_varchar_page(&v1_page, pooled.clone());
+                assert_eq!(
+                    out.unwrap(),
+                    payload,
+                    "{c:?} V1 pooled {:?}",
+                    pooled.as_ref().map(Vec::len)
+                );
+                let (out, ..) = decompress_varchar_page(&v2_page, pooled.clone());
+                assert_eq!(
+                    out.unwrap(),
+                    expected_v2,
+                    "{c:?} V2 pooled {:?}",
+                    pooled.as_ref().map(Vec::len)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn varchar_data_page_under_filled_by_its_codec_has_a_zero_tail() {
+        // The page header over-claims the decompressed size. LZ4_RAW and Snappy fill what
+        // they decode; the rest must read zero, never stale bytes of a reused pool buffer.
+        let payload: Vec<u8> = (0..64u8).collect();
+        for c in [CompressionOptions::Lz4Raw, CompressionOptions::Snappy] {
+            let compressed = compress_with(c, &payload);
+            let page = make_data_page(c.into(), &compressed, 128, None);
+            let (out, ..) = decompress_varchar_page(&page, Some(vec![0xABu8; 256]));
+            let out = out.unwrap();
+            assert_eq!(out.len(), 128, "{c:?}");
+            assert_eq!(&out[..64], payload.as_slice(), "{c:?}");
+            assert!(out[64..].iter().all(|&b| b == 0), "{c:?}: {:?}", &out[64..]);
+        }
+    }
+
+    #[test]
+    fn varchar_data_page_with_a_wrong_size_fails_and_returns_its_buffer_charge() {
+        let payload: Vec<u8> = (0..64u8).collect();
+        // ZSTD and gzip fail on a page that decompresses to fewer bytes than it claims.
+        for c in [
+            CompressionOptions::Zstd(None),
+            CompressionOptions::Gzip(None),
+        ] {
+            let compressed = compress_with(c, &payload);
+            let page = make_data_page(c.into(), &compressed, 128, None);
+            let (result, owner, pool) = decompress_varchar_page(&page, None);
+            assert!(result.is_err(), "{c:?}");
+            assert!(pool.is_empty(), "{c:?}");
+            assert_eq!(owner.page_buffers_charged, 0, "{c:?}");
+        }
+        // Every codec rejects a page whose levels claim more bytes than the page holds.
+        for c in CODECS {
+            let compressed = compress_with(c, &payload);
+            let page = make_data_page(c.into(), &compressed, 8, Some(compressed.len() + 1));
+            let (result, owner, _) = decompress_varchar_page(&page, None);
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("incorrect offset to compressed data"),
+                "{c:?}: {error}"
+            );
+            assert_eq!(owner.page_buffers_charged, 0, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn compressed_dict_pages_decompress_for_every_codec() {
+        let payload: Vec<u8> = (0..3000u32).map(|x| (x * 17 % 89) as u8).collect();
+        for c in CODECS {
+            let compressed = compress_with(c, &payload);
+            for pooled in [None, Some(vec![0xABu8; 8192])] {
+                let mut persistent: Vec<Vec<u8>> = Vec::new();
+                let mut pool = PageBufferPool::default();
+                if let Some(buf) = pooled {
+                    pool.park(buf);
+                }
+                let mut owner = ColumnChunkBuffers::new(TestAllocatorState::new().allocator());
+                let dict = SlicedDictPage {
+                    buffer: &compressed,
+                    compression: c.into(),
+                    uncompressed_size: payload.len(),
+                    num_values: 4,
+                    is_sorted: false,
+                };
+                let page = decompress_varchar_slice_dict(
+                    dict,
+                    &mut persistent,
+                    &mut pool,
+                    &mut owner,
+                    &mut None,
+                )
+                .unwrap();
+                assert_eq!(page.buffer, payload.as_slice(), "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_lz4_dict_under_filled_by_its_codec_has_a_zero_tail() {
+        let payload: Vec<u8> = (0..16u8).collect();
+        let compressed = compress_with(CompressionOptions::Lz4Raw, &payload);
+        let mut persistent: Vec<Vec<u8>> = Vec::new();
+        let mut pool = PageBufferPool::default();
+        pool.park(vec![0xABu8; 64]);
+        let mut owner = ColumnChunkBuffers::new(TestAllocatorState::new().allocator());
+        let dict = SlicedDictPage {
+            buffer: &compressed,
+            compression: Compression::Lz4Raw,
+            uncompressed_size: 32,
+            num_values: 4,
+            is_sorted: false,
+        };
+        let page =
+            decompress_varchar_slice_dict(dict, &mut persistent, &mut pool, &mut owner, &mut None)
+                .unwrap();
+        assert_eq!(page.buffer.len(), 32);
+        assert_eq!(&page.buffer[..16], payload.as_slice());
+        assert!(
+            page.buffer[16..].iter().all(|&b| b == 0),
+            "{:?}",
+            &page.buffer[16..]
+        );
     }
 }
 
