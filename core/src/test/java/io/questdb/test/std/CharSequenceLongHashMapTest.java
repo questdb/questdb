@@ -239,8 +239,12 @@ public class CharSequenceLongHashMapTest {
         map.put("d", 4L);
         map.put("e", 5L);
 
-        // Non-negative keyIndex (absent key) is a no-op matching removeAt().
-        map.removeAtQuick(map.keyIndex("missing"), 0);
+        // Non-negative keyIndex (absent key, including the 0 boundary) is a no-op matching removeAt().
+        int missingIdx = map.keyIndex("missing");
+        Assert.assertTrue(missingIdx > 0);
+        map.removeAtQuick(missingIdx, 0);
+        Assert.assertEquals(0, map.keyIndex(""));
+        map.removeAtQuick(0, 0);
         Assert.assertEquals(5, map.size());
         Assert.assertEquals(5, map.keys().size());
 

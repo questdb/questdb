@@ -2380,7 +2380,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 Assert.assertFalse(state.isDurableProgressSnapshotFullyUploaded());
 
                 // 4. Drop+recreate into t~2 while t~1 still sits in pendingDurableSeqTxns
-                // (toWireSeqTxn retires t~1 into retiredIncarnations and retargets the
+                // (resolveIncarnation retires t~1 into retiredIncarnations and retargets the
                 // TableIncarnation in place): neither stream may re-emit 6 or 8 while t~1
                 // has not moved.
                 state.recordCommittedTableForTest("t", "t~2", 2, 5L);
