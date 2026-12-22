@@ -337,6 +337,23 @@ fn make_i64_data(row_count: usize, null_pct: u8, null_value: i64) -> Vec<i64> {
     data
 }
 
+/// Ascending values that differ by pseudo-random steps.
+fn make_uneven_i64_data(row_count: usize, null_pct: u8, max_step: u64) -> Vec<i64> {
+    let mut value = 1_700_000_000_000_000;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    (0..row_count)
+        .map(|i| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            value += ((state >> 32) % max_step) as i64;
+            if is_null_at(i, null_pct) {
+                i64::MIN
+            } else {
+                value
+            }
+        })
+        .collect()
+}
+
 fn decimal_primitive_type(
     physical_type: PhysicalType,
     precision: usize,
@@ -1560,6 +1577,23 @@ fn build_cases() -> Vec<BenchCase> {
         Timestamp,
         &INT_ENCODINGS,
         |np| make_i64_data(ROW_COUNT, np, i64::MIN)
+    );
+    // Evenly spaced values leave the delta encoding with nothing to pack.
+    simd_cases!(
+        cases,
+        options,
+        "timestamp_steps_below_100",
+        Timestamp,
+        &[Encoding::DeltaBinaryPacked],
+        |np| make_uneven_i64_data(ROW_COUNT, np, 100)
+    );
+    simd_cases!(
+        cases,
+        options,
+        "timestamp_steps_below_1m",
+        Timestamp,
+        &[Encoding::DeltaBinaryPacked],
+        |np| make_uneven_i64_data(ROW_COUNT, np, 1_000_000)
     );
     simd_cases!(cases, options, "float", Float, &[Encoding::Plain], |np| {
         make_f32_data(ROW_COUNT, np)

@@ -7,8 +7,8 @@
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::column_sink::Pushable;
+use crate::parquet_read::decoders::bit_unpack::unpack32;
 use crate::parquet_read::decoders::delta_binary_packed::{Miniblock, MiniblockIterator};
-use crate::parquet_read::decoders::unpack::unpack32;
 use crate::parquet_read::ColumnChunkBuffers;
 use crate::parquet_write::varchar::SLICE_NULL_HEADER;
 
@@ -136,7 +136,8 @@ impl<'a> DeltaLAVarcharSliceDecoder<'a> {
         let data = self
             .miniblock
             .data
-            .get(offset..offset + pack_size)
+            .get(offset..)
+            .filter(|data| data.len() >= pack_size)
             .ok_or_else(|| {
                 fmt_err!(
                     Layout,
@@ -145,7 +146,10 @@ impl<'a> DeltaLAVarcharSliceDecoder<'a> {
             })?;
         self.miniblock_pack_index += 1;
 
-        unpack32(data, self.values.as_mut_ptr().cast(), num_bits);
+        // SAFETY: i32 and u32 have the same layout.
+        unpack32(data, num_bits, unsafe {
+            &mut *self.values.as_mut_ptr().cast()
+        });
 
         Ok(())
     }
@@ -232,6 +236,14 @@ impl Pushable for DeltaLAVarcharSliceDecoder<'_> {
                 .aux_vec
                 .set_len(self.buffers.aux_vec.len() + AUX_ENTRY_SIZE);
         }
+        Ok(())
+    }
+
+    fn push_gap(&mut self, count: usize) -> ParquetResult<()> {
+        let aux = &mut self.buffers.aux_vec;
+        debug_assert!(aux.capacity() - aux.len() >= count * AUX_ENTRY_SIZE);
+        // SAFETY: decode paths reserve the output upfront, and no reader reads the rows of a gap.
+        unsafe { aux.set_len(aux.len() + count * AUX_ENTRY_SIZE) };
         Ok(())
     }
 
