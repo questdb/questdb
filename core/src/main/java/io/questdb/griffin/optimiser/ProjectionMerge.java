@@ -93,8 +93,8 @@ final class ProjectionMerge implements OptimiserPass {
         return "projection merge";
     }
 
-    private static ProjectPlan absorbableProject(LogicalPlan input) {
-        return input instanceof ProjectPlan inner && LogicalPlans.isPassThroughProjection(inner) ? inner : null;
+    private static ProjectPlan absorbableProject(LogicalPlan input, boolean isOwnTimestampAllowed) {
+        return input instanceof ProjectPlan inner && LogicalPlans.isPassThroughProjection(inner, isOwnTimestampAllowed) ? inner : null;
     }
 
     /**
@@ -238,7 +238,7 @@ final class ProjectionMerge implements OptimiserPass {
         if (project.hasUpdateConversions()) {
             return;
         }
-        final ProjectPlan inner = absorbableProject(project.getChild());
+        final ProjectPlan inner = absorbableProject(project.getChild(), false);
         if (inner == null) {
             return;
         }
@@ -257,7 +257,7 @@ final class ProjectionMerge implements OptimiserPass {
      * An aggregate reads the input of a column projection beneath it directly.
      */
     private void absorbColumnProject(AggregatePlan aggregate) {
-        final ProjectPlan inner = absorbableProject(aggregate.getChild());
+        final ProjectPlan inner = absorbableProject(aggregate.getChild(), true);
         // The binder never groups by one column twice, and grouping sets roll each of two such keys up alone.
         if (inner == null || LogicalPlans.hasRepeatedColumn(inner, tmpIds)) {
             return;

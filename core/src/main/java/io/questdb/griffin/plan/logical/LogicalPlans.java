@@ -913,11 +913,18 @@ public final class LogicalPlans {
                 || plan instanceof ProjectPlan project && !project.hasTimestampDeclaration() && !project.hasUpdateConversions();
     }
 
-    public static boolean isPassThroughProjection(ProjectPlan project) {
-        if (!isColumnProjection(project) || project.hasTimestampDeclaration()) {
+    public static boolean isPassThroughProjection(ProjectPlan project, boolean isOwnTimestampAllowed) {
+        if (!isColumnProjection(project)) {
             return false;
         }
         final OutputSchema input = project.getChild().getOutput();
+        if (project.hasTimestampDeclaration()) {
+            final int index = project.getOutput().getTimestampIndex();
+            if (!isOwnTimestampAllowed || index < 0 || input.getTimestampColumnId() < 0
+                    || ((ColumnExpression) project.getExpressions().getQuick(index)).getColumnId() != input.getTimestampColumnId()) {
+                return false;
+            }
+        }
         if (input.hasColumnQualifiers()) {
             return false;
         }
@@ -1389,7 +1396,7 @@ public final class LogicalPlans {
      */
     public static @Nullable ScanPlan passThroughScan(LogicalPlan plan, IntHashSet columnIds) {
         while (plan instanceof FilterPlan
-                || plan instanceof ProjectPlan project && isPassThroughProjection(project) && !hasRepeatedColumn(project, columnIds)) {
+                || plan instanceof ProjectPlan project && isPassThroughProjection(project, true) && !hasRepeatedColumn(project, columnIds)) {
             plan = plan.inputAt(0);
         }
         return plan instanceof ScanPlan scan ? scan : null;

@@ -8437,14 +8437,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             Sample By Fill
                               stride: '1d'
                               fill: null
-                                Sample By
-                                  fill: none
+                                Async JIT Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1d',ts)]
                                   values: [avg(x)]
-                                    Async JIT Filter workers: 1
-                                      filter: 4>=x
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: fromto
+                                  filter: 4>=x
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: fromto
                             """);
         });
     }

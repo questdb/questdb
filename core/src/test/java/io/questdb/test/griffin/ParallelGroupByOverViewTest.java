@@ -253,6 +253,110 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDeclaredTimestampOfTheTable() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            final String source = "(SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON') TIMESTAMP(ts)";
+            assertQuery("SELECT client, sum(last_qty) v FROM " + source + " GROUP BY client ORDER BY client")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            Encode sort light
+                              keys: [client]
+                                Async Group By workers: 1
+                                  keys: [client]
+                                  values: [sum(last_qty)]
+                                  filter: venue='XLON'
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: trades
+                            """)
+                    .returns("""
+                            client\tv
+                            CL0\t210
+                            CL1\t30
+                            """);
+            assertQuery("SELECT ts, sum(last_qty) s FROM " + source + " SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlan("""
+                            Async Stream Group By workers: 1
+                              keys: [ts]
+                              keyFunctions: [timestamp_floor_utc('1h',ts)]
+                              values: [sum(last_qty)]
+                              filter: venue='XLON'
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: trades
+                            """)
+                    .returns(XLON_HOURLY);
+            assertQuery("SELECT ts, sum(last_qty) s FROM " + source + " WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(NULL)")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .timestamp("ts")
+                    .withPlanContaining("Sample By Fill\n", "    Async Stream Group By workers: 1\n", "      filter: venue='XLON'\n")
+                    .withPlanNotContaining("SelectedRecord")
+                    .returns("""
+                            ts\ts
+                            2026-12-09T09:00:00.000000Z\t40
+                            2026-12-09T09:30:00.000000Z\tnull
+                            2026-12-09T10:00:00.000000Z\t100
+                            """);
+            assertQuery("SELECT ts, last_qty * 2 doubled FROM " + source + " WHERE last_qty > 50")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tdoubled
+                            2026-12-08T10:00:00.000000Z\t200
+                            2026-12-09T10:07:00.000000Z\t120
+                            """);
+        });
+    }
+
+    @Test
+    public void testDeclaredTimestampOtherThanTheTables() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE quotes (ts TIMESTAMP, recv TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO quotes VALUES
+                    ('2026-12-09T09:00:00Z', '2026-12-09T09:59:00Z', 1),
+                    ('2026-12-09T09:30:00Z', '2026-12-09T10:01:00Z', 2),
+                    ('2026-12-09T10:30:00Z', '2026-12-09T10:31:00Z', 4)
+                    """);
+            assertQuery("SELECT recv, sum(v) s FROM (SELECT ts, recv, v FROM quotes) TIMESTAMP(recv) SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("recv")
+                    .withPlanContaining("keyFunctions: [timestamp_floor_utc('1h',recv)]")
+                    .returns("""
+                            recv\ts
+                            2026-12-09T09:00:00.000000Z\t1
+                            2026-12-09T10:00:00.000000Z\t6
+                            """);
+
+            execute("CREATE TABLE unordered (ts TIMESTAMP, v LONG)");
+            execute("""
+                    INSERT INTO unordered VALUES
+                    ('2026-12-09T09:10:00Z', 1),
+                    ('2026-12-09T09:50:00Z', 2),
+                    ('2026-12-09T10:10:00Z', 4)
+                    """);
+            assertQuery("SELECT ts, sum(v) s FROM (SELECT ts, v FROM unordered) TIMESTAMP(ts) SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ts
+                            2026-12-09T09:00:00.000000Z\t3
+                            2026-12-09T10:00:00.000000Z\t4
+                            """);
+        });
+    }
+
+    @Test
     public void testMultiWorkerRunOverNativeAndParquetPartitions() throws Exception {
         final int rowCount = 4_000;
         final long[] sums = new long[4];
@@ -665,18 +769,6 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
             assertSampleByCursor(
                     "SELECT ts, sum(last_qty) s FROM (SELECT ts, last_qty FROM trades WHERE venue = 'XLON' ORDER BY ts) SAMPLE BY 1h",
                     XLON_HOURLY
-            );
-            assertSampleByCursor(
-                    """
-                            SELECT ts, sum(last_qty) s
-                            FROM (SELECT ts, last_qty FROM trades WHERE venue = 'XLON' AND ts IN '2026-12-09') TIMESTAMP(ts)
-                            SAMPLE BY 30m FILL(NULL)""",
-                    """
-                            ts\ts
-                            2026-12-09T09:00:00.000000Z\t40
-                            2026-12-09T09:30:00.000000Z\tnull
-                            2026-12-09T10:00:00.000000Z\t100
-                            """
             );
             assertSampleByCursor(
                     "SELECT ts, sum(q) s FROM (SELECT ts, last_qty * 2 q FROM trades WHERE venue = 'XLON') SAMPLE BY 1h",
