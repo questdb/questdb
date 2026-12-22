@@ -258,8 +258,7 @@ final class ProjectionMerge implements OptimiserPass {
      */
     private void absorbColumnProject(AggregatePlan aggregate) {
         final ProjectPlan inner = absorbableProject(aggregate.getChild());
-        // The projection keeps two keys over one column apart: the binder never groups by one column twice, and
-        // grouping sets roll each of the two up alone.
+        // The binder never groups by one column twice, and grouping sets roll each of two such keys up alone.
         if (inner == null || LogicalPlans.hasRepeatedColumn(inner, tmpIds)) {
             return;
         }

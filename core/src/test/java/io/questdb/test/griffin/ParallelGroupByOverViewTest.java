@@ -39,11 +39,6 @@ import io.questdb.test.mp.TestWorkerPool;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-/**
- * GROUP BY and SAMPLE BY over a view, subquery or CTE that only filters a table and selects its columns, renamed or
- * not, run the plan of the same query written on the table: a parallel GROUP BY that applies the filter in its
- * workers.
- */
 public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     // 2026-12-09T12:00:00Z
     private static final long NOW_MICROS = 1_796_817_600_000_000L;
