@@ -45,6 +45,7 @@ import io.questdb.cutlass.qwp.server.QwpIngressHttpProcessor;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.network.HeartBeatException;
@@ -136,6 +137,20 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         throw RetryOperationException.INSTANCE;
     };
     private final AssociativeCache<RecordCursorFactory> selectCache;
+    // Ends the waits of a connection that switched to another protocol once its client is gone.
+    private final CancellationBinding.Source switchedProtocolCancellationSource = new CancellationBinding.Source() {
+        @Override
+        public void copyCancelledFlagTo(CancellationBinding target) {
+            target.clear();
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedNoThrottle() {
+            if (socket.isPeerClosed()) {
+                throw CairoException.queryDisconnected(getFd());
+            }
+        }
+    };
     private final StringSink sessionIdSink = new StringSink();
     private final HttpSessionStore sessionStore;
     private long authenticationNanos = 0L;
@@ -1591,6 +1606,9 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
      */
     private boolean handleProtocolSwitchedRecv(HttpRequestProcessorSelector selector) throws PeerIsSlowToWriteException, ServerDisconnectException, PeerIsSlowToReadException {
         final HttpRequestProcessor processor = resolveResumeProcessor(selector);
+        if (SuspensionScope.isFiberMode()) {
+            SuspensionScope.enterCancellationSource(switchedProtocolCancellationSource);
+        }
         try {
             processor.resumeRecv(this);
 

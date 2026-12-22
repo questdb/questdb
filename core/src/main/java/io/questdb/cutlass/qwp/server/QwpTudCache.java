@@ -56,6 +56,8 @@ import io.questdb.cutlass.qwp.protocol.QwpSchemaCacheEntry;
 import io.questdb.cutlass.qwp.protocol.QwpTableBlockCursor;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.mp.continuation.CancellationBinding;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.LowerCaseUtf8SequenceIntHashMap;
@@ -129,12 +131,14 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
 
         @Override
         public void commitNonStagedUnderFence() throws Throwable {
+            checkClientConnected();
             commitNonStagedWritersUnderFence();
         }
 
         @Override
         public void onAllStagedDropped() throws Throwable {
             evictDroppedStagedTuds();
+            checkClientConnected();
             commitAllSinglePass(activeCommitConsumer);
         }
     };
@@ -894,6 +898,14 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         final long seqTxn = tud.getLastSeqTxn();
         if (seqTxn > 0 && seqTxn == tud.getLastStructureCheckSeqTxn() + 1) {
             tud.setLastStructureCheckSeqTxn(seqTxn);
+        }
+    }
+
+    // A client that left replays its rows once it reconnects: committing them now would store them twice.
+    private static void checkClientConnected() {
+        final CancellationBinding.Source client = SuspensionScope.getCancellationSource();
+        if (client != null) {
+            client.statefulThrowExceptionIfTrippedNoThrottle();
         }
     }
 
