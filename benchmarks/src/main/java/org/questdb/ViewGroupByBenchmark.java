@@ -159,11 +159,13 @@ public class ViewGroupByBenchmark {
                 case "renamed_keyed" -> "select instrument, count(*), sum(price), avg(price) from v_renamed";
                 case "renamed_unkeyed" -> "select count(*), sum(price), avg(price) from v_renamed";
                 case "renamed_keyed_wide" -> "select trade_id % 100_000 k, count(*), sum(price) from v_renamed";
-                case "subquery_arg" -> "select sym, sum(case when sym in (select sym from trades where v < 32) then d else 0 end) from v_trades";
+                case "subquery_arg" ->
+                        "select sym, sum(case when sym in (select sym from trades where v < 32) then d else 0 end) from v_trades";
                 case "sample_by" -> "select ts, count(*), sum(d), avg(d) from v_trades sample by 1m";
                 case "keyed_sample_by" -> "select ts, sym, count(*), sum(d) from v_trades sample by 1m";
                 case "keyed_sample_by_wide" -> "select ts, id % 10_000 k, count(*), sum(d) from v_trades sample by 1m";
-                case "renamed_sample_by" -> "select event_ts, count(*), sum(price), avg(price) from v_renamed sample by 1m";
+                case "renamed_sample_by" ->
+                        "select event_ts, count(*), sum(price), avg(price) from v_renamed sample by 1m";
                 case "sample_by_limit" -> "select ts, count(*), sum(d) from v_trades sample by 1m limit 3";
                 default -> throw new IllegalArgumentException("unknown workload: " + workload);
             };
