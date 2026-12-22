@@ -2480,6 +2480,74 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOnDurableAckSentPrunesPendingSubsetsWithSwaps() throws Exception {
+        // Verifies that O(1) swap-with-last pending pruning keeps every table's
+        // pendingListIndex synchronized across partial-subset removals, new commits
+        // during a blocked send, drop+recreate while pending, and re-insertion after pruning.
+        assertMemoryLeak(() -> {
+            LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, lineConfig);
+            try {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                state.setDurableAckEnabled(true);
+                FakeDurableAckRegistry registry = new FakeDurableAckRegistry();
+
+                for (int i = 0; i < 5; i++) {
+                    state.recordCommittedTableForTest("t" + i, "t" + i + "~1", i + 1, 10L + i);
+                }
+
+                // Catch up non-contiguous interior tables t0 and t2, swapping t4 and t3 into their slots.
+                registry.set("t0~1", 10L);
+                registry.set("t2~1", 12L);
+                CharSequenceLongHashMap progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(2, progress.size());
+                Assert.assertEquals(10L, progress.get("t0"));
+                Assert.assertEquals(12L, progress.get("t2"));
+                Assert.assertFalse(state.isDurableProgressSnapshotFullyUploaded());
+                state.onDurableAckSent();
+                Assert.assertTrue(state.hasPendingDurableWork());
+
+                // Drop+recreate pending table t3 (retargeting its TableIncarnation in place)
+                // and commit a new table t5 while a durable-ack send for t4 and t1 is parked.
+                state.recordCommittedTableForTest("t3", "t3~2", 103, 1L);
+                registry.set("t1~1", 11L);
+                registry.set("t4~1", 14L);
+                progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(2, progress.size());
+                Assert.assertEquals(11L, progress.get("t1"));
+                Assert.assertEquals(14L, progress.get("t4"));
+                state.onDurableAckBlocked();
+
+                state.recordCommittedTableForTest("t5", "t5~1", 6, 20L);
+                state.onResumeDurableAckComplete();
+                Assert.assertTrue(state.hasPendingDurableWork());
+
+                // Re-insert previously-pruned t0 and drain all remaining tables (t3, t5, t0) together.
+                state.recordCommittedTableForTest("t0", "t0~1", 1, 25L);
+                progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(0, progress.size());
+
+                registry.set("t3~1", 13L);
+                registry.set("t3~2", 1L);
+                registry.set("t5~1", 20L);
+                registry.set("t0~1", 25L);
+                progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(3, progress.size());
+                Assert.assertEquals(14L, progress.get("t3"));
+                Assert.assertEquals(20L, progress.get("t5"));
+                Assert.assertEquals(25L, progress.get("t0"));
+                Assert.assertTrue(state.isDurableProgressSnapshotFullyUploaded());
+                state.onDurableAckSent();
+                Assert.assertFalse(state.hasPendingDurableWork());
+            } finally {
+                state.onDisconnected();
+                state.close();
+            }
+        });
+    }
+
+    @Test
     public void testRecordCommittedTableSkipsDurableMapsWhenDisabled() throws Exception {
         // Regression: connections that did not opt into durable-ack (no
         // X-QWP-Request-Durable-Ack header) must not pay the tracking cost.

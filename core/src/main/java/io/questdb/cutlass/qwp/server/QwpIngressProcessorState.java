@@ -1646,7 +1646,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             return;
         }
         ObjList<CharSequence> keys = durableProgressSnapshot.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
+        for (int i = keys.size() - 1; i > -1; i--) {
             CharSequence tableName = keys.getQuick(i);
             long durableSeqTxn = durableProgressSnapshot.get(tableName);
             if (retiredIncarnations.size() > 0) {
@@ -1657,14 +1657,21 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             incarnation.lastDurableSeqTxn = durableSeqTxn;
             int seqIdx = pendingDurableSeqTxns.keyIndex(tableName);
             if (seqIdx < 0 && durableSeqTxn >= pendingDurableSeqTxns.valueAt(seqIdx)) {
-                // Watermark caught up: prune the pending entry so
+                // Watermark caught up: prune the pending entry in O(1) so
                 // collectDurableProgress only visits tables with outstanding
                 // durable work. tableIncarnations keeps its entry (including
                 // lastDurableSeqTxn / lastLocalDurableSeqTxn) for the
                 // connection's lifetime, matching the client's per-name
                 // watermarks, so a later deferred commit does not re-emit the
                 // already-acknowledged frontier.
-                pendingDurableSeqTxns.removeAt(seqIdx);
+                int listIdx = incarnation.pendingListIndex;
+                pendingDurableSeqTxns.removeAtQuick(seqIdx, listIdx);
+                incarnation.pendingListIndex = -1;
+                if (listIdx < pendingDurableSeqTxns.size()) {
+                    TableIncarnation swapped = tableIncarnations.get(pendingDurableSeqTxns.keys().getQuick(listIdx));
+                    assert swapped != null;
+                    swapped.pendingListIndex = listIdx;
+                }
             }
         }
         if ((hasUnresolvedSequence() || isRoleChangeCloseDeferred())
@@ -2848,9 +2855,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             pendingAckSeqTxns.put(tableName, seqTxn);
             return;
         }
-        final long wireSeqTxn = toWireSeqTxn(tableName, tableDirName, tableId, seqTxn);
+        final TableIncarnation incarnation = resolveIncarnation(tableName, tableDirName, tableId, seqTxn);
+        final long wireSeqTxn = seqTxn + incarnation.seqTxnOffset;
+        incarnation.highestWireSeqTxn = Math.max(incarnation.highestWireSeqTxn, wireSeqTxn);
         pendingAckSeqTxns.put(tableName, wireSeqTxn);
-        pendingDurableSeqTxns.put(tableName, wireSeqTxn);
+        final int pendingIdx = pendingDurableSeqTxns.keyIndex(tableName);
+        if (pendingIdx > -1) {
+            incarnation.pendingListIndex = pendingDurableSeqTxns.size();
+        }
+        pendingDurableSeqTxns.putAt(pendingIdx, tableName, wireSeqTxn);
     }
 
     /**
@@ -3073,8 +3086,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         );
     }
 
-    // Maps a committed seqTxn of tableDirName to its wire seqTxn under tableName; see recordCommittedTable.
-    private long toWireSeqTxn(String tableName, String tableDirName, int tableId, long seqTxn) {
+    // Resolves or retargets tableName's current incarnation for tableDirName; see recordCommittedTable.
+    private TableIncarnation resolveIncarnation(String tableName, String tableDirName, int tableId, long seqTxn) {
         final int index = tableIncarnations.keyIndex(tableName);
         final TableIncarnation incarnation;
         if (index > -1) {
@@ -3096,9 +3109,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 incarnation.of(null, tableDirName, tableId, Math.max(0, incarnation.highestWireSeqTxn + 1 - seqTxn));
             }
         }
-        final long wireSeqTxn = seqTxn + incarnation.seqTxnOffset;
-        incarnation.highestWireSeqTxn = Math.max(incarnation.highestWireSeqTxn, wireSeqTxn);
-        return wireSeqTxn;
+        return incarnation;
     }
 
     public enum Status {
@@ -3143,18 +3154,20 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     /**
      * One table directory written under a table name on this connection, where its seqTxns sit on
-     * the wire, and the highest wire seqTxns already reported for the name on the primary and
-     * additive LOCAL durable-ack streams. {@code highestWireSeqTxn} is the highest wire value
-     * recorded for it -- for a retired incarnation, the pending value it is still owed an ack for.
-     * The last-reported watermarks belong to the table name for the connection's lifetime:
-     * {@link #of} preserves them across directory transitions, and only {@link #clear()} resets
-     * them on disconnect.
+     * the wire, its slot in {@code pendingDurableSeqTxns.keys()} while pending, and the highest
+     * wire seqTxns already reported for the name on the primary and additive LOCAL durable-ack
+     * streams. {@code highestWireSeqTxn} is the highest wire value recorded for it -- for a retired
+     * incarnation, the pending value it is still owed an ack for.
+     * The last-reported watermarks and {@code pendingListIndex} belong to the table name for the
+     * connection's lifetime: {@link #of} preserves them across directory transitions, and only
+     * {@link #clear()} resets them on disconnect.
      */
     private static final class TableIncarnation {
         String dirName;
         long highestWireSeqTxn;
         long lastDurableSeqTxn = -1;
         long lastLocalDurableSeqTxn = -1;
+        int pendingListIndex = -1;
         long seqTxnOffset;
         int tableId;
         // Set only on retired incarnations, which live outside the per-name map.
@@ -3163,11 +3176,13 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         TableIncarnation clear() {
             this.lastDurableSeqTxn = -1;
             this.lastLocalDurableSeqTxn = -1;
+            this.pendingListIndex = -1;
             return of(null, null, -1, 0);
         }
 
         // Retargets this incarnation to a table directory without resetting the per-name
-        // last-reported watermarks, which belong to the table name for the connection's lifetime.
+        // last-reported watermarks or pendingListIndex, which belong to the table name across
+        // directory transitions.
         TableIncarnation of(CharSequence tableName, String dirName, int tableId, long seqTxnOffset) {
             this.tableName = tableName;
             this.dirName = dirName;
