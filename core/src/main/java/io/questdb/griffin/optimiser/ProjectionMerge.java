@@ -94,7 +94,7 @@ final class ProjectionMerge implements OptimiserPass {
     }
 
     /**
-     * A column projection that only selects columns, keeping their names and values.
+     * A column projection that only selects columns, keeping their values.
      */
     private static ProjectPlan absorbableProject(LogicalPlan input) {
         if (!(input instanceof ProjectPlan inner) || !LogicalPlans.isColumnProjection(inner) || inner.hasTimestampDeclaration()) {
@@ -107,7 +107,7 @@ final class ProjectionMerge implements OptimiserPass {
         for (int i = 0, n = inner.getExpressions().size(); i < n; i++) {
             final ColumnExpression column = (ColumnExpression) inner.getExpressions().getQuick(i);
             final int index = innerInput.getColumnIndexById(column.getColumnId());
-            if (column.isCast() || index < 0 || !Chars.equals(inner.getOutput().getColumnName(i), innerInput.getColumnName(index))) {
+            if (column.isCast() || index < 0) {
                 return null;
             }
         }
@@ -275,8 +275,9 @@ final class ProjectionMerge implements OptimiserPass {
      */
     private void absorbColumnProject(AggregatePlan aggregate) {
         final ProjectPlan inner = absorbableProject(aggregate.getChild());
-        // The projection keeps two keys over one column apart: nulling either alone rolls it up.
-        if (inner == null || aggregate.hasGroupingSets() && LogicalPlans.hasRepeatedColumn(inner, tmpIds)) {
+        // The projection keeps two keys over one column apart: the binder never groups by one column twice, and
+        // grouping sets roll each of the two up alone.
+        if (inner == null || LogicalPlans.hasRepeatedColumn(inner, tmpIds)) {
             return;
         }
         final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();

@@ -91,13 +91,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             Project
                               columns: [x1, sum]
                               Aggregate
-                                keys: [x1]
-                                values: [sum(x1) AS sum]
-                                Project
-                                  columns: [x AS x1]
-                                  Scan
-                                    table: y
-                                    columns: [x]
+                                keys: [x AS x1]
+                                values: [sum(x) AS sum]
+                                Scan
+                                  table: y
+                                  columns: [x]
                             """);
             assertQuery(query)
                     .noLeakCheck()
@@ -123,13 +121,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             Project
                               columns: [concat, x1, sum]
                               Aggregate
-                                keys: [concat(lpad(cast(x1, STRING), 5)) AS concat, x1]
-                                values: [sum(x1) AS sum]
-                                Project
-                                  columns: [x AS x1]
-                                  Scan
-                                    table: y
-                                    columns: [x]
+                                keys: [concat(lpad(cast(x, STRING), 5)) AS concat, x AS x1]
+                                values: [sum(x) AS sum]
+                                Scan
+                                  table: y
+                                  columns: [x]
                             """);
             assertQuery(query)
                     .noLeakCheck()
@@ -157,13 +153,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             Project
                               columns: [concat(lpad(cast(x1, STRING), 5)) AS concat, x1]
                               Aggregate
-                                keys: [x1]
+                                keys: [x AS x1]
                                 values: []
-                                Project
-                                  columns: [x AS x1]
-                                  Scan
-                                    table: y
-                                    columns: [x]
+                                Scan
+                                  table: y
+                                  columns: [x]
                             """);
             assertQuery(query)
                     .noLeakCheck()
@@ -192,13 +186,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             Project
                               columns: [x1, sum, max]
                               Aggregate
-                                keys: [X1 AS x1]
-                                values: [sum(X1) AS sum, max(X1) AS max]
-                                Project
-                                  columns: [x AS X1]
-                                  Scan
-                                    table: y
-                                    columns: [x]
+                                keys: [x AS x1]
+                                values: [sum(x) AS sum, max(x) AS max]
+                                Scan
+                                  table: y
+                                  columns: [x]
                             """);
             assertQuery(query)
                     .noLeakCheck()
@@ -226,12 +218,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               columns: [sum]
                               Aggregate
                                 keys: []
-                                values: [sum(x1) AS sum]
-                                Project
-                                  columns: [x AS x1]
-                                  Scan
-                                    table: y
-                                    columns: [x]
+                                values: [sum(x) AS sum]
+                                Scan
+                                  table: y
+                                  columns: [x]
                             """);
             assertQuery(query)
                     .noLeakCheck()
