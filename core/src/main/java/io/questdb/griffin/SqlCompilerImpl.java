@@ -7443,14 +7443,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         engine.dropLiveView(tableName, securityContext);
                         hasDroppedAny = true;
                     } else {
-                        final DdlListener ddlListener = engine.getDdlListener(tableName);
-                        ddlListener.onTableOrViewOrMatViewDropStarted(tableName);
+                        final DdlListener startListener = engine.getDdlListener(tableName);
+                        startListener.onTableOrViewOrMatViewDropStarted(tableName);
                         try {
                             engine.dropTableOrViewOrMatView(path, tableToken);
                             hasDroppedAny = true;
-                            op.onTableOrViewOrMatViewDropped(ddlListener, tableToken);
+                            // Re-fetch the live listener: a role switch can replace the engine's DdlListener
+                            // while an unfenced DROP ALL is in flight between DropStarted and drop completion.
+                            op.onTableOrViewOrMatViewDropped(engine.getDdlListener(tableName), tableToken);
                         } finally {
-                            ddlListener.onTableOrViewOrMatViewDropFinished(tableName);
+                            startListener.onTableOrViewOrMatViewDropFinished(tableName);
                         }
                     }
                 } catch (Exception e) {

@@ -819,8 +819,11 @@ public class DdlListenerTest extends AbstractCairoTest {
             drainWalQueue();
             execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, avg(x) AS avg FROM tab SAMPLE BY 1m) PARTITION BY DAY");
             execute("CREATE VIEW v AS (SELECT ts, avg(x) FROM tab SAMPLE BY 1m)");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS (SELECT ts, x, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM tab)");
             drainWalQueue();
 
+            engine.setDdlListener(startListener);
+            execute("DROP LIVE VIEW lv");
             engine.setDdlListener(startListener);
             execute("DROP VIEW v");
             engine.setDdlListener(startListener);
@@ -837,6 +840,9 @@ public class DdlListenerTest extends AbstractCairoTest {
 
             assertEquals(
                     """
+                            start:started lv
+                            new:dropped lv
+                            start:finished lv
                             start:started v
                             new:dropped v
                             start:finished v
@@ -856,6 +862,49 @@ public class DdlListenerTest extends AbstractCairoTest {
                             """,
                     calls
             );
+
+            // DROP ALL TABLES replaces the listener on each object's DropStarted: both live views
+            // (through CairoEngine.dropLiveView) and regular WAL/non-WAL tables (through
+            // SqlCompilerImpl.executeDropAllTables) must dispatch onDropped to the live listener
+            // while keeping DropFinished paired with startListener.
+            calls.clear();
+            execute("CREATE TABLE tab_all (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE tab_all_nw (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            drainWalQueue();
+            execute("CREATE LIVE VIEW lv_all FLUSH EVERY 1s START FROM NOW AS (SELECT ts, x, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM tab_all)");
+            drainWalQueue();
+
+            final DefaultDdlListener dropAllStartListener = new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                    calls.put("start:finished ").put(name).put('\n');
+                    // Restore startListener so the next object in DROP ALL exercises a fresh swap.
+                    engine.setDdlListener(this);
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                    calls.put("start:started ").put(name).put('\n');
+                    engine.setDdlListener(replacementListener);
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                    calls.put("start:dropped ").put(tableToken.getTableName()).put('\n');
+                }
+            };
+            engine.setDdlListener(dropAllStartListener);
+            execute("DROP ALL TABLES");
+            drainWalQueue();
+
+            final String dropAllCalls = calls.toString();
+            for (String expectedName : new String[]{"lv_all", "tab_all", "tab_all_nw"}) {
+                final String expectedTriplet = "start:started " + expectedName + '\n'
+                        + "new:dropped " + expectedName + '\n'
+                        + "start:finished " + expectedName + '\n';
+                Assert.assertTrue("missing expected triplet for " + expectedName + " in:\n" + dropAllCalls, dropAllCalls.contains(expectedTriplet));
+            }
+            Assert.assertFalse("stale startListener received onDropped:\n" + dropAllCalls, dropAllCalls.contains("start:dropped "));
         });
     }
 

@@ -2319,13 +2319,15 @@ public class CairoEngine implements Closeable, WriterSource {
         // the refresh worker is fenced: a listener can take the role-switch read lock at the start of the pair and
         // keep it to the end, and a refresh turn commits under that lock, which it takes afresh, behind a pending role
         // switch. Waiting for the turn under it would make the drop, the turn and the role switch wait for each other.
-        final DdlListener ddlListener = getDdlListener(token);
-        ddlListener.onTableOrViewOrMatViewDropStarted(name);
+        final DdlListener startListener = getDdlListener(token);
+        startListener.onTableOrViewOrMatViewDropStarted(name);
         try {
             dropFencedLiveView(name, token, instance);
-            ddlListener.onTableOrViewOrMatViewDropped(token);
+            // Re-fetch the live listener: a role switch can replace the engine's DdlListener
+            // while an unfenced DROP LIVE VIEW is in flight between DropStarted and drop completion.
+            getDdlListener(token).onTableOrViewOrMatViewDropped(token);
         } finally {
-            ddlListener.onTableOrViewOrMatViewDropFinished(name);
+            startListener.onTableOrViewOrMatViewDropFinished(name);
         }
     }
 
