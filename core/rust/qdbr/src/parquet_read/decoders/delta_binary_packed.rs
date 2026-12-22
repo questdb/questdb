@@ -675,14 +675,18 @@ mod tests {
     use parquet2::encoding::{uleb128, zigzag_leb128};
 
     use crate::allocator::TestAllocatorState;
+    use crate::parquet::error::ParquetResult;
     use crate::parquet_read::column_sink::Pushable;
+    use crate::parquet_read::decoders::bit_unpack::Delta;
     use crate::parquet_read::decoders::delta_binary_packed::{
         DeltaBinaryPackedDecoder, MiniblockIterator,
     };
     use crate::parquet_read::ColumnChunkBuffers;
 
+    use num_traits::{AsPrimitive, WrappingAdd};
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
+    use std::fmt::Debug;
 
     fn create_buffers(allocator: &crate::allocator::QdbAllocator) -> ColumnChunkBuffers {
         ColumnChunkBuffers::new(allocator.clone())
@@ -1529,115 +1533,143 @@ mod tests {
         assert_eq!(walk, data.len());
     }
 
-    /// Runs `$body` with `$value` as the type of the page and `$column` as the type of the column,
-    /// for each pair that `decode_page` has a decoder for.
-    macro_rules! for_each_conversion {
-        (|$column:ident, $value:ident| $body:block) => {
-            for_each_conversion!(@ $column $value $body
-                i8 i32, i16 i32, i32 i32, i64 i32, i8 i64, i16 i64, i32 i64, i64 i64)
-        };
-        (@ $column:ident $value:ident $body:block $($to:ident $from:ident),*) => {$({
-            type $column = $to;
-            type $value = $from;
-            $body
-        })*};
-    }
-
     /// Random values whose deltas take up to `num_bits` bits.
     fn random_values(rnd: &mut StdRng, num_bits: u32, count: usize) -> Vec<i64> {
         let max = 1i64 << (num_bits - 2);
         (0..count).map(|_| rnd.random_range(-max..max)).collect()
     }
 
-    #[test]
-    fn converts_values_in_random_pieces() {
+    /// Decodes pages of `U` values into a column of `T` through a random mix of calls.
+    fn check_conversion<T, U>()
+    where
+        T: Copy + Debug + PartialEq + WrappingAdd<Output = T> + 'static,
+        U: Delta + AsPrimitive<T>,
+        i64: AsPrimitive<T> + AsPrimitive<U>,
+    {
         let tas = TestAllocatorState::new();
         let allocator = tas.allocator();
         let mut rnd = StdRng::seed_from_u64(0xde17a);
-        for_each_conversion!(|Column, Value| {
-            const NULL: Column = 77;
-            for num_bits in 2..=Value::BITS {
-                let page_values = random_values(&mut rnd, num_bits, 1000);
-                let data = encode_delta_binary_packed(&page_values);
-                let mut buffers = create_buffers(&allocator);
-                let mut decoder =
-                    DeltaBinaryPackedDecoder::<Column, Value>::try_new(&data, &mut buffers, NULL)
-                        .unwrap();
-                decoder.reserve(100 * page_values.len()).unwrap();
-                let mut expected: Vec<Column> = vec![];
-                let mut values = page_values.as_slice();
-                while !values.is_empty() {
-                    let count = rnd.random_range(0..=100).min(values.len());
-                    match rnd.random_range(0..5) {
-                        0 => {
-                            decoder.push().unwrap();
-                            expected.push(values[0] as Column);
-                            values = &values[1..];
-                        }
-                        1 => {
-                            decoder.push_nulls(count).unwrap();
-                            expected.extend(std::iter::repeat_n(NULL, count));
-                        }
-                        2 => {
-                            decoder.skip(count).unwrap();
-                            values = &values[count..];
-                        }
-                        _ => {
-                            decoder.push_slice(count).unwrap();
-                            expected.extend(values[..count].iter().map(|&v| v as Column));
-                            values = &values[count..];
-                        }
+        let null: T = 77i64.as_();
+        for num_bits in 2..=8 * size_of::<U>() as u32 {
+            let page_values = random_values(&mut rnd, num_bits, 1000);
+            let data = encode_delta_binary_packed(&page_values);
+            let mut buffers = create_buffers(&allocator);
+            let mut decoder =
+                DeltaBinaryPackedDecoder::<T, U>::try_new(&data, &mut buffers, null).unwrap();
+            decoder.reserve(100 * page_values.len()).unwrap();
+            let mut expected: Vec<T> = vec![];
+            let mut values = page_values.as_slice();
+            while !values.is_empty() {
+                let count = rnd.random_range(0..=100).min(values.len());
+                match rnd.random_range(0..5) {
+                    0 => {
+                        decoder.push().unwrap();
+                        expected.push(values[0].as_());
+                        values = &values[1..];
+                    }
+                    1 => {
+                        decoder.push_nulls(count).unwrap();
+                        expected.extend(std::iter::repeat_n(null, count));
+                    }
+                    2 => {
+                        decoder.skip(count).unwrap();
+                        values = &values[count..];
+                    }
+                    _ => {
+                        decoder.push_slice(count).unwrap();
+                        expected.extend(values[..count].iter().map(|v| -> T { v.as_() }));
+                        values = &values[count..];
                     }
                 }
-                let column = buffers.data_vec.as_ptr().cast::<Column>();
-                let column = unsafe { std::slice::from_raw_parts(column, expected.len()) };
-                assert_eq!(column, expected, "{num_bits} bits");
             }
-        });
+            assert_eq!(read_column::<T>(&buffers, expected.len()), expected);
+        }
     }
 
-    #[test]
-    fn damaged_pages_decode_alike_in_any_pieces() {
+    /// Decodes damaged pages value by value and in larger pieces, which must read the same values
+    /// or both fail. Returns the number of pages that failed.
+    fn check_damaged_pages<T, U>() -> usize
+    where
+        T: Copy + Debug + PartialEq + WrappingAdd<Output = T> + 'static,
+        U: Delta + AsPrimitive<T>,
+        i64: AsPrimitive<T> + AsPrimitive<U>,
+    {
         const COUNT: usize = 300;
         let tas = TestAllocatorState::new();
         let allocator = tas.allocator();
         let mut rnd = StdRng::seed_from_u64(0xbadde17a);
-        let mut error_count = 0;
-        for_each_conversion!(|Column, Value| {
-            for round in 0..600 {
-                let num_bits = rnd.random_range(2..=Value::BITS);
-                let mut data =
-                    encode_delta_binary_packed(&random_values(&mut rnd, num_bits, COUNT));
-                if round % 3 == 0 {
-                    data.truncate(rnd.random_range(0..data.len()));
-                } else {
-                    // Most damage goes to the header and the bit widths of the first block.
-                    let end = if round % 3 == 1 { 20 } else { data.len() };
-                    let at = rnd.random_range(0..end.min(data.len()));
-                    data[at] = rnd.random();
+        let decode = |data: &[u8], piece: usize| -> ParquetResult<Vec<T>> {
+            let mut buffers = create_buffers(&allocator);
+            let mut decoder =
+                DeltaBinaryPackedDecoder::<T, U>::try_new(data, &mut buffers, 0i64.as_())?;
+            decoder.reserve(COUNT)?;
+            for at in (0..COUNT).step_by(piece) {
+                match piece {
+                    1 => decoder.push()?,
+                    _ => decoder.push_slice(piece.min(COUNT - at))?,
                 }
-                let piece = rnd.random_range(2..=COUNT);
-                let [one_by_one, in_pieces] = [1, piece].map(|piece| {
-                    let mut buffers = create_buffers(&allocator);
-                    let mut decoder =
-                        DeltaBinaryPackedDecoder::<Column, Value>::try_new(&data, &mut buffers, 0)
-                            .ok()?;
-                    decoder.reserve(COUNT).unwrap();
-                    for at in (0..COUNT).step_by(piece) {
-                        match piece {
-                            1 => decoder.push().ok()?,
-                            _ => decoder.push_slice(piece.min(COUNT - at)).ok()?,
-                        }
-                    }
-                    let column = buffers.data_vec.as_ptr().cast::<Column>();
-                    Some(unsafe { std::slice::from_raw_parts(column, COUNT) }.to_vec())
-                });
-                assert_eq!(one_by_one, in_pieces, "round {round}, pieces of {piece}");
-                error_count += one_by_one.is_none() as usize;
             }
-        });
-        // Both outcomes are common.
-        assert!((500..4300).contains(&error_count), "{error_count} errors");
+            Ok(read_column(&buffers, COUNT))
+        };
+        let mut error_count = 0;
+        for round in 0..600 {
+            let num_bits = rnd.random_range(2..=8 * size_of::<U>() as u32);
+            let mut data = encode_delta_binary_packed(&random_values(&mut rnd, num_bits, COUNT));
+            if round % 3 == 0 {
+                data.truncate(rnd.random_range(0..data.len()));
+            } else {
+                // Every other damaged byte is in the header or the bit widths of the first block.
+                let end = if round % 3 == 1 { 20 } else { data.len() };
+                let at = rnd.random_range(0..end.min(data.len()));
+                data[at] = rnd.random();
+            }
+            let piece = rnd.random_range(2..=COUNT);
+            let one_by_one = decode(&data, 1).ok();
+            let in_pieces = decode(&data, piece).ok();
+            assert_eq!(one_by_one, in_pieces, "round {round}, pieces of {piece}");
+            error_count += one_by_one.is_none() as usize;
+        }
+        error_count
+    }
+
+    fn read_column<T: Copy>(buffers: &ColumnChunkBuffers, count: usize) -> Vec<T> {
+        // The decoders write past the length of `data_vec`, into the capacity they reserved.
+        let column = buffers.data_vec.as_ptr().cast::<T>();
+        // SAFETY: the caller decoded `count` values.
+        unsafe { std::slice::from_raw_parts(column, count) }.to_vec()
+    }
+
+    // The pairs of column and page types that `decode_page` has decoders for.
+
+    #[test]
+    fn converts_values_in_random_pieces() {
+        check_conversion::<i8, i32>();
+        check_conversion::<i16, i32>();
+        check_conversion::<i32, i32>();
+        check_conversion::<i64, i32>();
+        check_conversion::<i8, i64>();
+        check_conversion::<i16, i64>();
+        check_conversion::<i32, i64>();
+        check_conversion::<i64, i64>();
+    }
+
+    #[test]
+    fn damaged_pages_decode_alike_in_any_pieces() {
+        let error_counts = [
+            check_damaged_pages::<i8, i32>(),
+            check_damaged_pages::<i16, i32>(),
+            check_damaged_pages::<i32, i32>(),
+            check_damaged_pages::<i64, i32>(),
+            check_damaged_pages::<i8, i64>(),
+            check_damaged_pages::<i16, i64>(),
+            check_damaged_pages::<i32, i64>(),
+            check_damaged_pages::<i64, i64>(),
+        ];
+        // Some pages fail, and some decode to other values.
+        assert!(
+            error_counts.iter().all(|count| (50..550).contains(count)),
+            "{error_counts:?}"
+        );
     }
 
     #[test]

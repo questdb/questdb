@@ -3,7 +3,7 @@
 //! These modules translate Parquet page payloads into QuestDB column buffers and
 //! share small conversion/iteration utilities used across decode paths.
 
-/// Random access to bit-packed integers.
+/// Bit-packed integers: reads at any position, and running sums of packed deltas.
 mod bit_unpack;
 /// Physical-to-logical value converters shared by primitive decoders.
 mod converters;
@@ -32,7 +32,8 @@ pub use bit_unpack::PackedValues;
 pub(crate) use bit_unpack::PACK_SIZE;
 pub use converters::*;
 pub use delta_binary_packed::DeltaBinaryPackedDecoder;
-pub(crate) use delta_binary_packed::{decode_delta_pack, MiniblockIterator};
+pub(crate) use delta_binary_packed::MiniblockIterator;
+pub(crate) use delta_length_array::decode_length_pack;
 pub use delta_length_array::DeltaLAVarcharSliceDecoder;
 pub use plain::{PlainBooleanDecoder, PlainPrimitiveDecoder};
 pub use rle::{RepeatN, RleBooleanDecoder, RleIterator};

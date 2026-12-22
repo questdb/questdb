@@ -224,6 +224,29 @@ fn decode_window(
     )
 }
 
+fn decode_filtered<const FILL_NULLS: bool>(
+    file: &TestFile,
+    ctx: &mut DecodeContext,
+    bufs: &mut RowGroupBuffers,
+    col_pairs: &[(i32, ColumnType)],
+    row_lo: usize,
+    row_hi: usize,
+    filter: &[i64],
+) -> ParquetResult<usize> {
+    decode_row_group_filtered::<FILL_NULLS>(
+        ctx,
+        bufs,
+        ColumnChunkSource::File(&file.parquet),
+        &file.parquet_meta_reader(),
+        0,
+        col_pairs,
+        0,
+        row_lo,
+        row_hi,
+        filter,
+    )
+}
+
 /// Decodes the rows `[row_lo, row_hi)` in windows, checks each window and the rows it retains, and
 /// returns the number of windows.
 fn check_windows(
@@ -514,17 +537,8 @@ fn check_filtered(
     let mut ctx = file.decode_context();
     let mut bufs = RowGroupBuffers::new(tas.allocator());
 
-    let decoded = decode_row_group_filtered::<false>(
-        &mut ctx,
-        &mut bufs,
-        ColumnChunkSource::File(&file.parquet),
-        &file.parquet_meta_reader(),
-        0,
-        &col_pairs,
-        0,
-        row_lo,
-        row_hi,
-        filter,
+    let decoded = decode_filtered::<false>(
+        file, &mut ctx, &mut bufs, &col_pairs, row_lo, row_hi, filter,
     )
     .unwrap();
     assert_eq!(decoded, filter.len());
@@ -543,17 +557,8 @@ fn check_filtered(
 
     for leaves_gaps in [false, true] {
         ctx.leaves_gaps = leaves_gaps;
-        let decoded = decode_row_group_filtered::<true>(
-            &mut ctx,
-            &mut bufs,
-            ColumnChunkSource::File(&file.parquet),
-            &file.parquet_meta_reader(),
-            0,
-            &col_pairs,
-            0,
-            row_lo,
-            row_hi,
-            filter,
+        let decoded = decode_filtered::<true>(
+            file, &mut ctx, &mut bufs, &col_pairs, row_lo, row_hi, filter,
         )
         .unwrap();
         assert_eq!(decoded, row_count);
@@ -593,14 +598,11 @@ fn filtered_decode_rejects_bad_filter_rows() {
     let mut ctx = file.decode_context();
     let mut bufs = RowGroupBuffers::new(tas.allocator());
     let mut decode = |bufs: &mut RowGroupBuffers, filter: &[i64]| {
-        decode_row_group_filtered::<false>(
+        decode_filtered::<false>(
+            &file,
             &mut ctx,
             bufs,
-            ColumnChunkSource::File(&file.parquet),
-            &file.parquet_meta_reader(),
-            0,
             &[(0, VARCHAR_SLICE)],
-            0,
             10,
             ROWS,
             filter,
@@ -680,7 +682,6 @@ fn plain_pages_decompress_into_the_column() {
         for version in [Version::V1, Version::V2] {
             // A page of 4 KB fits in the caches, so it takes the scratch buffer.
             for data_page_size in [None, Some(200_000), Some(4_096)] {
-                let column = TestColumn { ..column };
                 let file = write_file(&[column], ROWS, version, LZ4, data_page_size);
                 for (row_lo, row_hi) in [
                     (0, ROWS),
@@ -809,14 +810,11 @@ fn corrupt_pages_fail_cleanly() {
                 }
             }
             let filter: Vec<i64> = (0..ROWS as i64).step_by(101).collect();
-            let result = decode_row_group_filtered::<false>(
+            let result = decode_filtered::<false>(
+                &corrupt,
                 &mut ctx,
                 &mut bufs,
-                ColumnChunkSource::File(&corrupt.parquet),
-                &corrupt.parquet_meta_reader(),
-                0,
                 &[(0, VARCHAR_SLICE)],
-                0,
                 0,
                 ROWS,
                 &filter,
@@ -958,14 +956,11 @@ fn filtered_decode_with_gaps_reads_every_encoding() {
                         let mut ctx = file.decode_context();
                         ctx.leaves_gaps = true;
                         let mut bufs = RowGroupBuffers::new(tas.allocator());
-                        let decoded = decode_row_group_filtered::<true>(
+                        let decoded = decode_filtered::<true>(
+                            &file,
                             &mut ctx,
                             &mut bufs,
-                            ColumnChunkSource::File(&file.parquet),
-                            &file.parquet_meta_reader(),
-                            0,
                             &[(0, to_type)],
-                            0,
                             row_lo,
                             row_hi,
                             &filter,
@@ -1041,19 +1036,7 @@ fn pages_that_declare_more_rows_than_their_row_group_are_not_streamed() {
         assert_eq!(&read_string(&bufs.column_bufs[0], row), string);
     }
     let filter: Vec<i64> = (0..ROWS as i64).step_by(101).collect();
-    decode_row_group_filtered::<false>(
-        &mut ctx,
-        &mut bufs,
-        ColumnChunkSource::File(&file.parquet),
-        &file.parquet_meta_reader(),
-        0,
-        &col_pairs,
-        0,
-        0,
-        ROWS,
-        &filter,
-    )
-    .unwrap();
+    decode_filtered::<false>(&file, &mut ctx, &mut bufs, &col_pairs, 0, ROWS, &filter).unwrap();
     for (i, &row) in filter.iter().enumerate() {
         assert_eq!(read_string(&bufs.column_bufs[0], i), strings[row as usize]);
     }

@@ -112,7 +112,6 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
         final int filterId = atom.maybeAcquireFilter(workerId, owner, circuitBreaker);
 
         try {
-            final boolean isParquetFrame = task.isParquetFrame();
             final boolean useLateMaterialization = atom.shouldUseLateMaterialization(filterId, task);
 
             // The collector reads the rows of a task that is not count-only, so a frame decodes in windows only when
@@ -126,42 +125,11 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
             // A frame whose row count is inexact reports its decoded count once populated.
             final long frameRowCount = task.getFrameRowCount();
             record.init(frameMemory);
-            final PageFrameMemoryPool frameMemoryPool = frameMemory.getPool();
-            long rowLo = 0;
 
             if (frameMemory.hasColumnTops(atom.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
                 // Fall back to the Java filter when a filter column has a column top
                 // or the frame has type-cast columns, which the JIT does not handle.
-                final Function filter = atom.getFilter(filterId);
-
-                if (task.isCountOnly()) {
-                    long count = 0;
-                    do {
-                        final long rowHi = frameMemory.getWindowRowHi();
-                        for (long r = rowLo; r < rowHi; r++) {
-                            record.setRowIndex(r);
-                            if (filter.getBool(record)) {
-                                count++;
-                            }
-                        }
-                        rowLo = rowHi;
-                    } while (frameMemoryPool.nextWindow());
-                    task.setFilteredRowCount(count);
-                } else { // normal filter task
-                    do {
-                        final long rowHi = frameMemory.getWindowRowHi();
-                        final long filteredRowsLo = rows.size();
-                        AsyncFilterUtils.applyFilter(filter, rows, record, rowLo, rowHi);
-                        frameMemoryPool.retainWindowRows(rows, filteredRowsLo);
-                        rowLo = rowHi;
-                    } while (atom.hasMoreRowsToFilter(task, rows.size()) && frameMemoryPool.nextWindow());
-                    frameMemoryPool.finishWindows();
-
-                    if (isParquetFrame) {
-                        atom.getSelectivityStats(filterId).update(rows.size(), rowLo);
-                    }
-                    atom.materializeRows(task, record, useLateMaterialization);
-                }
+                atom.filterWithJavaFilter(task, record, filterId, useLateMaterialization);
                 return;
             }
 
@@ -170,6 +138,8 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
             final DirectLongList dataAddresses = task.getDataAddresses();
             final DirectLongList auxAddresses = task.getAuxAddresses();
             final CompiledFilter compiledFilter = atom.getCompiledFilter();
+            final PageFrameMemoryPool frameMemoryPool = frameMemory.getPool();
+            long rowLo = 0;
 
             // A partial compiled filter has no count-only variant: the rows it keeps must pass the Java filter too.
             if (task.isCountOnly() && !compiledFilter.isPartial()) {
@@ -216,11 +186,7 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
                     task.setFilteredRowCount(rows.size());
                     return;
                 }
-                frameMemoryPool.finishWindows();
-                if (isParquetFrame) {
-                    atom.getSelectivityStats(filterId).update(rows.size(), rowLo);
-                }
-                atom.materializeRows(task, record, useLateMaterialization);
+                atom.materializeRows(task, record, filterId, rowLo, useLateMaterialization);
 
                 // Pre-touch native columns, if asked.
                 if (frameMemory.getFrameFormat() == PartitionFormat.NATIVE) {

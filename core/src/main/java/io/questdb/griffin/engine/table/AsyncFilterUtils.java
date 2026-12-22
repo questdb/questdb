@@ -147,6 +147,25 @@ public class AsyncFilterUtils {
     }
 
     /**
+     * Counts the rows of {@code [rowLo, rowHi)} that pass the filter.
+     */
+    public static long countRows(
+            @NotNull Function filter,
+            @NotNull PageFrameMemoryRecord record,
+            long rowLo,
+            long rowHi
+    ) {
+        long count = 0;
+        for (long r = rowLo; r < rowHi; r++) {
+            record.setRowIndex(r);
+            if (filter.getBool(record)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
      * Keeps in {@code rows} from position {@code rowsLo} on, in their order, the rows of the frame {@code record}
      * reads that {@code filter} passes as well: the residual filter, over the rows a partial compiled filter kept, see
      * {@link CompiledFilter#isPartial}.

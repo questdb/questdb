@@ -29,8 +29,10 @@ use crate::parquet_read::slicer::rle::RleDictionarySlicer;
 use crate::parquet_read::slicer::{
     DataPageFixedSlicer, DeltaBytesArraySlicer, DeltaLengthArraySlicer, PlainVarSlicer,
 };
+use crate::parquet_read::varchar_entries::AUX_ENTRY_SIZE;
 use crate::parquet_read::varchar_window::VarcharWindowStream;
 use crate::parquet_read::{ColumnChunkBuffers, ColumnWindow, ExternalColumnView, PageBufferPool};
+use crate::parquet_write::varchar::SLICE_NULL_HEADER;
 use parquet2::deserialize::{HybridDecoderBitmapIter, HybridEncoded};
 
 use parquet2::encoding::{hybrid_rle, Encoding};
@@ -165,7 +167,7 @@ impl ColumnChunkBuffers {
     /// the frame; only the entries of the window are valid.
     pub(super) fn publish_window(&mut self, row_lo: usize, window_lo: usize) -> ParquetResult<()> {
         self.refresh_ptrs()?;
-        let shift = (window_lo - row_lo) * super::varchar_entries::AUX_ENTRY_SIZE;
+        let shift = (window_lo - row_lo) * AUX_ENTRY_SIZE;
         self.aux_ptr = self.aux_ptr.wrapping_sub(shift);
         self.aux_size += shift;
         Ok(())
@@ -195,11 +197,9 @@ impl ColumnChunkBuffers {
         rows: &[i64],
         frame_row_count: usize,
     ) -> ParquetResult<()> {
-        const ENTRY_SIZE: usize = super::varchar_entries::AUX_ENTRY_SIZE;
-        const FLAG_NULL: u64 = 4;
         // `publish_window` shifted aux_ptr so that the window ends at aux_size.
-        let window_hi = self.aux_size / ENTRY_SIZE;
-        let window_lo = window_hi - self.aux_vec.len() / ENTRY_SIZE;
+        let window_hi = self.aux_size / AUX_ENTRY_SIZE;
+        let window_lo = window_hi - self.aux_vec.len() / AUX_ENTRY_SIZE;
         if window_hi > frame_row_count {
             return Err(fmt_err!(
                 InvalidType,
@@ -221,7 +221,7 @@ impl ColumnChunkBuffers {
                     window_hi
                 ));
             }
-            let entry = &self.aux_vec[(row - window_lo) * ENTRY_SIZE..][..4];
+            let entry = &self.aux_vec[(row - window_lo) * AUX_ENTRY_SIZE..][..4];
             let header = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
             size += (header >> 4) as usize;
         }
@@ -229,7 +229,7 @@ impl ColumnChunkBuffers {
         let Some(window) = &mut self.window else {
             return Err(fmt_err!(InvalidType, "no window is open"));
         };
-        let retained_size = frame_row_count * ENTRY_SIZE;
+        let retained_size = frame_row_count * AUX_ENTRY_SIZE;
         if window.retained_aux.is_empty() {
             window.retained_aux.reserve(retained_size)?;
             // SAFETY: the capacity is reserved. The entries that no call writes stay
@@ -240,7 +240,7 @@ impl ColumnChunkBuffers {
                 InvalidType,
                 "the frame has {} rows, but had {} in the last window",
                 frame_row_count,
-                window.retained_aux.len() / ENTRY_SIZE
+                window.retained_aux.len() / AUX_ENTRY_SIZE
             ));
         }
         let retained = window.retained_aux.as_mut_ptr();
@@ -254,12 +254,12 @@ impl ColumnChunkBuffers {
                 let from = self
                     .aux_vec
                     .as_ptr()
-                    .add((row - window_lo) * ENTRY_SIZE)
+                    .add((row - window_lo) * AUX_ENTRY_SIZE)
                     .cast::<u64>();
-                let to = retained.add(row * ENTRY_SIZE).cast::<u64>();
+                let to = retained.add(row * AUX_ENTRY_SIZE).cast::<u64>();
                 let header = from.read_unaligned();
                 to.write_unaligned(header);
-                if header & FLAG_NULL != 0 {
+                if header & u64::from(SLICE_NULL_HEADER) != 0 {
                     to.add(1).write_unaligned(0);
                     continue;
                 }

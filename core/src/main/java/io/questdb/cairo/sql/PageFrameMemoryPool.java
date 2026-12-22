@@ -914,13 +914,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                     throw th;
                 }
             }
-            frameMemory.currentDecodedFrameBuffers = parquetBuffers;
-            frameMemory.pageAddresses = parquetBuffers.pageAddresses;
-            frameMemory.auxPageAddresses = parquetBuffers.auxPageAddresses;
-            frameMemory.pageSizes = parquetBuffers.pageSizes;
-            frameMemory.auxPageSizes = parquetBuffers.auxPageSizes;
-            frameMemory.columnTopRows = parquetBuffers.columnTopRows;
-            frameMemory.columnOffset = 0; // parquet buffers use 0 offset
+            bindFrameMemory(parquetBuffers);
         }
 
         frameMemory.frameIndex = frameIndex;
@@ -993,13 +987,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                     throw th;
                 }
             }
-            frameMemory.currentDecodedFrameBuffers = parquetBuffers;
-            frameMemory.pageAddresses = parquetBuffers.pageAddresses;
-            frameMemory.auxPageAddresses = parquetBuffers.auxPageAddresses;
-            frameMemory.pageSizes = parquetBuffers.pageSizes;
-            frameMemory.auxPageSizes = parquetBuffers.auxPageSizes;
-            frameMemory.columnTopRows = parquetBuffers.columnTopRows;
-            frameMemory.columnOffset = 0; // parquet buffers use 0 offset
+            bindFrameMemory(parquetBuffers);
         }
 
         frameMemory.frameIndex = frameIndex;
@@ -1072,13 +1060,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             frameMemory.clear();
             throw th;
         }
-        frameMemory.currentDecodedFrameBuffers = parquetBuffers;
-        frameMemory.pageAddresses = parquetBuffers.pageAddresses;
-        frameMemory.auxPageAddresses = parquetBuffers.auxPageAddresses;
-        frameMemory.pageSizes = parquetBuffers.pageSizes;
-        frameMemory.auxPageSizes = parquetBuffers.auxPageSizes;
-        frameMemory.columnTopRows = parquetBuffers.columnTopRows;
-        frameMemory.columnOffset = 0;
+        bindFrameMemory(parquetBuffers);
         frameMemory.frameIndex = frameIndex;
         frameMemory.frameFormat = getDecodedFrameFormat(frameIndex, addressCache.getFrameFormat(frameIndex));
         return frameMemory;
@@ -1127,13 +1109,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             frameMemory.clear();
             throw th;
         }
-        frameMemory.currentDecodedFrameBuffers = parquetBuffers;
-        frameMemory.pageAddresses = parquetBuffers.pageAddresses;
-        frameMemory.auxPageAddresses = parquetBuffers.auxPageAddresses;
-        frameMemory.pageSizes = parquetBuffers.pageSizes;
-        frameMemory.auxPageSizes = parquetBuffers.auxPageSizes;
-        frameMemory.columnTopRows = parquetBuffers.columnTopRows;
-        frameMemory.columnOffset = 0;
+        bindFrameMemory(parquetBuffers);
         frameMemory.frameIndex = frameIndex;
         frameMemory.frameFormat = getDecodedFrameFormat(frameIndex, addressCache.getFrameFormat(frameIndex));
         return frameMemory;
@@ -1244,13 +1220,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             frameMemory.clear();
             throw th;
         }
-        frameMemory.currentDecodedFrameBuffers = parquetBuffers;
-        frameMemory.pageAddresses = parquetBuffers.pageAddresses;
-        frameMemory.auxPageAddresses = parquetBuffers.auxPageAddresses;
-        frameMemory.pageSizes = parquetBuffers.pageSizes;
-        frameMemory.auxPageSizes = parquetBuffers.auxPageSizes;
-        frameMemory.columnTopRows = parquetBuffers.columnTopRows;
-        frameMemory.columnOffset = 0; // parquet buffers use 0 offset
+        bindFrameMemory(parquetBuffers);
         frameMemory.frameIndex = frameIndex;
         frameMemory.frameFormat = PartitionFormat.PARQUET;
         return frameMemory;
@@ -1791,6 +1761,16 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         decodeColumns.add(parquetIdx);
         decodeColumns.add(decodeType);
         return slot;
+    }
+
+    private void bindFrameMemory(DecodedFrameBuffers buffers) {
+        frameMemory.currentDecodedFrameBuffers = buffers;
+        frameMemory.pageAddresses = buffers.pageAddresses;
+        frameMemory.auxPageAddresses = buffers.auxPageAddresses;
+        frameMemory.pageSizes = buffers.pageSizes;
+        frameMemory.auxPageSizes = buffers.auxPageSizes;
+        frameMemory.columnTopRows = buffers.columnTopRows;
+        frameMemory.columnOffset = 0; // parquet buffers use 0 offset
     }
 
     private void buildColumnIdMap(ParquetDecoder decoder) {

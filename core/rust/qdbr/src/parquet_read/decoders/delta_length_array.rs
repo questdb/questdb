@@ -5,18 +5,16 @@
 //! 32 at a time, and `push_slice` batches the work to avoid per-value function
 //! call overhead.
 
-use crate::parquet::error::{fmt_err, ParquetResult};
+use crate::parquet::error::{fmt_err, ParquetError, ParquetResult};
 use crate::parquet_read::column_sink::Pushable;
 use crate::parquet_read::decoders::bit_unpack::PACK_SIZE;
 use crate::parquet_read::decoders::delta_binary_packed::{
     decode_delta_pack, Miniblock, MiniblockIterator,
 };
+use crate::parquet_read::varchar_entries::{push_entry_gap, AUX_ENTRY_SIZE, MAX_VARCHAR_LENGTH};
 use crate::parquet_read::ColumnChunkBuffers;
 use crate::parquet_write::varchar::SLICE_NULL_HEADER;
 use std::ops::Range;
-
-const AUX_ENTRY_SIZE: usize = 16;
-const MAX_VARCHAR_LENGTH: i32 = (1 << 28) - 1; // 28 bits for length in header
 
 /// A VarcharSlice decoder for DELTA_LENGTH_BYTE_ARRAY pages.
 ///
@@ -113,47 +111,17 @@ impl<'a> DeltaLAVarcharSliceDecoder<'a> {
             }
         }
 
-        let num_bits = self.miniblock.num_bits as usize;
-        // i32 lengths only pack into widths 0..=32; a wider field comes from a
-        // foreign or corrupt page. Without this guard decode_delta_pack panics,
-        // aborting the JVM over JNI. Mirrors the guard in
-        // DeltaBinaryPackedDecoder::next_pack.
-        if num_bits > 32 {
-            return Err(fmt_err!(
-                Layout,
-                "DELTA_LENGTH_BYTE_ARRAY bit width {} exceeds 32-bit length width",
-                num_bits
-            ));
-        }
-        let pack_size = PACK_SIZE * num_bits / 8;
-        let offset = self.miniblock_pack_index * pack_size;
-        // Bounds-checked slice rather than from_raw_parts: with num_bits <= 32
-        // the pack always lies within the miniblock, but the checked get()
-        // turns any miniblock-size inconsistency into an error instead of
-        // out-of-bounds UB.
-        let data = self
-            .miniblock
-            .data
-            .get(offset..)
-            .filter(|data| data.len() >= pack_size)
-            .ok_or_else(|| {
-                fmt_err!(
-                    Layout,
-                    "DELTA_LENGTH_BYTE_ARRAY pack exceeds miniblock size"
-                )
-            })?;
-        self.miniblock_pack_index += 1;
-
         // SAFETY: `lengths` takes a pack.
         self.last_length = unsafe {
-            decode_delta_pack(
-                data,
-                num_bits,
+            decode_length_pack(
+                &self.miniblock,
+                self.miniblock_pack_index,
                 self.iterator.min_delta,
                 self.last_length,
                 self.lengths.as_mut_ptr(),
             )
-        };
+        }?;
+        self.miniblock_pack_index += 1;
         self.length_index = 0;
         Ok(())
     }
@@ -162,7 +130,7 @@ impl<'a> DeltaLAVarcharSliceDecoder<'a> {
     /// a pointer to the start of the string value.
     #[inline(always)]
     fn advance_data(&mut self, len: i32) -> ParquetResult<*const u8> {
-        if !(0..=MAX_VARCHAR_LENGTH).contains(&len) {
+        if !(0..=MAX_VARCHAR_LENGTH as i32).contains(&len) {
             return Err(fmt_err!(
                 Layout,
                 "invalid string length in DELTA_LENGTH_BYTE_ARRAY page: {}",
@@ -245,10 +213,8 @@ impl Pushable for DeltaLAVarcharSliceDecoder<'_> {
     }
 
     fn push_gap(&mut self, count: usize) -> ParquetResult<()> {
-        let aux = &mut self.buffers.aux_vec;
-        debug_assert!(aux.capacity() - aux.len() >= count * AUX_ENTRY_SIZE);
-        // SAFETY: decode paths reserve the output upfront, and no reader reads the rows of a gap.
-        unsafe { aux.set_len(aux.len() + count * AUX_ENTRY_SIZE) };
+        // SAFETY: decode paths reserve the output upfront.
+        unsafe { push_entry_gap(&mut self.buffers.aux_vec, count) };
         Ok(())
     }
 
@@ -309,6 +275,53 @@ impl Pushable for DeltaLAVarcharSliceDecoder<'_> {
     }
 }
 
+/// Decodes pack `index` of a miniblock of string lengths to `output` and returns the last length of
+/// the pack. `last_length` is the length before it. Fails for a pack that [`decode_delta_pack`]
+/// would panic on, which only a corrupt page has.
+///
+/// # Safety
+/// `output` must have room for a pack.
+#[inline(always)]
+pub(crate) unsafe fn decode_length_pack(
+    miniblock: &Miniblock<'_>,
+    index: usize,
+    min_delta: i32,
+    last_length: i32,
+    output: *mut i32,
+) -> ParquetResult<i32> {
+    let num_bits = miniblock.num_bits as usize;
+    let pack_size = PACK_SIZE * num_bits / 8;
+    let data = miniblock
+        .data
+        .get(index * pack_size..)
+        .filter(|data| num_bits <= 32 && data.len() >= pack_size)
+        .ok_or_else(|| invalid_length_pack(num_bits))?;
+    Ok(decode_delta_pack(
+        data,
+        num_bits,
+        min_delta,
+        last_length,
+        output,
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_length_pack(num_bits: usize) -> ParquetError {
+    if num_bits > 32 {
+        fmt_err!(
+            Layout,
+            "DELTA_LENGTH_BYTE_ARRAY bit width {} exceeds 32-bit length width",
+            num_bits
+        )
+    } else {
+        fmt_err!(
+            Layout,
+            "DELTA_LENGTH_BYTE_ARRAY pack exceeds miniblock size"
+        )
+    }
+}
+
 /// Writes the entries of strings that lie one after the other from `value` on. Returns their total
 /// size and all bits that any of the lengths has, for [`check_end`]. Until that has checked them,
 /// no reader may follow the addresses.
@@ -348,7 +361,7 @@ unsafe fn write_strings(
 /// that a valid one can.
 #[inline(always)]
 fn check_end(bits: u32, end: usize, data_len: usize) -> ParquetResult<usize> {
-    if bits > MAX_VARCHAR_LENGTH as u32 || end > data_len {
+    if bits > MAX_VARCHAR_LENGTH || end > data_len {
         return Err(fmt_err!(Layout, "string data extends beyond page boundary"));
     }
     Ok(end)

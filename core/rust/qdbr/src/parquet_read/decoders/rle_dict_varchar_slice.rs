@@ -10,12 +10,11 @@ use crate::parquet_read::column_sink::Pushable;
 use crate::parquet_read::decoders::dictionary::{for_each_packed_index, BaseVarDictDecoder};
 use crate::parquet_read::decoders::{try_reserve_dict_values, RepeatN, RleIterator};
 use crate::parquet_read::page::DictPage;
+use crate::parquet_read::varchar_entries::{push_entry_gap, AUX_ENTRY_SIZE};
 use crate::parquet_read::ColumnChunkBuffers;
 use crate::parquet_write::varchar::SLICE_NULL_HEADER;
 
 use parquet2::encoding::hybrid_rle::Decoder;
-
-const AUX_ENTRY_SIZE: usize = 16;
 
 pub struct RleDictVarcharSliceDecoder<'a> {
     buffers: &'a mut ColumnChunkBuffers,
@@ -164,10 +163,8 @@ impl Pushable for RleDictVarcharSliceDecoder<'_> {
     }
 
     fn push_gap(&mut self, count: usize) -> ParquetResult<()> {
-        let aux = &mut self.buffers.aux_vec;
-        debug_assert!(aux.capacity() - aux.len() >= count * AUX_ENTRY_SIZE);
-        // SAFETY: decode paths reserve the output upfront, and no reader reads the rows of a gap.
-        unsafe { aux.set_len(aux.len() + count * AUX_ENTRY_SIZE) };
+        // SAFETY: decode paths reserve the output upfront.
+        unsafe { push_entry_gap(&mut self.buffers.aux_vec, count) };
         Ok(())
     }
 

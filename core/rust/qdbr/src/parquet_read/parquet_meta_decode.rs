@@ -529,8 +529,8 @@ const MIN_STREAMED_SIZE: usize = 256 * 1024;
 /// Decodes the rows `[row_group_lo, row_group_hi)` of a row group a window at a time, so that the
 /// strings of its large VARCHAR columns never leave the CPU cache.
 ///
-/// The first call takes `window_lo == row_group_lo`. It opens the columns that
-/// [`WindowedPage::find`] accepts and decodes all rows of every other column. Each further call
+/// The first call takes `window_lo == row_group_lo`. It opens the columns that a stream can decode
+/// and decodes all rows of every other column. Each further call
 /// takes the end of the window before and overwrites that window's strings with those of the next
 /// one. The caller passes the same arguments and buffers each time and decodes nothing else into the
 /// buffers in between.
@@ -578,6 +578,7 @@ pub fn decode_row_group_window(
     row_group_bufs.ensure_n_columns(col_pairs.len())?;
 
     if window_lo == row_group_lo {
+        let mut pages = Vec::with_capacity(col_pairs.len());
         let mut windowed_size = 0usize;
         for &(column_idx, to_column_type) in col_pairs {
             let page = find_windowed_page(
@@ -589,13 +590,14 @@ pub fn decode_row_group_window(
                 col_count,
                 window_size,
             )?;
-            if let Some((page, _, prepared)) = page {
+            if let Some((page, _, prepared)) = &page {
                 // The strings of the requested rows only, and their entries.
                 let rows = row_group_hi - row_group_lo;
                 let size = page.uncompressed_size() as u128 * rows as u128
                     / (prepared.num_values.max(1) as u128);
                 windowed_size += size as usize + rows * AUX_ENTRY_SIZE;
             }
+            pages.push(page);
         }
         if windowed_size < window_size.saturating_mul(MIN_WINDOW_COUNT) {
             decode_row_group(
@@ -617,17 +619,10 @@ pub fn decode_row_group_window(
         // Releases the varchar-slice reuse pool on every exit path, as decode_row_group does.
         let mut ctx_guard = VarcharSliceBufGuard::new(ctx);
         let ctx = ctx_guard.ctx();
-        for (dest_col_idx, &(column_idx, to_column_type)) in col_pairs.iter().enumerate() {
+        for (dest_col_idx, (&(column_idx, to_column_type), page)) in
+            col_pairs.iter().zip(pages).enumerate()
+        {
             let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_idx];
-            let page = find_windowed_page(
-                &source,
-                parquet_meta_reader,
-                &rg_block,
-                column_idx as usize,
-                to_column_type,
-                col_count,
-                window_size,
-            )?;
             if let Some((page, col_data, prepared)) = page {
                 column_chunk_bufs.reset();
                 let is_ascii = prepared.col_info.ascii.unwrap_or(false);

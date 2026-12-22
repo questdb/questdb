@@ -29,7 +29,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemory;
-import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -95,7 +94,6 @@ public class AsyncFilteredRecordCursorFactory extends AbstractAsyncFilteredRecor
     ) {
         final AsyncFilterAtom atom = task.getFrameSequence(AsyncFilterAtom.class).getAtom();
 
-        final boolean isParquetFrame = task.isParquetFrame();
         final boolean owner = stealingFrameSequence != null && stealingFrameSequence == task.getFrameSequence();
         final int filterId = atom.maybeAcquireFilter(workerId, owner, circuitBreaker);
         // The slot is held from here on, so everything below belongs inside the try that releases
@@ -116,44 +114,13 @@ public class AsyncFilteredRecordCursorFactory extends AbstractAsyncFilteredRecor
             final long frameRowCount = task.getFrameRowCount();
             record.init(frameMemory);
 
-            final PageFrameMemoryPool frameMemoryPool = frameMemory.getPool();
             final DirectLongList rows = task.getFilteredRows();
             rows.clear();
+            atom.filterWithJavaFilter(task, record, filterId, useLateMaterialization);
 
-            final Function filter = atom.getFilter(filterId);
-            long rowLo = 0;
-            if (task.isCountOnly()) {
-                long count = 0;
-                do {
-                    final long rowHi = frameMemory.getWindowRowHi();
-                    for (long r = rowLo; r < rowHi; r++) {
-                        record.setRowIndex(r);
-                        if (filter.getBool(record)) {
-                            count++;
-                        }
-                    }
-                    rowLo = rowHi;
-                } while (frameMemoryPool.nextWindow());
-                task.setFilteredRowCount(count);
-            } else { // normal filter task
-                do {
-                    final long rowHi = frameMemory.getWindowRowHi();
-                    final long filteredRowsLo = rows.size();
-                    AsyncFilterUtils.applyFilter(filter, rows, record, rowLo, rowHi);
-                    frameMemoryPool.retainWindowRows(rows, filteredRowsLo);
-                    rowLo = rowHi;
-                } while (atom.hasMoreRowsToFilter(task, rows.size()) && frameMemoryPool.nextWindow());
-                frameMemoryPool.finishWindows();
-
-                if (isParquetFrame) {
-                    atom.getSelectivityStats(filterId).update(rows.size(), rowLo);
-                }
-                atom.materializeRows(task, record, useLateMaterialization);
-
-                // Pre-touch native columns, if asked.
-                if (frameMemory.getFrameFormat() == PartitionFormat.NATIVE) {
-                    atom.preTouchColumns(record, rows, frameRowCount);
-                }
+            // Pre-touch native columns, if asked.
+            if (!task.isCountOnly() && frameMemory.getFrameFormat() == PartitionFormat.NATIVE) {
+                atom.preTouchColumns(record, rows, frameRowCount);
             }
         } finally {
             atom.releaseFilter(filterId);

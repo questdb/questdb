@@ -6,7 +6,7 @@
 //! with a byte shuffle, which moves each value to a lane of its own, and a shift per lane.
 //!
 //! The deltas of DELTA_BINARY_PACKED pages unpack and add up in packs of 32, see [`Delta`]. Vectors
-//! do it for narrow deltas on x86-64, and code of its own for each bit width does the rest.
+//! do it for narrow deltas on x86-64, and scalar code generated for each bit width does the rest.
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use num_traits::{AsPrimitive, WrappingAdd};
@@ -372,6 +372,7 @@ where
     U: AsPrimitive<T> + WrappingAdd,
     u64: AsPrimitive<U>,
 {
+    // The compiler drops the code of the widths that `U` cannot have.
     if WIDTH > 8 * size_of::<U>() {
         unreachable!("invalid bit width {WIDTH}");
     }

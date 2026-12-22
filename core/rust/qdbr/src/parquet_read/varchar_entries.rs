@@ -1,13 +1,17 @@
 //! Turns the string lengths of a VARCHAR page into the lengths of its rows, and those into the
 //! 16-byte entries that point at the strings.
 
+use crate::allocator::AcVec;
 use crate::parquet::error::{fmt_err, ParquetError, ParquetResult};
 use crate::parquet_write::varchar::SLICE_NULL_HEADER;
 
 /// Bytes of the entry of a row.
 pub(super) const AUX_ENTRY_SIZE: usize = 16;
 
-/// The length of a row that is NULL. All its bits are set, which [`expand_group`] relies on.
+/// The header of an entry has 28 bits for the length of the string.
+pub(super) const MAX_VARCHAR_LENGTH: u32 = (1 << 28) - 1;
+
+/// The length of a row that is NULL. All its bits are set, which [`expand_groups`] relies on.
 pub(super) const NULL_LENGTH: i32 = -1;
 
 /// Rows that a byte of the definition levels covers.
@@ -266,6 +270,16 @@ mod avx2 {
     }
 }
 
+/// Appends `count` entries to `aux` without writing them, for rows that no reader reads.
+///
+/// # Safety
+/// `aux` must have the capacity for them.
+#[inline(always)]
+pub(super) unsafe fn push_entry_gap(aux: &mut AcVec<u8>, count: usize) {
+    debug_assert!(aux.capacity() - aux.len() >= count * AUX_ENTRY_SIZE);
+    aux.set_len(aux.len() + count * AUX_ENTRY_SIZE);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,18 +311,18 @@ mod tests {
             }
             if count % 8 != 0 {
                 // Bits past the count do not matter.
-                *bits.last_mut().expect("last") |= 0xffu8 << (count % 8);
+                *bits.last_mut().unwrap() |= 0xffu8 << (count % 8);
             }
             let mut strings = (0..).map(|i| i * 3);
             let expected: Vec<i32> = is_set
                 .iter()
                 .map(|&is_set| match is_set {
-                    true => strings.next().expect("length"),
+                    true => strings.next().unwrap(),
                     false => NULL_LENGTH,
                 })
                 .collect();
 
-            let after = expand_lengths(&mut lengths, row, next, &bits, count).expect("expand");
+            let after = expand_lengths(&mut lengths, row, next, &bits, count).unwrap();
             assert_eq!(after, next + string_count, "round {round}");
             assert_eq!(&lengths[row..row + count], expected, "round {round}");
             let unread: Vec<i32> = (0..rest).map(|i| (string_count + i) as i32 * 3).collect();
@@ -318,15 +332,12 @@ mod tests {
 
     #[test]
     fn totals_lengths_without_nulls() {
-        let longest = (1 << 28) - 1;
+        let longest = MAX_VARCHAR_LENGTH as i32;
         let lengths = [NULL_LENGTH, 0, 1, longest, NULL_LENGTH, longest, 7, 0];
         for count in 0..lengths.len() * 5 {
             let lengths: Vec<i32> = lengths.iter().copied().cycle().take(count).collect();
-            // By hand: 1 + 2 * longest + 7 in each round of eight.
-            let last_round = [0, 0, 0, 1, 1 + longest, 1 + longest, 1 + 2 * longest];
-            let last_round = last_round.get(count % 8).copied();
-            let last_round = last_round.unwrap_or(8 + 2 * longest) as usize;
-            let expected = count / 8 * (8 + 2 * longest as usize) + last_round;
+            let without_nulls = lengths.iter().filter(|&&length| length != NULL_LENGTH);
+            let expected: usize = without_nulls.map(|&length| length as usize).sum();
             assert_eq!(total_length(&lengths), expected, "{count} lengths");
             assert_eq!(sum_lengths(&lengths), expected, "{count} lengths");
         }
@@ -336,7 +347,7 @@ mod tests {
     fn expands_bits_past_the_end_of_a_bitmap_to_nulls() {
         let mut lengths = vec![0; 20 + LENGTHS_PADDING];
         lengths[17..20].copy_from_slice(&[5, 6, 7]);
-        let after = expand_lengths(&mut lengths, 0, 17, &[0b111], 20).expect("expand");
+        let after = expand_lengths(&mut lengths, 0, 17, &[0b111], 20).unwrap();
         assert_eq!(after, 20);
         let mut expected = vec![NULL_LENGTH; 20];
         expected[..3].copy_from_slice(&[5, 6, 7]);
@@ -381,7 +392,7 @@ mod tests {
                     .map(|_| match rng.random_range(0..5) {
                         0 => NULL_LENGTH,
                         1 => 0,
-                        2 => (1 << 28) - 1,
+                        2 => MAX_VARCHAR_LENGTH as i32,
                         _ => rng.random_range(1..200),
                     })
                     .collect();

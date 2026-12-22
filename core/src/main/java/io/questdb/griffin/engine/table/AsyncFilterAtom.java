@@ -28,6 +28,8 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameMemory;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
@@ -191,6 +193,40 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
     }
 
     /**
+     * Filters or counts the rows of the task's page frame, which {@code record} reads, with the Java filter.
+     */
+    public void filterWithJavaFilter(
+            PageFrameReduceTask task,
+            PageFrameMemoryRecord record,
+            int filterId,
+            boolean isLateMaterialization
+    ) {
+        final Function filter = getFilter(filterId);
+        final PageFrameMemory frameMemory = task.getFrameMemory();
+        final PageFrameMemoryPool frameMemoryPool = frameMemory.getPool();
+        long rowLo = 0;
+        if (task.isCountOnly()) {
+            long count = 0;
+            do {
+                final long rowHi = frameMemory.getWindowRowHi();
+                count += AsyncFilterUtils.countRows(filter, record, rowLo, rowHi);
+                rowLo = rowHi;
+            } while (frameMemoryPool.nextWindow());
+            task.setFilteredRowCount(count);
+            return;
+        }
+        final DirectLongList rows = task.getFilteredRows();
+        do {
+            final long rowHi = frameMemory.getWindowRowHi();
+            final long filteredRowsLo = rows.size();
+            AsyncFilterUtils.applyFilter(filter, rows, record, rowLo, rowHi);
+            frameMemoryPool.retainWindowRows(rows, filteredRowsLo);
+            rowLo = rowHi;
+        } while (hasMoreRowsToFilter(task, rows.size()) && frameMemoryPool.nextWindow());
+        materializeRows(task, record, filterId, rowLo, isLateMaterialization);
+    }
+
+    /**
      * Whether the collector reads rows of the task past the {@code filteredRowCount} first ones: not when it stopped
      * the sequence, nor when it reaches its LIMIT with these.
      */
@@ -200,11 +236,21 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
     }
 
     /**
-     * Completes a task that filtered its page frame: keeps the filtered rows that the collector reads, and with late
-     * materialization adds their remaining columns to the frame memory.
+     * Completes a task that filtered the first {@code scannedRowCount} rows of its page frame: keeps the filtered rows
+     * that the collector reads, and with late materialization adds their remaining columns to the frame memory.
      */
-    public void materializeRows(PageFrameReduceTask task, PageFrameMemoryRecord record, boolean isLateMaterialization) {
+    public void materializeRows(
+            PageFrameReduceTask task,
+            PageFrameMemoryRecord record,
+            int filterId,
+            long scannedRowCount,
+            boolean isLateMaterialization
+    ) {
         final DirectLongList rows = task.getFilteredRows();
+        task.getFrameMemory().getPool().finishWindows();
+        if (task.isParquetFrame()) {
+            getSelectivityStats(filterId).update(rows.size(), scannedRowCount);
+        }
         if (!task.getFrameSequence().isActive()) {
             // The collector drops the rows of the tasks in flight when it stops the sequence.
             rows.clear();

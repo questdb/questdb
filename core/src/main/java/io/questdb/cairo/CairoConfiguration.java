@@ -1283,9 +1283,8 @@ public interface CairoConfiguration {
     long getSqlParquetCacheMemorySize();
 
     /**
-     * The bytes of decoded strings and their entries that a query keeps at a time while it scans the large VARCHAR columns of a Parquet
-     * row group, or zero to decode row groups whole. See
-     * {@link io.questdb.cairo.sql.PageFrameMemoryPool#navigateToWindow}.
+     * Bytes of decoded strings and their entries that a scan of the large VARCHAR columns of a Parquet row group keeps
+     * at a time, see {@link io.questdb.cairo.sql.PageFrameMemoryPool#navigateToWindow}. Zero decodes row groups whole.
      */
     int getSqlParquetDecodeWindowSize();
 

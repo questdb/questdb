@@ -19,16 +19,15 @@ use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::decode::{
     decode_null_bitmap, sliced_data_requires_decompression, split_levels,
 };
-use crate::parquet_read::decoders::{decode_delta_pack, MiniblockIterator, PACK_SIZE};
+use crate::parquet_read::decoders::{decode_length_pack, MiniblockIterator, PACK_SIZE};
 use crate::parquet_read::lz4_stream::{Lz4Stream, HISTORY_SIZE};
 use crate::parquet_read::page::{split_buffer, DataPage};
 use crate::parquet_read::varchar_entries::{
     expand_lengths, not_enough_lengths, total_length, write_entries, write_entry, AUX_ENTRY_SIZE,
-    LENGTHS_PADDING, NULL_LENGTH,
+    LENGTHS_PADDING, MAX_VARCHAR_LENGTH, NULL_LENGTH,
 };
 use crate::parquet_read::ColumnChunkBuffers;
 
-const MAX_VARCHAR_LENGTH: u32 = (1 << 28) - 1; // 28 bits for length in header
 /// The bytes `VarcharWindowStream::skip_rows` decodes at a time.
 const SKIP_WINDOW_SIZE: usize = 4 * HISTORY_SIZE;
 
@@ -455,41 +454,21 @@ fn decode_string_lengths(
     'miniblocks: while packs.len() > 0 {
         let miniblock = iterator.next_miniblock()?.ok_or_else(not_enough_lengths)?;
         let min_delta = iterator.min_delta;
-        let num_bits = miniblock.num_bits as usize;
-        // decode_delta_pack panics on a wider field, which only a corrupt page has.
-        if num_bits > 32 {
-            return Err(fmt_err!(
-                Layout,
-                "DELTA_LENGTH_BYTE_ARRAY bit width {} exceeds 32-bit length width",
-                num_bits
-            ));
-        }
-        let pack_size = PACK_SIZE * num_bits / 8;
         for i in 0..packs_per_miniblock {
             let Some(pack) = packs.next() else {
                 break 'miniblocks;
             };
-            let data = miniblock
-                .data
-                .get(i * pack_size..)
-                .filter(|data| data.len() >= pack_size)
-                .ok_or_else(|| {
-                    fmt_err!(
-                        Layout,
-                        "DELTA_LENGTH_BYTE_ARRAY pack exceeds miniblock size"
-                    )
-                })?;
             if pack.len() == PACK_SIZE {
                 // SAFETY: `pack` has room for a pack.
                 length = unsafe {
-                    decode_delta_pack(data, num_bits, min_delta, length, pack.as_mut_ptr())
-                };
+                    decode_length_pack(&miniblock, i, min_delta, length, pack.as_mut_ptr())
+                }?;
             } else {
                 let mut values = [0; PACK_SIZE];
                 // SAFETY: `values` has room for a pack.
                 unsafe {
-                    decode_delta_pack(data, num_bits, min_delta, length, values.as_mut_ptr())
-                };
+                    decode_length_pack(&miniblock, i, min_delta, length, values.as_mut_ptr())
+                }?;
                 pack.copy_from_slice(&values[..pack.len()]);
             }
         }

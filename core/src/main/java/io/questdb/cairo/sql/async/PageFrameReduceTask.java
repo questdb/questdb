@@ -134,41 +134,23 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
             @NotNull DirectLongList auxAddresses,
             long rowLo
     ) {
-        final int columnCount = pageAddressCache.getColumnCount();
-        if (rowLo > 0) {
-            dataAddresses.clear();
-            auxAddresses.clear();
-            final IntList columnTypes = pageAddressCache.getColumnTypes();
-            for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
-                final int columnType = columnTypes.getQuick(columnIndex);
-                long dataAddress = frameMemory.getPageAddress(columnIndex);
-                long auxAddress = 0;
-                if (pageAddressCache.isVarSizeColumn(columnIndex)) {
-                    auxAddress = frameMemory.getAuxPageAddress(columnIndex);
-                    if (auxAddress != 0) {
-                        auxAddress += ColumnType.getDriver(columnType).getAuxVectorOffset(rowLo);
-                    }
-                } else if (dataAddress != 0) {
-                    dataAddress += rowLo << ColumnType.pow2SizeOf(columnType);
-                }
-                dataAddresses.add(dataAddress);
-                auxAddresses.add(auxAddress);
-            }
-            return;
-        }
-
+        final IntList columnTypes = pageAddressCache.getColumnTypes();
         dataAddresses.clear();
-        for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
-            dataAddresses.add(frameMemory.getPageAddress(columnIndex));
-        }
-
         auxAddresses.clear();
-        for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
-            auxAddresses.add(
-                    pageAddressCache.isVarSizeColumn(columnIndex)
-                            ? frameMemory.getAuxPageAddress(columnIndex)
-                            : 0
-            );
+        for (int columnIndex = 0, n = pageAddressCache.getColumnCount(); columnIndex < n; columnIndex++) {
+            final int columnType = columnTypes.getQuick(columnIndex);
+            long dataAddress = frameMemory.getPageAddress(columnIndex);
+            long auxAddress = 0;
+            if (pageAddressCache.isVarSizeColumn(columnIndex)) {
+                auxAddress = frameMemory.getAuxPageAddress(columnIndex);
+                if (auxAddress != 0) {
+                    auxAddress += ColumnType.getDriver(columnType).getAuxVectorOffset(rowLo);
+                }
+            } else if (dataAddress != 0) {
+                dataAddress += rowLo << ColumnType.pow2SizeOf(columnType);
+            }
+            dataAddresses.add(dataAddress);
+            auxAddresses.add(auxAddress);
         }
     }
 

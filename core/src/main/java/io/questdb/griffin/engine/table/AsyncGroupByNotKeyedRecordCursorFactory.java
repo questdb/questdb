@@ -403,8 +403,8 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
     }
 
     /**
-     * Aggregates the rows {@code [rowLo, rowHi)}. The loop has a method of its own because C2 generates about 10% more
-     * instructions for it inside the loop over the windows of a frame.
+     * Aggregates the rows {@code [rowLo, rowHi)}. Do not inline this into the loop over the windows: C2 compiles the
+     * nested loops to slower code.
      */
     private static void aggregateRows(
             PageFrameMemoryRecord record,

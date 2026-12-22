@@ -183,9 +183,7 @@ public class ParquetWindowDecodeTest extends AbstractCairoTest {
                             try (RecordCursorFactory factory = compiler.compile(actual, ctx).getRecordCursorFactory()) {
                                 for (int i = 0; i < 2; i++) {
                                     try (RecordCursor cursor = factory.getCursor(ctx)) {
-                                        //noinspection StatementWithEmptyBody
-                                        while (cursor.hasNext()) {
-                                        }
+                                        TestUtils.drainCursor(cursor);
                                         Assert.fail(actual);
                                     } catch (CairoException e) {
                                         TestUtils.assertContains(e.getFlyweightMessage(), "could not decompress LZ4_RAW page");
@@ -396,9 +394,7 @@ public class ParquetWindowDecodeTest extends AbstractCairoTest {
                 RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory();
                 RecordCursor cursor = factory.getCursor(ctx)
         ) {
-            //noinspection StatementWithEmptyBody
-            while (cursor.hasNext()) {
-            }
+            TestUtils.drainCursor(cursor);
         }
     }
 

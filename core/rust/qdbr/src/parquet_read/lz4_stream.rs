@@ -85,8 +85,8 @@ impl Lz4Stream {
     }
 
     /// As [`Self::decode_append`], but finishes the sequence in which the `count` bytes end, as long
-    /// as that takes no more than `max_count` bytes. A pause inside a sequence costs as much as
-    /// decoding dozens of them. Returns the number of appended bytes.
+    /// as that takes no more than `max_count` bytes, because a pause inside a sequence is slow.
+    /// Returns the number of appended bytes.
     pub(crate) fn decode_append_ahead(
         &mut self,
         block: &[u8],
@@ -144,7 +144,7 @@ impl Lz4Stream {
     /// `output` must be all it decoded before, or at least the last [`HISTORY_SIZE`].
     ///
     /// Every sequence boundary splits a block in two valid ones, so `liblz4` can take over there. It
-    /// is up to a third faster on fixed-size values, which have shorter matches than strings.
+    /// is faster on fixed-size values, which have shorter matches than strings.
     pub(crate) fn decode_rest_at(
         &mut self,
         block: &[u8],
@@ -287,16 +287,10 @@ impl Lz4Stream {
     /// position, or `None` when an offset is invalid. Checks that offsets do not reach before the
     /// output only when `CHECK_OFFSET` is set; the caller clears it once no 16-bit offset can.
     ///
-    /// Two hyperthreads that decode on one core compete for its execution slots, and a sequence is 8
-    /// to 16 bytes long on average, so every instruction of this loop counts: the offset check alone
-    /// takes 15% of their throughput.
-    ///
-    /// A thread that has the core to itself waits for latency instead: a token holds the address of
-    /// the next one, so a sequence takes at least as long as the way from token to token. That way
-    /// is a load, a shift and a load whose address is a sum, see [`read_next_token`]. The loop
-    /// branches on the rare long lengths, because computing them would make the way longer. It also
-    /// leaves the rare short offsets to the code after it, because with more code in the loop the
-    /// compiler runs out of registers and keeps the token on the stack.
+    /// Each token gives the address of the next one, so that dependency limits the speed, see
+    /// [`read_next_token`]. The inner loop branches on long lengths, because computing them would
+    /// delay the next token, and leaves them and short offsets, both rare, to the code after it: with
+    /// more code in the loop, the compiler keeps the token on the stack.
     ///
     /// # Safety
     /// As for [`Self::decode`], and `pos >= HISTORY_SIZE` when `CHECK_OFFSET` is not set.
@@ -467,9 +461,8 @@ unsafe fn read_u16(from: *const u8) -> usize {
 /// Reads the token after a short sequence with this number of literals, whose own token is at
 /// `input`: the literals and a two-byte offset lie between the two.
 ///
-/// The compiler also needs the address for `input`, so it would add it up first and then load from
-/// there. The CPU adds it up as a part of the load for free, which saves up to two of the seven
-/// cycles from token to token.
+/// The CPU can add up the address as a part of the load. The compiler would add it up first, since
+/// the caller needs the sum as well, and that delays every token.
 ///
 /// # Safety
 /// `input + literals + 3` must be valid for a read.
