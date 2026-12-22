@@ -282,6 +282,10 @@ public class WalEventCursor {
     private BinarySequence readBin(DirectByteSequenceView view) {
         checkMemSize(Long.BYTES);
         final long binLength = eventMem.getBinLen(offset);
+        if (binLength < 0) {
+            offset += Long.BYTES;
+            return null;
+        }
         checkMemSize(binLength);
         view.of((DirectByteSequenceView) eventMem.getBin(offset));
         offset += binLength + Long.BYTES;

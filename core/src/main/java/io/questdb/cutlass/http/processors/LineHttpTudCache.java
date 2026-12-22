@@ -350,7 +350,7 @@ public class LineHttpTudCache implements QuietCloseable {
                     throw parseException.of("invalid column name", columnName);
                 }
                 final int columnType = tsa.getColumnType(i);
-                if (columnType == LineTcpParser.ENTITY_TYPE_NULL) {
+                if (columnType == LineTcpParser.ENTITY_TYPE_NULL || !ColumnType.isPersisted(ColumnType.tagOf(columnType))) {
                     throw parseException.of("invalid column type", columnName);
                 } else if (columnType == ColumnType.DECIMAL) {
                     throw parseException.of("decimal columns must be created manually", columnName);

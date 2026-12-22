@@ -150,7 +150,7 @@ public class TableTransactionLog implements Closeable {
                 case WAL_SEQUENCER_FORMAT_VERSION_V2 ->
                         TableTransactionLogV2.readMaxStructureVersion(path.trimTo(pathLen), logFileFd, ff, true);
                 default ->
-                        throw new UnsupportedOperationException("Unsupported transaction log version: " + formatVersion);
+                        throw CairoException.critical(0).put("unsupported transaction log version [version=").put(formatVersion).put(", path=").put(path).put(']');
             };
         } finally {
             path.trimTo(pathLen);
@@ -252,7 +252,7 @@ public class TableTransactionLog implements Closeable {
                     new TableTransactionLogV1(configuration, durabilityPolicy, committedTableTxn);
             case WAL_SEQUENCER_FORMAT_VERSION_V2 ->
                     new TableTransactionLogV2(configuration, -1, walDirectoryPolicy, durabilityPolicy, committedTableTxn);
-            default -> throw new UnsupportedOperationException("Unsupported transaction log version: " + formatVersion);
+            default -> throw CairoException.critical(0).put("unsupported transaction log version [version=").put(formatVersion).put(", path=").put(path).put(']');
         };
     }
 

@@ -109,6 +109,7 @@ public class WalTableSqlTest extends AbstractCairoTest {
                 "missing txn_seq/_meta",
                 "missing txn_seq/_txnlog",
                 "truncated txn_seq/_txnlog",
+                "negative txn_seq/_txnlog version",
                 "unknown txn_seq/_txnlog version",
                 "zeroed txn_seq/_meta"
         };
@@ -999,6 +1000,25 @@ public class WalTableSqlTest extends AbstractCairoTest {
                             """);
             Assert.assertEquals(3, engine.getTableSequencerAPI().getTxnTracker(newTableDirectoryName).getWriterTxn());
             Assert.assertEquals(3, engine.getTableSequencerAPI().getTxnTracker(newTableDirectoryName).getSeqTxn());
+        });
+    }
+
+    @Test
+    public void testDropPartitionWithNullBinaryParameter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES (1, '2020-01-01'), (2, '2020-01-02')");
+            bindVariableService.clear();
+            bindVariableService.setBin(0, null);
+            bindVariableService.setBin("b", null);
+            bindVariableService.setInt(1, 7);
+            execute("ALTER TABLE t DROP PARTITION WHERE ts < '2020-01-02' AND $1 IS NULL AND :b IS NULL AND $2 = 7");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("t")));
+            assertQuery("t").timestamp("ts").expectSize().returns("""
+                    x\tts
+                    2\t2020-01-02T00:00:00.000000Z
+                    """);
         });
     }
 
@@ -2833,9 +2853,9 @@ public class WalTableSqlTest extends AbstractCairoTest {
                         file.setLength(0);
                     }
                 }
-                case "unknown txn_seq/_txnlog version" -> {
+                case "negative txn_seq/_txnlog version", "unknown txn_seq/_txnlog version" -> {
                     try (RandomAccessFile file = new RandomAccessFile(path.concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).toString(), "rw")) {
-                        file.writeInt(-77);
+                        file.writeInt(damage.startsWith("negative") ? -77 : 77);
                     }
                 }
                 case "zeroed txn_seq/_meta" -> {

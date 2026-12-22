@@ -716,10 +716,9 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     }
 
     private static void validateIndexCapacity(long capacity) {
-        if (capacity < TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE || capacity > TableUtils.MAX_INDEX_VALUE_BLOCK_SIZE) {
-            throw CairoException.nonCritical().put("index block capacity is out of range [capacity=").put(capacity)
-                    .put(", min=").put(TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE)
-                    .put(", max=").put(TableUtils.MAX_INDEX_VALUE_BLOCK_SIZE).put(']');
+        if (capacity < TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE) {
+            throw CairoException.nonCritical().put("index block capacity is too small [capacity=").put(capacity)
+                    .put(", min=").put(TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE).put(']');
         }
     }
 

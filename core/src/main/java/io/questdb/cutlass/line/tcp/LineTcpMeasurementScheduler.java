@@ -582,7 +582,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
                         TableStructureAdapter tsa = tableStructureAdapter.of(tableNameUtf16, parser);
                         for (int i = 0, n = tsa.getColumnCount(); i < n; i++) {
                             final int columnType = tsa.getColumnType(i);
-                            if (columnType == LineTcpParser.ENTITY_TYPE_NULL) {
+                            if (columnType == LineTcpParser.ENTITY_TYPE_NULL || !ColumnType.isPersisted(ColumnType.tagOf(columnType))) {
                                 throw CairoException.nonCritical().put("unknown column type [columnName=").put(tsa.getColumnName(i)).put(']');
                             } else if (columnType == ColumnType.DECIMAL) {
                                 throw CairoException.nonCritical()
