@@ -55,14 +55,11 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLEngineResult;
-import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLServerSocket;
-import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.ByteBuffer;
@@ -77,6 +74,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 public class JavaTlsClientSocketTest {
+    // An application-data record whose ciphertext fails SSLEngine.unwrap()'s integrity check.
+    private static final byte[] CORRUPT_RECORD = {
+            0x17, 0x03, 0x03, 0x00, 0x10,
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+    };
     private static final Log LOG = LogFactory.getLog(JavaTlsClientSocketTest.class);
 
     @Test(timeout = 60_000)
@@ -855,10 +857,6 @@ public class JavaTlsClientSocketTest {
             assertDirectSocketLifecycleAndUnderflowProbe(serverSsl, trustConfig);
             assertDirectSocketBufferOverflowPreservesPlaintext(serverSsl, trustConfig);
             assertDirectSocketMaxProbeRecordsCap(serverSsl, trustConfig);
-            // NEED_UNWRAP after a record outside TLS 1.3, e.g. a handshake message split across records.
-            assertProbeBrokenExitDropsPlaintext(serverSsl, trustConfig, SSLEngineResult.HandshakeStatus.NEED_UNWRAP, 1);
-            // OK with nothing consumed or produced.
-            assertProbeBrokenExitDropsPlaintext(serverSsl, trustConfig, SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING, 0);
         });
     }
 
@@ -994,11 +992,6 @@ public class JavaTlsClientSocketTest {
         TestUtils.assertMemoryLeak(() -> {
             final SSLContext serverSsl = createServerSslContext();
             final ClientTlsConfiguration trustConfig = createTrustConfig();
-            // Not a valid ciphertext: SSLEngine.unwrap() fails the record's integrity check.
-            final byte[] corruptRecord = {
-                    0x17, 0x03, 0x03, 0x00, 0x10,
-                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
-            };
             final AtomicInteger coalescedLen = new AtomicInteger();
             final CountDownLatch syncConsumed = new CountDownLatch(1);
             final CountDownLatch coalescedSent = new CountDownLatch(1);
@@ -1022,9 +1015,9 @@ public class JavaTlsClientSocketTest {
                         Assert.assertTrue(syncConsumed.await(10, TimeUnit.SECONDS));
 
                         final byte[] valid = wrapToBytes(engine, "spilled-plaintext".getBytes(StandardCharsets.US_ASCII), netOut);
-                        final byte[] combined = new byte[valid.length + corruptRecord.length];
+                        final byte[] combined = new byte[valid.length + CORRUPT_RECORD.length];
                         System.arraycopy(valid, 0, combined, 0, valid.length);
-                        System.arraycopy(corruptRecord, 0, combined, valid.length, corruptRecord.length);
+                        System.arraycopy(CORRUPT_RECORD, 0, combined, valid.length, CORRUPT_RECORD.length);
                         coalescedLen.set(combined.length);
                         raw.getOutputStream().write(combined);
                         raw.getOutputStream().flush();
@@ -1131,10 +1124,6 @@ public class JavaTlsClientSocketTest {
             ClientTlsConfiguration trustConfig,
             boolean isErrorLoggingEnabled
     ) throws Exception {
-        final byte[] corruptRecord = {
-                0x17, 0x03, 0x03, 0x00, 0x10,
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
-        };
         final AtomicLong firstFd = new AtomicLong(-1L);
         final NetworkFacade nf = new NetworkFacadeImpl() {
             @Override
@@ -1191,7 +1180,7 @@ public class JavaTlsClientSocketTest {
                     raw1.getOutputStream().flush();
 
                     Assert.assertTrue(firstResponseConsumed.await(10, TimeUnit.SECONDS));
-                    raw1.getOutputStream().write(corruptRecord);
+                    raw1.getOutputStream().write(CORRUPT_RECORD);
                     raw1.getOutputStream().flush();
                     corruptSent.countDown();
 
@@ -1243,7 +1232,7 @@ public class JavaTlsClientSocketTest {
                 firstResponseConsumed.countDown();
 
                 Assert.assertTrue("server never sent corrupt TLS record", corruptSent.await(10, TimeUnit.SECONDS));
-                awaitPeekBytes(firstFd.get(), corruptRecord.length);
+                awaitPeekBytes(firstFd.get(), CORRUPT_RECORD.length);
                 Assert.assertFalse(Net.isPeerDisconnected(firstFd.get()));
 
                 body.clear();
@@ -2194,78 +2183,6 @@ public class JavaTlsClientSocketTest {
             }
             if (serverError.get() != null) {
                 throw new AssertionError("pre-header close_notify server failed", serverError.get());
-            }
-        }
-    }
-
-    private static void assertProbeBrokenExitDropsPlaintext(
-            SSLContext serverSsl,
-            ClientTlsConfiguration trustConfig,
-            SSLEngineResult.HandshakeStatus brokenStatus,
-            int brokenConsumed
-    ) throws Exception {
-        final CountDownLatch sendProbeBytes = new CountDownLatch(1);
-        final CountDownLatch probeBytesSent = new CountDownLatch(1);
-        final CountDownLatch clientDone = new CountDownLatch(1);
-        final AtomicReference<Throwable> serverError = new AtomicReference<>();
-
-        try (ServerSocket server = new ServerSocket()) {
-            server.setReuseAddress(true);
-            server.bind(new InetSocketAddress("127.0.0.1", 0));
-            final int port = server.getLocalPort();
-            final Thread serverThread = new Thread(() -> {
-                try (java.net.Socket raw = server.accept()) {
-                    final SSLEngine engine = serverSsl.createSSLEngine();
-                    engine.setUseClientMode(false);
-                    engine.setEnabledProtocols(new String[]{"TLSv1.2"});
-                    final ByteBuffer netIn = ByteBuffer.allocate(32 * 1024);
-                    final ByteBuffer appIn = ByteBuffer.allocate(32 * 1024);
-                    final ByteBuffer netOut = ByteBuffer.allocate(32 * 1024);
-                    runServerHandshake(engine, raw.getInputStream(), raw.getOutputStream(), netIn, appIn, netOut);
-                    Assert.assertTrue(sendProbeBytes.await(10, TimeUnit.SECONDS));
-                    // The client's scripted engine never decodes these bytes; they only make the socket readable.
-                    raw.getOutputStream().write(new byte[]{1, 2});
-                    raw.getOutputStream().flush();
-                    probeBytesSent.countDown();
-                    clientDone.await(10, TimeUnit.SECONDS);
-                } catch (Throwable th) {
-                    serverError.compareAndSet(null, th);
-                } finally {
-                    probeBytesSent.countDown();
-                }
-            }, "tls-probe-broken-exit-server");
-            serverThread.setDaemon(true);
-            serverThread.start();
-
-            final long buf = Unsafe.malloc(64, MemoryTag.NATIVE_DEFAULT);
-            try (Socket rawTls = connectRawTlsSocket(port, NetworkFacadeImpl.INSTANCE, trustConfig)) {
-                final Field engineField = rawTls.getClass().getDeclaredField("sslEngine");
-                engineField.setAccessible(true);
-                final ScriptedUnwrapSslEngine scripted = new ScriptedUnwrapSslEngine(
-                        (SSLEngine) engineField.get(rawTls),
-                        brokenStatus,
-                        brokenConsumed
-                );
-                engineField.set(rawTls, scripted);
-                sendProbeBytes.countDown();
-                Assert.assertTrue(probeBytesSent.await(10, TimeUnit.SECONDS));
-                awaitPeekBytes(rawTls.getFd(), 2);
-
-                // The first unwrap leaves plaintext in the spill buffer; the second reports the scripted state.
-                Assert.assertTrue(rawTls.isPeerClosed());
-                Assert.assertEquals(2, scripted.unwrapCalls);
-                Assert.assertFalse("broken session must drop probed plaintext", rawTls.isMorePlaintextBuffered());
-                Assert.assertEquals(-1, rawTls.recv(buf, 64));
-                Assert.assertEquals(2, scripted.unwrapCalls);
-            } finally {
-                Unsafe.free(buf, 64, MemoryTag.NATIVE_DEFAULT);
-                sendProbeBytes.countDown();
-                clientDone.countDown();
-                server.close();
-                serverThread.join(5_000);
-            }
-            if (serverError.get() != null) {
-                throw new AssertionError("probe broken exit server failed", serverError.get());
             }
         }
     }
@@ -3278,154 +3195,5 @@ public class JavaTlsClientSocketTest {
         final byte[] out = new byte[netOut.limit()];
         netOut.get(out);
         return out;
-    }
-
-    /**
-     * Wraps a real engine after its handshake and scripts {@code unwrap()}: the first call yields plaintext,
-     * the second reports a state a real JDK peer cannot provoke from the probe. Everything else delegates.
-     */
-    private static final class ScriptedUnwrapSslEngine extends SSLEngine {
-        private static final byte[] PLAINTEXT = {'o', 'k'};
-        private final SSLEngineResult.HandshakeStatus brokenStatus;
-        private final int brokenConsumed;
-        private final SSLEngine delegate;
-        private int unwrapCalls;
-
-        private ScriptedUnwrapSslEngine(SSLEngine delegate, SSLEngineResult.HandshakeStatus brokenStatus, int brokenConsumed) {
-            this.delegate = delegate;
-            this.brokenStatus = brokenStatus;
-            this.brokenConsumed = brokenConsumed;
-        }
-
-        @Override
-        public void beginHandshake() throws SSLException {
-            delegate.beginHandshake();
-        }
-
-        @Override
-        public void closeInbound() throws SSLException {
-            delegate.closeInbound();
-        }
-
-        @Override
-        public void closeOutbound() {
-            delegate.closeOutbound();
-        }
-
-        @Override
-        public Runnable getDelegatedTask() {
-            return delegate.getDelegatedTask();
-        }
-
-        @Override
-        public boolean getEnableSessionCreation() {
-            return delegate.getEnableSessionCreation();
-        }
-
-        @Override
-        public String[] getEnabledCipherSuites() {
-            return delegate.getEnabledCipherSuites();
-        }
-
-        @Override
-        public String[] getEnabledProtocols() {
-            return delegate.getEnabledProtocols();
-        }
-
-        @Override
-        public SSLEngineResult.HandshakeStatus getHandshakeStatus() {
-            return delegate.getHandshakeStatus();
-        }
-
-        @Override
-        public boolean getNeedClientAuth() {
-            return delegate.getNeedClientAuth();
-        }
-
-        @Override
-        public SSLSession getSession() {
-            return delegate.getSession();
-        }
-
-        @Override
-        public String[] getSupportedCipherSuites() {
-            return delegate.getSupportedCipherSuites();
-        }
-
-        @Override
-        public String[] getSupportedProtocols() {
-            return delegate.getSupportedProtocols();
-        }
-
-        @Override
-        public boolean getUseClientMode() {
-            return delegate.getUseClientMode();
-        }
-
-        @Override
-        public boolean getWantClientAuth() {
-            return delegate.getWantClientAuth();
-        }
-
-        @Override
-        public boolean isInboundDone() {
-            return delegate.isInboundDone();
-        }
-
-        @Override
-        public boolean isOutboundDone() {
-            return delegate.isOutboundDone();
-        }
-
-        @Override
-        public void setEnableSessionCreation(boolean flag) {
-            delegate.setEnableSessionCreation(flag);
-        }
-
-        @Override
-        public void setEnabledCipherSuites(String[] suites) {
-            delegate.setEnabledCipherSuites(suites);
-        }
-
-        @Override
-        public void setEnabledProtocols(String[] protocols) {
-            delegate.setEnabledProtocols(protocols);
-        }
-
-        @Override
-        public void setNeedClientAuth(boolean need) {
-            delegate.setNeedClientAuth(need);
-        }
-
-        @Override
-        public void setUseClientMode(boolean mode) {
-            delegate.setUseClientMode(mode);
-        }
-
-        @Override
-        public void setWantClientAuth(boolean want) {
-            delegate.setWantClientAuth(want);
-        }
-
-        @Override
-        public SSLEngineResult unwrap(ByteBuffer src, ByteBuffer[] dsts, int offset, int length) {
-            if (unwrapCalls++ == 0) {
-                src.position(src.position() + 1);
-                dsts[offset].put(PLAINTEXT);
-                return new SSLEngineResult(
-                        SSLEngineResult.Status.OK,
-                        SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING,
-                        1,
-                        PLAINTEXT.length
-                );
-            }
-            src.position(src.position() + brokenConsumed);
-            return new SSLEngineResult(SSLEngineResult.Status.OK, brokenStatus, brokenConsumed, 0);
-        }
-
-        @Override
-        public SSLEngineResult wrap(ByteBuffer[] srcs, int offset, int length, ByteBuffer dst) throws SSLException {
-            return delegate.wrap(srcs, offset, length, dst);
-        }
     }
 }

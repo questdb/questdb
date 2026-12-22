@@ -247,57 +247,59 @@ public class ChunkedResponseTest {
     }
 
     @Test
-    public void testRecvAfterCompletionReturnsNullWithoutReadingAgain() {
-        final long memSize = 64;
-        final long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
-        try {
-            final int[] completed = new int[1];
-            final AbstractChunkedResponse rsp = new AbstractChunkedResponse(mem, mem + memSize, 1_000) {
-                @Override
-                protected void onResponseComplete(boolean hasTrailingBytes) {
-                    completed[0]++;
-                }
+    public void testRecvAfterCompletionReturnsNullWithoutReadingAgain() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long memSize = 64;
+            final long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
+            try {
+                final int[] completed = new int[1];
+                final AbstractChunkedResponse rsp = new AbstractChunkedResponse(mem, mem + memSize, 1_000) {
+                    @Override
+                    protected void onResponseComplete(boolean hasTrailingBytes) {
+                        completed[0]++;
+                    }
 
-                @Override
-                protected int recvOrDie(long bufLo, long bufHi, int timeout) {
-                    throw new AssertionError("recvOrDie must not be called after the terminal chunk");
-                }
-            };
+                    @Override
+                    protected int recvOrDie(long bufLo, long bufHi, int timeout) {
+                        throw new AssertionError("recvOrDie must not be called after the terminal chunk");
+                    }
+                };
 
-            beginWith(rsp, mem, "2\r\nok\r\n0\r\n\r\n");
-            Fragment f = rsp.recv();
-            Assert.assertNotNull(f);
-            Assert.assertEquals(2, f.hi() - f.lo());
-            Assert.assertNull(rsp.recv());
-            Assert.assertNull(rsp.recv());
-            Assert.assertNull(rsp.recv(0));
-            Assert.assertEquals(1, completed[0]);
+                beginWith(rsp, mem, "2\r\nok\r\n0\r\n\r\n");
+                Fragment f = rsp.recv();
+                Assert.assertNotNull(f);
+                Assert.assertEquals(2, f.hi() - f.lo());
+                Assert.assertNull(rsp.recv());
+                Assert.assertNull(rsp.recv());
+                Assert.assertNull(rsp.recv(0));
+                Assert.assertEquals(1, completed[0]);
 
-            completed[0] = 0;
-            beginWith(rsp, mem, "2\r\nok\r\n0\r\n\r\nEXTRA");
-            Assert.assertNotNull(rsp.recv());
-            Assert.assertNull(rsp.recv());
-            Assert.assertNull(rsp.recv());
-            Assert.assertEquals(1, completed[0]);
+                completed[0] = 0;
+                beginWith(rsp, mem, "2\r\nok\r\n0\r\n\r\nEXTRA");
+                Assert.assertNotNull(rsp.recv());
+                Assert.assertNull(rsp.recv());
+                Assert.assertNull(rsp.recv());
+                Assert.assertEquals(1, completed[0]);
 
-            completed[0] = 0;
-            beginWith(rsp, mem, "0\r\n\r\n");
-            Assert.assertNull(rsp.recv());
-            Assert.assertNull(rsp.recv());
-            Assert.assertEquals(1, completed[0]);
+                completed[0] = 0;
+                beginWith(rsp, mem, "0\r\n\r\n");
+                Assert.assertNull(rsp.recv());
+                Assert.assertNull(rsp.recv());
+                Assert.assertEquals(1, completed[0]);
 
-            // begin() must reset the terminal state for the next response.
-            completed[0] = 0;
-            beginWith(rsp, mem, "3\r\nabc\r\n0\r\n\r\n");
-            f = rsp.recv();
-            Assert.assertNotNull(f);
-            Assert.assertEquals(3, f.hi() - f.lo());
-            Assert.assertNull(rsp.recv());
-            Assert.assertNull(rsp.recv());
-            Assert.assertEquals(1, completed[0]);
-        } finally {
-            Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
-        }
+                // begin() must reset the terminal state for the next response.
+                completed[0] = 0;
+                beginWith(rsp, mem, "3\r\nabc\r\n0\r\n\r\n");
+                f = rsp.recv();
+                Assert.assertNotNull(f);
+                Assert.assertEquals(3, f.hi() - f.lo());
+                Assert.assertNull(rsp.recv());
+                Assert.assertNull(rsp.recv());
+                Assert.assertEquals(1, completed[0]);
+            } finally {
+                Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
     }
 
     @Test

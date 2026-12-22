@@ -518,7 +518,7 @@ public final class JavaTlsClientSocket implements Socket {
         wrapOutputBufferPtr = expandBuffer(wrapOutputBuffer, wrapOutputBufferPtr);
     }
 
-    // recv() drains the spill buffer before it checks isTlsSessionBroken, so a broken session must empty it.
+    // Also drops buffered plaintext, which recv() would otherwise drain before it checks isTlsSessionBroken.
     private void markTlsSessionBroken() {
         isTlsSessionBroken = true;
         hasUnprocessedRecordPending = false;
