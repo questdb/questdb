@@ -2508,15 +2508,17 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 state.onDurableAckSent();
                 Assert.assertTrue(state.hasPendingDurableWork());
 
-                // Drop+recreate pending table t3 (retargeting its TableIncarnation in place)
-                // and commit a new table t5 while a durable-ack send for t4 and t1 is parked.
+                // Drop+recreate pending table t3 (retargeting its TableIncarnation in place),
+                // update already-pending t4 (which hashes to slot 0, keyIndex == -1), and
+                // commit a new table t5 while a durable-ack send for t4 and t1 is parked.
                 state.recordCommittedTableForTest("t3", "t3~2", 103, 1L);
+                state.recordCommittedTableForTest("t4", "t4~1", 5, 15L);
                 registry.set("t1~1", 11L);
-                registry.set("t4~1", 14L);
+                registry.set("t4~1", 15L);
                 progress = state.collectDurableProgress(registry);
                 Assert.assertEquals(2, progress.size());
                 Assert.assertEquals(11L, progress.get("t1"));
-                Assert.assertEquals(14L, progress.get("t4"));
+                Assert.assertEquals(15L, progress.get("t4"));
                 state.onDurableAckBlocked();
 
                 state.recordCommittedTableForTest("t5", "t5~1", 6, 20L);
