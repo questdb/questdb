@@ -1350,6 +1350,7 @@ dependencies = [
  "jni",
  "libc",
  "log",
+ "lz4",
  "memmap2",
  "nonmax",
  "num-traits",
