@@ -41,6 +41,7 @@ import io.questdb.cairo.view.ViewStateStore;
 import io.questdb.cairo.view.ViewStateStoreImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.Numbers;
@@ -56,6 +57,7 @@ import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
 import org.junit.After;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -191,6 +193,14 @@ public class ViewCompilerJobTest extends AbstractViewTest {
         AbstractViewTest.setUpStatic();
     }
 
+    @Before
+    @Override
+    public void setUp() {
+        // The tests wait for lines that these classes log, which the async log drops while its ring is full.
+        LogFactory.enableGuaranteedLogging(CairoEngine.class, ViewCompilerJob.class);
+        super.setUp();
+    }
+
     @After
     public void tearDown() throws Exception {
         raceAddColumnThenRecreateSql.set(null);
@@ -200,7 +210,11 @@ public class ViewCompilerJobTest extends AbstractViewTest {
         raceWatchedViews.clear();
         readerBorrowCountingThread = null;
         readerBorrowsOfT.set(0);
-        super.tearDown();
+        try {
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(CairoEngine.class, ViewCompilerJob.class);
+        }
     }
 
     @Test
