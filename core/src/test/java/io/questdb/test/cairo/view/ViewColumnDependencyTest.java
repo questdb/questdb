@@ -1070,6 +1070,44 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     }
 
     @Test
+    public void testOverridableAllFoldedConnectivesLendSiblingColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String[] readsB = {"SELECT * FROM v", "DECLARE @b := (2,) SELECT * FROM v"};
+            final String[] readsK = {"SELECT * FROM v", "DECLARE @k := ('other',) SELECT * FROM v"};
+            final String[] readsD = {"SELECT * FROM v", "DECLARE @d := (99,) SELECT * FROM v"};
+
+            // Top-level AND with NOT IN @v in WHERE, JOIN ON, JOIN WHERE, and mergeable subqueries.
+            assertReads(false, "DECLARE OVERRIDABLE @k := ALL SELECT ts, a FROM x WHERE k NOT IN @k AND b = 2", "{x=[a, b, k, ts]}", readsK);
+            assertReads(false, "DECLARE OVERRIDABLE @k := ALL SELECT ts, a FROM x WHERE b = 2 AND k NOT IN @k", "{x=[a, b, k, ts]}", readsK);
+            assertReads(false, "DECLARE OVERRIDABLE @d := ALL SELECT x.ts, x.a FROM x LEFT JOIN y ON x.k = y.k AND y.c NOT IN @d AND y.d = 6", "{x=[a, k, ts], y=[c, d, k]}", readsD);
+            assertReads(false, "DECLARE OVERRIDABLE @d := ALL SELECT x.ts, x.a FROM x LEFT JOIN y ON x.k = y.k AND y.d = 6 AND y.c NOT IN @d", "{x=[a, k, ts], y=[c, d, k]}", readsD);
+            assertReads(false, "DECLARE OVERRIDABLE @d := ALL SELECT x.ts, x.a FROM x JOIN y ON x.k = y.k WHERE x.b NOT IN @d AND y.d = 6", "{x=[a, b, k, ts], y=[d, k]}", readsD);
+            assertReads(false, "DECLARE OVERRIDABLE @k := ALL SELECT d FROM (SELECT d, k FROM y WHERE c > 1) WHERE k NOT IN @k", "{y=[c, d, k]}", readsK);
+
+            // OR, NOT, nested AND, and identity-constant combinations (`AND true`, `OR false`, second OVERRIDABLE flag).
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE k = 'k1' OR b IN @b", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE (k = 'k1' AND b NOT IN @b) OR a > 0", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE NOT (k = 'k1' AND b NOT IN @b)", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE (b IN @b AND true) OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE (true AND b IN @b) OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @flag := true SELECT ts, a FROM x WHERE (b IN @b AND @flag) OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE NOT ((b NOT IN @b OR false) AND k = 'k1')", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE ((b NOT IN @b OR false) AND k = 'k1') OR a > 10", "{x=[a, b, k, ts]}", readsB);
+
+            // CAST and constant-folded boolean operators wrapping IN @b.
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE CAST(b IN @b AS BOOLEAN) OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE (b IN @b)::BOOLEAN OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE CAST(CAST(b IN @b AS INT) AS BOOLEAN) OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE (b IN @b) = true OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE (b IN @b) IS TRUE OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE (b IN @b) IS NOT FALSE OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE (b IN @b) = false AND k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT ts, a FROM x WHERE CASE WHEN b IN @b THEN true ELSE false END OR k = 'k1'", "{x=[a, b, k, ts]}", readsB);
+        });
+    }
+
+    @Test
     public void testOverridableAllJoinConditionLendsItsColumn() throws Exception {
         assertMemoryLeak(() -> {
             createTables();

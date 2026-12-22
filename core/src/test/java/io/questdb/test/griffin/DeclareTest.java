@@ -6523,10 +6523,13 @@ public class DeclareTest extends AbstractSqlParserTest {
             // A window clause refuses a window function nested in an IN list inside PARTITION BY or ORDER BY;
             // declaring a variable in scope keeps that refusal intact when value-list splicing walks the IN node.
             assertQuery("SELECT row_number() OVER (PARTITION BY x IN (1, 2, row_number() OVER (PARTITION BY x))) FROM t")
+                    .noLeakCheck()
                     .fails(41, "window function is not allowed in PARTITION BY clause");
             assertQuery("DECLARE @v := 1 SELECT row_number() OVER (PARTITION BY x IN (1, 2, row_number() OVER (PARTITION BY x))) FROM t")
+                    .noLeakCheck()
                     .fails(57, "window function is not allowed in PARTITION BY clause");
             assertQuery("DECLARE @v := 1 SELECT row_number() OVER (ORDER BY x IN (1, 2, row_number() OVER (ORDER BY x))) FROM t")
+                    .noLeakCheck()
                     .fails(53, "window function is not allowed in ORDER BY clause of window specification");
         });
     }

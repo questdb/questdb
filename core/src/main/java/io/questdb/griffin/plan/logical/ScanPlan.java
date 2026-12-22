@@ -723,7 +723,10 @@ public final class ScanPlan extends LeafPlan {
         final OutputSchema output = getOutput();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             if (inAllIds.contains(output.getColumnId(i))) {
-                inAllColumnIndexes.add(sourceColumnIndexes.getQuick(i));
+                final int sourceIndex = sourceColumnIndexes.getQuick(i);
+                if (inAllColumnIndexes.indexOf(sourceIndex, 0, inAllColumnIndexes.size()) < 0) {
+                    inAllColumnIndexes.add(sourceIndex);
+                }
             }
         }
     }

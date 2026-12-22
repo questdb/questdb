@@ -1336,6 +1336,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             case ColumnType.BINARY -> ctx.planNodes.constants.next().ofBinaryNull(position);
             default -> throw new IllegalStateException("unexpected constant type");
         };
+        if (src.isInAllFolded() && ctx.isViewDefinitionCompile && ctx.valueSubqueryDepth == 0) {
+            copy.markInAllFolded();
+        }
         return copy.withAdministrativeFact(src.getAdministrativeFact());
     }
 
@@ -1484,11 +1487,24 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                             overload, position, name, callArgs, callPos, frame.input, executionContext
                     )) {
                         if (folded instanceof ConstantFunction && canMaterializeConstant(folded)) {
+                            final boolean isTrackingViewSubqueries = ctx.isViewDefinitionCompile && ctx.valueSubqueryDepth == 0;
+                            boolean isInAllFold = false;
                             for (int i = 0, n = arguments.size(); i < n; i++) {
-                                arguments.getQuick(i).walk(foldedReferenceRecorder);
+                                final BoundExpression arg = arguments.getQuick(i);
+                                arg.walk(foldedReferenceRecorder);
+                                if (isTrackingViewSubqueries && arg instanceof ConstantExpression constant && constant.isInAllFolded()) {
+                                    isInAllFold = true;
+                                }
+                            }
+                            final ConstantExpression foldedConst = constant(folded, position);
+                            if (isInAllFold) {
+                                foldedConst.markInAllFolded();
+                                for (int i = 0, n = arguments.size(); i < n; i++) {
+                                    arguments.getQuick(i).walk(inAllFoldedColumnRecorder);
+                                }
                             }
                             expression = markSource(
-                                    constant(folded, position),
+                                    foldedConst,
                                     describeCall(overload, name, folded.getType(), FunctionFlags.of(folded), position)
                             );
                         } else {

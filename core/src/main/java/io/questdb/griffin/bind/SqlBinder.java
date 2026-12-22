@@ -201,6 +201,7 @@ public final class SqlBinder implements Mutable {
         try {
             final LogicalPlan plan = model.isUpdate() ? updateBinder.bind(model, executionContext) : bindQuery(model, executionContext);
             referencedColumns.mark(plan, ctx.functionBinder);
+            ctx.expressionRewriter.markInAllColumns(plan);
             return plan;
         } finally {
             modelDepth = outerModelDepth;

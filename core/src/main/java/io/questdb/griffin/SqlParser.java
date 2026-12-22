@@ -146,6 +146,10 @@ public class SqlParser {
     // far ahead of the offset in them.
     public static final int QUERY_VARIABLES_POSITION = 1 << 30;
     public static final ExpressionNode ZERO_OFFSET = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.CONSTANT, "'00:00'", 0, 0);
+    // Classification of the right-hand side of `DECLARE @x := ...` from a single lookahead pass.
+    private static final int DECLARE_RHS_ALL = 2;
+    private static final int DECLARE_RHS_EXPRESSION = 0;
+    private static final int DECLARE_RHS_VALUE_LIST = 1;
     // What a token seen at paren depth 0 does to an EXPIRE ROWS clause body: CLEANUP starts the cadence
     // sub-clause, TAIL hands the token to the CREATE TABLE tail, NONE leaves it as clause content.
     private static final int EXPIRE_BOUNDARY_CLEANUP = 1;
@@ -2092,6 +2096,34 @@ public class SqlParser {
         return lexer;
     }
 
+    /**
+     * Classifies the right-hand side of {@code DECLARE @x := ...} from {@code from} in a single lookahead pass:
+     * {@link #DECLARE_RHS_ALL} for the unquoted keyword {@code ALL} (a quoted {@code "all"} names a column),
+     * {@link #DECLARE_RHS_VALUE_LIST} for a parenthesised comma-separated (or empty) value list, or
+     * {@link #DECLARE_RHS_EXPRESSION} otherwise.
+     */
+    private int declareRhsKind(CharSequence content, int from) {
+        final GenericLexer lookahead = borrowLookaheadLexer(content, from);
+        try {
+            final CharSequence tok = SqlUtil.fetchNext(lookahead);
+            if (tok == null) {
+                return DECLARE_RHS_EXPRESSION;
+            }
+            if (isAllKeyword(tok)) {
+                return DECLARE_RHS_ALL;
+            }
+            if (Chars.equals(tok, '(') && isValueListAfterOpenParen(lookahead)) {
+                return DECLARE_RHS_VALUE_LIST;
+            }
+            return DECLARE_RHS_EXPRESSION;
+        } catch (SqlException e) {
+            // An unclosed quote, which the parse reports when it reads the same text.
+            return DECLARE_RHS_EXPRESSION;
+        } finally {
+            viewLexers.release(lookahead);
+        }
+    }
+
     private @NotNull CreateTableColumnModel ensureCreateTableColumnModel(CharSequence columnName, int columnNamePos) {
         CreateTableColumnModel touchUpModel = getCreateTableColumnModel(columnName);
         if (touchUpModel != null) {
@@ -2712,23 +2744,6 @@ public class SqlParser {
         return tableToken != null && (securityContext == null || securityContext.isTableVisible(tableToken)) ? tableToken : null;
     }
 
-    /**
-     * Looks ahead from {@code from}, just after {@code :=}, to decide whether the declared value is
-     * the keyword {@code ALL}, the list of every value. A quoted {@code "all"} names a column.
-     */
-    private boolean isAllAhead(CharSequence content, int from) {
-        final GenericLexer lookahead = borrowLookaheadLexer(content, from);
-        try {
-            final CharSequence tok = SqlUtil.fetchNext(lookahead);
-            return tok != null && isAllKeyword(tok);
-        } catch (SqlException e) {
-            // An unclosed quote, which the parse reports when it reads the same text.
-            return false;
-        } finally {
-            viewLexers.release(lookahead);
-        }
-    }
-
     private boolean isCurrentRow(GenericLexer lexer, CharSequence tok) throws SqlException {
         if (isCurrentKeyword(tok)) {
             tok = tok(lexer, "'row'");
@@ -2954,43 +2969,44 @@ public class SqlParser {
      * lookahead reads tokens, as {@link #borrowLookaheadLexer} describes, so a comma inside quoted
      * text or a comment is never mistaken for a separator.
      */
+    private boolean isValueListAfterOpenParen(GenericLexer lookahead) throws SqlException {
+        // A bracketed subquery is not a list. Its select list, ORDER BY and GROUP BY put commas
+        // at the very depth a separator sits at, so without this a subquery would be read as a
+        // list and reported as a misused one, rather than getting the error that describes what
+        // was actually written. A subquery may open with its own DECLARE, whose declarations
+        // are comma-separated too.
+        CharSequence tok = SqlUtil.fetchNext(lookahead);
+        if (tok == null || isSelectKeyword(tok) || isWithKeyword(tok) || isDeclareKeyword(tok)) {
+            return false;
+        }
+        // An empty bracket pair is a list with nothing in it, never a scalar. Claiming it here
+        // costs nothing - it is invalid either way - and buys an error that names the mistake
+        // instead of the arity complaint the scalar parse produces for the same text.
+        if (Chars.equals(tok, ')')) {
+            return true;
+        }
+        int depth = 1;
+        do {
+            if (Chars.equals(tok, '(') || Chars.equals(tok, '[')) {
+                depth++;
+            } else if (Chars.equals(tok, ')') || Chars.equals(tok, ']')) {
+                if (--depth == 0) {
+                    // closed the outermost bracket without meeting a separator
+                    return false;
+                }
+            } else if (depth == 1 && Chars.equals(tok, ',')) {
+                return true;
+            }
+            tok = SqlUtil.fetchNext(lookahead);
+        } while (tok != null);
+        return false;
+    }
+
     private boolean isValueListAhead(CharSequence content, int from) {
         final GenericLexer lookahead = borrowLookaheadLexer(content, from);
         try {
-            CharSequence tok = SqlUtil.fetchNext(lookahead);
-            if (tok == null || !Chars.equals(tok, '(')) {
-                return false;
-            }
-            // A bracketed subquery is not a list. Its select list, ORDER BY and GROUP BY put commas
-            // at the very depth a separator sits at, so without this a subquery would be read as a
-            // list and reported as a misused one, rather than getting the error that describes what
-            // was actually written. A subquery may open with its own DECLARE, whose declarations
-            // are comma-separated too.
-            tok = SqlUtil.fetchNext(lookahead);
-            if (tok == null || isSelectKeyword(tok) || isWithKeyword(tok) || isDeclareKeyword(tok)) {
-                return false;
-            }
-            // An empty bracket pair is a list with nothing in it, never a scalar. Claiming it here
-            // costs nothing - it is invalid either way - and buys an error that names the mistake
-            // instead of the arity complaint the scalar parse produces for the same text.
-            if (Chars.equals(tok, ')')) {
-                return true;
-            }
-            int depth = 1;
-            do {
-                if (Chars.equals(tok, '(') || Chars.equals(tok, '[')) {
-                    depth++;
-                } else if (Chars.equals(tok, ')') || Chars.equals(tok, ']')) {
-                    if (--depth == 0) {
-                        // closed the outermost bracket without meeting a separator
-                        return false;
-                    }
-                } else if (depth == 1 && Chars.equals(tok, ',')) {
-                    return true;
-                }
-                tok = SqlUtil.fetchNext(lookahead);
-            } while (tok != null);
-            return false;
+            final CharSequence tok = SqlUtil.fetchNext(lookahead);
+            return tok != null && Chars.equals(tok, '(') && isValueListAfterOpenParen(lookahead);
         } catch (SqlException e) {
             // An unclosed quote, which the parse reports when it reads the same text.
             return false;
@@ -5119,12 +5135,9 @@ public class SqlParser {
             }
 
             // A parenthesised right-hand side is ambiguous: `(1 + 2)` is a scalar, `(1, 2)` is a
-            // value list for IN. Only a comma at the top level of the brackets makes it a list, so
-            // look ahead for one before committing to either parse.
-            final boolean isValueListRhs = isValueListAhead(lexer.getContent(), lexer.getPosition());
-            // ALL alone is the list of every value, see ExpressionNode.ALL_VALUES. It is not an
-            // operand of any expression, so it is read here, as a list is, rather than by expr().
-            final boolean isAllRhs = !isValueListRhs && isAllAhead(lexer.getContent(), lexer.getPosition());
+            // value list for IN. ALL alone is the list of every value, see ExpressionNode.ALL_VALUES.
+            // Classify the right-hand side in one lookahead before committing to a parse.
+            final int rhsKind = declareRhsKind(lexer.getContent(), lexer.getPosition());
 
             final ExpressionNode expr;
             final int valueQueriesLo = declaredValueQueryModels.size();
@@ -5137,17 +5150,17 @@ public class SqlParser {
             isDeferredViewReadOverridden = false;
             declaredValueDepth++;
             try {
-                if (isValueListRhs) {
+                if (rhsKind == DECLARE_RHS_VALUE_LIST) {
                     // The nodes take the positions expr() gives a scalar declaration's nodes: the
                     // `:=` token, which a refused override reports, and the variable. `pos` is the
                     // raw offset the previous token left behind, which may lie on whitespace, in a
-                    // comment or on the variable. isValueListAhead() only scans the text, so the
+                    // comment or on the variable. declareRhsKind() only scans the text, so the
                     // last token is still `:=`.
                     expr = expressionNodePool.next().of(ExpressionNode.OPERATION, ":=", 0, lexer.lastTokenPosition());
                     expr.paramCount = 2;
                     expr.lhs = expressionNodePool.next().of(ExpressionNode.LITERAL, tok, 0, variablePosition);
                     expr.rhs = parseValueList(lexer, model, sqlParserCallback);
-                } else if (isAllRhs) {
+                } else if (rhsKind == DECLARE_RHS_ALL) {
                     // The nodes take the positions a list declaration's nodes take, and the
                     // marker the position of ALL, which a misplaced read of the variable reports.
                     expr = expressionNodePool.next().of(ExpressionNode.OPERATION, ":=", 0, lexer.lastTokenPosition());

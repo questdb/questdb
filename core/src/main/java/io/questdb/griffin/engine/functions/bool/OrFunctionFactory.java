@@ -58,8 +58,16 @@ public class OrFunctionFactory implements FunctionFactory {
         final BoundExpression right = args.getQuick(1);
         if (left instanceof ConstantExpression leftConst) {
             if (leftConst.getBooleanValue()) {
+                if (right instanceof ConstantExpression rightConst && rightConst.getBooleanValue() && !rightConst.isInAllFolded()) {
+                    return bindContext.nextConstant().ofBoolean(true, position);
+                }
                 final ConstantExpression result = bindContext.nextConstant().ofBoolean(true, position);
                 return leftConst.isInAllFolded() ? result.markInAllFolded() : result;
+            }
+            if (leftConst.isInAllFolded() && right instanceof ConstantExpression rightConst && !rightConst.isInAllFolded()) {
+                return rightConst.getBooleanValue()
+                        ? right
+                        : bindContext.nextConstant().ofBoolean(false, position).markInAllFolded();
             }
             return right;
         }

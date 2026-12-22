@@ -430,6 +430,20 @@ public class InAllTest extends AbstractCairoTest {
             assertFoldsTo("SELECT * FROM t SPLICE JOIN b ON t.s = b.s", "SELECT * FROM t SPLICE JOIN b ON t.s = b.s AND b.y IN ALL AND t.x IN ALL");
             assertFoldsTo("SELECT * FROM t ASOF JOIN b", "SELECT * FROM t ASOF JOIN b ON b.y IN ALL AND t.x IN ALL");
             assertFoldsTo("SELECT * FROM t SPLICE JOIN b", "SELECT * FROM t SPLICE JOIN b ON b.y IN ALL AND t.x IN ALL");
+            // Connective-folded IN ALL predicates in temporal, splice, and keyed outer joins are symmetric under AND/OR commutation.
+            assertFoldsTo("SELECT * FROM t ASOF JOIN b ON t.s = b.s", "SELECT * FROM t ASOF JOIN b ON t.s = b.s AND (b.y > 0 OR b.y IN ALL)");
+            assertFoldsTo("SELECT * FROM t ASOF JOIN b ON t.s = b.s", "SELECT * FROM t ASOF JOIN b ON t.s = b.s AND NOT (b.y NOT IN ALL)");
+            assertFoldsTo("SELECT * FROM t ASOF JOIN b ON t.s = b.s", "SELECT * FROM t ASOF JOIN b ON t.s = b.s AND NOT (b.y > 0 AND b.y NOT IN ALL)");
+            assertFoldsTo("SELECT * FROM t ASOF JOIN b ON t.s = b.s", "SELECT * FROM t ASOF JOIN b ON t.s = b.s AND ((b.y IN ALL AND true) OR b.y > 10)");
+            assertFoldsTo("SELECT * FROM t ASOF JOIN b ON t.s = b.s", "SELECT * FROM t ASOF JOIN b ON t.s = b.s AND ((true AND b.y IN ALL) OR b.y > 10)");
+            assertFoldsTo("SELECT * FROM t ASOF JOIN b ON t.s = b.s", "SELECT * FROM t ASOF JOIN b ON t.s = b.s AND NOT ((b.y NOT IN ALL) OR false)");
+            assertFoldsTo("SELECT * FROM t ASOF JOIN b ON t.s = b.s", "SELECT * FROM t ASOF JOIN b ON t.s = b.s AND NOT (false OR (b.y NOT IN ALL))");
+            assertFoldsTo("SELECT * FROM t LT JOIN b ON t.s = b.s", "SELECT * FROM t LT JOIN b ON t.s = b.s AND ((b.y IN ALL AND true) OR b.y > 10)");
+            assertFoldsTo("SELECT * FROM t SPLICE JOIN b ON t.s = b.s", "SELECT * FROM t SPLICE JOIN b ON t.s = b.s AND NOT ((b.y NOT IN ALL) OR false)");
+            assertFoldsTo("SELECT * FROM t LEFT JOIN b ON t.s = b.s", "SELECT * FROM t LEFT JOIN b ON t.s = b.s AND (b.y IN ALL AND true)");
+            assertFoldsTo("SELECT * FROM t LEFT JOIN b ON t.s = b.s", "SELECT * FROM t LEFT JOIN b ON t.s = b.s AND (true AND b.y IN ALL)");
+            assertFoldsTo("SELECT * FROM t LEFT JOIN b ON t.s = b.s", "SELECT * FROM t LEFT JOIN b ON t.s = b.s AND ((b.y IN ALL AND true) OR b.y > 10)");
+            assertFoldsTo("SELECT * FROM t LEFT JOIN b ON t.s = b.s", "SELECT * FROM t LEFT JOIN b ON t.s = b.s AND NOT ((b.y NOT IN ALL) OR false)");
             // An outer-key filter in a LATERAL ASOF/LT join survives when an IN ALL conjunct is stripped alongside it.
             assertFoldsTo(
                     "SELECT o.ts, l.y FROM t o CROSS JOIN LATERAL (SELECT b.y FROM t a ASOF JOIN b ON a.s = b.s AND b.s = o.s) l ORDER BY o.ts",

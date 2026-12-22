@@ -207,6 +207,21 @@ final class JoinBinder implements Mutable {
         return true;
     }
 
+    private static boolean containsInAll(ExpressionNode node) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == ExpressionNode.FUNCTION && SqlKeywords.isInAllFunction(node.token)) {
+            return true;
+        }
+        for (int i = 0, n = node.operandCount(); i < n; i++) {
+            if (containsInAll(node.operandAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static ExpressionNode findUnnestColumn(ExpressionNode node, int position) {
         if (node == null || node.type == ExpressionNode.QUERY) {
             return null;
@@ -1946,21 +1961,6 @@ final class JoinBinder implements Mutable {
         }
     }
 
-    private static boolean containsInAll(ExpressionNode node) {
-        if (node == null) {
-            return false;
-        }
-        if (node.type == ExpressionNode.FUNCTION && SqlKeywords.isInAllFunction(node.token)) {
-            return true;
-        }
-        for (int i = 0, n = node.operandCount(); i < n; i++) {
-            if (containsInAll(node.operandAt(i))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private ExpressionNode filterInAllTrueJoinConjuncts(
             ExpressionNode prefix,
             ExpressionNode expression,
@@ -1977,8 +1977,7 @@ final class JoinBinder implements Mutable {
             if (bound instanceof ConstantExpression constant
                     && constant.isInAllFolded()
                     && constant.getLongValue() != 0
-                    && constant.getAdministrativeFact() == null
-                    && !constant.hasFoldedSubqueries()) {
+                    && constant.getAdministrativeFact() == null) {
                 return prefix;
             }
         }

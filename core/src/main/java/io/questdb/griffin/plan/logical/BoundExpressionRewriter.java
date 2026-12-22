@@ -36,11 +36,13 @@ import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.EagerAndFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
 import io.questdb.std.BitSet;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import io.questdb.std.RetainedRoom;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -114,6 +116,37 @@ public final class BoundExpressionRewriter implements Mutable {
     private final ObjList<BoundExpression> substitutedValue = new ObjList<>(1);
     private final ObjectPool<TypeExpression> types;
     private final ExpressionVisitor foldedSubqueryCollector = this::collectFoldedSubquery;
+    private final IntList inAllFoldedColumnIds = new IntList();
+    private final ExpressionVisitor inAllFoldedColumnRecorder = expression -> {
+        final int columnId = referencedColumnId(expression);
+        if (columnId > -1) {
+            inAllFoldedColumnIds.add(columnId);
+        }
+        return TreeWalk.CONTINUE;
+    };
+    private final IntHashSet inAllIds = new IntHashSet();
+    private final RetainedRoom inAllIdsRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final ExpressionVisitor inAllExpressionVisitor = expression -> {
+        final int columnId = referencedColumnId(expression);
+        if (columnId > -1) {
+            inAllIds.add(columnId);
+        }
+        return TreeWalk.CONTINUE;
+    };
+    private final PlanExpressionVisitor inAllReadCollector = new PlanExpressionVisitor() {
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            inAllIds.add(columnId);
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            expression.walk(inAllExpressionVisitor);
+            return expression;
+        }
+    };
+    private final PlanVisitor inAllReads = this::passInAllReads;
     private BoundExpression foldedSubqueryTarget;
     // Records expression sub-queries dropped by false-conjunction folds onto the resulting ConstantExpression during a
     // view definition compile so surviving WHERE clauses lend their columns while pruned expressions still drop them.
@@ -182,9 +215,31 @@ public final class BoundExpressionRewriter implements Mutable {
         substitution.of(null, null);
         substitutedColumnId.clear();
         substitutedValue.clear();
+        inAllFoldedColumnIds.clear();
+        inAllIdsRoom.clearAndTrim(inAllIds);
         foldedSubqueryTarget = null;
         guardedFilterProbe.clear();
         isReplacementPlaced = false;
+    }
+
+    public int getInAllFoldedColumnCount() {
+        return inAllFoldedColumnIds.size();
+    }
+
+    /**
+     * Walks {@code plan} top-down to record on each {@link ScanPlan} the table column indexes dropped by folding
+     * {@code IN ALL} conjunctions through this rewriter during a view definition compile.
+     */
+    public void markInAllColumns(LogicalPlan plan) {
+        final int count = inAllFoldedColumnIds.size();
+        if (count == 0) {
+            return;
+        }
+        inAllIds.clear();
+        for (int i = 0; i < count; i++) {
+            inAllIds.add(inAllFoldedColumnIds.getQuick(i));
+        }
+        plan.walkTopDown(inAllReads);
     }
 
     /**
@@ -235,15 +290,25 @@ public final class BoundExpressionRewriter implements Mutable {
     public BoundExpression combineConstantFilter(BoundExpression filter, BoundExpression constantFilter, int position) throws SqlException {
         if (constantFilter instanceof ConstantExpression constant) {
             if (constant.getLongValue() == 0) {
+                final boolean isInAll = constant.isInAllFolded()
+                        && !(filter instanceof ConstantExpression filterConst
+                        && filterConst.getLongValue() == 0
+                        && !filterConst.isInAllFolded());
+                if (isPreservingViewSubqueries && isInAll && filter != null) {
+                    filter.walk(inAllFoldedColumnRecorder);
+                }
                 final RequirementFact fact = firstAdministrative(filter, constant);
                 final boolean hasSubqueries = hasTrackedSubqueries(filter) || hasTrackedSubqueries(constant);
-                if (!hasSubqueries && (fact == null || fact == constant.getAdministrativeFact())) {
+                if (!hasSubqueries && isInAll == constant.isInAllFolded() && (fact == null || fact == constant.getAdministrativeFact())) {
                     return constant.markLiteral();
                 }
                 final ConstantExpression result = constants.next()
                         .ofBoolean(false, constant.getPosition())
                         .markLiteral()
                         .withAdministrativeFact(fact);
+                if (isInAll) {
+                    result.markInAllFolded();
+                }
                 if (hasSubqueries) {
                     collectSubqueriesOnto(result, filter);
                     collectSubqueriesOnto(result, constant);
@@ -251,14 +316,22 @@ public final class BoundExpressionRewriter implements Mutable {
                 return result;
             }
             if (constant.getAdministrativeFact() == null) {
-                if (!constant.hasFoldedSubqueries()) {
+                final boolean propagateInAll = constant.isInAllFolded()
+                        && filter instanceof ConstantExpression filterConst
+                        && !filterConst.isInAllFolded();
+                if (!constant.hasFoldedSubqueries() && !propagateInAll) {
                     return filter;
                 }
                 if (filter == null) {
                     return constant;
                 }
                 final BoundExpression result = copy(filter);
-                result.copyFoldedSubqueriesFrom(constant);
+                if (constant.hasFoldedSubqueries()) {
+                    result.copyFoldedSubqueriesFrom(constant);
+                }
+                if (propagateInAll) {
+                    ((ConstantExpression) result).markInAllFolded();
+                }
                 return result;
             }
         }
@@ -598,6 +671,14 @@ public final class BoundExpressionRewriter implements Mutable {
         return false;
     }
 
+    private static int referencedColumnId(BoundExpression expression) {
+        return switch (expression) {
+            case ColumnExpression column -> column.getColumnId();
+            case OuterColumnExpression outer -> outer.getColumnId();
+            default -> -1;
+        };
+    }
+
     /**
      * The flags of a call whose arguments a substitution rewrote: the call keeps its own flags, gains the propagated
      * flags the substitution added to an argument, and stays stable only while every argument is. A flag an argument
@@ -859,16 +940,43 @@ public final class BoundExpressionRewriter implements Mutable {
             BoundExpression right,
             int position
     ) {
+        final BoundExpression other = constant == left ? right : left;
+        final boolean isInAll = constant.isInAllFolded()
+                && !(other instanceof ConstantExpression otherConst
+                && otherConst.getLongValue() == 0
+                && !otherConst.isInAllFolded());
+        if (isPreservingViewSubqueries && isInAll) {
+            other.walk(inAllFoldedColumnRecorder);
+        }
         final boolean hasSubqueries = hasTrackedSubqueries(left) || hasTrackedSubqueries(right);
-        if (!hasSubqueries && constant.getDataType() == ColumnType.BOOLEAN && (fact == null || fact == constant.getAdministrativeFact())) {
+        if (!hasSubqueries && isInAll == constant.isInAllFolded()
+                && constant.getDataType() == ColumnType.BOOLEAN
+                && (fact == null || fact == constant.getAdministrativeFact())) {
             return constant;
         }
         final ConstantExpression result = constants.next().ofBoolean(false, position).withAdministrativeFact(fact);
+        if (isInAll) {
+            result.markInAllFolded();
+        }
         if (hasSubqueries) {
             collectSubqueriesOnto(result, left);
             collectSubqueriesOnto(result, right);
         }
         return result;
+    }
+
+    private TreeWalk passInAllReads(LogicalPlan plan) {
+        if (plan instanceof ScanPlan scan) {
+            scan.markInAllColumns(inAllIds);
+            return TreeWalk.CONTINUE;
+        }
+        final OutputSchema output = plan.getOutput();
+        for (int i = output.getColumnCount() - 1; i >= 0; i--) {
+            if (inAllIds.contains(output.getColumnId(i))) {
+                plan.visitOutputReads(i, inAllReadCollector);
+            }
+        }
+        return TreeWalk.CONTINUE;
     }
 
     private boolean hasTrackedSubqueries(@Nullable BoundExpression expression) {
@@ -889,11 +997,19 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     private BoundExpression trueConjunction(ConstantExpression constant, BoundExpression other) {
-        if (!constant.hasFoldedSubqueries()) {
+        final boolean propagateInAll = constant.isInAllFolded()
+                && other instanceof ConstantExpression otherConst
+                && !otherConst.isInAllFolded();
+        if (!constant.hasFoldedSubqueries() && !propagateInAll) {
             return other;
         }
         final BoundExpression result = copy(other);
-        result.copyFoldedSubqueriesFrom(constant);
+        if (constant.hasFoldedSubqueries()) {
+            result.copyFoldedSubqueriesFrom(constant);
+        }
+        if (propagateInAll) {
+            ((ConstantExpression) result).markInAllFolded();
+        }
         return result;
     }
 
