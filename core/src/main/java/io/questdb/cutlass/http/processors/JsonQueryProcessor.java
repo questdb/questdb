@@ -24,6 +24,7 @@
 
 package io.questdb.cutlass.http.processors;
 
+import io.questdb.ConsoleActivity;
 import io.questdb.Metrics;
 import io.questdb.TelemetryOrigin;
 import io.questdb.cairo.CairoEngine;
@@ -42,6 +43,7 @@ import io.questdb.cutlass.http.HttpChunkedResponse;
 import io.questdb.cutlass.http.HttpConnectionContext;
 import io.questdb.cutlass.http.HttpConstants;
 import io.questdb.cutlass.http.HttpException;
+import io.questdb.cutlass.http.HttpKeywords;
 import io.questdb.cutlass.http.HttpRequestHandler;
 import io.questdb.cutlass.http.HttpRequestHeader;
 import io.questdb.cutlass.http.HttpRequestProcessor;
@@ -76,6 +78,8 @@ import java.util.concurrent.locks.Lock;
 
 import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_LIMIT;
 import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_QUERY;
+import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_SRC;
+import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_TELEMETRY;
 import static java.net.HttpURLConnection.*;
 
 public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHandler, Closeable {
@@ -301,6 +305,8 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
         // clear random for a new request to avoid reusing random between requests
         state.setRnd(null);
 
+        recordConsoleDelivery(context.getRequestHeader(), engine.getConsoleActivity());
+
         if (parseUrl(state, configuration.getKeepAliveHeader())) {
             execute0(state);
         } else {
@@ -442,6 +448,13 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                 .$(", lastRequestBytesSent=").$(context.getLastRequestBytesSent())
                 .$(", nCompletedRequests=").$(context.getNCompletedRequests() + 1)
                 .$(", totalBytesSent=").$(context.getTotalBytesSent()).I$();
+    }
+
+    private static void recordConsoleDelivery(HttpRequestHeader header, ConsoleActivity consoleActivity) {
+        if (HttpKeywords.isDelivered(header.getUrlParam(URL_PARAM_TELEMETRY))
+                && HttpKeywords.isCon(header.getUrlParam(URL_PARAM_SRC))) {
+            consoleActivity.recordDelivery();
+        }
     }
 
     private static void sendConfirmation(
