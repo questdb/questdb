@@ -352,6 +352,10 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
     }
 
     public long parse(long ptr, long hi, boolean _method, boolean _protocol) {
+        return parse(ptr, hi, _method, _protocol, true);
+    }
+
+    public long parse(long ptr, long hi, boolean _method, boolean _protocol, boolean isCookieParsingEnabled) {
         long p;
         if (_method && needMethod) {
             int l = parseMethod(ptr, hi);
@@ -390,7 +394,9 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
                         return p;
                     }
                     if (HttpKeywords.isHeaderSetCookie(headerName)) {
-                        cookieParse(_lo, _wptr - 1);
+                        if (isCookieParsingEnabled) {
+                            cookieParse(_lo, _wptr - 1);
+                        }
                     } else if (!headers.putImmutable(headerName, csPool.next().of(_lo, _wptr - 1))) {
                         duplicateHeaders.add(headerName);
                     }
