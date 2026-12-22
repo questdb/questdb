@@ -211,7 +211,7 @@ final class JoinBinder implements Mutable {
         if (node == null) {
             return false;
         }
-        if (node.type == ExpressionNode.FUNCTION && SqlKeywords.isInAllFunction(node.token)) {
+        if (isInAllCall(node)) {
             return true;
         }
         for (int i = 0, n = node.operandCount(); i < n; i++) {
@@ -220,6 +220,10 @@ final class JoinBinder implements Mutable {
             }
         }
         return false;
+    }
+
+    private static boolean isInAllCall(ExpressionNode node) {
+        return node.type == ExpressionNode.FUNCTION && SqlKeywords.isInAllFunction(node.token);
     }
 
     private static ExpressionNode findUnnestColumn(ExpressionNode node, int position) {
@@ -930,7 +934,11 @@ final class JoinBinder implements Mutable {
                 final BoundExpression conjunct = bindJoinConjunct(residual, conjunction, false, join, source, scopeInput, origin, executionContext);
                 if (LogicalPlans.constantTruth(conjunct) < 0) {
                     graph.addResidual(conjunct, origin);
-                } else {
+                } else if (!(conjunct instanceof ConstantExpression constant
+                        && constant.isInAllFolded()
+                        && constant.getLongValue() != 0
+                        && constant.getAdministrativeFact() == null
+                        && !constant.hasFoldedSubqueries())) {
                     graph.addConstantFilter(conjunct, origin);
                 }
             }
@@ -1216,7 +1224,7 @@ final class JoinBinder implements Mutable {
      * rows, as it does a WHERE conjunct; a key on the LEFT input still orders the INNER or CROSS input after it.
      */
     private void collectJoinDependencies(ExpressionNode expression, JoinPlan join, int origin, boolean isDeferred) {
-        if (expression == null) {
+        if (expression == null || !ctx.isViewDefinitionCompile && isInAllCall(expression)) {
             return;
         }
         final int source = expression.type == ExpressionNode.LITERAL ? joinReferenceSource(expression, join) : -1;
@@ -1485,7 +1493,7 @@ final class JoinBinder implements Mutable {
     }
 
     private ExpressionNode findForwardJoinReference(ExpressionNode expression, JoinPlan join, int origin) {
-        if (expression == null) {
+        if (expression == null || !ctx.isViewDefinitionCompile && isInAllCall(expression)) {
             return null;
         }
         if (expression.type == ExpressionNode.LITERAL) {

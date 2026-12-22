@@ -1768,11 +1768,24 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             BoundExpression simplified
     ) {
         final boolean isTrackingViewSubqueries = ctx.isViewDefinitionCompile && ctx.valueSubqueryDepth == 0;
+        final boolean isPropagateInAll = isTrackingViewSubqueries && !overload.isAnd() && !overload.isOr();
         if (arguments.indexOf(simplified) >= 0) {
+            boolean isInAllFold = false;
             for (int i = 0, n = arguments.size(); i < n; i++) {
                 final BoundExpression arg = arguments.getQuick(i);
                 if (arg != simplified) {
                     arg.walk(foldedReferenceRecorder);
+                }
+                if (isPropagateInAll && !isInAllFold && hasInAllFolded(arg)) {
+                    isInAllFold = true;
+                }
+            }
+            if (isInAllFold) {
+                for (int i = 0, n = arguments.size(); i < n; i++) {
+                    final BoundExpression arg = arguments.getQuick(i);
+                    if (arg != simplified) {
+                        arg.walk(inAllFoldedColumnRecorder);
+                    }
                 }
             }
             BoundExpression result = simplified;
@@ -1783,11 +1796,16 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                         && (requirements & SqlExecutionRequirements.REQUIRES_ENTERPRISE_SECURITY_CONTEXT) != 0) {
                     fact = RequirementFact.administrative(name, resolver.getRequirementPosition(position), false);
                 }
-                if (fact != null && constant.getAdministrativeFact() != fact) {
-                    result = ctx.planNodes.constants.next()
+                final boolean isMarkingInAll = isInAllFold && !constant.isInAllFolded();
+                if (fact != null && constant.getAdministrativeFact() != fact || isMarkingInAll) {
+                    final ConstantExpression copied = ctx.planNodes.constants.next()
                             .of(constant, constant.getSource())
-                            .withAdministrativeFact(fact);
-                    result.copyFoldedSubqueriesFrom(constant);
+                            .withAdministrativeFact(fact != null ? fact : constant.getAdministrativeFact());
+                    if (isMarkingInAll) {
+                        copied.markInAllFolded();
+                    }
+                    copied.copyFoldedSubqueriesFrom(constant);
+                    result = copied;
                 }
             }
             if (isTrackingViewSubqueries) {
@@ -1795,9 +1813,20 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             }
             return result;
         }
-        final boolean isInAllFold = isTrackingViewSubqueries
-                && simplified instanceof ConstantExpression constant
-                && constant.isInAllFolded();
+        boolean isInAllFold = false;
+        if (isTrackingViewSubqueries && simplified instanceof ConstantExpression constant) {
+            if (constant.isInAllFolded()) {
+                isInAllFold = true;
+            } else if (isPropagateInAll) {
+                for (int i = 0, n = arguments.size(); i < n; i++) {
+                    if (hasInAllFolded(arguments.getQuick(i))) {
+                        constant.markInAllFolded();
+                        isInAllFold = true;
+                        break;
+                    }
+                }
+            }
+        }
         for (int i = 0, n = arguments.size(); i < n; i++) {
             final BoundExpression arg = arguments.getQuick(i);
             arg.walk(foldedReferenceRecorder);

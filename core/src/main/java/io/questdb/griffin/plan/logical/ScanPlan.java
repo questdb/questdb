@@ -59,7 +59,6 @@ public final class ScanPlan extends LeafPlan {
     private final IntList authorizedOrigins = new IntList();
     private final ObjList<BoundExpression> excludedKeys = new ObjList<>();
     private final IntList inAllColumnIndexes = new IntList();
-    private final BitSet inAllColumnSet = new BitSet();
     private final IntList indexedColumnIds = new IntList();
     private final ObjList<BoundExpression> indexKeys = new ObjList<>();
     private final LongList joinIntervals = new LongList();
@@ -77,6 +76,7 @@ public final class ScanPlan extends LeafPlan {
     private BoundExpression frameResidual;
     private boolean hasDelta;
     private int hints;
+    private BitSet inAllColumnSet;
     private int indexColumnId = -1;
     private SortDirection indexDirection = SortDirection.ASCENDING;
     private IndexOrder indexOrder = IndexOrder.NONE;
@@ -118,10 +118,7 @@ public final class ScanPlan extends LeafPlan {
      */
     public void addInAllColumnIndexes(IntList sourceIndexes) {
         for (int i = 0, n = sourceIndexes.size(); i < n; i++) {
-            final int sourceIndex = sourceIndexes.getQuick(i);
-            if (!inAllColumnSet.getAndSet(sourceIndex)) {
-                inAllColumnIndexes.add(sourceIndex);
-            }
+            addInAllColumnIndex(sourceIndexes.getQuick(i));
         }
     }
 
@@ -131,8 +128,14 @@ public final class ScanPlan extends LeafPlan {
         authorizedColumnIndexes.clear();
         authorizedColumns.clear();
         authorizedOrigins.clear();
-        inAllColumnIndexes.clear();
-        inAllColumnSet.clear();
+        if (inAllColumnIndexes.size() > 0) {
+            inAllColumnIndexes.clear();
+            if (inAllColumnSet.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
+                inAllColumnSet.resetCapacity();
+            } else {
+                inAllColumnSet.clear();
+            }
+        }
         indexedColumnIds.clear();
         referencedColumnIndexes.clear();
         referencedColumnNames.clear();
@@ -739,10 +742,7 @@ public final class ScanPlan extends LeafPlan {
         final OutputSchema output = getOutput();
         for (int i = 0, n = output.getColumnCount(); i < n; i++) {
             if (inAllIds.contains(output.getColumnId(i))) {
-                final int sourceIndex = sourceColumnIndexes.getQuick(i);
-                if (!inAllColumnSet.getAndSet(sourceIndex)) {
-                    inAllColumnIndexes.add(sourceIndex);
-                }
+                addInAllColumnIndex(sourceColumnIndexes.getQuick(i));
             }
         }
     }
@@ -1033,6 +1033,15 @@ public final class ScanPlan extends LeafPlan {
         keySubquery = (CursorExpression) PlanReads.expression(keySubquery, visitor);
         keyPattern = (FunctionExpression) PlanReads.expression(keyPattern, visitor);
         within = (FunctionExpression) PlanReads.expression(within, visitor);
+    }
+
+    private void addInAllColumnIndex(int sourceIndex) {
+        if (inAllColumnSet == null) {
+            inAllColumnSet = new BitSet(OutputSchema.MAX_RETAINED_CAPACITY);
+        }
+        if (!inAllColumnSet.getAndSet(sourceIndex)) {
+            inAllColumnIndexes.add(sourceIndex);
+        }
     }
 
     /**

@@ -148,7 +148,6 @@ public final class BoundExpressionRewriter implements Mutable {
             return expression;
         }
     };
-    private final PlanVisitor inAllReads = this::passInAllReads;
     private BoundExpression foldedSubqueryTarget;
     // Records expression sub-queries dropped by false-conjunction folds onto the resulting ConstantExpression during a
     // view definition compile so surviving WHERE clauses lend their columns while pruned expressions still drop them.
@@ -238,7 +237,7 @@ public final class BoundExpressionRewriter implements Mutable {
             inAllIds.add(inAllFoldedColumnIds.getQuick(i));
         }
         inAllFoldedColumnIds.setPos(fromIndex);
-        plan.walkTopDown(inAllReads);
+        markInAllReads(plan);
     }
 
     /**
@@ -315,23 +314,14 @@ public final class BoundExpressionRewriter implements Mutable {
                 return result;
             }
             if (constant.getAdministrativeFact() == null) {
-                final boolean isPropagateInAll = constant.isInAllFolded()
-                        && filter instanceof ConstantExpression filterConst
-                        && filterConst.getLongValue() != 0
-                        && !filterConst.isInAllFolded();
-                if (!constant.hasFoldedSubqueries() && !isPropagateInAll) {
+                if (!constant.hasFoldedSubqueries()) {
                     return filter;
                 }
                 if (filter == null) {
                     return constant;
                 }
                 final BoundExpression result = copy(filter);
-                if (constant.hasFoldedSubqueries()) {
-                    result.copyFoldedSubqueriesFrom(constant);
-                }
-                if (isPropagateInAll) {
-                    ((ConstantExpression) result).markInAllFolded();
-                }
+                result.copyFoldedSubqueriesFrom(constant);
                 return result;
             }
         }
@@ -985,10 +975,10 @@ public final class BoundExpressionRewriter implements Mutable {
         return result;
     }
 
-    private TreeWalk passInAllReads(LogicalPlan plan) {
+    private void markInAllReads(LogicalPlan plan) {
         if (plan instanceof ScanPlan scan) {
             scan.markInAllColumns(inAllIds);
-            return TreeWalk.CONTINUE;
+            return;
         }
         final OutputSchema output = plan.getOutput();
         for (int i = output.getColumnCount() - 1; i >= 0; i--) {
@@ -996,7 +986,11 @@ public final class BoundExpressionRewriter implements Mutable {
                 plan.visitOutputReads(i, inAllReadCollector);
             }
         }
-        return TreeWalk.CONTINUE;
+        // Visit inputs in reverse order so LATERAL/UNNEST inputs expand their outer-column
+        // references into inAllIds before earlier inputs' ScanPlans are marked.
+        for (int i = plan.inputCount() - 1; i >= 0; i--) {
+            markInAllReads(plan.inputAt(i));
+        }
     }
 
     private boolean hasTrackedSubqueries(@Nullable BoundExpression expression) {

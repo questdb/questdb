@@ -469,9 +469,51 @@ public class InAllTest extends AbstractCairoTest {
             assertQuery("SELECT * FROM t ASOF JOIN b ON t.s = b.s AND (b.y IN ALL) = true")
                     .noLeakCheck()
                     .fails(58, "unsupported ASOF join expression [expr='b.y in all = true']");
+            assertQuery("SELECT * FROM t ASOF JOIN b ON t.s = b.s AND (b.y IN ALL OR true)")
+                    .noLeakCheck()
+                    .fails(57, "unsupported ASOF join expression [expr='b.y in all or true']");
+            assertQuery("SELECT * FROM t ASOF JOIN b ON t.s = b.s AND (b.y NOT IN ALL OR true)")
+                    .noLeakCheck()
+                    .fails(61, "unsupported ASOF join expression [expr='not(b.y in all) or true']");
+            assertQuery("SELECT * FROM t LT JOIN b ON t.s = b.s AND (b.y NOT IN ALL OR true)")
+                    .noLeakCheck()
+                    .fails(59, "unsupported LT join expression [expr='not(b.y in all) or true']");
+            assertQuery("SELECT * FROM t SPLICE JOIN b ON t.s = b.s AND (b.y NOT IN ALL OR true)")
+                    .noLeakCheck()
+                    .fails(63, "unsupported SPLICE join expression [expr='not(b.y in all) or true']");
             assertQuery("SELECT * FROM t SPLICE JOIN b ON b.y IN ALL AND b.y > 10")
                     .noLeakCheck()
                     .fails(52, "unsupported SPLICE join expression [expr='b.y > 10']");
+
+            // IN ALL in inner/outer join ON clauses does not emit spurious ordering constraints or block Outer Cross Join lifting.
+            assertFoldsTo(
+                    "SELECT * FROM t a CROSS JOIN b RIGHT JOIN t c ON a.s = c.s",
+                    "SELECT * FROM t a JOIN b ON b.y IN ALL RIGHT JOIN t c ON a.s = c.s"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM t a CROSS JOIN b FULL JOIN t c ON a.s = c.s",
+                    "DECLARE @v := ALL SELECT * FROM t a JOIN b ON b.y IN @v FULL JOIN t c ON a.s = c.s"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM t a CROSS JOIN b LEFT JOIN t c ON a.s = c.s RIGHT JOIN b d ON a.s = d.s",
+                    "SELECT * FROM t a CROSS JOIN b LEFT JOIN t c ON a.s = c.s AND b.y IN ALL RIGHT JOIN b d ON a.s = d.s"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM t a CROSS JOIN b LEFT JOIN t c ON a.s = c.s FULL JOIN b d ON a.s = d.s",
+                    "DECLARE @v := ALL SELECT * FROM t a CROSS JOIN b LEFT JOIN t c ON a.s = c.s AND b.y IN @v FULL JOIN b d ON a.s = d.s"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM t a CROSS JOIN b LEFT JOIN t c ON a.s = c.s",
+                    "SELECT * FROM t a CROSS JOIN b LEFT JOIN t c ON a.s = c.s AND b.y IN ALL"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM t a LEFT JOIN b ON a.s = b.s CROSS JOIN t c",
+                    "SELECT * FROM t a LEFT JOIN b ON a.s = b.s AND c.x IN ALL CROSS JOIN t c"
+            );
+            assertFoldsTo(
+                    "SELECT * FROM t a JOIN b ON a.s = b.s CROSS JOIN t c RIGHT JOIN b d ON a.s = d.s",
+                    "SELECT * FROM t a JOIN b ON a.s = b.s AND c.x IN ALL CROSS JOIN t c RIGHT JOIN b d ON a.s = d.s"
+            );
 
             // IN ALL in a WHERE clause of a join goes before the join analysis, so the filter left
             // is the one the query writes without it.

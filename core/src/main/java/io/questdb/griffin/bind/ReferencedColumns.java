@@ -92,7 +92,6 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
             return expression;
         }
     };
-    private final PlanVisitor inAllReads = this::passInAllReads;
     private final PlanVisitor passedReads = this::passReferences;
     private final IntIntHashMap positions = new IntIntHashMap();
     private final RetainedRoom positionsRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
@@ -165,10 +164,10 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
         return TreeWalk.CONTINUE;
     }
 
-    private TreeWalk passInAllReads(LogicalPlan plan) {
+    private void markInAllReads(LogicalPlan plan) {
         if (plan instanceof ScanPlan scan) {
             scan.markInAllColumns(inAllIds);
-            return TreeWalk.CONTINUE;
+            return;
         }
         final OutputSchema output = plan.getOutput();
         for (int i = output.getColumnCount() - 1; i >= 0; i--) {
@@ -176,7 +175,11 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
                 plan.visitOutputReads(i, inAllReadCollector);
             }
         }
-        return TreeWalk.CONTINUE;
+        // Visit inputs in reverse order so LATERAL/UNNEST inputs expand their outer-column
+        // references into inAllIds before earlier inputs' ScanPlans are marked.
+        for (int i = plan.inputCount() - 1; i >= 0; i--) {
+            markInAllReads(plan.inputAt(i));
+        }
     }
 
     private TreeWalk passReferences(LogicalPlan plan) {
@@ -218,7 +221,7 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
             for (int i = 0; i < inAllCount; i++) {
                 inAllIds.add(binder.getInAllFoldedColumnId(i));
             }
-            plan.walkTopDown(inAllReads);
+            markInAllReads(plan);
         }
     }
 }
