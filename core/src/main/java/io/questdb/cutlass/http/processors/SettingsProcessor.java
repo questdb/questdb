@@ -53,7 +53,6 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.tasks.TelemetryTask;
 
-import static io.questdb.PropServerConfiguration.JsonPropertyValueFormatter.integer;
 import static java.net.HttpURLConnection.*;
 
 public class SettingsProcessor implements HttpRequestHandler {
@@ -63,7 +62,6 @@ public class SettingsProcessor implements HttpRequestHandler {
     // which is LV, has to be the same between processor instances
     private static final LocalValue<Utf8StringSink> LV_GET_SINK = new LocalValue<>();
     private static final LocalValue<SettingsProcessorState> LV_POST_STATE = new LocalValue<>();
-    private static final String PREFERENCES_VERSION = "preferences.version";
     private static final Utf8String URL_PARAM_VERSION = new Utf8String("version");
     private final GetProcessor getProcessor = new GetProcessor();
     private final PostPutProcessor postPutProcessor = new PostPutProcessor();
@@ -115,8 +113,7 @@ public class SettingsProcessor implements HttpRequestHandler {
             settings.clear();
             settings.putAscii('{');
             serverConfiguration.exportConfiguration(settings);
-            integer(PREFERENCES_VERSION, settingsStore.getVersion(), settings);
-            settingsStore.exportPreferences(settings);
+            settingsStore.exportVersionAndPreferences(settings);
             settings.putAscii('}');
 
             context.simpleResponse().sendStatusJsonContent(HTTP_OK, settings, false);

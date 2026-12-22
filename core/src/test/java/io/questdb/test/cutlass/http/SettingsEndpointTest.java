@@ -61,6 +61,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -609,6 +610,83 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                             "}" +
                             "}");
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testPreferencesConcurrentGetAndPut() throws Exception {
+        // GET /settings must export preferences.version and preferences atomically so a
+        // concurrent PUT /settings cannot produce a response whose version disagrees with its body.
+        final int updates = 80;
+        final int readers = 3;
+        assertMemoryLeak(() -> {
+            try (final ServerMain serverMain = ServerMain.create(root)) {
+                serverMain.start();
+
+                final CyclicBarrier start = new CyclicBarrier(1 + readers);
+                final SOCountDownLatch done = new SOCountDownLatch(1 + readers);
+                final AtomicBoolean isWriterDone = new AtomicBoolean();
+                final AtomicInteger reads = new AtomicInteger();
+                final AtomicReference<Throwable> error = new AtomicReference<>();
+
+                new Thread(() -> {
+                    try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
+                        TestUtils.await(start);
+                        for (int v = 0; v < updates && error.get() == null; v++) {
+                            savePreferences(httpClient, "{\"v\":\"" + (v + 1) + "\"}", OVERWRITE, v);
+                        }
+                    } catch (Throwable th) {
+                        error.compareAndSet(null, th);
+                    } finally {
+                        isWriterDone.set(true);
+                        done.countDown();
+                    }
+                }).start();
+
+                final String versionMarker = "\"preferences.version\":";
+                final String prefsMarker = ",\"preferences\":";
+                for (int r = 0; r < readers; r++) {
+                    new Thread(() -> {
+                        try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
+                            final StringSink body = new StringSink();
+                            TestUtils.await(start);
+                            while (!isWriterDone.get() && error.get() == null) {
+                                final HttpClient.Request req = httpClient.newRequest("localhost", HTTP_PORT).GET();
+                                req.url("/settings");
+                                try (HttpClient.ResponseHeaders headers = req.send()) {
+                                    headers.await();
+                                    Assert.assertEquals(HTTP_OK, Integer.parseInt(headers.getStatusCode().toString()));
+                                    body.clear();
+                                    final Response response = headers.getResponse();
+                                    Fragment fragment;
+                                    while ((fragment = response.recv()) != null) {
+                                        Utf8s.utf8ToUtf16(fragment.lo(), fragment.hi(), body);
+                                    }
+                                }
+                                final String json = body.toString();
+                                final int versionIdx = json.indexOf(versionMarker);
+                                final int prefsIdx = json.indexOf(prefsMarker, versionIdx);
+                                Assert.assertTrue("missing version/preferences in: " + json, versionIdx >= 0 && prefsIdx > versionIdx);
+                                final long version = Long.parseLong(json.substring(versionIdx + versionMarker.length(), prefsIdx));
+                                final String prefs = json.substring(prefsIdx + prefsMarker.length(), json.length() - 1);
+                                final String expected = version == 0 ? "{}" : "{\"v\":\"" + version + "\"}";
+                                Assert.assertEquals("torn GET /settings response: " + json, expected, prefs);
+                                reads.incrementAndGet();
+                            }
+                        } catch (Throwable th) {
+                            error.compareAndSet(null, th);
+                        } finally {
+                            done.countDown();
+                        }
+                    }).start();
+                }
+
+                done.await();
+                if (error.get() != null) {
+                    throw new AssertionError("concurrent GET/PUT /settings failed: " + error.get(), error.get());
+                }
+                Assert.assertTrue("expected concurrent GET /settings reads", reads.get() > 0);
             }
         });
     }

@@ -24,10 +24,12 @@ import org.jetbrains.annotations.TestOnly;
 import java.io.Closeable;
 import java.io.IOException;
 
+import static io.questdb.PropServerConfiguration.JsonPropertyValueFormatter.integer;
 import static io.questdb.PropServerConfiguration.JsonPropertyValueFormatter.str;
 
 public class SettingsStore implements Closeable {
     public static final String PREFERENCES_FILE_NAME = "_preferences~store";
+    private static final String PREFERENCES_VERSION = "preferences.version";
     private final BlockFileReader blockFileReader;
     private final BlockFileWriter blockFileWriter;
     private final CairoConfiguration configuration;
@@ -79,7 +81,12 @@ public class SettingsStore implements Closeable {
         settings.putAscii('}');
     }
 
-    public long getVersion() {
+    public synchronized void exportVersionAndPreferences(Utf8StringSink settings) {
+        integer(PREFERENCES_VERSION, version, settings);
+        exportPreferences(settings);
+    }
+
+    public synchronized long getVersion() {
         return version;
     }
 
