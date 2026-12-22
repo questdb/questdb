@@ -4137,17 +4137,6 @@ public class PropServerConfigurationTest {
         }
     }
 
-    private void assertPreferencesLimitRejected(PropertyKey key, String value, String expectedMessage) throws Exception {
-        final Properties properties = new Properties();
-        properties.setProperty(key.getPropertyPath(), value);
-        try {
-            newPropServerConfiguration(properties);
-            Assert.fail("expected ServerConfigurationException for " + key.getPropertyPath() + '=' + value);
-        } catch (ServerConfigurationException e) {
-            Assert.assertEquals(expectedMessage, e.getMessage());
-        }
-    }
-
     private void assertFiberPropertyRejected(PropertyKey key, String value) throws Exception {
         final Properties properties = new Properties();
         properties.setProperty(key.getPropertyPath(), value);
@@ -4161,6 +4150,17 @@ public class PropServerConfigurationTest {
 
     private void assertFiberRetainedClampedToLive(WorkerPoolConfiguration configuration) {
         Assert.assertEquals(configuration.getFiberMaxLiveCount(), configuration.getFiberRetainedCount());
+    }
+
+    private void assertPreferencesLimitRejected(PropertyKey key, String value, String expectedMessage) throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty(key.getPropertyPath(), value);
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail("expected ServerConfigurationException for " + key.getPropertyPath() + '=' + value);
+        } catch (ServerConfigurationException e) {
+            Assert.assertEquals(expectedMessage, e.getMessage());
+        }
     }
 
     private void assertTimestampTimezone(

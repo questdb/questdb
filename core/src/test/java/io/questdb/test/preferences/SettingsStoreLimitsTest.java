@@ -318,10 +318,39 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
     @Test
     public void testPersistToPreservesDroppedEntriesUntilNextSave() throws Exception {
         final String all = "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\",\"d\":\"4\"}";
+        final FilesFacade failingCopyFf = new TestFilesFacadeImpl() {
+            @Override
+            public int copy(LPSZ from, LPSZ to) {
+                return -1;
+            }
+        };
         assertMemoryLeak(() -> {
             try (SettingsStore store = newStore(UNLIMITED, UNLIMITED)) {
                 store.init();
                 save(store, all, OVERWRITE, 0);
+            }
+
+            // a clean reload within the limits logs no warning and persists via BlockFileWriter, not ff.copy
+            final String cleanReloadRoot = temp.newFolder("checkpoint_clean_reload").getAbsolutePath();
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try (
+                    SettingsStore store = newStore(UNLIMITED, UNLIMITED);
+                    Path dstPath = new Path()
+            ) {
+                store.init();
+                assertPreferences(store, 1, all);
+                capture.drain();
+                capture.assertNotLogged("could not load all preferences");
+
+                dstPath.of(cleanReloadRoot).concat(SettingsStore.PREFERENCES_FILE_NAME).$();
+                store.persistTo(dstPath.$(), failingCopyFf, CommitMode.NOSYNC);
+            } finally {
+                capture.stop();
+            }
+            try (SettingsStore restored = new SettingsStore(newConfiguration(cleanReloadRoot, UNLIMITED, UNLIMITED))) {
+                restored.init();
+                assertPreferences(restored, 1, all);
             }
 
             final String checkpointRoot = temp.newFolder("checkpoint_before_save").getAbsolutePath();
@@ -337,12 +366,6 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
                 dstPath.of(checkpointRoot).concat(SettingsStore.PREFERENCES_FILE_NAME).$();
                 store.persistTo(dstPath.$(), configuration.getFilesFacade(), CommitMode.NOSYNC);
 
-                final FilesFacade failingCopyFf = new TestFilesFacadeImpl() {
-                    @Override
-                    public int copy(LPSZ from, LPSZ to) {
-                        return -1;
-                    }
-                };
                 try {
                     store.persistTo(dstPath.$(), failingCopyFf, CommitMode.NOSYNC);
                     Assert.fail("expected persistTo to fail when copy fails");

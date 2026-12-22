@@ -33,6 +33,7 @@ import io.questdb.client.cutlass.http.client.HttpClient;
 import io.questdb.client.cutlass.http.client.HttpClientFactory;
 import io.questdb.client.cutlass.http.client.Response;
 import io.questdb.client.cutlass.line.http.AbstractLineHttpSender;
+import io.questdb.metrics.LongGauge;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.preferences.PreferencesMap;
 import io.questdb.preferences.PreferencesUpdateListener;
@@ -1015,24 +1016,35 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
     public void testPreferencesRequestTooLargeDisconnected() throws Exception {
         // a client that sends more than the limit and disconnects before the end of its request
         final String atLimit = "{\"instance_name\":\"instance1\",\"instance_desc\":\"desc1\"}";
+        final String bodyChunk = "x".repeat(512 * 1024);
         assertMemoryLeak(() -> {
             try (final ServerMain serverMain = ServerMain.create(root, new HashMap<>() {{
+                put(PropertyKey.HTTP_WORKER_COUNT.getEnvVarName(), "1");
+                put(PropertyKey.HTTP_RECV_BUFFER_SIZE.getEnvVarName(), "4096");
+                put(PropertyKey.METRICS_ENABLED.getEnvVarName(), "true");
                 put(PropertyKey.CAIRO_PREFERENCES_MAX_SIZE.getEnvVarName(), "53");
             }})) {
                 serverMain.start();
 
                 final SettingsStore settingsStore = serverMain.getEngine().getSettingsStore();
+                final LongGauge connectionCount = serverMain.getEngine().getMetrics().httpMetrics().connectionCountGauge();
+                final long bufferedBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
                 for (int i = 0; i < 3; i++) {
                     try (Socket socket = new Socket("localhost", HTTP_PORT)) {
+                        TestUtils.assertEventually(() -> Assert.assertEquals(1, connectionCount.getValue()));
                         final OutputStream out = socket.getOutputStream();
                         out.write(("PUT /settings?version=0 HTTP/1.1\r\n" +
                                 "Host: localhost:" + HTTP_PORT + "\r\n" +
-                                "Content-Length: 10000\r\n" +
+                                "Content-Length: 1000000\r\n" +
                                 "\r\n" +
-                                "{\"instance_desc\":\"" + "x".repeat(5000)).getBytes(StandardCharsets.US_ASCII));
+                                "{\"instance_desc\":\"" + bodyChunk).getBytes(StandardCharsets.US_ASCII));
                         out.flush();
                     }
+                    TestUtils.assertEventually(() -> Assert.assertEquals(0, connectionCount.getValue()));
                 }
+
+                final long bufferedAfter = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
+                Assert.assertTrue("buffered " + (bufferedAfter - bufferedBefore) + " bytes more", bufferedAfter - bufferedBefore < 64 * 1024);
 
                 try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
                     assertSettingsRequest(httpClient, ossSettings(0, "{}"));
