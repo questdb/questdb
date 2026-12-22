@@ -112,9 +112,8 @@ public class ReadParquetPageFrameCursor implements PageFrameCursor {
     }
 
     /**
-     * Test-only hook that lowers the row cap of a frame, so tests can split row groups
-     * without writing files above 16M rows. Cursors read it when they open a file.
-     * Pass {@code -1} to restore the default.
+     * Overrides the frame row cap, so tests can split row groups without 16M-row files.
+     * Cursors read it when they open a file; {@code -1} restores the default.
      */
     @TestOnly
     public static void setMaxFrameRowsForTesting(int maxFrameRows) {

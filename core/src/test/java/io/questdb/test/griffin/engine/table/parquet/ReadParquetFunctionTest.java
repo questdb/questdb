@@ -1103,18 +1103,23 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
     public void testGroupByOverRowGroupAboveBatchRowIndex() throws Exception {
         // Batched GROUP BY packs a frame-relative row index into 24 bits. A row group above that must
         // not become one frame, or rows past 2^24 alias earlier rows of the same row group. The first
-        // run aggregates unsharded and the second, reusing the factory, starts sharded.
+        // run starts unsharded and the second, reusing the factory, starts sharded.
         Assume.assumeTrue(parallel);
         assertMemoryLeak(() -> {
-            final long rows = (1L << 24) + (1L << 20);
+            final long cap = 1L << 24;
+            final long rows = cap + (1L << 20);
             final long keys = 20_000;
             execute("CREATE TABLE x AS (SELECT (x % " + keys + ")::INT k, x v FROM long_sequence(" + rows + "))");
             encodeParquet("x", "x.parquet", rows);
             execute("DROP TABLE x");
-            Assert.assertEquals("[" + rows + "]", parquetRowGroupSizes("x.parquet"));
+            try (RecordCursorFactory factory = select("SELECT * FROM read_parquet('x.parquet')")) {
+                // Without the cap, the file is a single frame: one row group.
+                assertFrameRanges(factory, Integer.MAX_VALUE, 0, "0:0-" + rows + "@0-" + rows + " ");
+                assertFrameRanges(factory, -1, 0, "0:0-" + cap + "@0-" + cap + " 0:" + cap + "-" + rows + "@" + cap + "-" + rows + " ");
+            }
 
-            // v = x, so each key's minimum and first value is its smallest x, and its maximum and
-            // last value is its largest x: 1..keys and the last keys values of x.
+            // v = x: per key, min = first = its smallest x and max = last = its largest x.
+            // The smallest x of all keys are 1..keys, the largest are the last keys values.
             final long sumMin = keys * (keys + 1) / 2;
             final long sumMax = keys * (2 * rows - keys + 1) / 2;
             assertQuery("""
@@ -1139,8 +1144,7 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testGroupByOverSplitRowGroups() throws Exception {
-        // A row group above the frame cap splits into frames that start and end inside it.
-        // Every row must still decode to its own value, in its own place.
+        // Frames that start and end inside a row group must still decode every row.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x AS (SELECT (x % 7)::INT k, x v FROM long_sequence(55))");
             // Row groups of 25, 25 and 5 rows.
@@ -2597,14 +2601,12 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
         Assume.assumeTrue(parallel);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x AS (SELECT x::INT k, x v FROM long_sequence(55))");
+            // Row groups of 25, 25 and 5 rows.
             encodeParquet("x", "x.parquet", 25);
-            Assert.assertEquals("[25,25,5]", parquetRowGroupSizes("x.parquet"));
-            // Each frame reads as rowGroup:lo-hi@partitionLo-partitionHi.
             final String cappedAt10 = "0:0-10@0-10 0:10-20@10-20 0:20-25@20-25 1:0-10@25-35 1:10-20@35-45 1:20-25@45-50 2:0-5@50-55 ";
             try (RecordCursorFactory factory = select("SELECT * FROM read_parquet('x.parquet')")) {
-                // The default cap keeps one frame per row group.
+                // The default cap, or one equal to the row group, keeps each row group whole.
                 assertFrameRanges(factory, -1, 0, "0:0-25@0-25 1:0-25@25-50 2:0-5@50-55 ");
-                // A cap equal to a row group keeps it whole.
                 assertFrameRanges(factory, 25, 0, "0:0-25@0-25 1:0-25@25-50 2:0-5@50-55 ");
                 assertFrameRanges(factory, 10, 0, cappedAt10);
                 // A cap that divides a row group leaves no empty frame at its end.
@@ -3343,32 +3345,6 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                 ids.put(decoder.metadata().getColumnId(i));
             }
             return ids.put(']').toString();
-        } finally {
-            ff.close(fd);
-            ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-        }
-    }
-
-    // The row count of each row group of the file in the input root, such as [25,25,5].
-    private static String parquetRowGroupSizes(String fileName) {
-        final FilesFacade ff = configuration.getFilesFacade();
-        long fd = -1;
-        long addr = 0;
-        long fileSize = 0;
-        try (Path path = new Path(); ParquetFileDecoder decoder = new ParquetFileDecoder()) {
-            fd = TableUtils.openRO(ff, path.of(root).concat(fileName).$(), LOG);
-            fileSize = ff.length(fd);
-            addr = TableUtils.mapRO(ff, fd, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
-            decoder.of(addr, fileSize, MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
-            final StringSink sizes = new StringSink();
-            sizes.put('[');
-            for (int i = 0, n = decoder.metadata().getRowGroupCount(); i < n; i++) {
-                if (i > 0) {
-                    sizes.put(',');
-                }
-                sizes.put(decoder.metadata().getRowGroupSize(i));
-            }
-            return sizes.put(']').toString();
         } finally {
             ff.close(fd);
             ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);

@@ -590,12 +590,10 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
 
     @Test
     public void testShardedFirstLastWithExpressionAndVarcharKeys() throws Exception {
-        // first() and last() keep the rows with the lowest and highest row ids. Each hour is one
-        // frame and lists the keys in the reverse order of the hour before, so a row id that ignored
-        // its frame would pick another row. v is the row number, so first(v) = min(v) and
-        // last(v) = max(v). Wide values keep expression keys on Unordered4Map and Unordered8Map,
-        // and VARCHAR keys on UnorderedVarcharMap. Without a worker pool, the owner shards after
-        // the first frame, and the reused factory starts sharded.
+        // Each hour is one frame and lists the keys in reverse order of the hour before, so a row id
+        // that ignored its frame would make first() or last() pick another row. v is the row number,
+        // so first(v) = min(v) and last(v) = max(v). The raised entry limit keeps the wide values on
+        // the unordered maps. The owner shards after the first frame; the reused factory starts sharded.
         setProperty(PropertyKey.CAIRO_SQL_UNORDERED_MAP_MAX_ENTRY_SIZE, 128);
         assertMemoryLeak(() -> TestUtils.execute(null, (engine, compiler, ctx) -> {
             execute(
