@@ -26,6 +26,7 @@ package io.questdb.cairo;
 
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.arr.DirectArray;
+import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.vm.api.MemoryA;
@@ -62,6 +63,8 @@ import io.questdb.std.str.Utf8SplitString;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
 
+import java.util.Arrays;
+
 import static io.questdb.cutlass.qwp.protocol.QwpConstants.*;
 
 /**
@@ -73,6 +76,8 @@ import static io.questdb.cutlass.qwp.protocol.QwpConstants.*;
  * <b>Thread Safety:</b> Not thread-safe. Each writer owns its appender.
  */
 public abstract class AbstractColumnarRowAppender implements ColumnarRowAppender, QuietCloseable {
+    private static final int MAX_DENSE_SYMBOL_CACHE_SIZE = 262_144;
+    private static final int SOURCE_SYMBOL_KEYS_TRIM_CAPACITY = 64;
 
     private final Decimal256 decimal = new Decimal256();
     private final Decimal128 decimal128 = new Decimal128();
@@ -1306,7 +1311,16 @@ public abstract class AbstractColumnarRowAppender implements ColumnarRowAppender
         checkInColumnarWrite();
         final MemoryA data = getDataColumn(columnIndex);
         final SymbolMapReader targetSymbols = getSymbolMapReader(columnIndex);
-        sourceSymbolKeys.clear();
+        final StaticSymbolTable staticDictionary = dictionary != null ? dictionary.getStaticSymbolTable() : null;
+        final int symbolCount = staticDictionary != null ? staticDictionary.getSymbolCount() : -1;
+        final int[] denseKeys;
+        if (symbolCount > 0 && symbolCount <= MAX_DENSE_SYMBOL_CACHE_SIZE && symbolCount <= rowCount) {
+            denseKeys = new int[symbolCount];
+            Arrays.fill(denseKeys, SymbolTable.VALUE_NOT_FOUND);
+        } else {
+            denseKeys = null;
+            resetSourceSymbolKeys(rowCount);
+        }
         for (int row = 0; row < rowCount; row++) {
             final int sourceKey = Unsafe.getInt(keysAddress + (long) row * Integer.BYTES);
             if (sourceKey == SymbolTable.VALUE_IS_NULL) {
@@ -1318,7 +1332,9 @@ public abstract class AbstractColumnarRowAppender implements ColumnarRowAppender
                 throw CairoException.nonCritical().put("native symbol frame requires source dictionary and valid keys [column=")
                         .put(columnIndex).put(", key=").put(sourceKey).put(']');
             }
-            int targetKey = sourceSymbolKeys.get(sourceKey);
+            int targetKey = denseKeys != null
+                    ? (sourceKey < symbolCount ? denseKeys[sourceKey] : SymbolTable.VALUE_NOT_FOUND)
+                    : sourceSymbolKeys.get(sourceKey);
             if (targetKey < 0) {
                 final CharSequence value = dictionary.valueOf(sourceKey);
                 if (value == null) {
@@ -1326,8 +1342,11 @@ public abstract class AbstractColumnarRowAppender implements ColumnarRowAppender
                             .put(columnIndex).put(", key=").put(sourceKey).put(']');
                 }
                 targetKey = resolveSymbol(columnIndex, value, targetSymbols);
-                // Bound lookup scratch independently of the source cardinality.
-                if (sourceSymbolKeys.size() < 4096) {
+                if (denseKeys != null) {
+                    if (sourceKey < symbolCount) {
+                        denseKeys[sourceKey] = targetKey;
+                    }
+                } else if (sourceSymbolKeys.size() < 4096) {
                     sourceSymbolKeys.put(sourceKey, targetKey);
                 }
             }
@@ -1814,7 +1833,7 @@ public abstract class AbstractColumnarRowAppender implements ColumnarRowAppender
             }
         } else {
             // A row names a dictionary entry, of the block or of the connection: each entry resolves once.
-            sourceSymbolKeys.clear();
+            resetSourceSymbolKeys(rowCount);
             for (int row = 0; row < rowCount; row++) {
                 cursor.advanceRow();
                 if (cursor.isNull()) {
@@ -2722,6 +2741,14 @@ public abstract class AbstractColumnarRowAppender implements ColumnarRowAppender
                 throwDecimalPrecisionLoss(decimal, columnType, columnIndex);
             }
             throwDecimalOverflow(decimal, columnType, columnIndex);
+        }
+    }
+
+    private void resetSourceSymbolKeys(int rowCount) {
+        if (sourceSymbolKeys.capacity() > SOURCE_SYMBOL_KEYS_TRIM_CAPACITY && rowCount * 4L < sourceSymbolKeys.capacity()) {
+            sourceSymbolKeys.restoreInitialCapacity();
+        } else {
+            sourceSymbolKeys.clear();
         }
     }
 

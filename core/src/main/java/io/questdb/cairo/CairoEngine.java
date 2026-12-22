@@ -3042,6 +3042,11 @@ public class CairoEngine implements Closeable, WriterSource {
         return tableNameRegistry.getTokenByDirName(tableToken.getDirName());
     }
 
+    public @Nullable TableToken getUpdatedTableTokenIfSameTable(TableToken tableToken) {
+        final TableToken updated = getUpdatedTableToken(tableToken);
+        return updated != null && updated.getTableId() == tableToken.getTableId() ? updated : null;
+    }
+
     public @NotNull ViewGraph getViewGraph() {
         return viewGraph;
     }

@@ -31,6 +31,7 @@ import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.pool.WriterSource;
 import io.questdb.cairo.sql.InsertMethod;
 import io.questdb.cairo.sql.InsertOperation;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.std.Misc;
@@ -132,6 +133,45 @@ public class InsertAsSelectWalRowCopierTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testOutOfDateAfterPartialInsertCommitIsNonRetryable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src AS (SELECT x, timestamp_sequence(0, 1000000) ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE dst_ood (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+
+            final AtomicInteger commits = new AtomicInteger();
+            final AtomicLong fakeSeqTxn = new AtomicLong(0);
+            final WriterSource source = new WriterSource() {
+                @Override
+                public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                    return failAfterPartial(
+                            engine.getTableWriterAPI(tableToken, lockReason),
+                            commits,
+                            fakeSeqTxn,
+                            1,
+                            () -> TableReferenceOutOfDateException.of(tableToken)
+                    );
+                }
+
+                @Override
+                public TableWriterAPI getTableWriterAPI(CharSequence tableName, String lockReason) {
+                    return getTableWriterAPI(engine.verifyTableName(tableName), lockReason);
+                }
+            };
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery cq = compiler.compile("INSERT BATCH 4 INTO dst_ood SELECT x, ts FROM src", sqlExecutionContext);
+                try (InsertOperation insert = cq.popInsertOperation();
+                     InsertMethod method = insert.createMethod(sqlExecutionContext, source)) {
+                    final CairoException ex = Assert.assertThrows(CairoException.class, () -> method.execute(sqlExecutionContext));
+                    TestUtils.assertContains(ex.getFlyweightMessage(), "table reference out of date after partial insert commit");
+                }
+            }
+            drainWalQueue();
+            assertQuery("SELECT count(), sum(x) FROM dst_ood").noLeakCheck().noRandomAccess().expectSize().returns("count\tsum\n4\t10\n");
+        });
+    }
+
     private void assertBusyAfterPartialCommit(String sql, int busyAfterCommits, boolean busyDuringExecute) throws Exception {
         final AtomicInteger commits = new AtomicInteger();
         final AtomicLong fakeSeqTxn = new AtomicLong(0);
@@ -171,6 +211,16 @@ public class InsertAsSelectWalRowCopierTest extends AbstractCairoTest {
             AtomicLong fakeSeqTxn,
             int busyAfterCommits
     ) {
+        return failAfterPartial(delegate, commits, fakeSeqTxn, busyAfterCommits, () -> EntryUnavailableException.instance("injected busy"));
+    }
+
+    private static TableWriterAPI failAfterPartial(
+            TableWriterAPI delegate,
+            AtomicInteger commits,
+            AtomicLong fakeSeqTxn,
+            int failAfterCommits,
+            java.util.function.Supplier<RuntimeException> failure
+    ) {
         return (TableWriterAPI) Proxy.newProxyInstance(
                 TableWriterAPI.class.getClassLoader(),
                 new Class[]{TableWriterAPI.class},
@@ -180,8 +230,8 @@ public class InsertAsSelectWalRowCopierTest extends AbstractCairoTest {
                         return fakeSeqTxn.get();
                     }
                     if ("commit".equals(name) || "ic".equals(name) || "commitWithRoleFence".equals(name)) {
-                        if (commits.get() >= busyAfterCommits) {
-                            throw EntryUnavailableException.instance("injected busy");
+                        if (commits.get() >= failAfterCommits) {
+                            throw failure.get();
                         }
                         try {
                             final Object res = method.invoke(delegate, args);

@@ -596,7 +596,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         if (walWriter.getUncommittedRowCount() > 0) {
             final TableToken token = walWriter.getTableToken();
             if (checkDropAndRename) {
-                final TableToken current = engine.getUpdatedTableToken(token);
+                final TableToken current = engine.getUpdatedTableTokenIfSameTable(token);
                 if (current == null || engine.isTableDropped(token)) {
                     throw CairoException.tableDropped(token);
                 }
@@ -1596,9 +1596,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     /**
-     * Fences DDL against demotion. WAL CTAS owns narrower fences for metadata
-     * creation and each commit, allowing a mode-switch wait between batches.
-     * Other DDL retains its operation-wide fence and read-only DROP exemption.
+     * Fences DDL against demotion. Delta CTAS owns narrower fences for metadata
+     * creation and each commit, allowing publication waits between batches.
+     * WAL CTAS and other DDL retain their operation-wide fence and read-only DROP exemption.
      */
     private long executeDdlFenced(
             SqlExecutionContext sqlExecutionContext,
@@ -1897,14 +1897,14 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                             // cached writers to remain in the list until transaction end
                             @SuppressWarnings("resource")
                             TableWriterAPI tableWriterAPI = pendingWriters.valueAt(index);
-                            fireParkedUpdateMintObserver();
-                            try {
-                                tableWriterAPI.commitWithRoleFence(engine, false);
-                            } catch (CairoException e) {
-                                if (e.isReadOnlyAccessRefusal()) {
-                                    rollback(pendingWriters);
-                                }
-                                throw e;
+                            if (tableToken.isDelta() || tableWriterAPI.getTableToken().isDelta()) {
+                                throw CairoException.nonCritical()
+                                        .put("cannot update table with delta partitions [table=").put(tableToken.getTableName())
+                                        .put("]; delta tables are read-only for UPDATE");
+                            }
+                            if (engine.isReadOnlyMode()) {
+                                rollback(pendingWriters);
+                                throw CairoException.readOnlyAccess();
                             }
                             final Lock lock = engine.getRoleSwitchReadLock();
                             lock.lock();
@@ -1913,6 +1913,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                     rollback(pendingWriters);
                                     throw CairoException.readOnlyAccess();
                                 }
+                                // Update implicitly commits. WAL table cannot do 2 commits in 1 call and require commits to be made upfront.
+                                fireParkedUpdateMintObserver();
+                                tableWriterAPI.commit();
                                 sqlAffectedRowCount = tableWriterAPI.apply(updateOperation);
                             } finally {
                                 lock.unlock();

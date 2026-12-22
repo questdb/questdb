@@ -668,9 +668,9 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
     }
 
     /**
-     * Fences DDL against demotion. WAL CTAS owns narrower fences for metadata
-     * creation and each commit, allowing a mode-switch wait between batches.
-     * Other DDL retains its operation-wide fence and read-only DROP exemption.
+     * Fences DDL against demotion. Delta CTAS owns narrower fences for metadata
+     * creation and each commit, allowing publication waits between batches.
+     * WAL CTAS and other DDL retain their operation-wide fence and read-only DROP exemption.
      */
     private int executeDdlFenced(
             SqlExecutionContextImpl sqlExecutionContext,

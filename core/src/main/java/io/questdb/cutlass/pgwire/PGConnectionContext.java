@@ -368,16 +368,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     }
 
     @Override
-    public boolean allowsIntermediateCommits() {
-        return transactionState == IMPLICIT_TRANSACTION;
-    }
-
-    @Override
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
-        final TableToken updated = engine.getUpdatedTableToken(tableToken);
-        final TableToken current = updated != null ? updated : tableToken;
         TableWriterAPI parked = null;
-        final int index = pendingWriters.keyIndex(current);
+        final int index = pendingWriters.keyIndex(tableToken);
         if (index < 0) {
             parked = pendingWriters.valueAt(index);
         } else if (pendingWriters.size() > 0) {
@@ -386,8 +379,8 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
                 final TableWriterAPI candidate = entry.value;
                 if (candidate != null
-                        && entry.key.getTableId() == current.getTableId()
-                        && entry.key.getDirName().equals(current.getDirName())) {
+                        && entry.key.getTableId() == tableToken.getTableId()
+                        && entry.key.getDirName().equals(tableToken.getDirName())) {
                     parked = candidate;
                     break;
                 }
@@ -396,7 +389,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         if (parked != null) {
             return parked;
         }
-        return engine.getTableWriterAPI(current, lockReason);
+        return engine.getTableWriterAPI(tableToken, lockReason);
     }
 
     @Override

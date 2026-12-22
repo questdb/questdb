@@ -72,9 +72,9 @@ public final class DeltaTableCoordinator {
     }
 
     /**
-     * Executes a DDL {@link Operation} fenced against demotion. WAL CTAS owns narrower fences for
-     * metadata creation and each commit so waits can release the role fence between batches. Other
-     * DDL retains its operation-wide fence and read-only DROP exemption.
+     * Executes a DDL {@link Operation} fenced against demotion. Delta CTAS owns narrower fences for
+     * metadata creation and each commit so Delta publication waits release the role fence between
+     * batches. WAL CTAS and other DDL retain their operation-wide fence and read-only DROP exemption.
      */
     public OperationFuture executeDdlFenced(
             SqlExecutionContext sqlExecutionContext,
@@ -86,8 +86,11 @@ public final class DeltaTableCoordinator {
                 && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
             throw CairoException.readOnlyAccess();
         }
-        // WAL CTAS fences its metadata creation and individual commits, so F1 waits can release the role fence.
-        if (op instanceof CreateTableOperation create && create.isWalEnabled() && create.getSelectText() != null) {
+        // Delta CTAS fences its metadata creation and individual commits, so publication waits can release the role fence.
+        if (op instanceof CreateTableOperation create
+                && create.getWriteMode() == TableWriteMode.DELTA_RUNS
+                && create.isWalEnabled()
+                && create.getSelectText() != null) {
             return op.execute(sqlExecutionContext, eventSubSequence);
         }
         final boolean outerRoleLockHeld = SuspensionScope.hasAnyRoleSwitchLock();

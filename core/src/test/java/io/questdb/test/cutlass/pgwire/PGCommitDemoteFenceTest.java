@@ -32,14 +32,25 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cutlass.pgwire.PGMessageProcessingException;
 import io.questdb.cutlass.pgwire.PGPipelineEntry;
+import io.questdb.griffin.CompiledQueryImpl;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.ops.UpdateOperation;
+import io.questdb.mp.SCSequence;
+import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
+import io.questdb.std.WeakSelfReturningObjectPool;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Lock;
 
 /**
  * Verifies that the pg-wire transaction-commit path holds the role-switch lock around the read-only
@@ -247,6 +258,135 @@ public class PGCommitDemoteFenceTest extends AbstractCairoTest {
             drainWalQueue();
             assertQuery("SELECT count() FROM pg_keep").noLeakCheck().noRandomAccess().expectSize().returns("count\n0\n");
         });
+    }
+
+    @Test
+    public void testParkedUpdateHoldsSingleRoleFenceAndRefusesDelta() throws Exception {
+        assertMemoryLeak(() -> {
+            try (CairoEngine primaryEngine = buildPrimaryEngine()) {
+                final Lock writeLock = primaryEngine.getRoleSwitchWriteLock();
+                final AtomicBoolean writeLockFreeInCommit = new AtomicBoolean(true);
+                final AtomicBoolean writeLockFreeInApply = new AtomicBoolean(true);
+                final AtomicInteger commits = new AtomicInteger();
+                final TableToken walToken = new TableToken("upd_wal", "upd_wal~1", null, 1, true, false, false);
+                final TableWriterAPI walWriter = (TableWriterAPI) Proxy.newProxyInstance(
+                        TableWriterAPI.class.getClassLoader(),
+                        new Class[]{TableWriterAPI.class},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "getTableToken" -> walToken;
+                            case "commit" -> {
+                                commits.incrementAndGet();
+                                boolean acquired = writeLock.tryLock();
+                                if (acquired) {
+                                    writeLock.unlock();
+                                }
+                                writeLockFreeInCommit.set(acquired);
+                                yield null;
+                            }
+                            case "apply" -> {
+                                boolean acquired = writeLock.tryLock();
+                                if (acquired) {
+                                    writeLock.unlock();
+                                }
+                                writeLockFreeInApply.set(acquired);
+                                yield 1L;
+                            }
+                            case "close", "rollback" -> null;
+                            default -> throw new UnsupportedOperationException(method.getName() + " not stubbed");
+                        }
+                );
+                invokeParkedUpdate(primaryEngine, walToken, walWriter);
+                Assert.assertEquals(1, commits.get());
+                Assert.assertFalse("role-switch read lock must be held during parked commit", writeLockFreeInCommit.get());
+                Assert.assertFalse("role-switch read lock must stay held during parked UPDATE apply", writeLockFreeInApply.get());
+
+                // Parked Delta writer must be refused before lock/commit.
+                final AtomicInteger deltaCommits = new AtomicInteger();
+                final TableToken deltaToken = new TableToken("upd_delta", "upd_delta~2", null, 2, true, false, false).withDelta();
+                final TableWriterAPI deltaWriter = (TableWriterAPI) Proxy.newProxyInstance(
+                        TableWriterAPI.class.getClassLoader(),
+                        new Class[]{TableWriterAPI.class},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "getTableToken" -> deltaToken;
+                            case "commit" -> {
+                                deltaCommits.incrementAndGet();
+                                yield null;
+                            }
+                            case "close", "rollback" -> null;
+                            default -> throw new UnsupportedOperationException(method.getName() + " not stubbed");
+                        }
+                );
+                final CairoException ex = Assert.assertThrows(
+                        CairoException.class,
+                        () -> invokeParkedUpdate(primaryEngine, deltaToken, deltaWriter)
+                );
+                TestUtils.assertContains(ex.getFlyweightMessage(), "delta tables are read-only for UPDATE");
+                Assert.assertEquals("Delta parked writer must not commit before UPDATE refusal", 0, deltaCommits.get());
+            }
+        });
+    }
+
+    @Test
+    public void testUpdatedTableTokenIfSameTableRejectsRecreatedNonWal() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE inc_t (a INT)");
+            final TableToken first = engine.verifyTableName("inc_t");
+            execute("DROP TABLE inc_t");
+            execute("CREATE TABLE inc_t (a VARCHAR)");
+            final TableToken second = engine.verifyTableName("inc_t");
+            Assert.assertEquals(first.getDirName(), second.getDirName());
+            Assert.assertNotEquals(first.getTableId(), second.getTableId());
+
+            Assert.assertEquals(second, engine.getUpdatedTableToken(first));
+            Assert.assertNull(engine.getUpdatedTableTokenIfSameTable(first));
+
+            execute("CREATE TABLE inc_wal (ts TIMESTAMP, a INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken walBefore = engine.verifyTableName("inc_wal");
+            execute("RENAME TABLE inc_wal TO inc_wal_renamed");
+            final TableToken renamed = engine.getUpdatedTableTokenIfSameTable(walBefore);
+            Assert.assertNotNull(renamed);
+            Assert.assertEquals(walBefore.getTableId(), renamed.getTableId());
+            Assert.assertEquals("inc_wal_renamed", renamed.getTableName());
+        });
+    }
+
+    private static void invokeParkedUpdate(
+            CairoEngine targetEngine,
+            TableToken token,
+            TableWriterAPI writer
+    ) throws Exception {
+        final PGPipelineEntry entry = new PGPipelineEntry(targetEngine);
+        final ObjList<CharSequence> cols = new ObjList<>();
+        cols.add("x");
+        final UpdateOperation updateOp = new UpdateOperation(token, token.getTableId(), 0, 0, cols) {
+            @Override
+            public void validate() {
+            }
+        };
+        final CompiledQueryImpl cq = new CompiledQueryImpl(targetEngine, false);
+        cq.ofUpdate(updateOp);
+        final Field compiledQueryField = PGPipelineEntry.class.getDeclaredField("compiledQuery");
+        compiledQueryField.setAccessible(true);
+        compiledQueryField.set(entry, cq);
+        final ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters = new ObjObjHashMap<>();
+        pendingWriters.put(token, writer);
+        final Method m = PGPipelineEntry.class.getDeclaredMethod(
+                "msgExecuteUpdate",
+                SqlExecutionContext.class,
+                int.class,
+                ObjObjHashMap.class,
+                SCSequence.class,
+                WeakSelfReturningObjectPool.class
+        );
+        m.setAccessible(true);
+        try {
+            m.invoke(entry, TestUtils.createSqlExecutionCtx(targetEngine), 1, pendingWriters, null, null);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            if (e.getCause() instanceof Exception ex) {
+                throw ex;
+            }
+            throw new RuntimeException(e.getCause());
+        }
     }
 
     private static void assertReadOnlyRefusal(PGMessageProcessingException e) {

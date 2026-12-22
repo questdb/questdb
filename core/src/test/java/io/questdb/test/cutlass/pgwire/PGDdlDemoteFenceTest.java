@@ -29,10 +29,12 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.OperationCodes;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cutlass.pgwire.PGPipelineEntry;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.engine.ops.GenericDropOperation;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.mp.SCSequence;
@@ -170,6 +172,53 @@ public class PGDdlDemoteFenceTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWalCtasHoldsOperationWideFenceWhileDeltaCtasReleasesIt() throws Exception {
+        assertMemoryLeak(() -> {
+            try (CairoEngine primaryEngine = buildPrimaryEngine()) {
+                final Lock writeLock = primaryEngine.getRoleSwitchWriteLock();
+                final SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(primaryEngine);
+                final AtomicBoolean walWriteLockAvailableDuringExec = new AtomicBoolean(true);
+                final AtomicBoolean deltaWriteLockAvailableDuringExec = new AtomicBoolean(false);
+
+                final CreateTableOperation walCtas = ctasOperation(
+                        TableWriteMode.WAL_SEGMENTS,
+                        () -> {
+                            boolean acquired = writeLock.tryLock();
+                            if (acquired) {
+                                writeLock.unlock();
+                            }
+                            walWriteLockAvailableDuringExec.set(acquired);
+                        }
+                );
+                final CreateTableOperation deltaCtas = ctasOperation(
+                        TableWriteMode.DELTA_RUNS,
+                        () -> {
+                            boolean acquired = writeLock.tryLock();
+                            if (acquired) {
+                                writeLock.unlock();
+                            }
+                            deltaWriteLockAvailableDuringExec.set(acquired);
+                        }
+                );
+
+                try (OperationFuture f = primaryEngine.getDeltaTableCoordinator()
+                        .executeDdlFenced(ctx, CompiledQuery.CREATE_TABLE_AS_SELECT, walCtas, null)) {
+                    f.await();
+                }
+                Assert.assertFalse("WAL CTAS must hold the operation-wide role fence during execution",
+                        walWriteLockAvailableDuringExec.get());
+
+                try (OperationFuture f = primaryEngine.getDeltaTableCoordinator()
+                        .executeDdlFenced(ctx, CompiledQuery.CREATE_TABLE_AS_SELECT, deltaCtas, null)) {
+                    f.await();
+                }
+                Assert.assertTrue("Delta CTAS must release the outer role fence for per-batch fencing",
+                        deltaWriteLockAvailableDuringExec.get());
+            }
+        });
+    }
+
     /**
      * Default-arm leg on a PRIMARY node: a refused-set default-arm type executes exactly once -- the
      * fence must not refuse a legitimate statement.
@@ -296,6 +345,24 @@ public class PGDdlDemoteFenceTest extends AbstractCairoTest {
      * An Operation proxy that records execute() calls and returns a no-op OperationFuture. On a
      * read-only/flipped node the fence must refuse before this is ever reached.
      */
+    private static CreateTableOperation ctasOperation(int writeMode, Runnable onExecute) {
+        return (CreateTableOperation) Proxy.newProxyInstance(
+                CreateTableOperation.class.getClassLoader(),
+                new Class[]{CreateTableOperation.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getWriteMode" -> writeMode;
+                    case "isWalEnabled" -> true;
+                    case "getSelectText" -> "SELECT 1";
+                    case "execute" -> {
+                        onExecute.run();
+                        yield noopFuture();
+                    }
+                    case "close" -> null;
+                    default -> throw new UnsupportedOperationException(method.getName() + " not stubbed");
+                }
+        );
+    }
+
     private static Operation fakeOperation(AtomicInteger executeCalled) {
         OperationFuture fut = noopFuture();
         return (Operation) Proxy.newProxyInstance(

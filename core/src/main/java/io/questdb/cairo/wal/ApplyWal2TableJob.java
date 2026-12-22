@@ -633,7 +633,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 break;
 
                             case DROP_TABLE_WAL_ID:
-                                final TableToken dropToken = engine.getUpdatedTableToken(tableToken);
+                                final TableToken dropToken = engine.getUpdatedTableTokenIfSameTable(tableToken);
                                 final TableToken effectiveDropToken = dropToken != null ? dropToken : tableToken;
                                 engine.notifyDropped(effectiveDropToken);
                                 purgeTableFiles(effectiveDropToken, writer, engine, tempPath);
@@ -926,7 +926,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             // that the table we work on is already dropped. In this case, we can ignore the exception.
             // WARNING: do not treat "table does not exist" same as "table is dropped"
             // table can be renamed, not dropped and deleting table files is not the right thing to do.
-            final TableToken updated = engine.getUpdatedTableToken(tableToken);
+            final TableToken updated = engine.getUpdatedTableTokenIfSameTable(tableToken);
             purgeTableFiles(updated != null ? updated : tableToken, null, engine, Path.PATH.get());
             return;
         }
@@ -1973,7 +1973,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         this.lastAttemptSeqTxn = -1;
         try {
             // security context is checked on writing to the WAL and can be ignored here
-            final TableToken updatedToken = engine.getUpdatedTableToken(tableToken);
+            final TableToken updatedToken = engine.getUpdatedTableTokenIfSameTable(tableToken);
             if (engine.isTableDropped(tableToken) || updatedToken == null) {
                 if (engine.isTableDropped(tableToken)) {
                     purgeTableFiles(updatedToken != null ? updatedToken : tableToken, null, engine, tempPath);

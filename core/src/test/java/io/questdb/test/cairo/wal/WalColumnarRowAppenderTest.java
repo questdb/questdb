@@ -25,6 +25,7 @@
 package io.questdb.test.cairo.wal;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.AbstractColumnarRowAppender;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
@@ -34,10 +35,13 @@ import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.StaticSymbolTable;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.ColumnarRowAppender;
 import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.cairo.wal.WalReader;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.std.IntIntHashMap;
 import io.questdb.cutlass.qwp.protocol.QwpArrayColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpBooleanColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
@@ -8715,6 +8719,109 @@ public class WalColumnarRowAppenderTest extends AbstractCairoTest {
                 Unsafe.free(badAddr, badLen, MemoryTag.NATIVE_DEFAULT);
                 Unsafe.free(nullAddr, nullLen, MemoryTag.NATIVE_DEFAULT);
             }
+        });
+    }
+
+    @Test
+    public void testPutNativeSymbolColumnUsesDenseCacheAndTrimsSourceSymbolKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableToken tableToken = createTable(new TableModel(configuration, "sym_dense_trim", PartitionBy.DAY)
+                    .col("sym", ColumnType.SYMBOL)
+                    .timestamp("ts")
+                    .wal()
+            );
+            final int distinctCount = 5_000;
+            final int rowCount = distinctCount * 2;
+            final String[] values = new String[distinctCount];
+            for (int i = 0; i < distinctCount; i++) {
+                values[i] = "sym_" + i;
+            }
+            final java.util.concurrent.atomic.AtomicInteger staticValueOfCalls = new java.util.concurrent.atomic.AtomicInteger();
+            final StaticSymbolTable staticDict = new StaticSymbolTable() {
+                @Override
+                public boolean containsNullValue() {
+                    return false;
+                }
+
+                @Override
+                public int getSymbolCount() {
+                    return distinctCount;
+                }
+
+                @Override
+                public int keyOf(CharSequence value) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public CharSequence valueBOf(int key) {
+                    return valueOf(key);
+                }
+
+                @Override
+                public CharSequence valueOf(int key) {
+                    staticValueOfCalls.incrementAndGet();
+                    return values[key];
+                }
+            };
+            final SymbolTable dynamicDict = new SymbolTable() {
+                @Override
+                public CharSequence valueBOf(int key) {
+                    return valueOf(key);
+                }
+
+                @Override
+                public CharSequence valueOf(int key) {
+                    return values[key];
+                }
+            };
+
+            final long keysAddr = Unsafe.malloc((long) rowCount * Integer.BYTES, MemoryTag.NATIVE_DEFAULT);
+            try (WalWriter w = engine.getWalWriter(tableToken)) {
+                final ColumnarRowAppender appender = w.getColumnarRowAppender();
+                for (int i = 0; i < rowCount; i++) {
+                    Unsafe.putInt(keysAddr + (long) i * Integer.BYTES, i % distinctCount);
+                }
+                final long[] timestamps = makeTimestamps(rowCount);
+                appender.beginColumnarWrite(rowCount);
+                appender.putNativeSymbolColumn(0, keysAddr, rowCount, staticDict);
+                putTimestampColumn(appender, w, timestamps, rowCount);
+                appender.endColumnarWrite(timestamps[0], timestamps[rowCount - 1], false);
+                w.commit();
+                Assert.assertEquals("dense cache must resolve each of 5,000 symbols once", distinctCount, staticValueOfCalls.get());
+
+                // Grow sourceSymbolKeys via non-static dictionary, then verify a 1-row write trims it back.
+                final java.lang.reflect.Field mapField = AbstractColumnarRowAppender.class.getDeclaredField("sourceSymbolKeys");
+                mapField.setAccessible(true);
+                final IntIntHashMap map = (IntIntHashMap) mapField.get(appender);
+
+                appender.beginColumnarWrite(4_096);
+                appender.putNativeSymbolColumn(0, keysAddr, 4_096, dynamicDict);
+                putTimestampColumn(appender, w, timestamps, 4_096);
+                appender.endColumnarWrite(timestamps[0], timestamps[4_095], false);
+                w.commit();
+                final int grownCapacity = map.capacity();
+                Assert.assertTrue("expected grown sourceSymbolKeys capacity, got " + grownCapacity, grownCapacity > 64);
+
+                appender.beginColumnarWrite(1);
+                appender.putNativeSymbolColumn(0, keysAddr, 1, dynamicDict);
+                putTimestampColumn(appender, w, timestamps, 1);
+                appender.endColumnarWrite(timestamps[0], timestamps[0], false);
+                w.commit();
+                Assert.assertTrue(
+                        "small block must trim grown sourceSymbolKeys [before=" + grownCapacity + ", after=" + map.capacity() + ']',
+                        map.capacity() <= 64
+                );
+            } finally {
+                Unsafe.free(keysAddr, (long) rowCount * Integer.BYTES, MemoryTag.NATIVE_DEFAULT);
+            }
+
+            drainWalQueue();
+            assertQuery("SELECT count(), count_distinct(sym) FROM sym_dense_trim")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\tcount_distinct\n14097\t5000\n");
         });
     }
 

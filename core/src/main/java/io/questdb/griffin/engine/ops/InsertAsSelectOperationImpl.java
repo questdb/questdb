@@ -302,7 +302,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             }
             insertMethod.writer = writer;
         }
-        insertMethod.intermediateCommitsAllowed = writerSource.allowsIntermediateCommits();
+        insertMethod.isSoleWriterOwner = writerSource == engine;
         return insertMethod;
     }
 
@@ -318,7 +318,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
     private class InsertSelectMethodImpl implements InsertMethod {
         private final Runnable markIntermediateCommit = () -> committedIntermediateBatch = true;
         private boolean committedIntermediateBatch;
-        private boolean intermediateCommitsAllowed;
+        private boolean isSoleWriterOwner;
         private TableWriterAPI writer = null;
 
         @Override
@@ -360,15 +360,21 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                     try (PageFrameCursor cursor = factory.getPageFrameCursor(executionContext, ORDER_ASC)) {
                         try {
                             rowCount = copyPageFrames(executionContext, writer, factory, cursor, destinationWriterIndexes,
-                                    intermediateCommitsAllowed ? timestampIndex : -1,
-                                    intermediateCommitsAllowed && isAdaptive,
-                                    intermediateCommitsAllowed ? batchSize : -1,
+                                    isSoleWriterOwner ? timestampIndex : -1,
+                                    isSoleWriterOwner && isAdaptive,
+                                    batchSize,
                                     o3MaxLag,
-                                    intermediateCommitsAllowed ? markIntermediateCommit : null);
+                                    markIntermediateCommit);
                         } catch (EntryUnavailableException e) {
                             rollbackFailedCopy();
                             if (committedIntermediateBatch) {
                                 throw nonRetryableBusyAfterPartialCommit(e);
+                            }
+                            throw e;
+                        } catch (TableReferenceOutOfDateException e) {
+                            rollbackFailedCopy();
+                            if (committedIntermediateBatch) {
+                                throw nonRetryableOutOfDateAfterPartialCommit(e);
                             }
                             throw e;
                         } catch (Throwable e) {
@@ -382,7 +388,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                             if (timestampIndex == -1) {
                                 rowCount = SqlCompilerImpl.copyUnordered(executionContext, cursor, writer, copier);
                             } else {
-                                if (intermediateCommitsAllowed && batchSize > 0) {
+                                if (batchSize > 0) {
                                     rowCount = SqlCompilerImpl.copyOrderedBatched(
                                             executionContext,
                                             writer,
@@ -404,6 +410,12 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                 throw nonRetryableBusyAfterPartialCommit(e);
                             }
                             throw e;
+                        } catch (TableReferenceOutOfDateException e) {
+                            rollbackFailedCopy();
+                            if (committedIntermediateBatch) {
+                                throw nonRetryableOutOfDateAfterPartialCommit(e);
+                            }
+                            throw e;
                         } catch (Throwable e) {
                             rollbackFailedCopy();
                             throw e;
@@ -422,6 +434,14 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             return CairoException.nonCritical()
                     .put("table busy after partial insert commit [table=").put(tableToken)
                     .put(", reason=").put(e.getReason()).put(']');
+        }
+
+        private CairoException nonRetryableOutOfDateAfterPartialCommit(TableReferenceOutOfDateException e) {
+            // Earlier batches of this INSERT SELECT are already committed, so allowing TableReferenceOutOfDateException
+            // to trigger a PGWire/HTTP recompile retry would re-execute from row 0 and duplicate rows.
+            return CairoException.nonCritical()
+                    .put("table reference out of date after partial insert commit [table=").put(tableToken)
+                    .put(", message=").put(e.getFlyweightMessage()).put(']');
         }
 
         @Override
