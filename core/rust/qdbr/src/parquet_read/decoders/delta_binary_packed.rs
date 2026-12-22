@@ -514,7 +514,7 @@ const LANES: usize = 8;
 /// # Safety
 /// `U` must be `i32` or `i64`, and `output` valid for writing [`PACK_SIZE`] values.
 #[inline(always)]
-unsafe fn decode_delta_pack<U>(
+pub(crate) unsafe fn decode_delta_pack<U>(
     data: &[u8],
     num_bits: usize,
     min_delta: U,

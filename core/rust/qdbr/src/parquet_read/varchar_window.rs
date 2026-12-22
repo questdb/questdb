@@ -19,16 +19,16 @@ use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::decode::{
     decode_null_bitmap, sliced_data_requires_decompression, split_levels,
 };
-use crate::parquet_read::decoders::MiniblockIterator;
-use crate::parquet_read::decoders::{unpack32, PACK_SIZE};
+use crate::parquet_read::decoders::{decode_delta_pack, MiniblockIterator, PACK_SIZE};
 use crate::parquet_read::lz4_stream::{Lz4Stream, HISTORY_SIZE};
 use crate::parquet_read::page::{split_buffer, DataPage};
+use crate::parquet_read::varchar_entries::{
+    expand_lengths, not_enough_lengths, write_entries, write_entry, AUX_ENTRY_SIZE,
+    LENGTHS_PADDING, NULL_LENGTH,
+};
 use crate::parquet_read::ColumnChunkBuffers;
-use crate::parquet_write::varchar::SLICE_NULL_HEADER;
 
-pub(super) const AUX_ENTRY_SIZE: usize = 16;
 const MAX_VARCHAR_LENGTH: u32 = (1 << 28) - 1; // 28 bits for length in header
-const NULL_LENGTH: i32 = -1;
 /// The bytes `VarcharWindowStream::skip_rows` decodes at a time.
 const SKIP_WINDOW_SIZE: usize = 4 * HISTORY_SIZE;
 
@@ -117,7 +117,7 @@ impl VarcharWindowStream {
 
         let mut lz4 = Lz4Stream::default();
         let mut lengths = AcVec::new_in(data.allocator().clone());
-        lengths.reserve(row_count + 1)?;
+        lengths.reserve(row_count + LENGTHS_PADDING)?;
         // The levels and lengths seldom take more than 11 bits per row; decode more when they do.
         let mut prefix = (1024 + row_count + row_count / 2).max(levels.len());
         loop {
@@ -162,7 +162,7 @@ impl VarcharWindowStream {
         self.row
     }
 
-    /// Appends the next `count` bytes of the page to `data`.
+    /// Appends the next `count` bytes of the page to `data`, and up to one LZ4 sequence more.
     fn decode_bytes(
         &mut self,
         col_data: &[u8],
@@ -174,8 +174,9 @@ impl VarcharWindowStream {
             return Err(fmt_err!(Layout, "string data extends beyond page boundary"));
         }
         let block = block_slice(col_data, &self.block)?;
-        self.lz4.decode_append(block, data, count)?;
-        self.bytes_left -= count;
+        self.bytes_left -= self
+            .lz4
+            .decode_append_ahead(block, data, count, self.bytes_left)?;
         if self.bytes_left == 0 && !self.lz4.is_finished(block) {
             return Err(fmt_err!(
                 Layout,
@@ -218,16 +219,10 @@ impl VarcharWindowStream {
         let aux = &mut bufs.aux_vec;
         aux.clear();
         aux.reserve(lengths.len() * AUX_ENTRY_SIZE)?;
-        let ascii_flag = ascii_flag(self.is_ascii);
         // SAFETY: the strings of the window lie in `data`, and `aux` has room for the entries.
         unsafe {
-            let mut value = data.as_ptr().add(self.value_pos);
-            let mut entry = aux.as_mut_ptr().cast::<u64>();
-            for &length in lengths {
-                write_entry(entry, length, ascii_flag, value);
-                entry = entry.add(2);
-                value = value.add(length.max(0) as usize);
-            }
+            let value = data.as_ptr().add(self.value_pos);
+            write_entries(aux.as_mut_ptr(), lengths, ascii_flag(self.is_ascii), value);
             aux.set_len(lengths.len() * AUX_ENTRY_SIZE);
         }
         self.value_pos += size;
@@ -383,24 +378,6 @@ fn ascii_flag(is_ascii: bool) -> u32 {
     }
 }
 
-/// Writes the aux entry of a string of `length` bytes, or NULL for [`NULL_LENGTH`].
-///
-/// # Safety
-/// `entry` must be valid for a write of [`AUX_ENTRY_SIZE`] bytes.
-#[inline(always)]
-unsafe fn write_entry(entry: *mut u64, length: i32, ascii_flag: u32, value: *const u8) {
-    let is_null = length < 0;
-    let empty_flag = if length == 0 { 2 } else { 0 };
-    let header = if is_null {
-        SLICE_NULL_HEADER
-    } else {
-        ((length as u32) << 4) | 1 | ascii_flag | empty_flag
-    };
-    let address = if is_null { 0 } else { value as u64 };
-    entry.write_unaligned(header as u64);
-    entry.add(1).write_unaligned(address);
-}
-
 fn block_slice<'a>(col_data: &'a [u8], block: &Range<usize>) -> ParquetResult<&'a [u8]> {
     col_data
         .get(block.clone())
@@ -421,7 +398,7 @@ fn decode_lengths(
 
     // The lengths of the strings go to the end of the list and move to their rows from there.
     lengths.clear();
-    lengths.resize(row_count + 1, 0)?;
+    lengths.resize(row_count + LENGTHS_PADDING, 0)?;
     let string_count = iterator.value_count().min(row_count);
     let first = row_count - string_count;
     decode_string_lengths(iterator, first_length, &mut lengths[first..row_count])?;
@@ -433,18 +410,8 @@ fn decode_lengths(
             match run? {
                 HybridEncoded::Bitmap(bits, count) => {
                     let count = count.min(row_count - row);
-                    for i in 0..count {
-                        let byte = bits.get(i >> 3).copied().unwrap_or(0);
-                        let is_set = (byte >> (i & 7)) & 1 == 1;
-                        // `next` never falls behind `row` while strings are left.
-                        let length = lengths[next.min(row_count)];
-                        if is_set && next >= row_count {
-                            return Err(not_enough_lengths());
-                        }
-                        lengths[row] = if is_set { length } else { NULL_LENGTH };
-                        next += is_set as usize;
-                        row += 1;
-                    }
+                    next = expand_lengths(lengths, row, next, bits, count)?;
+                    row += count;
                 }
                 HybridEncoded::Repeated(is_set, count) => {
                     let count = count.min(row_count - row);
@@ -479,10 +446,6 @@ fn decode_lengths(
     Ok(value_pos)
 }
 
-fn not_enough_lengths() -> crate::parquet::error::ParquetError {
-    fmt_err!(Layout, "not enough values to iterate")
-}
-
 /// Decodes DELTA_BINARY_PACKED string lengths, as many as `lengths` takes.
 fn decode_string_lengths(
     mut iterator: MiniblockIterator<'_, i32>,
@@ -493,16 +456,17 @@ fn decode_string_lengths(
         return Ok(());
     };
     let mut length = first_length;
-    let mut longest = length as u32;
+    // All bits that any length has. The longest valid length has every bit that a valid one can.
+    let mut bits = length as u32;
     *first = length;
     let packs_per_miniblock = iterator.miniblock_size / PACK_SIZE;
-    let mut deltas = [0u32; PACK_SIZE];
+    let mut values = [0; PACK_SIZE];
     let mut packs = rest.chunks_mut(PACK_SIZE);
     'miniblocks: while packs.len() > 0 {
         let miniblock = iterator.next_miniblock()?.ok_or_else(not_enough_lengths)?;
         let min_delta = iterator.min_delta;
         let num_bits = miniblock.num_bits as usize;
-        // unpack32 panics on a wider field, which only a corrupt page has.
+        // decode_delta_pack panics on a wider field, which only a corrupt page has.
         if num_bits > 32 {
             return Err(fmt_err!(
                 Layout,
@@ -525,20 +489,23 @@ fn decode_string_lengths(
                         "DELTA_LENGTH_BYTE_ARRAY pack exceeds miniblock size"
                     )
                 })?;
-            unpack32(data, num_bits, &mut deltas);
-            for (value, delta) in pack.iter_mut().zip(deltas) {
-                length = length.wrapping_add(min_delta.wrapping_add(delta as i32));
-                // A negative length wraps to more than any valid one.
-                longest = longest.max(length as u32);
-                *value = length;
+            // SAFETY: `values` has room for a pack.
+            length = unsafe {
+                decode_delta_pack(data, num_bits, min_delta, length, values.as_mut_ptr())
+            };
+            for &value in &values[..pack.len()] {
+                bits |= value as u32;
             }
+            pack.copy_from_slice(&values[..pack.len()]);
         }
     }
-    if longest > MAX_VARCHAR_LENGTH {
+    if bits > MAX_VARCHAR_LENGTH {
+        // A negative length counts as more than any valid one.
+        let longest = lengths.iter().map(|&length| length as u32).max();
         return Err(fmt_err!(
             Layout,
             "invalid string length in DELTA_LENGTH_BYTE_ARRAY page: {}",
-            longest as i32
+            longest.unwrap_or(0) as i32
         ));
     }
     Ok(())

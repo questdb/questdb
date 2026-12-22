@@ -43,6 +43,12 @@ const OUTPUT_MARGIN: usize = FAST_LITERALS + FAST_MATCH + STEP;
 
 const MIN_MATCH: usize = 4;
 
+/// Most sequences are short: their token holds both lengths. Such a sequence reads at most 17 bytes,
+/// and writes at most 14 literals and a match of 18 bytes.
+const SHORT_LITERALS: usize = 14;
+const SHORT_MATCH: usize = MIN_MATCH + 14;
+const SHORT_SEQUENCE: usize = SHORT_LITERALS + SHORT_MATCH;
+
 /// The position of the decoder in a block. A pause can split a sequence: `literals` and
 /// `match_len` hold what is left of it, and a non-zero `offset` tells that its match has started.
 #[derive(Debug, Default)]
@@ -78,6 +84,20 @@ impl Lz4Stream {
         self.decode_append_at(block, output, 0, count)
     }
 
+    /// As [`Self::decode_append`], but finishes the sequence in which the `count` bytes end, as long
+    /// as that takes no more than `max_count` bytes. A pause inside a sequence costs as much as
+    /// decoding dozens of them. Returns the number of appended bytes.
+    pub(crate) fn decode_append_ahead(
+        &mut self,
+        block: &[u8],
+        output: &mut AcVec<u8>,
+        count: usize,
+        max_count: usize,
+    ) -> ParquetResult<usize> {
+        let max_count = max_count.min(count + OUTPUT_MARGIN);
+        self.decode_range(block, output, 0, count, max_count)
+    }
+
     /// As [`Self::decode_append`], for an `output` in which the bytes of this stream start at
     /// `block_start`.
     pub(crate) fn decode_append_at(
@@ -87,22 +107,36 @@ impl Lz4Stream {
         block_start: usize,
         count: usize,
     ) -> ParquetResult<()> {
-        assert!(block_start <= output.len());
-        output.reserve(count)?;
+        self.decode_range(block, output, block_start, count, count)?;
+        Ok(())
+    }
+
+    fn decode_range(
+        &mut self,
+        block: &[u8],
+        output: &mut AcVec<u8>,
+        block_start: usize,
+        count: usize,
+        max_count: usize,
+    ) -> ParquetResult<usize> {
+        assert!(block_start <= output.len() && count <= max_count);
+        output.reserve(max_count)?;
         let start = output.len() - block_start;
-        let limit = start + count;
+        let target = start + count;
+        let limit = start + max_count;
         // SAFETY: `block_start` is in `output`.
         let to = unsafe { output.as_mut_ptr().add(block_start) };
         // SAFETY: `to` has capacity for `limit` bytes, and its first `start` bytes are initialized.
-        let end =
-            unsafe { self.decode_dispatch(block, to, start, limit) }.ok_or_else(corrupt_block)?;
+        let end = unsafe { self.decode_dispatch(block, to, start, target, limit) }
+            .ok_or_else(corrupt_block)?;
         debug_assert!(end <= limit);
-        // SAFETY: the decoder initialized `[start, end)`, and this fills the rest up to `limit`.
+        let filled = end.max(target);
+        // SAFETY: the decoder initialized `[start, end)`, and this fills the rest up to `target`.
         unsafe {
-            ptr::write_bytes(to.add(end), 0, limit - end);
-            output.set_len(block_start + limit);
+            ptr::write_bytes(to.add(end), 0, filled - end);
+            output.set_len(block_start + filled);
         }
-        Ok(())
+        Ok(filled - start)
     }
 
     /// Decodes all that is left of `block`, which must be the `count` bytes that the page has left,
@@ -177,13 +211,14 @@ impl Lz4Stream {
         block: &[u8],
         output: *mut u8,
         pos: usize,
+        target: usize,
         limit: usize,
     ) -> Option<usize> {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
-            return unsafe { self.decode_avx2(block, output, pos, limit) };
+            return unsafe { self.decode_avx2(block, output, pos, target, limit) };
         }
-        unsafe { self.decode(block, output, pos, limit) }
+        unsafe { self.decode(block, output, pos, target, limit) }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -193,13 +228,14 @@ impl Lz4Stream {
         block: &[u8],
         output: *mut u8,
         pos: usize,
+        target: usize,
         limit: usize,
     ) -> Option<usize> {
-        unsafe { self.decode(block, output, pos, limit) }
+        unsafe { self.decode(block, output, pos, target, limit) }
     }
 
-    /// Decodes up to `limit` or to the end of the block and returns the output position, or `None`
-    /// when the block is corrupt.
+    /// Decodes at least up to `target` and at most up to `limit`, or to the end of the block, and
+    /// returns the output position, or `None` when the block is corrupt.
     ///
     /// # Safety
     /// `output` must be valid for writes up to `limit` and initialized up to `pos`.
@@ -209,12 +245,13 @@ impl Lz4Stream {
         block: &[u8],
         output: *mut u8,
         mut pos: usize,
+        target: usize,
         limit: usize,
     ) -> Option<usize> {
         if self.literals > 0 || self.match_len > 0 {
             pos = unsafe { self.finish_sequence(block, output, pos, limit) }?;
         }
-        while pos < limit && !self.is_finished {
+        while pos < target && !self.is_finished {
             // No sequence is pending here.
             if pos < HISTORY_SIZE {
                 // Up to where every offset is valid.
@@ -223,6 +260,9 @@ impl Lz4Stream {
             }
             if pos >= HISTORY_SIZE {
                 pos = unsafe { self.decode_fast::<false>(block, output, pos, limit) }?;
+            }
+            if pos >= target {
+                break;
             }
 
             // A sequence the fast loop does not take: a long one, or one near the end of the block
@@ -247,8 +287,10 @@ impl Lz4Stream {
     /// position, or `None` when an offset is invalid. Checks that offsets do not reach before the
     /// output only when `CHECK_OFFSET` is set; the caller clears it once no 16-bit offset can.
     ///
-    /// Two hyperthreads that decode on one core compete for its execution slots, so what this loop
-    /// leaves out counts: the offset check alone takes 15% of their throughput.
+    /// Two hyperthreads that decode on one core compete for its execution slots, and a sequence is 8
+    /// to 16 bytes long on average, so every instruction of this loop counts: the offset check alone
+    /// takes 15% of their throughput. The loop branches on the rare long lengths, because computing
+    /// them without a branch delays the address of the next token, which every sequence waits for.
     ///
     /// # Safety
     /// As for [`Self::decode`], and `pos >= HISTORY_SIZE` when `CHECK_OFFSET` is not set.
@@ -274,47 +316,70 @@ impl Lz4Stream {
             let output_end = output.add(limit - OUTPUT_MARGIN);
             let mut input = input_start.add(self.input_pos);
             let mut to = output.add(pos);
-            while input <= input_end && to <= output_end {
-                let token = *input as usize;
-                let mut from = input.add(1);
-                let mut literals = token >> 4;
-                if literals == 15 {
-                    let extension = *from as usize;
-                    if extension == 255 {
+            'batches: while input <= input_end && to <= output_end {
+                // This many short sequences start with both margins ahead, so that one counter
+                // replaces both checks. A long sequence ends the batch.
+                let input_left = input_end.offset_from(input) as usize;
+                let output_left = output_end.offset_from(to) as usize;
+                let mut batch = input_left.min(output_left) / SHORT_SEQUENCE + 1;
+                loop {
+                    let token = *input as usize;
+                    let mut from = input.add(1);
+                    let mut literals = token >> 4;
+                    if literals == 15 {
+                        let extension = *from as usize;
+                        if extension == 255 {
+                            break 'batches;
+                        }
+                        from = from.add(1);
+                        literals += extension;
+                        copy_long(to, from, literals);
+                        batch = 1;
+                    } else {
+                        ptr::copy_nonoverlapping(from, to, STEP / 2);
+                    }
+                    from = from.add(literals);
+                    let match_to = to.add(literals);
+                    let offset = u16::from_le(ptr::read_unaligned(from.cast::<u16>())) as usize;
+                    from = from.add(2);
+                    if CHECK_OFFSET && offset > match_to.offset_from(output) as usize {
+                        return None;
+                    }
+                    let mut match_len = token & 15;
+                    if match_len == 15 {
+                        let extension = *from as usize;
+                        if extension == 255 {
+                            break 'batches;
+                        }
+                        from = from.add(1);
+                        match_len += extension + MIN_MATCH;
+                        if offset >= STEP {
+                            copy_long(match_to, match_to.sub(offset), match_len);
+                        } else if offset > 0 {
+                            copy_overlapping(match_to, offset, match_len);
+                        } else {
+                            return None;
+                        }
+                        to = match_to.add(match_len);
+                        input = from;
+                        continue 'batches;
+                    }
+                    match_len += MIN_MATCH;
+                    if offset >= SHORT_MATCH {
+                        // The step may overlap its source, but only past the match.
+                        ptr::copy(match_to.sub(offset), match_to, STEP);
+                    } else if offset > 0 {
+                        copy_overlapping(match_to, offset, match_len);
+                    } else {
+                        return None;
+                    }
+                    to = match_to.add(match_len);
+                    input = from;
+                    batch -= 1;
+                    if batch == 0 {
                         break;
                     }
-                    from = from.add(1);
-                    literals += extension;
-                    copy_steps(to, from, literals);
-                } else {
-                    ptr::copy_nonoverlapping(from, to, STEP / 2);
                 }
-                from = from.add(literals);
-                let match_to = to.add(literals);
-                let offset = u16::from_le(ptr::read_unaligned(from.cast::<u16>())) as usize;
-                from = from.add(2);
-                if CHECK_OFFSET && offset > match_to.offset_from(output) as usize {
-                    return None;
-                }
-                let mut match_len = token & 15;
-                if match_len == 15 {
-                    let extension = *from as usize;
-                    if extension == 255 {
-                        break;
-                    }
-                    from = from.add(1);
-                    match_len += extension;
-                }
-                match_len += MIN_MATCH;
-                if offset >= STEP {
-                    copy_steps(match_to, match_to.sub(offset), match_len);
-                } else if offset > 0 {
-                    copy_overlapping(match_to, offset, match_len);
-                } else {
-                    return None;
-                }
-                to = match_to.add(match_len);
-                input = from;
             }
             self.input_pos = input.offset_from(input_start) as usize;
             Some(to.offset_from(output) as usize)
@@ -396,6 +461,22 @@ fn read_length(block: &[u8], pos: &mut usize, mut length: usize) -> Option<usize
         length += byte as usize;
         if byte != 255 {
             return Some(length);
+        }
+    }
+}
+
+/// Copies `count > 0` bytes as [`copy_steps`] does. The compiler would turn a plain loop into one
+/// that computes and unrolls its steps first, which takes longer than the one or two steps that
+/// nearly all lengths need.
+#[inline(always)]
+unsafe fn copy_long(to: *mut u8, from: *const u8, count: usize) {
+    unsafe {
+        ptr::copy_nonoverlapping(from, to, STEP);
+        if count > STEP {
+            ptr::copy_nonoverlapping(from.add(STEP), to.add(STEP), STEP);
+            if count > 2 * STEP {
+                copy_steps(to.add(2 * STEP), from.add(2 * STEP), count - 2 * STEP);
+            }
         }
     }
 }
@@ -562,6 +643,50 @@ mod tests {
         }
         data.truncate(size);
         data
+    }
+
+    #[test]
+    fn decoding_ahead_splits_only_long_sequences() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let tas = TestAllocatorState::new();
+        for has_long_sequences in [false, true] {
+            let mut data = Vec::new();
+            while data.len() < 400_000 {
+                match rng.random_range(0..40) {
+                    // Longer than the fast loop takes.
+                    0 if has_long_sequences => {
+                        data.extend((0..rng.random_range(300..3_000)).map(|_| rng.random::<u8>()));
+                        data.resize(data.len() + rng.random_range(300..3_000), b'x');
+                    }
+                    _ => data.extend(format!("/path/{}?q=", rng.random_range(0..5_000)).bytes()),
+                }
+            }
+            let block = compress(&data);
+            for max_step in [1, 100, 5_000, 200_000] {
+                let mut stream = Lz4Stream::default();
+                let mut output = AcVec::new_in(tas.allocator());
+                let mut split_count = 0;
+                while output.len() < data.len() {
+                    let left = data.len() - output.len();
+                    let count = rng.random_range(1..=max_step).min(left);
+                    let before = output.len();
+                    let appended = stream
+                        .decode_append_ahead(&block, &mut output, count, left)
+                        .expect("decode");
+                    assert_eq!(output.len(), before + appended);
+                    assert!((count..=left.min(count + OUTPUT_MARGIN)).contains(&appended));
+                    assert!(output[before..] == data[before..before + appended]);
+                    // The fast loop stops ahead of the end of the page and of its block.
+                    let is_near_end = left - appended < 2 * (INPUT_MARGIN + OUTPUT_MARGIN);
+                    let is_split = stream.literals > 0 || stream.match_len > 0;
+                    split_count += (is_split && !is_near_end) as usize;
+                }
+                assert!(stream.is_finished(&block));
+                if !has_long_sequences {
+                    assert_eq!(split_count, 0, "steps of up to {max_step} bytes");
+                }
+            }
+        }
     }
 
     #[test]

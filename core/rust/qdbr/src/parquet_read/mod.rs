@@ -18,6 +18,7 @@ pub mod row_groups;
 pub mod slicer;
 #[cfg(test)]
 mod top_rows_tests;
+mod varchar_entries;
 mod varchar_window;
 #[cfg(test)]
 mod window_tests;

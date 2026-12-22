@@ -165,7 +165,7 @@ impl ColumnChunkBuffers {
     /// the frame; only the entries of the window are valid.
     pub(super) fn publish_window(&mut self, row_lo: usize, window_lo: usize) -> ParquetResult<()> {
         self.refresh_ptrs()?;
-        let shift = (window_lo - row_lo) * super::varchar_window::AUX_ENTRY_SIZE;
+        let shift = (window_lo - row_lo) * super::varchar_entries::AUX_ENTRY_SIZE;
         self.aux_ptr = self.aux_ptr.wrapping_sub(shift);
         self.aux_size += shift;
         Ok(())
@@ -195,7 +195,7 @@ impl ColumnChunkBuffers {
         rows: &[i64],
         frame_row_count: usize,
     ) -> ParquetResult<()> {
-        const ENTRY_SIZE: usize = super::varchar_window::AUX_ENTRY_SIZE;
+        const ENTRY_SIZE: usize = super::varchar_entries::AUX_ENTRY_SIZE;
         const FLAG_NULL: u64 = 4;
         // `publish_window` shifted aux_ptr so that the window ends at aux_size.
         let window_hi = self.aux_size / ENTRY_SIZE;

@@ -10,8 +10,9 @@ use crate::parquet_read::decode_column::{
 use crate::parquet_read::row_groups::{
     decode_records_top_rows, has_no_null_sentinel, plan_decode_conversion, post_convert, DecodeAs,
 };
+use crate::parquet_read::varchar_entries::AUX_ENTRY_SIZE;
 use crate::parquet_read::varchar_window::{
-    decode_filtered_rows, RowLayout, VarcharWindowStream, WindowedPage, AUX_ENTRY_SIZE,
+    decode_filtered_rows, RowLayout, VarcharWindowStream, WindowedPage,
 };
 use crate::parquet_read::{
     ColumnChunkBuffers, DecodeContext, RowGroupBuffers, VarcharSliceBufGuard,
