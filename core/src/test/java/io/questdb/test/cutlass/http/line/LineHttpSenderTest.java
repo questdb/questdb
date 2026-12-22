@@ -1893,6 +1893,33 @@ public class LineHttpSenderTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testDdlListenerRefusesNewColumn() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain questdb = startWithEnvVariables()) {
+                questdb.execute("CREATE TABLE tab (a LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final AtomicInteger refusals = new AtomicInteger();
+                questdb.getEngine().setDdlListener(new DefaultDdlListener() {
+                    @Override
+                    public void checkColumnAllowed(TableToken tableToken, short command, CharSequence columnName, int columnType) {
+                        refusals.incrementAndGet();
+                        throw CairoException.schemaMismatch().put("column refused [columnName=").put(columnName).put(']');
+                    }
+                });
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP)
+                        .address("localhost:" + questdb.getHttpServerPort())
+                        .build()
+                ) {
+                    sender.table("tab").longColumn("a", 1).longColumn("b", 2).atNow();
+                    flushAndAssertError(sender, "http-status=400", "column refused [columnName=b]");
+                    sender.reset();
+                }
+                // The refusal is final, so the client doesn't send the rows again.
+                Assert.assertEquals(1, refusals.get());
+            }
+        });
+    }
+
+    @Test
     public void testDecimalDefaultValuesWal() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain serverMain = startWithEnvVariables(
