@@ -469,8 +469,8 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
                         return;
                     }
                     superEnd = Math.min(superStart + ShardScatterBuffer.BATCH_SIZE, rowCount);
-                    final boolean scattered = lookupShard.scatterShards(record, mapSink, superStart, superEnd, rowIdsAddr, scatterBuffer);
-                    assert scattered;
+                    final boolean isScattered = lookupShard.scatterShards(record, mapSink, superStart, superEnd, rowIdsAddr, scatterBuffer);
+                    assert isScattered;
                 }
             }
         }

@@ -107,17 +107,17 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
                                         (1, 0L, '2024-01-01T00:00:02.000000Z'),
                                         (1, 0L, '2024-01-01T00:00:03.000000Z'),
                                         (1, NULL, '2024-01-01T00:00:04.000000Z'),
-                                        (2, -9223372036854775807L, '2024-01-01T00:00:05.000000Z'),
-                                        (2, -9223372036854775807L, '2024-01-01T00:00:06.000000Z'),
-                                        (2, 9223372036854775807L, '2024-01-01T00:00:07.000000Z'),
+                                        (2, -9_223_372_036_854_775_807L, '2024-01-01T00:00:05.000000Z'),
+                                        (2, -9_223_372_036_854_775_807L, '2024-01-01T00:00:06.000000Z'),
+                                        (2, 9_223_372_036_854_775_807L, '2024-01-01T00:00:07.000000Z'),
                                         (2, NULL, '2024-01-01T00:00:08.000000Z'),
                                         (3, -1L, '2024-01-01T00:00:09.000000Z'),
                                         (3, 0L, '2024-01-01T00:00:10.000000Z'),
                                         (3, 1L, '2024-01-01T00:00:11.000000Z'),
-                                        (3, -9223372036854775807L, '2024-01-01T00:00:12.000000Z'),
-                                        (3, 9223372036854775807L, '2024-01-01T00:00:13.000000Z'),
+                                        (3, -9_223_372_036_854_775_807L, '2024-01-01T00:00:12.000000Z'),
+                                        (3, 9_223_372_036_854_775_807L, '2024-01-01T00:00:13.000000Z'),
                                         (3, -1L, '2024-01-01T00:00:14.000000Z'),
-                                        (3, 9223372036854775807L, '2024-01-01T00:00:15.000000Z')
+                                        (3, 9_223_372_036_854_775_807L, '2024-01-01T00:00:15.000000Z')
                                     """,
                             ctx
                     );
@@ -388,11 +388,23 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
             assertParallel(
                     compiler,
                     ctx,
-                    "SELECT ks, count(*) c FROM t WHERE ks IS NULL OR ks = 's_1' ORDER BY ks",
+                    "SELECT ks, count(*) c, sum(v) s FROM t ORDER BY ks LIMIT 3",
                     """
-                            ks\tc
-                            \t4
-                            s_1\t4
+                            ks\tc\ts
+                            \t4\t10
+                            s_1\t4\t10
+                            s_10\t4\t10
+                            """
+            );
+            assertParallel(
+                    compiler,
+                    ctx,
+                    "SELECT ks, count(*) c, sum(v) s FROM t WHERE v > 1 ORDER BY ks LIMIT 3",
+                    """
+                            ks\tc\ts
+                            \t3\t9
+                            s_1\t3\t9
+                            s_10\t3\t9
                             """
             );
         }));
@@ -722,8 +734,8 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
                                 INSERT INTO t
                                 SELECT CASE WHEN x = 1 THEN NULL
                                             WHEN x = 2 THEN 0
-                                            WHEN x = 3 THEN -2147483647
-                                            WHEN x = 4 THEN 2147483647
+                                            WHEN x = 3 THEN -2_147_483_647
+                                            WHEN x = 4 THEN 2_147_483_647
                                             ELSE (x % 50)::int END,
                                        ((x % 50) + 1)::int::ipv4,
                                        concat('s', (x % 50))::symbol,
@@ -888,8 +900,8 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
                             INSERT INTO t
                             SELECT CASE WHEN x = 1 THEN NULL
                                         WHEN x = 2 THEN 0L
-                                        WHEN x = 3 THEN -9223372036854775807L
-                                        WHEN x = 4 THEN 9223372036854775807L
+                                        WHEN x = 3 THEN -9_223_372_036_854_775_807L
+                                        WHEN x = 4 THEN 9_223_372_036_854_775_807L
                                         ELSE (x % 1_000)::long END,
                                    ((x % 1_000) * 1_000L)::date,
                                    ((x - 1) / 1_000 + 1)::long,
@@ -936,7 +948,7 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
             assertParallel(
                     compiler,
                     ctx,
-                    "SELECT CASE WHEN kl = 9223372036854775807L THEN 9223372036854775807L ELSE kl + 1L END k, count(*) c, sum(v) s FROM t ORDER BY k LIMIT 5",
+                    "SELECT CASE WHEN kl = 9_223_372_036_854_775_807L THEN 9_223_372_036_854_775_807L ELSE kl + 1L END k, count(*) c, sum(v) s FROM t ORDER BY k LIMIT 5",
                     """
                             k\tc\ts
                             null\t1\t1
@@ -949,7 +961,7 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
             assertParallel(
                     compiler,
                     ctx,
-                    "SELECT CASE WHEN kl = 9223372036854775807L THEN 9223372036854775807L ELSE kl + 1L END k, count(*) c, sum(v) s FROM t WHERE v > 1 ORDER BY k LIMIT 3",
+                    "SELECT CASE WHEN kl = 9_223_372_036_854_775_807L THEN 9_223_372_036_854_775_807L ELSE kl + 1L END k, count(*) c, sum(v) s FROM t WHERE v > 1 ORDER BY k LIMIT 3",
                     """
                             k\tc\ts
                             1\t3\t9
