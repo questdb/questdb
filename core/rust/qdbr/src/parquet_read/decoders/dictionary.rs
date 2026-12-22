@@ -198,6 +198,14 @@ pub(super) unsafe fn for_each_packed_index(
         }
         return Ok(());
     }
+    if let Some(bytes) = indexes.take_bytes(count) {
+        let max = u32::from(bytes.iter().fold(0, |max, &index| index.max(max)));
+        if max >= dict_len {
+            return Err(index_out_of_bounds(max, dict_len));
+        }
+        for_each_unrolled(bytes, |i, index| write(i, u32::from(index)));
+        return Ok(());
+    }
     let mut chunk = [MaybeUninit::<u32>::uninit(); CHUNK_SIZE];
     let mut done = 0;
     while done < count {
@@ -207,13 +215,27 @@ pub(super) unsafe fn for_each_packed_index(
         if max >= dict_len {
             return Err(index_out_of_bounds(max, dict_len));
         }
-        for (i, index) in chunk[..n].iter().enumerate() {
-            // SAFETY: `unpack` wrote the first `n` indexes.
-            write(done + i, unsafe { index.assume_init() });
-        }
+        // SAFETY: `unpack` wrote the first `n` indexes.
+        let chunk = unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast::<u32>(), n) };
+        for_each_unrolled(chunk, |i, index| write(done + i, index));
         done += n;
     }
     Ok(())
+}
+
+/// Calls `f` with each item and its position, eight per iteration: a loop with little work per
+/// item is limited by the one iteration per cycle that some CPUs start.
+#[inline(always)]
+fn for_each_unrolled<T: Copy>(items: &[T], mut f: impl FnMut(usize, T)) {
+    let (groups, rest) = items.as_chunks::<8>();
+    for (group, items) in groups.iter().enumerate() {
+        for (i, &item) in items.iter().enumerate() {
+            f(group * 8 + i, item);
+        }
+    }
+    for (i, &item) in rest.iter().enumerate() {
+        f(groups.len() * 8 + i, item);
+    }
 }
 
 pub(super) fn index_out_of_bounds(index: u32, dict_len: u32) -> ParquetError {

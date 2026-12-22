@@ -724,7 +724,8 @@ mod tests {
 
     #[test]
     fn test_rle_dict_decoder_oob_index_in_bulk_decode() {
-        // Long runs unpack 256 indexes at a time and check only the largest one.
+        // Long runs unpack 256 indexes at a time and check only the largest one. Indexes of eight
+        // bits need no unpacking.
         const DICT_LEN: usize = 10;
         const COUNT: usize = 1000;
         let dict_values: Vec<i32> = (0..DICT_LEN as i32).map(|i| i * 100).collect();
@@ -733,12 +734,13 @@ mod tests {
             num_values: DICT_LEN,
             is_sorted: false,
         };
-        for bad_index in [None, Some(0), Some(255), Some(256), Some(COUNT - 1)] {
+        let bad_indexes = [None, Some(0), Some(255), Some(256), Some(COUNT - 1)];
+        for (num_bits, bad_index) in bad_indexes.into_iter().flat_map(|at| [(4, at), (8, at)]) {
             let mut indexes: Vec<u32> = (0..COUNT).map(|i| (i * 7 % DICT_LEN) as u32).collect();
             if let Some(at) = bad_index {
                 indexes[at] = DICT_LEN as u32;
             }
-            let encoded = encode_rle_data(&indexes, 4);
+            let encoded = encode_rle_data(&indexes, num_bits);
 
             let tas = TestAllocatorState::new();
             let mut buffers = create_test_buffers(&tas.allocator());

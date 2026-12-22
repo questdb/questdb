@@ -6,10 +6,19 @@
 //! with a byte shuffle, which moves each value to a lane of its own, and a shift per lane.
 
 use crate::parquet::error::{fmt_err, ParquetResult};
+use num_traits::{AsPrimitive, WrappingAdd};
+#[cfg(target_arch = "x86_64")]
+use std::any::TypeId;
+use std::mem::MaybeUninit;
+use std::ptr;
 
 /// Values of up to this many bits span four bytes at most, wherever they start.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const MAX_VECTOR_BITS: usize = 25;
+
+/// Values of up to this many bits span eight bytes at most, wherever they start.
+#[cfg(target_arch = "x86_64")]
+const MAX_WIDE_VECTOR_BITS: usize = 57;
 
 /// Bytes that a vector load reads.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -75,6 +84,17 @@ impl<'a> PackedValues<'a> {
         let skipped = count.min(self.remaining());
         self.pos += skipped;
         skipped
+    }
+
+    /// Returns the next `count` values, or as many as remain, if each of them is a whole byte.
+    #[inline(always)]
+    pub fn take_bytes(&mut self, count: usize) -> Option<&'a [u8]> {
+        if self.num_bits != u8::BITS as usize {
+            return None;
+        }
+        let lo = self.pos;
+        self.pos += count.min(self.remaining());
+        Some(&self.data[lo..self.pos])
     }
 
     /// Writes the next `count` values to `output` and returns the largest one, or 0 for none.
@@ -177,134 +197,239 @@ impl<'a> PackedValues<'a> {
     }
 }
 
-/// Unpacks the [`PACK_SIZE`] values that `data` starts with. Bytes that follow them in `data`, up to
-/// [`LOAD_SIZE`], make this faster.
-///
-/// # Panics
-/// Panics when `num_bits` exceeds 32 or `data` is shorter than the values.
-pub(crate) fn unpack32(data: &[u8], num_bits: usize, output: &mut [u32; PACK_SIZE]) {
-    assert!(num_bits <= u32::BITS as usize && data.len() >= PACK_SIZE / 8 * num_bits);
-    if num_bits == 0 {
-        output.fill(0);
-        return;
-    }
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    if num_bits <= MAX_VECTOR_BITS && has_vectors() {
-        const GROUPS: usize = PACK_SIZE / GROUP_SIZE;
-        if data.len() >= pack_load_size(num_bits) {
-            // SAFETY: `has_vectors` checked the CPU features, and the last load stays in `data`.
-            unsafe { unpack_vectors(data.as_ptr(), num_bits, GROUPS, output.as_mut_ptr()) };
-            return;
-        }
-    }
-    let mask = u32::MAX >> (u32::BITS as usize - num_bits);
-    for (i, value) in output.iter_mut().enumerate() {
-        *value = read_bits(data, i * num_bits) as u32 & mask;
-    }
+/// A type of the values and deltas of the DELTA_BINARY_PACKED encoding.
+pub trait Delta: AsPrimitive<Self> + Default + WrappingAdd {
+    /// Unpacks the [`PACK_SIZE`] deltas that `data` starts with and writes the values that follow
+    /// `current` to `output`, converted to `T`: each is the one before plus `min_delta` and its
+    /// delta. Returns the last value.
+    ///
+    /// # Safety
+    /// `output` must be valid for writing [`PACK_SIZE`] values.
+    ///
+    /// # Panics
+    /// Panics when `num_bits` is 0 or exceeds the bits of the type, or `data` is shorter than the
+    /// pack.
+    unsafe fn add_up<T>(
+        data: &[u8],
+        num_bits: usize,
+        min_delta: Self,
+        current: Self,
+        output: *mut T,
+    ) -> Self
+    where
+        T: Copy + 'static,
+        Self: AsPrimitive<T>;
 }
 
-/// As [`unpack32`], for values of up to 64 bits.
-pub(crate) fn unpack64(data: &[u8], num_bits: usize, output: &mut [u64; PACK_SIZE]) {
-    assert!(num_bits <= u64::BITS as usize && data.len() >= PACK_SIZE / 8 * num_bits);
-    if num_bits == 0 {
-        output.fill(0);
-        return;
-    }
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    if num_bits <= MAX_WIDE_VECTOR_BITS && has_vectors() {
-        const GROUPS: usize = PACK_SIZE / GROUP_SIZE;
-        if data.len() >= pack_load_size_wide(num_bits) {
-            // SAFETY: `has_vectors` checked the CPU features, and the last load stays in `data`.
-            unsafe { unpack_wide_vectors(data.as_ptr(), num_bits, GROUPS, output.as_mut_ptr()) };
-            return;
-        }
-    }
-    let mask = u64::MAX >> (u64::BITS as usize - num_bits);
-    for (i, value) in output.iter_mut().enumerate() {
-        *value = read_bits(data, i * num_bits) as u64 & mask;
-    }
-}
-
-/// Unpacks the [`PACK_SIZE`] deltas that `data` starts with and writes the values that follow
-/// `current` to `output`: each is the one before plus `min_delta` and its delta. Returns the last
-/// value, or `None` when it wrote nothing because this needs AVX2 or NEON, 25 bits per delta at most and
-/// [`LOAD_SIZE`] more bytes in `data`.
-///
-/// # Safety
-/// `output` must be valid for writing [`PACK_SIZE`] values.
-#[inline(always)]
-#[allow(unused_variables)]
-pub(crate) unsafe fn add_up32(
-    data: &[u8],
-    num_bits: usize,
-    min_delta: i32,
-    current: i32,
-    output: *mut i32,
-) -> Option<i32> {
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    if num_bits <= MAX_VECTOR_BITS && data.len() >= pack_load_size(num_bits) && has_vectors() {
-        // SAFETY: `has_vectors` checked the CPU features, the last load stays in `data`, and the
-        // caller vouches for the output.
-        return Some(unsafe {
-            add_up_vectors(data.as_ptr(), num_bits, min_delta, current, output)
-        });
-    }
-    None
-}
-
-/// As [`add_up32`], for up to 57 bits per delta.
-///
-/// # Safety
-/// `output` must be valid for writing [`PACK_SIZE`] values.
-#[inline(always)]
-#[allow(unused_variables)]
-pub(crate) unsafe fn add_up64(
-    data: &[u8],
-    num_bits: usize,
-    min_delta: i64,
-    current: i64,
-    output: *mut i64,
-) -> Option<i64> {
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    if num_bits <= MAX_WIDE_VECTOR_BITS
-        && data.len() >= pack_load_size_wide(num_bits)
-        && has_vectors()
+impl Delta for i32 {
+    #[inline(always)]
+    unsafe fn add_up<T>(
+        data: &[u8],
+        num_bits: usize,
+        min_delta: i32,
+        current: i32,
+        output: *mut T,
+    ) -> i32
+    where
+        T: Copy + 'static,
+        i32: AsPrimitive<T>,
     {
-        // SAFETY: as in `add_up32`.
-        return Some(unsafe {
-            add_up_wide_vectors(data.as_ptr(), num_bits, min_delta, current, output)
-        });
+        #[cfg(target_arch = "x86_64")]
+        if num_bits <= MAX_VECTOR_BITS && data.len() >= pack_load_size(num_bits) && has_vectors() {
+            // SAFETY: `has_vectors` checked the CPU features, the last load stays in `data`, and
+            // the caller vouches for the output.
+            return unsafe {
+                write_converted(output, |values| {
+                    add_up_vectors(data.as_ptr(), num_bits, min_delta, current, values)
+                })
+            };
+        }
+        // SAFETY: the caller vouches for the output.
+        unsafe { add_up_words(data, num_bits, min_delta, current, output) }
     }
-    None
+}
+
+impl Delta for i64 {
+    #[inline(always)]
+    unsafe fn add_up<T>(
+        data: &[u8],
+        num_bits: usize,
+        min_delta: i64,
+        current: i64,
+        output: *mut T,
+    ) -> i64
+    where
+        T: Copy + 'static,
+        i64: AsPrimitive<T>,
+    {
+        #[cfg(target_arch = "x86_64")]
+        if num_bits <= MAX_WIDE_VECTOR_BITS
+            && data.len() >= pack_load_size_wide(num_bits)
+            && has_vectors()
+        {
+            // SAFETY: as for `i32`.
+            return unsafe {
+                write_converted(output, |values| {
+                    add_up_wide_vectors(data.as_ptr(), num_bits, min_delta, current, values)
+                })
+            };
+        }
+        // SAFETY: the caller vouches for the output.
+        unsafe { add_up_words(data, num_bits, min_delta, current, output) }
+    }
+}
+
+/// Calls `add_up`, which writes a pack of values and returns the last one, and stores the values
+/// in `output` as `T`.
+///
+/// # Safety
+/// `output` must be valid for writing [`PACK_SIZE`] values, and `add_up` must write as many.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn write_converted<T, U>(output: *mut T, add_up: impl FnOnce(*mut U) -> U) -> U
+where
+    T: Copy + 'static,
+    U: AsPrimitive<T>,
+{
+    if TypeId::of::<T>() == TypeId::of::<U>() {
+        return add_up(output.cast());
+    }
+    let mut values = [MaybeUninit::<U>::uninit(); PACK_SIZE];
+    let last = add_up(values.as_mut_ptr().cast());
+    for (i, value) in values.iter().enumerate() {
+        // SAFETY: `add_up` wrote the values, and the caller vouches for the output.
+        unsafe { output.add(i).write(value.assume_init().as_()) };
+    }
+    last
 }
 
 /// The bytes that vector loads of a pack reach, from the start of the pack.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn pack_load_size(num_bits: usize) -> usize {
     (PACK_SIZE / GROUP_SIZE - 1) * num_bits + num_bits / 2 + LOAD_SIZE
 }
 
 /// As [`pack_load_size`], for values in 64-bit lanes.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn pack_load_size_wide(num_bits: usize) -> usize {
     (PACK_SIZE / GROUP_SIZE - 1) * num_bits + 3 * num_bits / 4 + LOAD_SIZE
 }
 
-/// Reads at least 64 bits from position `bit` on, with zeros past the end of `data`.
-#[inline(always)]
-fn read_bits(data: &[u8], bit: usize) -> u128 {
-    let rest = &data[bit / 8..];
-    let word = match rest.first_chunk::<16>() {
-        Some(word) => *word,
-        None => {
-            let mut word = [0u8; 16];
-            word[..rest.len()].copy_from_slice(rest);
-            word
+/// As [`Delta::add_up`], without vectors. Each bit width has code of its own, in which
+/// the position of every delta is a constant. On Arm CPUs, whose vectors have half the size of
+/// those of AVX2, this takes less time than vectors do.
+///
+/// # Safety
+/// `output` must be valid for writing [`PACK_SIZE`] values.
+unsafe fn add_up_words<T, U>(
+    data: &[u8],
+    num_bits: usize,
+    min_delta: U,
+    current: U,
+    output: *mut T,
+) -> U
+where
+    T: Copy + 'static,
+    U: AsPrimitive<T> + WrappingAdd,
+    u64: AsPrimitive<U>,
+{
+    assert!((1..=8 * size_of::<U>()).contains(&num_bits));
+    assert!(data.len() >= PACK_SIZE / 8 * num_bits);
+    macro_rules! dispatch {
+        ($($width:literal)*) => {
+            match num_bits {
+                // SAFETY: `data` holds the pack, and the caller vouches for the output.
+                $($width => unsafe {
+                    add_up_width::<T, U, $width>(data.as_ptr(), min_delta, current, output)
+                },)*
+                _ => unreachable!("invalid bit width {num_bits}"),
+            }
+        };
+    }
+    dispatch!(
+        1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
+        33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62
+        63 64
+    )
+}
+
+/// # Safety
+/// `input` must be valid for reading a pack of deltas of `WIDTH` bits, and `output` for writing
+/// [`PACK_SIZE`] values.
+unsafe fn add_up_width<T, U, const WIDTH: usize>(
+    input: *const u8,
+    min_delta: U,
+    current: U,
+    output: *mut T,
+) -> U
+where
+    T: Copy + 'static,
+    U: AsPrimitive<T> + WrappingAdd,
+    u64: AsPrimitive<U>,
+{
+    if WIDTH > 8 * size_of::<U>() {
+        unreachable!("invalid bit width {WIDTH}");
+    }
+    // Each value has to wait for the sum before it, so that sum takes a single addition: the
+    // multiples of `min_delta` add up on their own.
+    let mut steps = [min_delta; GROUP_SIZE];
+    for i in 1..GROUP_SIZE {
+        steps[i] = steps[i - 1].wrapping_add(&min_delta);
+    }
+    let mut base = current;
+    let mut sum: U = 0u64.as_();
+    for group in 0..PACK_SIZE / GROUP_SIZE {
+        // SAFETY: the caller vouches for the pointers.
+        unsafe {
+            let deltas = read_group::<WIDTH>(input.add(group * WIDTH));
+            for (i, delta) in deltas.into_iter().enumerate() {
+                sum = sum.wrapping_add(&delta.as_());
+                let value = base.wrapping_add(&steps[i]).wrapping_add(&sum);
+                output.add(group * GROUP_SIZE + i).write(value.as_());
+            }
         }
-    };
-    u128::from_le_bytes(word) >> (bit % 8)
+        base = base.wrapping_add(&steps[GROUP_SIZE - 1]);
+    }
+    base.wrapping_add(&sum)
+}
+
+/// Reads a group of [`GROUP_SIZE`] values of `WIDTH` bits, which take `WIDTH` bytes, and no byte
+/// after them.
+///
+/// # Safety
+/// `group` must be valid for reading `WIDTH` bytes.
+#[inline(always)]
+unsafe fn read_group<const WIDTH: usize>(group: *const u8) -> [u64; GROUP_SIZE] {
+    const WORD_SIZE: usize = size_of::<u64>();
+    let mask = u64::MAX >> (64 - WIDTH);
+    let mut values = [0; GROUP_SIZE];
+    if WIDTH < WORD_SIZE {
+        let mut word = [0; WORD_SIZE];
+        // SAFETY: the caller vouches for the bytes.
+        unsafe { ptr::copy_nonoverlapping(group, word.as_mut_ptr(), WIDTH) };
+        let word = u64::from_le_bytes(word);
+        for (i, value) in values.iter_mut().enumerate() {
+            *value = word >> (i * WIDTH) & mask;
+        }
+        return values;
+    }
+    for (i, value) in values.iter_mut().enumerate() {
+        let bit = i * WIDTH;
+        // The last words end where the group does.
+        let byte = (bit / 8).min(WIDTH - WORD_SIZE);
+        let shift = bit - byte * 8;
+        // SAFETY: the word ends in the group.
+        let word = unsafe { group.add(byte).cast::<u64>().read_unaligned() };
+        let mut bits = u64::from_le(word) >> shift;
+        if shift + WIDTH > 64 {
+            // SAFETY: the value reaches into the byte after the word.
+            bits |= u64::from(unsafe { *group.add(byte + WORD_SIZE) }) << (64 - shift);
+        }
+        *value = bits & mask;
+    }
+    values
 }
 
 /// How to move the four values of each half of a group to 32-bit lanes.
@@ -341,12 +466,8 @@ static GROUP_LAYOUTS: [GroupLayout; MAX_VECTOR_BITS + 1] = {
     layouts
 };
 
-/// Values of up to this many bits span eight bytes at most, wherever they start.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-const MAX_WIDE_VECTOR_BITS: usize = 57;
-
 /// How to move the two values of each quarter of a group to 64-bit lanes.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[repr(C, align(64))]
 struct WideGroupLayout {
     /// The eight bytes of the quarter that each value starts in.
@@ -355,7 +476,7 @@ struct WideGroupLayout {
     shifts: [[u64; 2]; 4],
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 static WIDE_GROUP_LAYOUTS: [WideGroupLayout; MAX_WIDE_VECTOR_BITS + 1] = {
     const EMPTY: WideGroupLayout = WideGroupLayout { bytes: [[0; 16]; 4], shifts: [[0; 2]; 4] };
     let mut layouts = [EMPTY; MAX_WIDE_VECTOR_BITS + 1];
@@ -475,31 +596,7 @@ mod avx2 {
         }
     }
 
-    /// Unpacks `groups` groups of [`GROUP_SIZE`] values.
-    ///
-    /// # Safety
-    /// The CPU must have AVX2, `num_bits` must be at most [`MAX_WIDE_VECTOR_BITS`],
-    /// `3 * num_bits / 4 + LOAD_SIZE` bytes must be readable from the start of each group, and
-    /// `output` valid for writing the values.
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn unpack_wide_vectors(
-        input: *const u8,
-        num_bits: usize,
-        groups: usize,
-        output: *mut u64,
-    ) {
-        let layout = &WIDE_GROUP_LAYOUTS[num_bits];
-        // SAFETY: the caller vouches for the pointers, and the stores need no alignment.
-        unsafe {
-            for i in 0..2 * groups {
-                let group = input.add(i / 2 * num_bits);
-                let values = load_half_group(group, num_bits, i % 2, layout);
-                _mm256_storeu_si256(output.add(i * 4).cast(), values);
-            }
-        }
-    }
-
-    /// Unpacks a pack of deltas and adds them up, see [`add_up32`]. The deltas of a vector add up
+    /// Unpacks a pack of deltas and adds them up, see [`Delta::add_up`]. The deltas of a vector add up
     /// first and the value before them comes last, so that a vector waits for a single addition of
     /// the vector before it.
     ///
@@ -536,10 +633,11 @@ mod avx2 {
         _mm256_cvtsi256_si32(before)
     }
 
-    /// As [`add_up_vectors`], for [`add_up64`].
+    /// As [`add_up_vectors`], for values and deltas of 64 bits.
     ///
     /// # Safety
-    /// As for [`unpack_wide_vectors`] with the groups of a pack.
+    /// The CPU must have AVX2, `num_bits` must be at most [`MAX_WIDE_VECTOR_BITS`], [`LOAD_SIZE`]
+    /// bytes must be readable from `input` after the deltas, and `output` valid for writing [`PACK_SIZE`] values.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn add_up_wide_vectors(
         input: *const u8,
@@ -601,27 +699,6 @@ mod neon {
         }
     }
 
-    /// Loads the values of one quarter of a group to 64-bit lanes.
-    ///
-    /// # Safety
-    /// `3 * num_bits / 4 + LOAD_SIZE` bytes must be readable from `group`.
-    #[inline(always)]
-    unsafe fn load_quarter_group(
-        group: *const u8,
-        num_bits: usize,
-        quarter: usize,
-        layout: &WideGroupLayout,
-    ) -> uint64x2_t {
-        // SAFETY: as in `load_half_group`.
-        unsafe {
-            let packed = vld1q_u8(group.add(quarter * num_bits / 4));
-            let bytes = vld1q_u8(layout.bytes[quarter].as_ptr());
-            let shifts = vnegq_s64(vld1q_s64(layout.shifts[quarter].as_ptr().cast()));
-            let words = vreinterpretq_u64_u8(vqtbl1q_u8(packed, bytes));
-            vandq_u64(vshlq_u64(words, shifts), vdupq_n_u64((1 << num_bits) - 1))
-        }
-    }
-
     /// Unpacks `groups` groups of [`GROUP_SIZE`] values and returns the largest value.
     ///
     /// # Safety
@@ -646,97 +723,6 @@ mod neon {
                 }
             }
             vmaxvq_u32(max)
-        }
-    }
-
-    /// Unpacks `groups` groups of [`GROUP_SIZE`] values.
-    ///
-    /// # Safety
-    /// `num_bits` must be at most [`MAX_WIDE_VECTOR_BITS`], `3 * num_bits / 4 + LOAD_SIZE` bytes
-    /// must be readable from the start of each group, and `output` valid for writing the values.
-    pub(super) unsafe fn unpack_wide_vectors(
-        input: *const u8,
-        num_bits: usize,
-        groups: usize,
-        output: *mut u64,
-    ) {
-        let layout = &WIDE_GROUP_LAYOUTS[num_bits];
-        // SAFETY: the caller vouches for the pointers.
-        unsafe {
-            for group in 0..groups {
-                for quarter in 0..4 {
-                    let from = input.add(group * num_bits);
-                    let values = load_quarter_group(from, num_bits, quarter, layout);
-                    vst1q_u64(output.add(group * GROUP_SIZE + quarter * 2), values);
-                }
-            }
-        }
-    }
-
-    /// Unpacks a pack of deltas and adds them up, see [`add_up32`]. The deltas of a vector add up
-    /// first and the value before them comes last, so that a vector waits for a single addition of
-    /// the vector before it.
-    ///
-    /// # Safety
-    /// As for [`unpack_vectors`] with the groups of a pack.
-    pub(super) unsafe fn add_up_vectors(
-        input: *const u8,
-        num_bits: usize,
-        min_delta: i32,
-        current: i32,
-        output: *mut i32,
-    ) -> i32 {
-        let layout = &GROUP_LAYOUTS[num_bits];
-        // SAFETY: the caller vouches for the pointers.
-        unsafe {
-            let min_delta = vdupq_n_s32(min_delta);
-            let zero = vdupq_n_s32(0);
-            let mut before = vdupq_n_s32(current);
-            for group in 0..PACK_SIZE / GROUP_SIZE {
-                for half in 0..2 {
-                    let from = input.add(group * num_bits);
-                    let deltas = load_half_group(from, num_bits, half, layout);
-                    let sums = vaddq_s32(vreinterpretq_s32_u32(deltas), min_delta);
-                    let sums = vaddq_s32(sums, vextq_s32::<3>(zero, sums));
-                    let sums = vaddq_s32(sums, vextq_s32::<2>(zero, sums));
-                    let values = vaddq_s32(sums, before);
-                    vst1q_s32(output.add(group * GROUP_SIZE + half * 4), values);
-                    before = vaddq_s32(before, vdupq_laneq_s32::<3>(sums));
-                }
-            }
-            vgetq_lane_s32::<0>(before)
-        }
-    }
-
-    /// As [`add_up_vectors`], for [`add_up64`].
-    ///
-    /// # Safety
-    /// As for [`unpack_wide_vectors`] with the groups of a pack.
-    pub(super) unsafe fn add_up_wide_vectors(
-        input: *const u8,
-        num_bits: usize,
-        min_delta: i64,
-        current: i64,
-        output: *mut i64,
-    ) -> i64 {
-        let layout = &WIDE_GROUP_LAYOUTS[num_bits];
-        // SAFETY: the caller vouches for the pointers.
-        unsafe {
-            let min_delta = vdupq_n_s64(min_delta);
-            let zero = vdupq_n_s64(0);
-            let mut before = vdupq_n_s64(current);
-            for group in 0..PACK_SIZE / GROUP_SIZE {
-                for quarter in 0..4 {
-                    let from = input.add(group * num_bits);
-                    let deltas = load_quarter_group(from, num_bits, quarter, layout);
-                    let sums = vaddq_s64(vreinterpretq_s64_u64(deltas), min_delta);
-                    let sums = vaddq_s64(sums, vextq_s64::<1>(zero, sums));
-                    let values = vaddq_s64(sums, before);
-                    vst1q_s64(output.add(group * GROUP_SIZE + quarter * 2), values);
-                    before = vaddq_s64(before, vdupq_laneq_s64::<1>(sums));
-                }
-            }
-            vgetq_lane_s64::<0>(before)
         }
     }
 }
@@ -777,9 +763,17 @@ mod tests {
                 while at < count {
                     let longest = rnd.random_range(1..500);
                     let piece = rnd.random_range(1..=longest).min(count - at);
-                    match rnd.random_range(0..4) {
+                    match rnd.random_range(0..5) {
                         0 => assert_eq!(packed.next(), Some(expected[at])),
                         1 => assert_eq!(packed.skip(piece), piece),
+                        2 => match packed.take_bytes(piece) {
+                            Some(bytes) => {
+                                let bytes: Vec<u32> = bytes.iter().map(|&b| b.into()).collect();
+                                assert_eq!(bytes, expected[at..at + piece]);
+                                assert_eq!(num_bits, 8);
+                            }
+                            None => assert_ne!(num_bits, 8),
+                        },
                         _ => {
                             // A guard value after the output catches writes past it.
                             let mut output = vec![0xdead_beef_u32; piece + 1];
@@ -798,40 +792,18 @@ mod tests {
     }
 
     #[test]
-    fn unpacks_packs_of_every_bit_width() {
-        let mut rnd = StdRng::seed_from_u64(0xb176);
-        for num_bits in 0..=64 {
-            let max = u64::MAX.checked_shr(64 - num_bits as u32).unwrap_or(0);
+    fn adds_up_packs_of_every_bit_width() {
+        let mut rnd = StdRng::seed_from_u64(0xb177);
+        for num_bits in 1..=64 {
+            let max = u64::MAX >> (64 - num_bits);
             for slack in 0..80 {
-                let expected: [u64; PACK_SIZE] = std::array::from_fn(|i| match i % 7 {
+                let deltas: [u64; PACK_SIZE] = std::array::from_fn(|i| match (i + slack) % 7 {
                     0 => max,
                     1 => 0,
                     _ => rnd.random_range(0..=max),
                 });
-                let mut data = pack(&expected, num_bits);
-                assert_eq!(data.len(), 4 * num_bits);
-                data.extend((0..slack).map(|_| rnd.random::<u8>()));
-
-                let mut wide = [u64::MAX; PACK_SIZE];
-                unpack64(&data, num_bits, &mut wide);
-                assert_eq!(wide, expected, "{num_bits} bits");
-                if num_bits <= 32 {
-                    let mut narrow = [u32::MAX; PACK_SIZE];
-                    unpack32(&data, num_bits, &mut narrow);
-                    assert_eq!(narrow.map(u64::from), expected, "{num_bits} bits");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn adds_up_packs_of_every_bit_width() {
-        let mut rnd = StdRng::seed_from_u64(0xb177);
-        for num_bits in 0..=64 {
-            let max = u64::MAX.checked_shr(64 - num_bits as u32).unwrap_or(0);
-            for slack in 0..80 {
-                let deltas: [u64; PACK_SIZE] = std::array::from_fn(|_| rnd.random_range(0..=max));
                 let mut data = pack(&deltas, num_bits);
+                assert_eq!(data.len(), 4 * num_bits);
                 data.extend((0..slack).map(|_| rnd.random::<u8>()));
                 // Sums wrap around.
                 let (min_delta, current) = (rnd.random::<i64>(), rnd.random::<i64>());
@@ -841,43 +813,26 @@ mod tests {
                     value = value.wrapping_add(min_delta).wrapping_add(delta as i64);
                     value
                 });
-                let mut output = [0i64; PACK_SIZE];
-                let last =
-                    unsafe { add_up64(&data, num_bits, min_delta, current, output.as_mut_ptr()) };
-                match last {
-                    Some(last) => {
-                        assert_eq!(output, expected, "{num_bits} bits");
-                        assert_eq!(last, value);
-                    }
-                    None => assert_eq!(output, [0; PACK_SIZE]),
+                let expected32 = expected.map(|value| value as i32);
+                let (min_delta32, current32) = (min_delta as i32, current as i32);
+                // The pages hold too few bytes after their last packs for vector loads.
+                macro_rules! check {
+                    ($add_up:expr, $min_delta:expr, $current:expr, $expected:expr, $($to:ty)*) => {$(
+                        let mut output = [0 as $to; PACK_SIZE];
+                        let to = output.as_mut_ptr();
+                        // SAFETY: `output` has room for a pack.
+                        let last = unsafe { $add_up(&data, num_bits, $min_delta, $current, to) };
+                        let converted = $expected.map(|value| value as $to);
+                        assert_eq!(output, converted, "{num_bits} bits as {}", stringify!($to));
+                        assert_eq!(last, $expected[PACK_SIZE - 1]);
+                    )*};
                 }
-                // A page has room for the loads after all but its last packs.
-                let has_vectors =
-                    cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) && has_vectors();
-                assert!(!has_vectors || num_bits > 57 || slack < 16 || last.is_some());
-
-                let mut output = [0i32; PACK_SIZE];
-                let last = unsafe {
-                    add_up32(
-                        &data,
-                        num_bits,
-                        min_delta as i32,
-                        current as i32,
-                        output.as_mut_ptr(),
-                    )
-                };
-                match last {
-                    Some(last) => {
-                        assert_eq!(
-                            output,
-                            expected.map(|value| value as i32),
-                            "{num_bits} bits"
-                        );
-                        assert_eq!(last, value as i32);
-                    }
-                    None => assert_eq!(output, [0; PACK_SIZE]),
+                check!(i64::add_up, min_delta, current, expected, i8 i16 i32 i64);
+                check!(add_up_words, min_delta, current, expected, i8 i16 i32 i64);
+                if num_bits <= 32 {
+                    check!(i32::add_up, min_delta32, current32, expected32, i8 i16 i32 i64);
+                    check!(add_up_words, min_delta32, current32, expected32, i8 i16 i32 i64);
                 }
-                assert!(!has_vectors || num_bits > 25 || slack < 16 || last.is_some());
             }
         }
     }
@@ -895,6 +850,11 @@ mod tests {
         assert_eq!(unsafe { packed.unpack(std::ptr::null_mut(), 0) }, 0);
 
         assert_eq!(PackedValues::try_new(&[], 7).unwrap().next(), None);
+
+        let mut packed = PackedValues::try_new(&[1, 2, 3], 8).unwrap();
+        assert_eq!(packed.take_bytes(2), Some(&[1, 2][..]));
+        assert_eq!(packed.take_bytes(2), Some(&[3][..]));
+        assert_eq!(packed.take_bytes(2), Some(&[][..]));
     }
 
     #[test]
