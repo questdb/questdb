@@ -48,6 +48,7 @@ import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.griffin.model.RuntimeIntervalModel;
+import io.questdb.std.Chars;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -706,12 +707,10 @@ public class IntervalBwdPartitionFrameCursorTest extends AbstractCairoTest {
             long timestamp = timestampType.getDriver().parseFloorLiteral("1980-01-01T00:00:00.000Z");
 
             GenericRecordMetadata metadata;
-            final int timestampIndex;
 
             final SqlExecutionContext executionContext = new SqlExecutionContextStub(engine);
 
             try (TableReader reader = engine.getReader(tableToken)) {
-                timestampIndex = reader.getMetadata().getTimestampIndex();
                 metadata = GenericRecordMetadata.copyOf(reader.getMetadata());
             }
             final TestTableReaderRecord record = new TestTableReaderRecord();
@@ -728,11 +727,9 @@ public class IntervalBwdPartitionFrameCursorTest extends AbstractCairoTest {
                                     partitionBy,
                                     intervals
                             ),
-                            timestampIndex,
-                            metadata,
+                            TestUtils.tableDescriptor(metadata),
                             ORDER_DESC,
                             null,
-                            0,
                             false
                     );
                     final PartitionFrameCursor cursor = factory.getCursor(executionContext, columnIndexes, ORDER_DESC)
@@ -918,15 +915,15 @@ public class IntervalBwdPartitionFrameCursorTest extends AbstractCairoTest {
 
             int keyCount = indexReader.getKeyCount();
             for (int i = 0; i < keyCount; i++) {
-                RowCursor ic = indexReader.getCursor(i, low, limit - 1);
-                CharSequence expected = symbolTable.valueOf((int) (i - low - 1));
-                while (ic.hasNext()) {
-                    long row = ic.next();
-                    record.setRecordIndex(row);
-                    TestUtils.assertEquals(expected, record.getSymA(columnIndex));
-                    rowCount++;
+                try (RowCursor ic = indexReader.getCursor(i, low, limit - 1)) {
+                    CharSequence expected = Chars.toString(symbolTable.valueOf(i - 1));
+                    while (ic.hasNext()) {
+                        long row = ic.next() + low;
+                        record.setRecordIndex(row);
+                        TestUtils.assertEquals(expected, record.getSymA(columnIndex));
+                        rowCount++;
+                    }
                 }
-                Misc.free(ic);
             }
         }
         if (allNative) {
@@ -1071,12 +1068,10 @@ public class IntervalBwdPartitionFrameCursorTest extends AbstractCairoTest {
             long timestamp = timestampType.getDriver().parseFloorLiteral("1980-01-01T00:00:00.000Z");
 
             GenericRecordMetadata metadata;
-            final int timestampIndex;
 
             final SqlExecutionContext executionContext = new SqlExecutionContextStub(engine);
 
             try (TableReader reader = engine.getReader(tableToken)) {
-                timestampIndex = reader.getMetadata().getTimestampIndex();
                 metadata = GenericRecordMetadata.copyOf(reader.getMetadata());
             }
             final TestTableReaderRecord record = new TestTableReaderRecord();
@@ -1093,11 +1088,9 @@ public class IntervalBwdPartitionFrameCursorTest extends AbstractCairoTest {
                                     PartitionBy.DAY,
                                     intervals
                             ),
-                            timestampIndex,
-                            metadata,
+                            TestUtils.tableDescriptor(metadata),
                             ORDER_DESC,
                             null,
-                            0,
                             false
                     );
                     final PartitionFrameCursor cursor = factory.getCursor(executionContext, columnIndexes, ORDER_DESC)

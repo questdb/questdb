@@ -30,6 +30,50 @@ import org.junit.Test;
 public class EqTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
+    public void testFinerSubQueryTextReadsAsLiteral() throws Exception {
+        // text a sub-query selects reads as the same text written as a literal: at the precision it spells, so an
+        // instant between two values of the operand equals neither and bounds a range between them
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (ts TIMESTAMP, tn TIMESTAMP_NS, v INT)");
+            execute("""
+                    INSERT INTO x VALUES
+                        ('2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000000Z', 1),
+                        ('2024-01-02T00:00:00.000001Z', '2024-01-02T00:00:00.000001000Z', 2),
+                        (NULL, NULL, 3)
+                    """);
+            final String[][] filters = {
+                    {"ts = (SELECT '2024-01-02T00:00:00.0000005Z'#)", "v\n"},
+                    {"ts != (SELECT '2024-01-02T00:00:00.0000005Z'#)", "v\n1\n2\n3\n"},
+                    {"ts = (SELECT '2024-01-02T00:00:00.000001000Z'#)", "v\n2\n"},
+                    {"ts < (SELECT '2024-01-02T00:00:00.0000005Z'#)", "v\n1\n"},
+                    {"ts > (SELECT '2024-01-02T00:00:00.0000005Z'#)", "v\n2\n"},
+                    {"ts BETWEEN (SELECT '2024-01-02T00:00:00.0000005Z'#) AND (SELECT '2024-01-03'#)", "v\n2\n"},
+                    {"tn = (SELECT '2024-01-02T00:00:00.000001Z'#)", "v\n2\n"},
+                    {"tn < (SELECT '2024-01-02T00:00:00.0000005Z'#)", "v\n1\n"},
+                    {"ts = (SELECT NULL::STRING#)", "v\n3\n"},
+                    // an epoch number in the operand's unit, and a PostgreSQL date with a zone name
+                    {"ts = (SELECT '1704153600000001'#)", "v\n2\n"},
+                    {"tn = (SELECT '1704153600000001000'#)", "v\n2\n"},
+                    {"ts < (SELECT '1704153600000001'#)", "v\n1\n"},
+                    {"ts = (SELECT '2024-01-02 UTC'#)", "v\n1\n"},
+                    {"tn > (SELECT '2024-01-02 Europe/Berlin'#)", "v\n1\n2\n"}
+            };
+            for (String cast : new String[]{"", "::VARCHAR"}) {
+                for (String[] filter : filters) {
+                    assertQuery("SELECT v FROM x WHERE " + filter[0].replace("#", cast)).noLeakCheck().returns(filter[1]);
+                }
+                for (String text : new String[]{"abc", "1704844800000000x", "2024-01-02 Mars/Olympus"}) {
+                    final String sql = "SELECT v FROM x WHERE ts = (SELECT '" + text + "'" + cast + ")";
+                    assertQuery(sql).noLeakCheck().fails(28, "the cursor selected invalid timestamp value: " + text);
+                }
+                // TIMESTAMP_NS holds no instant of 1677-01-01, which the text spells at microseconds
+                final String beyond = "SELECT v FROM x WHERE tn = (SELECT '1677-01-01'" + cast + ")";
+                assertQuery(beyond).noLeakCheck().fails(0, "[TIMESTAMP -> TIMESTAMP_NS]");
+            }
+        });
+    }
+
+    @Test
     public void testMultiRowCursorFails() throws Exception {
         // a scalar sub-query yielding more than one row is an error, reported at the sub-query position
         assertMemoryLeak(() -> {
@@ -592,16 +636,13 @@ public class EqTimestampCursorFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testPreventVarcharImplicitCastingToTimestampInSubQuery() throws Exception {
+        // A VARCHAR left operand compares as text with a text scalar sub-query; neither side casts to TIMESTAMP.
         assertMemoryLeak(() -> {
-            execute("create table x as (" +
-                    "select rnd_varchar() a, timestamp_sequence(0, 2500000) ts from long_sequence(2)" +
-                    ") timestamp(ts) partition by day");
-
-            // a VARCHAR left operand now re-routes to the numeric =(DC) overload, whose guard
-            // rejects a non-DOUBLE/FLOAT left operand, so the diagnostic reports the numeric
-            // candidate instead of the timestamp one (same tradeoff as the < / > overloads).
-            assertQuery("select * from x where a != (select '1970-01-01T00:00:00.000000Z'::varchar)")
-                    .fails(22, "left operand must be a DOUBLE or FLOAT, found: VARCHAR");
+            execute("create table x (a varchar, ts timestamp) timestamp(ts) partition by day");
+            execute("insert into x values ('0', '1970-01-01T00:00:00.000000Z'), ('zzz', '1970-01-01T00:00:01.000000Z')");
+            assertQuery("select a from x where a != (select '1970-01-01T00:00:00.000000Z'::varchar)")
+                    .noLeakCheck()
+                    .returns("a\n0\nzzz\n");
         });
     }
 

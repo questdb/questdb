@@ -34,8 +34,12 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameAddressCache;
+import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -44,13 +48,13 @@ import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.cairo.sql.async.AsyncQueryProgressState;
 import io.questdb.cairo.sql.async.QueryParallelFiberDispatcher;
 import io.questdb.cairo.sql.async.QueryParallelOwnerLoop;
-import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.griffin.engine.groupby.GroupByLongTopKJob;
 import io.questdb.griffin.engine.groupby.GroupByMergeShardJob;
+import io.questdb.griffin.engine.groupby.GroupByShardMerger;
 import io.questdb.griffin.engine.groupby.PostAggregationCircuitBreaker;
 import io.questdb.griffin.engine.groupby.vect.CountVectorAggregateFunction;
 import io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory;
@@ -59,7 +63,7 @@ import io.questdb.griffin.engine.groupby.vect.VectorAggregateFunction;
 import io.questdb.griffin.engine.orderby.LongTopKRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByAtom;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
-import io.questdb.griffin.engine.table.GroupByShardingContext;
+import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllIndexedJob;
 import io.questdb.griffin.engine.table.LatestByAllIndexedRecordCursorFactory;
 import io.questdb.mp.CountDownLatchSPI;
@@ -1280,7 +1284,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                             final long mergeCursor = mergeSubSeq.next();
                             if (mergeCursor > -1) {
                                 final GroupByMergeShardTask task = mergeQueue.get(mergeCursor);
-                                final GroupByShardingContext context = task.getShardingContext();
+                                final GroupByShardMerger context = task.getMerger();
                                 try {
                                     GroupByMergeShardJob.run(-1, task, mergeSubSeq, mergeCursor, context);
                                 } catch (Throwable th) {
@@ -1458,7 +1462,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                             final long cursor = subSeq.next();
                             if (cursor > -1) {
                                 final GroupByMergeShardTask task = queue.get(cursor);
-                                final GroupByShardingContext context = task.getShardingContext();
+                                final GroupByShardMerger context = task.getMerger();
                                 try {
                                     GroupByMergeShardJob.run(-1, task, subSeq, cursor, context);
                                 } catch (Throwable th) {
@@ -2355,10 +2359,28 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testVectorAggregateEntrySuccessCompletesOnceAndReleasesSlot() throws Exception {
         assertVectorEntryModes((engine, mode) -> {
-            try (RealEntryFixture fixture = new RealEntryFixture(engine, new AtomicBooleanCircuitBreaker(engine), null, null, null)) {
-                runVectorEntry(engine, mode, fixture, null, null);
-                Assert.assertFalse(fixture.error.hasError());
-                Assert.assertEquals(42, fixture.function.getLong(null));
+            try (SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 1)) {
+                engine.execute("CREATE TABLE IF NOT EXISTS vector_entry AS (SELECT nullif(x, 1) x FROM long_sequence(42))", context);
+                try (
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        RecordCursorFactory factory = compiler.compile("vector_entry", context).getRecordCursorFactory();
+                        PageFrameCursor frameCursor = factory.getPageFrameCursor(context, PartitionFrameCursorFactory.ORDER_ASC);
+                        PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                        RealEntryFixture fixture = new RealEntryFixture(engine, new AtomicBooleanCircuitBreaker(engine), null, null, null)
+                ) {
+                    addressCache.of(factory.getMetadata(), frameCursor);
+                    final PageFrame frame = frameCursor.next();
+                    Assert.assertNotNull(frame);
+                    addressCache.add(0, frame);
+                    Assert.assertNull(frameCursor.next());
+                    fixture.pool.of(addressCache);
+                    Assert.assertEquals(0, fixture.function.getLong(null));
+                    runVectorEntry(engine, mode, fixture, null, null);
+                    Assert.assertFalse(fixture.error.hasError());
+                    Assert.assertFalse(fixture.breaker.checkIfTripped());
+                    // count(*) includes the NULL row and consumes the navigated frame's row count.
+                    Assert.assertEquals(42, fixture.function.getLong(null));
+                }
             }
         });
     }
@@ -2371,6 +2393,149 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
     @Test
     public void testVectorGroupByOwnerCancelledMidDrainWaitsForCompletion() throws Exception {
         assertParallelOwnerCancelledMidDrain(DrainTaskType.VECTOR_AGGREGATE);
+    }
+
+    @Test
+    public void testStreamGroupByFiberOwnerMergesShardsWithoutConsumers() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+                @Override
+                public int getGroupByShardingThreshold() {
+                    return 1;
+                }
+
+                @Override
+                public long getQueryContinuationWakeIntervalMillis() {
+                    return TimeUnit.HOURS.toMillis(1);
+                }
+
+                @Override
+                public int getSqlPageFrameMaxRows() {
+                    return 128;
+                }
+
+                @Override
+                public int getSqlPageFrameMinRows() {
+                    return 1;
+                }
+            };
+            final WorkerPoolConfiguration poolConfiguration = new WorkerPoolConfiguration() {
+                @Override
+                public Metrics getMetrics() {
+                    return Metrics.DISABLED;
+                }
+
+                @Override
+                public String getPoolName() {
+                    return "stream-owner-merges";
+                }
+
+                @Override
+                public int getWorkerCount() {
+                    return 0;
+                }
+
+                @Override
+                public WorkerPoolMode getWorkerPoolMode() {
+                    return WorkerPoolMode.FIBER_HOST;
+                }
+            };
+            final TestWorkerPool queryPool = new TestWorkerPool(poolConfiguration);
+            try (CairoEngine engine = new CairoEngine(configuration);
+                 SqlCompiler compiler = engine.getSqlCompiler();
+                 SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine, 1);
+                 TestWorkerPool ownerPool = new TestWorkerPool("stream-owner-merges-owner", 1, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST)) {
+                TestUtils.setupWorkerPool(queryPool, engine);
+                queryPool.start(LOG);
+                final int rows = 512;
+                engine.execute(
+                        "CREATE TABLE tab AS (SELECT x::TIMESTAMP ts, ('k' || x) key, x v FROM long_sequence(" + rows + ")) TIMESTAMP(ts) PARTITION BY DAY",
+                        executionContext
+                );
+                final String sql = "SELECT timestamp_floor('1d', ts) d, key, MAX(v) m FROM tab";
+                try (RecordCursorFactory factory = compiler.compile(sql, executionContext).getRecordCursorFactory()) {
+                    TestUtils.assertFactoryInTree(factory, AsyncStreamGroupByRecordCursorFactory.class);
+                }
+
+                final FiberRuntime ownerRuntime = ownerPool.getFiberRuntime();
+                final AtomicReference<Throwable> ownerFailure = new AtomicReference<>();
+                final CountDownLatch ownerDone = new CountDownLatch(1);
+                final AtomicBoolean launched = new AtomicBoolean();
+                final AtomicInteger rowCount = new AtomicInteger();
+                final AtomicLong valueSum = new AtomicLong();
+                final FiberTask ownerTask = new FiberTask() {
+                    @Override
+                    protected void onDone() {
+                        ownerDone.countDown();
+                    }
+
+                    @Override
+                    protected void onError(Throwable th) {
+                        ownerFailure.compareAndSet(null, th);
+                        ownerDone.countDown();
+                    }
+
+                    @Override
+                    protected boolean runStep() {
+                        SuspensionScope.enterTimerShards(engine.getTimerShards());
+                        try (RecordCursorFactory factory = engine.select(sql, executionContext);
+                             RecordCursor cursor = factory.getCursor(executionContext)) {
+                            final Record record = cursor.getRecord();
+                            while (cursor.hasNext()) {
+                                rowCount.incrementAndGet();
+                                valueSum.addAndGet(record.getLong(2));
+                            }
+                        } catch (SqlException e) {
+                            throw new AssertionError(e);
+                        }
+                        return true;
+                    }
+                };
+                ownerPool.assign(_ -> {
+                    if (launched.compareAndSet(false, true)) {
+                        final LaunchResult result = ownerRuntime.launch(ownerTask);
+                        if (result != LaunchResult.LAUNCHED) {
+                            ownerFailure.compareAndSet(null, new AssertionError("owner Fiber launch failed [result=" + result + ']'));
+                            ownerDone.countDown();
+                        }
+                        return true;
+                    }
+                    return false;
+                });
+
+                final MessageBus messageBus = engine.getMessageBus();
+                final QueryParallelFiberDispatcher dispatcher = messageBus.getQueryParallelFiberDispatcher();
+                final long publishedBefore = messageBus.getGroupByMergeShardPubSeq().current();
+                boolean isOwnerPoolStarted = false;
+                try {
+                    ownerPool.start(LOG);
+                    isOwnerPoolStarted = true;
+                    // Nothing else consumes the merge queue, so an owner that parks on it never finishes.
+                    Assert.assertTrue("Fiber owner did not merge its shards", ownerDone.await(20, TimeUnit.SECONDS));
+                    Assert.assertNull(ownerFailure.get());
+                    Assert.assertEquals(rows, rowCount.get());
+                    Assert.assertEquals(rows * (rows + 1L) / 2, valueSum.get());
+                    Assert.assertTrue(messageBus.getGroupByMergeShardPubSeq().current() > publishedBefore);
+                    Assert.assertEquals(messageBus.getGroupByMergeShardPubSeq().current(), messageBus.getGroupByMergeShardSubSeq().current());
+                    Assert.assertEquals(0, dispatcher.getMergeShardCreatedTaskCount());
+                } finally {
+                    if (ownerDone.getCount() > 0) {
+                        executionContext.getCircuitBreaker().cancel();
+                        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                        while (ownerDone.getCount() > 0 && System.nanoTime() < deadline) {
+                            if (!drainPublishedTasks(DrainTaskType.MERGE_SHARD, messageBus, dispatcher, ownerFailure)) {
+                                Os.pause();
+                            }
+                        }
+                    }
+                    if (isOwnerPoolStarted) {
+                        ownerPool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+                    }
+                }
+            } finally {
+                queryPool.haltAndAssertCleanForTest(WorkerPool.DEFAULT_HALT_TIMEOUT_NANOS);
+            }
+        });
     }
 
     @Test
@@ -2518,7 +2683,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                         final boolean isTaskCleared = isLongTopK
                                 ? longTopKTask.getAtom() == null
                                   && longTopKTask.getShardIndex() == -1
-                                : mergeShardTask.getShardingContext() == null
+                                : mergeShardTask.getMerger() == null
                                   && mergeShardTask.getShardIndex() == -1;
 
                         if (!isTaskCleared) {
@@ -4003,7 +4168,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                                 long seq;
                                 while ((seq = mergeSubSeq.next()) > -1) {
                                     final GroupByMergeShardTask task = mergeQueue.get(seq);
-                                    final GroupByShardingContext shardingContext = task.getShardingContext();
+                                    final GroupByShardMerger shardingContext = task.getMerger();
                                     final AsyncQueryProgressState mergeProgress = shardingContext.getProgressState();
                                     GroupByMergeShardJob.run(-1, task, mergeSubSeq, seq, shardingContext);
                                     dispatcher.signalOwnerProgress(mergeProgress);
@@ -4041,7 +4206,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                             sharedBreaker = entry.getCircuitBreaker();
                         } else if (taskType == DrainTaskType.MERGE_SHARD) {
                             final GroupByMergeShardTask task = messageBus.getGroupByMergeShardQueue().get(victimCursor);
-                            victimProgress = task.getShardingContext().getProgressState();
+                            victimProgress = task.getMerger().getProgressState();
                             sharedBreaker = task.getCircuitBreaker();
                         } else {
                             final GroupByLongTopKTask task = messageBus.getGroupByLongTopKQueue().get(victimCursor);
@@ -4075,7 +4240,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                                 messageBus.getVectorAggregateQueue().get(seq).entry.run(-1, subSeq, seq);
                             } else if (taskType == DrainTaskType.MERGE_SHARD) {
                                 final GroupByMergeShardTask task = messageBus.getGroupByMergeShardQueue().get(seq);
-                                final GroupByShardingContext shardingContext = task.getShardingContext();
+                                final GroupByShardMerger shardingContext = task.getMerger();
                                 GroupByMergeShardJob.run(-1, task, subSeq, seq, shardingContext);
                             } else {
                                 final GroupByLongTopKTask task = messageBus.getGroupByLongTopKQueue().get(seq);
@@ -4520,7 +4685,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                 );
                 messageBus.setQueryParallelFiberDispatcher(dispatcher);
                 final AtomicBoolean isQueueRefilled = new AtomicBoolean();
-                final CountVectorAggregateFunction count = new CountVectorAggregateFunction(SqlCodeGenerator.GKK_VANILLA_INT) {
+                final CountVectorAggregateFunction count = new CountVectorAggregateFunction(VectorAggregateFunction.GKK_VANILLA_INT) {
                     @Override
                     public int getColumnIndex() {
                         if (!isQueueRefilled.get()) {
@@ -4916,7 +5081,7 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                     .run(-1, subSeq, cursor, dispatcher);
             case MERGE_SHARD -> {
                 final GroupByMergeShardTask task = messageBus.getGroupByMergeShardQueue().get(cursor);
-                GroupByMergeShardJob.run(-1, task, subSeq, cursor, task.getShardingContext(), dispatcher);
+                GroupByMergeShardJob.run(-1, task, subSeq, cursor, task.getMerger(), dispatcher);
             }
             case LONG_TOP_K -> {
                 final GroupByLongTopKTask task = messageBus.getGroupByLongTopKQueue().get(cursor);
@@ -5064,8 +5229,8 @@ public class QueryParallelFiberDispatcherTest extends AbstractTest {
                     if (frameFailure != null) {
                         throw frameFailure;
                     }
-                    // count(*) has no key/value column, so it only consumes frameRowCount.
-                    return null;
+                    // Success paths bind the pool to a live frame address cache, just like the owner.
+                    return super.navigateTo(frameIndex);
                 }
             };
             try {

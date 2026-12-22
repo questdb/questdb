@@ -39,22 +39,21 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TimeFrame;
 import io.questdb.cairo.sql.TimeFrameCursor;
-import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
-import io.questdb.jit.CompiledFilter;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
-public final class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
+public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
     private final RecordCursorFactory base;
     private final IntList columnCrossIndex;
     private final SelectedRecordCursor cursor;
@@ -68,13 +67,18 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         super(metadata);
         this.base = base;
         this.columnCrossIndex = columnCrossIndex;
-        this.cursor = new SelectedRecordCursor(columnCrossIndex, base.recordCursorSupportsRandomAccess());
-        // True when the cursor must wrap its base to expose only the projected columns.
-        // isCrossedIndex covers reorder; the size check covers drop-only-with-identity-mapping
-        // (kept columns are at base[0..size-1]). Without the size check, page frame consumers
-        // that iterate by base columnMapping size would walk past the projected metadata.
-        this.needsProjection = isCrossedIndex(columnCrossIndex)
-                || columnCrossIndex.size() != base.getMetadata().getColumnCount();
+        try {
+            this.cursor = new SelectedRecordCursor(columnCrossIndex, base.recordCursorSupportsRandomAccess());
+            // True when the cursor must wrap its base to expose only the projected columns.
+            // isCrossedIndex covers reorder; the size check covers drop-only-with-identity-mapping
+            // (kept columns are at base[0..size-1]). Without the size check, page frame consumers
+            // that iterate by base columnMapping size would walk past the projected metadata.
+            this.needsProjection = isCrossedIndex(columnCrossIndex)
+                    || columnCrossIndex.size() != base.getMetadata().getColumnCount();
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     public static boolean isCrossedIndex(IntList columnCrossIndex) {
@@ -84,11 +88,6 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
             }
         }
         return false;
-    }
-
-    @Override
-    public boolean canPeelForTopK() {
-        return true;
     }
 
     @Override
@@ -108,30 +107,13 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
     }
 
     @Override
-    public boolean isStableWithinExecution() {
-        return base.isStableWithinExecution();
-    }
-
-    // to be used in combination with compiled filter
-    @Nullable
-    public ObjList<Function> getBindVarFunctions() {
-        return base.getBindVarFunctions();
-    }
-
-    // to be used in combination with compiled filter
-    @Nullable
-    public MemoryCARW getBindVarMemory() {
-        return base.getBindVarMemory();
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
     }
 
     @Override
     public IntList getColumnCrossIndex() {
         return columnCrossIndex;
-    }
-
-    @Override
-    public CompiledFilter getCompiledFilter() {
-        return base.getCompiledFilter();
     }
 
     @Override
@@ -188,6 +170,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
     }
 
     @Override
+    public RecordCursorFactory getTailWindowBase() {
+        return base;
+    }
+
+    @Override
     public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) throws SqlException {
         if (!needsProjection) {
             return base.getSharedCursor(executionContext, sharedId);
@@ -217,9 +204,14 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         return timeFrameCursor.of(baseCursor);
     }
 
+    // The column the metadata marks as the timestamp must pass through the base's own timestamp: a timestamp(col)
+    // claim over another column of the base marks a column that may hold NULL in rows of any order.
     @Override
-    public void halfClose() {
-        base.halfClose();
+    public boolean hasTableScanTimestamp() {
+        final int timestampIndex = getMetadata().getTimestampIndex();
+        return timestampIndex > -1
+                && columnCrossIndex.getQuick(timestampIndex) == base.getMetadata().getTimestampIndex()
+                && base.hasTableScanTimestamp();
     }
 
     @Override
@@ -255,17 +247,23 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
     }
 
     @Override
-    public RecordCursorFactory rewrapOverTopK(RecordCursorFactory topK, RecordMetadata orderedMetadata) {
-        RecordCursorFactory rewrappedBase = base.rewrapOverTopK(topK, base.getMetadata());
-        // Shares columnCrossIndex with the orphaned wrapper. Per the
-        // RecordCursorFactory.rewrapOverTopK contract, the caller must not close the orphan;
-        // its state has transferred here. Same precedent as the AsOf and LatestBy peels.
-        return new SelectedRecordCursorFactory(orderedMetadata, columnCrossIndex, rewrappedBase);
+    public boolean supportsConcurrentTimeFrameCursor() {
+        return base.supportsConcurrentTimeFrameCursor();
     }
 
     @Override
     public boolean supportsPageFrameCursor() {
         return base.supportsPageFrameCursor();
+    }
+
+    @Override
+    public boolean supportsReversePageFrameCursor() {
+        return base.supportsReversePageFrameCursor();
+    }
+
+    @Override
+    public boolean supportsReversePageFrameScan() {
+        return base.supportsReversePageFrameScan();
     }
 
     @Override
@@ -287,14 +285,6 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
     public void toPlan(PlanSink sink) {
         sink.type("SelectedRecord");
         sink.child(base);
-    }
-
-    @Override
-    public int translateOrderByColumnToBase(int projectedIndex) {
-        if (projectedIndex < 0 || projectedIndex >= columnCrossIndex.size()) {
-            return -1;
-        }
-        return base.translateOrderByColumnToBase(columnCrossIndex.getQuick(projectedIndex));
     }
 
     @Override
@@ -494,6 +484,16 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public long getDedupKeyPage(int key, int cell) {
+            return baseFrame.getDedupKeyPage(key, cell);
+        }
+
+        @Override
+        public int getDedupKeyPageCount() {
+            return baseFrame.getDedupKeyPageCount();
+        }
+
+        @Override
         public long getDesignatedTimestampPageAddress() {
             return baseFrame.getDesignatedTimestampPageAddress();
         }
@@ -584,6 +584,21 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public long getResolvedRowCount() {
+            return baseFrame.getResolvedRowCount();
+        }
+
+        @Override
+        public long getRowCountHi() {
+            return baseFrame.getRowCountHi();
+        }
+
+        @Override
+        public long getRowCountLo() {
+            return baseFrame.getRowCountLo();
+        }
+
+        @Override
         public boolean isSkipSkeleton() {
             return baseFrame.isSkipSkeleton();
         }
@@ -618,6 +633,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+            baseCursor.calculateSize(circuitBreaker, counter);
+        }
+
+        @Override
         public void close() {
             baseCursor = Misc.free(baseCursor);
         }
@@ -648,6 +668,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public boolean hasInexactFrames() {
+            return baseCursor.hasInexactFrames();
+        }
+
+        @Override
         public boolean isExternal() {
             return baseCursor.isExternal();
         }
@@ -664,6 +689,21 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public void rampUpFrameSizes(int firstFrameRowCount) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount);
+        }
+
+        @Override
+        public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount, isParquetPrefixCapped);
+        }
+
+        @Override
+        public void releaseConsumedFrames() {
+            baseCursor.releaseConsumedFrames();
+        }
+
+        @Override
         public void releaseOpenPartitions() {
             baseCursor.releaseOpenPartitions();
         }
@@ -676,6 +716,16 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         @Override
         public long size() {
             return baseCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return baseCursor.sizeEstimate();
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return baseCursor.sizeUpperBound();
         }
 
         @Override

@@ -63,6 +63,11 @@ class SelectedRecordCursor implements RecordCursor {
     }
 
     @Override
+    public void expectLastRows(long rowCount) {
+        baseCursor.expectLastRows(rowCount);
+    }
+
+    @Override
     public void expectLimitedIteration() {
         baseCursor.expectLimitedIteration();
     }
@@ -91,6 +96,11 @@ class SelectedRecordCursor implements RecordCursor {
     }
 
     @Override
+    public boolean isKnownEmpty() {
+        return baseCursor.isKnownEmpty();
+    }
+
+    @Override
     public void longTopK(DirectLongLongSortedList list, int columnIndex) {
         baseCursor.longTopK(list, columnCrossIndex.getQuick(columnIndex));
     }
@@ -108,6 +118,11 @@ class SelectedRecordCursor implements RecordCursor {
     @Override
     public void recordAt(Record record, long atRowId) {
         baseCursor.recordAt(((SelectedRecord) record).getBaseRecord(), atRowId);
+    }
+
+    @Override
+    public long remainingMasterRowCount() {
+        return baseCursor.remainingMasterRowCount();
     }
 
     @Override
@@ -138,8 +153,23 @@ class SelectedRecordCursor implements RecordCursor {
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return baseCursor.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return baseCursor.sizeEstimate();
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return baseCursor.sizeUpperBound();
     }
 
     @Override

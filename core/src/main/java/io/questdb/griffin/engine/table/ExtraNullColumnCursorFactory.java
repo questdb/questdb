@@ -25,7 +25,7 @@
 package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.AbstractRecordCursorFactory;
-import io.questdb.cairo.EmptySymbolMapReader;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -41,33 +41,63 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TimeFrame;
 import io.questdb.cairo.sql.TimeFrameCursor;
-import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
-import io.questdb.jit.CompiledFilter;
+import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
-import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFactory {
     private final RecordCursorFactory base;
     private final int columnSplit;
     private final ExtraNullColumnRecordCursor cursor;
+    // Per spliced column, the type tag of its empty value (ColumnType.UNDEFINED for NULL), parallel to emptyValues.
+    // Null exactly when emptyValues is null.
+    @Nullable
+    private final IntList emptyValueTypes;
+    // Per spliced column, the raw bits of the empty value that getBool(), getDouble() or getLong() reports; null means
+    // every spliced column is NULL. Both lists are immutable after construction, so every record, cursor and worker
+    // shares them read-only.
+    @Nullable
+    private final LongList emptyValues;
     private ExtraNullColumnPageFrameCursor pageFrameCursor;
     private ExtraNullColumnTablePageFrameCursor tablePageFrameCursor;
     private ExtraNullColumnTimeFrameCursor timeFrameCursor;
 
     public ExtraNullColumnCursorFactory(RecordMetadata metadata, int columnSplit, RecordCursorFactory base) {
+        this(metadata, columnSplit, base, null, null);
+    }
+
+    public ExtraNullColumnCursorFactory(
+            RecordMetadata metadata,
+            int columnSplit,
+            RecordCursorFactory base,
+            @Nullable LongList emptyValues,
+            @Nullable IntList emptyValueTypes
+    ) {
         super(metadata);
+        assert (emptyValues == null) == (emptyValueTypes == null);
+        assert emptyValues == null || (emptyValues.size() == metadata.getColumnCount() - columnSplit
+                && emptyValueTypes.size() == emptyValues.size());
+        assert emptyValueTypes == null || hasEmptyValueTypesOfMetadata(metadata, columnSplit, emptyValueTypes);
         this.base = base;
         this.columnSplit = columnSplit;
-        this.cursor = new ExtraNullColumnRecordCursor(columnSplit, base.recordCursorSupportsRandomAccess());
+        this.emptyValues = emptyValues;
+        this.emptyValueTypes = emptyValueTypes;
+        try {
+            this.cursor = new ExtraNullColumnRecordCursor(columnSplit, base.recordCursorSupportsRandomAccess(), emptyValues, emptyValueTypes);
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override
@@ -78,21 +108,6 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
     @Override
     public RecordCursorFactory getBaseFactory() {
         return base;
-    }
-
-    @Nullable
-    public ObjList<Function> getBindVarFunctions() {
-        return base.getBindVarFunctions();
-    }
-
-    @Nullable
-    public MemoryCARW getBindVarMemory() {
-        return base.getBindVarMemory();
-    }
-
-    @Override
-    public CompiledFilter getCompiledFilter() {
-        return base.getCompiledFilter();
     }
 
     @Override
@@ -114,6 +129,8 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
 
     @Override
     public PageFrameCursor getPageFrameCursor(SqlExecutionContext executionContext, int order) throws SqlException {
+        // Page frames can only report NULL for the spliced columns, see supportsPageFrameCursor().
+        assert emptyValues == null;
         final PageFrameCursor baseCursor = base.getPageFrameCursor(executionContext, order);
         try {
             // Claim only what the base provides: a table base keeps the TablePageFrameCursor
@@ -146,14 +163,10 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
     public TimeFrameCursor getTimeFrameCursor(SqlExecutionContext executionContext) throws SqlException {
         TimeFrameCursor baseCursor = base.getTimeFrameCursor(executionContext);
         if (timeFrameCursor == null) {
-            timeFrameCursor = new ExtraNullColumnTimeFrameCursor(columnSplit, base.recordCursorSupportsRandomAccess(), getMetadata().getTimestampIndex());
+            timeFrameCursor = new ExtraNullColumnTimeFrameCursor(columnSplit, base.recordCursorSupportsRandomAccess(), getMetadata().getTimestampIndex(),
+                    emptyValues, emptyValueTypes);
         }
         return timeFrameCursor.of(baseCursor);
-    }
-
-    @Override
-    public void halfClose() {
-        base.halfClose();
     }
 
     @Override
@@ -166,18 +179,20 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         return true;
     }
 
+    /**
+     * The base's cursor: a parallel join reads the time frames from this factory's page frames, which already carry
+     * the null columns, at the timestamp index of the layout it reads them in. Empty values exist only in the records,
+     * so a factory that reports them serves no concurrent time frames, see {@link #supportsConcurrentTimeFrameCursor}.
+     */
     @Override
     public ConcurrentTimeFrameCursor newTimeFrameCursor() {
-        ConcurrentTimeFrameCursor baseCursor = base.newTimeFrameCursor();
-        if (baseCursor == null) {
-            return null;
-        }
-        return new ExtraNullColumnConcurrentTimeFrameCursor(baseCursor, columnSplit, getMetadata().getTimestampIndex());
+        assert emptyValues == null;
+        return base.newTimeFrameCursor();
     }
 
     @Override
     public boolean recordCursorSupportsLongTopK(int columnIndex) {
-        return base.recordCursorSupportsLongTopK(columnIndex);
+        return columnIndex < columnSplit && base.recordCursorSupportsLongTopK(columnIndex);
     }
 
     @Override
@@ -186,8 +201,20 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
     }
 
     @Override
+    public boolean supportsConcurrentTimeFrameCursor() {
+        return emptyValues == null && base.supportsConcurrentTimeFrameCursor();
+    }
+
+    @Override
     public boolean supportsPageFrameCursor() {
-        return base.supportsPageFrameCursor();
+        // Page frames carry no memory for the spliced columns, so they can only report NULL. The empty values exist
+        // only in the records.
+        return emptyValues == null && base.supportsPageFrameCursor();
+    }
+
+    @Override
+    public boolean supportsReversePageFrameScan() {
+        return emptyValues == null && base.supportsReversePageFrameScan();
     }
 
     @Override
@@ -202,7 +229,7 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
 
     @Override
     public void toPlan(PlanSink sink) {
-        sink.type("ExtraNullColumnRecord");
+        sink.type(emptyValues != null ? "ExtraEmptyValueColumnRecord" : "ExtraNullColumnRecord");
         sink.child(base);
     }
 
@@ -221,113 +248,14 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         base.close();
     }
 
-    static final class ExtraNullColumnConcurrentTimeFrameCursor implements ConcurrentTimeFrameCursor {
-        private final int columnSplit;
-        private final ConcurrentTimeFrameCursor delegate;
-        private final ExtraNullColumnRecord extraNullColumnRecord;
-        private final int selectedTimestampIndex;
-
-        ExtraNullColumnConcurrentTimeFrameCursor(
-                ConcurrentTimeFrameCursor delegate,
-                int columnSplit,
-                int selectedTimestampIndex
-        ) {
-            this.delegate = delegate;
-            this.columnSplit = columnSplit;
-            this.selectedTimestampIndex = selectedTimestampIndex;
-            this.extraNullColumnRecord = new ExtraNullColumnRecord(columnSplit);
+    private static boolean hasEmptyValueTypesOfMetadata(RecordMetadata metadata, int columnSplit, IntList emptyValueTypes) {
+        for (int k = 0, n = emptyValueTypes.size(); k < n; k++) {
+            final int typeTag = emptyValueTypes.getQuick(k);
+            if (typeTag != ColumnType.UNDEFINED && typeTag != ColumnType.tagOf(metadata.getColumnType(columnSplit + k))) {
+                return false;
+            }
         }
-
-        @Override
-        public void close() {
-            delegate.close();
-        }
-
-        @Override
-        public Record getRecord() {
-            return extraNullColumnRecord;
-        }
-
-        @Override
-        public StaticSymbolTable getSymbolTable(int columnIndex) {
-            return columnIndex < columnSplit ? delegate.getSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
-        }
-
-        @Override
-        public TimeFrame getTimeFrame() {
-            return delegate.getTimeFrame();
-        }
-
-        @Override
-        public int getTimestampIndex() {
-            return selectedTimestampIndex;
-        }
-
-        @Override
-        public void jumpTo(int frameIndex) {
-            delegate.jumpTo(frameIndex);
-        }
-
-        @Override
-        public SymbolTable newSymbolTable(int columnIndex) {
-            return columnIndex < columnSplit ? delegate.newSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
-        }
-
-        @Override
-        public boolean next() {
-            return delegate.next();
-        }
-
-        @Override
-        public ConcurrentTimeFrameCursor of(
-                ConcurrentTimeFrameState sharedState,
-                TablePageFrameCursor frameCursor,
-                int timestampIndex
-        ) {
-            delegate.of(sharedState, frameCursor, selectedTimestampIndex);
-            extraNullColumnRecord.of(delegate.getRecord());
-            return this;
-        }
-
-        @Override
-        public long open() {
-            return delegate.open();
-        }
-
-        @Override
-        public boolean prev() {
-            return delegate.prev();
-        }
-
-        @Override
-        public void recordAt(Record record, long rowId) {
-            delegate.recordAt(((ExtraNullColumnRecord) record).getBaseRecord(), rowId);
-        }
-
-        @Override
-        public void recordAt(Record record, int frameIndex, long rowIndex) {
-            delegate.recordAt(((ExtraNullColumnRecord) record).getBaseRecord(), frameIndex, rowIndex);
-        }
-
-        @Override
-        public void recordAtRowIndex(Record record, long rowIndex) {
-            delegate.recordAtRowIndex(((ExtraNullColumnRecord) record).getBaseRecord(), rowIndex);
-        }
-
-        @Override
-        public void seekEstimate(long timestamp) {
-            delegate.seekEstimate(timestamp);
-        }
-
-        @Override
-        public void setParquetDecodeHint(ParquetDecodeHint hint) {
-            delegate.setParquetDecodeHint(hint);
-        }
-
-        @Override
-        public void toTop() {
-            delegate.toTop();
-        }
+        return true;
     }
 
     private static class ExtraNullColumnPageFrame implements PageFrame {
@@ -392,6 +320,16 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         public long getCoveredRowLo() {
             // Per-frame base row range -- pass through to base.
             return baseFrame.getCoveredRowLo();
+        }
+
+        @Override
+        public long getDedupKeyPage(int key, int cell) {
+            return baseFrame.getDedupKeyPage(key, cell);
+        }
+
+        @Override
+        public int getDedupKeyPageCount() {
+            return baseFrame.getDedupKeyPageCount();
         }
 
         @Override
@@ -485,6 +423,21 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         }
 
         @Override
+        public long getResolvedRowCount() {
+            return baseFrame.getResolvedRowCount();
+        }
+
+        @Override
+        public long getRowCountHi() {
+            return baseFrame.getRowCountHi();
+        }
+
+        @Override
+        public long getRowCountLo() {
+            return baseFrame.getRowCountLo();
+        }
+
+        @Override
         public boolean isSkipSkeleton() {
             return baseFrame.isSkipSkeleton();
         }
@@ -521,6 +474,11 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         }
 
         @Override
+        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+            baseCursor.calculateSize(circuitBreaker, counter);
+        }
+
+        @Override
         public void close() {
             baseCursor = Misc.free(baseCursor);
         }
@@ -537,7 +495,7 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public StaticSymbolTable getSymbolTable(int columnIndex) {
-            return columnIndex < columnSplit ? baseCursor.getSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
+            return columnIndex < columnSplit ? baseCursor.getSymbolTable(columnIndex) : ExtraNullColumnRecordCursor.NULL_SYMBOL_TABLE;
         }
 
         @Override
@@ -551,19 +509,39 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         }
 
         @Override
+        public boolean hasInexactFrames() {
+            return baseCursor.hasInexactFrames();
+        }
+
+        @Override
         public boolean isExternal() {
             return baseCursor.isExternal();
         }
 
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
-            return columnIndex < columnSplit ? baseCursor.newSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
+            return columnIndex < columnSplit ? baseCursor.newSymbolTable(columnIndex) : ExtraNullColumnRecordCursor.NULL_SYMBOL_TABLE;
         }
 
         @Override
         public @Nullable PageFrame next(long skipTarget) {
             PageFrame baseFrame = baseCursor.next(skipTarget);
             return baseFrame != null ? pageFrame.of(baseFrame) : null;
+        }
+
+        @Override
+        public void rampUpFrameSizes(int firstFrameRowCount) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount);
+        }
+
+        @Override
+        public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount, isParquetPrefixCapped);
+        }
+
+        @Override
+        public void releaseConsumedFrames() {
+            baseCursor.releaseConsumedFrames();
         }
 
         @Override
@@ -579,6 +557,16 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         @Override
         public long size() {
             return baseCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return baseCursor.sizeEstimate();
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return baseCursor.sizeUpperBound();
         }
 
         @Override
@@ -667,11 +655,17 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         private final int selectedTimestampIndex;
         private TimeFrameCursor baseCursor;
 
-        public ExtraNullColumnTimeFrameCursor(int columnSplit, boolean supportsRandomAccess, int selectedTimestampIndex) {
+        public ExtraNullColumnTimeFrameCursor(
+                int columnSplit,
+                boolean supportsRandomAccess,
+                int selectedTimestampIndex,
+                @Nullable LongList emptyValues,
+                @Nullable IntList emptyValueTypes
+        ) {
             this.selectedTimestampIndex = selectedTimestampIndex;
-            this.recordA = new ExtraNullColumnRecord(columnSplit);
+            this.recordA = ExtraNullColumnRecordCursor.newRecord(columnSplit, emptyValues, emptyValueTypes);
             if (supportsRandomAccess) {
-                this.recordB = new ExtraNullColumnRecord(columnSplit);
+                this.recordB = ExtraNullColumnRecordCursor.newRecord(columnSplit, emptyValues, emptyValueTypes);
             } else {
                 this.recordB = null;
             }
@@ -710,7 +704,7 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public StaticSymbolTable getSymbolTable(int columnIndex) {
-            return columnIndex < columnSplit ? baseCursor.getSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
+            return columnIndex < columnSplit ? baseCursor.getSymbolTable(columnIndex) : ExtraNullColumnRecordCursor.NULL_SYMBOL_TABLE;
         }
 
         @Override
@@ -730,7 +724,7 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
 
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
-            return columnIndex < columnSplit ? baseCursor.newSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
+            return columnIndex < columnSplit ? baseCursor.newSymbolTable(columnIndex) : ExtraNullColumnRecordCursor.NULL_SYMBOL_TABLE;
         }
 
         @Override

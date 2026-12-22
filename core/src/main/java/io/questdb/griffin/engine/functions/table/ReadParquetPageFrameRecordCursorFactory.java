@@ -35,7 +35,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
 import io.questdb.griffin.engine.table.PageFrameRowCursorFactory;
-import io.questdb.griffin.engine.table.PushdownFilterExtractor;
+import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
@@ -52,7 +52,7 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
     private PageFrameRecordCursorImpl cursor;
     private ReadParquetPageFrameCursor pageFrameCursor;
     private Path path;
-    private @Nullable ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions;
+    private @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
 
     public ReadParquetPageFrameRecordCursorFactory(
             @Transient Path path,
@@ -87,6 +87,17 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
         }
     }
 
+    /**
+     * The designated timestamp of the file. The rows inside each row group follow its order because the file declares
+     * it, by QuestDB's designated-timestamp flag or by the ascending first {@code sorting_columns} entry of every row
+     * group, and nothing reads the rows to check it. Only the order between the row groups is checked, from their
+     * statistics, and {@link ReadParquetFunctionFactory} keeps the timestamp only when it holds.
+     */
+    @Override
+    public int getOrderedColumnIndex() {
+        return getMetadata().getTimestampIndex();
+    }
+
     @Override
     public PageFrameCursor getPageFrameCursor(SqlExecutionContext executionContext, int order) throws SqlException {
         assert order != ORDER_DESC;
@@ -96,6 +107,13 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
         }
         pageFrameCursor.of(path.$(), executionContext);
         return pageFrameCursor;
+    }
+
+    // An already-open ReadParquetPageFrameCursor keeps its mmap/fd across toTop() without
+    // reopening the external file, so rewinding it always replays the same snapshot.
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return true;
     }
 
     @Override
@@ -116,7 +134,8 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
     }
 
     @Override
-    public void setPushdownFilterCondition(ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions) {
+    public void setPushdownFilterCondition(ObjList<PushdownFilterCondition> pushdownFilterConditions) {
+        assert pageFrameCursor == null && this.pushdownFilterConditions == null;
         this.pushdownFilterConditions = pushdownFilterConditions;
     }
 
@@ -139,7 +158,7 @@ public class ReadParquetPageFrameRecordCursorFactory extends ProjectableRecordCu
         this.pageFrameCursor = null;
         final Path path = this.path;
         this.path = null;
-        final ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions = this.pushdownFilterConditions;
+        final ObjList<PushdownFilterCondition> pushdownFilterConditions = this.pushdownFilterConditions;
         this.pushdownFilterConditions = null;
         Throwable failure = Misc.freeBestEffort(null, cursor);
         failure = Misc.freeBestEffort(failure, pageFrameCursor);

@@ -26,6 +26,8 @@ package io.questdb.cairo.sql.async;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberCancellationSignal;
@@ -40,7 +42,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
-abstract class AbstractPageFrameSequence {
+public abstract class AbstractPageFrameSequence {
     private static final int CANCEL_REASON_REDUCER_ERROR = -2;
     private static final int CANCEL_REASON_UNSET = -1;
     private final AtomicInteger cancelReason = new AtomicInteger(CANCEL_REASON_UNSET);
@@ -49,6 +51,9 @@ abstract class AbstractPageFrameSequence {
     private final FiberEventWaitQueue progressWaitQueue =
             new FiberEventWaitQueue(FiberWaitCoordinator.REASON_PROGRESS);
     private FiberDispatchContext dispatchContext;
+    private SqlExecutionResources registeredResources;
+
+    public abstract void await();
 
     public CairoException buildInterruptionException() {
         final int reason = getCancelReason();
@@ -63,6 +68,12 @@ abstract class AbstractPageFrameSequence {
 
     public void cancel(int reason) {
         cancelIfChanged(reason);
+    }
+
+    public final void clearRegisteredResources(SqlExecutionResources expected) {
+        if (registeredResources == expected) {
+            registeredResources = null;
+        }
     }
 
     public int getCancelReason() {
@@ -91,6 +102,9 @@ abstract class AbstractPageFrameSequence {
     }
 
     public abstract boolean isUninterruptible();
+
+    public void onExecutionResourcesDrain() {
+    }
 
     private static boolean isCancelReasonTransitionAllowed(int current, int next) {
         return current == CANCEL_REASON_UNSET
@@ -219,7 +233,11 @@ abstract class AbstractPageFrameSequence {
                 : interruptionReason);
     }
 
-    void enterReducerCancellationScope() {
+    // The circuit breaker belongs to the owner's thread, so only the owner records it as the scope's cancellation
+    // source, and not for an uninterruptible sequence, as the owner's progress wait does. A drain records it too,
+    // although its progress wait does not check it: a read that parks in a drained task then ends early once the
+    // breaker trips, when the query has failed anyway.
+    void enterReducerCancellationScope(boolean isOwner) {
         final CancellationBinding cancellationBinding = SuspensionScope.getCancellationBindingScratch();
         getCircuitBreaker().copyCancelledFlagTo(cancellationBinding);
         final AtomicBoolean cancelledFlag = cancellationBinding.getFlag();
@@ -237,6 +255,7 @@ abstract class AbstractPageFrameSequence {
                 supplementalCancellationSignal,
                 supplementalCancellationSignalGeneration
         );
+        SuspensionScope.enterCancellationSource(isOwner && !isUninterruptible() ? getCircuitBreaker() : null);
     }
 
     FiberEventWaitQueue getProgressWaitQueue() {
@@ -264,10 +283,34 @@ abstract class AbstractPageFrameSequence {
                 || !(th instanceof CairoException e && e.isInterruption());
     }
 
+    protected final void registerExecutionResources(SqlExecutionContext executionContext) {
+        final SqlExecutionResources resources = executionContext.getExecutionResources();
+        if (resources != null) {
+            if (registeredResources == resources) {
+                return;
+            }
+            assert registeredResources == null;
+            if (registeredResources != null) {
+                registeredResources.unregisterPageFrameSequence(this);
+                registeredResources = null;
+            }
+            resources.registerPageFrameSequence(this);
+            registeredResources = resources;
+        }
+    }
+
     protected final void resetCancellation() {
         dispatchContext = Fiber.captureParallelDispatchContext();
         cancellationSignal.reopen();
         cancelReason.set(CANCEL_REASON_UNSET);
+    }
+
+    protected final void unregisterExecutionResources() {
+        final SqlExecutionResources resources = registeredResources;
+        if (resources != null) {
+            registeredResources = null;
+            resources.unregisterPageFrameSequence(this);
+        }
     }
 
     void signalProgress() {

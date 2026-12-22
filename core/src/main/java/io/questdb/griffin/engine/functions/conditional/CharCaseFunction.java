@@ -28,7 +28,13 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.engine.functions.CharFunction;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.Utf8Sequence;
 
+/**
+ * A CASE only picks a branch and returns its value. Every getter, including those that read the
+ * value in another type, asks the picked branch, so a conversion runs in the branch and this
+ * function holds no state of its own. It is thread-safe when its arguments are.
+ */
 @SuppressWarnings("resource")
 class CharCaseFunction extends CharFunction implements CaseFunction {
     private final ObjList<Function> args;
@@ -47,5 +53,35 @@ class CharCaseFunction extends CharFunction implements CaseFunction {
     @Override
     public char getChar(Record rec) {
         return picker.pick(rec).getChar(rec);
+    }
+
+    @Override
+    public CharSequence getStrA(Record rec) {
+        return picker.pick(rec).getStrA(rec);
+    }
+
+    @Override
+    public CharSequence getStrB(Record rec) {
+        return picker.pick(rec).getStrB(rec);
+    }
+
+    @Override
+    public Utf8Sequence getVarcharA(Record rec) {
+        return picker.pick(rec).getVarcharA(rec);
+    }
+
+    @Override
+    public Utf8Sequence getVarcharB(Record rec) {
+        return picker.pick(rec).getVarcharB(rec);
+    }
+
+    @Override
+    public int getVarcharSize(Record rec) {
+        return picker.pick(rec).getVarcharSize(rec);
+    }
+
+    @Override
+    public boolean isThreadSafe() {
+        return CaseFunction.super.isThreadSafe();
     }
 }

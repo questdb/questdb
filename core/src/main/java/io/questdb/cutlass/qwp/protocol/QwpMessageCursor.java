@@ -32,6 +32,7 @@ import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cutlass.qwp.protocol.QwpConstants.DEFAULT_MAX_ROWS_PER_TABLE;
 import static io.questdb.cutlass.qwp.protocol.QwpConstants.HEADER_SIZE;
+import static io.questdb.cutlass.qwp.protocol.QwpConstants.MAX_COLUMN_NAME_LENGTH;
 import static io.questdb.cutlass.qwp.protocol.QwpConstants.MAX_SYMBOL_DICTIONARY_SIZE;
 
 /**
@@ -67,6 +68,8 @@ public class QwpMessageCursor implements Mutable {
     private long currentTableAddress;
     private int currentTableIndex;
     private boolean deltaSymbolDictEnabled;
+    // Where the first table block starts, past the delta symbol dictionary.
+    private long firstTableAddress;
     private boolean gorillaEnabled;
     // Message state
     private long payloadAddress;
@@ -79,7 +82,16 @@ public class QwpMessageCursor implements Mutable {
     }
 
     public QwpMessageCursor(int maxRowsPerTable) {
-        this.tableBlockCursor = new QwpTableBlockCursor(maxRowsPerTable);
+        this(maxRowsPerTable, MAX_COLUMN_NAME_LENGTH);
+    }
+
+    /**
+     * @param maxRowsPerTable maximum row count accepted in a table block
+     * @param maxNameLength   maximum table and column name length in bytes,
+     *                        normally the server's {@code cairo.max.file.name.length}
+     */
+    public QwpMessageCursor(int maxRowsPerTable, int maxNameLength) {
+        this.tableBlockCursor = new QwpTableBlockCursor(maxRowsPerTable, maxNameLength);
     }
 
     @Override
@@ -91,6 +103,7 @@ public class QwpMessageCursor implements Mutable {
         tableCount = 0;
         currentTableIndex = -1;
         currentTableAddress = 0;
+        firstTableAddress = 0;
         gorillaEnabled = false;
         deltaSymbolDictEnabled = false;
         connectionSymbolDict = null;
@@ -202,12 +215,30 @@ public class QwpMessageCursor implements Mutable {
             currentTableAddress = parseDeltaSymbolDict(currentTableAddress);
         }
 
+        this.firstTableAddress = currentTableAddress;
         this.currentTableIndex = -1;
     }
 
     public void releaseCachedResources() {
         clear();
         tableBlockCursor.releaseCachedResources();
+    }
+
+    /**
+     * Goes back to the message's first table block: the next {@link #nextTable()} parses
+     * it again. The delta symbol dictionary is not parsed again; it stays applied to the
+     * connection's dictionary.
+     */
+    public void resetTableIteration() {
+        currentTableIndex = -1;
+        currentTableAddress = firstTableAddress;
+    }
+
+    /**
+     * Sets where table blocks keep each table's schema parse; null parses every block.
+     */
+    public void setSchemaCache(QwpSchemaCache schemaCache) {
+        tableBlockCursor.setSchemaCache(schemaCache);
     }
 
     /**

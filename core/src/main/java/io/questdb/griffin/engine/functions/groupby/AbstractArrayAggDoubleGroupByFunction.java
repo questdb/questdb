@@ -160,8 +160,8 @@ public abstract class AbstractArrayAggDoubleGroupByFunction extends ArrayFunctio
 
     @Override
     public void close() {
-        Misc.free(arg);
         Misc.free(scratch);
+        Misc.free(arg);
     }
 
     @Override
@@ -176,6 +176,12 @@ public abstract class AbstractArrayAggDoubleGroupByFunction extends ArrayFunctio
         AbstractArrayAggDoubleGroupByFunction owner = (primary != null) ? primary : this;
         owner.cachedSrcPtr = 0;
         UnaryFunction.super.cursorClosed();
+    }
+
+    @Override
+    public void cursorClosedShared() {
+        assert primary != null;
+        primary.cachedSrcPtr = 0;
     }
 
     @Override

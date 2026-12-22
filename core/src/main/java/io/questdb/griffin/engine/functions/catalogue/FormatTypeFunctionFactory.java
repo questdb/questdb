@@ -25,21 +25,39 @@
 package io.questdb.griffin.engine.functions.catalogue;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class FormatTypeFunctionFactory implements FunctionFactory {
+    @Override
+    public Constness getConstness() {
+        return Constness.CONSTANT;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
+
     @Override
     public String getSignature() {
         return "format_type(II)";
     }
 
     @Override
+    public boolean isArgumentIgnoring() {
+        return true;
+    }
+
+    @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+        Misc.freeObjList(args);
         return StrConstant.NULL;
     }
 }

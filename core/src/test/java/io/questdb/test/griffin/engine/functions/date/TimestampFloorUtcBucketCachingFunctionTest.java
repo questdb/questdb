@@ -56,8 +56,6 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.Modifier;
 
 /**
  * timestamp_floor_utc() with a constant named time zone caches the bucket of the last floored
@@ -100,11 +98,9 @@ public class TimestampFloorUtcBucketCachingFunctionTest extends AbstractCairoTes
     private static final String[] STRIDES = {
             "250T", "1s", "5s", "1m", "15m", "17m", "1h", "7h", "1d", "3d",
             // not cached on a micro column: a bucket too narrow to hold several timestamps,
-            // calendar units and nanosecond strides. The micro driver floors the latter in a
-            // nanosecond domain, where a non-zero offset moves the buckets of a whole-micro
-            // stride (7000n and 11_000n are 7 and 11 micros wide) off the grid that the cache's
-            // fixed-width arithmetic assumes. A nano column caches all of them except the
-            // calendar units and 5n, which is too narrow there as well.
+            // calendar units and nanosecond strides, which the micro driver floors in a
+            // nanosecond domain. A nano column caches all of them except the calendar units
+            // and 5n, which is too narrow there as well.
             "1U", "1w", "1M", "1y", "5n", "500n", "7000n", "11_000n",
     };
 
@@ -352,7 +348,7 @@ public class TimestampFloorUtcBucketCachingFunctionTest extends AbstractCairoTes
     private static LongList newBoundaryRuns(
             TimestampDriver driver,
             LongList centers,
-            TimestampDriver.TimestampFloorWithOffsetMethod floor,
+            TimestampDriver.TimestampFloorWithOriginMethod floor,
             int stride,
             char unit,
             long effectiveOffset,
@@ -466,32 +462,15 @@ public class TimestampFloorUtcBucketCachingFunctionTest extends AbstractCairoTes
         return shuffled;
     }
 
-    // The values of the function's primitive instance fields and the identities of the objects
-    // that its other instance fields refer to, the inherited ones included. The state of those
-    // objects is out of reach.
-    private static String stateOf(Function func) throws IllegalAccessException {
+    private static String stateOf(Function func) {
         final StringSink sink = new StringSink();
-        for (Class<?> c = func.getClass(); c != Object.class; c = c.getSuperclass()) {
-            for (Field field : c.getDeclaredFields()) {
-                if (!Modifier.isStatic(field.getModifiers())) {
-                    field.setAccessible(true);
-                    final Object value = field.get(func);
-                    sink.put(field.getName()).put('=');
-                    if (field.getType().isPrimitive()) {
-                        sink.put(String.valueOf(value));
-                    } else {
-                        sink.put(System.identityHashCode(value));
-                    }
-                    sink.put(';');
-                }
-            }
-        }
+        TimestampFloorFromOffsetUtcFunctionFactory.toBucketCacheState(func, sink);
         return sink.toString();
     }
 
     // the uncached arithmetic of the floor functions
     private static long uncachedFloor(
-            TimestampDriver.TimestampFloorWithOffsetMethod floor,
+            TimestampDriver.TimestampFloorWithOriginMethod floor,
             long timestamp,
             int stride,
             char unit,
@@ -500,9 +479,11 @@ public class TimestampFloorUtcBucketCachingFunctionTest extends AbstractCairoTes
             boolean returnUtc
     ) {
         if (returnUtc) {
-            final long tzOff = CommonUtils.getFloorUtcTzOffset(rules, timestamp, unit);
-            final long floored = floor.floor(timestamp + tzOff, stride, effectiveOffset);
-            return CommonUtils.offsetFlooredUtcResult(floored, tzOff, 0, rules, unit);
+            final long local = CommonUtils.floorUtcToLocal(rules, timestamp, unit);
+            return CommonUtils.floorLocalToUtc(rules, floor.floor(local, stride, effectiveOffset), unit);
+        }
+        if (!CommonUtils.isSubDayUnit(unit)) {
+            return floor.floor(CommonUtils.floorUtcToLocal(rules, timestamp, unit), stride, effectiveOffset);
         }
         long floored = floor.floor(timestamp + rules.getOffset(timestamp), stride, effectiveOffset);
         final long gapDuration = rules.getDstGapOffset(floored);
@@ -536,11 +517,13 @@ public class TimestampFloorUtcBucketCachingFunctionTest extends AbstractCairoTes
             for (String stride : STRIDES) {
                 final int strideMultiple = CommonUtils.getStrideMultiple(stride, 0);
                 final char unit = CommonUtils.getStrideUnit(stride, 0);
-                final TimestampDriver.TimestampFloorWithOffsetMethod floor = driver.getTimestampFloorWithOffsetMethod(unit);
+                final TimestampDriver.TimestampFloorWithOriginMethod floor = driver.getTimestampFloorWithOriginMethod(unit);
                 for (Object[] origin : ORIGINS) {
                     final long fromMicros = (long) origin[2];
-                    final long from = fromMicros != Numbers.LONG_NULL ? driver.from(fromMicros, ColumnType.TIMESTAMP_MICRO) : 0;
-                    final long effectiveOffset = from + driver.fromMinutes((int) origin[1]);
+                    final long offset = driver.fromMinutes((int) origin[1]);
+                    final long effectiveOffset = fromMicros != Numbers.LONG_NULL
+                            ? driver.from(fromMicros, ColumnType.TIMESTAMP_MICRO) + offset
+                            : offset != 0 ? offset : Numbers.LONG_NULL;
                     final LongList boundaryRuns = newBoundaryRuns(driver, centers, floor, strideMultiple, unit, effectiveOffset, rules);
                     final TimestampHolder holder = new TimestampHolder(driver.getTimestampType());
                     final Function func = newFloorFunction(factories[f], holder, stride, fromMicros, (String) origin[0], zone);
@@ -601,18 +584,15 @@ public class TimestampFloorUtcBucketCachingFunctionTest extends AbstractCairoTes
                                 .withContext(sqlExecutionContext)
                                 .noLeakCheck()
                                 .timestamp("ts")
-                                .expectSize()
+                                .noRandomAccess()
                                 .withPlan("""
-                                        Encode sort light
+                                        Async Stream Group By workers: 4
                                           keys: [ts]
-                                            Async Group By workers: 4
-                                              keys: [ts]
-                                              keyFunctions: [timestamp_floor_utc('%s',ts,null,'00:00','Europe/Berlin')]
-                                              values: [count(*)]
-                                              filter: null
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: x
+                                          keyFunctions: [timestamp_floor_utc('%s',ts,null,'00:00','Europe/Berlin')]
+                                          values: [count(*)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                                         """.formatted(stride))
                                 .returns(expected);
                     },

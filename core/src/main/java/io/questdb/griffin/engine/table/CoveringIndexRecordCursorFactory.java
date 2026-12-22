@@ -24,9 +24,9 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.ParanoiaState;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.CompositeAwarePartitionFrameCursor;
 import io.questdb.cairo.EmptySymbolMapReader;
 import io.questdb.cairo.GeoHashes;
@@ -149,6 +149,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
     private final SingleKeyCoveringCursor singleKeyCursor;
     private final SingleKeyCoveringPageFrameCursor singleKeyPageFrameCursor;
     private final Function symbolFunction;
+    private boolean isClosed;
     private int symbolKeyCache = SymbolTable.VALUE_NOT_FOUND;
 
     public CoveringIndexRecordCursorFactory(
@@ -181,46 +182,49 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         this.latestByFilter = latestByFilter;
         this.patternKeys = patternKeys;
         this.queryColToIncludeIdx = queryColToIncludeIdx;
-        // Defensive copy. The caller passes intrinsicModel.keyValueFuncs, which is a
-        // POOLED ObjList owned by the compiler's WhereClauseParser (ObjectPool<IntrinsicModel>).
+        // Defensive copy. The caller passes a POOLED ObjList owned by the compiler.
         // SqlCompilers are pooled and shared across threads/connections, so when another
-        // thread borrows the same compiler and recompiles, models.next() -> IntrinsicModel.clear()
-        // -> keyValueFuncs.clear() nulls the backing array (Arrays.fill BEFORE pos=0). A concurrent
-        // getCursor() on this still-cached factory would then read a stale size() (> 0) and a null
+        // thread borrows the same compiler and recompiles, clearing that list nulls the backing
+        // array (Arrays.fill BEFORE pos=0). A concurrent getCursor() on this still-cached factory would then read a stale size() (> 0) and a null
         // slot in Function.init(...), producing the intermittent NPE in issue #7294. We keep our own
         // list of the same Function instances -- which this factory owns and frees in close() (the
         // pooled model only clears references, never frees) -- to decouple from the model's lifecycle.
         this.keyValueFuncs = keyValueFuncs != null ? new ObjList<>(keyValueFuncs) : null;
-        if (this.keyValueFuncs != null) {
-            this.keyValueKeyCache = new IntList(this.keyValueFuncs.size());
-            keyValueKeyCache.setAll(this.keyValueFuncs.size(), SymbolTable.VALUE_NOT_FOUND);
-        } else {
-            this.keyValueKeyCache = null;
-        }
-        int[] requiredIncludeIndices = buildRequiredIncludeIndices(queryColToIncludeIdx);
+        try {
+            if (this.keyValueFuncs != null) {
+                this.keyValueKeyCache = new IntList(this.keyValueFuncs.size());
+                keyValueKeyCache.setAll(this.keyValueFuncs.size(), SymbolTable.VALUE_NOT_FOUND);
+            } else {
+                this.keyValueKeyCache = null;
+            }
+            int[] requiredIncludeIndices = buildRequiredIncludeIndices(queryColToIncludeIdx);
 
-        int[] symInclCols = findSymbolIncludeCols(queryColToIncludeIdx, metadata);
-        // Read the owned defensive copy (this.keyValueFuncs), never the pooled parameter. The two are
-        // content-identical here (compiling thread owns the model exclusively during construction), but
-        // the copy is the reference this factory owns and frees in close(); using it consistently avoids
-        // a refactor hazard if the defensive copy above is ever changed or removed.
-        final ObjList<Function> keyValueFuncsCopy = this.keyValueFuncs;
-        if (keyValueFuncsCopy != null || patternKeys != null) {
-            final int multiKeyCapacity = patternKeys != null ? 16 : keyValueFuncsCopy.size();
-            final MergeObserver mergeObserver = TEST_MERGE_OBSERVER.get();
-            this.multiKeyCursor = new MultiKeyCoveringCursor(indexColumnIndex, multiKeyCapacity, queryColToIncludeIdx, requiredIncludeIndices, symInclCols, columnIndexes, latestBy, metadata, mergeObserver);
-            this.singleKeyCursor = null;
-            this.multiKeyPageFrameCursor = !latestBy
-                    ? new MultiKeyCoveringPageFrameCursor(indexColumnIndex, queryColToIncludeIdx, requiredIncludeIndices, metadata, columnIndexes, mergeObserver)
-                    : null;
-            this.singleKeyPageFrameCursor = null;
-        } else {
-            this.singleKeyCursor = new SingleKeyCoveringCursor(indexColumnIndex, queryColToIncludeIdx, requiredIncludeIndices, symInclCols, columnIndexes, latestBy, metadata);
-            this.multiKeyCursor = null;
-            this.singleKeyPageFrameCursor = !latestBy
-                    ? new SingleKeyCoveringPageFrameCursor(indexColumnIndex, queryColToIncludeIdx, requiredIncludeIndices, metadata, columnIndexes)
-                    : null;
-            this.multiKeyPageFrameCursor = null;
+            int[] symInclCols = findSymbolIncludeCols(queryColToIncludeIdx, metadata);
+            // Read the owned defensive copy (this.keyValueFuncs), never the pooled parameter. The two are
+            // content-identical here (compiling thread owns the model exclusively during construction), but
+            // the copy is the reference this factory owns and frees in close(); using it consistently avoids
+            // a refactor hazard if the defensive copy above is ever changed or removed.
+            final ObjList<Function> keyValueFuncsCopy = this.keyValueFuncs;
+            if (keyValueFuncsCopy != null || patternKeys != null) {
+                final int multiKeyCapacity = patternKeys != null ? 16 : keyValueFuncsCopy.size();
+                final MergeObserver mergeObserver = TEST_MERGE_OBSERVER.get();
+                this.multiKeyCursor = new MultiKeyCoveringCursor(indexColumnIndex, multiKeyCapacity, queryColToIncludeIdx, requiredIncludeIndices, symInclCols, columnIndexes, latestBy, latestByFilter, metadata, mergeObserver);
+                this.singleKeyCursor = null;
+                this.multiKeyPageFrameCursor = !latestBy
+                        ? new MultiKeyCoveringPageFrameCursor(indexColumnIndex, queryColToIncludeIdx, requiredIncludeIndices, metadata, columnIndexes, mergeObserver)
+                        : null;
+                this.singleKeyPageFrameCursor = null;
+            } else {
+                this.singleKeyCursor = new SingleKeyCoveringCursor(indexColumnIndex, queryColToIncludeIdx, requiredIncludeIndices, symInclCols, columnIndexes, latestBy, latestByFilter, metadata);
+                this.multiKeyCursor = null;
+                this.singleKeyPageFrameCursor = !latestBy
+                        ? new SingleKeyCoveringPageFrameCursor(indexColumnIndex, queryColToIncludeIdx, requiredIncludeIndices, metadata, columnIndexes)
+                        : null;
+                this.multiKeyPageFrameCursor = null;
+            }
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
         }
     }
 
@@ -294,6 +298,14 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
 
     @Override
     public void close() {
+        if (isClosed) {
+            return;
+        }
+        isClosed = true;
+        // The cursors release the LATEST ON filter's cursor state on close, so they close before
+        // the filter.
+        Misc.free(singleKeyCursor);
+        Misc.free(multiKeyCursor);
         // The backup runs the same scan over the same table with the same key, so the two
         // share the partition-frame factory, the LATEST ON filter and the key functions rather
         // than duplicating them. The BACKUP owns that shared set -- there is no non-owning
@@ -311,8 +323,6 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             Misc.free(symbolFunction);
             Misc.freeObjList(keyValueFuncs);
         }
-        Misc.free(singleKeyCursor);
-        Misc.free(multiKeyCursor);
         Misc.free(singleKeyPageFrameCursor);
         Misc.free(multiKeyPageFrameCursor);
     }
@@ -430,7 +440,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             if (multiKeyCursor != null) {
                 if (patternKeys != null) {
                     multiKeyCursor.multiKeys = patternKeys;
-                    multiKeyCursor.of(frameCursor);
+                    multiKeyCursor.of(frameCursor, executionContext);
                 } else {
                     resolveKeys(frameCursor, executionContext, multiKeyCursor.multiKeys);
                     if (mustUseBackup(frameCursor, multiKeyCursor.multiKeys.contains(SymbolTable.VALUE_IS_NULL))) {
@@ -443,12 +453,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                     // init, before any iteration. With an empty multiKeys list,
                     // hasNext()'s merge finds no per-key heads and
                     // openNextPartitionCursors() opens nothing, so it reports no rows.
-                    multiKeyCursor.of(frameCursor);
-                }
-                multiKeyCursor.circuitBreaker = executionContext.getCircuitBreaker();
-                multiKeyCursor.latestByFilter = latestByFilter;
-                if (latestByFilter != null) {
-                    latestByFilter.init(multiKeyCursor, executionContext);
+                    multiKeyCursor.of(frameCursor, executionContext);
                 }
                 return multiKeyCursor;
             }
@@ -459,12 +464,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                 return backup.getCursor(executionContext);
             }
             singleKeyCursor.resolveKey(resolvedKey);
-            singleKeyCursor.of(frameCursor);
-            singleKeyCursor.circuitBreaker = executionContext.getCircuitBreaker();
-            singleKeyCursor.latestByFilter = latestByFilter;
-            if (latestByFilter != null) {
-                latestByFilter.init(singleKeyCursor, executionContext);
-            }
+            singleKeyCursor.of(frameCursor, executionContext);
             return singleKeyCursor;
         } catch (Throwable th) {
             Misc.free(frameCursor);
@@ -510,7 +510,13 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             if (multiKeyPageFrameCursor != null) {
                 if (patternKeys != null) {
                     multiKeyPageFrameCursor.multiKeys = patternKeys;
-                    multiKeyPageFrameCursor.of(frameCursor, configMaxRows, false, executionContext.getMemoryTracker());
+                    multiKeyPageFrameCursor.of(
+                            frameCursor,
+                            configMaxRows,
+                            false,
+                            executionContext.getMemoryTracker(),
+                            executionContext.getCircuitBreaker()
+                    );
                     return multiKeyPageFrameCursor;
                 }
                 resolveKeys(frameCursor, executionContext, multiKeyPageFrameCursor.multiKeys);
@@ -519,14 +525,26 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                 checkHintPromise(frameCursor, multiKeyPageFrameCursor.multiKeys.contains(SymbolTable.VALUE_IS_NULL));
                 // Always wire the frame cursor; callers may probe getSymbolTable()
                 // before iteration. Empty multiKeys list yields no frames.
-                multiKeyPageFrameCursor.of(frameCursor, configMaxRows, false, executionContext.getMemoryTracker());
+                multiKeyPageFrameCursor.of(
+                        frameCursor,
+                        configMaxRows,
+                        false,
+                        executionContext.getMemoryTracker(),
+                        executionContext.getCircuitBreaker()
+                );
                 return multiKeyPageFrameCursor;
             }
             final int resolvedKey = resolveKey(frameCursor, executionContext);
             // See the multi-key branch above.
             checkHintPromise(frameCursor, resolvedKey == SymbolTable.VALUE_IS_NULL);
             singleKeyPageFrameCursor.resolvedKey = resolvedKey;
-            singleKeyPageFrameCursor.of(frameCursor, configMaxRows, descending, executionContext.getMemoryTracker());
+            singleKeyPageFrameCursor.of(
+                    frameCursor,
+                    configMaxRows,
+                    descending,
+                    executionContext.getMemoryTracker(),
+                    executionContext.getCircuitBreaker()
+            );
             return singleKeyPageFrameCursor;
         } catch (Throwable th) {
             Misc.free(frameCursor);
@@ -551,10 +569,21 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             return own;
         }
         // The backup may order rows differently -- FilterOnValues drains its per-key cursors
-        // one after another under ORDER_BY_INVARIANT, which is not row-id order -- and the
+        // one after another when its index order reads key by key, which is not row-id order -- and the
         // generator elides an ORDER BY ts on whatever we answer here, before either delegate
         // runs. Advertise no ordering rather than the one only half of the pair keeps.
         return SCAN_DIRECTION_OTHER;
+    }
+
+    // Outside LATEST ON the cursor reads ascending frames in row id order. When an open selects the backup instead, the
+    // export reads the backup's rows, so the backup must answer for them as well.
+    @Override
+    public boolean hasTableScanTimestamp() {
+        final int timestampIndex = metadata.getTimestampIndex();
+        return !latestBy
+                && timestampIndex > -1
+                && columnIndexes.getQuick(timestampIndex) == dfcFactory.getTableDescriptor().getTimestampIndex()
+                && (backup == null || backup.hasTableScanTimestamp());
     }
 
     @Override
@@ -563,20 +592,14 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
     }
 
     /**
-     * Whether this factory can serve a backward (negative-limit) page-frame scan.
-     * Only single-key queries qualify: the single-key cursor implements a genuine
-     * backward scan (DESC partitions, high row-range sub-frames first). The
-     * multi-key cursor merges keys forward only -- it is globally
-     * timestamp-ordered ascending, but has no backward scan -- so codegen routes
-     * its negative limits to the serial path, where LimitRecordCursorFactory
-     * computes last-N via size + skip over the ascending merge.
-     * <p>
-     * Delegates the backup test to {@link #supportsPageFrameCursor()} rather than repeating
-     * it. The one caller consults this only after that method has already answered true, so a
-     * separate {@code backup == null} term here could never decide anything on its own.
+     * Whether the page frames serve a backward scan, which a negative limit drives: only a single-key scan has one,
+     * so the legacy planner sends the negative limits of a multi-key scan to the serial path. Only the legacy planner
+     * asks, and only a factory that {@link #supportsPageFrameCursor() supports page frames}; this goes with the
+     * io.questdb.legacy package.
      */
     public boolean supportsNegativeLimitPageFrame() {
-        return supportsPageFrameCursor() && singleKeyPageFrameCursor != null;
+        assert supportsPageFrameCursor();
+        return supportsReversePageFrameCursor();
     }
 
     @Override
@@ -587,14 +610,19 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         return backup == null && (singleKeyPageFrameCursor != null || multiKeyPageFrameCursor != null);
     }
 
+    @Override
+    public boolean supportsReversePageFrameCursor() {
+        return supportsPageFrameCursor() && singleKeyPageFrameCursor != null;
+    }
+
     /**
      * Only the multi-key (IN-list) merge materializes covered columns eagerly into the
      * frame buffers, so its raw page addresses are directly readable. Single-key
      * ({@code sym = 'x'}) frame production is metadata-only — the covered columns are
      * decoded on the async reduce workers and the raw addresses are placeholders — so a
-     * DIRECT_PAGE_FRAME parquet reader would export all-null covered columns. Reporting
-     * false routes the single-key parquet export through the row-wise cursor path, which
-     * decodes the covered columns the same way the query path does.
+     * raw page-frame reader (the DIRECT_PAGE_FRAME parquet export, QWP egress) would ship
+     * all-null covered columns. Reporting false routes those readers through the row-wise
+     * cursor path, which reads the covered columns the same way the query path does.
      */
     @Override
     public boolean producesMaterializedPageFrames() {
@@ -738,13 +766,15 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             long rowHi,
             int[] requiredIncludeIndices,
             long timestampLo,
-            long timestampHi
+            long timestampHi,
+            @Nullable SqlExecutionCircuitBreaker circuitBreaker
     ) {
         final SourceRowCursor sourceCursor = indexReader.getSourceRowCursor(
                 key,
                 requiredIncludeIndices,
                 timestampLo,
-                timestampHi
+                timestampHi,
+                circuitBreaker
         );
         if (sourceCursor != null) {
             return sourceCursor;
@@ -762,6 +792,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         protected final CoveringRecord coveringRecord;
         protected final int indexColumnIndex;
         protected final boolean latestBy;
+        // this cursor owns the "init()" and "cursorClosed()" lifecycle of latestByFilter
+        protected final Function latestByFilter;
         protected final int[] requiredIncludeIndices;
         protected final SymbolTable[] symTablesCache;
         protected final int[] symbolIncludeCols;
@@ -771,12 +803,11 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         protected CoveringRowCursor currentRowCursor;
         protected SourceRowCursor currentSourceCursor;
         protected PartitionFrameCursor frameCursor;
-        protected Function latestByFilter;
         protected TableReader tableReader;
 
         CoveringCursor(int indexColumnIndex, int[] queryColToIncludeIdx,
                        int[] requiredIncludeIndices, int[] symbolIncludeCols, IntList columnIndexes,
-                       boolean latestBy, RecordMetadata metadata) {
+                       boolean latestBy, @Nullable Function latestByFilter, RecordMetadata metadata) {
             this.indexColumnIndex = indexColumnIndex;
             this.coveringRecord = new CoveringRecord(queryColToIncludeIdx, metadata);
             this.requiredIncludeIndices = requiredIncludeIndices;
@@ -784,6 +815,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             this.symTablesCache = symbolIncludeCols != null ? new SymbolTable[queryColToIncludeIdx.length] : null;
             this.columnIndexes = columnIndexes;
             this.latestBy = latestBy;
+            this.latestByFilter = latestByFilter;
         }
 
         @Override
@@ -796,8 +828,12 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             // still holds it), so the cursor re-pools into a live reader rather than a
             // stale/closed one. Mirrors CoveringPageFrameCursor.close() (closePendingCursor
             // before freeing frameCursor).
+            final boolean isOpen = frameCursor != null;
             freeCurrentCursors();
             frameCursor = Misc.free(frameCursor);
+            if (isOpen) {
+                CairoException.rethrowCleanupFailure(Function.cursorClosedBestEffort(null, latestByFilter));
+            }
         }
 
         @Override
@@ -896,7 +932,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                             rowHi,
                             requiredIncludeIndices,
                             timestampLo,
-                            timestampHi
+                            timestampHi,
+                            circuitBreaker
                     );
                     try {
                         if (bwdCursor instanceof SourceRowCursor sourceCursor) {
@@ -937,7 +974,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                             rowHi,
                             requiredIncludeIndices,
                             timestampLo,
-                            timestampHi
+                            timestampHi,
+                            circuitBreaker
                     );
                     try {
                         // The reader is backward: hasNext() positions a Delta cursor on the logically last row.
@@ -980,7 +1018,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
 
         abstract boolean hasNextLatestBy();
 
-        void of(PartitionFrameCursor frameCursor) {
+        void of(PartitionFrameCursor frameCursor, SqlExecutionContext executionContext) throws SqlException {
             this.frameCursor = frameCursor;
             this.tableReader = frameCursor.getTableReader();
             freeCurrentCursors();
@@ -993,6 +1031,10 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                     symTablesCache[col] = tableReader.getSymbolMapReader(columnIndexes.getQuick(col));
                 }
                 coveringRecord.setIncludeSymbolTables(symTablesCache);
+            }
+            circuitBreaker = executionContext.getCircuitBreaker();
+            if (latestByFilter != null) {
+                latestByFilter.init(this, executionContext);
             }
         }
 
@@ -1014,7 +1056,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                     rowHi - 1,
                     requiredIncludeIndices,
                     frame.getTimestampLo(),
-                    frame.getTimestampHi()
+                    frame.getTimestampHi(),
+                    circuitBreaker
             );
             try {
                 // openTimestampBoundedCursor normalizes the native EmptyRowCursor
@@ -1222,6 +1265,9 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         // Each fillFrameForKey() call allocates fresh buffers so that
         // PageFrameAddressCache can hold addresses from multiple frames
         // simultaneously (vectorized GROUP BY collects all frames before processing).
+        // Frames append their buffers in order, so a streaming caller that is done
+        // with the older frames frees a prefix: see releaseConsumedFrames() and
+        // releaseOpenPartitions().
         protected final LongList allocatedBuffers = new LongList();
         protected final IntList columnIndexes;
         protected final ColumnMapping columnMapping = new ColumnMapping();
@@ -1259,6 +1305,9 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         protected final int queryColCount;
         protected final int[] queryColToIncludeIdx;
         protected final int[] requiredIncludeIndices;
+        // Index in allocatedBuffers of the first buffer of the frame next() returned
+        // last, -1 while no frame handed out since the last release holds buffers.
+        private int currentFrameBuffersLo = -1;
         private MemoryTracker memoryTracker;
         // When true, emit frames in descending timestamp order (DESC partition
         // iteration, high row-range sub-frames first) to serve a negative LIMIT.
@@ -1279,6 +1328,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         // frame's ABSOLUTE covered row range, which the worker-side covered arm
         // hands to getDetachedCursor to reproduce the frame.
         protected long framePostingCursorMinValue;
+        protected SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
         protected PartitionFrameCursor frameCursor;
         protected boolean isExhausted;
         // Resume state for chunked fillFrameForKey. When a key+partition
@@ -1364,6 +1414,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         @Override
         public void close() {
             closePendingCursor();
+            framePostingReader = null;
             frameCursor = Misc.free(frameCursor);
             freeBuffers();
             memoryTracker = null;
@@ -1412,6 +1463,28 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         @Override
         public TablePageFrameCursor of(SqlExecutionContext executionContext, PartitionFrameCursor partitionFrameCursor) {
             throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void releaseConsumedFrames() {
+            // The caller is done with every frame handed out, the current one included.
+            if (ParanoiaState.FRAME_RELEASE_PARANOIA_MODE) {
+                poisonFrameBuffers(allocatedBuffers.size());
+            }
+            freeFrameBuffers(allocatedBuffers.size());
+            currentFrameBuffersLo = -1;
+        }
+
+        @Override
+        public void releaseOpenPartitions() {
+            // The caller still reads the current frame; free the frames before it.
+            if (currentFrameBuffersLo > 0) {
+                if (ParanoiaState.FRAME_RELEASE_PARANOIA_MODE) {
+                    poisonFrameBuffers(currentFrameBuffersLo);
+                }
+                freeFrameBuffers(currentFrameBuffersLo);
+                currentFrameBuffersLo = 0;
+            }
         }
 
         @Override
@@ -1466,13 +1539,36 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         }
 
         private void freeBuffers() {
-            for (int i = 0, n = allocatedBuffers.size(); i < n; i += 2) {
-                long addr = allocatedBuffers.getQuick(i);
-                if (addr != 0) {
-                    Unsafe.free(addr, allocatedBuffers.getQuick(i + 1), MemoryTag.NATIVE_INDEX_READER, memoryTracker);
-                }
+            freeFrameBuffers(allocatedBuffers.size());
+            currentFrameBuffersLo = -1;
+        }
+
+        /**
+         * Frees the buffers in allocatedBuffers[0, hi) and moves the entries from hi on to
+         * the front.
+         */
+        private void freeFrameBuffers(int hi) {
+            for (int i = 0; i < hi; i += 2) {
+                final long addr = allocatedBuffers.getQuick(i);
+                // allocBuffer() and growBuffer() track only what malloc returned for a
+                // non-zero size, so no entry is 0.
+                assert addr != 0;
+                Unsafe.free(addr, allocatedBuffers.getQuick(i + 1), MemoryTag.NATIVE_INDEX_READER, memoryTracker);
             }
-            allocatedBuffers.clear();
+            allocatedBuffers.removeIndexBlock(0, hi);
+        }
+
+        /**
+         * Overwrites the buffers in allocatedBuffers[0, hi) before a release frees them.
+         * Freed memory tends to keep its old bytes, so a caller that read a frame after
+         * releasing it would still see the right values; under
+         * {@link ParanoiaState#FRAME_RELEASE_PARANOIA_MODE}, which is on only inside JUnit, it
+         * sees garbage instead, and the tests catch it.
+         */
+        private void poisonFrameBuffers(int hi) {
+            for (int i = 0; i < hi; i += 2) {
+                Unsafe.setMemory(allocatedBuffers.getQuick(i), allocatedBuffers.getQuick(i + 1), (byte) 0x5A);
+            }
         }
 
         /**
@@ -1583,10 +1679,13 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
          * Allocate the per-frame column and symbol buffers at
          * {@link #INITIAL_CAPACITY} and reset var-data positions. Returns the
          * starting row capacity; {@link #growFrameBuffers} grows it as rows are
-         * written. Buffers stay reachable via {@code allocatedBuffers} until the
-         * AsyncFilter dispatch frees them.
+         * written. Buffers stay reachable via {@code allocatedBuffers} until
+         * {@link #close()}, {@link #toTop()} or a streaming caller's
+         * {@link #releaseConsumedFrames()} / {@link #releaseOpenPartitions()} frees them;
+         * the async consumers collect every frame before reading one, so they never release.
          */
         protected int allocFrameBuffers() {
+            currentFrameBuffersLo = allocatedBuffers.size();
             int capacity = INITIAL_CAPACITY;
             Arrays.fill(frameVarDataAddrs, 0);
             Arrays.fill(frameVarDataPos, 0);
@@ -1649,6 +1748,29 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                 int rowCap,
                 boolean cheapEligible
         ) {
+            // Resuming a multi-chunk partition on the cheap O(genCount) path:
+            // chunk 0 already opened the reader, extended valueMem, opened the
+            // required sidecars, and primed genLookup/sidecarPrefixSum. Skip
+            // openOrContinueCoveringCursor() so a concurrent write cannot fire
+            // reloadConditionally() and invalidate the primed cache mid-partition
+            // before freezeCoveredReaders() freezes the reader.
+            if (cheapEligible
+                    && cheapChunkActive
+                    && pendingSymbolKey == rawSymbolKey
+                    && pendingPartitionIndex == partitionIndex) {
+                final AbstractPostingIndexReader reader = (AbstractPostingIndexReader) framePostingReader;
+                final PageFrame cheap;
+                try {
+                    cheap = fillFrameForKeyCheap(reader, rawSymbolKey, partitionIndex, rowLo, rowHi, rowCap);
+                } catch (Throwable t) {
+                    closePendingCursor();
+                    throw t;
+                }
+                if (cheap != SENTINEL_FALLBACK) {
+                    return cheap;
+                }
+                clearCheapChunkState();
+            }
             // Open (or continue) the covering cursor. KEEPING this is load-bearing
             // even on the cheap path: getCursor -> reloadConditionally pre-extends
             // valueMem and openRequiredSidecars opens the sidecars, BOTH of which the
@@ -2067,7 +2189,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                     indexKey,
                     requiredIncludeIndices,
                     timestampLo,
-                    timestampHi
+                    timestampHi,
+                    circuitBreaker
             );
             final CoveringIndexCursor coveringCursor;
             if (sourceCursor != null) {
@@ -2156,7 +2279,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                 PartitionFrameCursor frameCursor,
                 int configMaxRows,
                 boolean descending,
-                MemoryTracker memoryTracker
+                MemoryTracker memoryTracker,
+                SqlExecutionCircuitBreaker circuitBreaker
         ) {
             closePendingCursor();
             resetIterationState();
@@ -2164,6 +2288,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             // execution's frames against the tracker that paid for them before binding
             // the new execution's tracker.
             freeBuffers();
+            this.circuitBreaker = circuitBreaker != null ? circuitBreaker : SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
             this.memoryTracker = memoryTracker;
             this.frameCursor = frameCursor;
             this.tableReader = frameCursor.getTableReader();
@@ -2663,8 +2788,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
 
         MultiKeyCoveringCursor(int indexColumnIndex, int multiKeyCapacity, int[] queryColToIncludeIdx,
                                int[] requiredIncludeIndices, int[] symbolIncludeCols, IntList columnIndexes,
-                               boolean latestBy, RecordMetadata metadata, MergeObserver mergeObserver) {
-            super(indexColumnIndex, queryColToIncludeIdx, requiredIncludeIndices, symbolIncludeCols, columnIndexes, latestBy, metadata);
+                               boolean latestBy, @Nullable Function latestByFilter, RecordMetadata metadata, MergeObserver mergeObserver) {
+            super(indexColumnIndex, queryColToIncludeIdx, requiredIncludeIndices, symbolIncludeCols, columnIndexes, latestBy, latestByFilter, metadata);
             this.multiKeys = new IntList(multiKeyCapacity);
             this.mergeObserver = mergeObserver;
         }
@@ -2864,7 +2989,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                         n,
                         requiredIncludeIndices,
                         frame.getTimestampLo(),
-                        frame.getTimestampHi()
+                        frame.getTimestampHi(),
+                        circuitBreaker
                 );
                 if (sourceCursor != null) {
                     return true;
@@ -3177,7 +3303,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
                     n,
                     requiredIncludeIndices,
                     partFrame.getTimestampLo(),
-                    partFrame.getTimestampHi()
+                    partFrame.getTimestampHi(),
+                    circuitBreaker
             );
             if (mergeSourceCursor != null) {
                 return true;
@@ -3230,9 +3357,58 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
 
         SingleKeyCoveringCursor(int indexColumnIndex, int[] queryColToIncludeIdx,
                                 int[] requiredIncludeIndices, int[] symbolIncludeCols, IntList columnIndexes,
-                                boolean latestBy, RecordMetadata metadata) {
-            super(indexColumnIndex, queryColToIncludeIdx, requiredIncludeIndices, symbolIncludeCols, columnIndexes, latestBy, metadata);
+                                boolean latestBy, @Nullable Function latestByFilter, RecordMetadata metadata) {
+            super(indexColumnIndex, queryColToIncludeIdx, requiredIncludeIndices, symbolIncludeCols, columnIndexes, latestBy, latestByFilter, metadata);
             this.symbolKey = SymbolTable.VALUE_NOT_FOUND;
+        }
+
+        @Override
+        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
+            if (frameCursor == null || symbolKey == SymbolTable.VALUE_NOT_FOUND) {
+                return;
+            }
+            if (latestBy) {
+                if (circuitBreaker != null) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                }
+                if (hasNextLatestBy()) {
+                    counter.inc();
+                }
+                return;
+            }
+            if (currentRowCursor != null) {
+                while (currentRowCursor.hasNext()) {
+                    currentRowCursor.next();
+                    counter.inc();
+                    if (circuitBreaker != null) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                    }
+                }
+                currentRowCursor = Misc.free(currentRowCursor);
+            }
+            if (currentSourceCursor != null) {
+                while (currentSourceCursor.hasNext()) {
+                    currentSourceCursor.nextOrdinal();
+                    counter.inc();
+                    if (circuitBreaker != null) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                    }
+                }
+                currentSourceCursor = Misc.free(currentSourceCursor);
+            }
+            final int key = TableUtils.toIndexKey(symbolKey);
+            PartitionFrame frame;
+            while ((frame = frameCursor.next()) != null) {
+                if (circuitBreaker != null) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+                }
+                counter.add(countFrame(frame, key, circuitBreaker));
+            }
+        }
+
+        @Override
+        public boolean isSizeCheap() {
+            return tableReader == null || !tableReader.hasAnyDelta();
         }
 
         /**
@@ -3248,10 +3424,15 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
          * straddles the clamp while the true max is within it) and then forces an O(rows) traverse.
          * Only a genuinely MIXED gen (real postings clipped by the clamp) falls back to a
          * per-frame row walk; that path is correctness-equivalent to the metadata count.
+         * <p>
+         * Tables with cold Delta partitions return {@code -1} so {@code size()} never opens
+         * Delta partitions or decodes inexact dedup windows without a circuit breaker; callers
+         * that genuinely need the count fall through to {@link #calculateSize}.
          */
         @Override
         public long size() {
-            if (frameCursor == null || latestBy || symbolKey == SymbolTable.VALUE_NOT_FOUND) {
+            if (frameCursor == null || latestBy || symbolKey == SymbolTable.VALUE_NOT_FOUND
+                    || tableReader == null || tableReader.hasAnyDelta()) {
                 return -1;
             }
             final int key = TableUtils.toIndexKey(symbolKey);
@@ -3260,63 +3441,75 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             try {
                 PartitionFrame frame;
                 while ((frame = frameCursor.next()) != null) {
-                    final IndexReader reader = tableReader.getIndexReader(
-                            frame.getPartitionIndex(), indexColumnIndex, IndexReader.DIR_FORWARD);
-                    final long rowLo = frame.getRowLo();
-                    final long rowHi = frame.getRowHi();
-                    // The covering index is a POSTING index, but a partition that predates the
-                    // index (e.g. the column was added later) yields a non-posting null reader; only
-                    // a real posting reader has the O(genCount) metadata count.
-                    //
-                    // A COMPOSITE partition is excluded: its index chain is keyed by FILE row, while
-                    // rowLo/rowHi here are PARTITION rows, and the two differ by each piece's shift.
-                    // Counting metadata against the wrong row space would miscount, so a composite
-                    // partition takes the traverse below, exactly as it did before the metadata count
-                    // existed.
-                    if (reader instanceof AbstractPostingIndexReader posting
-                            && !tableReader.getTxFile().isPartitionComposite(frame.getPartitionIndex())) {
-                        // Bounds mirror the page-frame cheap-chunk path: the gen walk clamps the
-                        // inclusive upper bound to min(rowHi - 1, entryMaxValue); the implicit-null
-                        // prefix (key 0) is clamped by columnTop only, so it takes the UNCLAMPED
-                        // rowHi - 1 as its bound.
-                        final long callerHiInclusive = rowHi - 1;
-                        final long entryMax = posting.getEntryMaxValue();
-                        final long clampedMax = entryMax >= 0 ? Math.min(callerHiInclusive, entryMax) : callerHiInclusive;
-                        final long c = posting.countMatchesClamped(key, rowLo, callerHiInclusive, clampedMax);
-                        if (c != Numbers.LONG_NULL) {
-                            total += c;
-                            continue;
-                        }
-                        // else: genuinely MIXED gen (rare) -> fall through to the traverse below.
-                    }
-                    // Non-posting / null reader (empty -> 0) OR a MIXED gen: fall back to the cursor
-                    // traverse for THIS frame, correctness-equivalent to the metadata count.
-                    try (CoveringIndexCursor rc = openTimestampBoundedCursor(
-                            reader,
-                            key,
-                            rowLo,
-                            rowHi - 1,
-                            null,
-                            frame.getTimestampLo(),
-                            frame.getTimestampHi()
-                    )) {
-                        if (rc instanceof SourceRowCursor sourceCursor) {
-                            while (sourceCursor.hasNext()) {
-                                sourceCursor.nextOrdinal();
-                                total++;
-                            }
-                        } else if (rc instanceof CoveringRowCursor crc) {
-                            while (crc.hasNext()) {
-                                crc.next();
-                                total++;
-                            }
-                        }
-                    }
+                    total += countFrame(frame, key, null);
                 }
             } finally {
                 frameCursor.toTop();
             }
             return total;
+        }
+
+        private long countFrame(PartitionFrame frame, int key, @Nullable SqlExecutionCircuitBreaker cb) {
+            final IndexReader reader = tableReader.getIndexReader(
+                    frame.getPartitionIndex(), indexColumnIndex, IndexReader.DIR_FORWARD);
+            final long rowLo = frame.getRowLo();
+            final long rowHi = frame.getRowHi();
+            // The covering index is a POSTING index, but a partition that predates the
+            // index (e.g. the column was added later) yields a non-posting null reader; only
+            // a real posting reader has the O(genCount) metadata count.
+            //
+            // A COMPOSITE partition is excluded: its index chain is keyed by FILE row, while
+            // rowLo/rowHi here are PARTITION rows, and the two differ by each piece's shift.
+            // Counting metadata against the wrong row space would miscount, so a composite
+            // partition takes the traverse below, exactly as it did before the metadata count
+            // existed.
+            if (reader instanceof AbstractPostingIndexReader posting
+                    && !tableReader.getTxFile().isPartitionComposite(frame.getPartitionIndex())) {
+                // Bounds mirror the page-frame cheap-chunk path: the gen walk clamps the
+                // inclusive upper bound to min(rowHi - 1, entryMaxValue); the implicit-null
+                // prefix (key 0) is clamped by columnTop only, so it takes the UNCLAMPED
+                // rowHi - 1 as its bound.
+                final long callerHiInclusive = rowHi - 1;
+                final long entryMax = posting.getEntryMaxValue();
+                final long clampedMax = entryMax >= 0 ? Math.min(callerHiInclusive, entryMax) : callerHiInclusive;
+                final long c = posting.countMatchesClamped(key, rowLo, callerHiInclusive, clampedMax);
+                if (c != Numbers.LONG_NULL) {
+                    return c;
+                }
+                // else: genuinely MIXED gen (rare) -> fall through to the traverse below.
+            }
+            // Non-posting / null reader (empty -> 0), a MIXED gen, or a Delta reader: fall back
+            // to the cursor traverse for THIS frame, correctness-equivalent to the metadata count.
+            long count = 0;
+            try (CoveringIndexCursor rc = openTimestampBoundedCursor(
+                    reader,
+                    key,
+                    rowLo,
+                    rowHi - 1,
+                    null,
+                    frame.getTimestampLo(),
+                    frame.getTimestampHi(),
+                    cb
+            )) {
+                if (rc instanceof SourceRowCursor sourceCursor) {
+                    while (sourceCursor.hasNext()) {
+                        sourceCursor.nextOrdinal();
+                        count++;
+                        if (cb != null) {
+                            cb.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                        }
+                    }
+                } else if (rc instanceof CoveringRowCursor crc) {
+                    while (crc.hasNext()) {
+                        crc.next();
+                        count++;
+                        if (cb != null) {
+                            cb.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                        }
+                    }
+                }
+            }
+            return count;
         }
 
         @Override
@@ -3401,9 +3594,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             // the cheap O(genCount) path (cheapChunkActive, no parked cursor) and the
             // MIXED/fallback traverse (pendingCursor parked). For the parked-cursor
             // shape the row range is unused (the cursor owns it); for the cheap shape
-            // the cursor opened here is for reader prep only and the stored rowLo/clamp
-            // drive selectKthMatch -- pass cheapRowLo so the prep cursor's minValue
-            // matches and a defensive re-open would use the correct range.
+            // fillFrameForKey resumes directly on the already-prepared framePostingReader
+            // using the stored rowLo/clamp (pass cheapRowLo for selectKthMatch).
             if (cheapChunkActive || pendingCursor != null) {
                 final long resumeRowLo = cheapChunkActive ? cheapRowLo : 0L;
                 PageFrame result = fillFrameForKey(

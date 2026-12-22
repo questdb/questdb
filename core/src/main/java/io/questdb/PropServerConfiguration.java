@@ -37,8 +37,11 @@ import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.PostingIndexUtils;
+import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.auth.AuthUtils;
+import io.questdb.cutlass.http.BrowserAllowedOrigins;
+import io.questdb.cutlass.http.HttpAllowedHosts;
 import io.questdb.cutlass.http.HttpContextConfiguration;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
 import io.questdb.cutlass.http.HttpServerConfiguration;
@@ -54,7 +57,6 @@ import io.questdb.cutlass.line.tcp.LineTcpReceiverConfigurationHelper;
 import io.questdb.cutlass.line.udp.LineUdpReceiverConfiguration;
 import io.questdb.cutlass.pgwire.PGConfiguration;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
-import io.questdb.cutlass.qwp.server.QwpBrowserAllowedOrigins;
 import io.questdb.cutlass.qwp.server.QwpUdpReceiverConfiguration;
 import io.questdb.cutlass.text.CsvFileIndexer;
 import io.questdb.cutlass.text.TextConfiguration;
@@ -71,6 +73,7 @@ import io.questdb.metrics.Counter;
 import io.questdb.metrics.LongGauge;
 import io.questdb.metrics.MetricsConfiguration;
 import io.questdb.metrics.MetricsRegistryImpl;
+import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.network.EpollFacade;
@@ -85,6 +88,7 @@ import io.questdb.network.SelectFacade;
 import io.questdb.network.SelectFacadeImpl;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentCacheConfiguration;
+import io.questdb.std.CpuTopology;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
@@ -150,6 +154,11 @@ public class PropServerConfiguration implements ServerConfiguration {
     public static final long COMMIT_INTERVAL_DEFAULT = 2000;
     public static final String CONFIG_DIRECTORY = "conf";
     public static final String DB_DIRECTORY = "db";
+    // the most worker groups a network pool splits into; it bounds the fiber runtimes, one per
+    // group, that the split network pools create
+    public static final int MAX_NETWORK_GROUP_COUNT = 16;
+    // the fewest workers a group of a split network pool has
+    public static final int MIN_NETWORK_GROUP_WORKERS = 8;
     public static final int MIN_TCP_ILP_BUF_SIZE = AuthUtils.CHALLENGE_LEN + 1;
     // public so a downstream configuration can detect the secret-file channel a sensitive key may arrive
     // through without re-deriving the suffixes from string literals
@@ -221,9 +230,9 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final String cairoSqlCopyRoot;
     private final String cairoSqlCopyWorkRoot;
     private final boolean cairoSqlLegacyOperatorPrecedence;
-    private final boolean cairoSqlLegacyUnionColumnPropagation;
     private final long cairoTableRegistryAutoReloadFrequency;
     private final int cairoTableRegistryCompactionThreshold;
+    private final long cairoTableStorageCacheTTL;
     private final int cairoUnorderedPageFrameReduceQueueCapacity;
     private final long cairoWriteBackOffTimeoutOnMemPressureMs;
     private final boolean checkpointRecoveryEnabled;
@@ -279,6 +288,8 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int fileOperationRetryCount;
     private final FilesFacade filesFacade;
     private final FactoryProviderFactory fpf;
+    private final HttpAllowedHosts httpAllowedHosts;
+    private final BrowserAllowedOrigins httpBrowserAllowedOrigins;
     private final PropHttpContextConfiguration httpContextConfiguration;
     private final ObjHashSet<String> httpContextPathExport = new ObjHashSet<>();
     private final ObjHashSet<String> httpContextPathILP = new ObjHashSet<>();
@@ -333,6 +344,15 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final long instanceHashLo;
     private final boolean interruptOnClosedConnection;
     private final boolean ioURingEnabled;
+    private final boolean isBrowserTlsTerminationEnabled;
+    private final boolean isLiveViewCheckpointAdaptiveCadenceEnabled;
+    private final boolean isLiveViewCheckpointRepairIsolatedRuntimeEnabled;
+    private final boolean isLiveViewCheckpointRepairKeyedReplayEnabled;
+    private final boolean isLiveViewCheckpointRepairOpenSegmentKeyedReplayEnabled;
+    private final boolean isLiveViewCheckpointRepairPerSegmentEnabled;
+    private final boolean isLiveViewCheckpointRepairSegmentYieldEnabled;
+    private final boolean isLiveViewCheckpointRepairSparsePublicationEnabled;
+    private final boolean isLiveViewRebuildRestatementGuardEnabled;
     private final boolean isQueryTracingEnabled;
     private final boolean isReadOnlyInstance;
     private final int jsonCacheLimit;
@@ -344,6 +364,8 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final long liveViewCheckpointCompactionInterval;
     private final long liveViewCheckpointMaxDurationMicros;
     private final long liveViewCheckpointPurgeInterval;
+    private final long liveViewCheckpointRepairKeyedScanIndexOpenRows;
+    private final int liveViewCheckpointRepairMaxChainedBoundaries;
     private final long liveViewCheckpointRepairReplayMaxRows;
     private final long liveViewCheckpointRepairScanMaxKeys;
     private final long liveViewCheckpointRepairScanMaxRows;
@@ -354,6 +376,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final long liveViewInMemoryBufferGrowthBytes;
     private final long liveViewInMemoryBufferInitialBytes;
     private final long liveViewInMemoryMaxMicros;
+    private final int liveViewPartitionCompactStalePercent;
     private final int liveViewPartitionCompactThreshold;
     private final long liveViewRefreshMemoryLimitBytes;
     private final WorkerPoolConfiguration liveViewRefreshPoolConfiguration = new PropLiveViewRefreshPoolConfiguration();
@@ -371,7 +394,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final LineHttpProcessorConfiguration lineHttpProcessorConfiguration = new PropLineHttpProcessorConfiguration();
     private final String lineTcpAuthDB;
     private final boolean lineTcpEnabled;
-    private final WorkerPoolConfiguration lineTcpIOWorkerPoolConfiguration = new PropLineTcpIOWorkerPoolConfiguration();
+    private final PropLineTcpIOWorkerPoolConfiguration lineTcpIOWorkerPoolConfiguration = new PropLineTcpIOWorkerPoolConfiguration();
     private final LineTcpReceiverConfiguration lineTcpReceiverConfiguration = new PropLineTcpReceiverConfiguration();
     private final WorkerPoolConfiguration lineTcpWriterWorkerPoolConfiguration = new PropLineTcpWriterWorkerPoolConfiguration();
     private final int lineUdpCommitMode;
@@ -405,6 +428,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int matViewRefreshBusyRetryLimit;
     private final long matViewRefreshBusyRetryTimeout;
     private final long matViewRefreshIntervalsUpdatePeriod;
+    private final boolean isMatViewRefreshLimitWallClockEnabled;
     private final int matViewRefreshMaxClusters;
     private final long matViewRefreshMemoryLimitBytes;
     private final boolean matViewRefreshMissingWalFilesFatal;
@@ -521,6 +545,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final boolean posthogEnabled;
     private final int postingIndexAdaptiveDeltaAtOrAbove;
     private final boolean postingIndexAutoIncludeTimestamp;
+    private final int postingIndexDirectKeyFloor;
     private final byte postingIndexRowIdEncoding;
     private final long postingIndexerSpillBytesMax;
     private final int postingSealGenThreshold;
@@ -532,8 +557,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final long queryContinuationWakeIntervalMillis;
     private final long queryMemoryLimitBytes;
     private final boolean queryWithinLatestByOptimisationEnabled;
-    private final QwpBrowserAllowedOrigins qwpBrowserAllowedOrigins;
-    private final boolean qwpBrowserTlsTerminationEnabled;
+    private final BrowserAllowedOrigins qwpBrowserAllowedOrigins;
     private final int qwpEgressForcedZstdLevel;
     private final int qwpMaxRowsPerTable;
     private final int qwpMaxTablesPerConnection;
@@ -588,6 +612,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int sqlDistinctTimestampKeyCapacity;
     private final double sqlDistinctTimestampLoadFactor;
     private final int sqlExplainModelPoolCapacity;
+    private final int sqlExpressionMaxDepth;
     private final int sqlExpressionPoolCapacity;
     private final double sqlFastMapLoadFactor;
     private final long sqlGroupByAllocatorChunkSize;
@@ -620,6 +645,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int sqlJoinSymbolTranslationCacheCapacity;
     private final boolean sqlLatestByJitEnabled;
     private final long sqlLatestByRowCount;
+    private final boolean sqlLegacyPlannerEnabled;
     private final int sqlLexerPoolCapacity;
     private final int sqlMapMaxPages;
     private final int sqlMapMaxResizes;
@@ -631,6 +657,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final boolean sqlOrderBySortEnabled;
     private final int sqlPageFrameMaxRows;
     private final int sqlPageFrameMinRows;
+    private final int sqlPageFrameRampStartRows;
     private final int sqlParallelFilterDispatchLimit;
     private final boolean sqlParallelFilterEnabled;
     private final double sqlParallelFilterPreTouchThreshold;
@@ -670,6 +697,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final long sqlSortValueMaxBytes;
     private final int sqlSortValuePageSize;
     private final int sqlStrFunctionBufferMaxSize;
+    private final boolean sqlStreamGroupByEnabled;
     private final boolean sqlSymbolPatternIndexEnabled;
     private final int sqlSymbolPatternIndexThreshold;
     private final long subsampleMaxRows;
@@ -692,6 +720,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final long sqlWindowTreeKeyMaxBytes;
     private final int sqlWindowTreeKeyPageSize;
     private final int sqlWithClauseModelPoolCapacity;
+    private final long symbolCacheMaxSize;
     private final long symbolTableMaxAllocationPageSize;
     private final long symbolTableMinAllocationPageSize;
     private final int systemO3ColumnMemorySize;
@@ -713,6 +742,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int utf8SinkSize;
     private final PropertyValidator validator;
     private final int vectorAggregateQueueCapacity;
+    private final long viewCompileBusyRetryTimeout;
     private final PropViewCompilerPoolConfiguration viewCompilerPoolConfiguration = new PropViewCompilerPoolConfiguration();
     private final long viewCompilerSleepTimeout;
     private final int[] viewCompilerWorkerAffinity;
@@ -805,6 +835,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private int httpNetConnectionSndBuf;
     private long httpNetConnectionTimeout;
     private int httpRecvBufferSize;
+    private long httpRecvTimeSliceMillis;
     private short integerDefaultColumnType;
     private int jsonQueryConnectionCheckFrequency;
     private int lineDefaultTimestampColumnType;
@@ -1093,6 +1124,7 @@ public class PropServerConfiguration implements ServerConfiguration {
         this.cairoMetadataCacheSnapshotOrdered = getBoolean(properties, env, PropertyKey.CAIRO_METADATA_CACHE_SNAPSHOT_ORDERED, true);
         this.cairoTableRegistryAutoReloadFrequency = getMillis(properties, env, PropertyKey.CAIRO_TABLE_REGISTRY_AUTO_RELOAD_FREQUENCY, 500);
         this.cairoTableRegistryCompactionThreshold = getInt(properties, env, PropertyKey.CAIRO_TABLE_REGISTRY_COMPACTION_THRESHOLD, 30);
+        this.cairoTableStorageCacheTTL = getMillis(properties, env, PropertyKey.CAIRO_TABLE_STORAGE_CACHE_TTL, 600_000);
         this.cairoWriteBackOffTimeoutOnMemPressureMs = getMillis(properties, env, PropertyKey.CAIRO_WRITE_BACK_OFF_TIMEOUT_ON_MEM_PRESSURE, 4000);
         this.repeatMigrationFromVersion = getInt(properties, env, PropertyKey.CAIRO_REPEAT_MIGRATION_FROM_VERSION, -1);
         this.mkdirMode = getInt(properties, env, PropertyKey.CAIRO_MKDIR_MODE, 509);
@@ -1269,7 +1301,8 @@ public class PropServerConfiguration implements ServerConfiguration {
         this.checkpointRecoveryThreadpoolMax = checkpointRecoveryThreadpoolMaxRaw;
         this.devModeEnabled = getBoolean(properties, env, PropertyKey.DEV_MODE_ENABLED, false);
 
-        int cpuAvailable = Runtime.getRuntime().availableProcessors();
+        // the process's CPUs, also when a reload runs on a network worker restricted to one socket's CPUs
+        int cpuAvailable = Os.getProcessCpuCount();
         int cpuWalApplyWorkers = 2;
         int cpuExportWorkers = 1;
         int cpuSpare = 0;
@@ -1576,6 +1609,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.httpNetConnectionRcvBuf = getIntSize(properties, env, PropertyKey.HTTP_NET_CONNECTION_RCVBUF, httpNetConnectionRcvBuf);
             this.httpRecvBufferSize = getIntSize(properties, env, PropertyKey.HTTP_RECEIVE_BUFFER_SIZE, 2 * Numbers.SIZE_1MB);
             this.httpRecvBufferSize = getIntSize(properties, env, PropertyKey.HTTP_RECV_BUFFER_SIZE, httpRecvBufferSize);
+            this.httpRecvTimeSliceMillis = getMillis(properties, env, PropertyKey.HTTP_RECV_TIME_SLICE, HttpServerConfiguration.DEFAULT_RECV_TIME_SLICE_MILLIS);
             this.httpRecvMaxBufferSize = getLongSize(properties, env, PropertyKey.LINE_HTTP_MAX_RECV_BUFFER_SIZE, Numbers.SIZE_1GB);
 
             this.dateAdapterPoolCapacity = getInt(properties, env, PropertyKey.HTTP_TEXT_DATE_ADAPTER_POOL_CAPACITY, 16);
@@ -1607,6 +1641,26 @@ public class PropServerConfiguration implements ServerConfiguration {
                 throw new ServerConfigurationException("HTTP password is set but username is missing. " +
                         "Use the '" + PropertyKey.HTTP_USER.getPropertyPath() + "' configuration property to set a username.");
             }
+            try {
+                this.httpAllowedHosts = HttpAllowedHosts.parse(getString(properties, env, PropertyKey.HTTP_ALLOWED_HOSTS, ""));
+            } catch (IllegalArgumentException e) {
+                throw new ServerConfigurationException(PropertyKey.HTTP_ALLOWED_HOSTS.getPropertyPath() + ": " + e.getMessage());
+            }
+            try {
+                this.httpBrowserAllowedOrigins = BrowserAllowedOrigins.parse(
+                        getString(properties, env, PropertyKey.HTTP_BROWSER_ALLOWED_ORIGINS, "")
+                );
+            } catch (IllegalArgumentException e) {
+                throw new ServerConfigurationException(PropertyKey.HTTP_BROWSER_ALLOWED_ORIGINS.getPropertyPath() + ": " + e.getMessage());
+            }
+            // qwp.browser.tls.termination.enabled is the deprecated name of the setting, which only
+            // the QWP WebSocket upgrades read before every HTTP endpoint compared Origin with Host
+            this.isBrowserTlsTerminationEnabled = getBoolean(
+                    properties,
+                    env,
+                    PropertyKey.BROWSER_TLS_TERMINATION_ENABLED,
+                    getBoolean(properties, env, PropertyKey.QWP_BROWSER_TLS_TERMINATION_ENABLED, false)
+            );
 
             if (loadAdditionalConfigurations && httpServerEnabled) {
                 this.jsonQueryConnectionCheckFrequency = getInt(properties, env, PropertyKey.HTTP_JSON_QUERY_CONNECTION_CHECK_FREQUENCY, 1_000_000);
@@ -1709,10 +1763,19 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.walApplyWorkerYieldThreshold = getLong(properties, env, PropertyKey.WAL_APPLY_WORKER_YIELD_THRESHOLD, 1000);
 
             // live-view config
+            this.isLiveViewCheckpointAdaptiveCadenceEnabled = getBoolean(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ADAPTIVE_CADENCE_ENABLED, true);
             this.liveViewCheckpointCompactionInterval = getLong(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_COMPACTION_INTERVAL, 0L);
             this.liveViewCheckpointMaxDurationMicros = getMicros(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_MAX_DURATION_MICROS, 5L * Micros.MINUTE_MICROS);
             this.liveViewCheckpointPurgeInterval = getLong(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_PURGE_INTERVAL, 1L);
+            this.liveViewCheckpointRepairMaxChainedBoundaries = getInt(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_MAX_CHAINED_BOUNDARIES, 256);
+            this.isLiveViewCheckpointRepairIsolatedRuntimeEnabled = getBoolean(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_ISOLATED_RUNTIME_ENABLED, true);
+            this.isLiveViewCheckpointRepairPerSegmentEnabled = getBoolean(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_PER_SEGMENT_ENABLED, true);
             this.liveViewCheckpointRepairReplayMaxRows = getLong(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, 1_000_000L);
+            this.isLiveViewCheckpointRepairKeyedReplayEnabled = getBoolean(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_REPLAY_ENABLED, true);
+            this.isLiveViewCheckpointRepairOpenSegmentKeyedReplayEnabled = getBoolean(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_OPEN_SEGMENT_KEYED_REPLAY_ENABLED, true);
+            this.isLiveViewCheckpointRepairSegmentYieldEnabled = getBoolean(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SEGMENT_YIELD_ENABLED, true);
+            this.isLiveViewCheckpointRepairSparsePublicationEnabled = getBoolean(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SPARSE_PUBLICATION_ENABLED, true);
+            this.liveViewCheckpointRepairKeyedScanIndexOpenRows = getLong(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_KEYED_SCAN_INDEX_OPEN_ROWS, 256L);
             this.liveViewCheckpointRepairScanMaxKeys = getLong(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, 100_000L);
             this.liveViewCheckpointRepairScanMaxRows = getLong(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_ROWS, 1_000_000L);
             this.liveViewCheckpointRows = getLong(properties, env, PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000L);
@@ -1729,7 +1792,9 @@ public class PropServerConfiguration implements ServerConfiguration {
             // failing the start. The minValue overload rejects zero and negatives at parse time.
             this.liveViewInMemoryBufferInitialBytes = getLongSize(properties, env, PropertyKey.CAIRO_LIVE_VIEW_IN_MEMORY_BUFFER_INITIAL_BYTES, 64L * 1024L, 1);
             this.liveViewInMemoryMaxMicros = getMicros(properties, env, PropertyKey.CAIRO_LIVE_VIEW_IN_MEMORY_MAX, 60L * Micros.MINUTE_MICROS);
+            this.liveViewPartitionCompactStalePercent = getIntPercentage(properties, env, PropertyKey.CAIRO_LIVE_VIEW_PARTITION_COMPACT_STALE_PERCENT, 50);
             this.liveViewPartitionCompactThreshold = getInt(properties, env, PropertyKey.CAIRO_LIVE_VIEW_PARTITION_COMPACT_THRESHOLD, 100_000);
+            this.isLiveViewRebuildRestatementGuardEnabled = getBoolean(properties, env, PropertyKey.CAIRO_LIVE_VIEW_REBUILD_RESTATEMENT_GUARD_ENABLED, true);
             this.liveViewRefreshTurnMaxCommits = getInt(properties, env, PropertyKey.CAIRO_LIVE_VIEW_REFRESH_TURN_MAX_COMMITS, 64);
             this.liveViewRefreshTurnMaxDurationMicros = getMicros(properties, env, PropertyKey.CAIRO_LIVE_VIEW_REFRESH_TURN_MAX_DURATION_MICROS, 50_000L);
             // Live views own their pool rather than borrowing the mat-view one: the count is the
@@ -1782,6 +1847,10 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.viewCompilerWorkerAffinity = getAffinity(properties, env, PropertyKey.VIEW_COMPILER_WORKER_AFFINITY, viewCompilerWorkerCount);
             this.viewCompilerWorkerYieldThreshold = getLong(properties, env, PropertyKey.VIEW_COMPILER_WORKER_YIELD_THRESHOLD, 1000);
             this.viewCompilerWorkerHaltOnError = getBoolean(properties, env, PropertyKey.VIEW_COMPILER_WORKER_HALT_ON_ERROR, false);
+            this.viewCompileBusyRetryTimeout = getMillis(properties, env, PropertyKey.CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT, 1000);
+            if (viewCompileBusyRetryTimeout < 0) {
+                throw new ServerConfigurationException(PropertyKey.CAIRO_VIEW_COMPILE_BUSY_RETRY_TIMEOUT.getPropertyPath() + " must not be negative");
+            }
 
             // Export pool configuration
             this.exportWorkerCount = getInt(properties, env, PropertyKey.EXPORT_WORKER_COUNT, cpuExportWorkers);
@@ -1853,6 +1922,13 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.sqlCharacterStoreCapacity = getInt(properties, env, PropertyKey.CAIRO_CHARACTER_STORE_CAPACITY, 1024);
             this.sqlCharacterStoreSequencePoolCapacity = getInt(properties, env, PropertyKey.CAIRO_CHARACTER_STORE_SEQUENCE_POOL_CAPACITY, 64);
             this.sqlColumnPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_COLUMN_POOL_CAPACITY, 4096);
+            this.sqlExpressionMaxDepth = getInt(properties, env, PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 1000);
+            if (sqlExpressionMaxDepth < 1) {
+                throw new ServerConfigurationException(
+                        PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH.getPropertyPath()
+                                + " must be between 1 and " + Integer.MAX_VALUE
+                );
+            }
             this.sqlExpressionPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_EXPRESSION_POOL_CAPACITY, 8192);
             this.sqlFastMapLoadFactor = getDouble(properties, env, PropertyKey.CAIRO_FAST_MAP_LOAD_FACTOR, "0.7");
             this.sqlJoinContextPoolCapacity = getInt(properties, env, PropertyKey.CAIRO_SQL_JOIN_CONTEXT_POOL_CAPACITY, 64);
@@ -1891,9 +1967,11 @@ public class PropServerConfiguration implements ServerConfiguration {
             warnIfMaxBytesBelowPageSize(properties, env,
                     PropertyKey.CAIRO_SQL_SORT_LIGHT_VALUE_MAX_BYTES, this.sqlSortLightValueMaxBytes,
                     PropertyKey.CAIRO_SQL_SORT_LIGHT_VALUE_PAGE_SIZE, this.sqlSortLightValuePageSize);
-            this.sqlHashJoinValuePageSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 16777216);
+            // divisor-only RecordChain page, as sort.value.page.size below.
+            this.sqlHashJoinValuePageSize = Math.max(1, getIntSize(properties, env, PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 16777216));
             this.sqlHashJoinValueMaxPages = getIntSize(properties, env, PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, Integer.MAX_VALUE);
             this.sqlLatestByJitEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_LATEST_BY_JIT_ENABLED, true);
+            this.sqlLegacyPlannerEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, false);
             this.sqlLatestByRowCount = getInt(properties, env, PropertyKey.CAIRO_SQL_LATEST_BY_ROW_COUNT, 1000);
             this.sqlHashJoinLightValuePageSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 128 * 1024);
             validatePageSizeAtLeast(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, this.sqlHashJoinLightValuePageSize, MIN_VALUE_HEAP_PAGE_SIZE);
@@ -1918,6 +1996,7 @@ public class PropServerConfiguration implements ServerConfiguration {
                 default -> PostingIndexUtils.ENCODING_ADAPTIVE;
             };
             this.postingIndexAdaptiveDeltaAtOrAbove = getInt(properties, env, PropertyKey.CAIRO_POSTING_INDEX_ADAPTIVE_DELTA_AT_OR_ABOVE, 2000);
+            this.postingIndexDirectKeyFloor = getInt(properties, env, PropertyKey.DEBUG_CAIRO_POSTING_INDEX_DIRECT_KEY_FLOOR, PostingIndexWriter.DIRECT_KEY_FLOOR);
             this.postingIndexerSpillBytesMax = getLongSize(properties, env, PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 256L << 20);
             this.postingSealGenThreshold = getInt(properties, env, PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, 16);
             this.postingSealPurgeOutboxMax = getInt(properties, env, PropertyKey.CAIRO_POSTING_SEAL_PURGE_OUTBOX_MAX, 8192);
@@ -1983,6 +2062,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.writerMiscAppendPageSize = Files.ceilPageSize(getLongSize(properties, env, PropertyKey.CAIRO_WRITER_MISC_APPEND_PAGE_SIZE, Files.PAGE_SIZE));
             this.symbolTableMinAllocationPageSize = Files.ceilPageSize(getLongSize(properties, env, PropertyKey.CAIRO_SYMBOL_TABLE_MIN_ALLOCATION_PAGE_SIZE, Files.PAGE_SIZE));
             this.symbolTableMaxAllocationPageSize = Files.ceilPageSize(getLongSize(properties, env, PropertyKey.CAIRO_SYMBOL_TABLE_MAX_ALLOCATION_PAGE_SIZE, 8 * 1024 * 1024));
+            this.symbolCacheMaxSize = getLongSize(properties, env, PropertyKey.CAIRO_SYMBOL_CACHE_MAX_SIZE, 256 * Numbers.SIZE_1MB, 0);
 
             this.sqlSampleByIndexSearchPageSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_SAMPLEBY_PAGE_SIZE, 0);
             this.sqlSampleByDefaultAlignment = getBoolean(properties, env, PropertyKey.CAIRO_SQL_SAMPLEBY_DEFAULT_ALIGNMENT_CALENDAR, true);
@@ -2017,6 +2097,11 @@ public class PropServerConfiguration implements ServerConfiguration {
             validatePageFrameRows(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, this.sqlPageFrameMaxRows);
             validatePageFrameRows(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MIN_ROWS, this.sqlSmallPageFrameMinRows);
             validatePageFrameRows(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MAX_ROWS, this.sqlSmallPageFrameMaxRows);
+            // 0 gives every page frame its regular size, and a count above that size changes no frame.
+            this.sqlPageFrameRampStartRows = getInt(properties, env, PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 1_000);
+            if (sqlPageFrameRampStartRows < 0) {
+                throw new ServerConfigurationException(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS.getPropertyPath() + " must not be negative");
+            }
 
             this.sqlJitMode = getSqlJitMode(properties, env);
             this.sqlJitIRMemoryPageSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_JIT_IR_MEMORY_PAGE_SIZE, 8 * 1024);
@@ -2080,7 +2165,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.o3PartitionClusterBinWidth = Math.max(1, getMicros(properties, env, PropertyKey.CAIRO_O3_PARTITION_CLUSTER_BIN_WIDTH, Micros.MINUTE_MICROS));
             this.o3PartitionClusterMaxBins = Math.max(1, Math.min(1 << 20, getInt(properties, env, PropertyKey.CAIRO_O3_PARTITION_CLUSTER_MAX_BINS, 4096)));
             this.o3PartitionPreSplitMinPieceMultiple = Math.max(1, getInt(properties, env, PropertyKey.CAIRO_O3_PARTITION_PRESPLIT_MIN_PIECE_MULTIPLE, 2));
-            this.o3PartitionMergeAppendEnabled = getBoolean(properties, env, PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, false);
+            this.o3PartitionMergeAppendEnabled = getBoolean(properties, env, PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, true);
             this.o3PartitionMergeAppendFrameCacheSize = Math.max(0, getInt(properties, env, PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_FRAME_CACHE_SIZE, 2));
             this.partitionCompactionDeadRowsRatio = getDouble(properties, env, PropertyKey.CAIRO_PARTITION_COMPACTION_DEAD_ROWS_RATIO, "1.0");
             // Defaults below the waste ratio, so lowering dead.rows.ratio on its own never leaves an invalid pair.
@@ -2222,11 +2307,18 @@ public class PropServerConfiguration implements ServerConfiguration {
                 );
             }
             this.cairoSqlLegacyOperatorPrecedence = getBoolean(properties, env, PropertyKey.CAIRO_SQL_LEGACY_OPERATOR_PRECEDENCE, false);
-            this.cairoSqlLegacyUnionColumnPropagation = getBoolean(properties, env, PropertyKey.CAIRO_SQL_LEGACY_UNION_COLUMN_PROPAGATION, false);
             this.sqlWindowInitialRangeBufferSize = getInt(properties, env, PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE, 32);
+            // Partitioned range-frame rings and cume_dist slices require capacity >= 1;
+            // a capacity below 1 breaks ring indexing and lets partitions alias offset 0.
+            if (this.sqlWindowInitialRangeBufferSize < 1) {
+                throw ServerConfigurationException.forInvalidKey(
+                        PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE.getPropertyPath(),
+                        this.sqlWindowInitialRangeBufferSize + ", expected 1 or more"
+                );
+            }
             this.sqlTxnScoreboardEntryCount = Numbers.ceilPow2(getInt(properties, env, PropertyKey.CAIRO_O3_TXN_SCOREBOARD_ENTRY_COUNT, 16384));
             this.sqlTimerShardCount = Math.max(1, getInt(properties, env, PropertyKey.CAIRO_TIMER_SHARDS,
-                    Math.min(4, Math.max(1, Runtime.getRuntime().availableProcessors() / 4))));
+                    Math.min(4, Math.max(1, cpuAvailable / 4))));
             this.latestByQueueCapacity = Numbers.ceilPow2(getInt(properties, env, PropertyKey.CAIRO_LATEST_ON_QUEUE_CAPACITY, 32));
 
             // telemetry config
@@ -2279,18 +2371,12 @@ public class PropServerConfiguration implements ServerConfiguration {
             });
             this.qwpUdpGroupIPv4Address = getIPv4Address(properties, env, PropertyKey.QWP_UDP_JOIN, "224.1.1.1");
             try {
-                this.qwpBrowserAllowedOrigins = QwpBrowserAllowedOrigins.parse(
+                this.qwpBrowserAllowedOrigins = BrowserAllowedOrigins.parse(
                         getString(properties, env, PropertyKey.QWP_BROWSER_ALLOWED_ORIGINS, "")
                 );
             } catch (IllegalArgumentException e) {
                 throw new ServerConfigurationException(PropertyKey.QWP_BROWSER_ALLOWED_ORIGINS.getPropertyPath() + ": " + e.getMessage());
             }
-            this.qwpBrowserTlsTerminationEnabled = getBoolean(
-                    properties,
-                    env,
-                    PropertyKey.QWP_BROWSER_TLS_TERMINATION_ENABLED,
-                    false
-            );
             this.qwpEgressForcedZstdLevel = getInt(
                     properties,
                     env,
@@ -2550,6 +2636,7 @@ public class PropServerConfiguration implements ServerConfiguration {
                     sharedWorkerSleepThreshold,
                     sharedWorkerSleepTimeout
             );
+            placeNetworkPools(properties, env);
 
             final int queryWorkers = configureSharedThreadPool(
                     properties,
@@ -2664,6 +2751,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.sqlParallelWindowJoinEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_WINDOW_JOIN_ENABLED, defaultParallelSqlEnabled);
             this.sqlParallelGroupByEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_ENABLED, defaultParallelSqlEnabled);
             this.sqlParallelHashJoinGroupByEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_ENABLED, defaultParallelSqlEnabled);
+            this.sqlStreamGroupByEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_STREAM_GROUPBY_ENABLED, true);
             this.sqlParallelHashJoinGroupByBuildParallelMinRows = getLong(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 300_000);
             if (sqlParallelHashJoinGroupByBuildParallelMinRows < 0) {
                 throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS.getPropertyPath(),
@@ -2693,6 +2781,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.walParallelExecutionEnabled = getBoolean(properties, env, PropertyKey.CAIRO_WAL_APPLY_PARALLEL_SQL_ENABLED, true);
             this.matViewParallelExecutionEnabled = getBoolean(properties, env, PropertyKey.CAIRO_MAT_VIEW_PARALLEL_SQL_ENABLED, cpuAvailable >= 4);
             this.matViewCoveringIndexEnabled = getBoolean(properties, env, PropertyKey.CAIRO_MAT_VIEW_COVERING_INDEX_ENABLED, false);
+            this.isMatViewRefreshLimitWallClockEnabled = getBoolean(properties, env, PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, false);
             this.sqlParallelWorkStealingThreshold = getInt(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_THRESHOLD, 16);
             this.sqlParallelWorkStealingSpinTimeout = getNanos(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_SPIN_TIMEOUT, 50_000);
             this.sqlParquetCacheMemorySize = Math.max(getLongSize(properties, env, PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256L * Numbers.SIZE_1MB), 0L);
@@ -3272,6 +3361,24 @@ public class PropServerConfiguration implements ServerConfiguration {
         return properties.getProperty(key.getPropertyPath()) != null;
     }
 
+    // Logs that the shared network pool's group count doesn't reach an enabled server that runs on
+    // a pool of its own, unless that pool has a group count of its own.
+    private void logOwnPoolNotSplit(
+            String label,
+            String poolDescription,
+            @Nullable String disabledReason,
+            int workerCount,
+            int groupCount,
+            PropertyKey groupsKey
+    ) {
+        if (disabledReason == null && workerCount > 0 && groupCount < 2) {
+            final String sharedGroupsKey = PropertyKey.SHARED_NETWORK_WORKER_GROUPS.getPropertyPath();
+            final String groupsKeyPath = groupsKey.getPropertyPath();
+            log.advisory().$(label).$(" workers not split: ").$(sharedGroupsKey)
+                    .$(" doesn't reach ").$(poolDescription).$(", which ").$(groupsKeyPath).$(" splits").$();
+        }
+    }
+
     private void parseMatViewRefreshBlockList(String value) {
         matViewRefreshBlockList.clear();
         if (value == null) {
@@ -3304,6 +3411,122 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
     }
 
+    // Runs a network pool's groups, a multiple of the CPU socket count, on the CPUs of their CPU
+    // sockets: the first groupCount / socketCount groups on the first CPU socket, and so on.
+    private void pinNetworkGroups(
+            NetworkPoolGroups pool,
+            String label,
+            int workerCount,
+            int groupCount,
+            int[][] socketCpus,
+            int[] socketIds
+    ) {
+        final int groupsPerSocket = groupCount / socketCpus.length;
+        final int[][] groupCpus = new int[groupCount][];
+        // for example "group 0 workers 0-94 on CPUs 0-95 (socket 0), group 1 workers 95-189 on CPUs 96-191 (socket 1)"
+        final StringBuilder groups = new StringBuilder();
+        int firstWorker = 0;
+        for (int g = 0; g < groupCount; g++) {
+            final int socket = g / groupsPerSocket;
+            groupCpus[g] = socketCpus[socket];
+            int lastWorker = firstWorker;
+            while (lastWorker + 1 < workerCount && WorkerPool.getGroup(lastWorker + 1, groupCount, workerCount) == g) {
+                lastWorker++;
+            }
+            if (g > 0) {
+                groups.append(", ");
+            }
+            groups.append("group ").append(g)
+                    .append(" workers ").append(firstWorker).append('-').append(lastWorker)
+                    .append(" on CPUs ").append(CpuTopology.formatCpuList(socketCpus[socket]))
+                    .append(" (socket ").append(socketIds[socket]).append(')');
+            firstWorker = lastWorker + 1;
+        }
+        pool.setGroups(groupCount, groupCpus);
+        final String groupsText = groups.toString();
+        log.info().$(label).$(" workers split by CPU socket: ").$(groupsText).$();
+    }
+
+    // Splits each network pool whose group count is above 1 and that hosts an enabled server, and
+    // logs why a group count above 1 has no effect.
+    private void placeNetworkPools(Properties properties, @Nullable Map<String, String> env) throws ServerConfigurationException {
+        final int sharedGroupCount = readNetworkGroupCount(properties, env, PropertyKey.SHARED_NETWORK_WORKER_GROUPS);
+        final int httpGroupCount = readNetworkGroupCount(properties, env, PropertyKey.HTTP_WORKER_GROUPS);
+        final int pgGroupCount = readNetworkGroupCount(properties, env, PropertyKey.PG_WORKER_GROUPS);
+        final int ilpGroupCount = readNetworkGroupCount(properties, env, PropertyKey.LINE_TCP_IO_WORKER_GROUPS);
+        final String httpDisabledReason = httpServerEnabled ? null : PropertyKey.HTTP_ENABLED.getPropertyPath() + "=false";
+        final String pgDisabledReason = pgEnabled ? null : PropertyKey.PG_ENABLED.getPropertyPath() + "=false";
+        final String ilpDisabledReason = !lineTcpEnabled
+                ? PropertyKey.LINE_TCP_ENABLED.getPropertyPath() + "=false"
+                : isReadOnlyInstance ? "ILP/TCP doesn't run on a read-only instance" : null;
+        if (sharedGroupCount > 1) {
+            final boolean isHostingServer = (httpDisabledReason == null && httpWorkerCount < 1)
+                    || (pgDisabledReason == null && pgWorkerCount < 1)
+                    || (ilpDisabledReason == null && lineTcpIOWorkerCount < 1);
+            if (isHostingServer) {
+                splitNetworkPool(
+                        sharedWorkerPoolNetworkConfiguration,
+                        "network",
+                        PropertyKey.SHARED_NETWORK_WORKER_GROUPS,
+                        sharedGroupCount,
+                        sharedWorkerPoolNetworkConfiguration.sharedWorkerCount,
+                        sharedWorkerPoolNetworkConfiguration.sharedWorkerAffinity,
+                        PropertyKey.SHARED_NETWORK_WORKER_AFFINITY
+                );
+            } else {
+                log.advisory().$("network workers not split: the shared network pool hosts no HTTP, PostgreSQL wire or ILP/TCP server").$();
+            }
+            // the shared group count doesn't reach a server on a pool of its own
+            logOwnPoolNotSplit("http", "the HTTP server's own pool", httpDisabledReason, httpWorkerCount, httpGroupCount, PropertyKey.HTTP_WORKER_GROUPS);
+            logOwnPoolNotSplit("pgwire", "the PostgreSQL wire server's own pool", pgDisabledReason, pgWorkerCount, pgGroupCount, PropertyKey.PG_WORKER_GROUPS);
+            logOwnPoolNotSplit("ilpio", "the ILP/TCP server's own IO pool", ilpDisabledReason, lineTcpIOWorkerCount, ilpGroupCount, PropertyKey.LINE_TCP_IO_WORKER_GROUPS);
+        }
+        splitDedicatedPool(
+                (PropHttpServerConfiguration) httpServerConfiguration,
+                "http",
+                "the HTTP server",
+                PropertyKey.HTTP_WORKER_GROUPS,
+                httpGroupCount,
+                httpDisabledReason,
+                httpWorkerCount,
+                PropertyKey.HTTP_WORKER_COUNT,
+                httpWorkerAffinity,
+                PropertyKey.HTTP_WORKER_AFFINITY
+        );
+        splitDedicatedPool(
+                pgConfiguration,
+                "pgwire",
+                "the PostgreSQL wire server",
+                PropertyKey.PG_WORKER_GROUPS,
+                pgGroupCount,
+                pgDisabledReason,
+                pgWorkerCount,
+                PropertyKey.PG_WORKER_COUNT,
+                pgWorkerAffinity,
+                PropertyKey.PG_WORKER_AFFINITY
+        );
+        splitDedicatedPool(
+                lineTcpIOWorkerPoolConfiguration,
+                "ilpio",
+                "ILP/TCP",
+                PropertyKey.LINE_TCP_IO_WORKER_GROUPS,
+                ilpGroupCount,
+                ilpDisabledReason,
+                lineTcpIOWorkerCount,
+                PropertyKey.LINE_TCP_IO_WORKER_COUNT,
+                lineTcpIOWorkerAffinity,
+                PropertyKey.LINE_TCP_IO_WORKER_AFFINITY
+        );
+    }
+
+    private int readNetworkGroupCount(Properties properties, @Nullable Map<String, String> env, PropertyKey key) throws ServerConfigurationException {
+        final int groupCount = getInt(properties, env, key, 1);
+        if (groupCount < 1) {
+            throw ServerConfigurationException.forInvalidKey(key.getPropertyPath(), groupCount + ", expected 1 or more");
+        }
+        return groupCount;
+    }
+
     private WorkerPoolMode readWorkerPoolMode(
             Properties properties,
             @Nullable Map<String, String> env,
@@ -3313,6 +3536,113 @@ public class PropServerConfiguration implements ServerConfiguration {
         return getBoolean(properties, env, key, isFiberHostByDefault)
                 ? WorkerPoolMode.FIBER_HOST
                 : WorkerPoolMode.LEGACY;
+    }
+
+    // Splits a server's own pool when its group count is above 1, or logs why the count has no effect.
+    private void splitDedicatedPool(
+            NetworkPoolGroups pool,
+            String label,
+            String serverName,
+            PropertyKey groupsKey,
+            int groupCount,
+            @Nullable String disabledReason,
+            int workerCount,
+            PropertyKey workerCountKey,
+            @Nullable int[] affinity,
+            PropertyKey affinityKey
+    ) {
+        if (groupCount < 2) {
+            return;
+        }
+        if (disabledReason != null) {
+            log.advisory().$(label).$(" workers not split: ").$(disabledReason).$();
+            return;
+        }
+        if (workerCount < 1) {
+            final String workerCountKeyPath = workerCountKey.getPropertyPath();
+            final String sharedGroupsKey = PropertyKey.SHARED_NETWORK_WORKER_GROUPS.getPropertyPath();
+            log.advisory().$(label).$(" workers not split: ").$(workerCountKeyPath).$('=').$(workerCount)
+                    .$(" runs ").$(serverName).$(" on the shared network pool, which ").$(sharedGroupsKey)
+                    .$(" splits").$();
+            return;
+        }
+        splitNetworkPool(pool, label, groupsKey, groupCount, workerCount, affinity, affinityKey);
+    }
+
+    // Splits a network pool into requestedGroupCount worker groups, so that each server on it gets
+    // one dispatcher per group, and logs the outcome. Each group needs MIN_NETWORK_GROUP_WORKERS
+    // workers, so a pool too small for the requested count gets fewer groups, and no pool gets more
+    // than MAX_NETWORK_GROUP_COUNT. On a layout of several
+    // CPU sockets that passes the checks of CpuTopology, groups that divide evenly over the CPU
+    // sockets run on their CPU socket's CPUs. Groups on any other layout, one CPU socket included,
+    // run on all the allowed CPUs: the gain comes from the extra dispatchers, which pay off on one
+    // CPU socket too.
+    private void splitNetworkPool(
+            NetworkPoolGroups pool,
+            String label,
+            PropertyKey groupsKey,
+            int requestedGroupCount,
+            int workerCount,
+            @Nullable int[] affinity,
+            PropertyKey affinityKey
+    ) {
+        final String groupsKeyPath = groupsKey.getPropertyPath();
+        final CpuTopology topology = createCpuTopology();
+        if (topology == null) {
+            log.advisory().$(label).$(" workers not split: ").$(groupsKeyPath)
+                    .$(" applies on Linux only, where SO_REUSEPORT spreads connections over the groups' listeners").$();
+            return;
+        }
+        final int fillableGroupCount = workerCount / MIN_NETWORK_GROUP_WORKERS;
+        final int groupCount = Math.min(Math.min(requestedGroupCount, MAX_NETWORK_GROUP_COUNT), fillableGroupCount);
+        if (groupCount < 2) {
+            log.advisory().$(label).$(" workers not split: ").$(workerCount).$(' ').$(label)
+                    .$(" workers cannot fill 2 groups of ").$(MIN_NETWORK_GROUP_WORKERS).$();
+            return;
+        }
+        if (groupCount < requestedGroupCount) {
+            if (groupCount == fillableGroupCount) {
+                log.advisory().$(groupsKeyPath).$('=').$(requestedGroupCount)
+                        .$(" reduced to ").$(groupCount)
+                        .$(": ").$(workerCount).$(' ').$(label).$(" workers fill ").$(groupCount)
+                        .$(" groups of ").$(MIN_NETWORK_GROUP_WORKERS).$();
+            } else {
+                log.advisory().$(groupsKeyPath).$('=').$(requestedGroupCount)
+                        .$(" reduced to ").$(groupCount)
+                        .$(", the most groups a network pool splits into").$();
+            }
+        }
+        pool.setGroups(groupCount, null);
+        if (affinity != null) {
+            for (int cpu : affinity) {
+                if (cpu > -1) {
+                    final String affinityKeyPath = affinityKey.getPropertyPath();
+                    log.info().$(label).$(" workers split into ").$(groupCount).$(" groups without CPU pinning: ")
+                            .$(affinityKeyPath).$(" sets the workers' CPUs").$();
+                    return;
+                }
+            }
+        }
+        final CpuTopology.Layout layout = topology.read();
+        final int[][] socketCpus = layout.getSocketCpus();
+        final int[] socketIds = layout.getSocketIds();
+        final String unpinnedReason;
+        final boolean isUnpinnedWarning;
+        if (socketCpus == null || socketIds == null) {
+            unpinnedReason = layout.getRefusal();
+            isUnpinnedWarning = layout.isRefusalWarning();
+        } else if (groupCount % socketCpus.length != 0) {
+            unpinnedReason = groupCount + " groups don't divide evenly over " + socketCpus.length + " sockets";
+            isUnpinnedWarning = true;
+        } else {
+            pinNetworkGroups(pool, label, workerCount, groupCount, socketCpus, socketIds);
+            return;
+        }
+        final String description = layout.getDescription();
+        (isUnpinnedWarning ? log.advisory() : log.info())
+                .$(label).$(" workers split into ").$(groupCount)
+                .$(" groups without CPU pinning: ").$(unpinnedReason)
+                .$(" [layout=").$(description).I$();
     }
 
     private void validateHttpConnectionLimits(
@@ -3401,6 +3731,14 @@ public class PropServerConfiguration implements ServerConfiguration {
                         .$();
             }
         }
+    }
+
+    /**
+     * The source of the CPU socket layout that places the groups of a split network pool, or null
+     * where worker groups don't apply.
+     */
+    protected @Nullable CpuTopology createCpuTopology() {
+        return Os.isLinux() ? new CpuTopology() : null;
     }
 
     protected String getAcceptingWrites() {
@@ -3869,20 +4207,30 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
     }
 
-    private abstract static class PropFiberWorkerPoolConfiguration implements WorkerPoolConfiguration {
+    // a network pool configuration that takes the worker groups placeNetworkPools() decides
+    private interface NetworkPoolGroups {
+        void setGroups(int groupCount, @Nullable int[][] groupCpus);
+    }
+
+    private abstract static class PropFiberWorkerPoolConfiguration implements WorkerPoolConfiguration, NetworkPoolGroups {
         private int fiberMaxLiveCount;
         private int fiberMountBudget = WorkerPoolConfiguration.super.getFiberMountBudget();
         private int fiberRetainedCount;
+        private int groupCount = 1;
+        private @Nullable int[][] groupCpus;
 
         protected PropFiberWorkerPoolConfiguration() {
         }
 
+        // copies the fiber limits and the worker groups
         protected PropFiberWorkerPoolConfiguration(WorkerPoolConfiguration configuration) {
             configureFiber(
                     configuration.getFiberMaxLiveCount(),
                     configuration.getFiberMountBudget(),
                     configuration.getFiberRetainedCount()
             );
+            this.groupCount = configuration.getGroupCount();
+            this.groupCpus = configuration.getGroupCpus();
         }
 
         @Override
@@ -3902,6 +4250,22 @@ public class PropServerConfiguration implements ServerConfiguration {
             return fiberRetainedCount > 0
                     ? fiberRetainedCount
                     : WorkerPoolConfiguration.super.getFiberRetainedCount();
+        }
+
+        @Override
+        public int getGroupCount() {
+            return groupCount;
+        }
+
+        @Override
+        public @Nullable int[][] getGroupCpus() {
+            return groupCpus;
+        }
+
+        @Override
+        public void setGroups(int groupCount, @Nullable int[][] groupCpus) {
+            this.groupCount = groupCount;
+            this.groupCpus = groupCpus;
         }
 
         private void configureFiber(int maxLiveCount, int mountBudget, int retainedCount) {
@@ -4011,6 +4375,8 @@ public class PropServerConfiguration implements ServerConfiguration {
             registerObsolete("shared.worker.affinity", PropertyKey.SHARED_NETWORK_WORKER_AFFINITY, PropertyKey.SHARED_QUERY_WORKER_AFFINITY, PropertyKey.SHARED_WRITE_WORKER_AFFINITY);
 
             registerDeprecated(PropertyKey.CAIRO_TXN_SCOREBOARD_FORMAT);
+            // the planner propagates UNION columns by position whatever it says
+            registerDeprecated(PropertyKey.CAIRO_SQL_LEGACY_UNION_COLUMN_PROPAGATION);
             registerDeprecated(
                     PropertyKey.HTTP_MIN_BIND_TO,
                     PropertyKey.HTTP_MIN_NET_BIND_TO
@@ -4188,6 +4554,10 @@ public class PropServerConfiguration implements ServerConfiguration {
             registerDeprecated(PropertyKey.PG_UPDATE_CACHE_ENABLED);
             registerDeprecated(PropertyKey.PG_UPDATE_CACHE_BLOCK_COUNT);
             registerDeprecated(PropertyKey.PG_UPDATE_CACHE_ROW_COUNT);
+            registerDeprecated(
+                    PropertyKey.QWP_BROWSER_TLS_TERMINATION_ENABLED,
+                    PropertyKey.BROWSER_TLS_TERMINATION_ENABLED
+            );
         }
 
         public ValidationResult validate(Properties properties) {
@@ -4811,6 +5181,16 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public long getLiveViewCheckpointRepairKeyedScanIndexOpenRows() {
+            return liveViewCheckpointRepairKeyedScanIndexOpenRows;
+        }
+
+        @Override
+        public int getLiveViewCheckpointRepairMaxChainedBoundaries() {
+            return liveViewCheckpointRepairMaxChainedBoundaries;
+        }
+
+        @Override
         public long getLiveViewCheckpointRepairReplayMaxRows() {
             return liveViewCheckpointRepairReplayMaxRows;
         }
@@ -4853,6 +5233,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public long getLiveViewInMemoryMaxMicros() {
             return liveViewInMemoryMaxMicros;
+        }
+
+        @Override
+        public int getLiveViewPartitionCompactStalePercent() {
+            return liveViewPartitionCompactStalePercent;
         }
 
         @Override
@@ -5381,6 +5766,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public int getPostingIndexDirectKeyFloor() {
+            return postingIndexDirectKeyFloor;
+        }
+
+        @Override
         public byte getPostingIndexRowIdEncoding() {
             return postingIndexRowIdEncoding;
         }
@@ -5586,6 +5976,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public int getSqlExpressionMaxDepth() {
+            return sqlExpressionMaxDepth;
+        }
+
+        @Override
         public int getSqlExpressionPoolCapacity() {
             return sqlExpressionPoolCapacity;
         }
@@ -5743,6 +6138,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getSqlPageFrameMinRows() {
             return sqlPageFrameMinRows;
+        }
+
+        @Override
+        public int getSqlPageFrameRampStartRows() {
+            return sqlPageFrameRampStartRows;
         }
 
         @Override
@@ -5931,6 +6331,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public long getSymbolCacheMaxSize() {
+            return symbolCacheMaxSize;
+        }
+
+        @Override
         public int getSymbolPatternIndexThreshold() {
             return sqlSymbolPatternIndexThreshold;
         }
@@ -5981,6 +6386,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public long getTableStorageCacheTTL() {
+            return cairoTableStorageCacheTTL;
+        }
+
+        @Override
         public @NotNull TelemetryConfiguration getTelemetryConfiguration() {
             return telemetryConfiguration;
         }
@@ -6013,6 +6423,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getVectorAggregateQueueCapacity() {
             return vectorAggregateQueueCapacity;
+        }
+
+        @Override
+        public long getViewCompileBusyRetryTimeout() {
+            return viewCompileBusyRetryTimeout;
         }
 
         @Override
@@ -6217,11 +6632,6 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
-        public boolean isCairoSqlLegacyUnionColumnPropagation() {
-            return cairoSqlLegacyUnionColumnPropagation;
-        }
-
-        @Override
         public boolean isCheckpointRecoveryEnabled() {
             return checkpointRecoveryEnabled;
         }
@@ -6262,8 +6672,48 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public boolean isLiveViewCheckpointAdaptiveCadenceEnabled() {
+            return isLiveViewCheckpointAdaptiveCadenceEnabled;
+        }
+
+        @Override
+        public boolean isLiveViewCheckpointRepairIsolatedRuntimeEnabled() {
+            return isLiveViewCheckpointRepairIsolatedRuntimeEnabled;
+        }
+
+        @Override
+        public boolean isLiveViewCheckpointRepairKeyedReplayEnabled() {
+            return isLiveViewCheckpointRepairKeyedReplayEnabled;
+        }
+
+        @Override
+        public boolean isLiveViewCheckpointRepairOpenSegmentKeyedReplayEnabled() {
+            return isLiveViewCheckpointRepairOpenSegmentKeyedReplayEnabled;
+        }
+
+        @Override
+        public boolean isLiveViewCheckpointRepairPerSegmentEnabled() {
+            return isLiveViewCheckpointRepairPerSegmentEnabled;
+        }
+
+        @Override
+        public boolean isLiveViewCheckpointRepairSegmentYieldEnabled() {
+            return isLiveViewCheckpointRepairSegmentYieldEnabled;
+        }
+
+        @Override
+        public boolean isLiveViewCheckpointRepairSparsePublicationEnabled() {
+            return isLiveViewCheckpointRepairSparsePublicationEnabled;
+        }
+
+        @Override
         public boolean isLiveViewEnabled() {
             return liveViewEnabled;
+        }
+
+        @Override
+        public boolean isLiveViewRebuildRestatementGuardEnabled() {
+            return isLiveViewRebuildRestatementGuardEnabled;
         }
 
         @Override
@@ -6279,6 +6729,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean isMatViewParallelSqlEnabled() {
             return matViewParallelExecutionEnabled;
+        }
+
+        @Override
+        public boolean isMatViewRefreshLimitWallClockEnabled() {
+            return isMatViewRefreshLimitWallClockEnabled;
         }
 
         @Override
@@ -6357,14 +6812,6 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
-        public boolean isSqlDistinctGroupByRewriteEnabled() {
-            // No production property backs this seam: the rewrite is always on in
-            // a running server. Only tests override it (to reach
-            // DistinctTimeSeriesRecordCursorFactory) via a CairoConfiguration subclass.
-            return true;
-        }
-
-        @Override
         public boolean isSqlJitDebugEnabled() {
             return sqlJitDebugEnabled;
         }
@@ -6372,6 +6819,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean isSqlLatestByJitEnabled() {
             return sqlLatestByJitEnabled;
+        }
+
+        @Override
+        public boolean isSqlLegacyPlannerEnabled() {
+            return sqlLegacyPlannerEnabled;
         }
 
         @Override
@@ -6417,6 +6869,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean isSqlParquetRowGroupPruningEnabled() {
             return sqlParquetRowGroupPruningEnabled;
+        }
+
+        @Override
+        public boolean isSqlStreamGroupByEnabled() {
+            return sqlStreamGroupByEnabled;
         }
 
         @Override
@@ -6580,6 +7037,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public HttpAllowedHosts getAllowedHosts() {
+            return httpAllowedHosts;
+        }
+
+        @Override
         public int getBindIPv4Address() {
             return httpMinBindIPv4Address;
         }
@@ -6587,6 +7049,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getBindPort() {
             return httpMinBindPort;
+        }
+
+        @Override
+        public BrowserAllowedOrigins getBrowserAllowedOrigins() {
+            return httpBrowserAllowedOrigins;
         }
 
         @Override
@@ -6735,6 +7202,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public boolean isBrowserTlsTerminationEnabled() {
+            return isBrowserTlsTerminationEnabled;
+        }
+
+        @Override
         public boolean isEnabled() {
             return httpMinServerEnabled;
         }
@@ -6775,6 +7247,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public HttpAllowedHosts getAllowedHosts() {
+            return httpAllowedHosts;
+        }
+
+        @Override
         public int getBindIPv4Address() {
             return httpNetBindIPv4Address;
         }
@@ -6782,6 +7259,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getBindPort() {
             return httpNetBindPort;
+        }
+
+        @Override
+        public BrowserAllowedOrigins getBrowserAllowedOrigins() {
+            return httpBrowserAllowedOrigins;
         }
 
         @Override
@@ -6940,13 +7422,18 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
-        public QwpBrowserAllowedOrigins getQwpBrowserAllowedOrigins() {
+        public BrowserAllowedOrigins getQwpBrowserAllowedOrigins() {
             return qwpBrowserAllowedOrigins;
         }
 
         @Override
         public int getRecvBufferSize() {
             return httpRecvBufferSize;
+        }
+
+        @Override
+        public long getRecvTimeSliceMillis() {
+            return httpRecvTimeSliceMillis;
         }
 
         @Override
@@ -7023,6 +7510,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public boolean isBrowserTlsTerminationEnabled() {
+            return isBrowserTlsTerminationEnabled;
+        }
+
+        @Override
         public boolean isEnabled() {
             return httpServerEnabled;
         }
@@ -7040,11 +7532,6 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean isQueryCacheEnabled() {
             return httpSqlCacheEnabled;
-        }
-
-        @Override
-        public boolean isQwpBrowserTlsTerminationEnabled() {
-            return qwpBrowserTlsTerminationEnabled;
         }
 
         @Override
@@ -7209,7 +7696,19 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
     }
 
-    private class PropLineTcpIOWorkerPoolConfiguration implements WorkerPoolConfiguration {
+    private class PropLineTcpIOWorkerPoolConfiguration implements WorkerPoolConfiguration, NetworkPoolGroups {
+        private int groupCount = 1;
+        private @Nullable int[][] groupCpus;
+
+        @Override
+        public int getGroupCount() {
+            return groupCount;
+        }
+
+        @Override
+        public @Nullable int[][] getGroupCpus() {
+            return groupCpus;
+        }
 
         @Override
         public Metrics getMetrics() {
@@ -7249,6 +7748,12 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean haltOnError() {
             return lineTcpIOWorkerPoolHaltOnError;
+        }
+
+        @Override
+        public void setGroups(int groupCount, @Nullable int[][] groupCpus) {
+            this.groupCount = groupCount;
+            this.groupCpus = groupCpus;
         }
     }
 

@@ -37,6 +37,7 @@ import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.NullRecord;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -46,9 +47,9 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.async.UnorderedPageFrameReducer;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
-import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -59,7 +60,6 @@ import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.NullingRecord;
 import io.questdb.griffin.engine.groupby.VirtualFunctionSkewedSymbolRecordCursor;
-import io.questdb.jit.CompiledFilter;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
@@ -68,6 +68,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
@@ -100,23 +101,20 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
             @NotNull ObjList<GroupByFunction> groupByFunctions,
             @Nullable ObjList<ObjList<GroupByFunction>> perWorkerGroupByFunctions,
             @NotNull ObjList<Function> keyFunctions,
-            @NotNull ObjList<ObjList<Function>> perWorkerKeyFunctions,
+            @Nullable ObjList<ObjList<Function>> perWorkerKeyFunctions,
             @NotNull ObjList<Function> recordFunctions,
-            @Nullable CompiledFilter compiledFilter,
-            @Nullable MemoryCARW bindVarMemory,
-            @Nullable ObjList<Function> bindVarFunctions,
-            @Nullable Function filter,
-            @Nullable ObjList<Function> perWorkerFilters,
+            @NotNull AsyncFilterResources filterResources,
             @NotNull ObjList<IntList> groupingSets,
             @NotNull IntList keyColumnIndices,
             int workerCount
-    ) throws SqlException {
+    ) {
         super(metadata);
         try {
             this.base = base;
             this.recordFunctions = recordFunctions;
             this.workerCount = workerCount;
             this.keyColumnCount = keyColumnIndices.size();
+            final boolean hasFilter = filterResources.getFilter() != null;
             final AsyncGroupingSetsAtom atom = new AsyncGroupingSetsAtom(
                     asm,
                     configuration,
@@ -128,11 +126,7 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
                     perWorkerGroupByFunctions,
                     keyFunctions,
                     perWorkerKeyFunctions,
-                    compiledFilter,
-                    bindVarMemory,
-                    bindVarFunctions,
-                    filter,
-                    perWorkerFilters,
+                    filterResources,
                     groupingSets,
                     keyColumnIndices,
                     workerCount
@@ -142,7 +136,7 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
                     configuration,
                     messageBus,
                     atom,
-                    filter != null ? FILTER_AND_AGGREGATE : AGGREGATE,
+                    hasFilter ? FILTER_AND_AGGREGATE : AGGREGATE,
                     workerCount
             );
             this.cursor = new AsyncGroupingSetsCursor(
@@ -151,13 +145,18 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
                     base.getMetadata().getColumnCount(),
                     keyColumnCount
             );
-            // Validates GROUPING() arguments, so it runs only after the atom owns the key and
-            // per-worker functions: close() then frees them when the validation throws.
-            initGroupingFunctions(groupByFunctions, perWorkerGroupByFunctions, groupingSets, keyColumnIndices);
+            initGroupingFunctions(groupByFunctions, perWorkerGroupByFunctions, groupingSets);
         } catch (Throwable th) {
             Misc.free(this, th);
+            Misc.free(filterResources, th);
             throw th;
         }
+    }
+
+    @Override
+    @TestOnly
+    public AsyncGroupingSetsAtom getAtom() {
+        return frameSequence.getAtom();
     }
 
     @Override
@@ -203,23 +202,6 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
             }
         }
         return base.isNonDeterministic();
-    }
-
-    @Override
-    public boolean isStableWithinExecution() {
-        AsyncGroupingSetsAtom atom = frameSequence.getAtom();
-        ObjList<Function> keyFunctions = atom.getOwnerKeyFunctions();
-        for (int i = 0, n = keyFunctions.size(); i < n; i++) {
-            if (!keyFunctions.getQuick(i).isStableWithinExecution()) {
-                return false;
-            }
-        }
-        for (int i = 0, n = recordFunctions.size(); i < n; i++) {
-            if (!recordFunctions.getQuick(i).isStableWithinExecution()) {
-                return false;
-            }
-        }
-        return base.isStableWithinExecution();
     }
 
     @Override
@@ -281,8 +263,13 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
         int slotId = atom.acquireSlot(workerId, owner, circuitBreaker);
         PageFrameMemoryPool memoryPool = null;
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             memoryPool = atom.getFilterContext().getMemoryPool(slotId);
             PageFrameMemory frameMemory = memoryPool.navigateTo(frameIndex);
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            frameRowCount = frameMemory.getRowCount();
             record.init(frameMemory);
             long baseRowId = Rows.toRowID(frameIndex, 0);
             RecordSink recordSink = atom.getRecordSink(slotId);
@@ -293,6 +280,9 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
                 record.setRowIndex(row);
                 aggregateRow(atom, slotId, record, baseRowId + row, recordSink, functionSink, updater);
             }
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 if (memoryPool != null) {
@@ -354,27 +344,16 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
         // navigateTo() decodes the frame and can throw, so it sits inside the try that releases
         // the slot.
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             PageFrameMemory frameMemory = memoryPool.navigateTo(frameIndex);
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            frameRowCount = frameMemory.getRowCount();
             record.init(frameMemory);
 
+            filterContext.filterFrame(slotId, frameMemory, record, frameSequence.getPageFrameAddressCache(), frameRowCount);
             DirectLongList rows = filterContext.getFilteredRows(slotId);
-            rows.clear();
-            CompiledFilter compiledFilter = filterContext.getCompiledFilter();
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
-                AsyncFilterUtils.applyFilter(filterContext.getFilter(slotId), rows, record, frameRowCount);
-            } else {
-                AsyncFilterUtils.applyCompiledFilter(
-                        compiledFilter,
-                        filterContext.getBindVarMemory(),
-                        filterContext.getBindVarFunctions(),
-                        frameMemory,
-                        frameSequence.getPageFrameAddressCache(),
-                        filterContext.getDataAddresses(slotId),
-                        filterContext.getAuxAddresses(slotId),
-                        rows,
-                        frameRowCount
-                );
-            }
 
             long baseRowId = Rows.toRowID(frameIndex, 0);
             RecordSink recordSink = atom.getRecordSink(slotId);
@@ -386,6 +365,9 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
                 record.setRowIndex(row);
                 aggregateRow(atom, slotId, record, baseRowId + row, recordSink, functionSink, updater);
             }
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 memoryPool.releaseDecodedFrameBuffers();
@@ -398,26 +380,24 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
     private static void initGroupingFunctions(
             ObjList<GroupByFunction> ownerFunctions,
             @Nullable ObjList<ObjList<GroupByFunction>> workerFunctions,
-            ObjList<IntList> groupingSets,
-            IntList keyColumnIndices
-    ) throws SqlException {
-        initGroupingFunctions(ownerFunctions, groupingSets, keyColumnIndices);
+            ObjList<IntList> groupingSets
+    ) {
+        initGroupingFunctions(ownerFunctions, groupingSets);
         if (workerFunctions != null) {
             for (int i = 0, n = workerFunctions.size(); i < n; i++) {
-                initGroupingFunctions(workerFunctions.getQuick(i), groupingSets, keyColumnIndices);
+                initGroupingFunctions(workerFunctions.getQuick(i), groupingSets);
             }
         }
     }
 
     private static void initGroupingFunctions(
             ObjList<GroupByFunction> functions,
-            ObjList<IntList> groupingSets,
-            IntList keyColumnIndices
-    ) throws SqlException {
+            ObjList<IntList> groupingSets
+    ) {
         for (int i = 0, n = functions.size(); i < n; i++) {
             GroupByFunction function = functions.getQuick(i);
             if (function instanceof GroupingFunction groupingFunction) {
-                groupingFunction.init(groupingSets, keyColumnIndices);
+                groupingFunction.init(groupingSets);
             }
         }
     }
@@ -426,6 +406,8 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
         private final ObjList<Function> nonGroupByFunctions;
         private final IntList allNullColumns;
         private final int keyColumnCount;
+        // A grouping set that leaves a key out reads NULL in it, so a SYMBOL column's table contains NULL.
+        private final ObjList<NullIncludingSymbolTable> nullSymbolTables = new ObjList<>(0);
         private final int setCount;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private UnorderedPageFrameSequence<AsyncGroupingSetsAtom> frameSequence;
@@ -469,9 +451,15 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
                 } finally {
                     mapCursor = null;
                     isOpen = false;
+                    nullSymbolTables.clear();
                     super.close();
                 }
             }
+        }
+
+        @Override
+        public SymbolTable getSymbolTable(int columnIndex) {
+            return NullIncludingSymbolTable.wrapBorrowed(super.getSymbolTable(columnIndex), columnIndex, nullSymbolTables);
         }
 
         @Override
@@ -489,6 +477,11 @@ public class AsyncGroupingSetsRecordCursorFactory extends AbstractRecordCursorFa
                 }
             }
             return false;
+        }
+
+        @Override
+        public SymbolTable newSymbolTable(int columnIndex) {
+            return NullIncludingSymbolTable.wrapOwned(super.newSymbolTable(columnIndex));
         }
 
         @Override

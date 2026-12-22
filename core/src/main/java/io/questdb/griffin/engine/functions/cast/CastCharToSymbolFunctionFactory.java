@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
@@ -33,9 +34,16 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 
 public class CastCharToSymbolFunctionFactory implements FunctionFactory {
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.SYMBOL;
+    }
+
     @Override
     public String getSignature() {
         return "cast(Ak)";
@@ -47,10 +55,14 @@ public class CastCharToSymbolFunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             final char value = arg.getChar(null);
             if (value == 0) {
+                Misc.freeObjList(args);
                 return SymbolConstant.NULL;
             }
-            return SymbolConstant.newInstance(Chars.toString(value));
+            final Function result = SymbolConstant.fromValue(Chars.toString(value));
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(arg);
     }
 
@@ -70,18 +82,9 @@ public class CastCharToSymbolFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public CharSequence getSymbol(Record rec) {
-            final char value = arg.getChar(rec);
-            if (value == 0) {
-                return null;
-            }
-            return getSymbol0(value);
-        }
-
-        @Override
-        protected String symbolOf(int key) {
-            // The shortcut keys on the code point, so render the character it stands for.
-            return Chars.toString((char) key);
+        protected void symbolOf(int value, StringSink sink) {
+            // The value is the code point, so render the character it stands for.
+            sink.put((char) value);
         }
     }
 }

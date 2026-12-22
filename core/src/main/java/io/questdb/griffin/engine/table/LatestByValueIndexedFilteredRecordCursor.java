@@ -55,6 +55,14 @@ class LatestByValueIndexedFilteredRecordCursor extends AbstractLatestByValueReco
     }
 
     @Override
+    public void close() {
+        super.close();
+        if (filter != null) {
+            filter.cursorClosed();
+        }
+    }
+
+    @Override
     public boolean hasNext() {
         circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
         if (!isFindPending) {

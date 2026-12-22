@@ -27,6 +27,7 @@ package io.questdb.cairo.sql.async;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
@@ -50,10 +51,10 @@ import org.jetbrains.annotations.Nullable;
 
 public class PageFrameReduceTask implements QuietCloseable, Mutable {
     public static final byte TYPE_FILTER = 0;
+    public static final byte TYPE_GROUP_BY = 4;
     public static final byte TYPE_HORIZON_JOIN = 3;
     public static final byte TYPE_TOP_K = 1;
     public static final byte TYPE_WINDOW_JOIN = 2;
-    private static final String exceptionMessage = "unexpected filter error";
 
     // Concatenated per-sub-frame filteredRows for a multi-sub-frame run (subFrameCount > 1); a single
     // sub-frame keeps using filteredRows directly with no copy. See runReduce.
@@ -69,14 +70,18 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
     // Per-sub-frame start offset into the run's rows list, with a trailing total (size subFrameCount + 1).
     private final LongList subFrameRowOffsets = new LongList();
     private int errno = CairoException.NON_CRITICAL;
+    private int errorFrameIndex = -1;
     private byte errorKind = AsyncQueryErrorKind.KIND_NONE;
     private int errorMessagePosition;
+    // Highest sub-frame index in this run for which a reducer replaced filteredRows with
+    // (row, rowFanOut) pairs, or -1 when no reducer counted a sub-frame.
+    private int fanOutCountedMaxFrameIndex = -1;
     private long filteredRowCount;
     // Global frame index of this run's first sub-frame.
     private int firstFrameIndex;
-    // Global index of the sub-frame currently visible to the reducer (firstFrameIndex + j). The reducer
-    // sees one sub-frame at a time, so getFrameRowCount/isParquetFrame/populateFrameMemory stay unchanged.
+    // Global index of the sub-frame currently visible to the reducer or collector.
     private int frameIndex = Integer.MAX_VALUE;
+    private int frameIndexStep;
     private PageFrameMemory frameMemory;
     private PageFrameSequence<?> frameSequence;
     private long frameSequenceId = -1;
@@ -85,6 +90,7 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
     // and the collecting cursor must not read filteredRows: a filtered TYPE_HORIZON_JOIN reducer
     // still fills it with the filtered row indexes.
     private boolean isCountOnly;
+    private boolean isDeferredError;
     private boolean isOutOfMemory;
     // Number of sub-frames in this run (>= 1). A native frame or an unsplit parquet row group is 1.
     private int subFrameCount;
@@ -128,6 +134,11 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
                             : 0
             );
         }
+    }
+
+    // The message of a reducer error that carries none.
+    static String getUnexpectedErrorMessage(byte taskType) {
+        return taskType == TYPE_GROUP_BY ? "unexpected reduce error" : "unexpected filter error";
     }
 
     /**
@@ -207,10 +218,24 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
     }
 
     public PageFrameMemory getFrameMemory() {
+        if (frameMemory == null && subFrameCount > 1) {
+            // Only the last sub-frame decoded by the reducer remains bound. Some collectors need just row ids.
+            frameMemory = frameMemoryPool.navigateTo(frameIndex);
+        }
         return frameMemory;
     }
 
+    /**
+     * Row count of the current sub-frame. Before {@link #populateFrameMemory()} this is the
+     * declared span: an upper bound on the decoded rows, exact only when
+     * {@link #isFrameRowCountExact()}, and good for sizing buffers. Once the frame memory is
+     * populated it is the exact decoded count ({@link PageFrameMemory#getRowCount()}), which
+     * every loop over the decoded columns must use.
+     */
     public long getFrameRowCount() {
+        if (frameMemory != null && frameMemory.getFrameIndex() == frameIndex) {
+            return frameMemory.getRowCount();
+        }
         return frameSequence.getFrameRowCount(frameIndex);
     }
 
@@ -250,8 +275,22 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         return taskType;
     }
 
+    /**
+     * Returns true when a speculative per-row evaluation error was deferred onto the sub-frame
+     * currently presented by {@link #positionAtSubFrame(int)}. The collector must consume the
+     * valid rows collected ahead of the failing row first and throw only if the query still needs
+     * rows past them.
+     */
+    public boolean hasDeferredFrameError() {
+        return isDeferredError && errorFrameIndex == frameIndex;
+    }
+
     public boolean hasError() {
         return !errorMsg.isEmpty();
+    }
+
+    public boolean hasImmediateError() {
+        return hasError() && !isDeferredError;
     }
 
     public boolean isCancelled() {
@@ -262,12 +301,36 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         return isCountOnly;
     }
 
+    /**
+     * Returns true when a reducer replaced the current sub-frame's {@link #getFilteredRows()} with
+     * {@code (row, rowFanOut)} pairs, see {@link #markFanOutCounted()}.
+     */
+    public boolean isFanOutCounted() {
+        return frameIndex <= fanOutCountedMaxFrameIndex;
+    }
+
+    /**
+     * Whether {@link #getFrameRowCount()} is the exact decoded row count of the current
+     * sub-frame; see {@link PageFrame#isExactRowCount()}.
+     */
+    public boolean isFrameRowCountExact() {
+        return frameSequence.isFrameRowCountExact(frameIndex);
+    }
+
     public boolean isOutOfMemory() {
         return isOutOfMemory;
     }
 
     public boolean isParquetFrame() {
         return frameSequence.getPageFrameAddressCache().getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
+    }
+
+    /**
+     * Records that {@link #getFilteredRows()} for the current sub-frame holds counted
+     * {@code (row, rowFanOut)} pairs rather than raw filtered row indexes.
+     */
+    public void markFanOutCounted() {
+        fanOutCountedMaxFrameIndex = frameIndex;
     }
 
     public void of(PageFrameSequence<?> frameSequence, int taskIndex, boolean countOnly) {
@@ -278,28 +341,35 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         this.taskIndex = taskIndex;
         this.firstFrameIndex = frameSequence.getTaskFirstFrame(taskIndex);
         this.subFrameCount = frameSequence.getTaskFrameCount(taskIndex);
+        this.frameIndexStep = frameSequence.getDispatchFrameStep();
         this.frameIndex = firstFrameIndex;
         this.isCountOnly = countOnly;
         // Rebind the per-query tracker on every task: clear() nulls it on the
         // pool between tasks, and the pool.of() below only re-runs on a fresh
         // query. Top K uses its own frame memory pool, so this is a no-op there.
         frameMemoryPool.setMemoryTracker(frameSequence.getMemoryTracker());
-        // Initialize the memory pool if the task wasn't previously initialized for the same query,
-        // or it belongs to top K. Top K uses its own frame memory pool.
+        // Bind the memory pool on the first task of each query. Top K owns its memory pool.
         if (!sameQueryExecution && taskType != TYPE_TOP_K) {
             frameMemoryPool.of(frameSequence.getPageFrameAddressCache());
         }
         frameMemory = null;
+        // A result slot frees its lists between queries, see releaseMemory().
+        filteredRows.reopen();
+        dataAddresses.reopen();
+        auxAddresses.reopen();
         filteredRows.clear();
         accumulatedRows.clear();
         subFrameRowCounts.clear();
         subFrameRowOffsets.clear();
         filteredRowCount = 0;
         errorMsg.clear();
+        errorFrameIndex = -1;
         errorMessagePosition = 0;
+        fanOutCountedMaxFrameIndex = -1;
         errno = CairoException.NON_CRITICAL;
         errorKind = AsyncQueryErrorKind.KIND_NONE;
         interruptionReason = SqlExecutionCircuitBreaker.STATE_OK;
+        isDeferredError = false;
         isOutOfMemory = false;
     }
 
@@ -338,43 +408,34 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
     }
 
     /**
-     * Positions the task to present the j-th sub-frame of the run as a standalone frame, so the unchanged
-     * collector reads it through getFilteredRows / getFilteredRowCount / getFrameIndex / getFrameMemory.
-     * A single sub-frame (the common, unsplit case) is already in place from reduce and only re-binds the
-     * frame memory (a hit); a split run copies the sub-frame's rows to the front of filteredRows and
-     * re-decodes its frame memory (the budget-0 pool kept only the last sub-frame decoded). Reading only
-     * matching rows is correct against a full re-decode and a late-materialised buffer alike.
+     * Positions the task to present one sub-frame's reduce output to the collector.
      */
     public void positionAtSubFrame(int subFrame) {
-        frameIndex = firstFrameIndex + subFrame;
-        // A cancelled task (runReduce skipped on a tripped circuit breaker) or a run that threw mid-way
-        // (a reducer error on sub-frame > 0) has no complete output for this sub-frame: its per-sub-frame
-        // arrays are short. runReduce keeps subFrameRowOffsets one entry ahead of subFrameRowCounts even on
-        // a throw, so both checks below hold together; present an empty frame so the collector's
-        // `filteredRows.size() == filteredRowCount` invariant holds before it discards the frame on
-        // hasError()/isActive()==false, and never index subFrameRowOffsets past its end. This mirrors the
-        // pre-run-task state of a cancelled task (filteredRows cleared, count 0) and avoids a re-decode.
+        if (subFrameCount == 1) {
+            return;
+        }
+        final int nextFrameIndex = firstFrameIndex + subFrame * frameIndexStep;
+        if (frameIndex != nextFrameIndex) {
+            frameMemory = null;
+            frameIndex = nextFrameIndex;
+        }
+        // A cancelled or failed run can leave the per-sub-frame results incomplete.
         if (subFrame >= subFrameRowCounts.size() || subFrame + 1 >= subFrameRowOffsets.size()) {
             filteredRowCount = 0;
             filteredRows.clear();
             return;
         }
         filteredRowCount = subFrameRowCounts.getQuick(subFrame);
-        if (subFrameCount > 1) {
-            final long offset = subFrameRowOffsets.getQuick(subFrame);
-            final long len = subFrameRowOffsets.getQuick(subFrame + 1) - offset;
-            filteredRows.clear();
-            if (len > 0) {
-                // Grow-only: the sub-frames of a split run have varying match counts, so an unconditional
-                // setCapacity would shrink-then-grow (realloc) on every collect. Match populateJitData.
-                if (filteredRows.getCapacity() < len) {
-                    filteredRows.setCapacity(len);
-                }
-                Vect.memcpy(filteredRows.getAddress(), accumulatedRows.getAddress() + (offset << 3), len << 3);
-                filteredRows.setPos(len);
+        final long offset = subFrameRowOffsets.getQuick(subFrame);
+        final long len = subFrameRowOffsets.getQuick(subFrame + 1) - offset;
+        filteredRows.clear();
+        if (len > 0) {
+            if (filteredRows.getCapacity() < len) {
+                filteredRows.setCapacity(len);
             }
+            Vect.memcpy(filteredRows.getAddress(), accumulatedRows.getAddress() + (offset << 3), len << 3);
+            filteredRows.setPos(len);
         }
-        frameMemory = frameMemoryPool.navigateTo(frameIndex);
     }
 
     public void releaseFrameMemory() {
@@ -397,35 +458,55 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
         final PageFrameReducer reducer = frameSequence.getReducer();
-        accumulatedRows.clear();
-        subFrameRowCounts.clear();
-        subFrameRowOffsets.clear();
+        if (subFrameCount == 1) {
+            reducer.reduce(workerId, record, this, circuitBreaker, stealingFrameSequence);
+            return;
+        }
         long accumulatedLen = 0;
         for (int j = 0; j < subFrameCount; j++) {
             subFrameRowOffsets.add(accumulatedLen);
-            frameIndex = firstFrameIndex + j;
+            frameIndex = firstFrameIndex + j * frameIndexStep;
             frameMemory = null;
             filteredRows.clear();
             filteredRowCount = 0;
             reducer.reduce(workerId, record, this, circuitBreaker, stealingFrameSequence);
             subFrameRowCounts.add(filteredRowCount);
-            // The budget-0 pool overwrites this sub-frame's decode on the next navigateTo, so a split run
-            // must retain each sub-frame's matching rows here; a single sub-frame keeps filteredRows as is.
-            if (subFrameCount > 1) {
-                accumulatedRows.addAll(filteredRows);
-            }
+            accumulatedRows.addAll(filteredRows);
             accumulatedLen += filteredRows.size();
+            if (isDeferredError) {
+                // Any subsequent sub-frames in this run lie past the failing row and can never be
+                // reached: either earlier rows satisfy the LIMIT, or this deferred error throws.
+                break;
+            }
         }
         subFrameRowOffsets.add(accumulatedLen);
     }
 
+    /**
+     * Records a speculative per-row evaluation error on the current sub-frame without cancelling
+     * the owning sequence. Valid rows evaluated ahead of the failing row remain in
+     * {@link #getFilteredRows()} so the collector can check whether the LIMIT was already reached
+     * before deciding to throw via {@link #buildError()}.
+     */
+    public void setDeferredError(Throwable th) {
+        setErrorMsg(th);
+        isDeferredError = true;
+    }
+
     public void setErrorMsg(Throwable th) {
+        errorMsg.clear();
+        errorFrameIndex = frameIndex;
+        errorMessagePosition = 0;
+        errno = CairoException.NON_CRITICAL;
+        interruptionReason = SqlExecutionCircuitBreaker.STATE_OK;
+        isDeferredError = false;
+        isOutOfMemory = false;
         if (th instanceof FlyweightMessageContainer fmc) {
             errorMsg.put(fmc.getFlyweightMessage());
             errorMessagePosition = fmc.getPosition();
         } else {
             final String msg = th.getMessage();
-            errorMsg.put(msg != null ? msg : exceptionMessage);
+            errorMsg.put(msg != null ? msg : getUnexpectedErrorMessage(taskType));
         }
 
         if (th instanceof CairoException ce) {
@@ -451,10 +532,12 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
 
     void collected(boolean forceCollect) {
         final long taskCount = frameSequence.getTaskCount();
+        final boolean isReadyToDispatch = frameSequence.isReadyToDispatch();
 
         // tasks are published in ascending order, so when we see the last task index
-        // we free up the remaining resources
-        if (taskIndex + 1 == taskCount) {
+        // we free up the remaining resources. Before prepareForDispatch() has listed
+        // every frame (lazy local prefix), taskCount only counts frames pulled so far.
+        if (isReadyToDispatch && taskIndex + 1 == taskCount) {
             frameSequence.markAsDone();
         }
 
@@ -465,7 +548,7 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         // What we are avoiding here is resetting capacity on 1000 tasks given our queue size
         // is 32 items. If our particular producer resizes queue items to 10x of the initial size
         // we let these sizes stick until produce starts to wind down.
-        if (forceCollect || taskIndex >= taskCount - frameQueueCapacity) {
+        if (forceCollect || (isReadyToDispatch && taskIndex >= taskCount - frameQueueCapacity)) {
             clear();
         } else {
             // Never keep parquet buffers around to avoid OOM even if there is an ongoing query.
@@ -473,12 +556,30 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         }
     }
 
+    // A completion-tracked task reduces into its sequence's result slot, so the queued task holds nothing to release.
+    // It drops its references before its queue slot goes back to the publishers.
+    void detach() {
+        frameSequence = null;
+        frameMemory = null;
+    }
+
     long getTaskRowCount() {
         // Scheduling budgets cover the whole run; reducers still read one subframe at a time.
         long rowCount = 0;
         for (int i = 0; i < subFrameCount; i++) {
-            rowCount += frameSequence.getFrameRowCount(firstFrameIndex + i);
+            rowCount += frameSequence.getFrameRowCount(firstFrameIndex + i * frameIndexStep);
         }
         return rowCount;
+    }
+
+    // Frees the native memory and keeps the task for reuse: of() reopens the lists. A completion-tracked sequence keeps
+    // its result slots while its factory sits in the cache, so they hold no memory meanwhile. Returns the cleanup
+    // failure chain, as the Misc best-effort methods do.
+    Throwable releaseMemory(Throwable cleanupFailure) {
+        filteredRows.close();
+        accumulatedRows.close();
+        dataAddresses.close();
+        auxAddresses.close();
+        return Misc.clearBestEffort(cleanupFailure, frameMemoryPool);
     }
 }

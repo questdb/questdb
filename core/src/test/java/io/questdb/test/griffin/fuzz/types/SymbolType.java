@@ -52,7 +52,8 @@ public final class SymbolType implements FuzzColumnType {
             return FuzzConstant.nonBindable("null");
         }
         String v = DOMAIN[rnd.nextInt(DOMAIN.length)];
-        return new FuzzConstant("'" + v + "'", "SYMBOL", v);
+        // Match the SYMBOL bind type instead of inferring STRING or CHAR from its length.
+        return new FuzzConstant("'" + v + "'::SYMBOL", "SYMBOL", v);
     }
 
     @Override

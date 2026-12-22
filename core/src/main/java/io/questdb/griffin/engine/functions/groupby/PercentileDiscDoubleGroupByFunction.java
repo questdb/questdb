@@ -31,22 +31,20 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
-import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByDoubleList;
-import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import org.jetbrains.annotations.NotNull;
 
 import static io.questdb.std.Numbers.LONG_NULL;
 
-public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implements UnaryFunction, GroupByFunction {
+public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implements BinaryFunction, GroupByFunction {
     protected final Function arg;
     protected final GroupByDoubleList listA;
     protected final GroupByDoubleList listB;
@@ -67,12 +65,6 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     public void clear() {
         listA.resetPtr();
         listB.resetPtr();
-    }
-
-    @Override
-    public void close() {
-        Misc.free(arg);
-        Misc.free(percentileFunc);
     }
 
     @Override
@@ -97,8 +89,8 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
-    public Function getArg() {
-        return arg;
+    public void cursorClosedShared() {
+        percentileFunc.cursorClosed();
     }
 
     @Override
@@ -120,8 +112,18 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
+    public Function getLeft() {
+        return arg;
+    }
+
+    @Override
     public String getName() {
         return "percentile_disc";
+    }
+
+    @Override
+    public Function getRight() {
+        return percentileFunc;
     }
 
     @Override
@@ -130,10 +132,13 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
-    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        super.init(symbolTableSource, sqlExecutionContext);
-        arg.init(symbolTableSource, sqlExecutionContext);
-        percentileFunc.init(symbolTableSource, sqlExecutionContext);
+    public void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        ((PercentileDiscDoubleGroupByFunction) primary).percentileFunc.offerStateTo(percentileFunc);
+        percentileFunc.init(symbolTableSource, executionContext);
     }
 
     @Override
@@ -149,6 +154,11 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
 
     @Override
     public boolean isConstant() {
+        return false;
+    }
+
+    @Override
+    public boolean isRuntimeConstant() {
         return false;
     }
 
@@ -178,6 +188,14 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
     }
 
     @Override
+    public void offerStateTo(Function that) {
+        if (that instanceof PercentileDiscDoubleGroupByFunction other) {
+            arg.offerStateTo(other.arg);
+            percentileFunc.offerStateTo(other.percentileFunc);
+        }
+    }
+
+    @Override
     public void setAllocator(GroupByAllocator allocator) {
         listA.setAllocator(allocator);
         listB.setAllocator(allocator);
@@ -195,16 +213,11 @@ public class PercentileDiscDoubleGroupByFunction extends DoubleFunction implemen
 
     @Override
     public boolean supportsParallelism() {
-        return UnaryFunction.super.supportsParallelism();
+        return BinaryFunction.super.supportsParallelism();
     }
 
     @Override
-    public void toPlan(PlanSink sink) {
-        sink.val("percentile_disc(").val(arg).val(',').val(percentileFunc).val(')');
-    }
-
-    @Override
-    public void toTop() {
-        UnaryFunction.super.toTop();
+    public void toTopShared() {
+        percentileFunc.toTop();
     }
 }

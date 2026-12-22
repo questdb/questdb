@@ -25,16 +25,23 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.engine.functions.NullRejectingFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
-public class CastStrToBooleanFunctionFactory implements FunctionFactory {
+public class CastStrToBooleanFunctionFactory implements NullRejectingFunctionFactory {
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
     @Override
     public String getSignature() {
         return "cast(St)";
@@ -44,8 +51,11 @@ public class CastStrToBooleanFunctionFactory implements FunctionFactory {
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Function arg0 = args.getQuick(0);
         if (arg0.isConstant()) {
-            return resolveBoolean(arg0.getStrA(null)) ? BooleanConstant.TRUE : BooleanConstant.FALSE;
+            final Function result = resolveBoolean(arg0.getStrA(null)) ? BooleanConstant.TRUE : BooleanConstant.FALSE;
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.free(args.getQuick(1));
         return new Func(arg0);
     }
 

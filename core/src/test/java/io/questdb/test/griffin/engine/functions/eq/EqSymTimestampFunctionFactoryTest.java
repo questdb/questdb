@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -42,9 +43,11 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.eq.EqSymTimestampFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.union.UnionSymbolCastRecordCursorFactory;
+import io.questdb.jit.JitUtil;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -473,6 +476,42 @@ public class EqSymTimestampFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSymbolReadsAsComparedText() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (s SYMBOL, t TIMESTAMP, tn TIMESTAMP_NS, d DATE, v INT)");
+            execute("""
+                    INSERT INTO x VALUES
+                        ('2024', '2024-01-01', '2024-01-01', '2024-01-01', 0),
+                        ('2024-01-01T00:00:00.000000001Z', '2024-01-01', '2024-01-01T00:00:00.000000001Z', '2024-01-01', 1),
+                        ('1704067200000000', '2024-01-01', '2024-01-01', '2024-01-01', 2),
+                        ('1704067200000', '2024-01-01', '2024-01-01', '2024-01-01', 3),
+                        ('2024-01-01 UTC', '2024-01-01', '2024-01-01', '2024-01-01', 4),
+                        ('2024-W01', '2024-01-01', '2024-01-01', '2024-01-01', 5)
+                    """);
+            final String[][] filters = {
+                    {"s = t", "v\n0\n2\n4\n5\n"},
+                    {"s != t", "v\n1\n3\n"},
+                    {"s = tn", "v\n0\n1\n4\n5\n"},
+                    {"s = d", "v\n0\n3\n4\n5\n"},
+                    {"'2024'::SYMBOL = tn", "v\n0\n2\n3\n4\n5\n"},
+                    {"s = '2024-01-01'::TIMESTAMP", "v\n0\n2\n4\n5\n"},
+                    {"s = '2024-01-01'::TIMESTAMP_NS", "v\n0\n4\n5\n"},
+                    {"'2024-01-01T00:00:00.000000001Z'::SYMBOL = t", "v\n"},
+                    {"'2024-01-01T00:00:00.000000001Z'::SYMBOL = tn", "v\n1\n"},
+                    {"'2024-W01'::SYMBOL = t", "v\n0\n1\n2\n3\n4\n5\n"},
+                    {"'1704067200000'::SYMBOL = d", "v\n0\n1\n2\n3\n4\n5\n"}
+            };
+            for (String[] filter : filters) {
+                assertQuery("SELECT v FROM x WHERE " + filter[0] + " ORDER BY v").noLeakCheck().returns(filter[1]);
+            }
+            assertQuery("SELECT '2024'::SYMBOL = '2024-01-01'::TIMESTAMP_NS y, '1704067200000'::SYMBOL = '2024-01-01'::TIMESTAMP ms")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("y\tms\ntrue\tfalse\n");
+        });
+    }
+
+    @Test
     public void testSymbolCacheReopenAfterInvalidTimestamp() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (stamp VARCHAR)");
@@ -603,14 +642,28 @@ public class EqSymTimestampFunctionFactoryTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             sqlExecutionContext.setParallelFilterEnabled(isParallel);
             execute("CREATE TABLE x (id INT, stamp VARCHAR)");
-            for (boolean isNano : new boolean[]{false, true}) {
-                execute("TRUNCATE TABLE x");
-                execute("INSERT INTO x VALUES (1, '1'), (2, '2'), (3, null), (4, '1')");
-                final String timestamp = isNano ? "TIMESTAMP_NS" : "TIMESTAMP";
-                assertQuery("SELECT * FROM x WHERE stamp::SYMBOL = 1::" + timestamp + " AND id < 4")
-                        .withBaseFactoryClass(isParallel ? AsyncFilteredRecordCursorFactory.class : FilteredRecordCursorFactory.class)
-                        .mutateWith("UPDATE x SET stamp = CASE WHEN id = 1 THEN '2'::VARCHAR WHEN id = 2 THEN '1'::VARCHAR ELSE stamp END")
-                        .returns("id\tstamp\n1\t1\n", "id\tstamp\n2\t1\n");
+            final int oldMode = sqlExecutionContext.getJitMode();
+            try {
+                for (boolean isNano : new boolean[]{false, true}) {
+                    // In parallel, the JIT compiles id < 4 and leaves the cast to the residual filter of each worker,
+                    // which must reopen its symbol cache as the full Java filter does. The comparison may fail on a
+                    // symbol that spells no timestamp, so the JIT takes id < 4 only when it is written first.
+                    for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(mode);
+                        execute("TRUNCATE TABLE x");
+                        execute("INSERT INTO x VALUES (1, '1'), (2, '2'), (3, null), (4, '1')");
+                        final String timestamp = isNano ? "TIMESTAMP_NS" : "TIMESTAMP";
+                        final Class<?> factoryClass = !isParallel ? FilteredRecordCursorFactory.class
+                                : mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported() ? AsyncJitFilteredRecordCursorFactory.class
+                                  : AsyncFilteredRecordCursorFactory.class;
+                        assertQuery("SELECT * FROM x WHERE id < 4 AND stamp::SYMBOL = 1::" + timestamp)
+                                .withBaseFactoryClass(factoryClass)
+                                .mutateWith("UPDATE x SET stamp = CASE WHEN id = 1 THEN '2'::VARCHAR WHEN id = 2 THEN '1'::VARCHAR ELSE stamp END")
+                                .returns("id\tstamp\n1\t1\n", "id\tstamp\n2\t1\n");
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(oldMode);
             }
         });
     }

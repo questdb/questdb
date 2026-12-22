@@ -636,9 +636,11 @@ public class LiveViewStartFromSeedRestartTest extends AbstractLiveViewTest {
                 isDayOneReadArmed.set(true);
                 runSeedTurn(job);
                 Assert.assertTrue("the day-one read must actually have been failed", hasReadFailed.get());
-                // The resume restored offset 2 off the boundary before the reader open faulted, and
-                // the turn fed nothing, so nothing re-arms the resume: the charge is the fault's only trace.
-                assertSeedTurn("turn 3, the fault before any row", reloaded, 2, 2, 1);
+                // The resume restored the boundary's two rows, and the read that faulted is the count of
+                // day one's rows that places the sweep on the pinned snapshot, so its offset is still
+                // owed. The turn fed nothing, so nothing re-arms the resume: the charge is the fault's
+                // only trace.
+                assertSeedTurn("turn 3, the fault before any row", reloaded, 2, Numbers.LONG_NULL, 1);
                 Assert.assertEquals(
                         "the resume must derive the skip-write floor from the four rows on disk",
                         4,

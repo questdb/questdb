@@ -116,7 +116,9 @@ public class UserFunctionsTest extends AbstractCairoTest {
                             Assert.assertFalse(cursor.hasNext());
                         }
                     }
-                    assertIdentityReadCounts(securityContext, "parallel group by", 1, 2);
+                    // The projection reads the grouped key column instead of recomputing session_user() over it,
+                    // so it holds one fewer instance to resolve.
+                    assertIdentityReadCounts(securityContext, "parallel group by", 1, 1);
                 },
                 configuration,
                 LOG
@@ -137,6 +139,22 @@ public class UserFunctionsTest extends AbstractCairoTest {
             assertQuery(queryPrefix + "session_user()")
                     .noLeakCheck()
                     .assertsPlanContaining("timestamp_floor_utc('1h',ts,null,'00:00',session_user())");
+        });
+    }
+
+    @Test
+    public void testUserFunctionsReadAsVarchar() throws Exception {
+        // The functions keep a UTF-8 copy of the identity that init() fills, so a VARCHAR read
+        // needs no conversion sink and parallel workers can share one instance.
+        assertMemoryLeak(() -> {
+            try (RecordCursorFactory factory = select(SQL + "1)")) {
+                // 'á' takes two bytes in UTF-8
+                assertReportsUserAsVarchar(factory, "álice", 6);
+                // no identity: NULL in every form
+                assertReportsUserAsVarchar(factory, null, -1);
+                // a value after NULL, so the copy tracks the context
+                assertReportsUserAsVarchar(factory, "bob", 3);
+            }
         });
     }
 
@@ -182,6 +200,25 @@ public class UserFunctionsTest extends AbstractCairoTest {
             Assert.assertTrue(cursor.hasNext());
             TestUtils.assertEquals(user, record.getStrA(0));
             TestUtils.assertEquals(user, record.getStrA(1));
+            Assert.assertFalse(cursor.hasNext());
+        }
+    }
+
+    private void assertReportsUserAsVarchar(RecordCursorFactory factory, String user, int expectedUtf8Size) throws SqlException {
+        ((SqlExecutionContextImpl) sqlExecutionContext).with(new CountingSecurityContext(user));
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            final Record record = cursor.getRecord();
+            Assert.assertTrue(cursor.hasNext());
+            for (int column = 0; column < 2; column++) {
+                if (user == null) {
+                    Assert.assertNull(record.getVarcharA(column));
+                    Assert.assertNull(record.getVarcharB(column));
+                } else {
+                    TestUtils.assertEquals(user, record.getVarcharA(column));
+                    TestUtils.assertEquals(user, record.getVarcharB(column));
+                }
+                Assert.assertEquals(expectedUtf8Size, record.getVarcharSize(column));
+            }
             Assert.assertFalse(cursor.hasNext());
         }
     }

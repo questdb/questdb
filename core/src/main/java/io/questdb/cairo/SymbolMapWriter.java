@@ -220,6 +220,38 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         }
     }
 
+    /**
+     * Tells whether the symbol map of {@code columnName} under {@code tableDir} holds {@code symbolCount} symbols:
+     * whether its offset file records, at {@link #keyToOffset(int) keyToOffset(symbolCount)}, an end of the chars of
+     * those symbols that a writer opening with that count accepts, see {@link #jumpCharMemToSymbolCount(int)}. An
+     * emptied map holds zeros there, or its offset file ends before. Throws when the offset file cannot be opened or
+     * read, which tells nothing about the map.
+     */
+    public static boolean hasSymbolCount(
+            FilesFacade ff,
+            Path tableDir,
+            CharSequence columnName,
+            long columnNameTxn,
+            int symbolCount,
+            long tempMem8b
+    ) {
+        final int tableDirLen = tableDir.size();
+        try {
+            final LPSZ offsetFile = offsetFileName(tableDir, columnName, columnNameTxn);
+            final long fd = TableUtils.openRO(ff, offsetFile, LOG);
+            try {
+                final long offset = keyToOffset(symbolCount);
+                return ff.length(fd) >= offset + Long.BYTES
+                        && TableUtils.readLongOrFail(ff, fd, offset, tempMem8b, offsetFile)
+                        >= calculateMinCharFileSize(symbolCount);
+            } finally {
+                ff.close(fd);
+            }
+        } finally {
+            tableDir.trimTo(tableDirLen);
+        }
+    }
+
     public static long keyToOffset(int key) {
         return HEADER_SIZE + key * 8L;
     }
@@ -558,9 +590,11 @@ public class SymbolMapWriter implements Closeable, MapWriter {
 
     @Override
     public void truncate() {
-        final int symbolCapacity = offsetMem.getInt(HEADER_CAPACITY);
-        offsetMem.truncate();
-        offsetMem.putInt(HEADER_CAPACITY, symbolCapacity);
+        // TableWriter.truncate0() publishes a _txn that counts no symbols in this map before it empties the map, so
+        // readers and the next writer open need nothing from its files but the headers. The offset file keeps its
+        // header here, and the index key file keeps its own, see BitmapIndexWriter.truncate(): a process killed at any
+        // instant leaves an empty map that both accept.
+        offsetMem.truncateKeepHeader(HEADER_SIZE);
         offsetMem.putBool(HEADER_CACHE_ENABLED, isCached());
         updateNullFlag(false);
         offsetMem.jumpTo(keyToOffset(0) + Long.BYTES);
@@ -614,6 +648,12 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         nullValue = flag;
     }
 
+    // The least the chars of symbolCount symbols take in the char file: one char each, but one of them may be the
+    // empty string
+    private static long calculateMinCharFileSize(int symbolCount) {
+        return symbolCount * Vm.getStorageLength(1) - 2;
+    }
+
     private int calculateMaxHashFromCapacity() {
         return Math.max(Numbers.ceilPow2(symbolCapacity / 2) - 1, 1);
     }
@@ -637,7 +677,7 @@ public class SymbolMapWriter implements Closeable, MapWriter {
     private void jumpCharMemToSymbolCount(int symbolCount) {
         if (symbolCount > 0) {
             long cFileSize = offsetMem.getLong(keyToOffset(symbolCount));
-            long minExpectedSize = symbolCount * Vm.getStorageLength(1) - 2;
+            long minExpectedSize = calculateMinCharFileSize(symbolCount);
             if (cFileSize < minExpectedSize) {
                 // There should be at least 1 character per symbol
                 // the size read from .o file is less than that
@@ -701,17 +741,47 @@ public class SymbolMapWriter implements Closeable, MapWriter {
         // offsetMem has N+1 entries, where N is the number of symbols
         // Last entry is the length of the symbol (.c) file after N symbols are already written
         final long nOffsetOffset = offsetMem.getAppendOffset() - 8L;
-        final long nPlusOneValue = charMem.putStr(symbol);
+        long prevValueMemSize = -1;
+        try {
+            final long nPlusOneValue = charMem.putStr(symbol);
 
-        // Here we're adding the offset of in the offset file where the symbol started
-        indexWriter.add(hash, nOffsetOffset);
+            // Here we're adding the offset of in the offset file where the symbol started
+            prevValueMemSize = indexWriter.getValueMemSize();
+            indexWriter.add(hash, nOffsetOffset);
 
-        // Here we are adding a new symbol and writing offset file the offset AFTER the new symbol
-        offsetMem.putLong(nPlusOneValue);
+            // Here we are adding a new symbol and writing offset file the offset AFTER the new symbol
+            offsetMem.putLong(nPlusOneValue);
+        } catch (Throwable th) {
+            takeBackFailedPut(offsetToKey(nOffsetOffset), hash, prevValueMemSize, th);
+            throw th;
+        }
 
         final int symIndex = offsetToKey(nOffsetOffset);
         countCollector.collectValueCount(symbolIndexInTxWriter, symIndex + 1);
         return symIndex;
+    }
+
+    // A put that failed part way, when a file of the map could not grow on a full disk for one, can leave the chars of
+    // the symbol in the char file and its offset in the index, but not the offset after it in the offset file. Left
+    // there, they make the next symbol take this key, its chars start after this one's and the key read as this
+    // symbol. Take back only what the put changed (not every key of the index), and leave the cache and the symbol
+    // count, which the put did not change. When they cannot be taken back, close the map: the CairoError tells the
+    // table writer not to use it.
+    private void takeBackFailedPut(int symbolCount, int hash, long prevValueMemSize, Throwable failure) {
+        try {
+            if (!charMem.isOpen() || !offsetMem.isOpen()) {
+                throw CairoException.critical(0).put("symbol map writer is closed");
+            }
+            if (prevValueMemSize >= 0) {
+                indexWriter.rollbackValues(hash, keyToOffset(symbolCount - 1), prevValueMemSize);
+            }
+            offsetMem.jumpTo(keyToOffset(symbolCount) + Long.BYTES);
+            jumpCharMemToSymbolCount(symbolCount);
+        } catch (Throwable takeBackFailure) {
+            failure.addSuppressed(takeBackFailure);
+            closeNoTruncate();
+            throw new CairoError(failure);
+        }
     }
 
     /**

@@ -65,13 +65,13 @@ public record SqlExecutionContextStub(CairoEngine engine) implements SqlExecutio
 
     @Override
     public void configureWindowContext(
+            boolean isPartitioned,
             @Nullable VirtualRecord partitionByRecord,
             @Nullable RecordSink partitionBySink,
             @Nullable ColumnTypes keyTypes,
             boolean isOrdered,
             int orderByDirection,
             int orderByPos,
-            boolean baseSupportsRandomAccess,
             int framingMode,
             long rowsLo,
             char rowsLoUnit,
@@ -257,6 +257,11 @@ public record SqlExecutionContextStub(CairoEngine engine) implements SqlExecutio
     }
 
     @Override
+    public boolean isStreamGroupByEnabled() {
+        return false;
+    }
+
+    @Override
     public boolean isTimestampRequired() {
         return false;
     }
@@ -384,6 +389,10 @@ public record SqlExecutionContextStub(CairoEngine engine) implements SqlExecutio
 
     @Override
     public void setRandom(Rnd rnd) {
+    }
+
+    @Override
+    public void setStreamGroupByEnabled(boolean isEnabled) {
     }
 
     @Override

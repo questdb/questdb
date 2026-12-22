@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.math;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -33,11 +34,17 @@ import io.questdb.griffin.engine.functions.DoubleFunction;
 
 import io.questdb.griffin.engine.functions.constants.DoubleConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class RadiansDoubleFunctionFactory implements FunctionFactory {
 
     public static final String SYMBOL = "radians";
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DOUBLE;
+    }
 
     @Override
     public String getSignature() {
@@ -53,7 +60,9 @@ public class RadiansDoubleFunctionFactory implements FunctionFactory {
     ) {
         Function angleDecimal = args.getQuick(0);
         if (angleDecimal.isConstant()) {
-            return new DoubleConstant(Math.toRadians(angleDecimal.getDouble(null)));
+            final Function result = new DoubleConstant(Math.toRadians(angleDecimal.getDouble(null)));
+            Misc.freeObjList(args);
+            return result;
         }
         return new Radians(args.getQuick(0));
     }

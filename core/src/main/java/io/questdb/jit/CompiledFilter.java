@@ -26,11 +26,14 @@ package io.questdb.jit;
 
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.SqlException;
-import io.questdb.std.MemoryTag;
 import io.questdb.std.CarrierLocal;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * A wrapper for a JIT-compiled filter function that evaluates SQL WHERE clause predicates
@@ -50,7 +53,14 @@ import java.io.Closeable;
  */
 public class CompiledFilter implements Closeable {
     private static final CarrierLocal<FiltersCompiler.JitError> tlJitError = new CarrierLocal<>(FiltersCompiler.JitError::new);
+    private static volatile AtomicLong testCallCounter;
     private long fnAddress;
+    private boolean isPartial;
+
+    @TestOnly
+    public static void setTestCallCounter(@Nullable AtomicLong counter) {
+        testCallCounter = counter;
+    }
 
     /**
      * Executes the compiled filter function on the given data.
@@ -73,6 +83,10 @@ public class CompiledFilter implements Closeable {
             long filteredRowsAddress,
             long rowsCount
     ) {
+        final AtomicLong counter = testCallCounter;
+        if (counter != null) {
+            counter.incrementAndGet();
+        }
         return FiltersCompiler.callFunction(
                 fnAddress,
                 dataAddress,
@@ -91,6 +105,7 @@ public class CompiledFilter implements Closeable {
      */
     @Override
     public void close() {
+        isPartial = false;
         if (fnAddress > 0) {
             FiltersCompiler.freeFunction(fnAddress);
             Unsafe.recordMemAlloc(-1, MemoryTag.NATIVE_JIT);
@@ -124,5 +139,20 @@ public class CompiledFilter implements Closeable {
                     .put(", msg=").put(error.message()).put("]");
         }
         Unsafe.recordMemAlloc(1, MemoryTag.NATIVE_JIT);
+    }
+
+    /**
+     * Whether the filter evaluates only some conjuncts of the filter it stands for: a row it keeps may still fail the
+     * others, so its consumer keeps only the rows that pass the Java filter of the whole predicate as well.
+     */
+    public boolean isPartial() {
+        return isPartial;
+    }
+
+    /**
+     * Records that the filter evaluates only some conjuncts of the filter it stands for, see {@link #isPartial}.
+     */
+    public void markPartial() {
+        isPartial = true;
     }
 }

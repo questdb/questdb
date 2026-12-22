@@ -28,6 +28,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.DateLocale;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.microtime.Micros;
@@ -58,7 +59,6 @@ public final class Dates {
     private static final long EPOCH_MILLIS = 1970L * AVG_YEAR_MILLIS;
     private static final long HALF_EPOCH_MILLIS = EPOCH_MILLIS / 2;
     private static final char BEFORE_ZERO = '0' - 1;
-    private static final int DAYS_0000_TO_1970 = 719527;
     private static final int[] DAYS_PER_MONTH = {
             31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
     };
@@ -375,22 +375,7 @@ public final class Dates {
      * @return month of year
      */
     public static int getMonthOfYear(long millis, int year, boolean leap) {
-        int i = (int) ((millis - yearMillis(year, leap)) >> 10);
-        return leap
-                ? ((i < 182 * 84375)
-                   ? ((i < 91 * 84375)
-                      ? ((i < 31 * 84375) ? 1 : (i < 60 * 84375) ? 2 : 3)
-                      : ((i < 121 * 84375) ? 4 : (i < 152 * 84375) ? 5 : 6))
-                   : ((i < 274 * 84375)
-                      ? ((i < 213 * 84375) ? 7 : (i < 244 * 84375) ? 8 : 9)
-                      : ((i < 305 * 84375) ? 10 : (i < 335 * 84375) ? 11 : 12)))
-                : ((i < 181 * 84375)
-                   ? ((i < 90 * 84375)
-                      ? ((i < 31 * 84375) ? 1 : (i < 59 * 84375) ? 2 : 3)
-                      : ((i < 120 * 84375) ? 4 : (i < 151 * 84375) ? 5 : 6))
-                   : ((i < 273 * 84375)
-                      ? ((i < 212 * 84375) ? 7 : (i < 243 * 84375) ? 8 : 9)
-                      : ((i < 304 * 84375) ? 10 : (i < 334 * 84375) ? 11 : 12)));
+        return CommonUtils.monthOfYearPosition(millis - yearMillis(year, leap), leap);
     }
 
     public static long getMonthsBetween(long a, long b) {
@@ -708,17 +693,7 @@ public final class Dates {
      * @return millis for start of year.
      */
     public static long yearMillis(int year, boolean leap) {
-        int leapYears = year / 100;
-        if (year < 0) {
-            leapYears = ((year + 3) >> 2) - leapYears + ((leapYears + 3) >> 2) - 1;
-        } else {
-            leapYears = (year >> 2) - leapYears + (leapYears >> 2);
-            if (leap) {
-                leapYears--;
-            }
-        }
-
-        return (year * 365L + (leapYears - DAYS_0000_TO_1970)) * DAY_MILLIS;
+        return CommonUtils.yearDays(year, leap) * DAY_MILLIS;
     }
 
     private static long getTime(long millis) {

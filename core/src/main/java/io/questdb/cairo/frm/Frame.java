@@ -24,10 +24,12 @@
 
 package io.questdb.cairo.frm;
 
+import io.questdb.cairo.idx.PostingSealPurgeSink;
 import io.questdb.std.LongList;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
+import java.util.function.BooleanSupplier;
 
 /**
  * Used for partition squashing in {@link io.questdb.cairo.TableWriter}.
@@ -159,6 +161,13 @@ public interface Frame extends Closeable {
     void saveChanges(FrameColumn column);
 
     /**
+     * Compacts sparse posting-index generations on every kept POSTING-indexed column whose generation count exceeds
+     * {@code threshold}, tagging any sealed entry with {@code upcomingTableTxn}, flushing at {@code commitMode}, and
+     * handing off any deferred purges. No-op when the frame holds no kept posting-indexed columns.
+     */
+    void sealPostingIndexes(int threshold, long upcomingTableTxn, int commitMode);
+
+    /**
      * When on, every column {@link #openColumn} hands out stays open until {@link #close()}, so a caller that runs
      * several appends or merges against the same partition - a composite partition plan, piece after piece - opens
      * each column file once, and a read-only column maps the frame's whole extent once. Scoped to the open that set
@@ -179,6 +188,24 @@ public interface Frame extends Closeable {
     void setLiveRowCount(long liveRowCount);
 
     void setOffset(long offset);
+
+    /**
+     * Has the POSTING index writers of this writable frame's columns hand the seal purges they record to {@code sink},
+     * addressed to the partition directory of name txn {@code partitionNameTxn}, the one the frame writes. Without a
+     * sink, closing a writer drops them. Scoped to the open that set it: {@link #close()} drops it.
+     */
+    void setPostingSealPurgeSink(PostingSealPurgeSink sink, long partitionNameTxn);
+
+    /**
+     * Overload of {@link #setPostingSealPurgeSink(PostingSealPurgeSink, long)} that also supplies the committed table
+     * txn for posting-index recovery on fresh opens and the save-point coverage predicate for adaptive seals.
+     */
+    void setPostingSealPurgeSink(
+            PostingSealPurgeSink sink,
+            long partitionNameTxn,
+            long currentTableTxn,
+            @Nullable BooleanSupplier isCoveredBySavePoint
+    );
 
     void setRowCount(long rowCount);
 

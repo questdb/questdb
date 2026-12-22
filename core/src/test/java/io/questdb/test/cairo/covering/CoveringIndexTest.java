@@ -87,6 +87,7 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
@@ -116,6 +117,9 @@ public class CoveringIndexTest extends AbstractCairoTest {
             k1\tS5\t2022-02-26T01:52:00.000000Z
             k1\tS4\t2022-02-26T03:02:00.000000Z
             """;
+    // The posting indexes the split-removal repair tests build: one without covered columns, and one that covers
+    // a fixed-size and a var-size column.
+    private static final String[] SPLIT_REMOVAL_INDEX_CLAUSES = {"POSTING", "POSTING INCLUDE (v, vc)"};
 
     @Test
     public void testAddPostingCoveringIndexAcrossManyParquetRowGroupsAllVarSizeWal() throws Exception {
@@ -4153,6 +4157,54 @@ public class CoveringIndexTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCoveredBinaryAndArrayIncludesReadSideBySide() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t_pair (
+                        ts TIMESTAMP,
+                        sym SYMBOL INDEX TYPE POSTING INCLUDE (b1, b2, a1, a2),
+                        b1 BINARY,
+                        b2 BINARY,
+                        a1 DOUBLE[],
+                        a2 DOUBLE[]
+                    ) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL
+                    """);
+            execute("""
+                    INSERT INTO t_pair
+                    SELECT x::TIMESTAMP, 'A', b, CASE WHEN x % 2 = 0 THEN b ELSE rnd_bin(1, 4, 0) END,
+                           ARRAY[x::DOUBLE, 1.0], CASE WHEN x % 2 = 0 THEN ARRAY[x::DOUBLE, 1.0] ELSE ARRAY[2.0, x::DOUBLE, 3.0] END
+                    FROM (SELECT x, rnd_bin(8, 8, 0) b FROM long_sequence(100))
+                    """);
+            engine.releaseAllWriters();
+
+            assertQuery("SELECT b1 = b2 eb, a1 = a2 ea, a1, a2 FROM t_pair WHERE sym = 'A' LIMIT 4")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .withPlanContaining("CoveringIndex")
+                    .returns("""
+                            eb\tea\ta1\ta2
+                            false\tfalse\t[1.0,1.0]\t[2.0,1.0,3.0]
+                            true\ttrue\t[2.0,1.0]\t[2.0,1.0]
+                            false\tfalse\t[3.0,1.0]\t[2.0,3.0,3.0]
+                            true\ttrue\t[4.0,1.0]\t[4.0,1.0]
+                            """);
+            // The memoized x copies its bytes on the first byte read, after b2 has been read.
+            assertQuery("""
+                    SELECT count() FROM (
+                        SELECT length(x) l, base64(b2, 100) s2, base64(x, 100) s, base64(b1, 100) s1
+                        FROM (SELECT CASE WHEN rnd_boolean() THEN b1 END x, b1, b2 FROM t_pair WHERE sym = 'A')
+                    ) WHERE l > 0 AND s2 IS NOT NULL AND s <> s1
+                    """)
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .withPlanContaining("memoize(case([rnd_boolean(),b1]))", "CoveringIndex")
+                    .returns("count\n0\n");
+        });
+    }
+
+    @Test
     public void testCoveredFloatAndBinLenDirectRead() throws Exception {
         assertMemoryLeak(() -> {
             try (Path path = new Path().of(configuration.getDbRoot())) {
@@ -4608,6 +4660,66 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     w2.close();
                 } finally {
                     Unsafe.free(colAddr, (long) rowCount * Double.BYTES, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCoveredColumnFileCreatedAfterColumnsWereMappedIsRead() throws Exception {
+        // late has no rows below its top and no file when the first commit maps the covered columns to read early.
+        // Its file arrives with its first row, and the same writer must read it rather than publish NULL.
+        assertMemoryLeak(() -> {
+            try (Path path = new Path().of(configuration.getDbRoot())) {
+                final String name = "cover_late_file";
+                final int plen = path.size();
+                final ObjList<CharSequence> coverNames = new ObjList<>();
+                coverNames.add("early");
+                coverNames.add("late");
+                final LongList coverNameTxns = new LongList();
+                coverNameTxns.add(COLUMN_NAME_TXN_NONE);
+                coverNameTxns.add(COLUMN_NAME_TXN_NONE);
+                final LongList coverTops = new LongList();
+                coverTops.add(0);
+                coverTops.add(2);
+                final IntList coverShifts = new IntList();
+                coverShifts.add(3);
+                coverShifts.add(3);
+                final IntList coverIndices = new IntList();
+                coverIndices.add(2);
+                coverIndices.add(3);
+                final IntList coverTypes = new IntList();
+                coverTypes.add(ColumnType.DOUBLE);
+                coverTypes.add(ColumnType.DOUBLE);
+
+                writeDoubleColumnFile(path.trimTo(plen), "early", 1.0, 2.0, 3.0, 4.0);
+                try (PostingIndexWriter writer = new PostingIndexWriter(configuration, path.trimTo(plen), name, COLUMN_NAME_TXN_NONE)) {
+                    writer.configureCovering(coverNames, coverNameTxns, coverTops, coverShifts, coverIndices, coverTypes, -1);
+                    writer.add(0, 0);
+                    writer.add(0, 1);
+                    writer.setMaxValue(1);
+                    writer.commit();
+
+                    writeDoubleColumnFile(path.trimTo(plen), "late", 30.0, 40.0);
+                    writer.add(0, 2);
+                    writer.add(0, 3);
+                    writer.setMaxValue(3);
+                    writer.commit();
+                }
+
+                try (PostingIndexFwdReader reader = new PostingIndexFwdReader(
+                        configuration, path.trimTo(plen), name, COLUMN_NAME_TXN_NONE, -1, 0,
+                        coveringMetadata(new int[]{2, 3}, new int[]{ColumnType.DOUBLE, ColumnType.DOUBLE}), EMPTY_CVR, 0);
+                     CoveringRowCursor cc = (CoveringRowCursor) reader.getCursor(0, 0, Long.MAX_VALUE, new int[]{0, 1})) {
+                    assertTrue(cc.isCoveredAvailable(1));
+                    final double[] expectedLate = {Double.NaN, Double.NaN, 30.0, 40.0};
+                    for (int i = 0; i < 4; i++) {
+                        assertTrue("row " + i, cc.hasNext());
+                        assertEquals(i, cc.next());
+                        assertEquals("early at row " + i, i + 1.0, cc.getCoveredDouble(0), 0.001);
+                        assertEquals("late at row " + i, expectedLate[i], cc.getCoveredDouble(1), 0.001);
+                    }
+                    assertFalse(cc.hasNext());
                 }
             }
         });
@@ -11177,7 +11289,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             engine.releaseAllWriters();
 
             // Optimizer rewrites DISTINCT → GROUP BY + count(*), but we intercept in
-            // generateSelectGroupBy and replace the entire chain with PostingIndex distinct
+            // AggregateFactoryGenerator and replace the entire chain with PostingIndex distinct
             assertQuery("SELECT DISTINCT sym FROM t_distinct_plan")
                     .noLeakCheck()
                     .assertsPlan("""
@@ -12234,6 +12346,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // sorted stream to confirm only K0 rows are produced.
             assertQuery("SELECT sym FROM t_unknown_sym WHERE sym IN ('K0', 'qrsw') ORDER BY 1 LIMIT 3")
                     .noLeakCheck()
+                    .expectSize()
                     .returns("""
                             sym
                             K0
@@ -13017,7 +13130,7 @@ public class CoveringIndexTest extends AbstractCairoTest {
 
     @Test
     public void testInListWithDuplicateBindVarKeys() throws Exception {
-        // Literal IN-list duplicates are deduped upstream by the WhereClauseParser
+        // Literal IN-list duplicates are deduped upstream by SymbolKeyExtractor
         // (see testInListWithDuplicateKeys), so only bind-variable / runtime-constant
         // duplicates reach the multi-key covering build loops. Without a contains()
         // guard there, openPartitionCursors opens one posting cursor per slot and the
@@ -17288,14 +17401,14 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     """);
             drainWalQueue();
 
-            // The CTE introduces a SelectedRecord layer above the WHERE-driven
+            // The renaming CTE keeps a SelectedRecord layer above the WHERE-driven
             // CoveringIndex factory; the constant aggregate (avg(-1)) keeps the
             // group-by on the Async (parallel) keyed path rather than the
             // vectorised one. The key has to be non-NULL: a NULL-capable key gives
             // the factory a backup plan, and a factory carrying one withdraws the
             // page-frame cursor the Async path -- and so this regression -- needs.
-            String q = "WITH cte0 AS (SELECT * FROM t_bug9) "
-                    + "SELECT t0.k AS e0, avg(-1) AS a0 FROM cte0 t0 WHERE sym = 'a' "
+            String q = "WITH cte0 AS (SELECT sym, k AS kk, v, ts FROM t_bug9) "
+                    + "SELECT t0.kk AS e0, avg(-1) AS a0 FROM cte0 t0 WHERE sym = 'a' "
                     + "ORDER BY e0";
             assertQuery(q)
                     .noLeakCheck()
@@ -17307,9 +17420,8 @@ public class CoveringIndexTest extends AbstractCairoTest {
                                   values: [avg(-1)]
                                   filter: null
                                     SelectedRecord
-                                        SelectedRecord
-                                            CoveringIndex on: sym with: k
-                                              filter: sym='a'
+                                        CoveringIndex on: sym with: k
+                                          filter: sym='a'
                             """);
             assertQuery(q)
                     .expectSize()
@@ -17322,8 +17434,8 @@ public class CoveringIndexTest extends AbstractCairoTest {
             // The same query on the NULL key, to pin what the backup costs: the
             // covering factory reports no page-frame cursor, so the group-by falls to
             // the serial keyed path. The rows are the same either way.
-            String qNull = "WITH cte0 AS (SELECT * FROM t_bug9) "
-                    + "SELECT t0.k AS e0, avg(-1) AS a0 FROM cte0 t0 WHERE sym IS NULL "
+            String qNull = "WITH cte0 AS (SELECT sym, k AS kk, v, ts FROM t_bug9) "
+                    + "SELECT t0.kk AS e0, avg(-1) AS a0 FROM cte0 t0 WHERE sym IS NULL "
                     + "ORDER BY e0";
             assertQuery(qNull)
                     .noLeakCheck()
@@ -17334,9 +17446,8 @@ public class CoveringIndexTest extends AbstractCairoTest {
                                   keys: [e0]
                                   values: [avg(-1)]
                                     SelectedRecord
-                                        SelectedRecord
-                                            CoveringIndex backup: true on: sym with: k
-                                              filter: sym=null
+                                        CoveringIndex backup: true on: sym with: k
+                                          filter: sym=null
                             """);
             assertQuery(qNull)
                     .expectSize()
@@ -19865,6 +19976,109 @@ public class CoveringIndexTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSplitRemovalRepairMovesWholeParentIntoLastPartitionWal() throws Exception {
+        // Every row of the parent shares one timestamp, so the repair cannot carve a single line off it: it
+        // moves the whole parent into a fresh partition. The emptied split is the last partition and holds more
+        // rows than the parent, so the fresh partition takes its place as the last one with fewer rows than the
+        // writer's transient row count still names.
+        setSplitRemovalRepairProperties();
+        assertMemoryLeak(() -> {
+            for (int i = 0; i < SPLIT_REMOVAL_INDEX_CLAUSES.length; i++) {
+                final String table = "t_split_whole_parent_" + i;
+                execute("""
+                        CREATE TABLE %s AS (
+                            SELECT CASE WHEN x = 18_000 THEN 'last' ELSE 'k' || (x %% 4) END::SYMBOL sym,
+                                x v,
+                                ('vc' || x)::VARCHAR vc,
+                                CASE WHEN x <= 18_000 THEN '2024-01-01'::TIMESTAMP
+                                    ELSE dateadd('s', (x - 18_001)::INT, '2024-01-01T05:00:00'::TIMESTAMP) END ts
+                            FROM long_sequence(20_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                        """.formatted(table));
+                execute("ALTER TABLE " + table + " ALTER COLUMN sym ADD INDEX TYPE " + SPLIT_REMOVAL_INDEX_CLAUSES[i]);
+                drainWalQueue();
+                // An O3 write at 04:00 cuts the rows from 05:00 off into a split.
+                execute("""
+                        INSERT INTO %s
+                        SELECT 'k0', x + 100_000, ('o3_' || x)::VARCHAR, timestamp_sequence('2024-01-01T04:00:00', 1_000L)
+                        FROM long_sequence(200)
+                        """.formatted(table));
+                drainWalQueue();
+                // In-order rows grow the split, the last partition, past the parent.
+                execute("""
+                        INSERT INTO %s
+                        SELECT 'k2', x + 200_000, ('grow_' || x)::VARCHAR, timestamp_sequence('2024-01-01T06:00:00', 100_000L)
+                        FROM long_sequence(30_000)
+                        """.formatted(table));
+                drainWalQueue();
+                assertQuery("SELECT name, numRows FROM table_partitions('" + table + "')")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                name\tnumRows
+                                2024-01-01\t18000
+                                2024-01-01T000000-000001\t32200
+                                """);
+
+                replaceFromOnlySplitWithNoRows(table);
+
+                assertQuery("SELECT name, numRows FROM table_partitions('" + table + "')")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                name\tnumRows
+                                2024-01-01\t18000
+                                """);
+                assertSplitRemovalRepairIndex(table, i, "2024-01-01T00:00:00.000000Z");
+            }
+        });
+    }
+
+    @Test
+    public void testSplitRemovalRepairOfLastPartitionWal() throws Exception {
+        // testSplitRemovalRepairBuildsCoveredSidecarWal without the row in a later day: the emptied split is the
+        // last partition, so the fresh split that takes the parent's last row becomes the last partition. Its
+        // index reseal runs before the writer's transient row count, which still names the emptied split's rows,
+        // catches up with the fresh split's single row.
+        setSplitRemovalRepairProperties();
+        assertMemoryLeak(() -> {
+            for (int i = 0; i < SPLIT_REMOVAL_INDEX_CLAUSES.length; i++) {
+                final String table = "t_split_last_" + i;
+                execute("""
+                        CREATE TABLE %s AS (
+                            SELECT CASE WHEN x = 18_000 THEN 'last' ELSE 'k' || (x %% 4) END::SYMBOL sym,
+                                x v,
+                                ('vc' || x)::VARCHAR vc,
+                                timestamp_sequence('2024-01-01', 1_000_000L) ts
+                            FROM long_sequence(20_000)
+                        ) TIMESTAMP(ts) PARTITION BY DAY WAL
+                        """.formatted(table));
+                execute("ALTER TABLE " + table + " ALTER COLUMN sym ADD INDEX TYPE " + SPLIT_REMOVAL_INDEX_CLAUSES[i]);
+                drainWalQueue();
+                // An O3 write well inside the day cuts the rows from 05:00 off into a split.
+                execute("""
+                        INSERT INTO %s
+                        SELECT 'k0', x + 100_000, ('o3_' || x)::VARCHAR, timestamp_sequence('2024-01-01T05:00:00', 1_000L)
+                        FROM long_sequence(200)
+                        """.formatted(table));
+                drainWalQueue();
+
+                replaceFromOnlySplitWithNoRows(table);
+
+                assertQuery("SELECT name, numRows FROM table_partitions('" + table + "')")
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                name\tnumRows
+                                2024-01-01\t17999
+                                2024-01-01T045958-000001\t1
+                                """);
+                assertSplitRemovalRepairIndex(table, i, "2024-01-01T04:59:59.000000Z");
+            }
+        });
+    }
+
+    @Test
     public void testStringPageFrameDataCorrectness() throws Exception {
         // STRING columns also go through the page frame path now
         assertMemoryLeak(() -> {
@@ -21672,6 +21886,32 @@ public class CoveringIndexTest extends AbstractCairoTest {
         return mem == null ? -1 : mem.size();
     }
 
+    /**
+     * Commits a replace of everything from the table's only split up, with no rows: the split, the last
+     * partition, loses every row, and the writer repairs the removal from the split's parent.
+     */
+    private static void replaceFromOnlySplitWithNoRows(String table) throws Exception {
+        final TableToken tableToken = engine.verifyTableName(table);
+        final long splitTs;
+        try (TableReader reader = engine.getReader(tableToken)) {
+            Assert.assertEquals("the O3 write did not split the day", 2, reader.getTxFile().getPartitionCount());
+            splitTs = reader.getTxFile().getPartitionTimestampByIndex(1);
+        }
+        try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+            walWriter.commitWithParams(splitTs, Long.MAX_VALUE, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE);
+        }
+        drainWalQueue();
+        Assert.assertFalse("the replace commit suspended " + table, engine.getTableSequencerAPI().isSuspended(tableToken));
+    }
+
+    private static void setSplitRemovalRepairProperties() {
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 4 << 10);
+        node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 1_000);
+        node1.setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 1_000);
+        // Merge-append would rewrite the day in place instead of splitting it.
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+    }
+
     private static long sidecarFileLengthOnDisk(Path basePath, CharSequence name, int includeIdx) {
         int len = basePath.size();
         try {
@@ -21680,6 +21920,20 @@ public class CoveringIndexTest extends AbstractCairoTest {
             return TestFilesFacadeImpl.INSTANCE.length(pcFile);
         } finally {
             basePath.trimTo(len);
+        }
+    }
+
+    private static void writeDoubleColumnFile(Path partitionDir, String columnName, double... values) {
+        final FilesFacade ff = configuration.getFilesFacade();
+        final int dirLen = partitionDir.size();
+        try (MemoryCMARWImpl data = new MemoryCMARWImpl(
+                ff, TableUtils.dFile(partitionDir, columnName, COLUMN_NAME_TXN_NONE),
+                ff.getPageSize(), -1, MemoryTag.MMAP_DEFAULT, 0)) {
+            for (double value : values) {
+                data.putDouble(value);
+            }
+        } finally {
+            partitionDir.trimTo(dirLen);
         }
     }
 
@@ -21768,6 +22022,16 @@ public class CoveringIndexTest extends AbstractCairoTest {
                             
                             """);
         });
+    }
+
+    private void assertLastRows(String sql, boolean isCovering, String plan, String expected) throws Exception {
+        // The covering factory reads the covered values from the index: it knows its size and offers no
+        // random access.
+        final QueryAssertion assertion = assertQuery(sql).timestamp("ts").withPlanContaining(plan);
+        if (isCovering) {
+            assertion.noRandomAccess().expectSize();
+        }
+        assertion.returns(expected);
     }
 
     private void assertNullPrefixQueryOpensNoColumnMappings(String query, String expected) throws Exception {
@@ -21866,6 +22130,53 @@ public class CoveringIndexTest extends AbstractCairoTest {
                     .assertsPlanNotContaining("CoveringIndex");
             assertSqlCursors(sql.replace("SELECT ", "SELECT /*+ no_index */ "), sql);
         }
+    }
+
+    /**
+     * Checks the posting index of a table that a split-removal repair left with the row 'last' at lastTs in its
+     * new last partition, then appends a row to that partition and checks that the index takes it.
+     */
+    private void assertSplitRemovalRepairIndex(String table, int clauseIndex, String lastTs) throws Exception {
+        final boolean isCovering = SPLIT_REMOVAL_INDEX_CLAUSES[clauseIndex].contains("INCLUDE");
+        final String plan = isCovering ? "CoveringIndex" : "Index forward scan on: sym";
+        final String lastSql = "SELECT sym, v, vc, ts FROM " + table + " WHERE sym = 'last'";
+        assertLastRows(lastSql, isCovering, plan, """
+                sym\tv\tvc\tts
+                last\t18000\tvc18000\t%s
+                """.formatted(lastTs));
+        // The first symbol of the table, 'k1', has key 0, the key a row past the end of a column file reads as.
+        // The rows left are x in [1, 18_000], and x % 4 = 1 for 4_500 of them, from 1 to 17_997.
+        final String k1Sql = "SELECT count(), min(v), max(v) FROM " + table + " WHERE sym = 'k1'";
+        assertQuery(k1Sql)
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining(plan)
+                .returns("""
+                        count\tmin\tmax
+                        4500\t1\t17997
+                        """);
+        for (String sql : new String[]{lastSql, k1Sql, "SELECT sym, count() FROM " + table + " WHERE sym IN ('k0', 'k1', 'k2', 'k3', 'last') ORDER BY sym"}) {
+            assertSqlCursors(sql.replace("SELECT ", "SELECT /*+ no_index */ "), sql);
+        }
+
+        execute("INSERT INTO " + table + " VALUES ('last', 300_000, 'appended', '2024-01-01T07:00:00')");
+        drainWalQueue();
+        Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName(table)));
+        assertLastRows(lastSql, isCovering, plan, """
+                sym\tv\tvc\tts
+                last\t18000\tvc18000\t%s
+                last\t300000\tappended\t2024-01-01T07:00:00.000000Z
+                """.formatted(lastTs));
+        // The appended row takes the row id past the repaired rows, which an index built over the removed
+        // split's row count would have given to 'k1'.
+        assertQuery(k1Sql)
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining(plan)
+                .returns("""
+                        count\tmin\tmax
+                        4500\t1\t17997
+                        """);
     }
 
     /**

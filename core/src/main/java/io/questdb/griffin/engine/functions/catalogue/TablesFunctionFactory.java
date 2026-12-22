@@ -31,7 +31,6 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CairoTable;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
-import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.RowExpiryUtil;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
@@ -152,6 +151,11 @@ public class TablesFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "tables()";
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
     }
 
     @Override
@@ -291,7 +295,9 @@ public class TablesFunctionFactory implements FunctionFactory {
                 public boolean getBool(int col) {
                     return switch (col) {
                         case WAL_ENABLED_COLUMN -> table.isWalEnabled();
-                        case DEDUP_NAME_COLUMN -> table.hasDedup();
+                        // A live view's dedup keys serve only its repair publications; its forward
+                        // commits do not deduplicate, so the catalogue reports false.
+                        case DEDUP_NAME_COLUMN -> table.hasDedup() && !table.getTableToken().isLiveView();
                         case IS_MAT_VIEW_COLUMN -> table.getTableToken().isMatView();
                         case TABLE_SUSPENDED_COLUMN ->
                                 table.isWalEnabled() && tableSequencerAPI.isSuspended(table.getTableToken());

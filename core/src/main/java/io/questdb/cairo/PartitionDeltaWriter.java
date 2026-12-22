@@ -51,9 +51,27 @@ public interface PartitionDeltaWriter extends QuietCloseable {
     }
 
     /**
-     * Creates or opens the complete catalog before the table commits has_delta.
+     * Builds the complete catalog before the table commits has_delta, discarding whatever an earlier setup left in
+     * the partition.
      */
     void initialize(TableWriter writer, int partitionIndex);
+
+    /**
+     * Proves that no Run visible at the locked writer's sequence transaction uses this stable
+     * column ID as a key. False (including unavailable metadata) retains the native-base files.
+     */
+    default boolean isColumnPurgeSafe(TableWriter writer, int partitionIndex, int stableColumnId) {
+        return false;
+    }
+
+    /**
+     * Returns whether WAL apply may start the next transaction that can write Delta state.
+     * Implementations may use this boundary to apply back-pressure before the transaction
+     * mutates the table writer.
+     */
+    default boolean isWalApplyReady(TableWriter writer, long seqTxn) {
+        return true;
+    }
 
     /**
      * Releases the Delta state of a removed partition version before its directory is deleted.
@@ -78,11 +96,37 @@ public interface PartitionDeltaWriter extends QuietCloseable {
     void readTimestampBounds(TableWriter writer, int partitionIndex, long boundsAddr);
 
     /**
+     * Gives the partition catalog's index on {@code columnIndex} the covers table metadata now lists, after a
+     * covered column was dropped at {@code seqTxn}. Readers at earlier transactions keep the previous covers.
+     */
+    default void replaceIndexCovers(
+            TableWriter writer,
+            int partitionIndex,
+            int columnIndex,
+            long seqTxn
+    ) {
+    }
+
+    /**
      * Finishes pending initialization and rolls back rows. Returns whether a catalog exists.
      */
     boolean rollback(TableWriter writer, int partitionIndex, long seqTxn);
 
-    void writeCommit(
+    /**
+     * Publishes a partition's timestamp-ordered slice {@code [srcOooLo, srcOooHi]} of one WAL transaction, or
+     * of a block of transactions {@code firstSeqTxn..seqTxn} that WAL apply sorted together. Equal timestamps
+     * are in transaction order, then insertion order.
+     *
+     * @param seqTxn            the transaction, or the block's last; a block's slice need not hold it
+     * @param firstSeqTxn       {@code seqTxn} for one transaction, else the block's first
+     * @param rowTxnOffsetsAddr 0 for one transaction, else each slice row's transaction as a 4-byte offset
+     *                          from {@code firstSeqTxn}, starting with row {@code srcOooLo}'s; only accessed
+     *                          during this call
+     * @return {@code -1} when published or already committed, or the catalog's committed sequence transaction
+     * ({@code >= 0}) when a replayed multi-transaction block straddles an un-rollbackable committed boundary
+     * and must be retried one transaction at a time through that sequence transaction
+     */
+    long writeCommit(
             TableWriter writer,
             long partitionTimestamp,
             long partitionNameTxn,
@@ -91,6 +135,8 @@ public interface PartitionDeltaWriter extends QuietCloseable {
             long srcOooLo,
             long srcOooHi,
             long seqTxn,
+            long firstSeqTxn,
+            long rowTxnOffsetsAddr,
             long commitTimestamp
     );
 }

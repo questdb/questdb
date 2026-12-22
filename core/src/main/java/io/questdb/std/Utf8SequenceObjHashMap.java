@@ -115,6 +115,18 @@ public class Utf8SequenceObjHashMap<V> extends AbstractUtf8SequenceHashSet {
         }
     }
 
+    public void removeAtQuick(int keyIndex, int listIndex) {
+        assert keyIndex < 0 : "removeAtQuick expects a present key (negative keyIndex)";
+        if (keyIndex < 0) {
+            assert list.getQuick(listIndex) == keys[-keyIndex - 1];
+            super.removeAt(keyIndex);
+            Utf8String lastKey = list.popLast();
+            if (listIndex < list.size()) {
+                list.setQuick(listIndex, lastKey);
+            }
+        }
+    }
+
     public V valueAt(int index) {
         return index < 0 ? valueAtQuick(index) : null;
     }

@@ -26,6 +26,7 @@ package io.questdb.cairo;
 
 import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.idx.IndexWriter;
+import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMAR;
@@ -67,7 +68,7 @@ final class NativePartitionIndexBuilder implements QuietCloseable {
     private final IntList coveredTypes = new IntList();
     private final MemoryMAR ddlMem;
     private final FilesFacade ff;
-    private final PostingSupersededFileRemover supersededFileRemover;
+    private final PostingSupersededFileRemover supersededFileRemover = new PostingSupersededFileRemover();
     private int commitMode = CommitMode.NOSYNC;
     private SymbolColumnIndexer indexer;
     private byte indexerType = -1;
@@ -76,7 +77,6 @@ final class NativePartitionIndexBuilder implements QuietCloseable {
         this.configuration = configuration;
         this.ff = ff;
         this.ddlMem = Vm.getPMARInstance(configuration);
-        this.supersededFileRemover = new PostingSupersededFileRemover(ff);
     }
 
     /**
@@ -248,7 +248,7 @@ final class NativePartitionIndexBuilder implements QuietCloseable {
             }
             partitionDir.trimTo(dirLen);
         }
-        supersededFileRemover.remove(partitionDir, dirLen, columnName, columnNameTxn);
+        supersededFileRemover.remove(ff, partitionDir, dirLen, columnName, columnNameTxn);
     }
 
     private void createIndexFiles(
@@ -312,7 +312,7 @@ final class NativePartitionIndexBuilder implements QuietCloseable {
             final long columnNameTxn = columnVersions.getColumnNameTxn(partitionTimestamp, writerIndex);
             coveredTypes.setQuick(slot, columnType);
             coveredShifts.setQuick(slot, ColumnType.pow2SizeOf(columnType));
-            coveredTops.setQuick(slot, Math.max(0, columnTop(columnTops, columnVersions, partitionTimestamp, writerIndex)));
+            coveredTops.setQuick(slot, PostingIndexUtils.coveredColumnTop(columnTop(columnTops, columnVersions, partitionTimestamp, writerIndex)));
             coveredNameTxns.setQuick(slot, columnNameTxn);
             mapCoveredFile(TableUtils.dFile(partitionDir.trimTo(dirLen), columnName, columnNameTxn), coveredAddrs, coveredSizes, slot);
             if (ColumnType.isVarSize(columnType)) {

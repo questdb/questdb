@@ -126,13 +126,22 @@ public final class QueryFuzzDriver {
                 logSchema(tables.getQuick(i).getShadow());
             }
         }
-        QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, config.isDiffJitEnabled(), config.isDiffShadowEnabled(), config.isDiffFusedEnabled(), config.isDiffMapPageEnabled() ? AbstractCairoTest.staticOverrides : null, config.isVerifyCursorEnabled(), tables, queryWorkerNamePrefix);
+        QueryRunner runner = new QueryRunner(
+                engine,
+                sqlExecutionContext,
+                config.isDiffJitEnabled(),
+                config.isDiffShadowEnabled(),
+                config.isDiffFusedEnabled(),
+                config.isDiffStreamEnabled(),
+                config.isDiffMapPageEnabled() ? AbstractCairoTest.staticOverrides : null,
+                config.isVerifyCursorEnabled(),
+                tables,
+                queryWorkerNamePrefix
+        );
         // Snapshot the parallel-execution flags so the per-query serial
         // override can restore them. Snapshotting once outside the loop also
         // preserves any global override the user passed via system properties.
-        // HORIZON JOIN and WINDOW JOIN must be included: without them the
-        // serial control arm still runs those joins in parallel, defeating the
-        // determinism the serial arm exists to provide.
+        // HORIZON JOIN, WINDOW JOIN and fused hash join GROUP BY also need to be disabled in the serial arm.
         final boolean savedParallelFilter = sqlExecutionContext.isParallelFilterEnabled();
         final boolean savedParallelGroupBy = sqlExecutionContext.isParallelGroupByEnabled();
         final boolean savedParallelHashJoinGroupBy = sqlExecutionContext.isParallelHashJoinGroupByEnabled();
@@ -144,6 +153,7 @@ public final class QueryFuzzDriver {
         int faultGen = 0;
         int skipped = 0;
         int serial = 0;
+        int spellingGen = 0;
         // Per-shape differential-query counts, so a generator that emits nothing the engine can
         // compile cannot hide behind the aggregate (see MIN_ACCEPTED_PCT_PER_SHAPE). Fault queries
         // run a different oracle and are left out of both counts.
@@ -166,7 +176,7 @@ public final class QueryFuzzDriver {
                 boolean injectFaultFn = faultType == FaultType.FUNCTION;
                 long preGenS0 = rnd.getSeed0();
                 long preGenS1 = rnd.getSeed1();
-                GeneratedQuery query = QueryGenerator.generate(rnd, tables, null, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isGroupingSetsEnabled(), config);
+                GeneratedQuery query = QueryGenerator.generate(rnd, tables, null, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isSetOperationEnabled(), config.isGroupingSetsEnabled(), config);
                 QueryRunner.Result result;
                 if (faultType != null) {
                     // Fault queries use a crash-and-recover oracle, not the
@@ -206,6 +216,22 @@ public final class QueryFuzzDriver {
                     }
                 } else {
                     generatedByShape[query.shape().ordinal()]++;
+                    // Regenerate the same query in plain spelling for the spelling axis. The
+                    // rewind makes the second call draw the same rnd ops as the first, so the
+                    // trees match and rnd ends where the first call left it; the assertion
+                    // catches a generator that draws differently under a non-null BindContext.
+                    final long postGenS0 = rnd.getSeed0();
+                    final long postGenS1 = rnd.getSeed1();
+                    rnd.reset(preGenS0, preGenS1);
+                    final String spellingSql = QueryGenerator.generate(rnd, tables, BindContext.plainSpelling(), injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isSetOperationEnabled(), config.isGroupingSetsEnabled(), config).sql();
+                    Assert.assertTrue(
+                            "plain spelling drew a different rnd stream for: " + query.sql(),
+                            rnd.getSeed0() == postGenS0 && rnd.getSeed1() == postGenS1
+                    );
+                    if (!spellingSql.equals(query.sql())) {
+                        query = query.withSpelling(spellingSql);
+                        spellingGen++;
+                    }
                     // With small probability, regenerate the same query with a
                     // BindContext threaded through so a fraction of bindable
                     // typed constants emit as ?::TYPE bind variables. The Rnd
@@ -226,7 +252,7 @@ public final class QueryFuzzDriver {
                         long bindS1 = rnd.nextLong();
                         rnd.reset(preGenS0, preGenS1);
                         BindContext ctx = new BindContext(new Rnd(bindS0, bindS1), CONSTANT_BIND_PROBABILITY_PCT);
-                        GeneratedQuery bindForm = QueryGenerator.generate(rnd, tables, ctx, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isGroupingSetsEnabled(), config);
+                        GeneratedQuery bindForm = QueryGenerator.generate(rnd, tables, ctx, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isSetOperationEnabled(), config.isGroupingSetsEnabled(), config);
                         if (ctx.getBindValues().size() > 0) {
                             query = query.withBind(bindForm.sql(), ctx.getBindNames(), ctx.getBindValues());
                             bindGen++;
@@ -282,6 +308,7 @@ public final class QueryFuzzDriver {
                 .$(serial).$(" serial, ")
                 .$(faultGen).$(" with fault injection (").$(runner.getFaultsFired()).$(" fired), ")
                 .$(bindGen).$(" with bind variant, ")
+                .$(spellingGen).$(" with plain spelling (").$(runner.getSpellingAxisRuns()).$(" compared), ")
                 .$(skipped).$(" skipped on expected errors, ")
                 .$(failures.size()).$(" failures")
                 .$();
@@ -305,8 +332,11 @@ public final class QueryFuzzDriver {
                 .$(runner.getBuildChoiceRuns()).$(" runs picked the build per execution")
                 .$();
         LOG.info().$("fuzz map page axis: ").$(runner.getMapPageAxisRuns()).$(" comparisons").$();
-        LOG.info().$("fuzz reference axis: ").$(runner.getReferenceAxisRuns()).$(" comparisons across ")
-                .$(generatedByShape[QueryShape.GROUPING_SETS.ordinal()]).$(" grouping sets queries")
+        LOG.info().$("fuzz stream axis: ").$(runner.getStreamAxisRuns()).$(" comparisons against the hash GROUP BY").$();
+        LOG.info().$("fuzz reference axis: ").$(runner.getReferenceAxisRuns(QueryShape.GROUPING_SETS)).$(" comparisons across ")
+                .$(generatedByShape[QueryShape.GROUPING_SETS.ordinal()]).$(" grouping sets queries, ")
+                .$(runner.getReferenceAxisRuns(QueryShape.HORIZON_JOIN)).$(" across ")
+                .$(generatedByShape[QueryShape.HORIZON_JOIN.ordinal()]).$(" HORIZON JOIN queries")
                 .$();
 
         if (failures.size() > 0) {
@@ -392,6 +422,14 @@ public final class QueryFuzzDriver {
                 );
             }
         }
+        // SAMPLE BY plans the stream GROUP BY by default, so the axis should run on a large enough sample.
+        final int sampleByGenerated = generatedByShape[QueryShape.SAMPLE_BY.ordinal()];
+        if (config.isDiffStreamEnabled() && sampleByGenerated >= MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
+            Assert.assertTrue(
+                    "no SAMPLE BY of " + sampleByGenerated + " used the stream GROUP BY; the stream on/off axis looks vacuous",
+                    runner.getStreamAxisRuns() > 0
+            );
+        }
         // Guard the reference axis against going vacuous. It compares only when a grouping sets
         // query and its UNION ALL rewrite both run, so a rewrite that stops compiling would leave
         // every grouping sets query unchecked against it while the shape still counts as accepted.
@@ -400,7 +438,16 @@ public final class QueryFuzzDriver {
             Assert.assertTrue(
                     "the reference axis compared none of the " + groupingSetsGenerated
                             + " grouping sets queries; the UNION ALL rewrite looks out of step with the engine",
-                    runner.getReferenceAxisRuns() > 0
+                    runner.getReferenceAxisRuns(QueryShape.GROUPING_SETS) > 0
+            );
+        }
+        // Guard the spelling axis the same way: a plain spelling that stopped compiling would
+        // leave every CASE, extract() and cast() keyword form unchecked against it.
+        if (spellingGen >= MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
+            Assert.assertTrue(
+                    "the spelling axis compared none of the " + spellingGen
+                            + " queries with a plain spelling; the spellings look out of step with the engine",
+                    runner.getSpellingAxisRuns() > 0
             );
         }
         // Guard the fault injector against a silent disarm. It has several ways to stop biting while
@@ -522,9 +569,15 @@ public final class QueryFuzzDriver {
             case LATEST_ON -> config.isLatestOnEnabled()
                     ? null
                     : "-D" + FuzzConfig.LATEST_ON_PROP + "=false";
+            case OUTER_JOIN -> config.isOuterJoinEnabled()
+                    ? describeMissingJoinTables(tables)
+                    : "-D" + FuzzConfig.OUTER_JOIN_PROP + "=false";
             case POSTING -> hasPostingIndexedSymbol(tables)
                     ? null
                     : "the run's random schema drew no posting-indexed SYMBOL, so PostingClause.tryGenerate returns null on every draw";
+            case SET_OPERATION -> config.isSetOperationEnabled()
+                    ? null
+                    : "-D" + FuzzConfig.SET_OPERATION_PROP + "=false";
             case TEMPORAL_JOIN -> describeMissingJoinTables(tables);
             case WINDOW -> config.isWindowEnabled()
                     ? null
@@ -595,7 +648,7 @@ public final class QueryFuzzDriver {
         }
     }
 
-    static void logSchema(FuzzTable t) {
+    private static void logSchema(FuzzTable t) {
         StringBuilder sb = new StringBuilder("fuzz schema ").append(t.getName())
                 .append(" (parquet=").append(t.getParquetMode());
         if (t.getParquetPartitions() != null) {

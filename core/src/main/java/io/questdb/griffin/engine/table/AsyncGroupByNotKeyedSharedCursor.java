@@ -24,19 +24,16 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.VirtualRecord;
-import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
-import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.SimpleMapValue;
-import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCursor {
@@ -44,6 +41,7 @@ public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCur
     private final AsyncGroupByNotKeyedRecordCursor primaryCursor;
     private final VirtualRecord record;
     private boolean isExhausted;
+    private boolean isOpen;
 
     AsyncGroupByNotKeyedSharedCursor(
             AsyncGroupByNotKeyedRecordCursor cursor,
@@ -66,7 +64,15 @@ public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCur
 
     @Override
     public void close() {
-        Misc.clearObjList(groupByFunctions);
+        if (!isOpen) {
+            return;
+        }
+        isOpen = false;
+        Throwable failure = GroupByUtils.closeSharedFunctions(null, groupByFunctions);
+        if (primaryCursor.getHandover().releaseShared()) {
+            failure = primaryCursor.closeUnderlyingBestEffort(failure);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -107,11 +113,15 @@ public class AsyncGroupByNotKeyedSharedCursor implements NoRandomAccessRecordCur
     @Override
     public void toTop() {
         isExhausted = false;
-        GroupByUtils.toTop(groupByFunctions);
+        GroupByUtils.toTopSharedFunctions(groupByFunctions);
     }
 
-    void of(SqlExecutionContext executionContext, UnorderedPageFrameSequence<AsyncGroupByNotKeyedAtom> frameSequence) throws SqlException {
-        Function.init(groupByFunctions, frameSequence.getSymbolTableSource(), executionContext, null);
+    boolean isOpen() {
+        return isOpen;
+    }
+
+    void of() {
         isExhausted = false;
+        isOpen = true;
     }
 }

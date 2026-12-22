@@ -34,7 +34,8 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.WeakDimsArrayFunction;
 import io.questdb.cairo.vm.api.MemoryA;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FallibleFunctionFactory;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
@@ -43,12 +44,22 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
-public class DoubleArrayDivFunctionFactory implements FunctionFactory {
+public class DoubleArrayDivFunctionFactory implements FallibleFunctionFactory {
     private static final String OPERATOR_NAME = "/";
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ResultTypes.doubleArrayBroadcast(argTypes.getQuick(0), argTypes.getQuick(1));
+    }
 
     @Override
     public String getSignature() {
         return OPERATOR_NAME + "(D[]D[])";
+    }
+
+    @Override
+    public boolean isNullPropagating() {
+        return true;
     }
 
     @Override
@@ -87,21 +98,17 @@ public class DoubleArrayDivFunctionFactory implements FunctionFactory {
             this.rightArg = rightArg;
             this.arrayOut = new DirectArray(configuration);
             this.leftArgPos = leftArgPos;
-            final int dimsLeft = ColumnType.decodeWeakArrayDimensionality(leftArg.getType());
-            final int dimsRight = ColumnType.decodeWeakArrayDimensionality(rightArg.getType());
-            if (dimsLeft > 0 && dimsRight > 0) {
-                this.type = ColumnType.encodeArrayType(ColumnType.DOUBLE, Math.max(dimsLeft, dimsRight));
+            this.type = ResultTypes.doubleArrayBroadcast(leftArg.getType(), rightArg.getType());
+            if (!ColumnType.isArrayWithWeakDims(type)) {
                 arrayOut.setType(type);
-            } else {
-                this.type = ColumnType.encodeArrayTypeWithWeakDims(ColumnType.DOUBLE, true);
             }
             this.position = position;
         }
 
         @Override
         public void close() {
-            BinaryFunction.super.close();
             Misc.free(arrayOut);
+            BinaryFunction.super.close();
         }
 
         @Override
@@ -113,12 +120,13 @@ public class DoubleArrayDivFunctionFactory implements FunctionFactory {
                 return arrayOut;
             }
 
-            // A previous row's ofNull() wiped arrayOut's type and shape; restore
-            // the declared array type before reusing the buffer, otherwise
-            // copyShapeFrom()/applyShape() see zero dimensions and fail when a
-            // null array row precedes a non-null one.
-            if (arrayOut.getType() != type) {
-                arrayOut.setType(type);
+            // A previous row's ofNull() wiped arrayOut's type and shape, and arguments whose
+            // dimensionality init() could not know may change it from row to row; set this row's
+            // type before reusing the buffer, otherwise copyShapeFrom()/applyShape() see the wrong
+            // dimensions.
+            final int rowType = rowType(Math.max(left.getDimCount(), right.getDimCount()));
+            if (arrayOut.getType() != rowType) {
+                arrayOut.setType(rowType);
             }
             if (left.shapeDiffers(right)) {
                 DerivedArrayView.computeBroadcastShape(left, right, arrayOut.getShape(), leftArgPos);
@@ -168,12 +176,15 @@ public class DoubleArrayDivFunctionFactory implements FunctionFactory {
 
             // left/right argument may be a bind var, i.e. have weak dimensionality,
             // so that the number of dimensions is only available at init() time
-            final int dimsLeft = ColumnType.decodeArrayDimensionality(leftArg.getType());
-            final int dimsRight = ColumnType.decodeArrayDimensionality(rightArg.getType());
-            this.type = ColumnType.encodeArrayType(ColumnType.DOUBLE, Math.max(dimsLeft, dimsRight));
-            arrayOut.setType(type);
-
-            validateAssignedType();
+            final int dimsLeft = ColumnType.decodeKnownArrayDimensionality(leftArg.getType());
+            final int dimsRight = ColumnType.decodeKnownArrayDimensionality(rightArg.getType());
+            if (dimsLeft > 0 && dimsRight > 0) {
+                this.type = ColumnType.encodeArrayType(ColumnType.DOUBLE, Math.max(dimsLeft, dimsRight));
+                arrayOut.setType(type);
+                validateAssignedType();
+            } else {
+                this.type = ColumnType.encodeArrayTypeWithWeakDims(ColumnType.DOUBLE, true);
+            }
         }
 
         @Override

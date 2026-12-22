@@ -124,8 +124,12 @@ class AsyncWindowJoinRecordCursor implements NoRandomAccessRecordCursor {
     @Override
     public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
         buildSlaveTimeFrameCacheConditionally();
+        // Populate the master cache before checking whether its frame spans are exact.
+        masterFrameSequence.prepareForDispatch();
 
-        if (isMasterFiltered) {
+        // Declared frame spans over-count master frames that drop duplicates on decode;
+        // the filtered path counts what the workers actually produced.
+        if (isMasterFiltered || masterFrameSequence.getPageFrameAddressCache().hasInexactFrames()) {
             calculateSizeFiltered(circuitBreaker, counter);
         } else {
             calculateSizeNoFilter(counter);
@@ -135,6 +139,7 @@ class AsyncWindowJoinRecordCursor implements NoRandomAccessRecordCursor {
     @Override
     public void close() {
         if (isOpen) {
+            Throwable cleanupFailure = null;
             try {
                 if (masterFrameSequence != null) {
                     LOG.debug()
@@ -151,16 +156,21 @@ class AsyncWindowJoinRecordCursor implements NoRandomAccessRecordCursor {
                     }
                     masterFrameSequence.reset();
                 }
+            } catch (Throwable th) {
+                cleanupFailure = th;
             } finally {
                 // Free shared resources only after workers have finished
-                slaveFrameCursor = Misc.free(slaveFrameCursor);
-                Misc.free(slaveTimeFrameState);
+                final TablePageFrameCursor slave = slaveFrameCursor;
+                slaveFrameCursor = null;
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, slave);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, slaveTimeFrameState);
                 // The record caches symbol tables and array buffers; both async filter cursors free
                 // theirs the same way. close() ends in clear(), so the record stays reusable when
                 // the factory reopens this cursor.
-                Misc.free(masterRecord);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, masterRecord);
                 isOpen = false;
             }
+            CairoException.rethrowCleanupFailure(cleanupFailure);
         }
     }
 

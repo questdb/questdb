@@ -29,13 +29,20 @@ import io.questdb.DefaultBootstrapConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.ServerMain;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultDdlListener;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.mv.MatViewBackfillValidator;
+import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.wal.WalTxnType;
+import io.questdb.cairo.wal.WalUtils;
+import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.client.DefaultHttpClientConfiguration;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.line.LineSenderException;
@@ -64,6 +71,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -78,6 +86,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.PropertyKey.DEBUG_FORCE_RECV_FRAGMENTATION_CHUNK_SIZE;
@@ -88,6 +97,31 @@ import static io.questdb.test.AbstractCairoTest.parseFloorPartialTimestamp;
 import static org.junit.Assert.assertEquals;
 
 public class LineHttpSenderTest extends AbstractBootstrapTest {
+    // the floor 11:00 that a refresh committed holds the 11:20 row of createLiftableView()'s view
+    private static final String LIFTABLE_REFUSAL_MESSAGE = "backfill row falls in or past the managed zone of materialized view [view=v, "
+            + "maxRowTs=2024-09-10T11:20:00.000000Z, rowBucket=[2024-09-10T11:00:00.000000Z, 2024-09-10T12:00:00.000000Z), "
+            + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
+    // the rows of createLiftableView()'s view once a refresh moved its boundary past 11:20, with the 11:20 backfill
+    private static final String LIFTED_VIEW_ROWS = """
+            sym\tprice\tts
+            a\t1.0\t2024-09-10T09:00:00.000000Z
+            b\t9.0\t2024-09-10T11:20:00.000000Z
+            a\t3.0\t2024-09-10T12:00:00.000000Z
+            a\t4.0\t2024-09-10T14:00:00.000000Z
+            """;
+    // the rows of createViewWithoutLimit()'s view, with the 08:00 backfill that lands once the view's limit applied
+    private static final String PENDING_LIMIT_LANDED_VIEW_ROWS = """
+            sym\tprice\tts
+            b\t7.0\t2024-09-10T08:00:00.000000Z
+            a\t1.0\t2024-09-10T09:00:00.000000Z
+            a\t2.0\t2024-09-10T12:00:00.000000Z
+            """;
+    // a view without REFRESH LIMIT that gains one once its WAL applies an ALTER: a retry after the apply can pass
+    private static final String PENDING_LIMIT_MESSAGE = "cannot modify materialized view until its REFRESH LIMIT applies [view=v]";
+    // base max 12:00 and REFRESH LIMIT 1 HOUR put the view's boundary bucket floor at 11:00
+    private static final String MANAGED_ZONE_MESSAGE = "backfill row falls in or past the managed zone of materialized view [view=v, "
+            + "maxRowTs=2024-09-10T12:45:00.000000Z, rowBucket=[2024-09-10T12:00:00.000000Z, 2024-09-10T13:00:00.000000Z), "
+            + "boundaryBucketFloor=2024-09-10T11:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor";
 
     public static <T> T createDoubleArray(int... shape) {
         int[] indices = new int[shape.length];
@@ -141,6 +175,713 @@ public class LineHttpSenderTest extends AbstractBootstrapTest {
                 serverMain.awaitTable("tab");
                 serverMain.assertSql("select count() from tab", "count\n" +
                         totalCount + "\n");
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpBackfillIntoMatViewRespectsRefreshLimitGate() throws Exception {
+        // Integration coverage for the ILP-over-HTTP ingestion gate
+        // (LineHttpTudCache.getOrCreateTable + engine.isBackfillableMatView):
+        // a frozen-zone backfill into a mat view with REFRESH LIMIT set is accepted
+        // end-to-end (gate opens, commit-time validator accepts, row applies), while
+        // a mat view without REFRESH LIMIT is rejected.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                serverMain.execute("create table base_price (sym symbol, price double, ts timestamp) timestamp(ts) partition by DAY WAL");
+                serverMain.execute("insert into base_price values('gbpusd', 1.0, '2024-09-10T12:00')");
+                serverMain.awaitTxn("base_price", 1);
+                serverMain.execute("create materialized view price_1h refresh manual deferred as " +
+                        "select sym, last(price) price, ts from base_price sample by 1h");
+                serverMain.execute("alter materialized view price_1h set refresh limit 1 hour");
+                serverMain.execute("create materialized view price_nolimit refresh manual deferred as " +
+                        "select sym, last(price) price, ts from base_price sample by 1h");
+
+                // Wait for SET REFRESH LIMIT to apply so the ingestion gate observes the
+                // limit (number-independent ground-truth poll on the gate's own predicate).
+                final TableToken viewToken = engine.verifyTableName("price_1h");
+                long deadline = System.currentTimeMillis() + 30_000;
+                while (!engine.isBackfillableMatView(viewToken) && System.currentTimeMillis() < deadline) {
+                    Os.sleep(5);
+                }
+                Assert.assertTrue("SET REFRESH LIMIT did not apply in time", engine.isBackfillableMatView(viewToken));
+
+                int port = serverMain.getHttpServerPort();
+
+                // Frozen-zone backfill (09:00; base max 12:00, limit 1h -> boundary 11:00)
+                // must be ACCEPTED: the ILP HTTP gate opens for the backfillable mat view.
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP).address("localhost:" + port).build()) {
+                    sender.table("price_1h")
+                            .symbol("sym", "gbpusd")
+                            .doubleColumn("price", 9.99)
+                            .at(parseFloorPartialTimestamp("2024-09-10T09:00"), ChronoUnit.MICROS);
+                    sender.flush();
+                }
+                // Poll until the backfilled row applies (apply is async on the worker pool).
+                deadline = System.currentTimeMillis() + 30_000;
+                AssertionError lastError = null;
+                while (System.currentTimeMillis() < deadline) {
+                    try {
+                        serverMain.assertSql(
+                                "select sym, price, ts from price_1h",
+                                "sym\tprice\tts\n" +
+                                        "gbpusd\t9.99\t2024-09-10T09:00:00.000000Z\n"
+                        );
+                        lastError = null;
+                        break;
+                    } catch (AssertionError e) {
+                        lastError = e;
+                        Os.sleep(20);
+                    }
+                }
+                if (lastError != null) {
+                    throw lastError;
+                }
+
+                // A mat view WITHOUT REFRESH LIMIT is not backfillable: the ILP HTTP gate
+                // rejects, surfacing the "cannot modify materialized view" error.
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP).address("localhost:" + port).build()) {
+                    sender.table("price_nolimit")
+                            .symbol("sym", "gbpusd")
+                            .doubleColumn("price", 1.0)
+                            .at(parseFloorPartialTimestamp("2024-09-10T09:00"), ChronoUnit.MICROS);
+                    sender.flush();
+                    Assert.fail("expected ILP rejection for a non-backfillable mat view");
+                } catch (LineSenderException e) {
+                    TestUtils.assertContains(e.getMessage(), "materialized view");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpBackfillBoundaryRows() throws Exception {
+        // The bucket-whole rule on the 1h grid: base max 12:00 and REFRESH LIMIT 1 HOUR put the boundary bucket floor
+        // at 11:00. A row at 10:59:59.999999 sits in the bucket that ends at 11:00 and lands; a row at 11:00 sits in
+        // the bucket that ends at 12:00, and the request is refused with a status the sender retries, since
+        // refreshes, base rows and the clock move the boundary on.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                createBackfillableView(serverMain, "TIMESTAMP");
+                final int port = serverMain.getHttpServerPort();
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP).address("localhost:" + port).build()) {
+                    sender.table("v").symbol("sym", "a").doubleColumn("price", 3.0)
+                            .at(parseFloorPartialTimestamp("2024-09-10T10:59:59.999999"), ChronoUnit.MICROS);
+                    sender.flush();
+                }
+                assertIlpHttpManagedZoneRefusal(
+                        serverMain,
+                        "v",
+                        "backfill row falls in or past the managed zone of materialized view [view=v, maxRowTs=2024-09-10T11:00:00.000000Z, "
+                                + "rowBucket=[2024-09-10T11:00:00.000000Z, 2024-09-10T12:00:00.000000Z), boundaryBucketFloor=2024-09-10T11:00:00.000000Z]",
+                        sender -> sender.table("v").symbol("sym", "a").doubleColumn("price", 4.0)
+                                .at(parseFloorPartialTimestamp("2024-09-10T11:00"), ChronoUnit.MICROS)
+                );
+                awaitViewRows(serverMain, """
+                        sym\tprice\tts
+                        a\t1.0\t2024-09-10T09:00:00.000000Z
+                        a\t3.0\t2024-09-10T10:59:59.999999Z
+                        a\t2.0\t2024-09-10T12:00:00.000000Z
+                        """);
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpBackfillBoundaryRowsNanos() throws Exception {
+        // As testIlpHttpBackfillBoundaryRows, on a nanosecond base and view: the last nanosecond of the 10:00 bucket
+        // lands, the first of the 11:00 bucket is refused.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                createBackfillableView(serverMain, "TIMESTAMP_NS");
+                final int port = serverMain.getHttpServerPort();
+                final long elevenNanos = NanosTimestampDriver.floor("2024-09-10T11:00");
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP).address("localhost:" + port).build()) {
+                    sender.table("v").symbol("sym", "a").doubleColumn("price", 3.0).at(elevenNanos - 1, ChronoUnit.NANOS);
+                    sender.flush();
+                }
+                assertIlpHttpManagedZoneRefusal(
+                        serverMain,
+                        "v",
+                        "backfill row falls in or past the managed zone of materialized view [view=v, maxRowTs=2024-09-10T11:00:00.000000000Z, "
+                                + "rowBucket=[2024-09-10T11:00:00.000000000Z, 2024-09-10T12:00:00.000000000Z), boundaryBucketFloor=2024-09-10T11:00:00.000000000Z]",
+                        sender -> sender.table("v").symbol("sym", "a").doubleColumn("price", 4.0).at(elevenNanos, ChronoUnit.NANOS)
+                );
+                awaitViewRows(serverMain, """
+                        sym\tprice\tts
+                        a\t1.0\t2024-09-10T09:00:00.000000000Z
+                        a\t3.0\t2024-09-10T10:59:59.999999999Z
+                        a\t2.0\t2024-09-10T12:00:00.000000000Z
+                        """);
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpBackfillRefusalLiftedByRefreshLandsOnRetry() throws Exception {
+        // A managed-zone row is refused until a refresh moves the boundary past it: the request is refused with a
+        // status the sender retries, logged at error level, not critical, and nothing of it commits. The sender keeps
+        // the rows of the failed flush, and its next flush, after the refresh, lands the row once.
+        TestUtils.assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createLiftableView(serverMain);
+                final long viewSeqTxn = seqTxn(engine, "v");
+                capture.start();
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP)
+                        .address("localhost:" + serverMain.getHttpServerPort())
+                        .retryTimeoutMillis(0)
+                        .build()
+                ) {
+                    sender.table("v").symbol("sym", "b").doubleColumn("price", 9.0)
+                            .at(parseFloorPartialTimestamp("2024-09-10T11:20"), ChronoUnit.MICROS);
+                    try {
+                        sender.flush();
+                        Assert.fail("the managed-zone row must be refused");
+                    } catch (LineSenderException e) {
+                        assertManagedZoneRefusalRetryable(e, "v", LIFTABLE_REFUSAL_MESSAGE);
+                    }
+                    capture.drain();
+                    Assert.assertEquals(1, capture.countLoggedRE(" E i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState \\[\\d+] could not commit \\[table=v, "));
+                    Assert.assertEquals(0, capture.countLoggedRE(" C i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState "));
+                    Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
+
+                    refreshViewIncremental(serverMain, 3);
+                    sender.flush();
+                }
+                awaitViewRows(serverMain, LIFTED_VIEW_ROWS);
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpBackfillRefusalLiftedWhileRetrying() throws Exception {
+        // The sender retries a refused managed-zone row until its retry timeout: a refresh that moves the boundary
+        // past the row while the sender retries lets a retry land the row once, and the flush returns without an
+        // error.
+        TestUtils.assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                createLiftableView(serverMain);
+                capture.start();
+                final AtomicReference<Throwable> flushFailure = new AtomicReference<>();
+                final CountDownLatch flushed = new CountDownLatch(1);
+                final Thread flushThread = new Thread(() -> {
+                    try (Sender sender = Sender.builder(Sender.Transport.HTTP).address("localhost:" + serverMain.getHttpServerPort()).build()) {
+                        sender.table("v").symbol("sym", "b").doubleColumn("price", 9.0)
+                                .at(parseFloorPartialTimestamp("2024-09-10T11:20"), ChronoUnit.MICROS);
+                        sender.flush();
+                    } catch (Throwable th) {
+                        flushFailure.set(th);
+                    } finally {
+                        flushed.countDown();
+                    }
+                });
+                flushThread.start();
+                try {
+                    // the first attempt is refused
+                    capture.waitForRegex(" E i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState \\[\\d+] could not commit \\[table=v, ");
+                    refreshViewIncremental(serverMain, 3);
+                    Assert.assertTrue("the flush did not return in time", flushed.await(30, TimeUnit.SECONDS));
+                } finally {
+                    flushThread.join();
+                }
+                if (flushFailure.get() != null) {
+                    throw new AssertionError("the flush must land once the refresh moved the boundary", flushFailure.get());
+                }
+                capture.drain();
+                Assert.assertEquals(0, capture.countLoggedRE(" C i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState "));
+                awaitViewRows(serverMain, LIFTED_VIEW_ROWS);
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpBackfillLandsWhenRefreshLimitAppliesWhileRetrying() throws Exception {
+        // The sender retries a request that the view refused while its SET REFRESH LIMIT waits in the view's WAL, until
+        // its retry timeout: RESUME WAL lets the ALTER apply while the sender retries, a retry lands the row once, and
+        // the flush returns without an error.
+        TestUtils.assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                createViewWithoutLimit(serverMain);
+                serverMain.execute("ALTER MATERIALIZED VIEW v SUSPEND WAL");
+                serverMain.execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+                capture.start();
+                final AtomicReference<Throwable> flushFailure = new AtomicReference<>();
+                final CountDownLatch flushed = new CountDownLatch(1);
+                final Thread flushThread = new Thread(() -> {
+                    try (Sender sender = Sender.builder(Sender.Transport.HTTP).address("localhost:" + serverMain.getHttpServerPort()).build()) {
+                        sender.table("v").symbol("sym", "b").doubleColumn("price", 7.0)
+                                .at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                        sender.flush();
+                    } catch (Throwable th) {
+                        flushFailure.set(th);
+                    } finally {
+                        flushed.countDown();
+                    }
+                });
+                flushThread.start();
+                try {
+                    // the first attempt is refused
+                    capture.waitForRegex(" E i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState \\[\\d+] could not process line data 4 \\[table=v, ");
+                    serverMain.execute("ALTER MATERIALIZED VIEW v RESUME WAL");
+                    Assert.assertTrue("the flush did not return in time", flushed.await(30, TimeUnit.SECONDS));
+                } finally {
+                    flushThread.join();
+                }
+                if (flushFailure.get() != null) {
+                    throw new AssertionError("the flush must land once the view's limit applied", flushFailure.get());
+                }
+                capture.drain();
+                Assert.assertEquals(0, capture.countLoggedRE(" C i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState "));
+                awaitViewRows(serverMain, PENDING_LIMIT_LANDED_VIEW_ROWS);
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpBackfillServerTimestampRefused() throws Exception {
+        // A view row without a timestamp takes the server's time, which lies past every floor of the frozen zone by at
+        // least the REFRESH LIMIT, at every retry: the line is refused as a client error, which the sender does not
+        // send again, and the view keeps its rows. The refresh that lifts a client-timestamped row past the boundary
+        // leaves the row without a timestamp refused.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createLiftableView(serverMain);
+                final long refusedViewSeqTxn = seqTxn(engine, "v");
+                assertIlpHttpServerTimestampRefusal(serverMain);
+                Assert.assertEquals(refusedViewSeqTxn, seqTxn(engine, "v"));
+
+                refreshViewIncremental(serverMain, 3);
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP).address("localhost:" + serverMain.getHttpServerPort()).build()) {
+                    sender.table("v").symbol("sym", "b").doubleColumn("price", 9.0)
+                            .at(parseFloorPartialTimestamp("2024-09-10T11:20"), ChronoUnit.MICROS);
+                    sender.flush();
+                }
+                awaitViewRows(serverMain, LIFTED_VIEW_ROWS);
+                final long viewSeqTxn = seqTxn(engine, "v");
+                assertIlpHttpServerTimestampRefusal(serverMain);
+                Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
+                awaitViewRows(serverMain, LIFTED_VIEW_ROWS);
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpBackfillWhileRefreshLimitPendingIsRetriable() throws Exception {
+        // ALTER ... SET REFRESH LIMIT returns once the view's WAL holds the ALTER, and the limit takes effect when the WAL
+        // applies it, which SUSPEND WAL holds off here. A request with a view row in between is refused with a status the
+        // sender would retry, logged at error level, not critical, and nothing of it commits. The sender keeps the rows
+        // of the failed flush, and its next flush, once RESUME WAL let the ALTER apply, lands the row once.
+        TestUtils.assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createViewWithoutLimit(serverMain);
+                final TableToken viewToken = engine.verifyTableName("v");
+                serverMain.execute("ALTER MATERIALIZED VIEW v SUSPEND WAL");
+                serverMain.execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+                Assert.assertFalse(engine.isBackfillableMatView(viewToken));
+                final long viewSeqTxn = seqTxn(engine, "v");
+                capture.start();
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP)
+                        .address("localhost:" + serverMain.getHttpServerPort())
+                        .retryTimeoutMillis(0)
+                        .build()
+                ) {
+                    sender.table("v").symbol("sym", "b").doubleColumn("price", 7.0)
+                            .at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                    try {
+                        sender.flush();
+                        Assert.fail("the view row must be refused while the view's limit waits in its WAL");
+                    } catch (LineSenderException e) {
+                        Assert.assertTrue(e.isRetryable());
+                        TestUtils.assertContains(e.getMessage(), "write error: v, errno: -1, error: " + PENDING_LIMIT_MESSAGE + " [http-status=503, id: ");
+                        TestUtils.assertContains(e.getMessage(), ", code: retry operation, line: 1]");
+                    }
+                    capture.drain();
+                    Assert.assertEquals(1, capture.countLoggedRE(" E i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState \\[\\d+] could not process line data 4 \\[table=v, "));
+                    Assert.assertEquals(0, capture.countLoggedRE(" C i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState "));
+                    Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
+
+                    serverMain.execute("ALTER MATERIALIZED VIEW v RESUME WAL");
+                    final long deadline = System.currentTimeMillis() + 60_000;
+                    while (!engine.isBackfillableMatView(viewToken)) {
+                        Assert.assertTrue("SET REFRESH LIMIT did not apply in time", System.currentTimeMillis() < deadline);
+                        Os.sleep(5);
+                    }
+                    sender.flush();
+                }
+                awaitViewRows(serverMain, PENDING_LIMIT_LANDED_VIEW_ROWS);
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpBackfillTimestampFieldIsNotServerTimestamp() throws Exception {
+        // A view line without a line timestamp that names the view's designated timestamp column in a field takes the
+        // field's timestamp, sent here in nanoseconds to a view in microseconds: a frozen-zone row lands, and a
+        // managed-zone row is refused with the status the sender retries, not as a row without a timestamp.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                createBackfillableView(serverMain, "TIMESTAMP");
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP).address("localhost:" + serverMain.getHttpServerPort()).build()) {
+                    sender.table("v").symbol("sym", "a").doubleColumn("price", 7.0)
+                            .timestampColumn("ts", NanosTimestampDriver.floor("2024-09-10T08:00"), ChronoUnit.NANOS)
+                            .atNow();
+                    sender.flush();
+                }
+                assertIlpHttpManagedZoneRefusal(
+                        serverMain,
+                        "v",
+                        MANAGED_ZONE_MESSAGE,
+                        sender -> sender.table("v").symbol("sym", "a").doubleColumn("price", 95.0)
+                                .timestampColumn("ts", NanosTimestampDriver.floor("2024-09-10T12:45"), ChronoUnit.NANOS)
+                                .atNow()
+                );
+                awaitViewRows(serverMain, """
+                        sym\tprice\tts
+                        a\t7.0\t2024-09-10T08:00:00.000000Z
+                        a\t1.0\t2024-09-10T09:00:00.000000Z
+                        a\t2.0\t2024-09-10T12:00:00.000000Z
+                        """);
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpCommitFailureWithoutMarkerIsServerError() throws Exception {
+        // A refusal that repeats at every retry, which carries the schema-mismatch marker, answers 400, and a refusal
+        // that a later retry can pass, which carries the managed-zone marker, 503. Any other commit failure, such as a
+        // storage fault, stays a server error the sender may retry: 500, logged as critical.
+        TestUtils.assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (final TestServerMain serverMain = startWithEnvVariables()) {
+                final CairoEngine engine = serverMain.getEngine();
+                serverMain.execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.awaitTable("t");
+                final TableToken token = engine.verifyTableName("t");
+                // the pool hands this tenant to the request's writer of t, and gives a plain table's writer no validator
+                try (WalWriter writer = engine.getWalWriter(token)) {
+                    writer.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                        throw CairoException.nonCritical().put("simulated storage fault [table=t]");
+                    });
+                }
+                capture.start();
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP)
+                        .address("localhost:" + serverMain.getHttpServerPort())
+                        .retryTimeoutMillis(0)
+                        .build()
+                ) {
+                    sender.table("t").longColumn("x", 1).at(parseFloorPartialTimestamp("2024-09-10T00:00"), ChronoUnit.MICROS);
+                    try {
+                        sender.flush();
+                        Assert.fail("the commit must fail");
+                    } catch (LineSenderException e) {
+                        Assert.assertTrue(e.isRetryable());
+                        TestUtils.assertContains(e.getMessage(), "Could not flush buffer: commit error for table: t, errno: -1, "
+                                + "error: simulated storage fault [table=t] [http-status=500, id: ");
+                        TestUtils.assertContains(e.getMessage(), ", code: internal error]");
+                    }
+                    sender.reset();
+                }
+                capture.drain();
+                Assert.assertEquals(1, capture.countLoggedRE(" C i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState \\[\\d+] could not commit \\[table=t, "));
+                try (WalWriter writer = engine.getWalWriter(token)) {
+                    writer.setPreCommitValidator(null);
+                }
+                Assert.assertEquals(0, seqTxn(engine, "t"));
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpLineRefusalWithoutMarkerIsServerError() throws Exception {
+        // A line whose table lookup fails with a refusal that carries no marker stays a server error the sender may
+        // retry: a table suspended with cairo.wal.apply.suspended.write.denied refuses its WAL writer, 500, logged at
+        // error level, since a suspended table is no server fault. Only the refusal of a view whose REFRESH LIMIT waits
+        // in its WAL answers 503 at this stage.
+        TestUtils.assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                serverMain.execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.awaitTable("t");
+                final TableToken token = engine.verifyTableName("t");
+                serverMain.execute("ALTER TABLE t SUSPEND WAL");
+                capture.start();
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP)
+                        .address("localhost:" + serverMain.getHttpServerPort())
+                        .retryTimeoutMillis(0)
+                        .build()
+                ) {
+                    sender.table("t").longColumn("x", 1).at(parseFloorPartialTimestamp("2024-09-10T00:00"), ChronoUnit.MICROS);
+                    try {
+                        sender.flush();
+                        Assert.fail("the suspended table must refuse the line");
+                    } catch (LineSenderException e) {
+                        Assert.assertTrue(e.isRetryable());
+                        TestUtils.assertContains(e.getMessage(), "write error: t, errno: ");
+                        TestUtils.assertContains(e.getMessage(), ", error: table is suspended [dirName=" + token.getDirName()
+                                + ", tableName=t] [http-status=500, id: ");
+                        TestUtils.assertContains(e.getMessage(), ", code: internal error, line: 1]");
+                    }
+                    sender.reset();
+                }
+                capture.drain();
+                Assert.assertEquals(1, capture.countLoggedRE(" E i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState \\[\\d+] could not process line data 4 \\[table=t, "));
+                Assert.assertEquals(0, capture.countLoggedRE(" C i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState "));
+                Assert.assertEquals(0, seqTxn(engine, "t"));
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpManagedZoneBackfillCommitsNoOtherTable() throws Exception {
+        assertIlpHttpManagedZoneBackfillCommitsNoOtherTable(false);
+    }
+
+    @Test
+    public void testIlpHttpManagedZoneBackfillCommitsNoOtherTableViewRowFirst() throws Exception {
+        assertIlpHttpManagedZoneBackfillCommitsNoOtherTable(true);
+    }
+
+    @Test
+    public void testIlpHttpManagedZoneBackfillCommitsNoOtherView() throws Exception {
+        // Views of different bucket sizes put one row in different zones. Base max 12:00 and REFRESH LIMIT 1 HOUR put
+        // the boundary bucket floor of the 1h view v at 11:00 and that of the 1d view v_1d at 2024-09-10T00:00, so a
+        // row at 08:00 is frozen in v and in the managed zone of v_1d. A request with such a row for each view and a
+        // plain table's row between them is refused before any of its tables commits, the frozen row of v included,
+        // with the status the sender retries: a retry cannot commit the plain table's row twice.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createBackfillableView(serverMain, "TIMESTAMP");
+                createRefreshLimitedView(serverMain, "v_1d", "1d");
+                final long tSeqTxn = seqTxn(engine, "t");
+                final long dayViewSeqTxn = seqTxn(engine, "v_1d");
+                final long rowTs = parseFloorPartialTimestamp("2024-09-10T08:00");
+                assertIlpHttpManagedZoneRefusal(
+                        serverMain,
+                        "v_1d",
+                        "backfill row falls in or past the managed zone of materialized view [view=v_1d, maxRowTs=2024-09-10T08:00:00.000000Z, "
+                                + "rowBucket=[2024-09-10T00:00:00.000000Z, 2024-09-11T00:00:00.000000Z), boundaryBucketFloor=2024-09-10T00:00:00.000000Z]",
+                        sender -> {
+                            sender.table("v").symbol("sym", "a").doubleColumn("price", 7.0).at(rowTs, ChronoUnit.MICROS);
+                            sender.table("t").longColumn("x", 1).at(rowTs, ChronoUnit.MICROS);
+                            sender.table("v_1d").symbol("sym", "a").doubleColumn("price", 7.0).at(rowTs, ChronoUnit.MICROS);
+                        }
+                );
+                Assert.assertEquals(tSeqTxn, seqTxn(engine, "t"));
+                Assert.assertEquals(dayViewSeqTxn, seqTxn(engine, "v_1d"));
+                serverMain.assertSql("select count() from t", "count\n0\n");
+                serverMain.assertSql("select sym, price, ts from v_1d", """
+                        sym\tprice\tts
+                        a\t2.0\t2024-09-10T00:00:00.000000Z
+                        """);
+                awaitViewRows(serverMain, """
+                        sym\tprice\tts
+                        a\t1.0\t2024-09-10T09:00:00.000000Z
+                        a\t2.0\t2024-09-10T12:00:00.000000Z
+                        """);
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpManagedZoneRefusalRetriedUntilTimeout() throws Exception {
+        // A managed-zone row over a base that does not move is refused at every retry: the sender retries the request
+        // until its retry timeout, then fails the flush as one it may retry later. Each attempt is refused before any
+        // table of the request commits, and logged at error level, not critical.
+        TestUtils.assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createBackfillableView(serverMain, "TIMESTAMP");
+                final long tSeqTxn = seqTxn(engine, "t");
+                final long viewSeqTxn = seqTxn(engine, "v");
+                capture.start();
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP)
+                        .address("localhost:" + serverMain.getHttpServerPort())
+                        .retryTimeoutMillis(300)
+                        .build()
+                ) {
+                    sender.table("t").longColumn("x", 1).at(parseFloorPartialTimestamp("2024-09-10T00:00"), ChronoUnit.MICROS);
+                    sender.table("v").symbol("sym", "a").doubleColumn("price", 95.0).at(parseFloorPartialTimestamp("2024-09-10T12:45"), ChronoUnit.MICROS);
+                    try {
+                        sender.flush();
+                        Assert.fail("the managed-zone row must be refused");
+                    } catch (LineSenderException e) {
+                        assertManagedZoneRefusalRetryable(e, "v", MANAGED_ZONE_MESSAGE);
+                    }
+                    sender.reset();
+                }
+                capture.drain();
+                final int attempts = capture.countLoggedRE(" E i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState \\[\\d+] could not commit \\[table=v, ");
+                Assert.assertTrue("the sender must retry the request [attempts=" + attempts + ']', attempts >= 2);
+                Assert.assertEquals(0, capture.countLoggedRE(" C i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState "));
+                Assert.assertEquals(tSeqTxn, seqTxn(engine, "t"));
+                Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
+                serverMain.assertSql("select count() from t", "count\n0\n");
+                awaitViewRows(serverMain, """
+                        sym\tprice\tts
+                        a\t1.0\t2024-09-10T09:00:00.000000Z
+                        a\t2.0\t2024-09-10T12:00:00.000000Z
+                        """);
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpManagedZoneRetryCommitsRequestOnce() throws Exception {
+        // An ILP/HTTP request commits nothing before its view rows pass the check ahead of its first commit, even past
+        // a table's maxUncommittedRows, which governs the table's WAL apply, not the request: a refused request leaves
+        // no row behind. The sender keeps the rows of the failed flush, and its next flush, once a refresh moved the
+        // boundary past the view row, stores each of them once.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createLiftableView(serverMain);
+                serverMain.execute("ALTER TABLE t SET PARAM maxUncommittedRows = 2");
+                serverMain.awaitTxn("t", 1);
+                serverMain.assertSql("select maxUncommittedRows from tables() where table_name = 't'", "maxUncommittedRows\n2\n");
+                final long tSeqTxn = seqTxn(engine, "t");
+                final long viewSeqTxn = seqTxn(engine, "v");
+                final long rowTs = parseFloorPartialTimestamp("2024-09-10T00:00");
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP)
+                        .address("localhost:" + serverMain.getHttpServerPort())
+                        .retryTimeoutMillis(0)
+                        .build()
+                ) {
+                    sender.table("t").longColumn("x", 1).at(rowTs, ChronoUnit.MICROS);
+                    sender.table("t").longColumn("x", 2).at(rowTs + 1, ChronoUnit.MICROS);
+                    sender.table("v").symbol("sym", "b").doubleColumn("price", 9.0)
+                            .at(parseFloorPartialTimestamp("2024-09-10T11:20"), ChronoUnit.MICROS);
+                    try {
+                        sender.flush();
+                        Assert.fail("the managed-zone row must be refused");
+                    } catch (LineSenderException e) {
+                        assertManagedZoneRefusalRetryable(e, "v", LIFTABLE_REFUSAL_MESSAGE);
+                    }
+                    Assert.assertEquals(tSeqTxn, seqTxn(engine, "t"));
+                    Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
+                    serverMain.assertSql("select count() from t", "count\n0\n");
+
+                    refreshViewIncremental(serverMain, 3);
+                    sender.flush();
+                }
+                Assert.assertEquals(tSeqTxn + 1, seqTxn(engine, "t"));
+                serverMain.awaitTxn("t", tSeqTxn + 1);
+                serverMain.assertSql("select x, ts from t", """
+                        x\tts
+                        1\t2024-09-10T00:00:00.000000Z
+                        2\t2024-09-10T00:00:00.000001Z
+                        """);
+                awaitViewRows(serverMain, LIFTED_VIEW_ROWS);
+            }
+        });
+    }
+
+    @Test
+    public void testIlpHttpViewRefusedAtCommitAfterEarlyCheckIsRetried() throws Exception {
+        // The frozen zone can shrink between the check that runs before a request's first commit and the view's own
+        // commit, as when a refresh starts in between and publishes its running floor. The tables ahead of the view
+        // then commit, and the commit's refusal reaches the sender as a status it retries: the retry commits those
+        // tables again, the at-least-once cost of a retry, and the view's row once the check passes. A validator on
+        // the view's writer that refuses only the first commit forces that order.
+        TestUtils.assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createBackfillableView(serverMain, "TIMESTAMP");
+                final TableToken viewToken = engine.verifyTableName("v");
+                final AtomicInteger userCommitChecks = new AtomicInteger();
+                final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, viewToken);
+                // the pool hands this tenant to the next writer of the view, the request's
+                try (WalWriter viewWriter = engine.getWalWriter(viewToken)) {
+                    viewWriter.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                        if (txnType == WalTxnType.DATA && dedupMode == WalUtils.WAL_DEDUP_MODE_DEFAULT
+                                && userCommitChecks.incrementAndGet() == 2) {
+                            throw CairoException.managedZoneRefusal().put("frozen zone moved [view=v]");
+                        }
+                        validator.validate(txnType, dedupMode, txnMinTs, txnMaxTs);
+                    });
+                }
+                final long tSeqTxn = seqTxn(engine, "t");
+                final long viewSeqTxn = seqTxn(engine, "v");
+                capture.start();
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP).address("localhost:" + serverMain.getHttpServerPort()).build()) {
+                    sender.table("t").longColumn("x", 1).at(parseFloorPartialTimestamp("2024-09-10T00:00"), ChronoUnit.MICROS);
+                    sender.table("v").symbol("sym", "a").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                    sender.flush();
+                }
+                capture.drain();
+                Assert.assertEquals(1, capture.countLoggedRE(" E i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState \\[\\d+] could not commit \\[table=v, "));
+                Assert.assertEquals(0, capture.countLoggedRE(" C i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState "));
+                // each attempt checks the view's rows ahead of the first commit and at the view's commit
+                Assert.assertEquals(4, userCommitChecks.get());
+                Assert.assertEquals(tSeqTxn + 2, seqTxn(engine, "t"));
+                Assert.assertEquals(viewSeqTxn + 1, seqTxn(engine, "v"));
+                serverMain.awaitTxn("t", tSeqTxn + 2);
+                serverMain.assertSql("select x, ts from t", """
+                        x\tts
+                        1\t2024-09-10T00:00:00.000000Z
+                        1\t2024-09-10T00:00:00.000000Z
+                        """);
+                awaitViewRows(serverMain, """
+                        sym\tprice\tts
+                        a\t7.0\t2024-09-10T08:00:00.000000Z
+                        a\t1.0\t2024-09-10T09:00:00.000000Z
+                        a\t2.0\t2024-09-10T12:00:00.000000Z
+                        """);
+            } finally {
+                capture.stop();
             }
         });
     }
@@ -3469,6 +4210,101 @@ public class LineHttpSenderTest extends AbstractBootstrapTest {
         });
     }
 
+    // Flushes the rows the sender writes from a sender that does not retry: the request is refused with a status the
+    // sender would retry, logged at error level, not critical, and nothing of it commits.
+    private static void assertIlpHttpManagedZoneRefusal(
+            TestServerMain serverMain,
+            String lastTableName,
+            String expectedMessagePart,
+            java.util.function.Consumer<Sender> writeRows
+    ) {
+        final CairoEngine engine = serverMain.getEngine();
+        final long viewSeqTxn = seqTxn(engine, "v");
+        final LogCapture capture = new LogCapture();
+        capture.start();
+        try {
+            try (Sender sender = Sender.builder(Sender.Transport.HTTP)
+                    .address("localhost:" + serverMain.getHttpServerPort())
+                    .retryTimeoutMillis(0)
+                    .build()
+            ) {
+                writeRows.accept(sender);
+                try {
+                    sender.flush();
+                    Assert.fail("the managed-zone row must be refused");
+                } catch (LineSenderException e) {
+                    Assert.assertTrue(e.isRetryable());
+                    TestUtils.assertContains(e.getMessage(), "Could not flush buffer: commit error for table: " + lastTableName + ", errno: -1, error: ");
+                    TestUtils.assertContains(e.getMessage(), expectedMessagePart);
+                    TestUtils.assertContains(e.getMessage(), "; backfill bucket end must be at-or-before the boundary bucket floor [http-status=503, id: ");
+                    TestUtils.assertContains(e.getMessage(), ", code: retry operation]");
+                }
+                sender.reset();
+            }
+            capture.drain();
+            Assert.assertEquals(1, capture.countLoggedRE(" E i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState \\[\\d+] could not commit \\[table=" + lastTableName + ", "));
+            Assert.assertEquals(0, capture.countLoggedRE(" C i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState "));
+        } finally {
+            capture.stop();
+        }
+        Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
+    }
+
+    // Flushes a view row without a timestamp: the line is refused as a client error, which the sender does not retry.
+    private static void assertIlpHttpServerTimestampRefusal(TestServerMain serverMain) {
+        try (Sender sender = Sender.builder(Sender.Transport.HTTP).address("localhost:" + serverMain.getHttpServerPort()).build()) {
+            sender.table("v").symbol("sym", "c").doubleColumn("price", 8.0).atNow();
+            try {
+                sender.flush();
+                Assert.fail("the view row without a timestamp must be refused");
+            } catch (LineSenderException e) {
+                Assert.assertFalse(e.isRetryable());
+                TestUtils.assertContains(e.getMessage(), "error in line 1: table: v; backfill row without a designated timestamp takes the server's time, "
+                        + "which falls in or past the managed zone of the materialized view [http-status=400, id: ");
+                TestUtils.assertContains(e.getMessage(), ", code: invalid, line: 1]");
+            }
+            sender.reset();
+        }
+    }
+
+    // The failure of a flush whose request the view's managed-zone check refused, which the sender may retry: a
+    // refresh, base rows or the clock can move the boundary past the rows.
+    private static void assertManagedZoneRefusalRetryable(LineSenderException e, String lastTableName, String expectedMessage) {
+        Assert.assertTrue(e.isRetryable());
+        TestUtils.assertContains(e.getMessage(), "Could not flush buffer: commit error for table: " + lastTableName + ", errno: -1, error: "
+                + expectedMessage + " [http-status=503, id: ");
+        TestUtils.assertContains(e.getMessage(), ", code: retry operation]");
+    }
+
+    // Waits until the view refreshed up to the base txn, holds no latch and its WAL applied.
+    private static void awaitViewRefreshed(CairoEngine engine, long baseTxn) {
+        final TableToken viewToken = engine.verifyTableName("v");
+        final long deadline = System.currentTimeMillis() + 60_000;
+        while (System.currentTimeMillis() < deadline) {
+            final MatViewState viewState = engine.getMatViewStateStore().getViewState(viewToken);
+            final SeqTxnTracker viewTxnTracker = engine.getTableSequencerAPI().getTxnTracker(viewToken);
+            if (viewState != null && viewState.getLastRefreshBaseTxn() >= baseTxn && !viewState.isLocked()
+                    && viewTxnTracker.getWriterTxn() >= viewTxnTracker.getSeqTxn()) {
+                return;
+            }
+            Os.sleep(10);
+        }
+        Assert.fail("the view did not refresh in time [baseTxn=" + baseTxn + ']');
+    }
+
+    // Waits for the view's WAL to apply, then asserts its rows.
+    private static void awaitViewRows(TestServerMain serverMain, String expected) {
+        final CairoEngine engine = serverMain.getEngine();
+        final TableToken viewToken = engine.verifyTableName("v");
+        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(viewToken);
+        final long deadline = System.currentTimeMillis() + 60_000;
+        while (tracker.getWriterTxn() < tracker.getSeqTxn() && System.currentTimeMillis() < deadline) {
+            Os.sleep(10);
+        }
+        Assert.assertEquals("the view's WAL did not apply in time", tracker.getSeqTxn(), tracker.getWriterTxn());
+        serverMain.assertSql("select sym, price, ts from v", expected);
+    }
+
     @SuppressWarnings("unchecked")
     private static <T> T buildNestedArray(ArrayDataType dataType, int[] shape, int currentDim, int[] indices) {
         if (currentDim == shape.length - 1) {
@@ -3488,6 +4324,83 @@ public class LineHttpSenderTest extends AbstractBootstrapTest {
             }
             return (T) arr;
         }
+    }
+
+    // A WAL base table with rows at 09:10 and 12:00 on 2024-09-10 and a view v of its 1h buckets with REFRESH LIMIT
+    // 1 HOUR: base max 12:00 puts the boundary bucket floor at 11:00. Plain WAL tables t and t2 take other rows.
+    private static void createBackfillableView(TestServerMain serverMain, String timestampType) {
+        serverMain.execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts " + timestampType + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+        serverMain.execute("INSERT INTO base_price VALUES ('a', 1.0, '2024-09-10T09:10'), ('a', 2.0, '2024-09-10T12:00')");
+        serverMain.awaitTxn("base_price", 1);
+        createRefreshLimitedView(serverMain, "v", "1h");
+        serverMain.execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        serverMain.execute("CREATE TABLE t2 (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        serverMain.awaitTable("t");
+        serverMain.awaitTable("t2");
+    }
+
+    // A view v of base_price's 1h buckets, REFRESH MANUAL with REFRESH LIMIT 1 HOUR. A refresh at base max 12:30
+    // commits the boundary bucket floor 11:00; a base row at 14:30, base_price's txn 3, then moves the view's own floor
+    // to 13:00, but the committed floor holds until refreshViewIncremental() commits 13:00, and refuses a row at 11:20
+    // meanwhile. Plain WAL table t takes other rows.
+    private static void createLiftableView(TestServerMain serverMain) {
+        final CairoEngine engine = serverMain.getEngine();
+        serverMain.execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        serverMain.execute("INSERT INTO base_price VALUES ('a', 1.0, '2024-09-10T09:10'), ('a', 2.0, '2024-09-10T12:00')");
+        serverMain.awaitTxn("base_price", 1);
+        serverMain.execute("CREATE MATERIALIZED VIEW v REFRESH MANUAL AS (SELECT sym, last(price) price, ts FROM base_price SAMPLE BY 1h)");
+        awaitViewRefreshed(engine, 1);
+        serverMain.execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+        final TableToken viewToken = engine.verifyTableName("v");
+        final long deadline = System.currentTimeMillis() + 60_000;
+        while (!engine.isBackfillableMatView(viewToken)) {
+            Assert.assertTrue("SET REFRESH LIMIT did not apply in time", System.currentTimeMillis() < deadline);
+            Os.sleep(5);
+        }
+        serverMain.execute("INSERT INTO base_price VALUES ('a', 3.0, '2024-09-10T12:30')");
+        serverMain.awaitTxn("base_price", 2);
+        refreshViewIncremental(serverMain, 2);
+        serverMain.execute("INSERT INTO base_price VALUES ('a', 4.0, '2024-09-10T14:30')");
+        serverMain.awaitTxn("base_price", 3);
+        serverMain.assertSql("select backfill_max_ts from materialized_views() where view_name = 'v'", "backfill_max_ts\n2024-09-10T11:00:00.000000Z\n");
+        serverMain.execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        serverMain.awaitTable("t");
+    }
+
+    // A WAL base table with rows at 09:10 and 12:00 on 2024-09-10 and a view v of its 1h buckets without REFRESH LIMIT,
+    // refreshed: once a limit of 1 HOUR applies, base max 12:00 puts the boundary bucket floor at 11:00.
+    private static void createViewWithoutLimit(TestServerMain serverMain) {
+        serverMain.execute("CREATE TABLE base_price (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        serverMain.execute("INSERT INTO base_price VALUES ('a', 1.0, '2024-09-10T09:10'), ('a', 2.0, '2024-09-10T12:00')");
+        serverMain.awaitTxn("base_price", 1);
+        serverMain.execute("CREATE MATERIALIZED VIEW v AS (SELECT sym, last(price) price, ts FROM base_price SAMPLE BY 1h)");
+        awaitViewRefreshed(serverMain.getEngine(), 1);
+    }
+
+    // Creates a view of base_price's buckets of the given size and, once its first refresh applied, gives it REFRESH
+    // LIMIT 1 HOUR.
+    private static void createRefreshLimitedView(TestServerMain serverMain, String viewName, String sampleBy) {
+        final CairoEngine engine = serverMain.getEngine();
+        serverMain.execute("CREATE MATERIALIZED VIEW " + viewName + " AS (SELECT sym, last(price) price, ts FROM base_price SAMPLE BY " + sampleBy + ")");
+        final TableToken viewToken = engine.verifyTableName(viewName);
+        final long deadline = System.currentTimeMillis() + 60_000;
+        boolean isLimitSet = false;
+        while (System.currentTimeMillis() < deadline) {
+            final MatViewState viewState = engine.getMatViewStateStore().getViewState(viewToken);
+            final SeqTxnTracker viewTxnTracker = engine.getTableSequencerAPI().getTxnTracker(viewToken);
+            if (viewState != null && viewState.getLastRefreshBaseTxn() >= 1 && viewTxnTracker.getWriterTxn() >= viewTxnTracker.getSeqTxn()) {
+                if (isLimitSet) {
+                    if (engine.isBackfillableMatView(viewToken)) {
+                        break;
+                    }
+                } else {
+                    serverMain.execute("ALTER MATERIALIZED VIEW " + viewName + " SET REFRESH LIMIT 1 HOUR");
+                    isLimitSet = true;
+                }
+            }
+            Os.sleep(10);
+        }
+        Assert.assertTrue("the view did not refresh and take its REFRESH LIMIT in time", isLimitSet && engine.isBackfillableMatView(viewToken));
     }
 
     private static void flushAndAssertError(Sender sender, String... errors) {
@@ -3513,6 +4426,12 @@ public class LineHttpSenderTest extends AbstractBootstrapTest {
         sink.putAny((byte) ((raw >> 40) & 0xFF));
         sink.putAny((byte) ((raw >> 48) & 0xFF));
         sink.putAny((byte) ((raw >> 56) & 0xFF));
+    }
+
+    // Refreshes view v and waits until it refreshed up to the base txn and its WAL applied.
+    private static void refreshViewIncremental(TestServerMain serverMain, long baseTxn) {
+        serverMain.execute("REFRESH MATERIALIZED VIEW v INCREMENTAL");
+        awaitViewRefreshed(serverMain.getEngine(), baseTxn);
     }
 
     private static void sendIlp(String tableName, int count, ServerMain serverMain) throws NumericException {
@@ -3552,6 +4471,84 @@ public class LineHttpSenderTest extends AbstractBootstrapTest {
             }
             sender.flush();
         }
+    }
+
+    private static long seqTxn(CairoEngine engine, String tableName) {
+        return engine.getTableSequencerAPI().lastTxn(engine.verifyTableName(tableName));
+    }
+
+    private void assertIlpHttpManagedZoneBackfillCommitsNoOtherTable(boolean isViewRowFirst) throws Exception {
+        // One flush writes rows of two plain tables and a view row in the view's managed zone. The request is refused
+        // before any of its tables commits, with a status the sender retries, so a retry cannot commit the plain
+        // tables' rows twice: they get no row. A sender that does not retry fails the flush and keeps the rows, and
+        // flushing them again gets the same refusal. The sender's next rows land once.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createBackfillableView(serverMain, "TIMESTAMP");
+                final long tSeqTxn = seqTxn(engine, "t");
+                final long t2SeqTxn = seqTxn(engine, "t2");
+                final long viewSeqTxn = seqTxn(engine, "v");
+                final long rowTs = parseFloorPartialTimestamp("2024-09-10T00:00");
+                final LogCapture capture = new LogCapture();
+                capture.start();
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP)
+                        .address("localhost:" + serverMain.getHttpServerPort())
+                        .retryTimeoutMillis(0)
+                        .build()
+                ) {
+                    if (isViewRowFirst) {
+                        sender.table("v").symbol("sym", "a").doubleColumn("price", 95.0).at(parseFloorPartialTimestamp("2024-09-10T12:45"), ChronoUnit.MICROS);
+                    }
+                    sender.table("t").longColumn("x", 1).at(rowTs, ChronoUnit.MICROS);
+                    sender.table("t2").longColumn("x", 1).at(rowTs, ChronoUnit.MICROS);
+                    if (!isViewRowFirst) {
+                        sender.table("v").symbol("sym", "a").doubleColumn("price", 95.0).at(parseFloorPartialTimestamp("2024-09-10T12:45"), ChronoUnit.MICROS);
+                    }
+                    // the error names the request's last table
+                    final String lastTableName = isViewRowFirst ? "t2" : "v";
+                    for (int flush = 0; flush < 2; flush++) {
+                        try {
+                            sender.flush();
+                            Assert.fail("the managed-zone row must be refused [flush=" + flush + ']');
+                        } catch (LineSenderException e) {
+                            assertManagedZoneRefusalRetryable(e, lastTableName, MANAGED_ZONE_MESSAGE);
+                        }
+                        Assert.assertEquals(tSeqTxn, seqTxn(engine, "t"));
+                        Assert.assertEquals(t2SeqTxn, seqTxn(engine, "t2"));
+                        Assert.assertEquals(viewSeqTxn, seqTxn(engine, "v"));
+                    }
+                    capture.drain();
+                    // one attempt per flush, logged at error level, not critical
+                    Assert.assertEquals(2, capture.countLoggedRE(" E i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState \\[\\d+] could not commit \\[table=" + lastTableName + ", "));
+                    Assert.assertEquals(0, capture.countLoggedRE(" C i\\.q\\.c\\.h\\.p\\.LineHttpProcessorState "));
+
+                    sender.reset();
+                    sender.table("v").symbol("sym", "a").doubleColumn("price", 7.0).at(parseFloorPartialTimestamp("2024-09-10T08:00"), ChronoUnit.MICROS);
+                    sender.table("t").longColumn("x", 2).at(rowTs, ChronoUnit.MICROS);
+                    sender.flush();
+                } finally {
+                    capture.stop();
+                }
+                Assert.assertEquals(tSeqTxn + 1, seqTxn(engine, "t"));
+                Assert.assertEquals(t2SeqTxn, seqTxn(engine, "t2"));
+                Assert.assertEquals(viewSeqTxn + 1, seqTxn(engine, "v"));
+                serverMain.awaitTxn("t", tSeqTxn + 1);
+                serverMain.assertSql("select x, ts from t", """
+                        x\tts
+                        2\t2024-09-10T00:00:00.000000Z
+                        """);
+                serverMain.assertSql("select count() from t2", "count\n0\n");
+                awaitViewRows(serverMain, """
+                        sym\tprice\tts
+                        a\t7.0\t2024-09-10T08:00:00.000000Z
+                        a\t1.0\t2024-09-10T09:00:00.000000Z
+                        a\t2.0\t2024-09-10T12:00:00.000000Z
+                        """);
+            }
+        });
     }
 
     private void testCreateTimestampColumns(long timestamp, ChronoUnit unit, int protocolVersion, int[] expectedColumnTypes, String expected) throws Exception {

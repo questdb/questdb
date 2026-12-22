@@ -146,13 +146,14 @@ public class FuzzChangeColumnTypeOperation implements FuzzTransactionOperation {
             Rnd rnd,
             RecordMetadata tableMetadata
     ) {
-        return generateColumnTypeChange(transactionList, estimatedTotalRowCount, metadataVersion, waitBarrierVersion, rnd, tableMetadata, false, false);
+        return generateColumnTypeChange(transactionList, estimatedTotalRowCount, metadataVersion, waitBarrierVersion, rnd, tableMetadata, false, false, false);
     }
 
     /**
      * Changes the type of a column, with {@code isNoSentinelSkipped} none of type BOOLEAN, BYTE or SHORT, which
-     * {@code isNoSentinelToTextAllowed} lets change to text, see {@link #changeColumnTypeTo}. Returns null when no
-     * column can change.
+     * {@code isNoSentinelToTextAllowed} lets change to text, see {@link #changeColumnTypeTo}. With
+     * {@code isLastTextKept}, the last STRING, SYMBOL or VARCHAR column changes only to another of these types. Returns
+     * null when no column can change.
      */
     public static RecordMetadata generateColumnTypeChange(
             ObjList<FuzzTransaction> transactionList,
@@ -162,7 +163,8 @@ public class FuzzChangeColumnTypeOperation implements FuzzTransactionOperation {
             Rnd rnd,
             RecordMetadata tableMetadata,
             boolean isNoSentinelSkipped,
-            boolean isNoSentinelToTextAllowed
+            boolean isNoSentinelToTextAllowed,
+            boolean isLastTextKept
     ) {
         int startColumnIndex = rnd.nextInt(tableMetadata.getColumnCount());
 
@@ -177,7 +179,9 @@ public class FuzzChangeColumnTypeOperation implements FuzzTransactionOperation {
                     && canGenerateColumnTypeChange(tableMetadata, columnIndex)
                     && !(isNoSentinelSkipped && isNoSentinelSource(tableMetadata.getColumnType(columnIndex)))) {
                 int columnType = tableMetadata.getColumnType(columnIndex);
-                int newColType = changeColumnTypeTo(rnd, columnType, estimatedTotalRowCount, isNoSentinelToTextAllowed);
+                int newColType = isLastTextKept && isLastTextColumn(tableMetadata, columnIndex)
+                        ? generateNextType(columnType, textColumnTypes, rnd, estimatedTotalRowCount < MAX_TABLE_ROWS_TO_CONVERT_TO_SYMBOL, false)
+                        : changeColumnTypeTo(rnd, columnType, estimatedTotalRowCount, isNoSentinelToTextAllowed);
                 return addColumnTypeChange(transactionList, metadataVersion, waitBarrierVersion, rnd, tableMetadata, columnIndex, newColType);
             }
         }
@@ -284,6 +288,21 @@ public class FuzzChangeColumnTypeOperation implements FuzzTransactionOperation {
                 && (newColumnType == ColumnType.INT
                 || newColumnType == ColumnType.LONG
                 || ColumnType.isTimestamp(newColumnType)));
+    }
+
+    /**
+     * Whether the column at {@code columnIndex} is the only STRING, SYMBOL or VARCHAR column of the table.
+     */
+    public static boolean isLastTextColumn(RecordMetadata tableMetadata, int columnIndex) {
+        if (!isText(tableMetadata.getColumnType(columnIndex))) {
+            return false;
+        }
+        for (int i = 0, n = tableMetadata.getColumnCount(); i < n; i++) {
+            if (i != columnIndex && isText(tableMetadata.getColumnType(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static boolean isNoSentinelWidening(int columnType, int newColumnType) {

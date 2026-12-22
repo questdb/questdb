@@ -43,21 +43,22 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.async.UnorderedPageFrameReducer;
 import io.questdb.cairo.sql.async.UnorderedPageFrameSequence;
-import io.questdb.cairo.vm.api.MemoryCARW;
+import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.SharedCursorHandover;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.functions.groupby.MaxTimestampGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.MinTimestampGroupByFunction;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.griffin.engine.groupby.GroupByRecordCursorFactory;
+import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.SimpleMapValue;
-import io.questdb.jit.CompiledFilter;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
@@ -93,16 +94,13 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             @NotNull ObjList<GroupByFunction> groupByFunctions,
             @Nullable ObjList<ObjList<GroupByFunction>> perWorkerGroupByFunctions,
             int valueCount,
-            @Nullable CompiledFilter compiledFilter,
-            @Nullable MemoryCARW bindVarMemory,
-            @Nullable ObjList<Function> bindVarFunctions,
-            @Nullable Function filter,
-            @Nullable IntHashSet filterUsedColumnIndexes,
-            @Nullable ObjList<Function> perWorkerFilters,
+            @NotNull AsyncFilterResources filterResources,
             int workerCount,
             @Nullable ObjList<ObjList<Function>> sharedRecordFunctions
     ) {
         super(groupByMetadata);
+        // The atom owns the per-worker functions from its constructor on, also when the constructor fails.
+        boolean isPerWorkerOwned = false;
         try {
             this.base = base;
             this.groupByFunctions = groupByFunctions;
@@ -110,6 +108,7 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
 
             // Compute batch eligibility for each group by function.
             final RecordMetadata baseMetadata = base.getMetadata();
+            assert GenerationFault.GROUP_BY_BATCH.isClear();
             final int[] batchColumnIndexes = new int[groupByFunctions.size()];
             boolean hasBatchFunctions = false;
             for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
@@ -140,6 +139,8 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
                 }
             }
 
+            final boolean hasFilter = filterResources.getFilter() != null;
+            isPerWorkerOwned = true;
             AsyncGroupByNotKeyedAtom atom = new AsyncGroupByNotKeyedAtom(
                     asm,
                     configuration,
@@ -147,17 +148,12 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
                     perWorkerGroupByFunctions,
                     batchColumnIndexes,
                     valueCount,
-                    compiledFilter,
-                    bindVarMemory,
-                    bindVarFunctions,
-                    filter,
-                    filterUsedColumnIndexes,
-                    perWorkerFilters,
+                    filterResources,
                     workerCount
             );
 
             final UnorderedPageFrameReducer reducer;
-            if (filter != null) {
+            if (hasFilter) {
                 reducer = FILTER_AND_AGGREGATE;
             } else if (hasBatchFunctions) {
                 reducer = AGGREGATE_VECT;
@@ -177,7 +173,11 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             this.cursor = new AsyncGroupByNotKeyedRecordCursor(groupByFunctions);
             this.workerCount = workerCount;
         } catch (Throwable e) {
+            if (!isPerWorkerOwned) {
+                PerWorkerFunctionList.closePerWorker(e, perWorkerGroupByFunctions);
+            }
             Misc.free(this, e);
+            Misc.free(filterResources, e);
             throw e;
         }
     }
@@ -211,7 +211,16 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
     }
 
     @Override
-    public boolean isStableWithinExecution() {
+    public boolean isStableAcrossRewinds() {
+        final AsyncFilterContext filterCtx = frameSequence.getAtom().getFilterContext();
+        return RecordCursorFactory.areFunctionsStableWithinExecution(groupByFunctions)
+                && RecordCursorFactory.isFunctionStableWithinExecution(filterCtx.getFilter(-1))
+                && RecordCursorFactory.areFunctionsStableWithinExecution(filterCtx.getBindVarFunctions())
+                && base.isStableAcrossRewinds();
+    }
+
+    @Override
+    public boolean isLegacyStableWithinExecution() {
         for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
             if (!groupByFunctions.getQuick(i).isStableWithinExecution()) {
                 return false;
@@ -221,20 +230,20 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         if (filter != null && !filter.isStableWithinExecution()) {
             return false;
         }
-        return base.isStableWithinExecution();
+        return base.isLegacyStableWithinExecution();
     }
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        final int order = base.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
-        frameSequence.of(base, executionContext, order);
-        try {
-            cursor.of(frameSequence, executionContext);
+        final SharedCursorHandover handover = cursor.getHandover();
+        if (handover.acquirePrimary()) {
+            cursor.toTop();
             return cursor;
+        }
+        try {
+            return openCursor(executionContext);
         } catch (Throwable th) {
-            // On a mid-reopen breach, close() drains the partially reopened atom and resets isOpen
-            // so the cached factory stays reusable.
-            cursor.close();
+            handover.abortPrimary();
             throw th;
         }
     }
@@ -250,31 +259,51 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         if (sharedRecordFunctions == null) {
             throw new UnsupportedOperationException();
         }
+        assert sharedId > 0;
         if (sharedCursors == null) {
             sharedCursors = new ObjList<>();
         }
-        int idx = sharedId - 1;
+        final int idx = sharedId - 1;
+        assert idx < sharedRecordFunctions.size();
+        final ObjList<Function> sharedFunctions = sharedRecordFunctions.getQuick(idx);
         AsyncGroupByNotKeyedSharedCursor shared = sharedCursors.getQuiet(idx);
         if (shared == null) {
-            assert idx < sharedRecordFunctions.size();
-            shared = new AsyncGroupByNotKeyedSharedCursor(cursor, sharedRecordFunctions.getQuick(idx), frameSequence.getAtom().getOwnerMapValue());
+            shared = new AsyncGroupByNotKeyedSharedCursor(cursor, sharedFunctions, frameSequence.getAtom().getOwnerMapValue());
             sharedCursors.extendAndSet(idx, shared);
         }
-        // Donate the owner state to the consumer's aligned clones before they initialize, so
-        // stateful functions inside aggregate arguments - such as cursor comparisons caching a
-        // scalar sub-query result - never re-run their expensive and potentially
-        // nondeterministic initialization in a shared consumer. The donation is open-order
-        // independent: it marks the clones state-inherited so their init skips
-        // self-execution, and the donated value itself is never read - shared consumers only
-        // materialize the owner's map value through VirtualRecord - while the owner initializes
-        // exactly once in the atom when the primary cursor opens.
-        final ObjList<Function> sharedFunctions = sharedRecordFunctions.getQuick(idx);
-        assert groupByFunctions.size() == sharedFunctions.size();
-        for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
-            groupByFunctions.getQuick(i).offerStateTo(sharedFunctions.getQuick(i));
+        assert !shared.isOpen();
+        // A shared consumer on the build side of a hash join opens before the primary cursor and reads its
+        // symbol tables as it opens; getCursor then shares the open primary until all consumers close.
+        final SharedCursorHandover handover = cursor.getHandover();
+        final boolean alreadyOpen = handover.acquireShared();
+        if (!alreadyOpen) {
+            try {
+                openCursor(executionContext);
+            } catch (Throwable th) {
+                if (handover.releaseShared()) {
+                    cursor.closeUnderlyingBestEffort(th);
+                }
+                throw th;
+            }
         }
-        shared.of(executionContext, frameSequence);
-        return shared;
+        // The owner functions run their initialization once per query, stateful ones such as scalar sub-queries
+        // inside aggregate arguments included, and donate their state to every shared consumer.
+        try {
+            GroupByUtils.initSharedFunctions(groupByFunctions, sharedFunctions, frameSequence.getSymbolTableSource(), executionContext);
+            shared.of();
+            return shared;
+        } catch (Throwable th) {
+            if (handover.releaseShared()) {
+                cursor.closeUnderlyingBestEffort(th);
+            }
+            throw th;
+        }
+    }
+
+    // The cursor computes its one row once and emits it again on a rewind.
+    @Override
+    public boolean isRewindRecomputing() {
+        return false;
     }
 
     @Override
@@ -319,7 +348,7 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             @NotNull UnorderedPageFrameSequence<?> frameSequence,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
+        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
         assert frameRowCount > 0;
         @SuppressWarnings("unchecked") final AsyncGroupByNotKeyedAtom atom = ((UnorderedPageFrameSequence<AsyncGroupByNotKeyedAtom>) frameSequence).getAtom();
 
@@ -333,7 +362,15 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         // navigateTo() decodes the frame and can throw, so it must sit inside the try that
         // releases the slot, see PerWorkerLocks.acquireSlot().
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            frameRowCount = frameMemory.getRowCount();
+            if (frameRowCount == 0) {
+                return;
+            }
             record.init(frameMemory);
 
             record.setRowIndex(0);
@@ -347,6 +384,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
                     functionUpdater.updateExisting(value, record, rowId++);
                 }
             }
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 frameMemoryPool.releaseDecodedFrameBuffers();
@@ -383,7 +423,7 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             @NotNull UnorderedPageFrameSequence<?> frameSequence,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
+        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
         assert frameRowCount > 0;
         @SuppressWarnings("unchecked") final AsyncGroupByNotKeyedAtom atom = ((UnorderedPageFrameSequence<AsyncGroupByNotKeyedAtom>) frameSequence).getAtom();
 
@@ -399,7 +439,17 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         // navigateTo() can throw; it must sit inside the try that releases the slot. See
         // aggregate() for why a leaked slot is permanent.
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            frameRowCount = frameMemory.getRowCount();
+            if (frameRowCount == 0) {
+                // An inexact frame can decode to no rows; leave value.isNew() untouched so
+                // non-batch functions do not see !isNew() before computeFirst() has run.
+                return;
+            }
             if (frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
                 // Fall back to row-by-row for the entire frame.
                 record.init(frameMemory);
@@ -463,6 +513,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
                     value.setNew(false);
                 }
             }
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 frameMemoryPool.releaseDecodedFrameBuffers();
@@ -472,7 +525,7 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         }
     }
 
-    private static int computeBatchColumnIndex(GroupByFunction func, RecordMetadata baseMetadata) {
+    static int computeBatchColumnIndex(GroupByFunction func, RecordMetadata baseMetadata) {
         if (!func.supportsBatchComputation()) {
             return AsyncGroupByNotKeyedAtom.BATCH_NOT_ELIGIBLE;
         }
@@ -504,7 +557,7 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
         @SuppressWarnings("unchecked") final AsyncGroupByNotKeyedAtom atom = ((UnorderedPageFrameSequence<AsyncGroupByNotKeyedAtom>) frameSequence).getAtom();
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
+        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
         assert frameRowCount > 0;
 
         final boolean owner = stealingFrameSequence == frameSequence;
@@ -512,47 +565,33 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         final AsyncFilterContext filterCtx = atom.getFilterContext();
         final PageFrameAddressCache addressCache = frameSequence.getPageFrameAddressCache();
         final boolean isParquetFrame = addressCache.getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
-        final boolean useLateMaterialization = filterCtx.shouldUseLateMaterialization(slotId, isParquetFrame);
+        final boolean useLateMaterialization = filterCtx.shouldUseLateMaterialization(slotId, isParquetFrame, false);
         final PageFrameMemoryPool frameMemoryPool = filterCtx.getMemoryPool(slotId);
 
         final DirectLongList rows = filterCtx.getFilteredRows(slotId);
-        rows.clear();
 
         final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
         final SimpleMapValue value = atom.getMapValue(slotId);
-        final CompiledFilter compiledFilter = filterCtx.getCompiledFilter();
-        final Function filter = filterCtx.getFilter(slotId);
         // navigateTo() can throw; it must sit inside the try that releases the slot. See
         // aggregate() for why a leaked slot is permanent.
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
                 frameMemory = frameMemoryPool.navigateTo(frameIndex, filterCtx.getFilterUsedColumnIndexes());
             } else {
                 frameMemory = frameMemoryPool.navigateTo(frameIndex);
             }
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            frameRowCount = frameMemory.getRowCount();
+            if (frameRowCount == 0) {
+                return;
+            }
             record.init(frameMemory);
 
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
-                // Use Java-based filter when there is no compiled filter or in case of a page frame with column tops.
-                AsyncFilterUtils.applyFilter(filter, rows, record, frameRowCount);
-            } else {
-                AsyncFilterUtils.applyCompiledFilter(
-                        compiledFilter,
-                        filterCtx.getBindVarMemory(),
-                        filterCtx.getBindVarFunctions(),
-                        frameMemory,
-                        addressCache,
-                        filterCtx.getDataAddresses(slotId),
-                        filterCtx.getAuxAddresses(slotId),
-                        rows,
-                        frameRowCount
-                );
-            }
-
-            if (isParquetFrame) {
-                filterCtx.getSelectivityStats(slotId).update(rows.size(), frameRowCount);
-            }
+            filterCtx.filterFrame(slotId, frameMemory, record, addressCache, frameRowCount);
 
             if (useLateMaterialization && frameMemory.populateRemainingColumns(filterCtx.getFilterUsedColumnIndexes(), rows, false)) {
                 PageFrameFilteredMemoryRecord filteredMemoryRecord = filterCtx.getPageFrameFilteredMemoryRecord(slotId);
@@ -561,6 +600,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             }
             long baseRowId = Rows.toRowID(frameIndex, 0);
             aggregateFiltered(record, rows, baseRowId, value, functionUpdater);
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             try {
                 frameMemoryPool.releaseDecodedFrameBuffers();
@@ -604,16 +646,31 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         final ObjList<ObjList<Function>> sharedRecordFunctions = this.sharedRecordFunctions;
         this.sharedRecordFunctions = null;
 
-        Throwable cleanupFailure = Misc.freeBestEffort(null, base);
-        cleanupFailure = Misc.freeBestEffort(cleanupFailure, cursor);
+        Throwable cleanupFailure = Misc.freeObjListBestEffort(null, sharedCursors);
+        if (cursor != null) {
+            cleanupFailure = cursor.forceCloseBestEffort(cleanupFailure);
+        }
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, base);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, frameSequence);
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, groupByFunctions);
         cleanupFailure = GroupByRecordCursorFactory.freeSharedRecordFunctionsBestEffort(
                 cleanupFailure,
                 sharedRecordFunctions
         );
-        // Shared cursors hold no native memory; primary state freed above covers it.
-        Misc.clear(sharedCursors);
         CairoException.rethrowCleanupFailure(cleanupFailure);
+    }
+
+    private RecordCursor openCursor(SqlExecutionContext executionContext) throws SqlException {
+        final int order = base.getScanDirection() == SCAN_DIRECTION_BACKWARD ? ORDER_DESC : ORDER_ASC;
+        frameSequence.of(base, executionContext, order);
+        try {
+            cursor.of(frameSequence, executionContext);
+            return cursor;
+        } catch (Throwable th) {
+            // On a mid-reopen breach, closeUnderlyingBestEffort drains the partially reopened atom
+            // and resets isOpen so the cached factory stays reusable without masking the failure.
+            cursor.closeUnderlyingBestEffort(th);
+            throw th;
+        }
     }
 }
