@@ -675,6 +675,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final long sqlParallelWorkStealingSpinTimeout;
     private final int sqlParallelWorkStealingThreshold;
     private final long sqlParquetCacheMemorySize;
+    private final int sqlParquetDecodeWindowSize;
     private final boolean sqlParquetRowGroupPruningEnabled;
     private final int sqlPivotForColumnPoolCapacity;
     private final int sqlPivotMaxProducedColumns;
@@ -2785,6 +2786,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.sqlParallelWorkStealingThreshold = getInt(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_THRESHOLD, 16);
             this.sqlParallelWorkStealingSpinTimeout = getNanos(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_SPIN_TIMEOUT, 50_000);
             this.sqlParquetCacheMemorySize = Math.max(getLongSize(properties, env, PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256L * Numbers.SIZE_1MB), 0L);
+            this.sqlParquetDecodeWindowSize = Math.max(getIntSize(properties, env, PropertyKey.CAIRO_SQL_PARQUET_DECODE_WINDOW_SIZE, 128 * 1024), 0);
             this.sqlParquetRowGroupPruningEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_PARQUET_ROW_GROUP_PRUNING_ENABLED, true);
             this.sqlOrderBySortEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, true);
             this.copierChunkedEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_COPIER_CHUNKED, true);
@@ -6193,6 +6195,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public long getSqlParquetCacheMemorySize() {
             return sqlParquetCacheMemorySize;
+        }
+
+        @Override
+        public int getSqlParquetDecodeWindowSize() {
+            return sqlParquetDecodeWindowSize;
         }
 
         @Override

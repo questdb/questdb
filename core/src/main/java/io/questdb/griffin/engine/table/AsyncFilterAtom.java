@@ -48,6 +48,7 @@ import io.questdb.std.Long256;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Vect;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -65,11 +66,14 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
     private final boolean preTouchEnabled;
     private final double preTouchThreshold;
     private AsyncFilterFanOut fanOut;
+    private boolean isMaterializedRowLimitDescending;
     private IntHashSet lateMatSkipColumnIndexes;
     // Per-query native memory tracker captured from SqlExecutionContext on init.
     // Null when no per-query limit applies. Workers and operator code feed it to
     // tracker-aware Unsafe overloads to charge allocations to the active workload.
     private MemoryTracker memoryTracker;
+    // The most filtered rows of a page frame whose columns the collector reads, see setMaterializedRowLimit().
+    private long materializedRowLimit = Long.MAX_VALUE;
 
     /**
      * Takes the filter resources, which {@link #close()} frees, also when it throws. A thread-safe filter has no
@@ -119,6 +123,7 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
         final Throwable failure = cursorClosed(null);
         memoryTracker = null;
         lateMatSkipColumnIndexes = null;
+        setMaterializedRowLimit(Long.MAX_VALUE, false);
         CairoException.rethrowCleanupFailure(failure);
     }
 
@@ -183,6 +188,39 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
                 throw th;
             }
         }
+    }
+
+    /**
+     * Whether the collector reads rows of the task past the {@code filteredRowCount} first ones: not when it stopped
+     * the sequence, nor when it reaches its LIMIT with these.
+     */
+    public boolean hasMoreRowsToFilter(PageFrameReduceTask task, long filteredRowCount) {
+        return (filteredRowCount < materializedRowLimit || materializedRowLimit == 0 || isMaterializedRowLimitDescending)
+                && task.getFrameSequence().isActive();
+    }
+
+    /**
+     * Completes a task that filtered its page frame: keeps the filtered rows that the collector reads, and with late
+     * materialization adds their remaining columns to the frame memory.
+     */
+    public void materializeRows(PageFrameReduceTask task, PageFrameMemoryRecord record, boolean isLateMaterialization) {
+        final DirectLongList rows = task.getFilteredRows();
+        if (!task.getFrameSequence().isActive()) {
+            // The collector drops the rows of the tasks in flight when it stops the sequence.
+            rows.clear();
+        } else if (materializedRowLimit > 0) {
+            final long excessRowCount = rows.size() - materializedRowLimit;
+            if (excessRowCount > 0) {
+                if (isMaterializedRowLimitDescending) {
+                    Vect.memmove(rows.getAddress(), rows.getAddress() + excessRowCount * Long.BYTES, materializedRowLimit * Long.BYTES);
+                }
+                rows.setPos(materializedRowLimit);
+            }
+            if (isLateMaterialization && task.populateRemainingColumns(getLateMaterializationSkipColumnIndexes(), rows, true)) {
+                record.init(task.getFrameMemory());
+            }
+        }
+        task.setFilteredRowCount(rows.size());
     }
 
     /**
@@ -311,6 +349,19 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
     }
 
     /**
+     * Sets how many filtered rows of a page frame the collector reads the columns of: the first ones in scan order,
+     * so the last ones of the frame when {@code isDescending} is set. Zero is for a collector that takes the row ids
+     * of all filtered rows and reads no column through the task. {@link Long#MAX_VALUE}, the default, is for one that
+     * reads every row.
+     * <p>
+     * Must run before the frame sequence dispatches any reduce task, as {@link #setParentUsedColumns}.
+     */
+    public void setMaterializedRowLimit(long rowLimit, boolean isDescending) {
+        this.materializedRowLimit = rowLimit;
+        this.isMaterializedRowLimitDescending = isDescending;
+    }
+
+    /**
      * Must run before the frame sequence dispatches any reduce task: workers read
      * {@link #getLateMaterializationSkipColumnIndexes()} without synchronization and
      * rely on the happens-before edge the reduce queue provides after dispatch.
@@ -329,6 +380,18 @@ public class AsyncFilterAtom extends AsyncFilter implements StatefulAtom, PerWor
             }
         }
         lateMatSkipColumnIndexes = skipSet;
+    }
+
+    /**
+     * As {@link #shouldUseLateMaterialization(int, boolean, boolean)}, for a collector that may read few of the rows
+     * that pass the filter, see {@link #setMaterializedRowLimit}.
+     */
+    public boolean shouldUseLateMaterialization(int filterId, PageFrameReduceTask task) {
+        return shouldUseLateMaterialization(
+                filterId,
+                task.isParquetFrame(),
+                task.isCountOnly() || SelectivityStats.isSelective(materializedRowLimit, task.getFrameRowCount())
+        );
     }
 
     @Override

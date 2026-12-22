@@ -29,6 +29,7 @@ pub use self::dictionary::{
     FixedDictDecoder, PrimitiveDictDecoder, RleLocalIsGlobalSymbolDictDecoder, VarDictDecoder,
 };
 pub use bit_unpack::PackedValues;
+pub(crate) use bit_unpack::{unpack32, PACK_SIZE};
 pub use converters::*;
 pub use delta_binary_packed::DeltaBinaryPackedDecoder;
 pub(crate) use delta_binary_packed::MiniblockIterator;

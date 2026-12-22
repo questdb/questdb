@@ -79,14 +79,15 @@ const FOLDERS_TOP_ROWS: [[u64; 2]; 2] = [[3, 5], [6, 7]];
 
 /// A parquet file of a designated timestamp `ts` (column 0) and a column `v` (column 1) of type
 /// `tag`, with its `_pm`.
-struct TestFile {
-    parquet: Vec<u8>,
-    parquet_meta: Vec<u8>,
+#[derive(Clone)]
+pub(super) struct TestFile {
+    pub(super) parquet: Vec<u8>,
+    pub(super) parquet_meta: Vec<u8>,
     parquet_meta_size: u64,
 }
 
 impl TestFile {
-    fn parquet_meta_reader(&self) -> ParquetMetaReader<'_> {
+    pub(super) fn parquet_meta_reader(&self) -> ParquetMetaReader<'_> {
         ParquetMetaReader::from_file_size(&self.parquet_meta, self.parquet_meta_size).unwrap()
     }
 
@@ -100,12 +101,12 @@ impl TestFile {
         .unwrap()
     }
 
-    fn decode_context(&self) -> DecodeContext {
+    pub(super) fn decode_context(&self) -> DecodeContext {
         DecodeContext::new(self.parquet.as_ptr(), self.parquet.len() as u64)
     }
 }
 
-fn leak<T: Copy + 'static>(values: Vec<T>) -> &'static [u8] {
+pub(super) fn leak<T: Copy + 'static>(values: Vec<T>) -> &'static [u8] {
     let values: &'static [T] = Box::leak(values.into_boxed_slice());
     // SAFETY: reinterprets the leaked values as their bytes, which live for the program.
     unsafe {
@@ -314,7 +315,7 @@ fn write_legacy_required(
     file
 }
 
-fn with_parquet_meta(parquet: Vec<u8>) -> TestFile {
+pub(super) fn with_parquet_meta(parquet: Vec<u8>) -> TestFile {
     let metadata =
         read_metadata_with_size(&mut Cursor::new(&parquet), parquet.len() as u64).unwrap();
     let qdb_meta = metadata

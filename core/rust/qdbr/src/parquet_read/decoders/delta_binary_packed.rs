@@ -173,6 +173,11 @@ where
         Ok((s, first_value.as_()))
     }
 
+    /// The number of values the header declares.
+    pub(crate) fn value_count(&self) -> usize {
+        usize::try_from(self.value_count).unwrap_or(usize::MAX)
+    }
+
     pub(crate) fn get_end_pointer(&self) -> ParquetResult<*const u8> {
         // No block was initialized (e.g. value_count <= 1 in DELTA_BINARY_PACKED header).
         if self.blocks_remaining == 0 && self.miniblock_index == 0 && self.miniblock_offset == 0 {

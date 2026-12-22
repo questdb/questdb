@@ -121,6 +121,8 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
         final int pageFrameMaxRows = MIN_PAGE_FRAME_MAX_ROWS + rnd.nextInt(10);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, pageFrameMaxRows);
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, pageFrameMaxRows);
+        // The pages are too small for windows of the default size.
+        setProperty(PropertyKey.CAIRO_SQL_PARQUET_DECODE_WINDOW_SIZE, rnd.nextInt(500));
         // We intentionally use small values for shard count and reduce
         // queue capacity to exhibit various edge cases.
         setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1 + rnd.nextInt(4));

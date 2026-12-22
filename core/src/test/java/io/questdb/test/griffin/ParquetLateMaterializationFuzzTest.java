@@ -53,7 +53,10 @@ public class ParquetLateMaterializationFuzzTest extends AbstractCairoTest {
         node1.setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1 + rnd.nextInt(4));
         node1.setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 1 + rnd.nextInt(8));
         node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10 + rnd.nextInt(100));
-        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 10 + rnd.nextInt(100));
+        // Small pages split a row group, and large ones hold it whole, as decode windows require.
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_DATA_PAGE_SIZE, 10 + rnd.nextInt(rnd.nextBoolean() ? 100 : 1_000_000));
+        // The pages are too small for windows of the default size.
+        node1.setProperty(PropertyKey.CAIRO_SQL_PARQUET_DECODE_WINDOW_SIZE, rnd.nextInt(500));
         enableJitCompiler = rnd.nextBoolean();
         super.setUp();
     }

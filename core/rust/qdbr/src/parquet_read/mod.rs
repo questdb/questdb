@@ -9,13 +9,18 @@ pub mod decoders;
 mod decompress;
 #[cfg(feature = "jni-exports")]
 pub mod jni;
+mod lz4_stream;
 pub mod meta;
 pub mod page;
 pub mod parquet_meta_decode;
+mod plain_page;
 pub mod row_groups;
 pub mod slicer;
 #[cfg(test)]
 mod top_rows_tests;
+mod varchar_window;
+#[cfg(test)]
+mod window_tests;
 
 pub use row_groups::{ExternalColumnView, ParquetDecoder, RowGroupBuffers};
 
@@ -37,6 +42,10 @@ pub struct DecodeContext {
     /// Lazily created ZSTD decompression context reused across the ZSTD pages this context
     /// decodes. Remains `None` until the first ZSTD page.
     pub(crate) zstd_dctx: Option<zstd::zstd_safe::DCtx<'static>>,
+    /// Whether a filtered decode that keeps the row positions may leave the rows that do not pass
+    /// the filter undefined instead of filling them with NULLs. The query engine reads none of
+    /// them, and writing them costs more than decoding a few rows.
+    pub leaves_gaps: bool,
 }
 
 impl DecodeContext {
@@ -50,6 +59,7 @@ impl DecodeContext {
             varchar_slice_page_bufs_scratch: Vec::new(),
             varchar_slice_dict_bufs_scratch: Vec::new(),
             zstd_dctx: None,
+            leaves_gaps: false,
         }
     }
 }
@@ -223,6 +233,16 @@ pub struct ColumnMeta {
     pub name_vec: AcVec<u16>,
 }
 
+/// The state of a column that a row group window decode reads window by window.
+struct ColumnWindow {
+    /// The open page.
+    stream: Option<varchar_window::VarcharWindowStream>,
+
+    /// The aux entries of the rows that `retain_window_rows` kept, at their rows of the frame. The
+    /// other entries are not initialized.
+    retained_aux: AcVec<u8>,
+}
+
 /// QuestDB-format Column Data
 ///
 /// The memory is owned by the Rust code, read by Java.
@@ -289,6 +309,15 @@ pub struct ColumnChunkBuffers {
     /// into them -- so the partial sum is exact; a shrink (len below this index)
     /// falls back to a full recompute, and `reset` zeroes it. Not read from Java.
     page_buffers_counted: usize,
+
+    /// The state of a row group window decode, see `parquet_meta_decode::decode_row_group_window`.
+    /// Boxed because few columns take windows, while the query memory limit counts the size of this
+    /// struct for every column. Not read from Java.
+    window: Option<Box<ColumnWindow>>,
+
+    /// Whether a filtered decode that keeps the row positions leaves the rows that do not pass
+    /// the filter unwritten instead of filling them with NULLs. Not read from Java.
+    leaves_gaps: bool,
 }
 
 #[cfg(test)]

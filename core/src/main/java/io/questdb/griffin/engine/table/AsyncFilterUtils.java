@@ -38,6 +38,7 @@ import io.questdb.griffin.engine.functions.bind.CompiledFilterSymbolBindVariable
 import io.questdb.jit.CompiledFilter;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.ObjList;
+import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
 
 /**
@@ -61,22 +62,61 @@ public class AsyncFilterUtils {
             @NotNull DirectLongList filteredRows,
             long frameRowCount
     ) {
-        PageFrameReduceTask.populateJitAddresses(frameMemory, pageAddressCache, dataAddresses, auxAddresses);
+        filteredRows.clear();
+        applyCompiledFilter(
+                compiledFilter,
+                bindVarMemory,
+                bindVarFunctions,
+                frameMemory,
+                pageAddressCache,
+                dataAddresses,
+                auxAddresses,
+                filteredRows,
+                0,
+                frameRowCount
+        );
+    }
 
-        if (filteredRows.getCapacity() < frameRowCount) {
-            filteredRows.setCapacity(frameRowCount);
+    /**
+     * Adds to {@code filteredRows} the rows of {@code [rowLo, rowHi)} that pass the compiled filter.
+     */
+    public static void applyCompiledFilter(
+            @NotNull CompiledFilter compiledFilter,
+            @NotNull MemoryCARW bindVarMemory,
+            @NotNull ObjList<Function> bindVarFunctions,
+            @NotNull PageFrameMemory frameMemory,
+            @NotNull PageFrameAddressCache pageAddressCache,
+            @NotNull DirectLongList dataAddresses,
+            @NotNull DirectLongList auxAddresses,
+            @NotNull DirectLongList filteredRows,
+            long rowLo,
+            long rowHi
+    ) {
+        PageFrameReduceTask.populateJitAddresses(frameMemory, pageAddressCache, dataAddresses, auxAddresses, rowLo);
+
+        final long rowsLo = filteredRows.size();
+        final long rowCount = rowHi - rowLo;
+        if (filteredRows.getCapacity() < rowsLo + rowCount) {
+            filteredRows.setCapacity(Math.max(rowsLo + rowCount, frameMemory.getRowCount()));
         }
 
-        long hi = compiledFilter.call(
+        final long rowsAddress = filteredRows.getAddress() + rowsLo * Long.BYTES;
+        final long filteredRowCount = compiledFilter.call(
                 dataAddresses.getAddress(),
                 dataAddresses.size(),
                 auxAddresses.getAddress(),
                 bindVarMemory.getAddress(),
                 bindVarFunctions.size(),
-                filteredRows.getAddress(),
-                frameRowCount
+                rowsAddress,
+                rowCount
         );
-        filteredRows.setPos(hi);
+        if (rowLo > 0) {
+            // The compiled filter counts rows from the addresses it reads.
+            for (long p = rowsAddress, lim = rowsAddress + filteredRowCount * Long.BYTES; p < lim; p += Long.BYTES) {
+                Unsafe.putLong(p, Unsafe.getLong(p) + rowLo);
+            }
+        }
+        filteredRows.setPos(rowsLo + filteredRowCount);
     }
 
     public static void applyFilter(
@@ -85,7 +125,20 @@ public class AsyncFilterUtils {
             @NotNull PageFrameMemoryRecord record,
             long frameRowCount
     ) {
-        for (long r = 0; r < frameRowCount; r++) {
+        applyFilter(filter, rows, record, 0, frameRowCount);
+    }
+
+    /**
+     * Adds to {@code rows} the rows of {@code [rowLo, rowHi)} that pass the filter.
+     */
+    public static void applyFilter(
+            @NotNull Function filter,
+            @NotNull DirectLongList rows,
+            @NotNull PageFrameMemoryRecord record,
+            long rowLo,
+            long rowHi
+    ) {
+        for (long r = rowLo; r < rowHi; r++) {
             record.setRowIndex(r);
             if (filter.getBool(record)) {
                 rows.add(r);
@@ -94,16 +147,18 @@ public class AsyncFilterUtils {
     }
 
     /**
-     * Keeps in {@code rows}, in their order, the rows of the frame {@code record} reads that {@code filter} passes as
-     * well: the residual filter, over the rows a partial compiled filter kept, see {@link CompiledFilter#isPartial}.
+     * Keeps in {@code rows} from position {@code rowsLo} on, in their order, the rows of the frame {@code record}
+     * reads that {@code filter} passes as well: the residual filter, over the rows a partial compiled filter kept, see
+     * {@link CompiledFilter#isPartial}.
      */
     public static void applyResidualFilter(
             @NotNull Function filter,
             @NotNull DirectLongList rows,
-            @NotNull PageFrameMemoryRecord record
+            @NotNull PageFrameMemoryRecord record,
+            long rowsLo
     ) {
-        long kept = 0;
-        for (long i = 0, n = rows.size(); i < n; i++) {
+        long kept = rowsLo;
+        for (long i = rowsLo, n = rows.size(); i < n; i++) {
             final long row = rows.get(i);
             record.setRowIndex(row);
             if (filter.getBool(record)) {

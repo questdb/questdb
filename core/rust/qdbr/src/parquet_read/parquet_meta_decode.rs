@@ -1,4 +1,4 @@
-use crate::parquet::error::{fmt_err, ParquetResult};
+use crate::parquet::error::{fmt_err, ParquetErrorExt, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMetaCol, QdbMetaColFormat};
 use crate::parquet_metadata::reader::ParquetMetaReader;
 use crate::parquet_metadata::row_group::RowGroupBlockReader;
@@ -10,7 +10,12 @@ use crate::parquet_read::decode_column::{
 use crate::parquet_read::row_groups::{
     decode_records_top_rows, has_no_null_sentinel, plan_decode_conversion, post_convert, DecodeAs,
 };
-use crate::parquet_read::{DecodeContext, RowGroupBuffers, VarcharSliceBufGuard};
+use crate::parquet_read::varchar_window::{
+    decode_filtered_rows, RowLayout, VarcharWindowStream, WindowedPage, AUX_ENTRY_SIZE,
+};
+use crate::parquet_read::{
+    ColumnChunkBuffers, DecodeContext, RowGroupBuffers, VarcharSliceBufGuard,
+};
 use parquet2::compression::Compression;
 use parquet2::metadata::Descriptor;
 use parquet2::schema::Repetition;
@@ -417,6 +422,263 @@ pub fn decode_row_group(
 
     let mut decoded = 0usize;
     for (dest_col_idx, &(column_idx, to_column_type)) in col_pairs.iter().enumerate() {
+        decoded = decode_row_group_column(
+            ctx,
+            &mut row_group_bufs.column_bufs[dest_col_idx],
+            &source,
+            parquet_meta_reader,
+            &rg_block,
+            dest_col_idx,
+            column_idx as usize,
+            to_column_type,
+            col_count,
+            row_group_index,
+            row_group_lo,
+            row_group_hi,
+        )?;
+    }
+
+    Ok(decoded)
+}
+
+/// Decodes one column of a row group for [`decode_row_group`] and [`decode_row_group_window`].
+#[allow(clippy::too_many_arguments)]
+fn decode_row_group_column(
+    ctx: &mut DecodeContext,
+    column_chunk_bufs: &mut ColumnChunkBuffers,
+    source: &ColumnChunkSource<'_>,
+    parquet_meta_reader: &ParquetMetaReader,
+    rg_block: &RowGroupBlockReader<'_>,
+    dest_col_idx: usize,
+    column_idx: usize,
+    to_column_type: ColumnType,
+    col_count: u32,
+    row_group_index: usize,
+    row_group_lo: usize,
+    row_group_hi: usize,
+) -> ParquetResult<usize> {
+    let prepared = prepare_column(
+        parquet_meta_reader,
+        rg_block,
+        column_idx,
+        to_column_type,
+        col_count,
+    )?;
+
+    if prepared.is_all_null {
+        column_chunk_bufs.reset();
+        return Ok(row_group_hi.saturating_sub(row_group_lo));
+    }
+
+    let chunk_data = source.chunk_data(
+        dest_col_idx,
+        column_idx,
+        prepared.col_start,
+        prepared.col_len,
+    )?;
+    let has_def_levels = prepared.descriptor.max_def_level > 0;
+    let records_top_rows = decode_records_top_rows(
+        prepared.original_column_type,
+        prepared.col_info.column_type,
+        &prepared.descriptor,
+    );
+    let decoded = decode_column_chunk_with_params(
+        ctx,
+        column_chunk_bufs,
+        chunk_data,
+        prepared.compression,
+        prepared.descriptor,
+        prepared.num_values,
+        prepared.col_info,
+        row_group_lo,
+        row_group_hi,
+        prepared.column_name,
+        row_group_index,
+        true,
+        records_top_rows,
+    )?;
+
+    if !records_top_rows
+        && takes_counted_column_top(
+            prepared.original_column_type,
+            prepared.col_info.column_type,
+            has_def_levels,
+        )
+    {
+        let leading_nulls = window_leading_nulls(prepared.col_top, row_group_lo, row_group_hi);
+        column_chunk_bufs.add_top_rows(0, leading_nulls)?;
+    }
+    post_convert(
+        prepared.original_column_type,
+        to_column_type,
+        column_chunk_bufs,
+    )?;
+    Ok(decoded)
+}
+
+/// Windows pay off when the columns they decode exceed this many windows. A smaller row group stays
+/// in the caches when it is decoded whole.
+const MIN_WINDOW_COUNT: usize = 4;
+
+const MIN_WINDOW_ROWS: usize = 64;
+
+/// A filtered decode decompresses a smaller page whole, since it fits in the L2 cache.
+const MIN_STREAMED_SIZE: usize = 256 * 1024;
+
+/// Decodes the rows `[row_group_lo, row_group_hi)` of a row group a window at a time, so that the
+/// strings of its large VARCHAR columns never leave the CPU cache.
+///
+/// The first call takes `window_lo == row_group_lo`. It opens the columns that
+/// [`WindowedPage::find`] accepts and decodes all rows of every other column. Each further call
+/// takes the end of the window before and overwrites that window's strings with those of the next
+/// one. The caller passes the same arguments and buffers each time and decodes nothing else into the
+/// buffers in between.
+///
+/// `window_size` is the size the strings of a window and their entries aim at, over all columns.
+/// They should take a small part of the L2 cache of a core: what they push out of it, such as the
+/// hash maps of the query that reads them, competes for the shared cache with all other cores.
+///
+/// Returns the exclusive end of the decoded window, `row_group_hi` when no column takes windows.
+/// Column addresses are relative to `row_group_lo` in every window.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_row_group_window(
+    ctx: &mut DecodeContext,
+    row_group_bufs: &mut RowGroupBuffers,
+    file_data: &[u8],
+    parquet_meta_reader: &ParquetMetaReader,
+    col_pairs: &[(ParquetColumnIndex, ColumnType)],
+    row_group_index: usize,
+    row_group_lo: usize,
+    row_group_hi: usize,
+    window_lo: usize,
+    window_size: usize,
+) -> ParquetResult<usize> {
+    let source = ColumnChunkSource::File(file_data);
+    let rg_count = parquet_meta_reader.row_group_count() as usize;
+    if row_group_index >= rg_count {
+        return Err(fmt_err!(
+            InvalidType,
+            "row group index {} out of range [0,{})",
+            row_group_index,
+            rg_count
+        ));
+    }
+    if window_lo < row_group_lo || window_lo >= row_group_hi {
+        return Err(fmt_err!(
+            InvalidType,
+            "window start {} out of range [{},{})",
+            window_lo,
+            row_group_lo,
+            row_group_hi
+        ));
+    }
+    let rg_block = parquet_meta_reader.row_group(row_group_index)?;
+    let col_count = parquet_meta_reader.column_count();
+    row_group_bufs.ensure_n_columns(col_pairs.len())?;
+
+    if window_lo == row_group_lo {
+        let mut windowed_size = 0usize;
+        for &(column_idx, to_column_type) in col_pairs {
+            let page = find_windowed_page(
+                &source,
+                parquet_meta_reader,
+                &rg_block,
+                column_idx as usize,
+                to_column_type,
+                col_count,
+                window_size,
+            )?;
+            if let Some((page, _, prepared)) = page {
+                // The strings of the requested rows only, and their entries.
+                let rows = row_group_hi - row_group_lo;
+                let size = page.uncompressed_size() as u128 * rows as u128
+                    / (prepared.num_values.max(1) as u128);
+                windowed_size += size as usize + rows * AUX_ENTRY_SIZE;
+            }
+        }
+        if windowed_size < window_size.saturating_mul(MIN_WINDOW_COUNT) {
+            decode_row_group(
+                ctx,
+                row_group_bufs,
+                ColumnChunkSource::File(file_data),
+                parquet_meta_reader,
+                col_pairs,
+                row_group_index,
+                row_group_lo,
+                row_group_hi,
+            )?;
+            return Ok(row_group_hi);
+        }
+        let rows = (row_group_hi - row_group_lo) as u128 * window_size as u128;
+        row_group_bufs.window_row_count =
+            ((rows / windowed_size.max(1) as u128) as usize).max(MIN_WINDOW_ROWS);
+
+        // Releases the varchar-slice reuse pool on every exit path, as decode_row_group does.
+        let mut ctx_guard = VarcharSliceBufGuard::new(ctx);
+        let ctx = ctx_guard.ctx();
+        for (dest_col_idx, &(column_idx, to_column_type)) in col_pairs.iter().enumerate() {
+            let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_idx];
+            let page = find_windowed_page(
+                &source,
+                parquet_meta_reader,
+                &rg_block,
+                column_idx as usize,
+                to_column_type,
+                col_count,
+                window_size,
+            )?;
+            if let Some((page, col_data, prepared)) = page {
+                column_chunk_bufs.reset();
+                let is_ascii = prepared.col_info.ascii.unwrap_or(false);
+                let stream =
+                    VarcharWindowStream::open(&page, col_data, is_ascii, column_chunk_bufs)
+                        .and_then(|mut stream| {
+                            stream.skip_rows(col_data, row_group_lo, column_chunk_bufs)?;
+                            Ok(stream)
+                        })
+                        .with_context(|_| {
+                            decode_page_error(prepared.column_name, row_group_index)
+                        })?;
+                debug_assert_eq!(stream.row(), row_group_lo);
+                column_chunk_bufs.set_window_stream(stream);
+            } else {
+                decode_row_group_column(
+                    ctx,
+                    column_chunk_bufs,
+                    &source,
+                    parquet_meta_reader,
+                    &rg_block,
+                    dest_col_idx,
+                    column_idx as usize,
+                    to_column_type,
+                    col_count,
+                    row_group_index,
+                    row_group_lo,
+                    row_group_hi,
+                )?;
+            }
+        }
+    }
+
+    let window_hi = window_lo
+        .saturating_add(row_group_bufs.window_row_count)
+        .min(row_group_hi);
+    let mut has_windows = false;
+    for (dest_col_idx, &(column_idx, to_column_type)) in col_pairs.iter().enumerate() {
+        let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_idx];
+        // An error drops the stream, so a caller cannot continue after it.
+        let Some(mut stream) = column_chunk_bufs.take_window_stream() else {
+            continue;
+        };
+        if stream.row() != window_lo {
+            return Err(fmt_err!(
+                InvalidType,
+                "window start {} does not follow the last window, which ends at {}",
+                window_lo,
+                stream.row()
+            ));
+        }
+        has_windows = true;
         let prepared = prepare_column(
             parquet_meta_reader,
             &rg_block,
@@ -424,60 +686,96 @@ pub fn decode_row_group(
             to_column_type,
             col_count,
         )?;
-
-        let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_idx];
-        if prepared.is_all_null {
-            column_chunk_bufs.reset();
-            decoded = row_group_hi.saturating_sub(row_group_lo);
-            continue;
-        }
-
-        let chunk_data = source.chunk_data(
+        let col_data = source.chunk_data(
             dest_col_idx,
             column_idx as usize,
             prepared.col_start,
             prepared.col_len,
         )?;
-        let has_def_levels = prepared.descriptor.max_def_level > 0;
-        let records_top_rows = decode_records_top_rows(
-            prepared.original_column_type,
-            prepared.col_info.column_type,
-            &prepared.descriptor,
-        );
-        decoded = decode_column_chunk_with_params(
-            ctx,
-            column_chunk_bufs,
-            chunk_data,
-            prepared.compression,
-            prepared.descriptor,
-            prepared.num_values,
-            prepared.col_info,
-            row_group_lo,
-            row_group_hi,
-            prepared.column_name,
-            row_group_index,
-            true,
-            records_top_rows,
-        )?;
-
-        if !records_top_rows
-            && takes_counted_column_top(
-                prepared.original_column_type,
-                prepared.col_info.column_type,
-                has_def_levels,
-            )
-        {
-            let leading_nulls = window_leading_nulls(prepared.col_top, row_group_lo, row_group_hi);
-            column_chunk_bufs.add_top_rows(0, leading_nulls)?;
-        }
-        post_convert(
-            prepared.original_column_type,
-            to_column_type,
-            column_chunk_bufs,
-        )?;
+        stream
+            .decode_rows(col_data, window_hi, column_chunk_bufs)
+            .with_context(|_| decode_page_error(prepared.column_name, row_group_index))?;
+        column_chunk_bufs.set_window_stream(stream);
+        column_chunk_bufs.publish_window(row_group_lo, window_lo)?;
     }
+    if !has_windows {
+        return Err(fmt_err!(
+            InvalidType,
+            "no window of row group {} is open",
+            row_group_index
+        ));
+    }
+    Ok(window_hi)
+}
 
-    Ok(decoded)
+fn decode_page_error(column_name: &str, row_group_index: usize) -> String {
+    format!("could not decode page for column {column_name:?} in row group {row_group_index}")
+}
+
+/// Returns the page of a column that [`decode_row_group_window`] decodes in windows, with the column
+/// chunk it lies in, or `None` for a column that it decodes whole, such as one below `min_size`.
+#[allow(clippy::type_complexity)]
+fn find_windowed_page<'a>(
+    source: &ColumnChunkSource<'a>,
+    parquet_meta_reader: &'a ParquetMetaReader,
+    rg_block: &RowGroupBlockReader<'_>,
+    column_idx: usize,
+    to_column_type: ColumnType,
+    col_count: u32,
+    min_size: usize,
+) -> ParquetResult<Option<(WindowedPage<'a>, &'a [u8], PreparedColumn<'a>)>> {
+    if to_column_type.tag() != ColumnTypeTag::VarcharSlice {
+        return Ok(None);
+    }
+    let prepared = prepare_column(
+        parquet_meta_reader,
+        rg_block,
+        column_idx,
+        to_column_type,
+        col_count,
+    )?;
+    if prepared.is_all_null {
+        return Ok(None);
+    }
+    let col_data =
+        source.chunk_data(column_idx, column_idx, prepared.col_start, prepared.col_len)?;
+    let page = find_streamed_page(
+        &prepared,
+        rg_block.num_rows(),
+        to_column_type,
+        col_data,
+        min_size,
+    )?;
+    Ok(page.map(|page| (page, col_data, prepared)))
+}
+
+/// Returns the page of a VARCHAR column when a stream can decode it, and it has at least `min_size`
+/// bytes.
+///
+/// The stream allocates an entry for each value that the page declares, so it takes only pages that
+/// declare the `row_count` rows of the row group. The general decoder reads others up to the rows
+/// that the caller asks for.
+fn find_streamed_page<'a>(
+    prepared: &PreparedColumn<'_>,
+    row_count: u64,
+    to_column_type: ColumnType,
+    col_data: &'a [u8],
+    min_size: usize,
+) -> ParquetResult<Option<WindowedPage<'a>>> {
+    if to_column_type.tag() != ColumnTypeTag::VarcharSlice
+        || prepared.original_column_type != to_column_type
+        || prepared.col_info.column_type != to_column_type
+        || u64::try_from(prepared.num_values) != Ok(row_count)
+    {
+        return Ok(None);
+    }
+    let page = WindowedPage::find(
+        col_data,
+        prepared.compression,
+        prepared.descriptor.clone(),
+        prepared.num_values,
+    )?;
+    Ok(page.filter(|page| page.uncompressed_size() >= min_size))
 }
 
 /// Decode a contiguous run of whole row groups [row_group_lo_idx, row_group_hi_idx]
@@ -628,7 +926,8 @@ pub fn decode_row_group_range(
 
 /// Decode a row group with row-level filtering using `_pm` metadata.
 ///
-/// When `FILL_NULLS` is true, unfiltered rows are filled with nulls.
+/// When `FILL_NULLS` is true, unfiltered rows are filled with nulls, or stay undefined with
+/// `DecodeContext::leaves_gaps`.
 /// When false, unfiltered rows are skipped. `source` selects the
 /// column-chunk byte source, same as [`decode_row_group`].
 #[allow(clippy::too_many_arguments)]
@@ -683,12 +982,42 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
             prepared.col_start,
             prepared.col_len,
         )?;
+        if !filtered_rows.is_empty() {
+            if let Some(page) = find_streamed_page(
+                &prepared,
+                rg_block.num_rows(),
+                to_column_type,
+                chunk_data,
+                MIN_STREAMED_SIZE,
+            )? {
+                column_chunk_bufs.reset_for_decode(&mut ctx.varchar_slice_buf_pool);
+                let row_layout = match (FILL_NULLS, ctx.leaves_gaps) {
+                    (false, _) => RowLayout::Adjacent,
+                    (true, false) => RowLayout::NullGaps,
+                    (true, true) => RowLayout::UndefinedGaps,
+                };
+                decoded = decode_filtered_rows(
+                    &page,
+                    chunk_data,
+                    prepared.col_info.ascii.unwrap_or(false),
+                    row_group_lo,
+                    row_group_hi,
+                    filtered_rows,
+                    row_layout,
+                    column_chunk_bufs,
+                )
+                .with_context(|_| decode_page_error(prepared.column_name, row_group_index))?;
+                continue;
+            }
+        }
         let has_def_levels = prepared.descriptor.max_def_level > 0;
         let records_top_rows = decode_records_top_rows(
             prepared.original_column_type,
             prepared.col_info.column_type,
             &prepared.descriptor,
         );
+        // A conversion after the decode reads all rows.
+        let leaves_gaps = ctx.leaves_gaps && prepared.original_column_type == to_column_type;
         decoded = decode_column_chunk_filtered_with_params::<FILL_NULLS>(
             ctx,
             column_chunk_bufs,
@@ -703,6 +1032,7 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
             prepared.column_name,
             row_group_index,
             records_top_rows,
+            leaves_gaps,
         )?;
 
         if !records_top_rows

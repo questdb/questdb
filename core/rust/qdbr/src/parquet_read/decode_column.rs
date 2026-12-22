@@ -44,6 +44,7 @@ use crate::parquet_read::decode::{
     decode_page, decode_page_filtered, decompress_sliced_data, decompress_sliced_dict,
     page_row_count, sliced_page_row_count,
 };
+use crate::parquet_read::plain_page::decode_plain_page;
 use crate::parquet_read::row_groups::{
     decompress_varchar_slice_data, decompress_varchar_slice_dict,
 };
@@ -257,7 +258,18 @@ pub fn decode_column_chunk_with_params(
                             page_row_count
                         )
                     })?;
-                    if row_lo < row_count_end && row_hi > row_count {
+                    let page_row_hi = cmp::min(page_row_count, row_hi - row_count);
+                    if row_lo <= row_count
+                        && top_rows.is_none()
+                        && decode_plain_page(
+                            &page,
+                            col_info.column_type,
+                            page_row_hi,
+                            &mut bufs.data_vec,
+                        )?
+                    {
+                        // The values are in place.
+                    } else if row_lo < row_count_end && row_hi > row_count {
                         let page = decompress_data_page(
                             is_varchar_slice,
                             &page,
@@ -347,6 +359,9 @@ pub fn decode_column_chunk_with_params(
 }
 
 /// Decode a column chunk with row filtering given explicit metadata parameters.
+///
+/// With `FILL_NULLS` the rows keep their positions. The rows that do not pass the filter read NULL
+/// then, unless `leaves_gaps` is set: their contents are undefined in that case.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
     ctx: &mut DecodeContext,
@@ -362,6 +377,7 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
     column_name: &str,
     row_group_index: usize,
     records_top_rows: bool,
+    leaves_gaps: bool,
 ) -> ParquetResult<usize> {
     let filter_count = rows_filter.len();
     let DecodeContext {
@@ -375,6 +391,7 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
     } = ctx;
 
     bufs.reset_for_decode(varchar_slice_buf_pool);
+    bufs.leaves_gaps = leaves_gaps;
     if row_lo >= row_hi || (!FILL_NULLS && filter_count == 0) {
         bufs.refresh_ptrs()?;
         return Ok(0);
@@ -1352,6 +1369,7 @@ mod tests {
             "col",
             0,
             false,
+            false,
         )?;
         Ok((decoded, read_i64s(&bufs.data_vec)))
     }
@@ -1847,6 +1865,7 @@ mod tests {
                 filter,
                 "s",
                 0,
+                false,
                 false,
             )
             .unwrap()

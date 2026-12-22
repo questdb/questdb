@@ -58,6 +58,9 @@ pub type ParquetColumnIndex = i32;
 pub struct RowGroupBuffers {
     pub(super) column_bufs_ptr: *const ColumnChunkBuffers,
     pub(super) column_bufs: AcVec<ColumnChunkBuffers>,
+    /// The rows of each window of the row group that a window decode has open, see
+    /// `parquet_meta_decode::decode_row_group_window`. Not read from Java.
+    pub(super) window_row_count: usize,
 }
 
 /// Primitive cross-library ABI for a non-owning decoded column. The allocation
@@ -77,6 +80,7 @@ impl RowGroupBuffers {
         Self {
             column_bufs_ptr: ptr::null_mut(),
             column_bufs: AcVec::new_in(allocator),
+            window_row_count: 0,
         }
     }
 
@@ -92,6 +96,31 @@ impl RowGroupBuffers {
 
     pub fn column_buffers(&self) -> &AcVec<ColumnChunkBuffers> {
         &self.column_bufs
+    }
+
+    /// Keeps `rows` of the last window of an open window decode for [`Self::finish_windows`]. The
+    /// frame has `frame_row_count` rows.
+    pub fn retain_window_rows(
+        &mut self,
+        rows: &[i64],
+        frame_row_count: usize,
+    ) -> ParquetResult<()> {
+        for bufs in self.column_bufs.iter_mut() {
+            if bufs.has_window_stream() {
+                bufs.retain_window_rows(rows, frame_row_count)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends a window decode and publishes the rows that [`Self::retain_window_rows`] kept.
+    pub fn finish_windows(&mut self) -> ParquetResult<()> {
+        for bufs in self.column_bufs.iter_mut() {
+            if bufs.has_window_stream() {
+                bufs.publish_retained_rows()?;
+            }
+        }
+        Ok(())
     }
 
     pub fn install_external_views(

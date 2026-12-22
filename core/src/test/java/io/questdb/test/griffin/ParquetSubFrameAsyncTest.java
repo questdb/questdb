@@ -441,6 +441,16 @@ public class ParquetSubFrameAsyncTest extends AbstractCairoTest {
                         decodedWindows.add(rowGroupIndex + ":" + rowLo + ":" + rowHi);
                         return super.decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, rowLo, rowHi);
                     }
+
+                    @Override
+                    public int decodeRowGroupWindow(RowGroupBuffers rowGroupBuffers, DirectIntList columns, int rowGroupIndex, int rowLo, int rowHi, int windowLo, int windowSize) {
+                        // The windows of a row group decode it once.
+                        if (windowLo == rowLo) {
+                            decodeCalls.incrementAndGet();
+                            decodedWindows.add(rowGroupIndex + ":" + rowLo + ":" + rowHi);
+                        }
+                        return super.decodeRowGroupWindow(rowGroupBuffers, columns, rowGroupIndex, rowLo, rowHi, windowLo, windowSize);
+                    }
                 };
             }
         };

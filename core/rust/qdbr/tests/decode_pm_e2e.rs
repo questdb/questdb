@@ -1190,6 +1190,7 @@ fn run_e2e_filtered<const FILL_NULLS: bool>(parquet_bytes: &[u8], rows_filter: &
         col_name,
         0,
         false,
+        false,
     )
     .expect("decode_column_chunk_filtered_with_params");
 
