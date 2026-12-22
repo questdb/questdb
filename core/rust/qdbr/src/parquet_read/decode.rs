@@ -229,12 +229,19 @@ impl ColumnChunkBuffers {
         let Some(window) = &mut self.window else {
             return Err(fmt_err!(InvalidType, "no window is open"));
         };
+        let retained_size = frame_row_count * ENTRY_SIZE;
         if window.retained_aux.is_empty() {
-            let retained_size = frame_row_count * ENTRY_SIZE;
             window.retained_aux.reserve(retained_size)?;
             // SAFETY: the capacity is reserved. The entries that no call writes stay
             // uninitialized: only the rows of the filter are read, and all of them pass here.
             unsafe { window.retained_aux.set_len(retained_size) };
+        } else if window.retained_aux.len() != retained_size {
+            return Err(fmt_err!(
+                InvalidType,
+                "the frame has {} rows, but had {} in the last window",
+                frame_row_count,
+                window.retained_aux.len() / ENTRY_SIZE
+            ));
         }
         let retained = window.retained_aux.as_mut_ptr();
         let mut strings = self.allocate_page_buffer(size)?;
@@ -242,6 +249,7 @@ impl ColumnChunkBuffers {
             let row = row as usize;
             // SAFETY: the first loop checked that the row lies in the window, whose entries point
             // at strings in `data_vec`, and summed the string sizes that `strings` has room for.
+            // The window lies in the frame, which `retained_aux` has room for.
             unsafe {
                 let from = self
                     .aux_vec

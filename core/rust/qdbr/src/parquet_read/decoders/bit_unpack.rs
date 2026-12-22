@@ -4,6 +4,9 @@
 //! significant bit first. Any value then takes a single unaligned load, a shift and a mask, so
 //! there is no need to unpack the values around it. Many consecutive values unpack eight at a time
 //! with a byte shuffle, which moves each value to a lane of its own, and a shift per lane.
+//!
+//! The deltas of DELTA_BINARY_PACKED pages unpack and add up in packs of 32, see [`Delta`]. Vectors
+//! do it for narrow deltas on x86-64, and code of its own for each bit width does the rest.
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use num_traits::{AsPrimitive, WrappingAdd};
@@ -169,8 +172,8 @@ impl<'a> PackedValues<'a> {
             } else {
                 groups.min((from.len() - overread) / self.num_bits + 1)
             };
-            // SAFETY: `has_vectors` checked the CPU features, `overread` bytes lie in `from` after the
-            // start of each of the `whole` groups, and the caller vouches for the output.
+            // SAFETY: `has_vectors` checked the CPU features, `overread` bytes lie in `from` after
+            // the start of each of the `whole` groups, and the caller vouches for the output.
             let mut max = unsafe { unpack_vectors(from.as_ptr(), self.num_bits, whole, output) };
             let rest = groups - whole;
             if rest > 0 {
@@ -317,9 +320,9 @@ fn pack_load_size_wide(num_bits: usize) -> usize {
     (PACK_SIZE / GROUP_SIZE - 1) * num_bits + 3 * num_bits / 4 + LOAD_SIZE
 }
 
-/// As [`Delta::add_up`], without vectors. Each bit width has code of its own, in which
-/// the position of every delta is a constant. On Arm CPUs, whose vectors have half the size of
-/// those of AVX2, this takes less time than vectors do.
+/// As [`Delta::add_up`], without vectors. Each bit width has code of its own, in which the position
+/// of every delta is a constant. On Arm CPUs, whose vectors have half the size of those of AVX2,
+/// this takes less time than vectors do.
 ///
 /// # Safety
 /// `output` must be valid for writing [`PACK_SIZE`] values.
@@ -596,9 +599,9 @@ mod avx2 {
         }
     }
 
-    /// Unpacks a pack of deltas and adds them up, see [`Delta::add_up`]. The deltas of a vector add up
-    /// first and the value before them comes last, so that a vector waits for a single addition of
-    /// the vector before it.
+    /// Unpacks a pack of deltas and adds them up, see [`Delta::add_up`]. The deltas of a vector add
+    /// up first and the value before them comes last, so that a vector waits for a single addition
+    /// of the vector before it.
     ///
     /// # Safety
     /// As for [`unpack_vectors`] with the groups of a pack.
@@ -637,7 +640,8 @@ mod avx2 {
     ///
     /// # Safety
     /// The CPU must have AVX2, `num_bits` must be at most [`MAX_WIDE_VECTOR_BITS`], [`LOAD_SIZE`]
-    /// bytes must be readable from `input` after the deltas, and `output` valid for writing [`PACK_SIZE`] values.
+    /// bytes must be readable from `input` after the deltas, and `output` valid for writing
+    /// [`PACK_SIZE`] values.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn add_up_wide_vectors(
         input: *const u8,

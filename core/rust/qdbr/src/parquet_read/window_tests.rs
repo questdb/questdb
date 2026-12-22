@@ -446,6 +446,13 @@ fn windows_must_follow_each_other() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("rows of the frame"), "{error}");
+    // The first call sizes the frame for the calls after it.
+    bufs.retain_window_rows(&[0], window_hi - 100).unwrap();
+    let error = bufs
+        .retain_window_rows(&[0], ROWS - 100)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("the frame has 3900 rows"), "{error}");
     let error = window(&mut bufs, window_hi + 1).unwrap_err();
     assert!(error.contains("does not follow the last window"), "{error}");
     // The error closed the page.

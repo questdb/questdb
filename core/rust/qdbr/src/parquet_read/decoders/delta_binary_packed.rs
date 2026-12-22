@@ -384,7 +384,7 @@ where
     buffers_offset: usize,
     iterator: MiniblockIterator<'a, U>,
     null_value: T,
-    /// The last value of the pack in `values`, or the first value of the page before any pack.
+    /// The last value of the pack decoded last, or the first value of the page before any pack.
     current_value: U,
     consumed_initial_value: bool,
     /// The values of the current pack, as the column stores them. Those before `value_index` are
@@ -680,6 +680,9 @@ mod tests {
         DeltaBinaryPackedDecoder, MiniblockIterator,
     };
     use crate::parquet_read::ColumnChunkBuffers;
+
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
 
     fn create_buffers(allocator: &crate::allocator::QdbAllocator) -> ColumnChunkBuffers {
         ColumnChunkBuffers::new(allocator.clone())
@@ -1524,6 +1527,117 @@ mod tests {
         assert_eq!(decoded, values.len());
         assert_eq!(walk, dec.consumed_bytes());
         assert_eq!(walk, data.len());
+    }
+
+    /// Runs `$body` with `$value` as the type of the page and `$column` as the type of the column,
+    /// for each pair that `decode_page` has a decoder for.
+    macro_rules! for_each_conversion {
+        (|$column:ident, $value:ident| $body:block) => {
+            for_each_conversion!(@ $column $value $body
+                i8 i32, i16 i32, i32 i32, i64 i32, i8 i64, i16 i64, i32 i64, i64 i64)
+        };
+        (@ $column:ident $value:ident $body:block $($to:ident $from:ident),*) => {$({
+            type $column = $to;
+            type $value = $from;
+            $body
+        })*};
+    }
+
+    /// Random values whose deltas take up to `num_bits` bits.
+    fn random_values(rnd: &mut StdRng, num_bits: u32, count: usize) -> Vec<i64> {
+        let max = 1i64 << (num_bits - 2);
+        (0..count).map(|_| rnd.random_range(-max..max)).collect()
+    }
+
+    #[test]
+    fn converts_values_in_random_pieces() {
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let mut rnd = StdRng::seed_from_u64(0xde17a);
+        for_each_conversion!(|Column, Value| {
+            const NULL: Column = 77;
+            for num_bits in 2..=Value::BITS {
+                let page_values = random_values(&mut rnd, num_bits, 1000);
+                let data = encode_delta_binary_packed(&page_values);
+                let mut buffers = create_buffers(&allocator);
+                let mut decoder =
+                    DeltaBinaryPackedDecoder::<Column, Value>::try_new(&data, &mut buffers, NULL)
+                        .unwrap();
+                decoder.reserve(100 * page_values.len()).unwrap();
+                let mut expected: Vec<Column> = vec![];
+                let mut values = page_values.as_slice();
+                while !values.is_empty() {
+                    let count = rnd.random_range(0..=100).min(values.len());
+                    match rnd.random_range(0..5) {
+                        0 => {
+                            decoder.push().unwrap();
+                            expected.push(values[0] as Column);
+                            values = &values[1..];
+                        }
+                        1 => {
+                            decoder.push_nulls(count).unwrap();
+                            expected.extend(std::iter::repeat_n(NULL, count));
+                        }
+                        2 => {
+                            decoder.skip(count).unwrap();
+                            values = &values[count..];
+                        }
+                        _ => {
+                            decoder.push_slice(count).unwrap();
+                            expected.extend(values[..count].iter().map(|&v| v as Column));
+                            values = &values[count..];
+                        }
+                    }
+                }
+                let column = buffers.data_vec.as_ptr().cast::<Column>();
+                let column = unsafe { std::slice::from_raw_parts(column, expected.len()) };
+                assert_eq!(column, expected, "{num_bits} bits");
+            }
+        });
+    }
+
+    #[test]
+    fn damaged_pages_decode_alike_in_any_pieces() {
+        const COUNT: usize = 300;
+        let tas = TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let mut rnd = StdRng::seed_from_u64(0xbadde17a);
+        let mut error_count = 0;
+        for_each_conversion!(|Column, Value| {
+            for round in 0..600 {
+                let num_bits = rnd.random_range(2..=Value::BITS);
+                let mut data =
+                    encode_delta_binary_packed(&random_values(&mut rnd, num_bits, COUNT));
+                if round % 3 == 0 {
+                    data.truncate(rnd.random_range(0..data.len()));
+                } else {
+                    // Most damage goes to the header and the bit widths of the first block.
+                    let end = if round % 3 == 1 { 20 } else { data.len() };
+                    let at = rnd.random_range(0..end.min(data.len()));
+                    data[at] = rnd.random();
+                }
+                let piece = rnd.random_range(2..=COUNT);
+                let [one_by_one, in_pieces] = [1, piece].map(|piece| {
+                    let mut buffers = create_buffers(&allocator);
+                    let mut decoder =
+                        DeltaBinaryPackedDecoder::<Column, Value>::try_new(&data, &mut buffers, 0)
+                            .ok()?;
+                    decoder.reserve(COUNT).unwrap();
+                    for at in (0..COUNT).step_by(piece) {
+                        match piece {
+                            1 => decoder.push().ok()?,
+                            _ => decoder.push_slice(piece.min(COUNT - at)).ok()?,
+                        }
+                    }
+                    let column = buffers.data_vec.as_ptr().cast::<Column>();
+                    Some(unsafe { std::slice::from_raw_parts(column, COUNT) }.to_vec())
+                });
+                assert_eq!(one_by_one, in_pieces, "round {round}, pieces of {piece}");
+                error_count += one_by_one.is_none() as usize;
+            }
+        });
+        // Both outcomes are common.
+        assert!((500..4300).contains(&error_count), "{error_count} errors");
     }
 
     #[test]
