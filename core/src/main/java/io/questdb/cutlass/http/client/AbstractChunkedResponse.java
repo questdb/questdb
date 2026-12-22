@@ -39,6 +39,7 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
     private static final int STATE_CHUNK_DATA = 1;
     private static final int STATE_CHUNK_DATA_END = 2;
     private static final int STATE_CHUNK_SIZE = 0;
+    private static final int STATE_DONE = 3;
     private final long bufHi;
     private final long bufLo;
     private final DirectUtf8String chunkSize = new DirectUtf8String();
@@ -104,6 +105,9 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
 
     @Override
     public Fragment recv(int timeout) {
+        if (state == STATE_DONE) {
+            return null;
+        }
         final boolean isBounded = timeout >= 0;
         final long deadlineNanos = isBounded ? System.nanoTime() + timeout * 1_000_000L : 0L;
         while (true) {
@@ -211,15 +215,16 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
                     // we have to have two bytes here
                     if (dataLo < dataHi && (dataHi - dataLo) >= CRLF_LEN) {
                         if (getByte(dataLo) == '\r' && getByte(dataLo + 1) == '\n') {
-                            state = STATE_CHUNK_SIZE;
                             dataLo += CRLF_LEN;
                             receive = false;
                             // we had to consume the tail CRLF after the last chunk
                             // not to leave garbage in the recv buffer
                             if (size == 0) {
+                                state = STATE_DONE;
                                 onResponseComplete(dataLo < dataHi);
                                 return null;
                             }
+                            state = STATE_CHUNK_SIZE;
                             break;
                         } else {
                             throw HttpClientException.instance("malformed chunk");

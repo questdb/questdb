@@ -244,6 +244,9 @@ public final class JavaTlsClientSocket implements Socket {
 
     @Override
     public int recv(long bufferPtr, int bufferLen) {
+        if (state != STATE_TLS) {
+            return -1;
+        }
         assert sslEngine != null;
 
         try {
@@ -315,9 +318,10 @@ public final class JavaTlsClientSocket implements Socket {
 
     @Override
     public int send(long bufferPtr, int bufferLen) {
-        if (isTlsSessionBroken) {
+        if (state != STATE_TLS || isTlsSessionBroken) {
             return -1;
         }
+        assert sslEngine != null;
         try {
             resetBufferToPointer(wrapInputBuffer, bufferPtr, bufferLen);
             wrapInputBuffer.position(0);
@@ -514,11 +518,17 @@ public final class JavaTlsClientSocket implements Socket {
         wrapOutputBufferPtr = expandBuffer(wrapOutputBuffer, wrapOutputBufferPtr);
     }
 
-    private void markTlsUnwrapError(SSLException e) {
+    // recv() drains the spill buffer before it checks isTlsSessionBroken, so a broken session must empty it.
+    private void markTlsSessionBroken() {
         isTlsSessionBroken = true;
         hasUnprocessedRecordPending = false;
         unwrapInputBuffer.position(0);
         unwrapInputBuffer.limit(0);
+        unwrapOutputBuffer.clear();
+    }
+
+    private void markTlsUnwrapError(SSLException e) {
+        markTlsSessionBroken();
         if (isErrorLoggingEnabled) {
             log.error().$("could not unwrap SSL packet").$(e).$();
         } else {
@@ -562,8 +572,7 @@ public final class JavaTlsClientSocket implements Socket {
                     }
                     case BUFFER_UNDERFLOW -> {
                         if (isDelegateEof) {
-                            isTlsSessionBroken = true;
-                            hasUnprocessedRecordPending = false;
+                            markTlsSessionBroken();
                             return true;
                         }
                         if (n == 0) {
@@ -583,29 +592,25 @@ public final class JavaTlsClientSocket implements Socket {
                         }
                         if (hs == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
                             if (!"TLSv1.3".equals(sslEngine.getSession().getProtocol()) || !tryFlushPostHandshakeWrap()) {
-                                isTlsSessionBroken = true;
-                                hasUnprocessedRecordPending = false;
+                                markTlsSessionBroken();
                                 return true;
                             }
                             continue;
                         }
                         if (hs == SSLEngineResult.HandshakeStatus.NEED_UNWRAP
                                 && !"TLSv1.3".equals(sslEngine.getSession().getProtocol())) {
-                            isTlsSessionBroken = true;
-                            hasUnprocessedRecordPending = false;
+                            markTlsSessionBroken();
                             return true;
                         }
                         if (result.bytesConsumed() == 0 && result.bytesProduced() == 0) {
-                            isTlsSessionBroken = true;
-                            hasUnprocessedRecordPending = false;
+                            markTlsSessionBroken();
                             return true;
                         }
                     }
                 }
             }
             if (isDelegateEof || unwrapOutputBuffer.position() == 0) {
-                isTlsSessionBroken = true;
-                hasUnprocessedRecordPending = false;
+                markTlsSessionBroken();
                 return true;
             }
             hasUnprocessedRecordPending = unwrapInputBuffer.limit() > 0;

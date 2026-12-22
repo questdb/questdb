@@ -982,6 +982,83 @@ public class JavaTlsClientSocketTest {
         });
     }
 
+    @Test(timeout = 60_000)
+    public void testRecvUnwrapErrorDropsSpilledPlaintext() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final SSLContext serverSsl = createServerSslContext();
+            final ClientTlsConfiguration trustConfig = createTrustConfig();
+            // Not a valid ciphertext: SSLEngine.unwrap() fails the record's integrity check.
+            final byte[] corruptRecord = {
+                    0x17, 0x03, 0x03, 0x00, 0x10,
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+            };
+            final AtomicInteger coalescedLen = new AtomicInteger();
+            final CountDownLatch syncConsumed = new CountDownLatch(1);
+            final CountDownLatch coalescedSent = new CountDownLatch(1);
+            final CountDownLatch clientDone = new CountDownLatch(1);
+            final AtomicReference<Throwable> serverError = new AtomicReference<>();
+
+            try (ServerSocket server = new ServerSocket()) {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress("127.0.0.1", 0));
+                final int port = server.getLocalPort();
+                final Thread serverThread = new Thread(() -> {
+                    try (java.net.Socket raw = server.accept()) {
+                        final SSLEngine engine = serverSsl.createSSLEngine();
+                        engine.setUseClientMode(false);
+                        final ByteBuffer netIn = ByteBuffer.allocate(32 * 1024);
+                        final ByteBuffer appIn = ByteBuffer.allocate(32 * 1024);
+                        final ByteBuffer netOut = ByteBuffer.allocate(32 * 1024);
+                        runServerHandshake(engine, raw.getInputStream(), raw.getOutputStream(), netIn, appIn, netOut);
+                        raw.getOutputStream().write(wrapToBytes(engine, "!".getBytes(StandardCharsets.US_ASCII), netOut));
+                        raw.getOutputStream().flush();
+                        Assert.assertTrue(syncConsumed.await(10, TimeUnit.SECONDS));
+
+                        final byte[] valid = wrapToBytes(engine, "spilled-plaintext".getBytes(StandardCharsets.US_ASCII), netOut);
+                        final byte[] combined = new byte[valid.length + corruptRecord.length];
+                        System.arraycopy(valid, 0, combined, 0, valid.length);
+                        System.arraycopy(corruptRecord, 0, combined, valid.length, corruptRecord.length);
+                        coalescedLen.set(combined.length);
+                        raw.getOutputStream().write(combined);
+                        raw.getOutputStream().flush();
+                        coalescedSent.countDown();
+                        clientDone.await(10, TimeUnit.SECONDS);
+                    } catch (Throwable th) {
+                        serverError.compareAndSet(null, th);
+                    } finally {
+                        coalescedSent.countDown();
+                    }
+                }, "tls-spill-then-corrupt-server");
+                serverThread.setDaemon(true);
+                serverThread.start();
+
+                final long buf = Unsafe.malloc(4, MemoryTag.NATIVE_DEFAULT);
+                try (Socket rawTls = connectRawTlsSocket(port, NetworkFacadeImpl.INSTANCE, trustConfig)) {
+                    Assert.assertEquals("!", new String(drainExact(rawTls, 1, 64), StandardCharsets.US_ASCII));
+                    syncConsumed.countDown();
+                    Assert.assertTrue(coalescedSent.await(10, TimeUnit.SECONDS));
+                    awaitPeekBytes(rawTls.getFd(), coalescedLen.get());
+
+                    // The 4-byte buffer cannot hold the valid record, so recv() decrypts it into the spill
+                    // buffer and then fails on the corrupt record. A broken session must not hand out the spill.
+                    Assert.assertEquals(-1, rawTls.recv(buf, 4));
+                    Assert.assertFalse(rawTls.isMorePlaintextBuffered());
+                    Assert.assertTrue(rawTls.isPeerClosed());
+                    Assert.assertEquals(-1, rawTls.recv(buf, 4));
+                } finally {
+                    Unsafe.free(buf, 4, MemoryTag.NATIVE_DEFAULT);
+                    syncConsumed.countDown();
+                    clientDone.countDown();
+                    server.close();
+                    serverThread.join(5_000);
+                }
+                if (serverError.get() != null) {
+                    throw new AssertionError("spill then corrupt record server failed", serverError.get());
+                }
+            }
+        });
+    }
+
     private static void assertCloseNotifyWriteFailure(
             SSLContext serverSsl,
             ClientTlsConfiguration trustConfig,
@@ -1374,8 +1451,12 @@ public class JavaTlsClientSocketTest {
 
             final long addrInfo = Net.getAddrInfo("127.0.0.1", port);
             Assert.assertNotEquals(-1L, addrInfo);
+            final long stateBuf = Unsafe.malloc(16, MemoryTag.NATIVE_DEFAULT);
             try (Socket rawTls = new JavaTlsClientSocketFactory(trustConfig).newInstance(NetworkFacadeImpl.INSTANCE, LOG)) {
                 Assert.assertTrue(rawTls.isPeerClosed());
+                // recv() and send() need a TLS session; without one they report a closed socket.
+                Assert.assertEquals(-1, rawTls.recv(stateBuf, 16));
+                Assert.assertEquals(-1, rawTls.send(stateBuf, 16));
                 final long fd = Net.socketTcp(true);
                 Assert.assertTrue(fd >= 0);
                 try {
@@ -1389,12 +1470,15 @@ public class JavaTlsClientSocketTest {
                     throw th;
                 }
                 Assert.assertFalse(rawTls.isPeerClosed());
+                Assert.assertEquals(-1, rawTls.recv(stateBuf, 16));
+                Assert.assertEquals(-1, rawTls.send(stateBuf, 16));
                 closePlainPeer.countDown();
                 Assert.assertTrue(plainPeerClosed.await(10, TimeUnit.SECONDS));
                 TestUtils.assertEventually(() -> Assert.assertTrue(rawTls.isPeerClosed()), 10);
                 rawTls.close();
                 Assert.assertTrue(rawTls.isPeerClosed());
             } finally {
+                Unsafe.free(stateBuf, 16, MemoryTag.NATIVE_DEFAULT);
                 closePlainPeer.countDown();
                 Net.freeAddrInfo(addrInfo);
                 plainServer.close();
@@ -1457,9 +1541,12 @@ public class JavaTlsClientSocketTest {
                     splitSecondSent.countDown();
 
                     Assert.assertTrue(sendTruncatedAndClose.await(10, TimeUnit.SECONDS));
+                    // A complete record ahead of the truncated one leaves plaintext in the probe's spill buffer.
+                    final byte[] fullCipher = wrapToBytes(engine, "before-trunc".getBytes(StandardCharsets.US_ASCII), netOut);
+                    raw.getOutputStream().write(fullCipher);
                     final byte[] truncCipher = wrapToBytes(engine, "trunc-eof".getBytes(StandardCharsets.US_ASCII), netOut);
                     final int half = truncCipher.length / 2;
-                    truncLen.set(half);
+                    truncLen.set(fullCipher.length + half);
                     raw.getOutputStream().write(truncCipher, 0, half);
                     raw.getOutputStream().flush();
                 } catch (Throwable th) {
@@ -1527,9 +1614,11 @@ public class JavaTlsClientSocketTest {
                 Assert.assertTrue(rawTls.isPeerClosed());
                 Assert.assertEquals(callsBeforeDelegateEof, recvCalls.get());
 
-                // Suppressing testConnection forces probeTlsPeerClosed() to read the truncated record + EOF and set isTlsSessionBroken.
+                // Suppressing testConnection forces probeTlsPeerClosed() to read the full record, then the
+                // truncated record + EOF, and set isTlsSessionBroken. The broken session drops the probed plaintext.
                 isTestConnectionSuppressed.set(true);
                 Assert.assertTrue(rawTls.isPeerClosed());
+                Assert.assertFalse(rawTls.isMorePlaintextBuffered());
                 final int callsAfterBroken = recvCalls.get();
                 Assert.assertTrue(callsAfterBroken > callsBeforeDelegateEof);
                 // Subsequent isPeerClosed() returns true immediately via isTlsSessionBroken.
@@ -1539,6 +1628,9 @@ public class JavaTlsClientSocketTest {
 
                 final long buf = Unsafe.malloc(64, MemoryTag.NATIVE_DEFAULT);
                 try {
+                    Assert.assertEquals(-1, rawTls.recv(buf, 64));
+                    Assert.assertEquals(-1, rawTls.send(buf, 4));
+                    rawTls.close();
                     Assert.assertEquals(-1, rawTls.recv(buf, 64));
                     Assert.assertEquals(-1, rawTls.send(buf, 4));
                 } finally {
