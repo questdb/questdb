@@ -1459,12 +1459,14 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * into one step-group, the range never takes a merged pair whose second bucket starts after the partition.
      * <p>
      * The read-only flags come from the view's applied {@code _txn}. A seal that the view's WAL holds but has not
-     * applied yet is not visible there; the apply skips the rows the refresh writes into its partition.
+     * applied yet is not visible there; the apply skips the rows the refresh writes into its partition. The apply is
+     * also what a refresh relies on when the view's reader pool is exhausted: it recomputes the whole range, as a
+     * refresh of a view without read-only partitions does, rather than wait for a reader or fail.
      *
      * @param workingIntervals the refresh's working intervals, sorted, disjoint, inclusive and within
      *                         {@code [minTs, maxTs]}, or null when the refresh recomputes the whole range
      * @return the working intervals without the sealed zone, {@code clusteredIntervals} for a refresh that had
-     * none, or null when no read-only partition holds a bucket in {@code [minTs, maxTs]}
+     * none, or null when no read-only partition holds a bucket in {@code [minTs, maxTs]} or the view's reader is busy
      */
     private @Nullable LongList clipSealedPartitions(
             @NotNull MatViewDefinition viewDefinition,
@@ -1545,6 +1547,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // the subtraction below accepts.
                 sealedIntervals.add(sealedLo, sealedHi);
             }
+        } catch (EntryUnavailableException e) {
+            LOG.info().$("materialized view reader is busy, refresh does not leave out read-only partitions [view=").$(viewToken)
+                    .$(", reason=").$safe(e.getReason())
+                    .I$();
+            return null;
         }
         final int sealedSize = sealedIntervals.size();
         if (sealedSize == 0) {

@@ -29,16 +29,18 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.EntryUnavailableException;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.RowExpiryCleanupJob;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
-import io.questdb.cairo.mv.MatViewTimerJob;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
@@ -54,6 +56,7 @@ import io.questdb.std.Files;
 import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
@@ -99,6 +102,14 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             2024-01-01T00:00:00.000000Z\ta\t1.0
             2024-01-02T00:00:00.000000Z\tb\t2.0
             2024-01-03T00:00:00.000000Z\tc\t3.0
+            2024-01-04T00:00:00.000000Z\td\t4.0
+            """;
+    // FOUR_DAYS after insertLateRowsIntoDaysTwoAndThree() with 2024-01-02 sealed
+    private static final String FOUR_DAYS_WITH_LATE_DAY_THREE = """
+            ts\tsym\tprice
+            2024-01-01T00:00:00.000000Z\ta\t1.0
+            2024-01-02T00:00:00.000000Z\tb\t2.0
+            2024-01-03T00:00:00.000000Z\tc\t33.0
             2024-01-04T00:00:00.000000Z\td\t4.0
             """;
     // The log line of the WAL apply of a TRUNCATE that removes all partitions, for the given table.
@@ -1145,12 +1156,29 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testIncrementalRefreshWithBusyViewReaderRetries() throws Exception {
-        // Every refresh opens the view's reader to find its read-only partitions. A busy reader there is a retriable
-        // failure: the view stays valid, retrying, and the timer job's retry refreshes it, without the sealed day. With
-        // no retry backoff, the timer job retries at once.
-        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_BUSY_RETRY_TIMEOUT, 0);
-        assertMemoryLeak(() -> assertIncrementalRefreshWithViewReaderFailure(true));
+    public void testIncrementalRefreshWithBusyViewReaderRecomputesSealedDay() throws Exception {
+        // Every refresh opens the view's reader to find its read-only partitions. A busy reader neither fails nor delays
+        // it: the refresh recomputes the late rows of the sealed day too, and the WAL apply of its commit skips them.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            seal("price_1h", "2024-01-02");
+            insertLateRowsIntoDaysTwoAndThree();
+            drainWalQueue();
+            final long viewTxns = walTxnCount("price_1h");
+
+            failNextViewReader(true);
+            drainMatViewQueue(engine);
+            Assert.assertNull("the refresh must open the view's reader", viewReaderFailure.get());
+            drainWalQueue();
+            assertViewTxns("price_1h", viewTxns, """
+                    minTimestamp\tmaxTimestamp\trowCount
+                    \t\tnull
+                    2024-01-02T00:00:00.000000Z\t2024-01-03T00:00:00.000000Z\t2
+                    """);
+            assertViewRows("price_1h", FOUR_DAYS_WITH_LATE_DAY_THREE);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
+        });
     }
 
     @Test
@@ -1158,7 +1186,24 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         // Every refresh opens the view's reader to find its read-only partitions. Any other failure there invalidates
         // the view, as a failure of the base table's reader does, before the refresh writes a row. RESUME refreshes
         // the view from its refresh position, without the sealed day.
-        assertMemoryLeak(() -> assertIncrementalRefreshWithViewReaderFailure(false));
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            seal("price_1h", "2024-01-02");
+            insertLateRowsIntoDaysTwoAndThree();
+            drainWalQueue();
+
+            failNextViewReader(false);
+            drainMatViewQueue(engine);
+            Assert.assertNull("the refresh must open the view's reader", viewReaderFailure.get());
+            drainWalQueue();
+            assertViewRows("price_1h", FOUR_DAYS);
+            assertViewStatus("invalid", "[-1]: simulated view reader failure");
+            execute("REFRESH MATERIALIZED VIEW price_1h RESUME");
+            drainWalAndMatViewQueues();
+            assertViewRows("price_1h", FOUR_DAYS_WITH_LATE_DAY_THREE);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
+        });
     }
 
     @Test
@@ -1489,6 +1534,56 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 "2024-01-01T00:00:00",
                 "2024-01-05T05:00:00"
         ));
+    }
+
+    @Test
+    public void testReplaceCommitRemovesPartitionsNextToRemotelyServedOnes() throws Exception {
+        // A refresh commit that removes the view's last partition, or its first, takes the view's max or min timestamp
+        // from the partition next to it. A remotely served one, as an Enterprise storage policy leaves it, has no local
+        // data.parquet: the timestamps come from its _pm file, and the view is not suspended.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            for (String day : new String[]{"2024-01-02", "2024-01-03"}) {
+                seal("price_1h", day);
+                applyPartitionEvent("price_1h", REMOTE_SWITCH_TXN_TYPE, day);
+                removeLocalParquet("price_1h", day);
+            }
+
+            commitReplaceRange("price_1h", "2024-01-04T00:00:00", "2024-01-05T00:00:00");
+            drainWalQueue();
+            assertWalApplied("price_1h");
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-01\tfalse
+                    2024-01-02\ttrue
+                    2024-01-03\ttrue
+                    """);
+            assertMinMaxTimestamps("price_1h", "2024-01-01T00:00:00", "2024-01-03T00:00:00");
+
+            commitReplaceRange("price_1h", "2024-01-01T00:00:00", "2024-01-02T00:00:00");
+            drainWalQueue();
+            assertWalApplied("price_1h");
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-02\ttrue
+                    2024-01-03\ttrue
+                    """);
+            assertMinMaxTimestamps("price_1h", "2024-01-02T00:00:00", "2024-01-03T00:00:00");
+
+            // The next refresh commits on both sides of the remotely served partitions apply.
+            commitReplaceRange("price_1h", "2024-01-01T00:00:00", "2024-01-05T00:00:00", "2024-01-01T05:00:00", "2024-01-04T05:00:00");
+            drainWalQueue();
+            assertWalApplied("price_1h");
+            assertMinMaxTimestamps("price_1h", "2024-01-01T05:00:00", "2024-01-04T05:00:00");
+            assertQuery("SELECT ts, sym, price FROM price_1h WHERE ts IN '2024-01-01' OR ts IN '2024-01-04'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns(replaceTs("""
+                            ts\tsym\tprice
+                            2024-01-01T05:00:00.000000Z\tx\t100.0
+                            2024-01-04T05:00:00.000000Z\tx\t101.0
+                            """));
+        });
     }
 
     @Test
@@ -2247,40 +2342,6 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         assertViewCaughtUp("price_1h");
     }
 
-    // Late base rows into the sealed 2024-01-02 and the writable 2024-01-03, and a refresh that fails as it opens the
-    // view's reader for the clip: the first view reader an incremental refresh opens over a base without partition
-    // gaps and without REFRESH LIMIT. The refresh writes no row, and leaves the view retrying or invalid. The retry, or
-    // RESUME, refreshes the writable day alone.
-    private void assertIncrementalRefreshWithViewReaderFailure(boolean isRetriable) throws Exception {
-        createBaseAndView();
-        seal("price_1h", "2024-01-02");
-        insertLateRowsIntoDaysTwoAndThree();
-        drainWalQueue();
-
-        failNextViewReader(isRetriable);
-        drainMatViewQueue(engine);
-        Assert.assertNull("the refresh must open the view's reader", viewReaderFailure.get());
-        drainWalQueue();
-        assertViewRows("price_1h", FOUR_DAYS);
-        if (isRetriable) {
-            assertViewStatus("retrying", "");
-            drainMatViewTimerQueue(new MatViewTimerJob(engine));
-        } else {
-            assertViewStatus("invalid", "[-1]: simulated view reader failure");
-            execute("REFRESH MATERIALIZED VIEW price_1h RESUME");
-        }
-        drainWalAndMatViewQueues();
-        assertViewRows("price_1h", """
-                ts\tsym\tprice
-                2024-01-01T00:00:00.000000Z\ta\t1.0
-                2024-01-02T00:00:00.000000Z\tb\t2.0
-                2024-01-03T00:00:00.000000Z\tc\t33.0
-                2024-01-04T00:00:00.000000Z\td\t4.0
-                """);
-        assertViewValid("price_1h");
-        assertViewCaughtUp("price_1h");
-    }
-
     private void assertPartitions(String viewName, String expected) throws Exception {
         assertQuery("SELECT name, readOnly FROM table_partitions('" + viewName + "') ORDER BY name")
                 .noLeakCheck()
@@ -2476,6 +2537,23 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
 
     private static void insertLateRowsIntoDaysTwoAndThree() throws Exception {
         execute("INSERT INTO base VALUES ('b', 22.0, '2024-01-02T00:20:00.000000Z'), ('c', 33.0, '2024-01-03T00:20:00.000000Z')");
+    }
+
+    // Removes the local data.parquet of the view's partition of the given day, as a cold switch does.
+    private void removeLocalParquet(String viewName, String day) {
+        final TableToken viewToken = engine.verifyTableName(viewName);
+        try (TableReader reader = engine.getReader(viewToken); Path path = new Path()) {
+            final TxReader txReader = reader.getTxFile();
+            path.of(configuration.getDbRoot()).concat(viewToken);
+            TableUtils.setPathForParquetPartition(
+                    path,
+                    reader.getMetadata().getTimestampType(),
+                    PartitionBy.DAY,
+                    ts(day + "T00:00:00"),
+                    txReader.getPartitionNameTxn(txReader.getPartitionIndex(ts(day + "T00:00:00")))
+            );
+            Assert.assertTrue(configuration.getFilesFacade().removeQuiet(path.$()));
+        }
     }
 
     private String replaceTs(String expected) {

@@ -174,7 +174,7 @@ import static io.questdb.std.GenericLexer.unquote;
 
 public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallback {
     // The forms of ALTER MATERIALIZED VIEW, for the error that a statement of no known form gets. Enterprise's
-    // override of compileAlterMatViewExt() reports the same list.
+    // override of compileAlterMatViewExt() reports these forms and its own.
     public static final String ALTER_MAT_VIEW_EXPECTED_TOKEN_DESCR =
             "'add', 'alter', 'as', 'convert', 'drop', 'rename', 'resume', 'set', 'suspend' or 'with'";
     // The forms of ALTER MATERIALIZED VIEW ... SET, for the error that a SET of no known form gets.
@@ -4072,7 +4072,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     return;
                 }
                 if (isTtlKeyword(tok)) {
-                    alterTableOrMatViewSetTtl(matViewToken, matViewNamePosition, tableMetadata);
+                    alterTableOrMatViewSetTtl(executionContext, matViewToken, matViewNamePosition, tableMetadata);
                 } else if (isFormatKeyword(tok)) {
                     // ALTER TABLE's SET FORMAT: the partitions the view gets from then on are born in the format.
                     executionContext.getSecurityContext().authorizeAlterTableSetFormat(matViewToken);
@@ -4626,7 +4626,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         throw SqlException.$(lexer.lastTokenPosition(), "'=' expected");
                     }
                 } else if (isTtlKeyword(tok)) {
-                    alterTableOrMatViewSetTtl(tableToken, tableNamePosition, tableMetadata);
+                    alterTableOrMatViewSetTtl(executionContext, tableToken, tableNamePosition, tableMetadata);
                 } else if (isExpireKeyword(tok)) {
                     throw SqlException.$(lexer.lastTokenPosition(), "EXPIRE ROWS is only supported on materialized views");
                 } else if (isFormatKeyword(tok)) {
@@ -8478,7 +8478,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         compiledQuery.ofAlter(dropExpire.build());
     }
 
-    protected void alterTableOrMatViewSetTtl(TableToken tableToken, int tableNamePosition, TableRecordMetadata tableMetadata) throws SqlException {
+    /**
+     * Compiles the TTL value of ALTER TABLE or ALTER MATERIALIZED VIEW ... SET TTL. A WAL table's or a view's statement
+     * compiles again when the WAL applies it, see {@link SqlExecutionContext#isWalApplication()}: an override that
+     * refuses a TTL over state outside the table's WAL has to let that second compile pass, or the apply would suspend
+     * the table.
+     */
+    protected void alterTableOrMatViewSetTtl(SqlExecutionContext executionContext, TableToken tableToken, int tableNamePosition, TableRecordMetadata tableMetadata) throws SqlException {
         final int ttlValuePos = lexer.getPosition();
         final int ttlHoursOrMonths = SqlParser.parseTtlHoursOrMonths(lexer);
         try (TableMetadata metadata = engine.getTableMetadata(tableToken)) {
