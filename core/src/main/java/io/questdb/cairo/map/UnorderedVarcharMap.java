@@ -951,21 +951,7 @@ public class UnorderedVarcharMap implements Map, Reopenable {
 
         @Override
         public MapValue createValue(long hashCode) {
-            long index = hashCode & mask;
-            long startAddress = getStartAddress(index);
-
-            long loadedHashSizeFlags = Unsafe.getLong(startAddress);
-            long currentHashSizeFlags = packHashSizeFlags(hashCode, size, flags);
-            if (loadedHashSizeFlags == 0) {
-                return asNew(startAddress, hashCode, ptrWithUnstableFlag, size, currentHashSizeFlags, value);
-            }
-            if (makePackComparable(loadedHashSizeFlags) == makePackComparable(currentHashSizeFlags)) {
-                long currentPtr = Unsafe.getLong(startAddress + 8) & PTR_MASK;
-                if (Vect.memeq(currentPtr, ptrWithUnstableFlag & PTR_MASK, size)) {
-                    return valueOf(startAddress, false, value);
-                }
-            }
-            return probe0(startAddress, hashCode, ptrWithUnstableFlag, size, currentHashSizeFlags, value);
+            return probeDirect(hashCode, ptrWithUnstableFlag, size, flags);
         }
 
         @Override

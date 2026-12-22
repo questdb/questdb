@@ -589,6 +589,44 @@ public class ParallelShardedGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testShardedFirstLastWithExpressionAndVarcharKeys() throws Exception {
+        // first() and last() keep the rows with the lowest and highest row ids. Each hour is one
+        // frame and lists the keys in the reverse order of the hour before, so a row id that ignored
+        // its frame would pick another row. v is the row number, so first(v) = min(v) and
+        // last(v) = max(v). Wide values keep expression keys on Unordered4Map and Unordered8Map,
+        // and VARCHAR keys on UnorderedVarcharMap. Without a worker pool, the owner shards after
+        // the first frame, and the reused factory starts sharded.
+        setProperty(PropertyKey.CAIRO_SQL_UNORDERED_MAP_MAX_ENTRY_SIZE, 128);
+        assertMemoryLeak(() -> TestUtils.execute(null, (engine, compiler, ctx) -> {
+            execute(
+                    compiler,
+                    """
+                            CREATE TABLE t AS (
+                                SELECT k::INT ki, k kl, ('k_' || k)::VARCHAR kv, x v, ((x - 1) * 36_000_000)::TIMESTAMP ts
+                                FROM (
+                                    SELECT x, CASE WHEN ((x - 1) / 100) % 2 = 0 THEN (x - 1) % 100 ELSE 99 - (x - 1) % 100 END k
+                                    FROM long_sequence(600)
+                                )
+                            ) TIMESTAMP(ts) PARTITION BY HOUR
+                            """,
+                    ctx
+            );
+            for (String key : new String[]{"ki + 1", "kl + 1", "kv"}) {
+                assertParallelCount(
+                        compiler,
+                        ctx,
+                        "SELECT count() groups, sum(CASE WHEN f = mn AND l = mx THEN 1 ELSE 0 END) ok "
+                                + "FROM (SELECT " + key + " k, min(v) mn, max(v) mx, first(v) f, last(v) l FROM t)",
+                        """
+                                groups\tok
+                                100\t100
+                                """
+                );
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
     public void testShardedScatterAcrossSuperBatches() throws Exception {
         assertMemoryLeak(() -> {
             final int keys = 5_003;
