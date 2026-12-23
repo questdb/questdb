@@ -735,35 +735,45 @@ public class ShowCreateDatabaseTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             node1.setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, true);
             execute("create table base (ts timestamp, s symbol, v double) timestamp(ts) partition by day wal");
-            // a_view and a_mv read z_view only in a sub-query of their HAVING clause
+            // each dependent reads z_view only in a sub-query of a HAVING clause, the last one through a variable
             execute("create view z_view as (select s from base where v > 1)");
-            execute("create view a_view as (select s, count() c from base group by s having s in (select s from z_view))");
-            execute("create materialized view a_mv as (select ts, s, count() c from base sample by 1h having s in (select s from z_view)) partition by day");
-            drainWalAndMatViewQueues();
+            final String[][] dependents = {
+                    {"view a_view", "create view a_view as (select s, count() c from base group by s having s in (select s from z_view))"},
+                    {"materialized view a_mv", "create materialized view a_mv as (select ts, s, count() c from base sample by 1h having s in (select s from z_view)) partition by day"},
+                    {"materialized view a_mv", """
+                            create materialized view a_mv with base base as (
+                              select b.ts, count() n
+                              from (declare @x := (select s from z_view)
+                                    base b join (select s, count() c from base group by s having s in @x) d on b.s = d.s)
+                              sample by 1h
+                            ) partition by day"""}
+            };
+            for (String[] dependent : dependents) {
+                execute(dependent[1]);
+                drainWalAndMatViewQueues();
 
-            final ObjList<String> before = dumpDatabase();
-            final String dump = before.toString();
-            final int zIdx = dump.indexOf("CREATE VIEW 'z_view'");
-            final int aIdx = dump.indexOf("CREATE VIEW 'a_view'");
-            final int mvIdx = dump.indexOf("CREATE MATERIALIZED VIEW 'a_mv'");
-            Assert.assertTrue(zIdx >= 0 && aIdx >= 0 && mvIdx >= 0);
-            Assert.assertTrue("dependency z_view must precede dependent a_view", zIdx < aIdx);
-            Assert.assertTrue("dependency z_view must precede dependent a_mv", zIdx < mvIdx);
+                final ObjList<String> before = dumpDatabase();
+                final String dump = before.toString();
+                final int viewIndex = dump.indexOf("CREATE VIEW 'z_view'");
+                final int dependentIndex = dump.indexOf(dependent[0].startsWith("view") ? "CREATE VIEW 'a_view'" : "CREATE MATERIALIZED VIEW 'a_mv'");
+                Assert.assertTrue(dump, viewIndex >= 0 && dependentIndex > viewIndex);
 
-            execute("drop view a_view");
-            execute("drop materialized view a_mv");
-            execute("drop view z_view");
-            execute("drop table base");
-            drainWalQueue();
-            for (int i = 0, n = before.size(); i < n; i++) {
-                execute(before.getQuick(i));
-            }
-            drainWalQueue();
+                execute("drop " + dependent[0]);
+                execute("drop view z_view");
+                execute("drop table base");
+                drainWalQueue();
+                for (int i = 0, n = before.size(); i < n; i++) {
+                    execute(before.getQuick(i));
+                }
+                drainWalQueue();
 
-            final ObjList<String> after = dumpDatabase();
-            Assert.assertEquals(before.size(), after.size());
-            for (int i = 0, n = before.size(); i < n; i++) {
-                Assert.assertEquals("statement " + i + " differs", before.getQuick(i), after.getQuick(i));
+                final ObjList<String> after = dumpDatabase();
+                Assert.assertEquals(before.size(), after.size());
+                for (int i = 0, n = before.size(); i < n; i++) {
+                    Assert.assertEquals("statement " + i + " differs", before.getQuick(i), after.getQuick(i));
+                }
+                execute("drop " + dependent[0]);
+                drainWalQueue();
             }
         });
     }

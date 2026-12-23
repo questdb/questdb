@@ -7807,7 +7807,7 @@ public class SampleByTest extends AbstractCairoTest {
                             """);
             // 00:30Z and 01:30Z are both 02:30 in Berlin on the day the clocks go back
             execute("CREATE TABLE clocks AS (SELECT timestamp_sequence('2021-10-30T22:30:00', 3_600_000_000) ts FROM long_sequence(5)) TIMESTAMP(ts)");
-            assertQuery("SELECT DISTINCT to_timezone(ts, 'Europe/Berlin') ts, count() > 0 ok FROM clocks SAMPLE BY 1h LIMIT 3")
+            assertQuery("SELECT DISTINCT to_timezone(ts, 'Europe/Berlin') ts, count() > 0 ok FROM clocks SAMPLE BY 1h")
                     .noLeakCheck()
                     .timestamp("ts")
                     .returns("""
@@ -7815,7 +7815,14 @@ public class SampleByTest extends AbstractCairoTest {
                             2021-10-31T00:00:00.000000Z\ttrue
                             2021-10-31T01:00:00.000000Z\ttrue
                             2021-10-31T02:00:00.000000Z\ttrue
+                            2021-10-31T03:00:00.000000Z\ttrue
                             """);
+            // without the bucket in its select list, the DISTINCT has no timestamp to sample its rows by
+            for (String value : new String[]{"count()", "count() + 0"}) {
+                assertQuery("SELECT count() n FROM (SELECT DISTINCT x > 2 s, " + value + " c FROM t SAMPLE BY 1h) SAMPLE BY 1d")
+                        .noLeakCheck()
+                        .fails(0, "base query does not provide designated TIMESTAMP column");
+            }
         });
     }
 
@@ -8566,17 +8573,18 @@ public class SampleByTest extends AbstractCairoTest {
 
     @Test
     public void testSampleByFilteredAboveComputedBucket() throws Exception {
-        // a WHERE over the sub-query keeps its designated timestamp, the bucket an hour later
+        // a WHERE over the sub-query keeps its designated timestamp, the bucket an hour later; local time needs a sort
         assertMemoryLeak(() -> {
             GroupByTest.createHavingTable();
             for (String buckets : new String[]{
                     "SELECT to_timezone(ts, 'Europe/Berlin') ts, sum(x) c FROM (SELECT * FROM t WHERE x > 0) SAMPLE BY 1h",
                     "SELECT dateadd('h', 1, ts) ts, sum(x) c FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION"
             }) {
+                final boolean isSorted = buckets.contains("to_timezone");
                 final String filtered = "(SELECT * FROM (" + buckets + ") WHERE c > 1)";
                 assertQuery(filtered)
                         .noLeakCheck()
-                        .noRandomAccess()
+                        .supportsRandomAccess(isSorted)
                         .timestamp("ts")
                         .returns("""
                                 ts\tc
@@ -11204,59 +11212,6 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSampleByHavingAggregateOnlyInHaving() throws Exception {
-        assertMemoryLeak(() -> {
-            GroupByTest.createHavingTable();
-            assertQuery("SELECT ts FROM t SAMPLE BY 1d HAVING count() > 2")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .timestamp("ts")
-                    .returns("""
-                            ts
-                            2024-01-01T00:00:00.000000Z
-                            """);
-            assertQuery("SELECT ts, sym FROM t SAMPLE BY 1d HAVING max(x) > 2")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .timestamp("ts")
-                    .returns("""
-                            ts\tsym
-                            2024-01-01T00:00:00.000000Z\tb
-                            2024-01-02T00:00:00.000000Z\tb
-                            2024-01-02T00:00:00.000000Z\t
-                            """);
-            assertQuery("SELECT ts, sym FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION HAVING count() > 1")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .timestamp("ts")
-                    .returns("""
-                            ts\tsym
-                            2024-01-01T00:00:00.000000Z\ta
-                            """);
-            // b passes on both days
-            assertQuery("SELECT DISTINCT sym FROM t SAMPLE BY 1d HAVING max(x) > 2 ORDER BY sym")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("sym\n\nb\n");
-            assertQuery("SELECT ts, sym FROM t SAMPLE BY 1d HAVING sym = 'a'")
-                    .noLeakCheck()
-                    .fails(32, "at least one aggregation function must be present in 'select' or 'having' clause");
-            assertQuery("SELECT ts, row_number() OVER () r FROM t SAMPLE BY 1d")
-                    .noLeakCheck()
-                    .fails(51, "at least one aggregation function must be present in 'select' or 'having' clause");
-            assertQuery("SELECT ts, sum(x) OVER () r FROM t SAMPLE BY 1d")
-                    .noLeakCheck()
-                    .fails(45, "at least one aggregation function must be present in 'select' or 'having' clause");
-            assertQuery("SELECT * FROM t SAMPLE BY 1d HAVING count() > 1")
-                    .noLeakCheck()
-                    .fails(7, "wildcard column select is not allowed in sample-by queries");
-            assertQuery("SELECT ts, row_number() OVER () FROM t SAMPLE BY 1d HAVING count() > 1")
-                    .noLeakCheck()
-                    .fails(11, "Window function is not allowed in context of aggregation. Use sub-query.");
-        });
-    }
-
-    @Test
     public void testSampleByYearGridSameForEverySpelling() throws Exception {
         assertMemoryLeak(() -> {
             final StringBuilder values = new StringBuilder();
@@ -11548,6 +11503,59 @@ public class SampleByTest extends AbstractCairoTest {
                     "SELECT * FROM (SELECT ts, sym, count() c, sum(x) s FROM t SAMPLE BY 6h) WHERE c > 1 OR s > 4 ORDER BY ts, sym",
                     "SELECT ts, sym, count() c, sum(x) s FROM t SAMPLE BY 6h HAVING count() > 1 OR sum(x) > 4 ORDER BY ts, sym"
             );
+        });
+    }
+
+    @Test
+    public void testSampleByHavingAggregateOnlyInHaving() throws Exception {
+        assertMemoryLeak(() -> {
+            GroupByTest.createHavingTable();
+            assertQuery("SELECT ts FROM t SAMPLE BY 1d HAVING count() > 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts
+                            2024-01-01T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT ts, sym FROM t SAMPLE BY 1d HAVING max(x) > 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym
+                            2024-01-01T00:00:00.000000Z\tb
+                            2024-01-02T00:00:00.000000Z\tb
+                            2024-01-02T00:00:00.000000Z\t
+                            """);
+            assertQuery("SELECT ts, sym FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION HAVING count() > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym
+                            2024-01-01T00:00:00.000000Z\ta
+                            """);
+            // b passes on both days
+            assertQuery("SELECT DISTINCT sym FROM t SAMPLE BY 1d HAVING max(x) > 2 ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("sym\n\nb\n");
+            assertQuery("SELECT ts, sym FROM t SAMPLE BY 1d HAVING sym = 'a'")
+                    .noLeakCheck()
+                    .fails(32, "at least one aggregation function must be present in 'select' or 'having' clause");
+            assertQuery("SELECT ts, row_number() OVER () r FROM t SAMPLE BY 1d")
+                    .noLeakCheck()
+                    .fails(51, "at least one aggregation function must be present in 'select' or 'having' clause");
+            assertQuery("SELECT ts, sum(x) OVER () r FROM t SAMPLE BY 1d")
+                    .noLeakCheck()
+                    .fails(45, "at least one aggregation function must be present in 'select' or 'having' clause");
+            assertQuery("SELECT * FROM t SAMPLE BY 1d HAVING count() > 1")
+                    .noLeakCheck()
+                    .fails(7, "wildcard column select is not allowed in sample-by queries");
+            assertQuery("SELECT ts, row_number() OVER () FROM t SAMPLE BY 1d HAVING count() > 1")
+                    .noLeakCheck()
+                    .fails(11, "Window function is not allowed in context of aggregation. Use sub-query.");
         });
     }
 
@@ -14996,6 +15004,63 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("timestamp")
                     .noRandomAccess()
                     .returns(expected);
+        });
+    }
+
+    @Test
+    public void testSampleByOrdersComputedBucketOverClockChange() throws Exception {
+        // 00:00Z and 01:00Z are both 02:00 in Berlin on the day the clocks go back, so local time goes back with them
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE clocks AS (SELECT x::INT x, timestamp_sequence('2021-10-31', 1_800_000_000) ts FROM long_sequence(5)) TIMESTAMP(ts) PARTITION BY DAY");
+            final String local = " to_timezone(ts, 'Europe/Berlin') ts, first(x) v FROM ";
+            for (String buckets : new String[]{
+                    "SELECT" + local + "clocks SAMPLE BY 30m",
+                    "SELECT" + local + "clocks SAMPLE BY 30m HAVING count() > 0",
+                    "SELECT" + local + "(SELECT * FROM clocks WHERE x > 0) SAMPLE BY 30m",
+                    "SELECT" + local + "clocks SAMPLE BY 30m ALIGN TO FIRST OBSERVATION",
+                    "SELECT" + local + "clocks SAMPLE BY 30m ALIGN TO FIRST OBSERVATION HAVING count() > 0",
+                    "SELECT" + local + "clocks SAMPLE BY 30m FILL(PREV) ALIGN TO FIRST OBSERVATION",
+                    "SELECT DISTINCT" + local + "clocks SAMPLE BY 30m",
+                    "SELECT DISTINCT" + local + "(SELECT * FROM clocks WHERE x > 0) SAMPLE BY 30m",
+                    "SELECT DISTINCT" + local + "clocks SAMPLE BY 30m ALIGN TO FIRST OBSERVATION"
+            }) {
+                assertQuery("SELECT ts, rank() OVER (ORDER BY ts) r FROM (" + buckets + ")")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tr
+                                2021-10-31T02:00:00.000000Z\t1
+                                2021-10-31T02:00:00.000000Z\t1
+                                2021-10-31T02:30:00.000000Z\t3
+                                2021-10-31T02:30:00.000000Z\t3
+                                2021-10-31T03:00:00.000000Z\t5
+                                """);
+                assertQuery("SELECT ts, count() n FROM (" + buckets + ") SAMPLE BY 30m")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tn
+                                2021-10-31T02:00:00.000000Z\t2
+                                2021-10-31T02:30:00.000000Z\t2
+                                2021-10-31T03:00:00.000000Z\t1
+                                """);
+            }
+            // a value that keeps the order of the bucket needs no sort
+            assertQuery("SELECT dateadd('h', 1, ts) ts, first(x) v FROM clocks SAMPLE BY 30m ALIGN TO FIRST OBSERVATION HAVING count() > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanNotContaining("sort")
+                    .returns("""
+                            ts\tv
+                            2021-10-31T01:00:00.000000Z\t1
+                            2021-10-31T01:30:00.000000Z\t2
+                            2021-10-31T02:00:00.000000Z\t3
+                            2021-10-31T02:30:00.000000Z\t4
+                            2021-10-31T03:00:00.000000Z\t5
+                            """);
         });
     }
 

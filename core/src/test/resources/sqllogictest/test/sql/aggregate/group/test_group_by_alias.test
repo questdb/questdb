@@ -38,11 +38,13 @@ SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY 1 HAVING i%
 statement error
 SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY 42 HAVING i%2>0;
 ----
+db error: ERROR: GROUP BY position 42 is not in select list
 
 # a column that is neither grouped nor aggregated
 statement error
 SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY k HAVING i>0;
 ----
+db error: ERROR: column must appear in GROUP BY clause or aggregate function
 
 # QuestDB also rejects this
 # entry in GROUP BY should refer to base column

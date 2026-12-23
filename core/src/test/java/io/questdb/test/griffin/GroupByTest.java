@@ -1128,6 +1128,88 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDistinctOrderByAggregateOverOmittedKey() throws Exception {
+        // the groups of a = 1 and a = 2 make one row, which no single count() orders
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE g AS (SELECT (x / 3 + 1)::INT a, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(3)) TIMESTAMP(ts)");
+            assertQuery("SELECT a, count() c FROM g ORDER BY a")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tc
+                            1\t2
+                            2\t1
+                            """);
+            assertQuery("SELECT DISTINCT a + count() c FROM g ORDER BY c")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            c
+                            3
+                            """);
+            assertQuery("SELECT DISTINCT a, a + count() c FROM g ORDER BY count()")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tc
+                            2\t3
+                            1\t3
+                            """);
+            assertQuery("SELECT DISTINCT a, a = (SELECT min(a) FROM g) AND count() > 1 c FROM g ORDER BY count()")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tc
+                            2\tfalse
+                            1\ttrue
+                            """);
+            for (String query : new String[]{
+                    "SELECT DISTINCT a + count() c FROM g ORDER BY ",
+                    "SELECT DISTINCT a + count() c FROM g GROUP BY a ORDER BY ",
+                    "SELECT DISTINCT a + count() c, ts FROM g SAMPLE BY 1d ORDER BY ",
+                    "SELECT DISTINCT count() c, ts FROM g SAMPLE BY 1d ROLLUP(a) ORDER BY "
+            }) {
+                assertQuery(query + "max(a)")
+                        .noLeakCheck()
+                        .fails(query.length(), "ORDER BY expressions must appear in select list. Invalid column: max");
+            }
+        });
+    }
+
+    @Test
+    public void testDistinctOrderByExpressionOverAliasNextToAggregates() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE d (a INT, b INT)");
+            execute("INSERT INTO d VALUES (1, 10), (2, 20), (2, 20)");
+            final String expected = """
+                    k\tc
+                    2\t22
+                    1\t11
+                    """;
+            for (String order : new String[]{"10 - k", "10 - K", "10 - \"k\"", "10 - a", "-abs(k), c", "k = (SELECT 1)"}) {
+                assertQuery("SELECT DISTINCT a k, b + count() c FROM d ORDER BY " + order)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
+            // as without DISTINCT, an expression resolves no alias of a computed value, and none next to GROUP BY
+            for (String[] query : new String[][]{
+                    {"SELECT DISTINCT a + 1 k, b + count() c FROM d ORDER BY 10 - ", "k"},
+                    {"SELECT DISTINCT a k, b + count() c FROM d ORDER BY -", "c"},
+                    {"SELECT DISTINCT a k, count() c FROM d GROUP BY a ORDER BY 10 - ", "k"}
+            }) {
+                assertQuery(query[0] + query[1])
+                        .noLeakCheck()
+                        .fails(query[0].length(), "Invalid column: " + query[1]);
+            }
+            // a column of the table hides the alias that spells its name
+            assertQuery("SELECT DISTINCT a b, b + count() c FROM d ORDER BY 100 - b")
+                    .noLeakCheck()
+                    .fails(57, "ORDER BY expressions must appear in select list. Invalid column: b");
+        });
+    }
+
+    @Test
     public void testDistinctOrderByExpressionOverSelectAlias() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (v LONG)");
@@ -1161,150 +1243,6 @@ public class GroupByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns("in\nx\ny\n");
-        });
-    }
-
-    @Test
-    public void testGroupByEqualityReadByCase() throws Exception {
-        // CASE WHEN x = 5 repeats the key x = 5, as in PostgreSQL. One row has x = 5, five do not, one of them NULL.
-        assertMemoryLeak(() -> {
-            createHavingTable();
-            final String zeroAndOne = """
-                    q\tc
-                    0\t5
-                    1\t1
-                    """;
-            assertQuery("SELECT CASE WHEN x = 5 THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns(zeroAndOne);
-            assertQuery("SELECT CASE WHEN 5 = x THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns(zeroAndOne);
-            assertQuery("SELECT CASE WHEN x = 5 THEN 1 ELSE 0 END q, count() c FROM t GROUP BY 5 = x ORDER BY q")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns(zeroAndOne);
-            // CASE x WHEN 5 abbreviates CASE WHEN x = 5
-            assertQuery("SELECT CASE x WHEN 5 THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns(zeroAndOne);
-            assertQuery("SELECT CASE x % 3 WHEN 2 THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x % 3 = 2 ORDER BY q")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            q\tc
-                            0\t4
-                            1\t2
-                            """);
-            final String nullAndOne = """
-                    q\tc
-                    null\t5
-                    1\t1
-                    """;
-            assertQuery("SELECT CASE WHEN x = 5 THEN 1 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns(nullAndOne);
-            assertQuery("SELECT CASE x WHEN 5 THEN 1 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns(nullAndOne);
-            assertQuery("SELECT CASE WHEN x = NULL THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x = NULL ORDER BY q")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns(zeroAndOne);
-            assertQuery("SELECT CASE WHEN x = 5 THEN 5 WHEN x = 7 THEN 7 ELSE 0 END q, count() c FROM t GROUP BY x = 5, x = 7 ORDER BY q")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            q\tc
-                            0\t4
-                            5\t1
-                            7\t1
-                            """);
-            // the ORDER BY and DISTINCT of the block read the same CASE, and a branch reads an aggregate
-            assertQuery("SELECT count() c FROM t GROUP BY x = 5 ORDER BY CASE WHEN x = 5 THEN 0 ELSE 1 END")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            c
-                            1
-                            5
-                            """);
-            assertQuery("SELECT DISTINCT CASE WHEN x = 5 THEN 1 ELSE 0 END q FROM t GROUP BY x = 5, sym ORDER BY CASE WHEN x = 5 THEN 1 ELSE 0 END DESC")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            q
-                            1
-                            0
-                            """);
-            assertQuery("SELECT 1 + CASE WHEN x = 5 THEN sum(CASE WHEN x = 5 THEN 10 ELSE 0 END) ELSE count() END q FROM t GROUP BY x = 5 ORDER BY q")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            q
-                            6
-                            11
-                            """);
-            // a CASE that is a key itself, and one over a key column, read the key
-            assertQuery("SELECT CASE WHEN x = 5 THEN 1 ELSE 0 END q, x = 5 k FROM t GROUP BY CASE WHEN x = 5 THEN 1 ELSE 0 END, x = 5 ORDER BY q")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            q\tk
-                            0\tfalse
-                            1\ttrue
-                            """);
-            assertQuery("SELECT x, CASE WHEN x = 5 THEN 1 ELSE 0 END q FROM t WHERE x > 3 GROUP BY x ORDER BY x")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            x\tq
-                            5\t1
-                            7\t0
-                            """);
-            // a CASE over a grouped value looks the value up, whatever conditions the block also groups by
-            final String grouped = "SELECT x, CASE x WHEN 1 THEN 'one' WHEN 5 THEN 'five' ELSE 'other' END q FROM t GROUP BY x";
-            assertQuery(grouped + ", x = 5")
-                    .noLeakCheck()
-                    .assertsPlanContaining("functions: [x,case(['one','five','other',x])]");
-            assertSqlCursors(grouped + " ORDER BY x", grouped + ", x = 5 ORDER BY x");
-            final String computed = "SELECT x, CASE x % 3 WHEN 2 THEN 1 ELSE 0 END q FROM t GROUP BY x";
-            assertQuery(computed + ", x % 3 = 2")
-                    .noLeakCheck()
-                    .assertsPlanContaining("functions: [x,case([1,0,x%3])]");
-            assertSqlCursors(computed + " ORDER BY x", computed + ", x % 3 = 2 ORDER BY x");
-            assertQuery("SELECT CASE x WHEN 5 THEN 1 WHEN 5 THEN 2 END q FROM t GROUP BY x, x = 5")
-                    .noLeakCheck()
-                    .fails(33, "duplicate branch");
-            execute("CREATE TABLE chars (c CHAR)");
-            execute("INSERT INTO chars VALUES (NULL), ('a')");
-            final String groupedChar = "SELECT c, CASE c WHEN '' THEN 'empty' ELSE 'other' END q FROM chars GROUP BY c";
-            assertSqlCursors(groupedChar + " ORDER BY c", groupedChar + ", c = '' ORDER BY c");
-            // and so does a CASE over a column of the outer row
-            execute("CREATE TABLE o (id INT)");
-            execute("INSERT INTO o VALUES (1), (2)");
-            assertQuery("SELECT o.id, d.q, d.c FROM o JOIN LATERAL (SELECT CASE id WHEN 1 THEN 'one' ELSE 'other' END q, count() c FROM t GROUP BY id = 1) d ORDER BY o.id")
-                    .noLeakCheck()
-                    .returns("""
-                            id\tq\tc
-                            1\tone\t6
-                            2\tother\t6
-                            """);
-            // a condition that no key spells reads its column, which the block does not group
-            assertQuery("SELECT CASE WHEN x = 5 THEN 1 WHEN x = 6 THEN 2 END q FROM t GROUP BY x = 5")
-                    .noLeakCheck()
-                    .fails(17, "column must appear in GROUP BY clause or aggregate function");
-            assertQuery("SELECT CASE WHEN x = 6 THEN 1 ELSE 0 END q FROM t GROUP BY 5 = x")
-                    .noLeakCheck()
-                    .fails(17, "column must appear in GROUP BY clause or aggregate function");
-            assertQuery("SELECT CASE WHEN x = 6 THEN 1 ELSE 0 END q FROM t GROUP BY x = 5")
-                    .noLeakCheck()
-                    .fails(17, "column must appear in GROUP BY clause or aggregate function");
         });
     }
 
@@ -2226,6 +2164,168 @@ public class GroupByTest extends AbstractCairoTest {
                         1\t1\t3
                         1\t3\t2
                         """);
+    }
+
+    @Test
+    public void testGroupByEqualityReadByCase() throws Exception {
+        // CASE WHEN x = 5 repeats the key x = 5, as in PostgreSQL. One row has x = 5, five do not, one of them NULL.
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            final String zeroAndOne = """
+                    q\tc
+                    0\t5
+                    1\t1
+                    """;
+            assertQuery("SELECT CASE WHEN x = 5 THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroAndOne);
+            assertQuery("SELECT CASE WHEN 5 = x THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroAndOne);
+            assertQuery("SELECT CASE WHEN x = 5 THEN 1 ELSE 0 END q, count() c FROM t GROUP BY 5 = x ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroAndOne);
+            // CASE x WHEN 5 abbreviates CASE WHEN x = 5
+            assertQuery("SELECT CASE x WHEN 5 THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroAndOne);
+            assertQuery("SELECT CASE x % 3 WHEN 2 THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x % 3 = 2 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            q\tc
+                            0\t4
+                            1\t2
+                            """);
+            final String nullAndOne = """
+                    q\tc
+                    null\t5
+                    1\t1
+                    """;
+            assertQuery("SELECT CASE WHEN x = 5 THEN 1 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(nullAndOne);
+            assertQuery("SELECT CASE x WHEN 5 THEN 1 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(nullAndOne);
+            assertQuery("SELECT CASE WHEN x = NULL THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x = NULL ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroAndOne);
+            assertQuery("SELECT CASE WHEN x = 5 THEN 5 WHEN x = 7 THEN 7 ELSE 0 END q, count() c FROM t GROUP BY x = 5, x = 7 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            q\tc
+                            0\t4
+                            5\t1
+                            7\t1
+                            """);
+            // the ORDER BY and DISTINCT of the block read the same CASE, and a branch reads an aggregate
+            assertQuery("SELECT count() c FROM t GROUP BY x = 5 ORDER BY CASE WHEN x = 5 THEN 0 ELSE 1 END")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            c
+                            1
+                            5
+                            """);
+            assertQuery("SELECT DISTINCT CASE WHEN x = 5 THEN 1 ELSE 0 END q FROM t GROUP BY x = 5, sym ORDER BY CASE WHEN x = 5 THEN 1 ELSE 0 END DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            q
+                            1
+                            0
+                            """);
+            assertQuery("SELECT 1 + CASE WHEN x = 5 THEN sum(CASE WHEN x = 5 THEN 10 ELSE 0 END) ELSE count() END q FROM t GROUP BY x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            q
+                            6
+                            11
+                            """);
+            // a CASE that is a key itself, and one over a key column, read the key
+            assertQuery("SELECT CASE WHEN x = 5 THEN 1 ELSE 0 END q, x = 5 k FROM t GROUP BY CASE WHEN x = 5 THEN 1 ELSE 0 END, x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            q\tk
+                            0\tfalse
+                            1\ttrue
+                            """);
+            assertQuery("SELECT x, CASE WHEN x = 5 THEN 1 ELSE 0 END q FROM t WHERE x > 3 GROUP BY x ORDER BY x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tq
+                            5\t1
+                            7\t0
+                            """);
+            // a CASE over a grouped value looks the value up, whatever conditions the block also groups by
+            final String grouped = "SELECT x, CASE x WHEN 1 THEN 'one' WHEN 5 THEN 'five' ELSE 'other' END q FROM t GROUP BY x";
+            assertQuery(grouped + ", x = 5")
+                    .noLeakCheck()
+                    .assertsPlanContaining("functions: [x,case(['one','five','other',x])]");
+            assertSqlCursors(grouped + " ORDER BY x", grouped + ", x = 5 ORDER BY x");
+            final String computed = "SELECT x, CASE x % 3 WHEN 2 THEN 1 ELSE 0 END q FROM t GROUP BY x";
+            assertQuery(computed + ", x % 3 = 2")
+                    .noLeakCheck()
+                    .assertsPlanContaining("functions: [x,case([1,0,x%3])]");
+            assertSqlCursors(computed + " ORDER BY x", computed + ", x % 3 = 2 ORDER BY x");
+            assertQuery("SELECT CASE x WHEN 5 THEN 1 WHEN 5 THEN 2 END q FROM t GROUP BY x, x = 5")
+                    .noLeakCheck()
+                    .fails(33, "duplicate branch");
+            execute("CREATE TABLE chars (c CHAR)");
+            execute("INSERT INTO chars VALUES (NULL), ('a')");
+            final String groupedChar = "SELECT c, CASE c WHEN '' THEN 'empty' ELSE 'other' END q FROM chars GROUP BY c";
+            assertSqlCursors(groupedChar + " ORDER BY c", groupedChar + ", c = '' ORDER BY c");
+            // and so does a CASE over a column of the outer row
+            execute("CREATE TABLE o (id INT)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            assertQuery("SELECT o.id, d.q, d.c FROM o JOIN LATERAL (SELECT CASE id WHEN 1 THEN 'one' ELSE 'other' END q, count() c FROM t GROUP BY id = 1) d ORDER BY o.id")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tq\tc
+                            1\tone\t6
+                            2\tother\t6
+                            """);
+            // a condition that no key spells reads its column, which the block does not group
+            assertQuery("SELECT CASE WHEN x = 5 THEN 1 WHEN x = 6 THEN 2 END q FROM t GROUP BY x = 5")
+                    .noLeakCheck()
+                    .fails(17, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT CASE WHEN x = 6 THEN 1 ELSE 0 END q FROM t GROUP BY 5 = x")
+                    .noLeakCheck()
+                    .fails(17, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT CASE WHEN x = 6 THEN 1 ELSE 0 END q FROM t GROUP BY x = 5")
+                    .noLeakCheck()
+                    .fails(17, "column must appear in GROUP BY clause or aggregate function");
+            // but in HAVING its name reads the select alias, here the count, next to the condition that is a key
+            for (String conditions : new String[]{
+                    "CASE WHEN x = 7 THEN true WHEN x = 5 THEN false ELSE false END",
+                    "CASE x WHEN 5 THEN false WHEN 7 THEN true END"
+            }) {
+                assertQuery("SELECT x = 7 k, count() x FROM t GROUP BY x = 7 HAVING " + conditions)
+                        .noLeakCheck()
+                        .returns("""
+                                k\tx
+                                true\t1
+                                """);
+            }
+            assertQuery("SELECT x = 7 k, count() x FROM t GROUP BY x = 7 HAVING CASE WHEN 5 = x THEN true WHEN x = 7 THEN false END")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            false\t5
+                            """);
+        });
     }
 
     @Test

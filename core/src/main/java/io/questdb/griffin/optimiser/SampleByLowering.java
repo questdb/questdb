@@ -54,7 +54,8 @@ import io.questdb.std.ObjList;
  * {@link AggregatePlan}, which floors the timestamp into the bucket and emits its groups in no order. The SAMPLE BY
  * cursor buckets the rows itself as its input emits them in timestamp order: it groups by the timestamp in place of
  * the bucket and designates it, reads its keys as columns of a projection below it, which a join input always gets,
- * and needs no sort above it. Column pruning drops its bucket key where its query level reads no bucket, see
+ * and needs no sort above it, unless the sort is by a value that does not keep the order of the bucket, see
+ * {@link #isBucketOrder}. Column pruning drops its bucket key where its query level reads no bucket, see
  * {@link GroupingPlan#isSampleByBucketRead()}.
  */
 final class SampleByLowering implements OptimiserPass {
@@ -117,22 +118,26 @@ final class SampleByLowering implements OptimiserPass {
     }
 
     /**
-     * The grouping a sort by the SAMPLE BY bucket orders, under the projection, the fill and the HAVING filter between
-     * them.
+     * True when the order of the bucket, in which the SAMPLE BY cursor below {@code sort} emits its rows, is the order
+     * {@code sort} asks for: the projections, the fill and the HAVING filter between them pass the bucket on, or a
+     * value that keeps its order. Local time does not, which repeats an hour when the clocks go back.
      */
-    private static LogicalPlan sampledGrouping(SortPlan sort) {
+    private static boolean isBucketOrder(SortPlan sort) {
+        int columnId = sort.getColumnIds().getQuick(0);
         LogicalPlan plan = sort.getChild();
         while (plan instanceof ProjectPlan || plan instanceof FillPlan || plan instanceof FilterPlan) {
+            if (plan instanceof ProjectPlan project) {
+                columnId = LogicalPlans.requestedSourceColumnId(project, columnId);
+            }
             plan = plan.inputAt(0);
         }
-        return plan;
+        return plan instanceof SampleByPlan sample && columnId == sample.getOutput().getTimestampColumnId();
     }
 
     private LogicalPlan lower(LogicalPlan plan) {
         return switch (plan) {
             case SampleByPlan sample -> isCursor(sample) ? lowerToCursor(sample) : lowerToAggregate(sample);
-            case SortPlan sort when sort.isSampleByBucketOrder() && sampledGrouping(sort) instanceof SampleByPlan ->
-                    dropSort(sort);
+            case SortPlan sort when sort.isSampleByBucketOrder() && isBucketOrder(sort) -> dropSort(sort);
             case FilterPlan having when having.isHaving() && having.getChild() instanceof ProjectPlan groups
                     && groups.getChild() instanceof SampleByPlan sample -> {
                 // The cursor designates its timestamp in place, which no input replacement tells the nodes above.

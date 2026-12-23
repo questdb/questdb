@@ -482,6 +482,8 @@ final class BindScope implements Mutable {
         final ObjList<BoundExpression> substitutions = new ObjList<>();
         private final IntList hashes = new IntList();
         boolean isImplicitAggregation;
+        // true while the names of the HAVING clause resolve, which read an outer column ahead of a select alias
+        boolean isResolvingHaving;
         QueryModel model;
 
         @Override
@@ -497,6 +499,7 @@ final class BindScope implements Mutable {
             selectExpressions.clear();
             substitutions.clear();
             isImplicitAggregation = false;
+            isResolvingHaving = false;
             model = null;
         }
 

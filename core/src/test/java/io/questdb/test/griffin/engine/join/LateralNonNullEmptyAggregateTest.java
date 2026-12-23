@@ -482,6 +482,16 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
                             1\t5\t1
                             3\t12\t1
                             """);
+            // also when the select list gives the outer column's name, or the inner one's, to a column
+            execute("CREATE TABLE p AS (SELECT CASE WHEN x < 3 THEN 1 ELSE 5 END v FROM long_sequence(3))");
+            for (String name : new String[]{"v", "s"}) {
+                for (String having : new String[]{"x + v > 1", "o.x + v > 1", "NOT (x + v = 1)", "CASE x + v WHEN 1 THEN false ELSE true END"}) {
+                    assertQuery("SELECT l." + name + " s FROM o, LATERAL (SELECT o.x, sum(v) " + name + " FROM p GROUP BY o.x + v HAVING " + having + ") l WHERE o.k = 1")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("s\n5\n");
+                }
+            }
         });
     }
 
