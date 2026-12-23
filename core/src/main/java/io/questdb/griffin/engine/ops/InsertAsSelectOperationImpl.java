@@ -46,6 +46,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.CopyDataProgressReporter;
 import io.questdb.griffin.InsertRowImpl;
 import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.SqlCompilerImpl;
@@ -103,35 +104,6 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
         this.metadataVersion = metadataVersion;
         this.factory = cursorFactory;
         this.timestampIndex = timestampIndex;
-    }
-
-    public InsertAsSelectOperationImpl(
-            CairoEngine engine,
-            TableToken tableToken,
-            RecordCursorFactory cursorFactory,
-            RecordToRowCopier copier,
-            IntList destinationWriterIndexes,
-            long metadataVersion,
-            int timestampIndex,
-            boolean isAdaptive,
-            long batchSize,
-            long o3MaxLag
-    ) {
-        this(engine, tableToken, cursorFactory, copier, destinationWriterIndexes, metadataVersion, timestampIndex, isAdaptive, false, batchSize, o3MaxLag);
-    }
-
-    public InsertAsSelectOperationImpl(
-            CairoEngine engine,
-            TableToken tableToken,
-            RecordCursorFactory cursorFactory,
-            RecordToRowCopier copier,
-            IntList destinationWriterIndexes,
-            long metadataVersion,
-            int timestampIndex,
-            long batchSize,
-            long o3MaxLag
-    ) {
-        this(engine, tableToken, cursorFactory, copier, destinationWriterIndexes, metadataVersion, timestampIndex, true, batchSize, o3MaxLag);
     }
 
     public static boolean canCopyPageFrames(SqlExecutionContext context, RecordCursorFactory factory) {
@@ -402,6 +374,8 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                     isSoleWriterOwner && isAdaptive && isRowRepeatable && batchSize > 0,
                                     batchSize > 0 ? batchSize : Long.MAX_VALUE,
                                     o3MaxLag,
+                                    CopyDataProgressReporter.NOOP,
+                                    -1,
                                     markIntermediateCommit
                             );
                         }

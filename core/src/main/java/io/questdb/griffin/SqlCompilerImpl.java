@@ -355,34 +355,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         ExpiryPolicyBinder.addRowOnlyFunctionForTesting(name);
     }
 
-    public static long copyOrderedBatched(
-            SqlExecutionContext context,
-            TableWriterAPI writer,
-            RecordMetadata metadata,
-            RecordCursor cursor,
-            RecordToRowCopier copier,
-            int cursorTimestampIndex,
-            long batchSize,
-            long o3MaxLag
-    ) {
-        return copyOrderedBatched(context, writer, metadata, cursor, copier, cursorTimestampIndex, false, batchSize, o3MaxLag, CopyDataProgressReporter.NOOP, -1, null);
-    }
-
-    public static long copyOrderedBatched(
-            SqlExecutionContext context,
-            TableWriterAPI writer,
-            RecordMetadata metadata,
-            RecordCursor cursor,
-            RecordToRowCopier copier,
-            int cursorTimestampIndex,
-            boolean isAdaptiveBatching,
-            long batchSize,
-            long o3MaxLag,
-            @Nullable Runnable onIntermediateCommit
-    ) {
-        return copyOrderedBatched(context, writer, metadata, cursor, copier, cursorTimestampIndex, isAdaptiveBatching, batchSize, o3MaxLag, CopyDataProgressReporter.NOOP, -1, onIntermediateCommit);
-    }
-
     /**
      * An adaptive batch of a Delta table also ends when the next row would exceed the table's transaction byte limit.
      * The copy then reads that row a second time, see {@link #isRowRepeatable}.

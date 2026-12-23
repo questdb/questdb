@@ -5883,7 +5883,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 destinationWriterIndexes.add(writerMetadata.getColumnMetadata(index).getOriginalWriterIndex());
             }
             return new InsertAsSelectOperationImpl(engine, tableToken, factory, copier, destinationWriterIndexes,
-                    metadataVersion, timestampIndexFound, !model.isBatchExplicit(), model.getBatchSize(), model.getO3MaxLag());
+                    metadataVersion, timestampIndexFound, !model.isBatchExplicit(), false, model.getBatchSize(), model.getO3MaxLag());
         } catch (Throwable e) {
             Misc.free(factory);
             throw e;
