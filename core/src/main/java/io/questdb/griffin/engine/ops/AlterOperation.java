@@ -383,6 +383,18 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         return extraInfo.size() > 2 ? (int) extraInfo.get(2) : 0;
     }
 
+    /** The index type of an ADD INDEX. */
+    public byte getIndexType() {
+        assert command == ADD_INDEX;
+        return extraInfo.size() > 1 ? (byte) extraInfo.get(1) : IndexType.BITMAP;
+    }
+
+    /** The index value block size of an ADD INDEX. */
+    public int getIndexValueBlockSize() {
+        assert command == ADD_INDEX;
+        return (int) extraInfo.get(0);
+    }
+
     /**
      * The state of the materialized view that this ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT gives a non-zero limit,
      * in which the view's WAL writer records the ALTER as it sequences it, see
