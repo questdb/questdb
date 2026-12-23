@@ -790,8 +790,10 @@ public class FuzzRunner {
         final long calls;
         final boolean isFired;
         try {
-            try (ApplyWal2TableJob walApplyJob = new ApplyWal2TableJob(engine, 0)) {
-                final CheckWalTransactionsJob checkWalTransactionsJob = new CheckWalTransactionsJob(engine);
+            try (
+                    ApplyWal2TableJob walApplyJob = new ApplyWal2TableJob(engine, 0);
+                    CheckWalTransactionsJob checkWalTransactionsJob = new CheckWalTransactionsJob(engine)
+            ) {
                 //noinspection StatementWithEmptyBody
                 while (walApplyJob.run() || checkWalTransactionsJob.run()) {
                 }
@@ -2904,6 +2906,7 @@ public class FuzzRunner {
         // so that the seeded draws after the drain replay from the printed seeds
         final Rnd drainRnd = new Rnd(applyRnd.getSeed0(), applyRnd.getSeed1());
         try (ApplyWal2TableJob walApplyJob = new ApplyWal2TableJob(engine, 0);
+             CheckWalTransactionsJob checkWalTransactionsJob = new CheckWalTransactionsJob(engine);
              O3PartitionPurgeJob purgeJob = new O3PartitionPurgeJob(engine, 1);
              ColumnPurgeJob columnPurgeJob = openColumnPurgeJob();
              PartitionCompactionScanJob compactionJob = new PartitionCompactionScanJob(engine);
@@ -2912,14 +2915,14 @@ public class FuzzRunner {
         ) {
             snapshotReader(rdr1);
             snapshotReader(rdr2);
-            CheckWalTransactionsJob checkWalTransactionsJob = new CheckWalTransactionsJob(engine);
             final ObjHashSet<TableToken> tableTokenBucket = new ObjHashSet<>();
             long committedAtRelease = -1;
+            final WalDrainState drainState = new WalDrainState();
             while (true) {
                 if (parquetConversionRequestProb > 0 && drainRnd.nextDouble() < parquetConversionRequestProb) {
                     requestParquetConversionDuringApply(drainRnd, tableName, walApplyJob, compactionJob, rdr1, rdr2);
                 }
-                if (!walApplyJob.run() && !checkWalTransactionsJob.run()) {
+                if (!walApplyJob.run() && !runCheckWalTransactionsOnDrain(checkWalTransactionsJob, drainState, tableTokenBucket)) {
                     break;
                 }
                 assertPooledWriterColumnVersionsOnDisk(tableName);
@@ -3426,18 +3429,28 @@ public class FuzzRunner {
             ObjHashSet<TableToken> tableTokenBucket = new ObjHashSet<>();
             int i = 0;
             long committedAtRelease = -1;
-            CheckWalTransactionsJob checkJob = new CheckWalTransactionsJob(engine);
-            try (ApplyWal2TableJob job = new ApplyWal2TableJob(engine, 0)) {
+            final WalDrainState drainState = new WalDrainState();
+            try (
+                    ApplyWal2TableJob job = new ApplyWal2TableJob(engine, 0);
+                    CheckWalTransactionsJob checkJob = new CheckWalTransactionsJob(engine)
+            ) {
                 while (done.get() == 0 && errors.isEmpty()) {
                     Unsafe.loadFence();
-                    while (job.run() || checkJob.run()) {
+                    while (true) {
+                        if (!job.run()) {
+                            final long unpublishedCount = engine.getUnpublishedWalTxnCount();
+                            if (!checkJob.run()) {
+                                break;
+                            }
+                            drainState.lastScannedUnpublishedCount = unpublishedCount;
+                        }
                         committedAtRelease = forceReleaseTableWriter(applyRnd, tableTokenBucket, committedAtRelease);
                     }
                     Os.sleep(1);
                     checkNoSuspendedTables(tableTokenBucket);
                     i++;
                 }
-                while (job.run() || checkJob.run()) {
+                while (job.run() || runCheckWalTransactionsOnDrain(checkJob, drainState, tableTokenBucket)) {
                     committedAtRelease = forceReleaseTableWriter(applyRnd, tableTokenBucket, committedAtRelease);
                 }
                 i++;
@@ -3450,6 +3463,41 @@ public class FuzzRunner {
             Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
             runningApplyThreads.decrementAndGet();
         }
+    }
+
+    private boolean runCheckWalTransactionsOnDrain(
+            CheckWalTransactionsJob checkJob,
+            WalDrainState state,
+            ObjHashSet<TableToken> tableTokenBucket
+    ) {
+        final long preCheckCount = engine.getUnpublishedWalTxnCount();
+        if (checkJob.run()) {
+            state.lastScannedUnpublishedCount = preCheckCount;
+            return true;
+        }
+        final long postCheckCount = engine.getUnpublishedWalTxnCount();
+        if (postCheckCount != preCheckCount) {
+            // checkJob.run() overflowed the notification queue (queuing tasks before returning
+            // false) or a concurrent republish arrived; return true so the caller drains queued
+            // tasks before deciding whether the drain needs an unthrottled rescan.
+            return true;
+        }
+        if (postCheckCount == state.lastScannedUnpublishedCount) {
+            return false;
+        }
+        // CheckWalTransactionsJob paces rescans to sequencerCheckMinInterval and defers a
+        // republish requested after an earlier scan. Run a fresh check job only while WAL apply
+        // makes forward progress, so Delta Run pressure or an unsolicited lock cannot livelock.
+        final long progress = walApplyProgress(tableTokenBucket);
+        if (state.lastFallbackProgress != -1 && progress <= state.lastFallbackProgress) {
+            return false;
+        }
+        state.lastFallbackProgress = progress;
+        try (CheckWalTransactionsJob drainCheckJob = new CheckWalTransactionsJob(engine)) {
+            drainCheckJob.run();
+        }
+        state.lastScannedUnpublishedCount = postCheckCount;
+        return true;
     }
 
     /**
@@ -3688,6 +3736,21 @@ public class FuzzRunner {
         }
 
         return intervals;
+    }
+
+    private long walApplyProgress(ObjHashSet<TableToken> tableTokenBucket) {
+        engine.getTableTokens(tableTokenBucket, true);
+        long progress = 0;
+        for (int i = 0, n = tableTokenBucket.size(); i < n; i++) {
+            final TableToken token = tableTokenBucket.get(i);
+            if (token.isWal()) {
+                final long writerTxn = engine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn();
+                if (writerTxn > 0) {
+                    progress += writerTxn;
+                }
+            }
+        }
+        return progress;
     }
 
     void assertCounts(String tableNameWal, String timestampColumnName) throws SqlException {
@@ -4062,6 +4125,11 @@ public class FuzzRunner {
     }
 
     private record ReaderSnapshot(String dirName, long txn, LongList rowIds, String rows) {
+    }
+
+    private static final class WalDrainState {
+        long lastFallbackProgress = -1;
+        long lastScannedUnpublishedCount = 0;
     }
 
     /**
