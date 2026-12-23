@@ -304,8 +304,7 @@ public class TableUpdateDetails implements Closeable {
             }
             authorizeCommit();
             return writerAPI.tryCommitWithRoleFence(engine, false);
-        } catch (EntryUnavailableException | TableReferenceOutOfDateException retryable) {
-            // Another operation holds the table or has just renamed it.
+        } catch (EntryUnavailableException retryable) {
             return false;
         } catch (CairoException ex) {
             if (ex.isReadOnlyAccessRefusal()) {
@@ -319,6 +318,10 @@ public class TableUpdateDetails implements Closeable {
                 LOG.info().$("dropping uncommitted ILP/TCP rows, the table was dropped [table=").$(tableToken).$(", uncommittedRows=").$(droppedRows).I$();
             }
         } catch (Throwable ex) {
+            if (tableToken.isDelta() && ex instanceof TableReferenceOutOfDateException) {
+                // Renamed after the lookup above: the next attempt finds the new name.
+                return false;
+            }
             LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex=").$(ex).I$();
         }
         releaseWriter(false);
