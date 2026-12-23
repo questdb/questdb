@@ -687,12 +687,12 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
 
             assertQuery("SELECT ts, up_sym, txt_sym, first_sym, total FROM mv_computed ORDER BY ts, up_sym")
                     .timestamp("ts").expectSize().noLeakCheck().returns("""
-                    ts\tup_sym\ttxt_sym\tfirst_sym\ttotal
-                    2024-01-01T00:00:00.000000Z\tAA\ts1\taa\t1
-                    2024-01-01T00:00:00.000000Z\tBB\ts2\tbb\t2
-                    2024-01-01T02:00:00.000000Z\tAA\ts1\taa\t13
-                    2024-01-01T02:00:00.000000Z\tBB\ts2\tbb\t24
-                    """);
+                            ts\tup_sym\ttxt_sym\tfirst_sym\ttotal
+                            2024-01-01T00:00:00.000000Z\tAA\ts1\taa\t1
+                            2024-01-01T00:00:00.000000Z\tBB\ts2\tbb\t2
+                            2024-01-01T02:00:00.000000Z\tAA\ts1\taa\t13
+                            2024-01-01T02:00:00.000000Z\tBB\ts2\tbb\t24
+                            """);
             // Computed view has no static SYMBOL->SYMBOL columns so cache stays empty.
             Assert.assertEquals(0, getCache("mv_computed").getHitCount());
             Assert.assertEquals(0, getCache("mv_computed").getMissCount());
@@ -1655,16 +1655,16 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
             Assert.assertEquals(2, mixedCache.getCachedSymbolCount(1));
             assertQuery("SELECT ts, sym, sym_as_str, null_col, total FROM mv_mixed ORDER BY sym")
                     .expectSize().noLeakCheck().returns("""
-                    ts\tsym\tsym_as_str\tnull_col\ttotal
-                    2024-01-01T00:00:00.000000Z\tB2_X\tB2_X\tnull\t15
-                    2024-01-01T00:00:00.000000Z\tB2_Y\tB2_Y\tnull\t20
-                    """);
+                            ts\tsym\tsym_as_str\tnull_col\ttotal
+                            2024-01-01T00:00:00.000000Z\tB2_X\tB2_X\tnull\t15
+                            2024-01-01T00:00:00.000000Z\tB2_Y\tB2_Y\tnull\t20
+                            """);
             assertQuery("SELECT ts, sym, null_col, total FROM mv_id_null ORDER BY sym")
                     .expectSize().noLeakCheck().returns("""
-                    ts\tsym\tnull_col\ttotal
-                    2024-01-01T00:00:00.000000Z\tB1_A\tnull\t6
-                    2024-01-01T00:00:00.000000Z\tB1_B\tnull\t2
-                    """);
+                            ts\tsym\tnull_col\ttotal
+                            2024-01-01T00:00:00.000000Z\tB1_A\tnull\t6
+                            2024-01-01T00:00:00.000000Z\tB1_B\tnull\t2
+                            """);
 
             // 3) Direct cursor fallback tests: cursor throwing UnsupportedOperationException, returning null SymbolTable,
             // and returning a SymbolTable with supportsKeyValueAccess() == false.
@@ -2098,10 +2098,10 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
             Assert.assertEquals(0, cache.getMissCount());
             assertQuery("SELECT ts, sym, total FROM mv WHERE ts = '2024-01-01T00:00:00.000000Z' ORDER BY sym")
                     .noLeakCheck().returns("""
-                    ts\tsym\ttotal
-                    2024-01-01T00:00:00.000000Z\tA\t20
-                    2024-01-01T00:00:00.000000Z\tB\t24
-                    """);
+                            ts\tsym\ttotal
+                            2024-01-01T00:00:00.000000Z\tA\t20
+                            2024-01-01T00:00:00.000000Z\tB\t24
+                            """);
         });
     }
 
