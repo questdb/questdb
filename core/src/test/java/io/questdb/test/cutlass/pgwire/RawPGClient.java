@@ -45,8 +45,12 @@ final class RawPGClient implements AutoCloseable {
 
     static final short FORMAT_BINARY = 1;
     static final short FORMAT_TEXT = 0;
+    static final int PG_OID_CHAR = 1042;
+    static final int PG_OID_FLOAT8 = 701;
+    static final int PG_OID_FLOAT8_ARRAY = 1022;
     static final int PG_OID_INT4 = 23;
     static final int PG_OID_INT8_ARRAY = 1016;
+    static final int PG_OID_NUMERIC = 1700;
     static final int PG_OID_VARCHAR = 1043;
     static final int PG_OID_VARCHAR_ARRAY = 1015;
     private static final int DEFAULT_MAX_MESSAGE_LEN = 4 * 1024 * 1024;
@@ -82,6 +86,15 @@ final class RawPGClient implements AutoCloseable {
     @Override
     public void close() throws IOException {
         socket.close();
+    }
+
+    void assertDisconnected() {
+        try {
+            int b = in.read();
+            Assert.assertEquals("expected server to close connection, but read byte " + b, -1, b);
+        } catch (IOException ignored) {
+            // Connection reset / broken pipe also confirms server closed the connection.
+        }
     }
 
     void assertHealthy() throws IOException {
@@ -319,6 +332,38 @@ final class RawPGClient implements AutoCloseable {
         }
     }
 
+    void sendBinaryParams(String portal, String statement, byte[]... params) throws IOException {
+        byte[] portalBytes = cString(portal);
+        byte[] stmtBytes = cString(statement);
+        int payloadLen = 0;
+        for (byte[] param : params) {
+            payloadLen += Integer.BYTES + (param != null ? param.length : 0);
+        }
+        ByteBuffer body = ByteBuffer.allocate(
+                portalBytes.length
+                        + stmtBytes.length
+                        + Short.BYTES * 2 // 1 parameter format code (binary)
+                        + Short.BYTES // parameter count
+                        + payloadLen
+                        + Short.BYTES // 0 result format codes (text)
+        );
+        body.put(portalBytes);
+        body.put(stmtBytes);
+        body.putShort((short) 1);
+        body.putShort(FORMAT_BINARY);
+        body.putShort((short) params.length);
+        for (byte[] param : params) {
+            if (param == null) {
+                body.putInt(-1);
+            } else {
+                body.putInt(param.length);
+                body.put(param);
+            }
+        }
+        body.putShort((short) 0);
+        send('B', body);
+    }
+
     void sendBindIntParams(
             String portal,
             String statement,
@@ -435,6 +480,15 @@ final class RawPGClient implements AutoCloseable {
             body.put(trailingBytes);
         }
         send('B', body);
+    }
+
+    void sendRawFrame(char type, int declaredLen, byte... body) throws IOException {
+        ByteBuffer msg = ByteBuffer.allocate(1 + Integer.BYTES + body.length);
+        msg.put((byte) type);
+        msg.putInt(declaredLen);
+        msg.put(body);
+        out.write(msg.array(), 0, msg.position());
+        out.flush();
     }
 
     void sendSimpleQuery(String sql) throws IOException {

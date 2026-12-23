@@ -275,9 +275,11 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     }
 
     public static long getUtf8StrSize(long x, long limit, CharSequence errorMessage, @Nullable PGPipelineEntry pe) throws PGMessageProcessingException {
-        long len = Unsafe.getByte(x) == 0 ? x : getStringLengthTedious(x, limit);
-        if (len > -1) {
-            return len;
+        if (x < limit) {
+            long len = Unsafe.getByte(x) == 0 ? x : getStringLengthTedious(x + 1, limit);
+            if (len > -1) {
+                return len;
+            }
         }
         // we did not find 0 within message limit
         if (pe != null) {
@@ -469,6 +471,11 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             try {
                 parseMessage(recvBuffer + recvBufferReadOffset, (int) (recvBufferWriteOffset - recvBufferReadOffset));
             } catch (PGMessageProcessingException e) {
+                if (readOffsetBeforeParse == recvBufferReadOffset) {
+                    // Framing failed before consuming the message; the stream is desynchronized and cannot continue.
+                    shutdownSocketGracefully();
+                    throw e;
+                }
                 // Special handling for access control errors: to distinguish them from other parsing errors for better diagnostics
                 if (!Chars.startsWith(e.getFlyweightMessage(), "Access")) {
                     LOG.error().$safe(e.getFlyweightMessage()).I$();
@@ -598,6 +605,16 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             return directUtf8NamedStatement.of(lo, hi);
         }
         return null;
+    }
+
+    private long getUtf8StrSize(long x, long limit, CharSequence errorMessage) throws PGMessageProcessingException {
+        if (x < limit) {
+            long len = Unsafe.getByte(x) == 0 ? x : getStringLengthTedious(x + 1, limit);
+            if (len > -1) {
+                return len;
+            }
+        }
+        throw msgKaput().put(errorMessage);
     }
 
     private void handleAuthentication()
@@ -737,11 +754,11 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         }
 
         // portal name
-        long hi = getUtf8StrSize(lo, msgLimit, "bad portal name length (bind)", pipelineCurrentEntry);
+        long hi = getUtf8StrSize(lo, msgLimit, "bad portal name length (bind)");
         Utf8Sequence namedPortal = getUtf8NamedPortal(lo, hi);
         // named statement
         lo = hi + 1;
-        hi = getUtf8StrSize(lo, msgLimit, "bad prepared statement name length [msgType='B']", pipelineCurrentEntry);
+        hi = getUtf8StrSize(lo, msgLimit, "bad prepared statement name length [msgType='B']");
 
         lookupPipelineEntryForNamedStatement(lo, hi);
 
@@ -896,6 +913,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     }
 
     private void msgClose(long lo, long msgLimit) throws PGMessageProcessingException {
+        if (lo >= msgLimit) {
+            throw msgKaput().put("malformed close message");
+        }
         // 'close' message can either:
         // - close the named entity, portal or statement
         final byte type = Unsafe.getByte(lo);
@@ -908,13 +928,13 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 // reference of the pipeline entry as the statement, so we only need to remove this
                 // reference from maps.
                 lo = lo + 1;
-                final long hi = getUtf8StrSize(lo, msgLimit, "bad prepared statement name length", pipelineCurrentEntry);
+                final long hi = getUtf8StrSize(lo, msgLimit, "bad prepared statement name length");
                 lookedUpPipelineEntry = removeNamedStatementFromCache(getUtf8NamedStatement(lo, hi));
                 isStatementClose = true;
                 break;
             case 'P':
                 lo = lo + 1;
-                final long high = getUtf8StrSize(lo, msgLimit, "bad prepared portal name length (close)", pipelineCurrentEntry);
+                final long high = getUtf8StrSize(lo, msgLimit, "bad prepared portal name length (close)");
                 lookedUpPipelineEntry = removeNamedPortalFromCache(getUtf8NamedPortal(lo, high));
                 break;
             default:
@@ -946,11 +966,20 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             return;
         }
 
+        if (lo >= msgLimit) {
+            throw msgKaput().put("malformed describe message");
+        }
+
         // 'S' = statement name
         // 'P' = portal name
         // followed by the name, which can be NULL, typically with 'P'
-        boolean isPortal = Unsafe.getByte(lo) == 'P';
-        final long hi = getUtf8StrSize(lo + 1, msgLimit, "bad prepared statement name length (describe)", pipelineCurrentEntry);
+        final byte type = Unsafe.getByte(lo);
+        final boolean isPortal = switch (type) {
+            case 'P' -> true;
+            case 'S' -> false;
+            default -> throw msgKaput().put("invalid type for describe message [type=").put(type).put(']');
+        };
+        final long hi = getUtf8StrSize(lo + 1, msgLimit, "bad prepared statement name length (describe)");
         if (isPortal) {
             lookupPipelineEntryForNamedPortal(getUtf8NamedPortal(lo + 1, hi));
         } else {
@@ -973,7 +1002,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             return;
         }
 
-        final long hi = getUtf8StrSize(lo, msgLimit, "bad portal name length (execute)", pipelineCurrentEntry);
+        final long hi = getUtf8StrSize(lo, msgLimit, "bad portal name length (execute)");
         lookupPipelineEntryForNamedPortal(getUtf8NamedPortal(lo, hi));
 
         if (pipelineCurrentEntry == null) {
@@ -1078,7 +1107,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
         // 'Parse'
         // "statement name" length
-        long hi = getUtf8StrSize(lo, msgLimit, "bad prepared statement name length (parse)", pipelineCurrentEntry);
+        long hi = getUtf8StrSize(lo, msgLimit, "bad prepared statement name length (parse)");
 
         // when statement name is present in "parse" message
         // it should be interpreted as "store" command, e.g. we store the
@@ -1087,7 +1116,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
         // read query text from the message
         lo = hi + 1;
-        hi = getUtf8StrSize(lo, msgLimit, "bad query text length", pipelineCurrentEntry);
+        hi = getUtf8StrSize(lo, msgLimit, "bad query text length");
         final CharacterStoreEntry e = sqlTextCharacterStore.newEntry();
         if (!Utf8s.utf8ToUtf16(lo, hi, e)) {
             throw msgKaput().put("invalid UTF8 bytes in parse query");
@@ -1184,18 +1213,21 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             return;
         }
 
-        CharacterStoreEntry e = sqlTextCharacterStore.newEntry();
-        if (!Utf8s.utf8ToUtf16(lo, limit - 1, e)) {
-            throw msgKaput().put("invalid UTF8 bytes in parse query");
-        }
-        sqlExecutionContext.initNow();
-        CharSequence activeSqlText = sqlTextCharacterStore.toImmutable();
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            compiler.compileBatch(activeSqlText, sqlExecutionContext, batchCallback);
-            if (pipelineCurrentEntry == null) {
-                pipelineCurrentEntry = entryPool.next();
-                pipelineCurrentEntry.ofEmpty(activeSqlText);
-                pipelineCurrentEntry.setStateExec(true);
+        try {
+            final long hi = getUtf8StrSize(lo, limit, "bad query text length");
+            CharacterStoreEntry e = sqlTextCharacterStore.newEntry();
+            if (!Utf8s.utf8ToUtf16(lo, hi, e)) {
+                throw msgKaput().put("invalid UTF8 bytes in parse query");
+            }
+            sqlExecutionContext.initNow();
+            CharSequence activeSqlText = sqlTextCharacterStore.toImmutable();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiler.compileBatch(activeSqlText, sqlExecutionContext, batchCallback);
+                if (pipelineCurrentEntry == null) {
+                    pipelineCurrentEntry = entryPool.next();
+                    pipelineCurrentEntry.ofEmpty(activeSqlText);
+                    pipelineCurrentEntry.setStateExec(true);
+                }
             }
         } catch (PGMessageProcessingException ex) {
             if (transactionState == IN_TRANSACTION) {
@@ -1290,13 +1322,19 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         final byte type = Unsafe.getByte(address);
         final int msgLen = getIntUnsafe(address + 1);
         LOG.debug().$("received msg [type=").$((char) type).$(", len=").$(msgLen).I$();
-        if (msgLen < 1) {
+        if (msgLen < Integer.BYTES) {
             LOG.error().$("invalid message length [type=").$(type)
                     .$(", msgLen=").$(msgLen)
                     .$(", recvBufferReadOffset=").$(recvBufferReadOffset)
                     .$(", recvBufferWriteOffset=").$(recvBufferWriteOffset)
                     .$(", totalReceived=").$(totalReceived)
                     .I$();
+            throw PGMessageProcessingException.INSTANCE;
+        }
+
+        if (msgLen > recvBufferSize - 1) {
+            LOG.error().$("undersized receive buffer or someone is abusing protocol [recvBufferSize=").$(recvBufferSize)
+                    .$(", msgLen=").$(msgLen).$(']').$();
             throw PGMessageProcessingException.INSTANCE;
         }
 

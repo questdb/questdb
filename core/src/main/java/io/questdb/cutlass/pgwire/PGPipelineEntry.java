@@ -570,7 +570,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     public int getInt(long address, long msgLimit, CharSequence errorMessage) throws PGMessageProcessingException {
-        if (address + Integer.BYTES <= msgLimit) {
+        if (msgLimit - address >= Integer.BYTES) {
             return getIntUnsafe(address);
         }
         throw kaput().put(errorMessage);
@@ -600,7 +600,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     public short getShort(long address, long msgLimit, CharSequence errorMessage) throws PGMessageProcessingException {
-        if (address + Short.BYTES <= msgLimit) {
+        if (msgLimit - address >= Short.BYTES) {
             return getShortUnsafe(address);
         }
         throw kaput().put(errorMessage);
@@ -2991,11 +2991,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         for (int j = 0; j < dimensions; j++) {
             int dimensionSize = getInt(lo, msgLimit, "malformed array dimension size");
             if (dimensionSize < 0) {
+                arrayView.clear();
                 throw kaput().put("array dimension size cannot be negative [dimensionIndex=").put(j).put(", size=").put(dimensionSize).put(']');
             }
             try {
                 arrayView.addDimLen(dimensionSize);
             } catch (ArithmeticException e) {
+                arrayView.clear();
                 throw kaput().put("array size overflow");
             }
             lo += Integer.BYTES;
@@ -3026,6 +3028,10 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             BindVariableService bindVariableService,
             CharacterStore characterStore
     ) throws PGMessageProcessingException, SqlException {
+        if (valueSize == 0) {
+            bindVariableService.setChar(variableIndex, (char) 0);
+            return;
+        }
         CharacterStoreEntry e = characterStore.newEntry();
         if (Utf8s.utf8ToUtf16(valueAddr, valueAddr + valueSize, e)) {
             bindVariableService.setChar(variableIndex, characterStore.toImmutable().charAt(0));
@@ -3221,8 +3227,8 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         if (multiplier == 0) {
             return;
         }
-        if (weight > Decimals.MAX_PRECISION) {
-            throw kaput().put("numeric is too big for a decimal [precisionRequired=").put(weight)
+        if (weight >= Decimals.MAX_PRECISION) {
+            throw kaput().put("numeric is too big for a decimal [precisionRequired=").put(weight + 1)
                     .put(", precisionActual=").put(Decimals.MAX_PRECISION)
                     .put(", variableIndex=").put(index)
                     .put(']');
@@ -3241,7 +3247,10 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             BindVariableService bindVariableService,
             int type
     ) throws PGMessageProcessingException, SqlException {
-        assert valueSize >= 4 * Short.BYTES;
+        if (valueSize < 4 * Short.BYTES) {
+            throw kaput().put("malformed numeric header [valueSize=").put(valueSize)
+                    .put(", variableIndex=").put(variableIndex).put(']');
+        }
 
         // Based on https://github.com/postgres/postgres/blob/4246a977bad6e76c4276a0d52def8a3dced154bb/src/backend/utils/adt/numeric.c#L1142-L1165
         // Postgres binary format serialize decimals into an array of unsigned 4 digits (stored in 16-bit) integers.
@@ -3249,6 +3258,10 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         // be encoded as an array of 2 shorts: [12, 3400].
 
         short ndigits = getShortUnsafe(valueAddr);
+        if (ndigits < 0) {
+            throw kaput().put("invalid numeric ndigits [ndigits=").put(ndigits)
+                    .put(", variableIndex=").put(variableIndex).put(']');
+        }
         short weight = getShortUnsafe(valueAddr + Short.BYTES);
         short sign = getShortUnsafe(valueAddr + Short.BYTES * 2);
         // short dscale = getShortUnsafe(valueAddr + Short.BYTES * 3); -- not needed for now
@@ -3265,8 +3278,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
         // The client sends the digits as block of 4 digits, we cannot go beyond this decimal precision or scale.
         int appliedWeight = (weight + 1) * 4 + scale;
-        for (long p = valueAddr + Short.BYTES * 4, hi = p + Short.BYTES * ndigits; p < hi; p += Short.BYTES) {
+        for (long p = valueAddr + Short.BYTES * 4, hi = p + (long) Short.BYTES * ndigits; p < hi; p += Short.BYTES) {
             short digit = getShortUnsafe(p);
+            if (digit < 0 || digit >= 10_000) {
+                throw kaput().put("invalid numeric digit [digit=").put(digit)
+                        .put(", variableIndex=").put(variableIndex).put(']');
+            }
             setDecimalAddTenMultiple(variableIndex, decimal, --appliedWeight, digit / 1000);
             setDecimalAddTenMultiple(variableIndex, decimal, --appliedWeight, digit / 100 % 10);
             setDecimalAddTenMultiple(variableIndex, decimal, --appliedWeight, digit / 10 % 10);
@@ -3581,7 +3598,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
             // value must remain within message limit. this will never happen with a well-functioning client, but
             // a non-compliant client could send us rubbish or a bad actor could try to crash the server.
-            if (lo + valueSize > msgLimit) {
+            if (valueSize < 0 || valueSize > msgLimit - lo) {
                 throw kaput()
                         .put("bind variable value is beyond the message limit [variableIndex=").put(i)
                         .put(", valueSize=").put(valueSize).put(']');
