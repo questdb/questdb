@@ -698,6 +698,7 @@ public final class MatViewColumnMapping {
                                     baseReaders.getQuick(i),
                                     baseKey,
                                     walWriter,
+                                    row,
                                     viewWriterCol,
                                     initialSymCount,
                                     colCache
@@ -764,6 +765,7 @@ public final class MatViewColumnMapping {
                         isFastPath[i] = true;
                         continue;
                     }
+                    cache.closeColumn(viewWriterCol);
                     baseReaders.setQuick(i, null);
                     columnCaches.setQuick(i, null);
                     viewInitialSymCounts[i] = 0;

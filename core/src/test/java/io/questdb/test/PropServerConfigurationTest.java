@@ -244,6 +244,8 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(15_000, configuration.getCairoConfiguration().getMatViewRefreshIntervalsUpdatePeriod());
         Assert.assertEquals(268_435_456, configuration.getCairoConfiguration().getMatViewSymbolTranslationCacheMaxSize());
         Assert.assertEquals(67_108_864, configuration.getCairoConfiguration().getMatViewSymbolTranslationCacheColumnMaxSize());
+        Assert.assertEquals(268_435_456, new DefaultCairoConfiguration(root).getMatViewSymbolTranslationCacheMaxSize());
+        Assert.assertEquals(67_108_864, new DefaultCairoConfiguration(root).getMatViewSymbolTranslationCacheColumnMaxSize());
         Assert.assertTrue(configuration.getCairoConfiguration().getDefaultSymbolCacheFlag());
         Assert.assertEquals(256, configuration.getCairoConfiguration().getDefaultSymbolCapacity());
         Assert.assertEquals(30, configuration.getCairoConfiguration().getFileOperationRetryCount());

@@ -27,6 +27,7 @@ package io.questdb.cairo.mv;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -51,19 +52,21 @@ import org.jetbrains.annotations.TestOnly;
  * materialized-view symbol keys across refreshes.
  * <p>
  * Owned by {@link MatViewState} and accessed strictly under {@link MatViewState}'s latch.
- * Each cached view column holds a growable 8-way set-associative off-heap LRU table
- * (64 bytes per set = 1 CPU cache line, 8 bytes per entry) keyed by the base table's
+ * Each cached view column holds a 64-byte-aligned, growable 8-way set-associative off-heap
+ * LRU table (64 bytes per set = 1 CPU cache line, 8 bytes per entry) keyed by the base table's
  * integer symbol ID and storing only committed view symbol IDs strictly below the writer's
  * {@code initialSymbolCount} watermark. Any base or view dictionary identity change
  * (different table id, table dir, column name, column name txn, truncate version, or
  * shrunken base symbol count) clears and reinitializes that column's cache.
  * <p>
  * Native allocations are view-lived (not charged to per-refresh {@code MemoryTracker}),
- * start lazily on first insert, and are bounded by both a per-column byte cap and a
- * shared global {@link NativeMemoryBudget}. Once either cap or OS/RSS OOM is reached,
- * the table stops growing and evicts least-recently-used entries in place per 8-way set.
- * Memory is released back to the global budget when {@link MatViewState} closes,
- * invalidates, or stops translating a view column.
+ * start lazily on first insert, grow at 50% load factor, and are bounded by both a per-column
+ * byte cap and a shared global {@link NativeMemoryBudget}. Once either cap or OS/RSS OOM is
+ * reached, the table stops growing and evicts least-recently-used entries in place per 8-way
+ * set; if even initial allocation cannot obtain budget, misses fall back to
+ * {@link TableWriter.Row#putSym(int, CharSequence)} so {@link WalWriter}'s per-transaction
+ * symbol map still deduplicates repeated symbols. Memory is released back to the global budget
+ * when {@link MatViewState} closes, invalidates, or stops translating a view column.
  */
 public final class MatViewSymbolTranslationCache implements QuietCloseable {
     static final long DEFAULT_COLUMN_MAX_BYTES = 64L * Numbers.SIZE_1MB;
@@ -169,6 +172,16 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         return false;
     }
 
+    void closeColumn(int viewWriterColIndex) {
+        if (viewWriterColIndex >= 0 && viewWriterColIndex < columnCaches.size()) {
+            final ColumnCache cache = columnCaches.getQuick(viewWriterColIndex);
+            if (cache != null) {
+                cache.close();
+                columnCaches.setQuick(viewWriterColIndex, null);
+            }
+        }
+    }
+
     boolean hasColumnCaches() {
         return columnCaches.size() > 0;
     }
@@ -212,12 +225,19 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             SymbolMapReaderImpl baseReader,
             int baseKey,
             WalWriter walWriter,
+            TableWriter.Row row,
             int viewWriterColIndex,
             int viewInitialSymbolCount,
             ColumnCache colCache
     ) {
         misses++;
         final CharSequence value = baseReader.valueOf(baseKey, baseValueView);
+        if (!colCache.ensureAllocated()) {
+            // Budget or OOM prevented allocating even the initial table: use Row.putSym() so
+            // WalWriter's per-transaction symbolMaps still deduplicates repeated symbols within this batch.
+            row.putSym(viewWriterColIndex, value);
+            return;
+        }
         final int viewKey = walWriter.putSymResolved(viewWriterColIndex, value);
         if (viewKey >= 0 && viewKey < viewInitialSymbolCount) {
             colCache.put(baseKey, viewKey);
@@ -225,7 +245,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
     }
 
     /**
-     * Growable 8-way set-associative off-heap LRU cache for one translated SYMBOL column.
+     * Growable 64-byte-aligned 8-way set-associative off-heap LRU cache for one translated SYMBOL column.
      * <p>
      * Each 64-byte set holds 8 packed {@code long} entries ({@code ((long) baseKey << 32) | (~viewKey & 0xFFFFFFFFL)}).
      * Because {@code ~viewKey} is always negative (non-zero) for {@code viewKey >= 0}, {@code 0L} uniquely marks
@@ -233,11 +253,12 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
      * first empty slot and evictions overwrite slot {@code WAYS - 1}.
      */
     static final class ColumnCache implements QuietCloseable {
+        static final int GROWTH_RETRY_INTERVAL = 4_096;
         static final int NO_ENTRY_VALUE = -1;
         static final int SET_BYTES_SHIFT = 6;
         static final int SET_BYTES = 1 << SET_BYTES_SHIFT;
-        // Full-set puts to skip before re-checking the global budget / RSS limit after growth stops.
-        private static final int GROWTH_RETRY_INTERVAL = 4_096;
+        // Padding added to raw malloc so tablePtr aligns to a 64-byte CPU cache line.
+        private static final long ALIGN_PAD = SET_BYTES - 1;
         // 32 sets * 64 bytes = 2 KB (256 entries) initial allocation.
         private static final int INITIAL_SETS = 32;
         private static final long KEY_MASK = 0xFFFF_FFFF_0000_0000L;
@@ -254,12 +275,15 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         private long baseColumnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
         private int baseTableId = -1;
         private long baseTruncateVersion = -1;
+        private int effectiveMaxSets;
         private long evictions;
         private int growthRetryCountdown;
         private boolean hasLoggedGrowthStopped;
         private boolean isInitialized;
         private int maxCachedBaseKey = -1;
         private int numSets;
+        private long rawAllocatedBytes;
+        private long rawPtr;
         private int setMask;
         private int size;
         private long tablePtr;
@@ -277,6 +301,144 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             hasLoggedGrowthStopped = false;
             isInitialized = false;
             maxCachedBaseKey = -1;
+        }
+
+        boolean ensureAllocated() {
+            return tablePtr != 0 || tryAllocateInitialTable();
+        }
+
+        int get(int baseKey) {
+            assert baseKey >= 0;
+            if (tablePtr == 0) {
+                return NO_ENTRY_VALUE;
+            }
+            final long setAddr = tablePtr + ((long) (hashKey(baseKey) & setMask) << SET_BYTES_SHIFT);
+            final long keyPrefix = (long) baseKey << 32;
+            for (int i = 0; i < WAYS; i++) {
+                final long entry = Unsafe.getUnsafe().getLong(setAddr + ((long) i << 3));
+                if (entry == 0) {
+                    return NO_ENTRY_VALUE;
+                }
+                if ((entry & KEY_MASK) == keyPrefix) {
+                    if (i > 0) {
+                        promoteSlot(setAddr, i, entry);
+                    }
+                    return ~(int) entry;
+                }
+            }
+            return NO_ENTRY_VALUE;
+        }
+
+        long getAllocatedBytes() {
+            return allocatedBytes;
+        }
+
+        long getEvictionCount() {
+            return evictions;
+        }
+
+        boolean prepare(SymbolMapReaderImpl baseReader, WalWriter walWriter, int viewWriterColIndex) {
+            effectiveMaxSets = computeEffectiveMaxSets();
+
+            final int currentBaseTableId = baseReader.getTableId();
+            final Utf8Sequence currentBaseDir = baseReader.getTableDir();
+            final CharSequence currentBaseCol = baseReader.getColumnName();
+            final long currentBaseTxn = baseReader.getColumnNameTxn();
+            final long currentBaseTrunc = baseReader.getTruncateVersion();
+            final int currentBaseCount = baseReader.getSymbolCount();
+
+            final CharSequence currentViewCol = walWriter.getMetadata().getColumnName(viewWriterColIndex);
+            final long currentViewTxn = walWriter.getSymbolTableNameTxn(viewWriterColIndex);
+
+            if (isInitialized
+                    && baseTableId == currentBaseTableId
+                    && baseColumnNameTxn == currentBaseTxn
+                    && baseTruncateVersion == currentBaseTrunc
+                    && viewSymbolTableNameTxn == currentViewTxn
+                    && currentBaseCount > maxCachedBaseKey
+                    && Utf8s.equals(baseTableDir, currentBaseDir)
+                    && Chars.equals(baseColumnName, currentBaseCol)
+                    && Chars.equals(viewColumnName, currentViewCol)) {
+                return false;
+            }
+
+            final boolean isPreviouslyInitialized = isInitialized;
+            freeTable();
+            baseTableId = currentBaseTableId;
+            baseTableDir.clear();
+            baseTableDir.put(currentBaseDir);
+            baseColumnName.clear();
+            baseColumnName.put(currentBaseCol);
+            baseColumnNameTxn = currentBaseTxn;
+            baseTruncateVersion = currentBaseTrunc;
+
+            viewColumnName.clear();
+            viewColumnName.put(currentViewCol);
+            viewSymbolTableNameTxn = currentViewTxn;
+
+            growthRetryCountdown = 0;
+            hasLoggedGrowthStopped = false;
+            maxCachedBaseKey = -1;
+            isInitialized = true;
+            return isPreviouslyInitialized;
+        }
+
+        void put(int baseKey, int viewKey) {
+            assert baseKey >= 0 && viewKey >= 0 && tablePtr != 0;
+            final long newEntry = encodeEntry(baseKey, viewKey);
+            final long keyPrefix = (long) baseKey << 32;
+            long setAddr = tablePtr + ((long) (hashKey(baseKey) & setMask) << SET_BYTES_SHIFT);
+
+            for (int i = 0; i < WAYS; i++) {
+                final long entry = Unsafe.getUnsafe().getLong(setAddr + ((long) i << 3));
+                if (entry == 0) {
+                    promoteSlot(setAddr, i, newEntry);
+                    size++;
+                    if (baseKey > maxCachedBaseKey) {
+                        maxCachedBaseKey = baseKey;
+                    }
+                    // Grow proactively at 50% load factor (4 entries/set) while under both caps.
+                    if (size >= (numSets << 2)) {
+                        tryGrow();
+                    }
+                    return;
+                }
+                if ((entry & KEY_MASK) == keyPrefix) {
+                    promoteSlot(setAddr, i, newEntry);
+                    return;
+                }
+            }
+
+            // Set is full (all 8 ways occupied): double once if load is already >= 50% and under cap,
+            // otherwise evict LRU slot (WAYS - 1) in place to prevent premature memory blowup.
+            if (size >= (numSets << 2) && tryGrow()) {
+                setAddr = tablePtr + ((long) (hashKey(baseKey) & setMask) << SET_BYTES_SHIFT);
+                for (int i = 0; i < WAYS; i++) {
+                    final long entry = Unsafe.getUnsafe().getLong(setAddr + ((long) i << 3));
+                    if (entry == 0) {
+                        promoteSlot(setAddr, i, newEntry);
+                        size++;
+                        if (baseKey > maxCachedBaseKey) {
+                            maxCachedBaseKey = baseKey;
+                        }
+                        return;
+                    }
+                }
+            }
+
+            promoteSlot(setAddr, WAYS - 1, newEntry);
+            evictions++;
+            if (baseKey > maxCachedBaseKey) {
+                maxCachedBaseKey = baseKey;
+            }
+        }
+
+        void resetEvictionCount() {
+            evictions = 0;
+        }
+
+        int size() {
+            return size;
         }
 
         private static int clampSets(long maxBytes) {
@@ -313,137 +475,6 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             Unsafe.getUnsafe().putLong(setAddr, entry);
         }
 
-        int get(int baseKey) {
-            assert baseKey >= 0;
-            if (tablePtr == 0) {
-                return NO_ENTRY_VALUE;
-            }
-            final long setAddr = tablePtr + ((long) (hashKey(baseKey) & setMask) << SET_BYTES_SHIFT);
-            final long keyPrefix = (long) baseKey << 32;
-            for (int i = 0; i < WAYS; i++) {
-                final long entry = Unsafe.getUnsafe().getLong(setAddr + ((long) i << 3));
-                if (entry == 0) {
-                    return NO_ENTRY_VALUE;
-                }
-                if ((entry & KEY_MASK) == keyPrefix) {
-                    if (i > 0) {
-                        promoteSlot(setAddr, i, entry);
-                    }
-                    return ~(int) entry;
-                }
-            }
-            return NO_ENTRY_VALUE;
-        }
-
-        long getAllocatedBytes() {
-            return allocatedBytes;
-        }
-
-        long getEvictionCount() {
-            return evictions;
-        }
-
-        boolean prepare(SymbolMapReaderImpl baseReader, WalWriter walWriter, int viewWriterColIndex) {
-            final int currentBaseTableId = baseReader.getTableId();
-            final Utf8Sequence currentBaseDir = baseReader.getTableDir();
-            final CharSequence currentBaseCol = baseReader.getColumnName();
-            final long currentBaseTxn = baseReader.getColumnNameTxn();
-            final long currentBaseTrunc = baseReader.getTruncateVersion();
-            final int currentBaseCount = baseReader.getSymbolCount();
-
-            final CharSequence currentViewCol = walWriter.getMetadata().getColumnName(viewWriterColIndex);
-            final long currentViewTxn = walWriter.getSymbolTableNameTxn(viewWriterColIndex);
-
-            if (isInitialized
-                    && baseTableId == currentBaseTableId
-                    && baseColumnNameTxn == currentBaseTxn
-                    && baseTruncateVersion == currentBaseTrunc
-                    && viewSymbolTableNameTxn == currentViewTxn
-                    && currentBaseCount > maxCachedBaseKey
-                    && Utf8s.equals(baseTableDir, currentBaseDir)
-                    && Chars.equals(baseColumnName, currentBaseCol)
-                    && Chars.equals(viewColumnName, currentViewCol)) {
-                return false;
-            }
-
-            final boolean wasInitialized = isInitialized;
-            freeTable();
-            baseTableId = currentBaseTableId;
-            baseTableDir.clear();
-            baseTableDir.put(currentBaseDir);
-            baseColumnName.clear();
-            baseColumnName.put(currentBaseCol);
-            baseColumnNameTxn = currentBaseTxn;
-            baseTruncateVersion = currentBaseTrunc;
-
-            viewColumnName.clear();
-            viewColumnName.put(currentViewCol);
-            viewSymbolTableNameTxn = currentViewTxn;
-
-            growthRetryCountdown = 0;
-            hasLoggedGrowthStopped = false;
-            maxCachedBaseKey = -1;
-            isInitialized = true;
-            return wasInitialized;
-        }
-
-        void put(int baseKey, int viewKey) {
-            assert baseKey >= 0 && viewKey >= 0;
-            if (tablePtr == 0 && !tryAllocateInitialTable()) {
-                return;
-            }
-            final long newEntry = encodeEntry(baseKey, viewKey);
-            final long keyPrefix = (long) baseKey << 32;
-            long setAddr = tablePtr + ((long) (hashKey(baseKey) & setMask) << SET_BYTES_SHIFT);
-
-            for (int i = 0; i < WAYS; i++) {
-                final long entry = Unsafe.getUnsafe().getLong(setAddr + ((long) i << 3));
-                if (entry == 0) {
-                    promoteSlot(setAddr, i, newEntry);
-                    size++;
-                    if (baseKey > maxCachedBaseKey) {
-                        maxCachedBaseKey = baseKey;
-                    }
-                    return;
-                }
-                if ((entry & KEY_MASK) == keyPrefix) {
-                    promoteSlot(setAddr, i, newEntry);
-                    return;
-                }
-            }
-
-            // All 8 ways in this set are occupied. Double the table while under both caps.
-            while (tryGrow()) {
-                setAddr = tablePtr + ((long) (hashKey(baseKey) & setMask) << SET_BYTES_SHIFT);
-                for (int i = 0; i < WAYS; i++) {
-                    final long entry = Unsafe.getUnsafe().getLong(setAddr + ((long) i << 3));
-                    if (entry == 0) {
-                        promoteSlot(setAddr, i, newEntry);
-                        size++;
-                        if (baseKey > maxCachedBaseKey) {
-                            maxCachedBaseKey = baseKey;
-                        }
-                        return;
-                    }
-                }
-            }
-
-            // At cap (column limit, global budget, or OOM): evict LRU slot (WAYS - 1).
-            promoteSlot(setAddr, WAYS - 1, newEntry);
-            evictions++;
-            if (baseKey > maxCachedBaseKey) {
-                maxCachedBaseKey = baseKey;
-            }
-        }
-
-        void resetEvictionCount() {
-            evictions = 0;
-        }
-
-        int size() {
-            return size;
-        }
-
         private boolean checkGrowthRetryReady() {
             if (growthRetryCountdown > 0) {
                 growthRetryCountdown--;
@@ -452,25 +483,27 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             return true;
         }
 
+        private int computeEffectiveMaxSets() {
+            if (globalBudget == null) {
+                return maxSets;
+            }
+            return Math.min(maxSets, clampSets(globalBudget.getLimit()));
+        }
+
         private void freeTable() {
-            if (tablePtr != 0) {
-                Unsafe.free(tablePtr, allocatedBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
+            if (rawPtr != 0) {
+                Unsafe.free(rawPtr, rawAllocatedBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
                 if (globalBudget != null) {
                     globalBudget.release(allocatedBytes);
                 }
+                rawPtr = 0;
+                rawAllocatedBytes = 0;
                 tablePtr = 0;
                 numSets = 0;
                 setMask = 0;
                 allocatedBytes = 0;
             }
             size = 0;
-        }
-
-        private int getEffectiveMaxSets() {
-            if (globalBudget == null) {
-                return maxSets;
-            }
-            return Math.min(maxSets, clampSets(globalBudget.getLimit()));
         }
 
         private void onGrowthStopped(String reason) {
@@ -489,13 +522,13 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             }
         }
 
-        private void rehashInto(long newPtr, int newNumSets) {
+        private void rehashInto(long newTablePtr, int newNumSets) {
             final int oldNumSets = numSets;
             assert newNumSets == (oldNumSets << 1);
             for (int s = 0; s < oldNumSets; s++) {
                 final long oldSetAddr = tablePtr + ((long) s << SET_BYTES_SHIFT);
-                final long newLoAddr = newPtr + ((long) s << SET_BYTES_SHIFT);
-                final long newHiAddr = newPtr + ((long) (s + oldNumSets) << SET_BYTES_SHIFT);
+                final long newLoAddr = newTablePtr + ((long) s << SET_BYTES_SHIFT);
+                final long newHiAddr = newTablePtr + ((long) (s + oldNumSets) << SET_BYTES_SHIFT);
                 int loCount = 0;
                 int hiCount = 0;
                 for (int i = 0; i < WAYS; i++) {
@@ -514,25 +547,22 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         }
 
         private boolean tryAllocateInitialTable() {
-            final int effectiveMaxSets = getEffectiveMaxSets();
-            if (effectiveMaxSets <= 0) {
+            if (effectiveMaxSets <= 0 || !checkGrowthRetryReady()) {
                 return false;
             }
             final int initialSets = Math.min(INITIAL_SETS, effectiveMaxSets);
-            final long bytes = (long) initialSets << SET_BYTES_SHIFT;
-            if (!checkGrowthRetryReady()) {
-                return false;
-            }
-            if (globalBudget != null && !globalBudget.tryReserve(bytes)) {
+            final long tableBytes = (long) initialSets << SET_BYTES_SHIFT;
+            if (globalBudget != null && !globalBudget.tryReserve(tableBytes)) {
                 onGrowthStopped("budget");
                 return false;
             }
+            final long allocBytes = tableBytes + ALIGN_PAD;
             final long ptr;
             try {
-                ptr = Unsafe.calloc(bytes, MemoryTag.NATIVE_SYMBOL_CACHE);
+                ptr = Unsafe.calloc(allocBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
             } catch (Throwable th) {
                 if (globalBudget != null) {
-                    globalBudget.release(bytes);
+                    globalBudget.release(tableBytes);
                 }
                 if (th instanceof CairoException e && CairoException.isCairoOomError(e)) {
                     onGrowthStopped("oom");
@@ -540,32 +570,32 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                 }
                 throw th;
             }
-            tablePtr = ptr;
+            rawPtr = ptr;
+            rawAllocatedBytes = allocBytes;
+            tablePtr = (ptr + ALIGN_PAD) & ~ALIGN_PAD;
+            assert (tablePtr & ALIGN_PAD) == 0;
             numSets = initialSets;
             setMask = initialSets - 1;
-            allocatedBytes = bytes;
+            allocatedBytes = tableBytes;
             hasLoggedGrowthStopped = false;
             return true;
         }
 
         private boolean tryGrow() {
-            final int effectiveMaxSets = getEffectiveMaxSets();
-            if (numSets >= effectiveMaxSets) {
+            if (numSets >= effectiveMaxSets || !checkGrowthRetryReady()) {
                 return false;
             }
             final int newNumSets = numSets << 1;
-            final long newBytes = (long) newNumSets << SET_BYTES_SHIFT;
-            final long deltaBytes = newBytes - allocatedBytes;
-            if (!checkGrowthRetryReady()) {
-                return false;
-            }
+            final long newTableBytes = (long) newNumSets << SET_BYTES_SHIFT;
+            final long deltaBytes = newTableBytes - allocatedBytes;
             if (globalBudget != null && !globalBudget.tryReserve(deltaBytes)) {
                 onGrowthStopped("budget");
                 return false;
             }
-            final long newPtr;
+            final long newAllocBytes = newTableBytes + ALIGN_PAD;
+            final long newRawPtr;
             try {
-                newPtr = Unsafe.calloc(newBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
+                newRawPtr = Unsafe.calloc(newAllocBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
             } catch (Throwable th) {
                 if (globalBudget != null) {
                     globalBudget.release(deltaBytes);
@@ -576,12 +606,16 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                 }
                 throw th;
             }
-            rehashInto(newPtr, newNumSets);
-            Unsafe.free(tablePtr, allocatedBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
-            tablePtr = newPtr;
+            final long newTablePtr = (newRawPtr + ALIGN_PAD) & ~ALIGN_PAD;
+            assert (newTablePtr & ALIGN_PAD) == 0;
+            rehashInto(newTablePtr, newNumSets);
+            Unsafe.free(rawPtr, rawAllocatedBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
+            rawPtr = newRawPtr;
+            rawAllocatedBytes = newAllocBytes;
+            tablePtr = newTablePtr;
             numSets = newNumSets;
             setMask = newNumSets - 1;
-            allocatedBytes = newBytes;
+            allocatedBytes = newTableBytes;
             hasLoggedGrowthStopped = false;
             return true;
         }

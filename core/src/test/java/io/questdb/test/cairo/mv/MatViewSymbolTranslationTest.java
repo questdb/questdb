@@ -41,6 +41,7 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.std.NativeMemoryBudget;
+import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -165,6 +166,23 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                     2024-01-01T00:00:00.000000Z\tA3\t\t3
                     2024-01-01T00:00:00.000000Z\tA4\t\t4
                     """);
+
+            // Switching sym1 to first(sym1) keeps isSymbolTableStatic()==true but drops SymbolMapReaderImpl
+            // backing; prepareSymbolTranslation must close and release column 1's off-heap cache immediately.
+            execute("""
+                    ALTER MATERIALIZED VIEW mv2 AS (
+                        SELECT ts, first(sym1) AS sym1, sum(v) AS total
+                        FROM base
+                        SAMPLE BY 1h
+                    )
+                    """);
+            drainWalAndMatViewQueues();
+            execute("REFRESH MATERIALIZED VIEW mv2 FULL");
+            drainWalAndMatViewQueues();
+
+            Assert.assertEquals(0, cache2.getCachedSymbolCount(1));
+            Assert.assertEquals(0, cache2.getAllocatedBytes());
+            Assert.assertEquals(0, engine.getMatViewSymbolTranslationCacheBudget().getUsedBytes());
         });
     }
 
@@ -652,7 +670,7 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 100);
 
             execute("CREATE TABLE base (ts TIMESTAMP, id LONG, sym SYMBOL CAPACITY 16_384, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            // 8,500 distinct symbols crossing 34 pages (exceeding initial page-table capacity of 32 pages).
+            // 8,500 distinct symbols force multiple 2x growths of the 8-way LRU table (2 KB -> 256 KB).
             execute("""
                     INSERT INTO base
                     SELECT
@@ -684,23 +702,36 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             engine.releaseInactive();
 
-            // Refresh 2 populates both caches (growing pageTableCapacity on both dense and sparse).
+            // Refresh 2 populates both caches (growing denseCache across multiple doublings at 50% load factor).
             execute("INSERT INTO base VALUES ('2024-01-01T00:59:00.000000Z', 8_450, 'S_8450', 1)");
             drainWalAndMatViewQueues();
 
             final MatViewSymbolTranslationCache denseCache = getCache("mv_dense");
             final MatViewSymbolTranslationCache sparseCache = getCache("mv_sparse");
-            Assert.assertEquals(8_500, denseCache.getCachedSymbolCount(1));
+            Assert.assertEquals(262_144, denseCache.getAllocatedBytes(1));
+            Assert.assertEquals(8_500L, denseCache.getCachedSymbolCount(1) + denseCache.getEvictionCount());
+            Assert.assertTrue(denseCache.getCachedSymbolCount(1) >= 8_300);
             Assert.assertEquals(11, sparseCache.getCachedSymbolCount(1));
 
-            // Refresh 3 hits both caches 100%.
+            // Refresh 3 hits already-cached keys and refills the small number evicted during growth doublings.
             denseCache.resetStats();
             sparseCache.resetStats();
             execute("INSERT INTO base VALUES ('2024-01-01T00:59:01.000000Z', 8_450, 'S_8450', 2)");
             drainWalAndMatViewQueues();
 
-            Assert.assertEquals(8_500, denseCache.getHitCount());
-            Assert.assertEquals(0, denseCache.getMissCount());
+            Assert.assertTrue(denseCache.getHitCount() >= 8_300);
+            Assert.assertTrue(denseCache.getCachedSymbolCount(1) >= 8_490);
+            Assert.assertEquals(11, sparseCache.getHitCount());
+            Assert.assertEquals(0, sparseCache.getMissCount());
+
+            // Refresh 4 at steady-state table size hits >99.8% of dense (and 100% of sparse).
+            denseCache.resetStats();
+            sparseCache.resetStats();
+            execute("INSERT INTO base VALUES ('2024-01-01T00:59:02.000000Z', 8_450, 'S_8450', 3)");
+            drainWalAndMatViewQueues();
+
+            Assert.assertTrue(denseCache.getHitCount() >= 8_490);
+            Assert.assertTrue(denseCache.getMissCount() <= 10);
             Assert.assertEquals(11, sparseCache.getHitCount());
             Assert.assertEquals(0, sparseCache.getMissCount());
 
@@ -708,10 +739,10 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
             assertQuery("""
                     SELECT count(), sum(total)
                     FROM mv_dense
-                    WHERE sym = 'S_' || total OR (sym = 'S_8450' AND total = 8453)
+                    WHERE sym = 'S_' || total OR (sym = 'S_8450' AND total = 8456)
                     """).expectSize().noRandomAccess().noLeakCheck().returns("""
                     count\tsum
-                    8500\t36129253
+                    8500\t36129256
                     """);
             // Verify every sparse row's exact symbol string and total (where baseKey ~ 8400+ != viewKey 0..10).
             assertQuery("SELECT ts, sym, total FROM mv_sparse ORDER BY sym").expectSize().noLeakCheck().returns("""
@@ -721,7 +752,7 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                     2024-01-01T00:00:00.000000Z\tS_8420\t8420
                     2024-01-01T00:00:00.000000Z\tS_8430\t8430
                     2024-01-01T00:00:00.000000Z\tS_8440\t8440
-                    2024-01-01T00:00:00.000000Z\tS_8450\t8453
+                    2024-01-01T00:00:00.000000Z\tS_8450\t8456
                     2024-01-01T00:00:00.000000Z\tS_8460\t8460
                     2024-01-01T00:00:00.000000Z\tS_8470\t8470
                     2024-01-01T00:00:00.000000Z\tS_8480\t8480
@@ -759,6 +790,20 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                             SAMPLE BY 1h
                         ) PARTITION BY DAY
                         """);
+                drainWalAndMatViewQueues();
+                engine.releaseInactive();
+
+                // Warm mv1 first so it deterministically consumes the full 4,096-byte global budget.
+                execute("INSERT INTO base VALUES ('2024-01-01T00:59:00.000000Z', 'G_1', 1)");
+                drainWalAndMatViewQueues();
+
+                final MatViewSymbolTranslationCache cache1 = getCache("mv1");
+                Assert.assertEquals(0, cache1.getAllocatedBytes(-1));
+                Assert.assertEquals(4_096, cache1.getAllocatedBytes());
+                Assert.assertEquals(4_096, globalBudget.getUsedBytes());
+
+                // Now create and warm mv2 while global budget is 100% exhausted:
+                // mv2 must allocate 0 bytes and still write exact rows via Row.putSym fallback.
                 execute("""
                         CREATE MATERIALIZED VIEW mv2 AS (
                             SELECT ts, sym, count() AS cnt
@@ -768,18 +813,16 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                         """);
                 drainWalAndMatViewQueues();
                 engine.releaseInactive();
-
-                // Warm both views under a 4,096-byte global budget (column cap is also 4,096 bytes).
-                // Total allocated bytes across both views must never exceed 4,096.
-                execute("INSERT INTO base VALUES ('2024-01-01T00:59:00.000000Z', 'G_1', 1)");
+                execute("INSERT INTO base VALUES ('2024-01-01T00:59:00.500000Z', 'G_1', 1)");
                 drainWalAndMatViewQueues();
 
-                final MatViewSymbolTranslationCache cache1 = getCache("mv1");
                 final MatViewSymbolTranslationCache cache2 = getCache("mv2");
-                Assert.assertEquals(0, cache1.getAllocatedBytes(-1));
-                Assert.assertTrue(globalBudget.getUsedBytes() <= 4_096);
-                Assert.assertEquals(cache1.getAllocatedBytes() + cache2.getAllocatedBytes(), globalBudget.getUsedBytes());
-                Assert.assertTrue("at least one view must allocate within global budget", globalBudget.getUsedBytes() >= 2_048);
+                Assert.assertEquals(0, cache2.getAllocatedBytes());
+                Assert.assertEquals(4_096, globalBudget.getUsedBytes());
+                assertQuery("SELECT count(), sum(cnt) FROM mv2").expectSize().noRandomAccess().noLeakCheck().returns("""
+                        count\tsum
+                        400\t402
+                        """);
 
                 // Exercise tryGrow() hitting global budget exhaustion: 4,096-byte budget with 2,048 bytes
                 // already held by another view, so tightCache allocates 2,048 bytes and fails tryReserve on grow.
@@ -806,13 +849,89 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals(0, tightBudget.getUsedBytes());
 
-                // Drop mv1: its share must be released back to the global budget immediately.
-                final long mv2BytesBeforeDrop = cache2.getAllocatedBytes();
+                // Verify effectiveMaxSets clamps columnMaxBytes (64 MiB) down to globalBudget limit (1,024 B)
+                // so initial allocation succeeds at 1,024 B instead of failing on 2,048 B.
+                final NativeMemoryBudget smallGlobalBudget = new NativeMemoryBudget(1_024);
+                final MatViewSymbolTranslationCache clampedCache = new MatViewSymbolTranslationCache(smallGlobalBudget, 64L * Numbers.SIZE_1MB);
+                try (
+                        WalWriter w = engine.getWalWriter(engine.verifyTableName("mv1"));
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        RecordCursorFactory f = compiler.compile("SELECT ts, sym, v AS total FROM base WHERE v <= 20 ORDER BY v", sqlExecutionContext).getRecordCursorFactory();
+                        RecordCursor c = f.getCursor(sqlExecutionContext)
+                ) {
+                    final RecordToRowCopier copier = MatViewColumnMapping.newRecordToRowCopier(
+                            compiler.getAsm(), f.getMetadata(), w.getMetadata(), false, configuration
+                    );
+                    copyAllWithTranslation(c, w, copier, clampedCache);
+                    Assert.assertEquals(1_024, clampedCache.getAllocatedBytes(1));
+                    Assert.assertEquals(1_024, smallGlobalBudget.getUsedBytes());
+                    w.rollback();
+                } finally {
+                    clampedCache.close();
+                }
+                Assert.assertEquals(0, smallGlobalBudget.getUsedBytes());
+
+                // Verify growthRetryCountdown backoff and post-starvation recovery after 4,096 blocked attempts:
+                // start starved on an exhausted 2,048-byte budget, release budget mid-way, and confirm recovery.
+                final NativeMemoryBudget recoveryBudget = new NativeMemoryBudget(2_048);
+                Assert.assertTrue(recoveryBudget.tryReserve(2_048));
+                boolean isReserved = true;
+                final MatViewSymbolTranslationCache recoveryCache = new MatViewSymbolTranslationCache(recoveryBudget, 2_048);
+                try (
+                        WalWriter w = engine.getWalWriter(engine.verifyTableName("mv1"));
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        RecordCursorFactory f = compiler.compile("SELECT ts, sym, v AS total FROM base WHERE v <= 20 ORDER BY v", sqlExecutionContext).getRecordCursorFactory();
+                        RecordCursor c = f.getCursor(sqlExecutionContext)
+                ) {
+                    final RecordToRowCopier copier = MatViewColumnMapping.newRecordToRowCopier(
+                            compiler.getAsm(), f.getMetadata(), w.getMetadata(), false, configuration
+                    );
+                    Assert.assertTrue(c.hasNext());
+                    final TableWriter.Row row0 = w.newRow(c.getRecord().getTimestamp(0));
+                    MatViewColumnMapping.prepareSymbolTranslation(copier, c, w, recoveryCache);
+                    try {
+                        // Trigger 1st failure (sets countdown = 4,096) + 4,096 skipped attempts + 2nd failure
+                        // (re-entering onGrowthStopped with hasLoggedGrowthStopped == true).
+                        for (int attempt = 0; attempt < 4_098; attempt++) {
+                            final TableWriter.Row r = attempt == 0 ? row0 : w.newRow(c.getRecord().getTimestamp(0));
+                            copier.copy(sqlExecutionContext, c.getRecord(), r);
+                            r.cancel();
+                        }
+                        Assert.assertEquals(0, recoveryCache.getAllocatedBytes(1));
+
+                        // Release the external reservation; next 4,096 attempts remain in backoff, then attempt 4,097 recovers!
+                        recoveryBudget.release(2_048);
+                        isReserved = false;
+                        for (int attempt = 0; attempt < 4_096; attempt++) {
+                            final TableWriter.Row r = w.newRow(c.getRecord().getTimestamp(0));
+                            copier.copy(sqlExecutionContext, c.getRecord(), r);
+                            r.cancel();
+                        }
+                        Assert.assertEquals(0, recoveryCache.getAllocatedBytes(1));
+
+                        final TableWriter.Row recoverRow = w.newRow(c.getRecord().getTimestamp(0));
+                        copier.copy(sqlExecutionContext, c.getRecord(), recoverRow);
+                        recoverRow.cancel();
+                        Assert.assertEquals(2_048, recoveryCache.getAllocatedBytes(1));
+                        Assert.assertEquals(2_048, recoveryBudget.getUsedBytes());
+                    } finally {
+                        MatViewColumnMapping.resetSymbolTranslation(copier);
+                    }
+                    w.rollback();
+                } finally {
+                    recoveryCache.close();
+                    if (isReserved) {
+                        recoveryBudget.release(2_048);
+                    }
+                }
+                Assert.assertEquals(0, recoveryBudget.getUsedBytes());
+
+                // Drop mv1: its 4,096-byte share must be released back to the global budget immediately.
                 execute("DROP MATERIALIZED VIEW mv1");
                 drainWalAndMatViewQueues();
-                Assert.assertEquals(mv2BytesBeforeDrop, globalBudget.getUsedBytes());
+                Assert.assertEquals(0, globalBudget.getUsedBytes());
 
-                // Create mv3: it must be able to claim freed global budget up to the remaining allowance.
+                // Create mv3: it must claim freed global budget (> 0 and <= 4,096).
                 execute("""
                         CREATE MATERIALIZED VIEW mv3 AS (
                             SELECT ts, sym, sum(v) AS total
@@ -826,8 +945,8 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                 drainWalAndMatViewQueues();
 
                 final MatViewSymbolTranslationCache cache3 = getCache("mv3");
-                Assert.assertTrue(globalBudget.getUsedBytes() <= 4_096);
-                Assert.assertEquals(cache2.getAllocatedBytes() + cache3.getAllocatedBytes(), globalBudget.getUsedBytes());
+                Assert.assertEquals(4_096, cache3.getAllocatedBytes());
+                Assert.assertEquals(4_096, globalBudget.getUsedBytes());
 
                 // Disabling via globalBudget limit=0 closes existing caches on next refresh.
                 globalBudget.setLimit(0);
@@ -846,12 +965,12 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                         SELECT count(), sum(total)
                         FROM mv3
                         WHERE sym = 'G_' || total
-                           OR (sym = 'G_1' AND total = 2)
+                           OR (sym = 'G_1' AND total = 3)
                            OR (sym = 'G_2' AND total = 4)
                            OR (sym = 'G_3' AND total = 6)
                         """).expectSize().noRandomAccess().noLeakCheck().returns("""
                         count\tsum
-                        400\t80206
+                        400\t80207
                         """);
             } finally {
                 globalBudget.setLimit(savedBudgetLimit);
@@ -1485,10 +1604,11 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                     600\t180400
                     """);
 
-            // 3) Per-column cap = 0 disables caching completely without errors.
-            setProperty(PropertyKey.CAIRO_MAT_VIEW_SYMBOL_TRANSLATION_CACHE_COLUMN_MAX_SIZE, 0);
+            // 3) Non-power-of-two cap (192 bytes) rounds down to 128 bytes (2 sets = 16 slots);
+            // huge cap (> 8 GiB) clamps cleanly without int overflow; sub-set cap (32 bytes) and 0 disable caching.
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_SYMBOL_TRANSLATION_CACHE_COLUMN_MAX_SIZE, 192);
             execute("""
-                    CREATE MATERIALIZED VIEW mv_disabled AS (
+                    CREATE MATERIALIZED VIEW mv_non_pow2 AS (
                         SELECT ts, sym, sum(v) AS total
                         FROM base
                         SAMPLE BY 1h
@@ -1496,22 +1616,56 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                     """);
             drainWalAndMatViewQueues();
             engine.releaseInactive();
-            execute("INSERT INTO base VALUES ('2024-01-01T00:59:01.000000Z', 2, 'K_2', 200)");
+            execute("INSERT INTO base VALUES ('2024-01-01T00:59:00.500000Z', 1, 'K_1', 1)");
             drainWalAndMatViewQueues();
+            final MatViewSymbolTranslationCache nonPow2Cache = getCache("mv_non_pow2");
+            Assert.assertEquals(128, nonPow2Cache.getAllocatedBytes(1));
+            Assert.assertTrue(nonPow2Cache.getCachedSymbolCount(1) <= 16);
 
-            final MatViewSymbolTranslationCache disabledCache = getCache("mv_disabled");
-            Assert.assertEquals(0, disabledCache.getAllocatedBytes());
-            Assert.assertEquals(0, disabledCache.getHitCount());
-            Assert.assertEquals(0, disabledCache.getMissCount());
+            // Huge cap (> MAX_SETS * 64 = 8 GiB) must clamp cleanly without int overflow.
+            final MatViewSymbolTranslationCache hugeCapCache = new MatViewSymbolTranslationCache(null, 16L * Numbers.SIZE_1GB);
+            try (
+                    WalWriter w = engine.getWalWriter(engine.verifyTableName("mv_capped"));
+                    SqlCompiler compiler = engine.getSqlCompiler();
+                    RecordCursorFactory f = compiler.compile("SELECT ts, sym, v AS total FROM base WHERE id <= 300 ORDER BY id", sqlExecutionContext).getRecordCursorFactory();
+                    RecordCursor c = f.getCursor(sqlExecutionContext)
+            ) {
+                final RecordToRowCopier copier = MatViewColumnMapping.newRecordToRowCopier(
+                        compiler.getAsm(), f.getMetadata(), w.getMetadata(), false, configuration
+                );
+                copyAllWithTranslation(c, w, copier, hugeCapCache);
+                Assert.assertEquals(8_192, hugeCapCache.getAllocatedBytes(1));
+                Assert.assertEquals(300L, hugeCapCache.getCachedSymbolCount(1) + hugeCapCache.getEvictionCount());
+                Assert.assertTrue(hugeCapCache.getCachedSymbolCount(1) >= 295);
+                w.rollback();
+            } finally {
+                hugeCapCache.close();
+            }
+
+            // Sub-set cap (32 bytes < 64) and cap = 0 both disable caching completely without errors.
+            for (long disabledCap : new long[]{32, 0}) {
+                setProperty(PropertyKey.CAIRO_MAT_VIEW_SYMBOL_TRANSLATION_CACHE_COLUMN_MAX_SIZE, disabledCap);
+                final String viewName = "mv_disabled_" + disabledCap;
+                execute("CREATE MATERIALIZED VIEW " + viewName + " AS (SELECT ts, sym, sum(v) AS total FROM base SAMPLE BY 1h) PARTITION BY DAY");
+                drainWalAndMatViewQueues();
+                engine.releaseInactive();
+                execute("INSERT INTO base VALUES ('2024-01-01T00:59:01.000000Z', 2, 'K_2', 100)");
+                drainWalAndMatViewQueues();
+
+                final MatViewSymbolTranslationCache disabledCache = getCache(viewName);
+                Assert.assertEquals(0, disabledCache.getAllocatedBytes());
+                Assert.assertEquals(0, disabledCache.getHitCount());
+                Assert.assertEquals(0, disabledCache.getMissCount());
+            }
             assertQuery("""
                     SELECT count(), sum(total)
-                    FROM mv_disabled
+                    FROM mv_disabled_0
                     WHERE sym = 'K_' || total
-                       OR (sym = 'K_1' AND total = 101)
+                       OR (sym = 'K_1' AND total = 102)
                        OR (sym = 'K_2' AND total = 202)
                     """).expectSize().noRandomAccess().noLeakCheck().returns("""
                     count\tsum
-                    600\t180600
+                    600\t180601
                     """);
         });
     }
