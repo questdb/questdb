@@ -24,10 +24,13 @@
 
 package io.questdb.cairo.mv;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
@@ -863,38 +866,58 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
      * partition is refused even when no row falls into it. The check reads the view's applied {@code _txn}: a seal
      * that the view's WAL holds but has not applied yet, or that it sequences after this commit, still drops the
      * rows at apply.
+     * <p>
+     * Queries can hold every pooled reader of the view. That says nothing about the rows, and the pool's
+     * {@link EntryUnavailableException} must not leave the check: the writer would discard the batch, and the HTTP
+     * processors, which take the exception for a request that has written nothing yet, would run a load again whose
+     * earlier batches have committed. The check then reads the view's {@code _meta} and {@code _txn} files itself,
+     * which needs no pool.
      */
     private void checkReadOnlyPartitions(long txnMinTs, long txnMaxTs) {
         try (TableReader viewReader = engine.getReader(matViewToken)) {
-            final TxReader txFile = viewReader.getTxFile();
-            final int timestampType = viewReader.getMetadata().getTimestampType();
-            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-            final TimestampDriver.TimestampCeilMethod partitionCeilMethod = driver.getPartitionCeilMethod(viewReader.getPartitionedBy());
-            // A view is a WAL table, which is always partitioned by time.
-            assert partitionCeilMethod != null;
-            // The partition with the greatest start at or before txnMinTs, or the first one when txnMinTs lies
-            // before it, then each partition, or part of a split partition, that starts at or before txnMaxTs.
-            for (int i = Math.max(0, viewReader.getPartitionIndexByTimestamp(txnMinTs)), n = txFile.getPartitionCount(); i < n; i++) {
-                final long partitionTs = txFile.getPartitionTimestampByIndex(i);
-                if (partitionTs > txnMaxTs) {
-                    break;
-                }
-                if (!txFile.isPartitionReadOnly(i)) {
-                    continue;
-                }
-                long partitionHi = partitionCeilMethod.ceil(partitionTs);
-                if (i + 1 < n) {
-                    partitionHi = Math.min(partitionHi, txFile.getPartitionTimestampByIndex(i + 1));
-                }
-                if (partitionHi > txnMinTs) {
-                    throw CairoException.schemaMismatch()
-                            .put("backfill rows fall into a read-only partition of materialized view [view=")
-                            .put(matViewToken.getTableName())
-                            .put(", minRowTs=").ts(driver, txnMinTs)
-                            .put(", maxRowTs=").ts(driver, txnMaxTs)
-                            .put(", partitionTs=").ts(driver, partitionTs)
-                            .put(']');
-                }
+            checkReadOnlyPartitions(viewReader.getTxFile(), txnMinTs, txnMaxTs);
+        } catch (EntryUnavailableException ignore) {
+            final CairoConfiguration configuration = engine.getConfiguration();
+            try (
+                    TableReaderMetadata viewMetadata = new TableReaderMetadata(configuration, matViewToken);
+                    TxReader viewTxReader = new TxReader(configuration.getFilesFacade())
+            ) {
+                viewMetadata.loadMetadata();
+                MatViewRefreshJob.loadViewTxn(
+                        configuration,
+                        viewTxReader,
+                        matViewToken,
+                        viewMetadata.getTimestampType(),
+                        viewMetadata.getPartitionBy()
+                );
+                checkReadOnlyPartitions(viewTxReader, txnMinTs, txnMaxTs);
+            }
+        }
+    }
+
+    private void checkReadOnlyPartitions(TxReader viewTxReader, long txnMinTs, long txnMaxTs) {
+        // The partition with the greatest start at or before txnMinTs, or the first one when txnMinTs lies
+        // before it, then each partition, or part of a split partition, that starts at or before txnMaxTs.
+        int i = viewTxReader.findAttachedPartitionIndexByLoTimestamp(txnMinTs);
+        if (i < 0) {
+            i = Math.max(0, -i - 2);
+        }
+        for (int n = viewTxReader.getPartitionCount(); i < n; i++) {
+            final long partitionTs = viewTxReader.getPartitionTimestampByIndex(i);
+            if (partitionTs > txnMaxTs) {
+                break;
+            }
+            // Only the partition the walk starts at can end at or before txnMinTs, and the next one starts after
+            // txnMinTs, so the end of its logical partition decides.
+            if (viewTxReader.isPartitionReadOnly(i) && viewTxReader.getNextLogicalPartitionTimestamp(partitionTs) > txnMinTs) {
+                final TimestampDriver driver = ColumnType.getTimestampDriver(viewTxReader.getTimestampType());
+                throw CairoException.schemaMismatch()
+                        .put("backfill rows fall into a read-only partition of materialized view [view=")
+                        .put(matViewToken.getTableName())
+                        .put(", minRowTs=").ts(driver, txnMinTs)
+                        .put(", maxRowTs=").ts(driver, txnMaxTs)
+                        .put(", partitionTs=").ts(driver, partitionTs)
+                        .put(']');
             }
         }
     }

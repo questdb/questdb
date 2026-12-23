@@ -27,17 +27,24 @@ package io.questdb.test.cairo.mv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewTimerJob;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.std.Files;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class MatViewReaderPoolRetryTest extends AbstractCairoTest {
     @BeforeClass
@@ -46,6 +53,123 @@ public class MatViewReaderPoolRetryTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_READER_POOL_MAX_SEGMENTS, 1);
         setProperty(PropertyKey.DEBUG_CAIRO_POOL_SEGMENT_SIZE, 2);
         AbstractCairoTest.setUpStatic();
+    }
+
+    @Test
+    public void testBackfillCheckOpensViewFilesOnlyWithoutFreeReader() throws Exception {
+        // A backfill commit checks the view's read-only partitions once, however many rows it has. It reads them from a
+        // pooled reader of the view, which keeps the view's files open, and only when queries hold every reader does it
+        // open the view's _meta and _txn itself, once each.
+        final String[] viewDir = new String[1];
+        final AtomicInteger metaOpens = new AtomicInteger();
+        final AtomicInteger txnOpens = new AtomicInteger();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (viewDir[0] != null) {
+                    if (Utf8s.endsWithAscii(name, viewDir[0] + Files.SEPARATOR + TableUtils.META_FILE_NAME)) {
+                        metaOpens.incrementAndGet();
+                    } else if (Utf8s.endsWithAscii(name, viewDir[0] + Files.SEPARATOR + TableUtils.TXN_FILE_NAME)) {
+                        txnOpens.incrementAndGet();
+                    }
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            setCurrentMicros(1_704_499_200_000_000L); // 2024-01-06
+            try {
+                createBaseTable();
+                createBackfillableView("mv", "");
+                final TableToken viewToken = engine.verifyTableName("mv");
+                // opens a WAL writer and a reader of the view, and leaves them in their pools
+                execute("INSERT INTO mv VALUES ('2023-12-01T00:00:00.000000Z', 'x', 1.0)");
+                viewDir[0] = viewToken.getDirName();
+                for (int rowCount : new int[]{1, 10_000}) {
+                    final String insertSql = "INSERT INTO mv SELECT timestamp_sequence('2023-12-02', 1_000_000L), 'x', x::DOUBLE FROM long_sequence(" + rowCount + ")";
+                    long viewTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+                    execute(insertSql);
+                    Assert.assertEquals(viewTxn + 1, engine.getTableSequencerAPI().lastTxn(viewToken));
+                    Assert.assertEquals(0, metaOpens.getAndSet(0));
+                    Assert.assertEquals(0, txnOpens.getAndSet(0));
+
+                    viewTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+                    try (
+                            TableReader ignored1 = engine.getReader(viewToken);
+                            TableReader ignored2 = engine.getReader(viewToken)
+                    ) {
+                        // leaves out what the pool opened for its second reader
+                        metaOpens.set(0);
+                        txnOpens.set(0);
+                        execute(insertSql);
+                    }
+                    Assert.assertEquals(viewTxn + 1, engine.getTableSequencerAPI().lastTxn(viewToken));
+                    Assert.assertEquals(1, metaOpens.getAndSet(0));
+                    Assert.assertEquals(1, txnOpens.getAndSet(0));
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testBackfillLandsWhenViewReaderPoolIsExhausted() throws Exception {
+        // Queries hold every pooled reader of the view. The backfill check needs none of them: each commit of a
+        // backfill lands once, into a view with partitions and into one that no refresh has built yet, and rows past
+        // the view's frozen zone get their own refusal.
+        assertMemoryLeak(() -> {
+            setCurrentMicros(1_704_499_200_000_000L); // 2024-01-06
+            try {
+                createBaseTable();
+                createBackfillableView("mv", "");
+                createBackfillableView("mv_deferred", "REFRESH MANUAL DEFERRED");
+                for (String view : new String[]{"mv", "mv_deferred"}) {
+                    final TableToken viewToken = engine.verifyTableName(view);
+                    final long viewTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+                    try (
+                            TableReader reader = engine.getReader(viewToken);
+                            TableReader ignored = engine.getReader(viewToken)
+                    ) {
+                        Assert.assertEquals("mv".equals(view) ? 3 : 0, reader.getPartitionCount());
+                        Assert.assertEquals(2, engine.getBusyReaderCount());
+                        execute("INSERT INTO " + view + " VALUES ('2023-12-01T00:00:00.000000Z', 'x', 1.0)");
+                        // one commit per row, with a TIMESTAMP and with a STRING for the designated timestamp
+                        execute("INSERT BATCH 1 INTO " + view + " SELECT timestamp_sequence('2023-12-02', 3_600_000_000L), 'y', x::DOUBLE FROM long_sequence(3)");
+                        execute("INSERT BATCH 1 INTO " + view + " SELECT '2023-12-03T0' || x || ':00:00.000000Z', 'z', x::DOUBLE FROM long_sequence(2)");
+                        assertExceptionNoLeakCheck(
+                                "INSERT INTO " + view + " VALUES ('2024-01-05T00:00:00.000000Z', 'x', 1.0)",
+                                0,
+                                "backfill row falls in or past the managed zone of materialized view [view=" + view
+                                        + ", maxRowTs=2024-01-05T00:00:00.000000Z, rowBucket=[2024-01-05T00:00:00.000000Z, 2024-01-05T01:00:00.000000Z), "
+                                        + "boundaryBucketFloor=2024-01-04T00:00:00.000000Z]; backfill bucket end must be at-or-before the boundary bucket floor"
+                        );
+                        Assert.assertEquals(2, engine.getBusyReaderCount());
+                    }
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    Assert.assertEquals(viewTxn + 6, engine.getTableSequencerAPI().lastTxn(viewToken));
+                    drainWalQueue();
+                    assertQuery(view + " WHERE sym != 'a'").noLeakCheck().timestamp("ts").returns("""
+                            ts\tsym\tprice
+                            2023-12-01T00:00:00.000000Z\tx\t1.0
+                            2023-12-02T00:00:00.000000Z\ty\t1.0
+                            2023-12-02T01:00:00.000000Z\ty\t2.0
+                            2023-12-02T02:00:00.000000Z\ty\t3.0
+                            2023-12-03T01:00:00.000000Z\tz\t1.0
+                            2023-12-03T02:00:00.000000Z\tz\t2.0
+                            """);
+                }
+                assertQuery("SELECT view_name, view_status, invalidation_reason FROM materialized_views() ORDER BY view_name")
+                        .noLeakCheck()
+                        .returns("""
+                                view_name\tview_status\tinvalidation_reason
+                                mv\tvalid\t
+                                mv_deferred\tvalid\t
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
     }
 
     @Test
@@ -246,6 +370,26 @@ public class MatViewReaderPoolRetryTest extends AbstractCairoTest {
                 setCurrentMicros(-1);
             }
         });
+    }
+
+    // A materialized view over the table of createBaseTable() that takes backfills up to 2024-01-04, a day before the
+    // newest base row.
+    private static void createBackfillableView(String viewName, String refreshClause) throws Exception {
+        execute("CREATE MATERIALIZED VIEW " + viewName + " " + refreshClause + " AS (SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h) PARTITION BY DAY");
+        drainWalAndMatViewQueues();
+        execute("ALTER MATERIALIZED VIEW " + viewName + " SET REFRESH LIMIT 1 DAY");
+        drainWalAndMatViewQueues();
+    }
+
+    private static void createBaseTable() throws Exception {
+        execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("""
+                INSERT INTO base VALUES
+                ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
+                ('a', 3.0, '2024-01-03T00:10:00.000000Z'),
+                ('a', 5.0, '2024-01-05T00:10:00.000000Z')
+                """);
+        drainWalQueue();
     }
 
     private void assertRetrying(MatViewState viewState, long lastRefreshBaseTxn, int attempts) throws Exception {

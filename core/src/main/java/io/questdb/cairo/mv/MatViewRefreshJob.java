@@ -2048,7 +2048,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // table's range: its replace commits remove those in writable partitions, as the truncate would.
                 final int viewTimestampType = walWriter.getMetadata().getTimestampType();
                 try (TxReader viewTxReader = new TxReader(configuration.getFilesFacade())) {
-                    loadViewTxn(viewTxReader, viewToken, viewTimestampType);
+                    loadViewTxn(configuration, viewTxReader, viewToken, viewTimestampType, PartitionBy.DAY);
                     if (viewTxReader.getRowCount() > 0) {
                         minTs = Math.min(minTs, driver.from(viewTxReader.getMinTimestamp(), viewTimestampType));
                         maxTs = Math.max(maxTs, driver.from(viewTxReader.getMaxTimestamp(), viewTimestampType));
@@ -4063,7 +4063,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return true;
         }
         try (TxReader viewTxReader = new TxReader(configuration.getFilesFacade())) {
-            loadViewTxn(viewTxReader, viewToken, viewTimestampType);
+            loadViewTxn(configuration, viewTxReader, viewToken, viewTimestampType, PartitionBy.DAY);
             for (int i = 0, n = viewTxReader.getPartitionCount(); i < n; i++) {
                 if (viewTxReader.isPartitionReadOnly(i)) {
                     return true;
@@ -4071,16 +4071,6 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
         }
         return false;
-    }
-
-    // Loads the view's applied _txn into the given reader. A full refresh reads the file directly rather than through a
-    // pooled table reader: it cannot go on without the flags, as clipSealedPartitions() does when the pool is
-    // exhausted, and a failure invalidates the view.
-    private void loadViewTxn(TxReader viewTxReader, TableToken viewToken, int viewTimestampType) {
-        final Path path = Path.PATH2.get().of(configuration.getDbRoot()).concat(viewToken).concat(TableUtils.TXN_FILE_NAME);
-        // Any PartitionBy does, as long as it is partitioned: the callers walk the partitions by index.
-        viewTxReader.ofRO(path.$(), viewTimestampType, PartitionBy.DAY);
-        TableUtils.safeReadTxn(viewTxReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
     }
 
     // A refresh reads the view's state before it takes the view lock, and a holder that released the lock
@@ -6129,6 +6119,26 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         return driver.fromMicros(
                 MatViewPeriods.periodStart(periodSampler, viewDefinition.getTimerTzRulesUs(), driver.toMicros(now) - delayUs)
         ) - 1;
+    }
+
+    /**
+     * Loads the view's applied {@code _txn} from its file into the given reader. A full refresh and the backfill check
+     * of {@link MatViewBackfillValidator} cannot go on without the flags of the view's partitions, as
+     * {@code clipSealedPartitions()} does when queries hold every pooled reader of the view, so they read the file
+     * directly. A failure here invalidates the view in a full refresh, and refuses the rows in the check.
+     * {@code viewPartitionBy} gives the partitions' ends. A full refresh only walks the partitions by index, so any
+     * partitioned unit does there.
+     */
+    static void loadViewTxn(
+            @NotNull CairoConfiguration configuration,
+            @NotNull TxReader viewTxReader,
+            @NotNull TableToken viewToken,
+            int viewTimestampType,
+            int viewPartitionBy
+    ) {
+        final Path path = Path.PATH2.get().of(configuration.getDbRoot()).concat(viewToken).concat(TableUtils.TXN_FILE_NAME);
+        viewTxReader.ofRO(path.$(), viewTimestampType, viewPartitionBy);
+        TableUtils.safeReadTxn(viewTxReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
     }
 
     private static class FiberRefreshTask extends FiberTask implements QuietCloseable {

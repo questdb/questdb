@@ -1,0 +1,78 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.tools;
+
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.EntryUnavailableException;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
+
+/**
+ * Holds every reader that a table's reader pool still has to give, as queries over the table can. Until it closes,
+ * {@code engine.getReader()} of the table throws {@link EntryUnavailableException}, unless a reader that another holder
+ * had when the pool ran out comes back.
+ */
+public final class ExhaustedReaderPool implements QuietCloseable {
+    private final CairoEngine engine;
+    private final ObjList<TableReader> readers = new ObjList<>();
+    private final TableToken tableToken;
+
+    public ExhaustedReaderPool(CairoEngine engine, TableToken tableToken) {
+        this.engine = engine;
+        this.tableToken = tableToken;
+        takeFreeReaders();
+    }
+
+    @Override
+    public void close() {
+        Misc.freeObjListAndClear(readers);
+    }
+
+    /**
+     * The number of readers that this holds.
+     */
+    public int size() {
+        return readers.size();
+    }
+
+    /**
+     * Takes the readers that came back to the pool after it ran out.
+     */
+    public void takeFreeReaders() {
+        try {
+            while (true) {
+                readers.add(engine.getReader(tableToken));
+            }
+        } catch (EntryUnavailableException e) {
+            // the pool has no reader left
+        } catch (Throwable th) {
+            close();
+            throw th;
+        }
+    }
+}

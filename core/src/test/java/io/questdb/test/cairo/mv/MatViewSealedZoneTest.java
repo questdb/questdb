@@ -46,6 +46,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.WalEventCursor;
+import io.questdb.cairo.wal.WalPreCommitValidator;
 import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.cairo.wal.WalTxnTypeHandler;
 import io.questdb.cairo.wal.WalUtils;
@@ -57,6 +58,8 @@ import io.questdb.log.LogFactory;
 import io.questdb.mp.Job;
 import io.questdb.std.Files;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
+import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -68,6 +71,7 @@ import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -75,9 +79,18 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import java.time.DayOfWeek;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
+import java.time.temporal.TemporalAdjusters;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -97,6 +110,8 @@ import java.util.function.Supplier;
  */
 @RunWith(Parameterized.class)
 public class MatViewSealedZoneTest extends AbstractCairoTest {
+    // the backfills of a round of testBackfillCheckFollowsPartitionFlagsFuzz()
+    private static final int BACKFILLS_PER_SEALED_LAYOUT = 40;
     // A WAL event type of a downstream distribution, see WalTxnType. Its payload is the timestamp of the partition
     // that its apply makes delta-active, as Enterprise's PARTITION_DELTA_SWITCH does.
     private static final byte DELTA_SWITCH_TXN_TYPE = 65;
@@ -121,6 +136,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     // given view.
     private static final String KEEPING_TRUNCATE_LOG = " I i\\.q\\.c\\.TableWriter removed partitions that are not read-only \\(soft truncated\\) \\[name=%s~";
     private static final Log LOG = LogFactory.getLog(MatViewSealedZoneTest.class);
+    private static final String[] PARTITION_UNITS = {"15 MINUTES", "HOUR", "DAY", "WEEK", "MONTH", "YEAR"};
     // The log line of the WAL apply's skip of a read-only partition, at the given level, for the given table.
     private static final String READ_ONLY_SKIP_LOG = " %s i\\.q\\.c\\.TableWriter o3 ignoring write on read-only partition \\[table=%s~";
     // As DELTA_SWITCH_TXN_TYPE, converts the partition to Parquet and marks it as uploaded, so that it reads as
@@ -129,7 +145,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     // As DELTA_SWITCH_TXN_TYPE, makes the partition read-only, as Enterprise's PARTITION_SEAL does.
     private static final byte SEAL_TXN_TYPE = 64;
     private static final String VIEW_SQL = "SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h";
-    // The failure that the next engine.getReader() of view price_1h throws, or null, see the engine's getReader().
+    // The failure that the next engine.getReader() of a view throws, or null, see the engine's getReader().
     private static final AtomicReference<Supplier<CairoException>> viewReaderFailure = new AtomicReference<>();
     private static volatile String sealableViewName;
     private final TestTimestampType timestampType;
@@ -157,7 +173,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             // read-only partitions. SQL queries take another one.
             @Override
             public TableReader getReader(TableToken tableToken) {
-                if (tableToken.getTableName().equals("price_1h")) {
+                if (tableToken.isMatView()) {
                     final Supplier<CairoException> failure = viewReaderFailure.getAndSet(null);
                     if (failure != null) {
                         throw failure.get();
@@ -183,6 +199,97 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         // wal_transactions() reports the timestamp range and the row count of a transaction only from the chunked
         // sequencer log
         setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 100);
+    }
+
+    @Test
+    public void testBackfillAtEdgesOfSealedPartitionOfEachUnit() throws Exception {
+        // For each partition unit, a read-only partition refuses its first and its last timestamp, and the timestamps
+        // right before and right after it land. The view has no partition next to the read-only one, so the unit alone
+        // tells where it starts and ends. The check answers the same with a free reader of the view, and from the
+        // view's files while queries hold them all.
+        final String[][] sealedPartitions = {
+                // the partition unit, the partition's first timestamp, and the first one after it
+                {"15 MINUTES", "2024-02-29T05:15:00", "2024-02-29T05:30:00"},
+                {"HOUR", "2024-02-29T05:00:00", "2024-02-29T06:00:00"},
+                {"DAY", "2024-02-29T00:00:00", "2024-03-01T00:00:00"},
+                {"WEEK", "2024-02-26T00:00:00", "2024-03-04T00:00:00"},
+                {"MONTH", "2024-02-01T00:00:00", "2024-03-01T00:00:00"},
+                {"YEAR", "2024-01-01T00:00:00", "2025-01-01T00:00:00"}
+        };
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2030-01-01T00:00:00.000000Z");
+            for (String[] sealedPartition : sealedPartitions) {
+                final long lo = ts(sealedPartition[1]);
+                final long hi = ts(sealedPartition[2]);
+                createBase();
+                execute("CREATE MATERIALIZED VIEW v AS (SELECT * FROM base) PARTITION BY " + sealedPartition[0]);
+                execute("INSERT INTO base VALUES ('a', 1.0, '2020-06-15'), ('b', 2.0, '" + tsLiteral(lo) + "'), ('c', 3.0, '2029-06-15')");
+                drainWalAndMatViewQueues();
+                execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 DAY");
+                drainWalAndMatViewQueues();
+                appendPartitionEvent("v", SEAL_TXN_TYPE, lo);
+                drainWalQueue();
+
+                final Backfills backfills = new Backfills();
+                for (boolean isViewReaderBusy : new boolean[]{false, true}) {
+                    if (isViewReaderBusy) {
+                        failViewReaders();
+                    }
+                    backfills.assertRefused(lo, lo);
+                    backfills.assertRefused(lo, hi - 1);
+                    backfills.assertAccepted(lo - 1);
+                    backfills.assertAccepted(hi);
+                    viewReaderFailure.set(null);
+                }
+                drainWalQueue();
+                backfills.assertRows();
+                execute("DROP MATERIALIZED VIEW v");
+                execute("DROP TABLE base");
+                drainWalQueue();
+            }
+        });
+    }
+
+    @Test
+    public void testBackfillCheckFollowsPartitionFlagsFuzz() throws Exception {
+        // See runSealedLayoutRound(). The first round's view has so many partitions that its _txn file outgrows a page.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        final int rounds = Integer.getInteger("questdb.fuzz.matview.backfill.rounds", 3);
+        final SealedLayoutCounts counts = new SealedLayoutCounts();
+        assertMemoryLeak(() -> {
+            runSealedLayoutRound(rnd, "HOUR", 300, counts);
+            for (int round = 0; round < rounds; round++) {
+                runSealedLayoutRound(rnd, PARTITION_UNITS[rnd.nextInt(PARTITION_UNITS.length)], 1 + rnd.nextInt(12), counts);
+            }
+        });
+        LOG.info().$("fuzz: backfills around sealed partitions ").$(counts.toString()).$();
+        Assert.assertTrue(counts.toString(), counts.acceptedWithFreeReader > 0);
+        Assert.assertTrue(counts.toString(), counts.acceptedWithBusyReader > 0);
+        Assert.assertTrue(counts.toString(), counts.refusedWithFreeReader > 0);
+        Assert.assertTrue(counts.toString(), counts.refusedWithBusyReader > 0);
+    }
+
+    @Test
+    public void testBackfillCheckFuzzReachesEveryShape() throws Exception {
+        // Pins, over a fixed seed, how often testBackfillCheckFollowsPartitionFlagsFuzz() accepts and refuses backfills
+        // with a free and with a busy reader of the view, and refuses them at a Parquet partition, and at a partition
+        // that follows the one its walk starts at.
+        final Rnd rnd = new Rnd(4248, 48);
+        final SealedLayoutCounts counts = new SealedLayoutCounts();
+        assertMemoryLeak(() -> {
+            for (String unit : PARTITION_UNITS) {
+                runSealedLayoutRound(rnd, unit, 12, counts);
+            }
+        });
+        LOG.info().$("fuzz: backfills around sealed partitions ").$(counts.toString()).$();
+        // the seed gives 36, 81, 62, 61, 86 and 77 for TIMESTAMP, and 36, 90, 62, 52, 76 and 67 for TIMESTAMP_NS; the
+        // floors are half of the lower ones
+        Assert.assertTrue(counts.toString(), counts.acceptedWithFreeReader >= 18);
+        Assert.assertTrue(counts.toString(), counts.acceptedWithBusyReader >= 40);
+        Assert.assertTrue(counts.toString(), counts.refusedWithFreeReader >= 31);
+        Assert.assertTrue(counts.toString(), counts.refusedWithBusyReader >= 26);
+        Assert.assertTrue(counts.toString(), counts.refusedAtParquetPartition >= 38);
+        Assert.assertTrue(counts.toString(), counts.refusedPastFirstRow >= 33);
     }
 
     @Test
@@ -223,104 +330,247 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
 
     @Test
     public void testBackfillIntoSealedPartitionIsRefused() throws Exception {
-        // A view with REFRESH LIMIT takes user rows below its limit, the frozen zone. The WAL apply would skip the
-        // rows of a read-only partition, so a commit whose rows can fall into one is refused, before it reaches the
-        // view's WAL. A commit into a writable partition of the frozen zone, also one whose floor partition is
-        // read-only but ends before the commit's first row, is accepted.
-        assertMemoryLeak(() -> {
-            currentMicros = parseFloorPartialTimestamp("2024-01-10T00:00:00.000000Z");
-            createBase();
-            execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ") PARTITION BY DAY");
-            execute("""
-                    INSERT INTO base VALUES
-                    ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
-                    ('c', 3.0, '2024-01-03T00:10:00.000000Z'),
-                    ('e', 5.0, '2024-01-05T00:10:00.000000Z'),
-                    ('i', 9.0, '2024-01-09T00:10:00.000000Z')
-                    """);
-            drainWalAndMatViewQueues();
-            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 DAYS");
-            drainWalAndMatViewQueues();
-            seal("price_1h", "2024-01-03");
+        assertBackfillFollowsReadOnlyPartitions(false);
+    }
+
+    @Test
+    public void testBackfillIntoSplitPartitionWithSealedFirstPart() throws Exception {
+        assertBackfillIntoSplitPartition(true);
+    }
+
+    @Test
+    public void testBackfillIntoSplitPartitionWithSealedLastPart() throws Exception {
+        assertBackfillIntoSplitPartition(false);
+    }
+
+    @Test
+    public void testBackfillRefusalCarriesSchemaMismatchMarker() throws Exception {
+        assertBackfillRefusalCarriesSchemaMismatchMarker(false);
+    }
+
+    @Test
+    public void testBackfillRefusalWithBusyViewReaderCarriesSchemaMismatchMarker() throws Exception {
+        assertBackfillRefusalCarriesSchemaMismatchMarker(true);
+    }
+
+    @Test
+    public void testBackfillWithBusyViewReaderAndUnreadableViewMeta() throws Exception {
+        // Queries hold every pooled reader of the view, so the check reads the view's partition unit from its _meta
+        // file. As a table reader does, it waits for a file that is missing for a moment, and the backfill lands. A
+        // file that stays missing past the spin lock timeout refuses the backfill, and the view's WAL gets nothing.
+        // Each open of the missing file moves the clock on by a second, as the wait compares the clock with its
+        // deadline.
+        final AtomicInteger failingOpens = new AtomicInteger();
+        final AtomicInteger opens = new AtomicInteger();
+        final StringSink viewMetaFile = new StringSink();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            private boolean isErrnoPending;
+
+            @Override
+            public int errno() {
+                if (isErrnoPending) {
+                    isErrnoPending = false;
+                    return CairoException.ERRNO_FILE_DOES_NOT_EXIST;
+                }
+                return super.errno();
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                if (viewMetaFile.length() > 0 && Utf8s.endsWithAscii(name, viewMetaFile)) {
+                    opens.incrementAndGet();
+                    if (failingOpens.get() > 0) {
+                        failingOpens.decrementAndGet();
+                        currentMicros += 1_000_000L;
+                        isErrnoPending = true;
+                        return -1;
+                    }
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createBackfillableView();
+            viewMetaFile.put(engine.verifyTableName("price_1h").getDirName()).put(Files.SEPARATOR).put(TableUtils.META_FILE_NAME);
             final long viewTxns = walTxnCount("price_1h");
+            final String insertSql = "INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-02T05:00:00") + "', 'x', 10.0)";
 
-            // into the sealed day
-            assertExceptionNoLeakCheck(
-                    "INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-03T05:00:00") + "', 'x', 10.0)",
-                    0,
-                    "backfill rows fall into a read-only partition of materialized view [view=price_1h, minRowTs="
-                            + tsLiteral("2024-01-03T05:00:00") + ", maxRowTs=" + tsLiteral("2024-01-03T05:00:00")
-                            + ", partitionTs=" + tsLiteral("2024-01-03T00:00:00") + ']'
-            );
-            // across the sealed day, without a row in it
-            assertExceptionNoLeakCheck(
-                    "INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-02T05:00:00") + "', 'x', 10.0), ('"
-                            + tsLiteral("2024-01-04T05:00:00") + "', 'y', 20.0)",
-                    0,
-                    "backfill rows fall into a read-only partition of materialized view [view=price_1h, minRowTs="
-                            + tsLiteral("2024-01-02T05:00:00") + ", maxRowTs=" + tsLiteral("2024-01-04T05:00:00")
-                            + ", partitionTs=" + tsLiteral("2024-01-03T00:00:00") + ']'
-            );
-            Assert.assertEquals(viewTxns, walTxnCount("price_1h"));
+            failViewReaders();
+            opens.set(0);
+            failingOpens.set(1);
+            execute(insertSql);
+            Assert.assertEquals("the check must open the view's _meta again", 2, opens.get());
+            Assert.assertEquals(viewTxns + 1, walTxnCount("price_1h"));
 
-            // Into a writable day without a partition. The sealed 2024-01-03 is the partition with the greatest start
-            // at or before the row, and it ends before it, at its partition ceiling and before the next partition.
-            execute("INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-04T05:00:00") + "', 'x', 10.0)");
-            // into a writable day before the sealed one
-            execute("INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-02T05:00:00") + "', 'y', 20.0)");
+            failingOpens.set(Integer.MAX_VALUE);
+            assertExceptionNoLeakCheck(
+                    insertSql,
+                    0,
+                    "Metadata read timeout [src=writer, timeout=" + configuration.getSpinLockTimeout()
+                            + "ms, err=could not open, file does not exist: " + configuration.getDbRoot() + Files.SEPARATOR + viewMetaFile + "]]"
+            );
+            failingOpens.set(0);
+            Assert.assertEquals(viewTxns + 1, walTxnCount("price_1h"));
+
+            viewReaderFailure.set(null);
             drainWalAndMatViewQueues();
-            Assert.assertEquals(viewTxns + 2, walTxnCount("price_1h"));
-            assertQuery("price_1h ORDER BY ts, sym").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
+            assertViewRows("price_1h", """
                     ts\tsym\tprice
                     2024-01-01T00:00:00.000000Z\ta\t1.0
-                    2024-01-02T05:00:00.000000Z\ty\t20.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-02T05:00:00.000000Z\tx\t10.0
                     2024-01-03T00:00:00.000000Z\tc\t3.0
-                    2024-01-04T05:00:00.000000Z\tx\t10.0
-                    2024-01-05T00:00:00.000000Z\te\t5.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
                     2024-01-09T00:00:00.000000Z\ti\t9.0
-                    """));
+                    """);
             assertViewValid("price_1h");
         });
     }
 
     @Test
-    public void testBackfillRefusalCarriesSchemaMismatchMarker() throws Exception {
-        // The refusal repeats when the client sends the same rows again, so it carries the marker that tells the
-        // ingestion protocols not to retry. The read-only partition is the view's last one here: the MANUAL view has
-        // not refreshed the base's row of 2024-01-09, which moves the limit past the view's last day.
+    public void testBackfillWithBusyViewReaderAndUnreadableViewTxnIsRefused() throws Exception {
+        // Queries hold every pooled reader of the view, and the check cannot open the view's _txn file either, so it
+        // cannot tell the read-only partitions: it refuses the backfill with that failure, and the view's WAL gets
+        // nothing. The same INSERT then lands, while the readers are still busy.
+        final UnreadableViewTxnFacade ff = new UnreadableViewTxnFacade();
+        assertMemoryLeak(ff, () -> {
+            createBackfillableView();
+            seal("price_1h", "2024-01-03");
+            ff.ofView("price_1h");
+            final long viewTxns = walTxnCount("price_1h");
+            final String insertSql = "INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-02T05:00:00") + "', 'x', 10.0)";
+
+            failViewReaders();
+            ff.isFailureArmed.set(true);
+            assertExceptionNoLeakCheck(
+                    insertSql,
+                    0,
+                    "could not open txn file [path=" + configuration.getDbRoot() + Files.SEPARATOR + ff.viewTxnFile + ", len=-1, errno="
+            );
+            Assert.assertFalse("the check must read the view's _txn", ff.isFailureArmed.get());
+            Assert.assertEquals(viewTxns, walTxnCount("price_1h"));
+
+            execute(insertSql);
+            Assert.assertEquals(viewTxns + 1, walTxnCount("price_1h"));
+            viewReaderFailure.set(null);
+            drainWalAndMatViewQueues();
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-02T05:00:00.000000Z\tx\t10.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    2024-01-09T00:00:00.000000Z\ti\t9.0
+                    """);
+            assertViewValid("price_1h");
+        });
+    }
+
+    @Test
+    public void testBackfillWithBusyViewReaderFollowsReadOnlyPartitions() throws Exception {
+        // Queries can hold every pooled reader of the view, which says nothing about the rows: the check then reads the
+        // view's read-only partitions from the view's files, and answers as with a free reader.
+        assertBackfillFollowsReadOnlyPartitions(true);
+    }
+
+    @Test
+    public void testBackfillWithBusyViewReaderFollowsSealAndDropOfDay() throws Exception {
+        // While queries hold every pooled reader of the view, each check reads the view's applied partitions anew: a
+        // day takes a row while it is writable, refuses the same row once its seal has applied, and takes it once the
+        // drop of the sealed day has.
         assertMemoryLeak(() -> {
-            currentMicros = parseFloorPartialTimestamp("2024-01-10T00:00:00.000000Z");
-            createBase();
-            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL AS (" + VIEW_SQL + ") PARTITION BY DAY");
-            insertFourDays("base");
+            createBackfillableView();
+            failViewReaders();
+            final String insertSql = "INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-03T05:00:00") + "', 'x', 10.0)";
+            execute(insertSql);
+            seal("price_1h", "2024-01-03");
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-03T05:00:00.000000Z\tx\t10.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    2024-01-09T00:00:00.000000Z\ti\t9.0
+                    """);
+
+            final long viewTxns = walTxnCount("price_1h");
+            assertExceptionNoLeakCheck(
+                    insertSql,
+                    0,
+                    sealedRefusal("price_1h", ts("2024-01-03T05:00:00"), ts("2024-01-03T05:00:00"), ts("2024-01-03T00:00:00"))
+            );
+            Assert.assertEquals(viewTxns, walTxnCount("price_1h"));
+
+            execute("ALTER MATERIALIZED VIEW price_1h DROP PARTITION LIST '2024-01-03'");
             drainWalQueue();
-            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            execute(insertSql);
+            viewReaderFailure.set(null);
             drainWalAndMatViewQueues();
-            assertViewRows("price_1h", FOUR_DAYS);
-            execute("INSERT INTO base VALUES ('i', 9.0, '2024-01-09T00:10:00.000000Z')");
-            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 DAYS");
-            drainWalAndMatViewQueues();
-            seal("price_1h", "2024-01-04");
-            final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, engine.verifyTableName("price_1h"));
-            try {
-                validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, ts("2024-01-04T05:00:00"), ts("2024-01-04T06:00:00"));
-                Assert.fail("expected the refusal of rows in a read-only partition");
-            } catch (CairoException e) {
-                TestUtils.assertEquals(
-                        "backfill rows fall into a read-only partition of materialized view [view=price_1h, minRowTs="
-                                + tsLiteral("2024-01-04T05:00:00") + ", maxRowTs=" + tsLiteral("2024-01-04T06:00:00")
-                                + ", partitionTs=" + tsLiteral("2024-01-04T00:00:00") + ']',
-                        e.getFlyweightMessage()
-                );
-                Assert.assertTrue(e.isSchemaMismatch());
-                Assert.assertFalse(e.isCritical());
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T05:00:00.000000Z\tx\t10.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    2024-01-09T00:00:00.000000Z\ti\t9.0
+                    """);
+            assertViewValid("price_1h");
+        });
+    }
+
+    @Test
+    public void testBackfillWithBusyViewReaderMeetsSealThatAppliesDuringCheck() throws Exception {
+        // The view's WAL holds a seal of the day that a backfill writes into, and queries hold every pooled reader of
+        // the view. The WAL apply, on a thread of its own, applies the seal at the moment the check opens the view's
+        // _txn file: the check reads the partition as read-only, and refuses the row that the apply would drop.
+        final AtomicBoolean isApplyArmed = new AtomicBoolean();
+        final StringSink viewTxnFile = new StringSink();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (viewTxnFile.length() > 0 && Utf8s.endsWithAscii(name, viewTxnFile) && isApplyArmed.compareAndSet(true, false)) {
+                    CompletableFuture.runAsync(() -> {
+                        try {
+                            drainWalQueue();
+                        } finally {
+                            Path.clearThreadLocals();
+                        }
+                    }).orTimeout(60, TimeUnit.SECONDS).join();
+                }
+                return super.openRO(name);
             }
-            // the refresh job's writes pass
-            validator.validate(WalTxnType.MAT_VIEW_DATA, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE, ts("2024-01-04T05:00:00"), ts("2024-01-04T06:00:00"));
-            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE, ts("2024-01-04T05:00:00"), ts("2024-01-04T06:00:00"));
-            // as do rows in a writable partition of the frozen zone, and rows after the sealed last partition
-            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, ts("2024-01-03T05:00:00"), ts("2024-01-03T06:00:00"));
-            validator.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, ts("2024-01-05T05:00:00"), ts("2024-01-05T06:00:00"));
+        };
+        assertMemoryLeak(ff, () -> {
+            createBackfillableView();
+            viewTxnFile.put(engine.verifyTableName("price_1h").getDirName()).put(Files.SEPARATOR).put(TableUtils.TXN_FILE_NAME);
+            appendSeal("price_1h", "2024-01-03");
+            final long viewTxns = walTxnCount("price_1h");
+
+            failViewReaders();
+            isApplyArmed.set(true);
+            try {
+                assertExceptionNoLeakCheck(
+                        "INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-03T05:00:00") + "', 'x', 10.0)",
+                        0,
+                        sealedRefusal("price_1h", ts("2024-01-03T05:00:00"), ts("2024-01-03T05:00:00"), ts("2024-01-03T00:00:00"))
+                );
+                Assert.assertFalse("the check must open the view's _txn", isApplyArmed.get());
+            } finally {
+                isApplyArmed.set(false);
+            }
+            viewReaderFailure.set(null);
+            Assert.assertEquals(viewTxns, walTxnCount("price_1h"));
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-01\tfalse
+                    2024-01-02\tfalse
+                    2024-01-03\ttrue
+                    2024-01-04\tfalse
+                    2024-01-09\tfalse
+                    """);
+            assertViewValid("price_1h");
         });
     }
 
@@ -938,29 +1188,19 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         // it decides whether to truncate. When it cannot read the view's _txn there, the refresh fails before it writes
         // anything: the view keeps every row, the sealed day and the rows of the day its base dropped, and turns
         // invalid with the failure as the reason. The next full refresh keeps the sealed day and rebuilds the rest.
-        final AtomicBoolean isFailureArmed = new AtomicBoolean();
-        final StringSink viewTxnFile = new StringSink();
-        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
-            @Override
-            public long length(LPSZ name) {
-                if (viewTxnFile.length() > 0 && Utf8s.endsWithAscii(name, viewTxnFile) && isFailureArmed.compareAndSet(true, false)) {
-                    return -1;
-                }
-                return super.length(name);
-            }
-        };
+        final UnreadableViewTxnFacade ff = new UnreadableViewTxnFacade();
         assertMemoryLeak(ff, () -> {
             createBaseAndView();
-            viewTxnFile.put(engine.verifyTableName("price_1h").getDirName()).put(Files.SEPARATOR).put(TableUtils.TXN_FILE_NAME);
+            ff.ofView("price_1h");
             seal("price_1h", "2024-01-01");
             execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01', '2024-01-02'");
             drainWalAndMatViewQueues();
             final long viewTxns = walTxnCount("price_1h");
 
             execute("REFRESH MATERIALIZED VIEW price_1h FULL");
-            isFailureArmed.set(true);
+            ff.isFailureArmed.set(true);
             drainMatViewQueue(engine);
-            Assert.assertFalse("the full refresh must read the view's _txn", isFailureArmed.get());
+            Assert.assertFalse("the full refresh must read the view's _txn", ff.isFailureArmed.get());
             drainWalQueue();
             // the view state event of the invalidation, and no truncate
             assertViewTxns("price_1h", viewTxns, """
@@ -982,7 +1222,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 Assert.assertTrue(cursor.hasNext());
                 TestUtils.assertEquals("invalid", cursor.getRecord().getStrA(0));
                 TestUtils.assertContains(cursor.getRecord().getStrA(1), "could not open txn file");
-                TestUtils.assertContains(cursor.getRecord().getStrA(1), viewTxnFile);
+                TestUtils.assertContains(cursor.getRecord().getStrA(1), ff.viewTxnFile);
             }
 
             execute("REFRESH MATERIALIZED VIEW price_1h FULL");
@@ -2211,6 +2451,172 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         drainWalQueue();
     }
 
+    // A view with REFRESH LIMIT takes user rows below its limit, the frozen zone. The WAL apply would skip the rows of
+    // a read-only partition, so a commit whose rows can fall into one is refused, before it reaches the view's WAL. A
+    // commit into a writable partition of the frozen zone, also one whose floor partition is read-only but ends before
+    // the commit's first row, is accepted. isViewReaderBusy says whether queries hold every pooled reader of the view.
+    private void assertBackfillFollowsReadOnlyPartitions(boolean isViewReaderBusy) throws Exception {
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-10T00:00:00.000000Z");
+            createBase();
+            execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
+                    ('c', 3.0, '2024-01-03T00:10:00.000000Z'),
+                    ('e', 5.0, '2024-01-05T00:10:00.000000Z'),
+                    ('i', 9.0, '2024-01-09T00:10:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 DAYS");
+            drainWalAndMatViewQueues();
+            seal("price_1h", "2024-01-03");
+            final long viewTxns = walTxnCount("price_1h");
+            if (isViewReaderBusy) {
+                failViewReaders();
+            }
+
+            // into the sealed day
+            assertExceptionNoLeakCheck(
+                    "INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-03T05:00:00") + "', 'x', 10.0)",
+                    0,
+                    "backfill rows fall into a read-only partition of materialized view [view=price_1h, minRowTs="
+                            + tsLiteral("2024-01-03T05:00:00") + ", maxRowTs=" + tsLiteral("2024-01-03T05:00:00")
+                            + ", partitionTs=" + tsLiteral("2024-01-03T00:00:00") + ']'
+            );
+            // across the sealed day, without a row in it
+            assertExceptionNoLeakCheck(
+                    "INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-02T05:00:00") + "', 'x', 10.0), ('"
+                            + tsLiteral("2024-01-04T05:00:00") + "', 'y', 20.0)",
+                    0,
+                    "backfill rows fall into a read-only partition of materialized view [view=price_1h, minRowTs="
+                            + tsLiteral("2024-01-02T05:00:00") + ", maxRowTs=" + tsLiteral("2024-01-04T05:00:00")
+                            + ", partitionTs=" + tsLiteral("2024-01-03T00:00:00") + ']'
+            );
+            Assert.assertEquals(viewTxns, walTxnCount("price_1h"));
+
+            // Into a writable day without a partition. The sealed 2024-01-03 is the partition with the greatest start
+            // at or before the row, and it ends before it, at its partition ceiling and before the next partition.
+            execute("INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-04T05:00:00") + "', 'x', 10.0)");
+            // into a writable day before the sealed one
+            execute("INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-02T05:00:00") + "', 'y', 20.0)");
+            viewReaderFailure.set(null);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(viewTxns + 2, walTxnCount("price_1h"));
+            assertQuery("price_1h ORDER BY ts, sym").timestamp("ts").noLeakCheck().expectSize().returns(replaceTs("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T05:00:00.000000Z\ty\t20.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T05:00:00.000000Z\tx\t10.0
+                    2024-01-05T00:00:00.000000Z\te\t5.0
+                    2024-01-09T00:00:00.000000Z\ti\t9.0
+                    """));
+            assertViewValid("price_1h");
+        });
+    }
+
+    // Backfills passthrough view v, whose 2024-01-01 is split right after 20:00 and has one of the two parts sealed,
+    // with a free reader of the view and while queries hold them all. The view refuses rows in the sealed part and rows
+    // on both sides of its edge, takes rows in the other part and, with the first part sealed, in the next day too, and
+    // the sealed part keeps its rows.
+    private void assertBackfillIntoSplitPartition(boolean isFirstPartSealed) throws Exception {
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-10T00:00:00.000000Z");
+            final long splitPartTimestamp = createViewWithSplitPartition();
+            execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+            drainWalAndMatViewQueues();
+            final long firstPartTimestamp = ts("2024-01-01T00:00:00");
+            appendPartitionEvent("v", SEAL_TXN_TYPE, isFirstPartSealed ? firstPartTimestamp : splitPartTimestamp);
+            drainWalQueue();
+
+            final long rowInFirstPart = ts("2024-01-01T05:00:30");
+            final long lastOfFirstPart = splitPartTimestamp - 1;
+            final long rowInLastPart = ts("2024-01-01T21:00:30");
+            final Backfills backfills = new Backfills();
+            for (boolean isViewReaderBusy : new boolean[]{false, true}) {
+                if (isViewReaderBusy) {
+                    failViewReaders();
+                }
+                if (isFirstPartSealed) {
+                    backfills.assertRefused(firstPartTimestamp, rowInFirstPart);
+                    backfills.assertRefused(firstPartTimestamp, lastOfFirstPart);
+                    backfills.assertRefused(firstPartTimestamp, lastOfFirstPart, splitPartTimestamp);
+                    backfills.assertAccepted(splitPartTimestamp);
+                    backfills.assertAccepted(rowInLastPart);
+                    backfills.assertAccepted(splitPartTimestamp, ts("2024-01-02T00:00:30"));
+                } else {
+                    backfills.assertRefused(splitPartTimestamp, splitPartTimestamp);
+                    backfills.assertRefused(splitPartTimestamp, rowInLastPart);
+                    backfills.assertRefused(splitPartTimestamp, rowInFirstPart, rowInLastPart);
+                    backfills.assertAccepted(rowInFirstPart);
+                    backfills.assertAccepted(lastOfFirstPart);
+                    backfills.assertAccepted(rowInFirstPart, lastOfFirstPart);
+                }
+                viewReaderFailure.set(null);
+            }
+            drainWalAndMatViewQueues();
+            backfills.assertRows();
+            assertQuery("SELECT minTimestamp, numRows FROM table_partitions('v') WHERE readOnly")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns(replaceTs("minTimestamp\tnumRows\n" + (isFirstPartSealed ? "2024-01-01T00:00:00.000000Z\t1201\n" : "2024-01-01T20:01:00.000000Z\t319\n")));
+            assertViewValid("v");
+        });
+    }
+
+    // The refusal repeats when the client sends the same rows again, so it carries the marker that tells the ingestion
+    // protocols not to retry, both in the check that a protocol runs before a request commits and in the check of the
+    // commit. The read-only partition is the view's last one here: the MANUAL view has not refreshed the base's row of
+    // 2024-01-09, which moves the limit past the view's last day. isViewReaderBusy says whether queries hold every
+    // pooled reader of the view.
+    private void assertBackfillRefusalCarriesSchemaMismatchMarker(boolean isViewReaderBusy) throws Exception {
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-10T00:00:00.000000Z");
+            createBase();
+            execute("CREATE MATERIALIZED VIEW price_1h REFRESH MANUAL AS (" + VIEW_SQL + ") PARTITION BY DAY");
+            insertFourDays("base");
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainWalAndMatViewQueues();
+            assertViewRows("price_1h", FOUR_DAYS);
+            execute("INSERT INTO base VALUES ('i', 9.0, '2024-01-09T00:10:00.000000Z')");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 DAYS");
+            drainWalAndMatViewQueues();
+            seal("price_1h", "2024-01-04");
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final MatViewBackfillValidator validator = new MatViewBackfillValidator(engine, viewToken);
+            if (isViewReaderBusy) {
+                failViewReaders();
+            }
+            for (boolean isPrecheck : new boolean[]{true, false}) {
+                final WalPreCommitValidator check = isPrecheck ? validator::precheck : validator;
+                try {
+                    check.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, ts("2024-01-04T05:00:00"), ts("2024-01-04T06:00:00"));
+                    Assert.fail("expected the refusal of rows in a read-only partition");
+                } catch (CairoException e) {
+                    TestUtils.assertEquals(
+                            "backfill rows fall into a read-only partition of materialized view [view=price_1h, minRowTs="
+                                    + tsLiteral("2024-01-04T05:00:00") + ", maxRowTs=" + tsLiteral("2024-01-04T06:00:00")
+                                    + ", partitionTs=" + tsLiteral("2024-01-04T00:00:00") + ']',
+                            e.getFlyweightMessage()
+                    );
+                    Assert.assertTrue(e.isSchemaMismatch());
+                    Assert.assertFalse(e.isCritical());
+                }
+                // the refresh job's writes pass
+                check.validate(WalTxnType.MAT_VIEW_DATA, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE, ts("2024-01-04T05:00:00"), ts("2024-01-04T06:00:00"));
+                check.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE, ts("2024-01-04T05:00:00"), ts("2024-01-04T06:00:00"));
+                // as do rows in a writable partition of the frozen zone, and rows after the sealed last partition
+                check.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, ts("2024-01-03T05:00:00"), ts("2024-01-03T06:00:00"));
+                check.validate(WalTxnType.DATA, WalUtils.WAL_DEDUP_MODE_DEFAULT, ts("2024-01-05T05:00:00"), ts("2024-01-05T06:00:00"));
+                // only the check of a commit records the rows it accepts: the last bucket's end plus the limit
+                Assert.assertEquals(isPrecheck ? Long.MIN_VALUE : ts("2024-01-07T07:00:00"), getViewState(viewToken).getAcceptedBackfillFrontier());
+            }
+            viewReaderFailure.set(null);
+        });
+    }
+
     // Seals the view's partition of sealedDay, and writes a replace commit with the given rows straight into the
     // view's WAL, as a refresh that read the view's partitions before the seal applied does. The apply skips the
     // sealed partition and applies the commit to the others, and logs the skip at INFO: for a view it is a race,
@@ -2379,25 +2785,8 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     // the base's rows: had the truncate removed the writable part, the commit could not bring its rows back. The base
     // no longer holds 2024-01-02, and neither does the view.
     private void assertTruncateKeepsSplitPartitionWithSealedPart(boolean isFirstPartSealed) throws Exception {
-        // Merge-append folds a backdated write into the partition instead of splitting it.
-        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
-        setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 4 << 10);
-        setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 2);
         assertMemoryLeak(() -> {
-            createBase();
-            execute("CREATE MATERIALIZED VIEW v AS (SELECT * FROM base) PARTITION BY DAY");
-            // 1_320 rows a minute apart from 00:00
-            execute("INSERT INTO base SELECT 'a', x, timestamp_sequence('2024-01-01', 60_000_000L) FROM long_sequence(1_320)");
-            drainWalAndMatViewQueues();
-            // the out-of-order write splits 2024-01-01 at 20:01
-            execute("INSERT INTO base SELECT 'b', -x, timestamp_sequence('2024-01-01T20:01', 1_000_000L) FROM long_sequence(200)");
-            drainWalAndMatViewQueues();
-            execute("""
-                    INSERT INTO base VALUES
-                    ('c', 1.0, '2024-01-02T01:00:00.000000Z'),
-                    ('d', 1.0, '2024-01-03T01:00:00.000000Z')
-                    """);
-            drainWalAndMatViewQueues();
+            final long splitPartTimestamp = createViewWithSplitPartition();
             execute("ALTER TABLE base DROP PARTITION LIST '2024-01-02'");
             drainWalAndMatViewQueues();
             assertSplitPartitions("""
@@ -2407,12 +2796,6 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                     2024-01-02T01:00:00.000000Z\t1\tfalse
                     2024-01-03T01:00:00.000000Z\t1\tfalse
                     """);
-            final long splitPartTimestamp;
-            try (TableReader reader = engine.getReader("v")) {
-                splitPartTimestamp = reader.getPartitionTimestampByIndex(1);
-            }
-            // the second part starts right after the last row of the first one
-            Assert.assertEquals(ts("2024-01-01T20:00:00") + 1, splitPartTimestamp);
             appendPartitionEvent("v", SEAL_TXN_TYPE, isFirstPartSealed ? ts("2024-01-01T00:00:00") : splitPartTimestamp);
 
             assertAppliedTruncates("v", 1, 0, () -> {
@@ -2667,6 +3050,17 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 .returns("view_status\tinvalidation_reason\nvalid\t\n");
     }
 
+    // The base and the view of createBaseAndView(), with a base row on 2024-01-09, and a REFRESH LIMIT that puts the
+    // four days into the view's frozen zone.
+    private void createBackfillableView() throws Exception {
+        currentMicros = parseFloorPartialTimestamp("2024-01-10T00:00:00.000000Z");
+        createBaseAndView();
+        execute("INSERT INTO base VALUES ('i', 9.0, '2024-01-09T00:10:00.000000Z')");
+        drainWalAndMatViewQueues();
+        execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 2 DAYS");
+        drainWalAndMatViewQueues();
+    }
+
     private void createBase() throws Exception {
         createBase("base");
     }
@@ -2684,10 +3078,72 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         assertViewRows("price_1h", FOUR_DAYS);
     }
 
+    // The base and passthrough view v over it, whose 2024-01-01 an out-of-order write splits into two parts. The next
+    // two days hold a row each. Returns the timestamp of the second part.
+    private long createViewWithSplitPartition() throws Exception {
+        // Merge-append folds a backdated write into the partition instead of splitting it.
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 4 << 10);
+        setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 2);
+        createBase();
+        execute("CREATE MATERIALIZED VIEW v AS (SELECT * FROM base) PARTITION BY DAY");
+        // 1_320 rows a minute apart from 00:00
+        execute("INSERT INTO base SELECT 'a', x, timestamp_sequence('2024-01-01', 60_000_000L) FROM long_sequence(1_320)");
+        drainWalAndMatViewQueues();
+        // the out-of-order write splits 2024-01-01 at 20:01
+        execute("INSERT INTO base SELECT 'b', -x, timestamp_sequence('2024-01-01T20:01', 1_000_000L) FROM long_sequence(200)");
+        drainWalAndMatViewQueues();
+        execute("""
+                INSERT INTO base VALUES
+                ('c', 1.0, '2024-01-02T01:00:00.000000Z'),
+                ('d', 1.0, '2024-01-03T01:00:00.000000Z')
+                """);
+        drainWalAndMatViewQueues();
+        try (TableReader reader = engine.getReader("v")) {
+            Assert.assertEquals(4, reader.getPartitionCount());
+            final long splitPartTimestamp = reader.getPartitionTimestampByIndex(1);
+            // the second part starts right after the last row of the first one
+            Assert.assertEquals(ts("2024-01-01T20:00:00") + 1, splitPartTimestamp);
+            return splitPartTimestamp;
+        }
+    }
+
     // A child view refreshes after its parent's refresh commit applies, so each drain round reaches one level deeper.
     private static void drainParentAndChild() {
         drainWalAndMatViewQueues();
         drainWalAndMatViewQueues();
+    }
+
+    // The first or the last timestamp of a partition, or one a timestamp unit next to them, or any one from lo to hi.
+    private static long drawBackfillTimestamp(Rnd rnd, ObjList<ViewPartition> partitions, long lo, long hi) {
+        final ViewPartition partition = partitions.getQuick(rnd.nextInt(partitions.size()));
+        return switch (rnd.nextInt(3)) {
+            case 0 -> partition.lo - rnd.nextInt(2);
+            case 1 -> partition.hi - rnd.nextInt(2);
+            default -> lo + rnd.nextLong(hi - lo);
+        };
+    }
+
+    // The first sealed partition that holds a timestamp from minTs to maxTs, or null.
+    private static @Nullable ViewPartition findSealedPartition(ObjList<ViewPartition> partitions, long minTs, long maxTs) {
+        for (int i = 0, n = partitions.size(); i < n; i++) {
+            final ViewPartition partition = partitions.getQuick(i);
+            if (partition.isSealed && partition.lo <= maxTs && partition.hi > minTs) {
+                return partition;
+            }
+        }
+        return null;
+    }
+
+    private static LocalDateTime floorToUnit(LocalDateTime utc, String unit) {
+        return switch (unit) {
+            case "15 MINUTES" -> utc.truncatedTo(ChronoUnit.HOURS).plusMinutes(utc.getMinute() / 15 * 15);
+            case "HOUR" -> utc.truncatedTo(ChronoUnit.HOURS);
+            case "DAY" -> utc.truncatedTo(ChronoUnit.DAYS);
+            case "WEEK" -> utc.truncatedTo(ChronoUnit.DAYS).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
+            case "MONTH" -> utc.truncatedTo(ChronoUnit.DAYS).withDayOfMonth(1);
+            default -> utc.truncatedTo(ChronoUnit.DAYS).withDayOfYear(1);
+        };
     }
 
     private static MatViewState getViewState(TableToken viewToken) {
@@ -2706,14 +3162,14 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 """);
     }
 
-    // Makes the next engine.getReader() of view price_1h fail once: retriable as a busy reader pool, or not.
+    // Makes the next engine.getReader() of a view fail once: retriable as a busy reader pool, or not.
     private static void failNextViewReader(boolean isRetriable) {
         viewReaderFailure.set(isRetriable
                 ? () -> EntryUnavailableException.instance("simulated busy view reader")
                 : () -> CairoException.nonCritical().put("simulated view reader failure"));
     }
 
-    // Makes every engine.getReader() of view price_1h fail as a busy reader pool, until viewReaderFailure is cleared.
+    // Makes every engine.getReader() of a view fail as a busy reader pool, until viewReaderFailure is cleared.
     private static void failViewReaders() {
         viewReaderFailure.set(new Supplier<>() {
             @Override
@@ -2726,6 +3182,17 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
 
     private static void insertLateRowsIntoDaysTwoAndThree() throws Exception {
         execute("INSERT INTO base VALUES ('b', 22.0, '2024-01-02T00:20:00.000000Z'), ('c', 33.0, '2024-01-03T00:20:00.000000Z')");
+    }
+
+    private static LocalDateTime plusUnits(LocalDateTime utc, String unit, int count) {
+        return switch (unit) {
+            case "15 MINUTES" -> utc.plusMinutes(15L * count);
+            case "HOUR" -> utc.plusHours(count);
+            case "DAY" -> utc.plusDays(count);
+            case "WEEK" -> utc.plusWeeks(count);
+            case "MONTH" -> utc.plusMonths(count);
+            default -> utc.plusYears(count);
+        };
     }
 
     // Removes the local data.parquet of the view's partition of the given day, as a cold switch does.
@@ -2749,6 +3216,90 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         return ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? expected : expected.replace(".000000Z", ".000000000Z");
     }
 
+    // Builds passthrough view v with partitionCount partitions, and gaps between them, seals some, native and Parquet
+    // ones, and backfills it with two rows at a time: at the edges of its partitions, a timestamp unit next to them and
+    // anywhere around them, with a free reader of the view or while queries hold them all. The model takes the
+    // partitions' first and last timestamps from java.time: the view refuses rows whose range meets a sealed
+    // partition, naming the first one it meets, and its WAL gets nothing, and takes any other, so that the view ends
+    // with each accepted row once and no other.
+    private void runSealedLayoutRound(Rnd rnd, String unit, int partitionCount, SealedLayoutCounts counts) throws Exception {
+        currentMicros = parseFloorPartialTimestamp("2070-01-02T00:00:00.000000Z");
+        createBase();
+        execute("CREATE MATERIALIZED VIEW v REFRESH MANUAL AS (SELECT * FROM base) PARTITION BY " + unit);
+        final LocalDateTime origin = floorToUnit(
+                LocalDateTime.of(2019, 1 + rnd.nextInt(12), 1 + rnd.nextInt(28), rnd.nextInt(24), rnd.nextInt(60)),
+                unit
+        );
+        final TreeSet<Integer> partitionUnits = new TreeSet<>();
+        while (partitionUnits.size() < partitionCount) {
+            partitionUnits.add(rnd.nextInt(2 * partitionCount));
+        }
+        // from the first one on, maybe all of them
+        final int parquetCount = rnd.nextInt(partitionCount + 1);
+        final ObjList<ViewPartition> partitions = new ObjList<>();
+        final StringSink baseRows = new StringSink();
+        for (int partitionUnit : partitionUnits) {
+            final long lo = ts(plusUnits(origin, unit, partitionUnit));
+            final long hi = ts(plusUnits(origin, unit, partitionUnit + 1));
+            baseRows.put(partitions.size() > 0 ? ", " : "").put("('a', 0.0, '").put(tsLiteral(lo + rnd.nextLong(hi - lo))).put("')");
+            partitions.add(new ViewPartition(lo, hi, partitions.size() < parquetCount, rnd.nextInt(3) == 0));
+        }
+        execute("INSERT INTO base VALUES " + baseRows);
+        drainWalQueue();
+        execute("REFRESH MATERIALIZED VIEW v FULL");
+        drainWalAndMatViewQueues();
+        // the MANUAL view does not take this row, which puts all its partitions into its frozen zone
+        execute("INSERT INTO base VALUES ('a', 0.0, '2070-01-01')");
+        execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 HOUR");
+        if (parquetCount > 0) {
+            execute("ALTER MATERIALIZED VIEW v CONVERT PARTITION TO PARQUET WHERE ts < '" + tsLiteral(partitions.getQuick(parquetCount - 1).hi) + "'");
+        }
+        final StringSink expectedPartitions = new StringSink();
+        expectedPartitions.put("isParquet\treadOnly\n");
+        for (int i = 0; i < partitionCount; i++) {
+            final ViewPartition partition = partitions.getQuick(i);
+            if (partition.isSealed) {
+                appendPartitionEvent("v", SEAL_TXN_TYPE, partition.lo);
+            }
+            expectedPartitions.put(partition.isParquet).put('\t').put(partition.isSealed).put('\n');
+        }
+        drainWalAndMatViewQueues();
+        assertQuery("SELECT isParquet, readOnly FROM (table_partitions('v') ORDER BY minTimestamp)")
+                .noLeakCheck()
+                .expectSize()
+                .returns(expectedPartitions);
+
+        final long lo = ts(plusUnits(origin, unit, -2));
+        final long hi = ts(plusUnits(origin, unit, 2 * partitionCount + 2));
+        final Backfills backfills = new Backfills();
+        for (int i = 0; i < BACKFILLS_PER_SEALED_LAYOUT; i++) {
+            final long ts1 = drawBackfillTimestamp(rnd, partitions, lo, hi);
+            final long ts2 = rnd.nextBoolean() ? ts1 : drawBackfillTimestamp(rnd, partitions, lo, hi);
+            final long minTs = Math.min(ts1, ts2);
+            final long maxTs = Math.max(ts1, ts2);
+            final ViewPartition sealedPartition = findSealedPartition(partitions, minTs, maxTs);
+            final boolean isViewReaderBusy = rnd.nextBoolean();
+            if (isViewReaderBusy) {
+                failViewReaders();
+            }
+            if (sealedPartition != null) {
+                backfills.assertRefused(sealedPartition.lo, minTs, maxTs);
+            } else {
+                backfills.assertAccepted(minTs, maxTs);
+            }
+            viewReaderFailure.set(null);
+            counts.count(sealedPartition, minTs, isViewReaderBusy);
+            if (rnd.nextInt(8) == 0) {
+                drainWalQueue();
+            }
+        }
+        drainWalQueue();
+        backfills.assertRows();
+        execute("DROP MATERIALIZED VIEW v");
+        execute("DROP TABLE base");
+        drainWalQueue();
+    }
+
     // Seals the view's partition of the given day through the view's WAL, and applies the seal.
     private void seal(String viewName, String day) throws Exception {
         seal(viewName, day, ts(day + "T00:00:00"));
@@ -2762,6 +3313,13 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 .noLeakCheck()
                 .noRandomAccess()
                 .returns("readOnly\ntrue\n");
+    }
+
+    // The refusal of rows from minRowTs to maxRowTs, which can fall into the view's read-only partition at partitionTs.
+    private String sealedRefusal(String viewName, long minRowTs, long maxRowTs, long partitionTs) {
+        return "backfill rows fall into a read-only partition of materialized view [view=" + viewName
+                + ", minRowTs=" + tsLiteral(minRowTs) + ", maxRowTs=" + tsLiteral(maxRowTs)
+                + ", partitionTs=" + tsLiteral(partitionTs) + ']';
     }
 
     // Writes a TRUNCATE straight into the table's WAL, as a full refresh writes one into a view's.
@@ -2778,6 +3336,16 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         } catch (Exception e) {
             throw new AssertionError(e);
         }
+    }
+
+    private long ts(LocalDateTime utc) {
+        return utc.toEpochSecond(ZoneOffset.UTC) * (ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? 1_000_000L : 1_000_000_000L);
+    }
+
+    private String tsLiteral(long timestamp) {
+        final StringSink sink = new StringSink();
+        ColumnType.getTimestampDriver(timestampType.getTimestampType()).append(sink, timestamp);
+        return sink.toString();
     }
 
     // The timestamp literal of the view's timestamp type, as an error message prints it.
@@ -2799,5 +3367,125 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 return cursor.getRecord().getLong(0);
             }
         }
+    }
+
+    // Backfills passthrough view v, and keeps the rows that the view must hold after them. Every row has symbol x and a
+    // price of its own, so a row that lands twice, or lands though the view refused it, shows.
+    private class Backfills {
+        private final StringSink expectedRows = new StringSink();
+        private int rowCount;
+
+        private Backfills() {
+            expectedRows.put("price\tts\n");
+        }
+
+        // The view takes rows at the timestamps in one transaction.
+        private void assertAccepted(long... timestamps) throws Exception {
+            final long viewTxn = lastViewTxn();
+            for (int i = 0; i < timestamps.length; i++) {
+                expectedRows.put(rowCount + i).put(".0\t").put(tsLiteral(timestamps[i])).put('\n');
+            }
+            insert(timestamps);
+            Assert.assertEquals(viewTxn + 1, lastViewTxn());
+        }
+
+        // The view refuses rows at the timestamps, in ascending order, for its read-only partition at partitionTs, with
+        // the marker of a refusal that repeats at every write, and its WAL gets nothing.
+        private void assertRefused(long partitionTs, long... timestamps) throws Exception {
+            final long viewTxn = lastViewTxn();
+            try {
+                insert(timestamps);
+                Assert.fail("expected the refusal of rows from " + tsLiteral(timestamps[0]) + " to " + tsLiteral(timestamps[timestamps.length - 1]));
+            } catch (CairoException e) {
+                TestUtils.assertEquals(sealedRefusal("v", timestamps[0], timestamps[timestamps.length - 1], partitionTs), e.getFlyweightMessage());
+                Assert.assertEquals(0, e.getPosition());
+                Assert.assertTrue(e.isSchemaMismatch());
+            }
+            Assert.assertEquals(viewTxn, lastViewTxn());
+        }
+
+        private void assertRows() throws Exception {
+            assertQuery("SELECT price, ts FROM v WHERE sym = 'x' ORDER BY price").noLeakCheck().returns(expectedRows);
+        }
+
+        private void insert(long... timestamps) throws Exception {
+            final StringSink sql = new StringSink();
+            sql.put("INSERT INTO v VALUES ");
+            for (int i = 0; i < timestamps.length; i++) {
+                sql.put(i > 0 ? ", " : "").put("('x', ").put(rowCount++).put(".0, '").put(tsLiteral(timestamps[i])).put("')");
+            }
+            execute(sql);
+        }
+
+        private long lastViewTxn() {
+            return engine.getTableSequencerAPI().lastTxn(engine.verifyTableName("v"));
+        }
+    }
+
+    // How many backfills of runSealedLayoutRound() the view took and refused.
+    private static class SealedLayoutCounts {
+        int acceptedWithBusyReader;
+        int acceptedWithFreeReader;
+        int refusedAtParquetPartition;
+        // the first row lies before the sealed partition
+        int refusedPastFirstRow;
+        int refusedWithBusyReader;
+        int refusedWithFreeReader;
+
+        @Override
+        public String toString() {
+            return "[acceptedWithFreeReader=" + acceptedWithFreeReader
+                    + ", acceptedWithBusyReader=" + acceptedWithBusyReader
+                    + ", refusedWithFreeReader=" + refusedWithFreeReader
+                    + ", refusedWithBusyReader=" + refusedWithBusyReader
+                    + ", refusedAtParquetPartition=" + refusedAtParquetPartition
+                    + ", refusedPastFirstRow=" + refusedPastFirstRow
+                    + ']';
+        }
+
+        // Counts a backfill from minTs on that the view refused for the sealed partition, or took when it is null.
+        private void count(@Nullable ViewPartition sealedPartition, long minTs, boolean isViewReaderBusy) {
+            if (sealedPartition == null) {
+                if (isViewReaderBusy) {
+                    acceptedWithBusyReader++;
+                } else {
+                    acceptedWithFreeReader++;
+                }
+                return;
+            }
+            if (isViewReaderBusy) {
+                refusedWithBusyReader++;
+            } else {
+                refusedWithFreeReader++;
+            }
+            if (sealedPartition.isParquet) {
+                refusedAtParquetPartition++;
+            }
+            if (sealedPartition.lo > minTs) {
+                refusedPastFirstRow++;
+            }
+        }
+    }
+
+    // Fails the next open of a view's _txn file once a test arms it.
+    private static class UnreadableViewTxnFacade extends TestFilesFacadeImpl {
+        private final AtomicBoolean isFailureArmed = new AtomicBoolean();
+        private final StringSink viewTxnFile = new StringSink();
+
+        @Override
+        public long length(LPSZ name) {
+            if (viewTxnFile.length() > 0 && Utf8s.endsWithAscii(name, viewTxnFile) && isFailureArmed.compareAndSet(true, false)) {
+                return -1;
+            }
+            return super.length(name);
+        }
+
+        private void ofView(String viewName) {
+            viewTxnFile.put(engine.verifyTableName(viewName).getDirName()).put(Files.SEPARATOR).put(TableUtils.TXN_FILE_NAME);
+        }
+    }
+
+    // A partition of the view in runSealedLayoutRound(): its first timestamp, and the first one after it.
+    private record ViewPartition(long lo, long hi, boolean isParquet, boolean isSealed) {
     }
 }

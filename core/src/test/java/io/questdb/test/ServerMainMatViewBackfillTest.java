@@ -59,6 +59,7 @@ import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.ExhaustedReaderPool;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
@@ -163,7 +164,13 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         // publish) may lose or corrupt any. This stresses the validator-floor read vs
         // refresh-floor publish race and the dual-WAL-writer + apply-ordering interaction
         // that the deterministic C1/C1' tests only cover sequentially.
+        // A quarter of the backfills run while queries hold every pooled reader of the view:
+        // the validator then reads the view's read-only partitions from its _txn file, which the
+        // worker pool's WAL apply commits backfills and refreshes to meanwhile. A refresh that
+        // finds no free reader either is retried.
         final Rnd rnd = TestUtils.generateRandom(LOG);
+        // A separate Rnd draws those backfills, which keeps the steps that each seed of rnd draws.
+        final Rnd fullPoolRnd = TestUtils.generateRandom(LOG);
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain serverMain = startWithEnvVariables(
                     PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
@@ -203,7 +210,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                         advanceTs += bucketMicros * (1 + rnd.nextInt(4));
                     }
                     final long ts = frozenTop - (long) i * bucketMicros; // distinct, descending, all frozen
-                    try {
+                    try (ExhaustedReaderPool ignored = fullPoolRnd.nextInt(4) == 0 ? new ExhaustedReaderPool(engine, viewToken) : null) {
                         serverMain.execute("insert into price_1h values('a', " + (i + 1) + ", " + ts + "::timestamp)");
                     } catch (Exception rejectedEx) {
                         // Count only an expected engine/SQL rejection; let Errors (AssertionError,
@@ -2687,7 +2694,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
 
     // Runs the statement over /exec through the HTTP client, and returns the answer's status code and body, as
     // "<status> <body>".
-    private static String execOverHttp(TestServerMain serverMain, String sql) {
+    static String execOverHttp(TestServerMain serverMain, String sql) {
         try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance()) {
             final HttpClient.Request request = httpClient.newRequest("localhost", serverMain.getHttpServerPort());
             request.GET().url("/exec").query("query", sql);
