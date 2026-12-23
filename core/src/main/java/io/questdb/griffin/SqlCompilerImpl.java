@@ -379,22 +379,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return copyOrderedBatched(context, writer, metadata, cursor, copier, cursorTimestampIndex, isAdaptiveBatching, batchSize, o3MaxLag, CopyDataProgressReporter.NOOP, -1, onIntermediateCommit);
     }
 
-    public static long copyOrderedBatched(
-            SqlExecutionContext context,
-            TableWriterAPI writer,
-            RecordMetadata metadata,
-            RecordCursor cursor,
-            RecordToRowCopier copier,
-            int cursorTimestampIndex,
-            boolean isAdaptiveBatching,
-            long batchSize,
-            long o3MaxLag,
-            CopyDataProgressReporter reporter,
-            int reportFrequency
-    ) {
-        return copyOrderedBatched(context, writer, metadata, cursor, copier, cursorTimestampIndex, isAdaptiveBatching, batchSize, o3MaxLag, reporter, reportFrequency, null);
-    }
-
     /**
      * An adaptive batch of a Delta table also ends when the next row would exceed the table's transaction byte limit.
      */
@@ -1544,23 +1528,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
-    // returns number of copied rows
-    // Accepted, a smaller capacity would suspend the table when the WAL applies it. A WAL written by an older version
-    // can hold such a statement, so its replay skips it. There is no upper check: ALTER has always stored capacities
-    // above CREATE TABLE's maximum.
     /**
      * The circuit breaker tests only one in many calls, by default 2,000,000, so a smaller copy could not be cancelled.
      * A Delta copy tests every 1024 rows.
      */
-    private static void checkCopyCancelled(SqlExecutionContext context, TableWriterAPI writer, long rowCount) {
-        final SqlExecutionCircuitBreaker circuitBreaker = context.getCircuitBreaker();
-        if ((rowCount & 1023) == 0 && writer.getTableToken().isDelta()) {
-            circuitBreaker.statefulThrowExceptionIfTrippedNoThrottleOrYield();
+    private static void checkCopyCancelled(SqlExecutionContext context, boolean isDelta, long rowCount) {
+        if (isDelta && (rowCount & 1023) == 0) {
+            context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
         } else {
-            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+            context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
         }
     }
 
+    // Accepted, a smaller capacity would suspend the table when the WAL applies it. A WAL written by an older version
+    // can hold such a statement, so its replay skips it. There is no upper check: ALTER has always stored capacities
+    // above CREATE TABLE's maximum.
     private static void checkMinIndexCapacity(int position, int capacity) throws SqlException {
         if (capacity < TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE) {
             throw SqlException.walRecoverable(position).put("min index block capacity is ").put(TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE);
@@ -1598,35 +1580,26 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         final Record record = cursor.getRecord();
         reporter.onProgress(CopyDataProgressReporter.Stage.Start, cursor.size());
         CommonUtils.TimestampUnitConverter converter = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType()).getTimestampUnitConverter(fromTimestampType);
-        if (converter == null) {
-            while (cursor.hasNext()) {
-                checkCopyCancelled(context, writer, rowCount);
-                final long timestamp = record.getTimestamp(cursorTimestampIndex);
-                if (copyRow(context, writer, copier, record, timestamp, isAdaptive, o3MaxLag, onIntermediateCommit)) {
-                    commitTarget = rowCount + batchSize;
-                }
-                if (++rowCount >= commitTarget) {
-                    commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
-                    commitTarget = rowCount + batchSize;
-                }
-                if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
-                    reporter.onProgress(CopyDataProgressReporter.Stage.Inserting, rowCount);
-                }
+        final boolean isDelta = writer.getTableToken().isDelta();
+        while (cursor.hasNext()) {
+            checkCopyCancelled(context, isDelta, rowCount);
+            final long cursorTimestamp = record.getTimestamp(cursorTimestampIndex);
+            final long timestamp = converter == null ? cursorTimestamp : converter.convert(cursorTimestamp);
+            TableWriter.Row row = null;
+            try {
+                row = writer.newRow(timestamp);
+                copier.copy(context, record, row);
+                row.append();
+            } catch (CairoException e) {
+                recopyRow(context, writer, copier, record, timestamp, row, e, isAdaptive, o3MaxLag, onIntermediateCommit);
+                commitTarget = rowCount + batchSize;
             }
-        } else {
-            while (cursor.hasNext()) {
-                checkCopyCancelled(context, writer, rowCount);
-                final long timestamp = converter.convert(record.getTimestamp(cursorTimestampIndex));
-                if (copyRow(context, writer, copier, record, timestamp, isAdaptive, o3MaxLag, onIntermediateCommit)) {
-                    commitTarget = rowCount + batchSize;
-                }
-                if (++rowCount >= commitTarget) {
-                    commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
-                    commitTarget = rowCount + batchSize;
-                }
-                if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
-                    reporter.onProgress(CopyDataProgressReporter.Stage.Inserting, rowCount);
-                }
+            if (++rowCount >= commitTarget) {
+                commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
+                commitTarget = rowCount + batchSize;
+            }
+            if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
+                reporter.onProgress(CopyDataProgressReporter.Stage.Inserting, rowCount);
             }
         }
         reporter.onProgress(CopyDataProgressReporter.Stage.Finish, rowCount);
@@ -1663,12 +1636,19 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         long rowCount = 0;
         final Record record = cursor.getRecord();
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType());
+        final boolean isDelta = writer.getTableToken().isDelta();
         reporter.onProgress(CopyDataProgressReporter.Stage.Start, cursor.size());
         while (cursor.hasNext()) {
-            checkCopyCancelled(context, writer, rowCount);
+            checkCopyCancelled(context, isDelta, rowCount);
             // It's allowed to insert ISO formatted string to timestamp column
             final long timestamp = timestampDriver.implicitCast(record.getStrA(cursorTimestampIndex));
-            if (copyRow(context, writer, copier, record, timestamp, isAdaptive, o3MaxLag, onIntermediateCommit)) {
+            TableWriter.Row row = null;
+            try {
+                row = writer.newRow(timestamp);
+                copier.copy(context, record, row);
+                row.append();
+            } catch (CairoException e) {
+                recopyRow(context, writer, copier, record, timestamp, row, e, isAdaptive, o3MaxLag, onIntermediateCommit);
                 commitTarget = rowCount + batchSize;
             }
             if (++rowCount >= commitTarget) {
@@ -1698,15 +1678,22 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             @Nullable Runnable onIntermediateCommit
     ) {
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType());
+        final boolean isDelta = writer.getTableToken().isDelta();
         long commitTarget = batchSize;
         long rowCount = 0;
         final Record record = cursor.getRecord();
         reporter.onProgress(CopyDataProgressReporter.Stage.Start, cursor.size());
         while (cursor.hasNext()) {
-            checkCopyCancelled(context, writer, rowCount);
+            checkCopyCancelled(context, isDelta, rowCount);
             // It's allowed to insert ISO formatted string to timestamp column
             final long timestamp = timestampDriver.implicitCastVarchar(record.getVarcharA(cursorTimestampIndex));
-            if (copyRow(context, writer, copier, record, timestamp, isAdaptive, o3MaxLag, onIntermediateCommit)) {
+            TableWriter.Row row = null;
+            try {
+                row = writer.newRow(timestamp);
+                copier.copy(context, record, row);
+                row.append();
+            } catch (CairoException e) {
+                recopyRow(context, writer, copier, record, timestamp, row, e, isAdaptive, o3MaxLag, onIntermediateCommit);
                 commitTarget = rowCount + batchSize;
             }
             if (++rowCount >= commitTarget) {
@@ -1719,41 +1706,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
         reporter.onProgress(CopyDataProgressReporter.Stage.Finish, rowCount);
         return rowCount;
-    }
-
-    /**
-     * Appends one row. When it does not fit into an adaptive batch, commits the earlier rows and appends it to the next
-     * batch. Returns true after such a commit.
-     */
-    private static boolean copyRow(
-            SqlExecutionContext context,
-            TableWriterAPI writer,
-            RecordToRowCopier copier,
-            Record record,
-            long timestamp,
-            boolean isAdaptive,
-            long o3MaxLag,
-            @Nullable Runnable onIntermediateCommit
-    ) {
-        boolean isRetry = false;
-        while (true) {
-            TableWriter.Row row = null;
-            try {
-                row = writer.newRow(timestamp);
-                copier.copy(context, record, row);
-                row.append();
-                return isRetry;
-            } catch (CairoException e) {
-                if (!isAdaptive || !e.isOutOfMemory() || writer.getUncommittedRowCount() == 0) {
-                    throw e;
-                }
-                if (row != null) {
-                    row.cancel();
-                }
-                commitCopyBatch(context.getCairoEngine(), writer, true, o3MaxLag, onIntermediateCommit);
-                isRetry = true;
-            }
-        }
     }
 
     // the name of the new table is taken, or a table that the DDL listener of the create writes to is busy
@@ -1972,6 +1924,34 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      */
     private static String reasonOf(FlyweightMessageContainer e) {
         return Chars.toString(e.getFlyweightMessage());
+    }
+
+    /**
+     * Commits the rows before the refused one and appends that row to the next transaction. Throws the refusal when the
+     * copy may not commit early or when no earlier row takes up room.
+     */
+    private static void recopyRow(
+            SqlExecutionContext context,
+            TableWriterAPI writer,
+            RecordToRowCopier copier,
+            Record record,
+            long timestamp,
+            @Nullable TableWriter.Row refusedRow,
+            CairoException refusal,
+            boolean isAdaptive,
+            long o3MaxLag,
+            @Nullable Runnable onIntermediateCommit
+    ) {
+        if (!isAdaptive || !refusal.isOutOfMemory() || writer.getUncommittedRowCount() == 0) {
+            throw refusal;
+        }
+        if (refusedRow != null) {
+            refusedRow.cancel();
+        }
+        commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
+        final TableWriter.Row row = writer.newRow(timestamp);
+        copier.copy(context, record, row);
+        row.append();
     }
 
     /**
@@ -6927,10 +6907,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         long rowCount;
         if (timestampIndex == -1) {
             rowCount = copyUnordered(context, cursor, writer, recordToRowCopier, reporter, reportFrequency);
-        } else if (batchSize > 0) {
-            rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, isAdaptive, batchSize, o3MaxLag, reporter, configuration.getParquetExportCopyReportFrequencyLines());
         } else {
-            rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, false, Long.MAX_VALUE, o3MaxLag, reporter, configuration.getParquetExportCopyReportFrequencyLines());
+            rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, isAdaptive && batchSize > 0,
+                    batchSize > 0 ? batchSize : Long.MAX_VALUE, o3MaxLag, reporter, configuration.getParquetExportCopyReportFrequencyLines(), null);
         }
         if (writer.supportsMultipleWriters()) {
             writer.commitWithRoleFence(context.getCairoEngine(), false);

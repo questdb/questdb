@@ -352,74 +352,53 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             // A cursor is opened before the copy's rollback scope: a stale plan fails there before it appends,
             // and the rows an earlier statement of the transaction left in the writer must survive its retry.
             try {
-                if (writer.getColumnarRowAppender() != null
+                final boolean isFrameCopy = writer.getColumnarRowAppender() != null
                         && writer.getTableToken().isDelta()
                         && canCopyPageFrames(executionContext, factory)
-                        && haveMatchingBatchTypes(factory.getMetadata(), writer.getMetadata(), destinationWriterIndexes)) {
-                    try (PageFrameCursor cursor = factory.getPageFrameCursor(executionContext, ORDER_ASC)) {
-                        try {
-                            rowCount = copyPageFrames(executionContext, writer, factory, cursor, destinationWriterIndexes,
+                        && haveMatchingBatchTypes(factory.getMetadata(), writer.getMetadata(), destinationWriterIndexes);
+                try (
+                        PageFrameCursor frameCursor = isFrameCopy ? factory.getPageFrameCursor(executionContext, ORDER_ASC) : null;
+                        RecordCursor cursor = isFrameCopy ? null : factory.getCursor(executionContext)
+                ) {
+                    try {
+                        if (isFrameCopy) {
+                            rowCount = copyPageFrames(executionContext, writer, factory, frameCursor, destinationWriterIndexes,
                                     isSoleWriterOwner ? timestampIndex : -1,
                                     isSoleWriterOwner && isAdaptive,
                                     batchSize,
                                     o3MaxLag,
                                     markIntermediateCommit);
-                        } catch (EntryUnavailableException e) {
-                            rollbackFailedCopy();
-                            if (committedIntermediateBatch) {
-                                throw nonRetryableBusyAfterPartialCommit(e);
-                            }
-                            throw e;
-                        } catch (TableReferenceOutOfDateException e) {
-                            rollbackFailedCopy();
-                            if (committedIntermediateBatch) {
-                                throw nonRetryableOutOfDateAfterPartialCommit(e);
-                            }
-                            throw e;
-                        } catch (Throwable e) {
-                            rollbackFailedCopy();
-                            throw e;
+                        } else if (timestampIndex == -1) {
+                            rowCount = SqlCompilerImpl.copyUnordered(executionContext, cursor, writer, copier);
+                        } else {
+                            rowCount = SqlCompilerImpl.copyOrderedBatched(
+                                    executionContext,
+                                    writer,
+                                    factory.getMetadata(),
+                                    cursor,
+                                    copier,
+                                    timestampIndex,
+                                    isSoleWriterOwner && isAdaptive && batchSize > 0,
+                                    batchSize > 0 ? batchSize : Long.MAX_VALUE,
+                                    o3MaxLag,
+                                    markIntermediateCommit
+                            );
                         }
-                    }
-                } else {
-                    try (RecordCursor cursor = factory.getCursor(executionContext)) {
-                        try {
-                            if (timestampIndex == -1) {
-                                rowCount = SqlCompilerImpl.copyUnordered(executionContext, cursor, writer, copier);
-                            } else {
-                                if (batchSize > 0) {
-                                    rowCount = SqlCompilerImpl.copyOrderedBatched(
-                                            executionContext,
-                                            writer,
-                                            factory.getMetadata(),
-                                            cursor,
-                                            copier,
-                                            timestampIndex,
-                                            isSoleWriterOwner && isAdaptive,
-                                            batchSize,
-                                            o3MaxLag,
-                                            markIntermediateCommit
-                                    );
-                                } else {
-                                    rowCount = SqlCompilerImpl.copyOrderedBatched(executionContext, writer, factory.getMetadata(), cursor, copier, timestampIndex, Long.MAX_VALUE, 0);
-                                }
-                            }
-                        } catch (EntryUnavailableException e) {
-                            rollbackFailedCopy();
-                            if (committedIntermediateBatch) {
-                                throw nonRetryableBusyAfterPartialCommit(e);
-                            }
-                            throw e;
-                        } catch (TableReferenceOutOfDateException e) {
-                            rollbackFailedCopy();
-                            if (committedIntermediateBatch) {
-                                throw nonRetryableOutOfDateAfterPartialCommit(e);
-                            }
-                            throw e;
-                        } catch (Throwable e) {
-                            rollbackFailedCopy();
-                            throw e;
+                    } catch (EntryUnavailableException e) {
+                        rollbackFailedCopy();
+                        if (committedIntermediateBatch) {
+                            throw nonRetryableBusyAfterPartialCommit(e);
                         }
+                        throw e;
+                    } catch (TableReferenceOutOfDateException e) {
+                        rollbackFailedCopy();
+                        if (committedIntermediateBatch) {
+                            throw nonRetryableOutOfDateAfterPartialCommit(e);
+                        }
+                        throw e;
+                    } catch (Throwable e) {
+                        rollbackFailedCopy();
+                        throw e;
                     }
                 }
             } finally {
