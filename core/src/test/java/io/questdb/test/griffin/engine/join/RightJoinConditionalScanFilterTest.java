@@ -795,6 +795,55 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGuardOfNestedOuterJoinsKeepsIntervalScan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT)");
+            execute("CREATE TABLE u (k INT, w1 INT, w2 INT, uts TIMESTAMP) TIMESTAMP(uts) PARTITION BY DAY");
+            execute("CREATE TABLE b (k INT)");
+            execute("INSERT INTO t VALUES (1), (2), (3)");
+            execute("INSERT INTO u VALUES (1, 1, 5, '2024-01-01'), (3, 1, 1, '2024-01-01'), (2, 7, 5, '2024-01-02')");
+            execute("INSERT INTO b VALUES (1), (2), (4)");
+            // Both joins guard the filter by the same conjuncts, which the query groups under the OR.
+            final String sql = "SELECT b.k bk, a.k ak FROM (SELECT t.k, u.w1, u.w2, u.uts FROM t LEFT JOIN u ON t.k = u.k) a RIGHT JOIN b ON a.k = b.k"
+                    + " WHERE (a.w1 = 1 OR (a.w2 = $1 AND a.w1 = $2)) AND a.uts = $3 ORDER BY bk";
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 5);
+            bindVariableService.setInt(1, 7);
+            bindVariableService.setTimestamp(2, 1_704_067_200_000_000L);
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertsPlanContaining(
+                            "Conditional Filter guard: (null=$0::int and null=$1::int and null=$2::timestamp)\n",
+                            "Interval forward scan on: u\n"
+                    );
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .assertBinds(cases(
+                            BindVarTuple.ok("first day", "bk\tak\n1\t1\n", s -> {
+                                s.setInt(0, 5);
+                                s.setInt(1, 7);
+                                s.setTimestamp(2, 1_704_067_200_000_000L);
+                            }),
+                            BindVarTuple.ok("second day", "bk\tak\n2\t2\n", s -> {
+                                s.setInt(0, 5);
+                                s.setInt(1, 7);
+                                s.setTimestamp(2, 1_704_153_600_000_000L);
+                            }),
+                            BindVarTuple.ok("the NULL row", "bk\tak\n4\tnull\n", s -> {
+                                s.setInt(0, Numbers.INT_NULL);
+                                s.setInt(1, Numbers.INT_NULL);
+                                s.setTimestamp(2, Numbers.LONG_NULL);
+                            }),
+                            BindVarTuple.ok("one NULL", "bk\tak\n", s -> {
+                                s.setInt(0, 5);
+                                s.setInt(1, 7);
+                                s.setTimestamp(2, Numbers.LONG_NULL);
+                            })
+                    ));
+        });
+    }
+
+    @Test
     public void testGuardReadsEveryThrowingConjunct() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (id INT, v INT, w INT)");

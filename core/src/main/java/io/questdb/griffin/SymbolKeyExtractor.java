@@ -191,6 +191,10 @@ public final class SymbolKeyExtractor implements Mutable {
         return value instanceof BindVariableExpression;
     }
 
+    private static boolean isEquality(BoundExpression conjunct) {
+        return conjunct instanceof FunctionExpression call && isEquals(call);
+    }
+
     private static boolean isEquals(FunctionExpression call) {
         return call.getArgumentCount() == 2 && "=".equals(call.getName());
     }
@@ -478,15 +482,23 @@ public final class SymbolKeyExtractor implements Mutable {
     }
 
     /**
-     * Extracts the keys from the {@link #conjuncts} of the predicate, the last of which is the first key candidate, and
-     * returns the conjuncts the keys do not implement.
+     * Extracts the keys from the {@link #conjuncts} of the predicate and returns the conjuncts the keys do not implement.
+     * The equalities are the first key candidates, from the last to the first: a scan of one key reads no more rows than
+     * one of a list, and once a list is the key, an equality with a bind variable does not narrow it.
      */
     private BoundExpression extractKeys(BoundExpression predicate, BoundExpressionRewriter rewriter) throws SqlException {
         if (columnId < 0) {
             return predicate;
         }
         for (int i = conjuncts.size() - 1; i > -1; i--) {
-            analyze(conjuncts.getQuick(i));
+            if (isEquality(conjuncts.getQuick(i))) {
+                analyze(conjuncts.getQuick(i));
+            }
+        }
+        for (int i = conjuncts.size() - 1; i > -1; i--) {
+            if (!isEquality(conjuncts.getQuick(i))) {
+                analyze(conjuncts.getQuick(i));
+            }
         }
         applyExclusions();
         return intrinsics.size() == 0 ? predicate : rewriter.retainConjuncts(predicate, residualConjuncts);

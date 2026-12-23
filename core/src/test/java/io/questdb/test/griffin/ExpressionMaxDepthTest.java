@@ -792,7 +792,7 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
     public void testLongConjunctionPlan() throws Exception {
         assertMemoryLeak(() -> {
             createKeyedTables();
-            for (int count : new int[]{2, 4, 5, 16, 17, 200}) {
+            for (int count : new int[]{2, 4, 5, 6, 7, 16, 17, 200}) {
                 final String filter = "filter: (" + exclusions("k", 1, count).replace("AND", "and").replace(" != ", "!=") + ")\n";
                 assertQuery("SELECT k FROM a WHERE " + exclusions("k", 1, count))
                         .noLeakCheck()
@@ -800,6 +800,31 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                 assertQuery("SELECT k FROM a WHERE k != 1 AND (" + exclusions("k", 2, count - 1) + ")")
                         .noLeakCheck()
                         .assertsPlanContaining(filter);
+                // the AND of a disjunct prints as one list too
+                assertQuery("SELECT k FROM a WHERE x = 9 OR k != 1 AND (" + exclusions("k", 2, count - 1) + ")")
+                        .noLeakCheck()
+                        .assertsPlanContaining("filter: (x=9 or " + filter.substring("filter: ".length(), filter.length() - 1) + ")\n");
+            }
+        });
+    }
+
+    @Test
+    public void testLongConjunctionOverSetBranches() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyedTables();
+            // The branch over b keeps the filter above the rows it selects. The filter rejects the second row of a and the
+            // fifth of b.
+            final String filter = exclusions("ts", 1_001, LONG_CONJUNCTION) + " AND ts != 2_000_000 AND ts != 4_999_999";
+            for (String branch : new String[]{
+                    "SELECT k, ts FROM b LIMIT 8",
+                    "SELECT k, ts FROM b LATEST ON ts PARTITION BY s",
+                    "SELECT row_number() OVER () k, ts FROM b",
+                    "SELECT k, ts FROM b",
+            }) {
+                TestUtils.runOnStack(CONJUNCTION_STACK_SIZE, () -> assertRowsOnly(
+                        "SELECT k FROM (SELECT k, ts FROM a UNION ALL (" + branch + ")) WHERE " + filter + " ORDER BY k",
+                        "k\n1\n1\n2\n3\n3\n4\n4\n5\n6\n6\n7\n7\n8\n8\n"
+                ));
             }
         });
     }

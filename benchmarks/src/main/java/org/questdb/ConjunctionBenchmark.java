@@ -66,6 +66,9 @@ import java.util.concurrent.TimeUnit;
  *     <li>{@code selective}: each condition keeps half of the rows that the ones before it keep, so most rows need only
  *     the first two</li>
  * </ul>
+ * With {@code others}, the JVM runs filters of other shapes first, as on a server, so it inlines fewer calls of the
+ * measured filter.
+ * <p>
  * The class uses only APIs that predate it, so it runs unchanged against a base commit.
  */
 @State(Scope.Thread)
@@ -86,8 +89,20 @@ import java.util.concurrent.TimeUnit;
         "--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED"
 })
 public class ConjunctionBenchmark {
-    @Param({"2", "4", "5", "8", "16"})
+    // run before the measurement when others is true, so that the JVM has seen filters of other shapes
+    private static final String[] OTHER_FILTERS = {
+            "x > 5 OR i < 3",
+            "NOT (d < 0.1 OR s = 4)",
+            "x IN (1, 2, 3) OR s > 5",
+            "i BETWEEN 5 AND 900_000 AND d < 0.9",
+            "x + i > 7 AND s * 2 < 90 AND d * 3 > 0.1",
+            "s = 7",
+            "(x > 5 AND i > 5) OR (d > 0.5 AND s > 50 AND x < 5_000_000)"
+    };
+    @Param({"2", "4", "5", "6", "8", "16"})
     public int conditions;
+    @Param({"false", "true"})
+    public boolean others;
     @Param({"same", "mixed", "selective"})
     public String shape;
     private SqlCompiler compiler;
@@ -145,6 +160,9 @@ public class ConjunctionBenchmark {
                     default -> throw new IllegalArgumentException("unknown shape: " + shape);
                 }
             }
+            if (others) {
+                runOtherFilters();
+            }
             sql = sink.toString();
             factory = compiler.compile(sql, context).getRecordCursorFactory();
         } catch (Throwable th) {
@@ -170,6 +188,19 @@ public class ConjunctionBenchmark {
                 }
             }
             root = null;
+        }
+    }
+
+    private void runOtherFilters() throws SqlException {
+        for (int i = 0; i < 40; i++) {
+            for (String filter : OTHER_FILTERS) {
+                try (
+                        RecordCursorFactory other = compiler.compile("SELECT count() FROM t WHERE " + filter, context).getRecordCursorFactory();
+                        RecordCursor cursor = other.getCursor(context)
+                ) {
+                    cursor.hasNext();
+                }
+            }
         }
     }
 }

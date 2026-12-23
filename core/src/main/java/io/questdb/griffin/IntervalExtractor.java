@@ -295,12 +295,21 @@ public final class IntervalExtractor implements Mutable {
         return (char) ((ConstantExpression) offset.argumentAt(offsetLayout(offset).getOffsetUnitIndex())).getLongValue();
     }
 
+    /**
+     * Whether the residuals are the same expression: a rewrite may copy a conjunct that is left alone, and the copy
+     * shares the sub-queries of the original.
+     */
     private static boolean isSameResidual(BoundExpression residual, BoundExpression other) {
         if (residual == other) {
             return true;
         }
-        if (!(residual instanceof FunctionExpression call) || !(other instanceof FunctionExpression that)
-                || !call.isAnd() || !that.isAnd() || call.getArgumentCount() != that.getArgumentCount()) {
+        if (residual == null || other == null) {
+            return false;
+        }
+        if (!(residual instanceof FunctionExpression call) || !(other instanceof FunctionExpression that)) {
+            return LogicalPlans.isSameExpression(residual, other);
+        }
+        if (call.getOverload() != that.getOverload() || call.getArgumentCount() != that.getArgumentCount()) {
             return false;
         }
         for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
@@ -314,6 +323,15 @@ public final class IntervalExtractor implements Mutable {
     private static boolean isTimestampCursor(CursorExpression cursor) {
         final OutputSchema output = cursor.getPlan().getOutput();
         return !cursor.isBoolean() && output.getColumnCount() == 1 && ColumnType.isTimestamp(output.getColumnType(0));
+    }
+
+    /**
+     * Whether the conjunct is an OR or an IN of several elements, which alone add a union to the model. One over a
+     * projected timestamp offset narrows the model instead, see {@link #intersectOffset}.
+     */
+    private static boolean isUnionShaped(BoundExpression conjunct) {
+        return conjunct instanceof FunctionExpression call && (call.isOr() || call.isMembershipTest() && call.getArgumentCount() > 2)
+                && findProjectedOffset(call) == null;
     }
 
     private static long pointValue(ConstantExpression constant) {
@@ -357,10 +375,14 @@ public final class IntervalExtractor implements Mutable {
             return intersect(predicate, timestampColumnId, input, rewriter, executionContext);
         }
         LogicalPlans.collectConjuncts(call, conjuncts);
-        boolean isChanged = false;
-        // Match intrinsic extraction's last-to-first order: an earlier interval prevents a later OR from becoming a
-        // union.
+        // Only the first intervals of the model can be a union: a union does not narrow intervals it finds there, while
+        // every other conjunct narrows those of the union.
+        final int unionIndex = extractUnion(timestampColumnId, input, rewriter, executionContext);
+        boolean isChanged = unionIndex > -1;
         for (int i = conjuncts.size() - 1; i > -1; i--) {
+            if (i == unionIndex) {
+                continue;
+            }
             final BoundExpression conjunct = conjuncts.getQuick(i);
             final BoundExpression residual = intersect(conjunct, timestampColumnId, input, rewriter, executionContext);
             conjuncts.setQuick(i, residual);
@@ -369,6 +391,22 @@ public final class IntervalExtractor implements Mutable {
         // Rewrite descriptions only. The original preparation still owns its
         // complete closure; generation independently instantiates the residual.
         return isChanged ? rewriter.replaceConjuncts(call, conjuncts) : call;
+    }
+
+    /**
+     * Makes the last of the {@link #conjuncts} that is a union of timestamps the first intervals of the model, drops it
+     * from the list and returns its index, or -1 when the model takes none.
+     */
+    private int extractUnion(int timestampColumnId, OutputSchema input, BoundExpressionRewriter rewriter,
+                             SqlExecutionContext executionContext) throws SqlException {
+        for (int i = conjuncts.size() - 1; i > -1; i--) {
+            final BoundExpression conjunct = conjuncts.getQuick(i);
+            if (isUnionShaped(conjunct) && intersect(conjunct, timestampColumnId, input, rewriter, executionContext) == null) {
+                conjuncts.setQuick(i, null);
+                return i;
+            }
+        }
+        return -1;
     }
 
     /**

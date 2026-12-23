@@ -31,6 +31,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -560,6 +561,59 @@ public class SymbolIndexTest extends AbstractCairoTest {
                 assertRowsOnly(factory, "id\n");
                 execute("INSERT INTO lp_index VALUES(99,9,'later','Y','nine','2020-01-03T00:00:01')");
                 assertRowsOnly(factory, "id\n9\n");
+            }
+        });
+    }
+
+    @Test
+    public void testEqualityIsTheKeyBesideList() throws Exception {
+        assertMemoryLeak(() -> {
+            createRows(false);
+            final String list = "s IN ('A','B')";
+            for (String predicate : new String[]{
+                    "s=$1 AND (id>1 AND " + list + ")",
+                    "s=$1 AND id>1 AND " + list,
+                    list + " AND (id>1 AND s=$1)",
+                    list + " AND id>1 AND s=$1",
+            }) {
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "A");
+                final String sql = "SELECT id FROM lp_index WHERE " + predicate;
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Index forward scan on: s deferred: true\n          symbolFilter: s=$0::string");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertBinds(new ObjList<>(
+                                BindVarTuple.ok("first of the list", "id\n4\n5\n", s -> s.setStr(0, "A")),
+                                BindVarTuple.ok("second of the list", "id\n2\n", s -> s.setStr(0, "B")),
+                                BindVarTuple.ok("not in the list", "id\n", s -> s.setStr(0, "'")),
+                                BindVarTuple.ok("unknown", "id\n", s -> s.setStr(0, "C")),
+                                BindVarTuple.ok("NULL", "id\n", s -> s.setStr(0, null))
+                        ));
+                final String latestSql = sql + " LATEST ON ts PARTITION BY s";
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "A");
+                assertQuery(latestSql)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Index backward scan on: s\n", "symbolFilter: s=$0::string");
+                assertQuery(latestSql)
+                        .noLeakCheck()
+                        .assertBinds(new ObjList<>(
+                                BindVarTuple.ok("first of the list", "id\n5\n", s -> s.setStr(0, "A")),
+                                BindVarTuple.ok("not in the list", "id\n", s -> s.setStr(0, "'"))
+                        ));
+            }
+            // a list narrows to a constant key, and a sub-query stays the key beside an equality
+            assertQuery("SELECT id FROM lp_index WHERE s='A' AND (id>1 AND " + list + ')')
+                    .noLeakCheck()
+                    .withPlanContaining("symbolFilter: s='A'\n          filter: 1<id\n")
+                    .returns("id\n4\n5\n");
+            for (String predicate : new String[]{"s='A' AND s IN (SELECT s FROM lp_index WHERE id<3)", "s IN (SELECT s FROM lp_index WHERE id<3) AND s='A'"}) {
+                assertQuery("SELECT id FROM lp_index WHERE " + predicate)
+                        .noLeakCheck()
+                        .withPlanContaining("FilterOnSubQuery\n")
+                        .returns("id\n1\n4\n5\n");
             }
         });
     }

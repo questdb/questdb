@@ -1893,8 +1893,15 @@ final class FilterPushdown implements OptimiserPass {
             return false;
         }
         final FilterPlan pushed = filters.next().of(branch, replacement, predicate.getPosition());
-        // A row-selection barrier keeps the filter above the whole branch.
-        operation.replaceInput(branchIndex, isSetBranchSelectionBarrier(branch) ? pushed : pushDownScopedFilter(pushed));
+        if (!isSetBranchSelectionBarrier(branch)) {
+            operation.replaceInput(branchIndex, pushDownScopedFilter(pushed));
+            return true;
+        }
+        // A row-selection barrier keeps the filter above the whole branch, as one with the conjuncts pushed before.
+        if (branch instanceof FilterPlan inner) {
+            mergeInnerFilter(pushed, inner);
+        }
+        operation.replaceInput(branchIndex, pushed);
         return true;
     }
 

@@ -414,10 +414,12 @@ public final class BoundExpressionRewriter implements Mutable {
 
     /**
      * The call over its arguments over the NULL row, which the caller rewrote, see {@link #overNullRow(BoundExpression)},
-     * with the flags those arguments give it, see {@link #substitutedFlags}.
+     * with the flags those arguments give it, see {@link #substitutedFlags}. One AND holds the conjuncts of the ANDs
+     * among its arguments, as {@link #combineConjunction} joins them, so that equal guards compare equal however the
+     * query grouped their conjuncts. No argument of an AND is a constant.
      */
     public FunctionExpression overNullRow(FunctionExpression call, ObjList<BoundExpression> arguments) {
-        return substituted(call, arguments);
+        return call.isAnd() ? (FunctionExpression) replaceConjuncts(call, arguments) : substituted(call, arguments);
     }
 
     /**
