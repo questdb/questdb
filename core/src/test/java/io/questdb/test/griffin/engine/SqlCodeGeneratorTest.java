@@ -1099,7 +1099,7 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                     SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'America/New_York'""")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .noRandomAccess()
+                    .expectSize()
                     .returns("""
                             ts\tsum
                             2024-03-07T05:00:00.000000Z\t1.0

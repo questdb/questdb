@@ -46,6 +46,7 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
     private boolean hasSampleByFill;
     private boolean hasSampleByRange;
     private boolean hasSampleBySteppableStride;
+    private boolean hasSampleBySubQueryInput;
     private boolean hasSampleByTableInput;
     private boolean hasSampleByTimestampDeclaration;
     private boolean isSampleByBucketRead;
@@ -73,6 +74,7 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
         hasSampleByFill = false;
         hasSampleByRange = false;
         hasSampleBySteppableStride = false;
+        hasSampleBySubQueryInput = false;
         hasSampleByTableInput = false;
         hasSampleByTimestampDeclaration = false;
         isSampleByBucketRead = false;
@@ -103,6 +105,7 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
         hasSampleByFill = grouping.hasSampleByFill;
         hasSampleByRange = grouping.hasSampleByRange;
         hasSampleBySteppableStride = grouping.hasSampleBySteppableStride;
+        hasSampleBySubQueryInput = grouping.hasSampleBySubQueryInput;
         hasSampleByTableInput = grouping.hasSampleByTableInput;
         hasSampleByTimestampDeclaration = grouping.hasSampleByTimestampDeclaration;
         isSampleByBucketRead = grouping.isSampleByBucketRead;
@@ -260,6 +263,13 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
     }
 
     /**
+     * True when the first FROM item of the SAMPLE BY's query level is a sub-query or a view, not a table by name.
+     */
+    public boolean hasSampleBySubQueryInput() {
+        return hasSampleBySubQueryInput;
+    }
+
+    /**
      * True when the first FROM item of the SAMPLE BY's query level reads a table, other than through the view of an
      * EXPIRE ROWS policy: by name, or through a sub-query that only filters the table and selects its columns.
      */
@@ -360,6 +370,10 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
         this.hasSampleBySteppableStride = hasSteppableStride;
     }
 
+    public void setSampleBySubQueryInput(boolean hasSubQueryInput) {
+        this.hasSampleBySubQueryInput = hasSubQueryInput;
+    }
+
     public void setSampleByTableInput(boolean hasTableInput) {
         this.hasSampleByTableInput = hasTableInput;
     }
@@ -388,6 +402,7 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
         visitor.fact("hasSampleByFill", hasSampleByFill);
         visitor.fact("hasSampleByRange", hasSampleByRange);
         visitor.fact("hasSampleBySteppableStride", hasSampleBySteppableStride);
+        visitor.fact("hasSampleBySubQueryInput", hasSampleBySubQueryInput);
         visitor.fact("hasSampleByTableInput", hasSampleByTableInput);
         visitor.fact("hasSampleByTimestampDeclaration", hasSampleByTimestampDeclaration);
         visitor.fact("isSampleByBucketRead", isSampleByBucketRead);

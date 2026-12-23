@@ -825,6 +825,71 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByFirstLastReadsTheIndex() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ticks (ts TIMESTAMP, sym SYMBOL INDEX, px LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ticks VALUES
+                    ('2026-12-08T10:00:00Z', 'A', 1), ('2026-12-08T10:10:00Z', 'B', 2), ('2026-12-08T10:20:00Z', 'A', 3),
+                    ('2026-12-08T10:30:00Z', 'A', 4), ('2026-12-08T11:00:00Z', 'A', 5)
+                    """);
+            assertQuery("SELECT ts, sym, first(px) f, last(px) l FROM (SELECT ts, sym, px FROM ticks WHERE sym = 'A') SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("SampleByFirstLast")
+                    .returns("""
+                            ts\tsym\tf\tl
+                            2026-12-08T10:00:00.000000Z\tA\t1\t4
+                            2026-12-08T11:00:00.000000Z\tA\t5\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByLimitStopsTheCursorWhereGroupByCannotStream() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            execute("CREATE VIEW xlon_plain AS (SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON')");
+            final String sampleBy = "SELECT ts, count_distinct(client) c FROM xlon_plain SAMPLE BY 1h";
+            final String firstTwo = """
+                    ts\tc
+                    2026-12-08T10:00:00.000000Z\t1
+                    2026-12-09T09:00:00.000000Z\t2
+                    """;
+            assertSampleByCursor(sampleBy + " LIMIT 2", firstTwo);
+            assertSampleByCursor("SELECT * FROM (" + sampleBy + ") LIMIT 2", firstTwo);
+            assertSampleByCursor(sampleBy + " ORDER BY ts LIMIT 2", firstTwo);
+            assertSampleByCursor(
+                    "SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Europe/London' LIMIT 1",
+                    """
+                            ts\ts
+                            2026-12-08T00:00:00.000000Z\t100
+                            """
+            );
+            // no early stop to keep: all buckets, or an order that reads them all
+            assertQuery(sampleBy).noLeakCheck().assertsPlanContaining("Async Group By");
+            assertQuery(sampleBy + " ORDER BY c DESC LIMIT 2").noLeakCheck().assertsPlanContaining("Async Group By");
+            assertQuery(sampleBy + " ORDER BY ts DESC LIMIT 2").noLeakCheck().assertsPlanContaining("Async Group By");
+            assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h LIMIT 2").noLeakCheck().assertsPlanContaining("Async Stream Group By");
+        });
+    }
+
+    @Test
+    public void testSampleByOverLatestOnSubQueryIsRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            // LATEST ON over a sub-query emits no timestamp order, so first() and last() would read the wrong rows
+            assertExceptionNoLeakCheck(
+                    "SELECT ts, first(q) f, last(q) l FROM (SELECT ts, client, last_qty q FROM trades) WHERE q > 0 "
+                            + "LATEST ON ts PARTITION BY client SAMPLE BY 1d FILL(NULL)",
+                    0,
+                    "base query does not provide designated TIMESTAMP column"
+            );
+        });
+    }
+
+    @Test
     public void testSubQueryInAggregateArgumentAndKey() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();

@@ -5784,15 +5784,16 @@ public class SqlParserTest extends AbstractSqlParserTest {
             assertQuery("WITH Test AS (( SELECT timestamp AS ts, amount FROM (  SELECT timestamp, amount FROM trades  WHERE timestamp IN '2024-03-08'  OR timestamp BETWEEN('2024-03-10T08:00:00Z', '2024-03-12') ) timestamp(timestamp))) SELECT ts, sum(amount) FROM Test SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'America/New_York'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Sample By
-                              fill: none
-                              values: [sum(amount)]
-                                SelectedRecord
-                                    Async Filter workers: 1
-                                      filter: (timestamp in [1709856000000000,1709942399999999] or timestamp between 1710057600000000 and 1710201600000000)
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: trades
+                            Encode sort light
+                              keys: [ts]
+                                Async Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1d',timestamp,null,'00:00','America/New_York')]
+                                  values: [sum(amount)]
+                                  filter: (timestamp in [1709856000000000,1709942399999999] or timestamp between 1710057600000000 and 1710201600000000)
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: trades
                             """);
             assertColumnNames("WITH Test AS (( SELECT timestamp AS ts, amount FROM (  SELECT timestamp, amount FROM trades  WHERE timestamp IN '2024-03-08'  OR timestamp BETWEEN('2024-03-10T08:00:00Z', '2024-03-12') ) timestamp(timestamp))) SELECT ts, sum(amount) FROM Test SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'America/New_York'", "ts", "sum");
         });
@@ -20957,15 +20958,14 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                                 Frame forward scan on: b
                                         VirtualRecord
                                           functions: ['a',max]
-                                            Stream Group By
+                                            Async Group By workers: 1
                                               keys: [t]
                                               keyFunctions: [timestamp_floor_utc('6h',t)]
                                               values: [max(t)]
-                                                Encode sort light
-                                                  keys: [t]
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: c
+                                              filter: null
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: c
                             """);
         });
     }

@@ -10751,7 +10751,7 @@ public class SampleByTest extends AbstractCairoTest {
             // a day or more keeps FROM in local time, here 11:00Z, and WITH OFFSET anchors the buckets at 10:00Z
             assertSampleByCursorMatchesGroupBy(
                     "t",
-                    " SAMPLE BY 1d FROM '2021-10-30T10:00' ALIGN TO CALENDAR TIME ZONE '-01:00' WITH OFFSET '-01:00' LIMIT 3",
+                    " SAMPLE BY 1d FROM '2021-10-30T10:00' TO '2021-11-02T09:00' ALIGN TO CALENDAR TIME ZONE '-01:00' WITH OFFSET '-01:00'",
                     null,
                     """
                             ts\tc\ts

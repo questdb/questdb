@@ -124,7 +124,8 @@ final class SampleByBinder {
 
     private static boolean isPlainTableRead(QueryModel source, LogicalPlan input, IntHashSet tmpColumnIds) {
         if (source.getTableNameExpr() == null) {
-            final ScanPlan scan = LogicalPlans.passThroughScan(input, tmpColumnIds);
+            // input is the source below LATEST ON, which emits its rows in no timestamp order over a sub-query
+            final ScanPlan scan = source.getLatestBy().size() > 0 ? null : LogicalPlans.passThroughScan(input, tmpColumnIds);
             return scan != null && !scan.isExpiringRead();
         }
         return LogicalPlans.expiringScan(input instanceof JoinPlan join ? join.getInputs().getQuick(0).getInput() : input) == null;
@@ -242,6 +243,7 @@ final class SampleByBinder {
         sampleBy.setSampleByDesignatedInput(sourcePlan.getOutput().getTimestampColumnId() >= 0);
         sampleBy.setSampleByFill(hasFill(source));
         sampleBy.setSampleByRange(source.getSampleByFrom() != null || source.getSampleByTo() != null);
+        sampleBy.setSampleBySubQueryInput(source.getTableNameExpr() == null);
         sampleBy.setSampleBySteppableStride(TimestampSamplerFactory.isSteppableStride(timestampType, sampleBy.getStride(), sampleBy.getPeriodUnit()));
         sampleBy.setSampleByTableInput(isPlainTableRead(source, sourcePlan, tmpColumnIds));
         sampleBy.setSampleByTimestampDeclaration(source.getTimestamp() != null);
