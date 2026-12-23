@@ -3000,6 +3000,7 @@ public class CairoEngine implements Closeable, WriterSource {
     @Override
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
         if (!tableToken.isWal()) {
             return writerPool.get(tableToken, lockReason);
         }
@@ -3014,6 +3015,7 @@ public class CairoEngine implements Closeable, WriterSource {
         TableToken tableToken = verifyTableNameForRead(tableName);
         // Do not call getTableWriterAPI(TableToken tableToken, String lockReason),
         // it will do unnecessary token verification
+        rejectViewWrite(tableToken);
         if (!tableToken.isWal()) {
             return writerPool.get(tableToken, lockReason);
         }
@@ -3140,6 +3142,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public @NotNull WalWriter getWalWriterUnsafe(TableToken tableToken) {
         throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
         if (!tableToken.isWal()) {
             throw CairoException.nonCritical().put("table is not WAL enabled [table=").put(tableToken.getTableName()).put(']');
         }
@@ -4873,6 +4876,12 @@ public class CairoEngine implements Closeable, WriterSource {
             rec.$(", msg=").$safe(th.getMessage());
         }
         rec.I$();
+    }
+
+    private static void rejectViewWrite(TableToken tableToken) {
+        if (tableToken.isView()) {
+            throw CairoException.nonCritical().put("cannot modify view [view=").put(tableToken.getTableName()).put(']');
+        }
     }
 
     /**

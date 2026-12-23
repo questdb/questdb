@@ -7783,6 +7783,94 @@ public class WalWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWalWriterViewRejected() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_t (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("INSERT INTO base_t VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+
+            execute("CREATE VIEW v_probe AS (SELECT a, ts FROM base_t)");
+            drainViewQueue();
+            final TableToken viewToken = engine.verifyTableName("v_probe");
+            Assert.assertTrue(viewToken.isView());
+            Assert.assertTrue(viewToken.isWal());
+            final long seqTxnBefore = engine.getTableSequencerAPI().lastTxn(viewToken);
+
+            // Regular SQL views must be rejected by getWalWriter, getWalWriterUnsafe, and both
+            // getTableWriterAPI overloads with write-denied enabled, disabled, and even when the
+            // view dirName is listed in cairo.wal.apply.suspended.tables.
+            assertViewWriteRejected(viewToken, "v_probe");
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, viewToken.getDirName());
+            try {
+                assertViewWriteRejected(viewToken, "v_probe");
+            } finally {
+                setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, null);
+            }
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "false");
+            assertViewWriteRejected(viewToken, "v_probe");
+
+            // No WAL directory, busy writer, or sequencer transaction may be minted on the view.
+            Assert.assertEquals(0, engine.getBusyWalWriterCount());
+            Assert.assertEquals(seqTxnBefore, engine.getTableSequencerAPI().lastTxn(viewToken));
+            Assert.assertFalse(new File(root, viewToken.getDirName() + File.separator + "wal1").exists());
+
+            // The view remains queryable and alterable via ViewWalWriter afterwards.
+            assertQuery("SELECT a FROM v_probe").noLeakCheck().expectSize().returns("a\n1\n");
+            execute("ALTER VIEW v_probe AS (SELECT a + 1 AS a, ts FROM base_t)");
+            drainViewQueue();
+            assertQuery("SELECT a FROM v_probe").noLeakCheck().expectSize().returns("a\n2\n");
+
+            // Positive control: materialized views (isView() == false, isMatView() == true) still
+            // acquire WalWriter and TableWriterAPI cleanly.
+            execute("CREATE MATERIALIZED VIEW mv_probe AS (SELECT ts, count() cnt FROM base_t SAMPLE BY 1h) PARTITION BY DAY");
+            final TableToken mvToken = engine.verifyTableName("mv_probe");
+            Assert.assertTrue(mvToken.isMatView());
+            Assert.assertFalse(mvToken.isView());
+            try (WalWriter ignored = engine.getWalWriter(mvToken)) {
+                Assert.assertEquals(1, engine.getBusyWalWriterCount());
+            }
+            try (TableWriterAPI ignored = engine.getTableWriterAPI(mvToken, "test")) {
+                Assert.assertEquals(1, engine.getBusyWalWriterCount());
+            }
+            Assert.assertEquals(0, engine.getBusyWalWriterCount());
+
+            // Precedence: dropped view token throws tableDoesNotExist, and recreating as a WAL
+            // table makes the stale view token throw TableReferenceOutOfDateException while the
+            // fresh WAL table token succeeds.
+            execute("DROP VIEW v_probe");
+            assertGetWalWriterThrowsTableDoesNotExist(viewToken);
+            try (TableWriterAPI ignored = engine.getTableWriterAPI(viewToken, "test")) {
+                Assert.fail("expected tableDoesNotExist for dropped view token");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isTableDoesNotExist());
+            }
+            try (TableWriterAPI ignored = engine.getTableWriterAPI("v_probe", "test")) {
+                Assert.fail("expected tableDoesNotExist for dropped view name");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isTableDoesNotExist());
+            }
+
+            execute("CREATE TABLE v_probe (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            final TableToken recreatedToken = engine.verifyTableName("v_probe");
+            assertGetWalWriterThrowsOutOfDate(viewToken);
+            try (TableWriterAPI ignored = engine.getTableWriterAPI(viewToken, "test")) {
+                Assert.fail("expected TableReferenceOutOfDateException for stale view token");
+            } catch (TableReferenceOutOfDateException expected) {
+                // expected
+            }
+            try (WalWriter writer = engine.getWalWriter(recreatedToken)) {
+                TableWriter.Row row = writer.newRow(0);
+                row.putInt(0, 5);
+                row.append();
+                writer.commit();
+            }
+            drainWalQueue();
+            assertQuery("SELECT a FROM v_probe").noLeakCheck().expectSize().returns("a\n5\n");
+        });
+    }
+
+    @Test
     public void testWalWritersUnknownTable() throws Exception {
         assertMemoryLeak(() -> {
             final String tableName = testName.getMethodName();
@@ -7865,6 +7953,28 @@ public class WalWriterTest extends AbstractCairoTest {
                 Assert.fail("expected table-does-not-exist for " + tableToken.getTableName());
             } catch (CairoException e) {
                 Assert.assertTrue("expected tableDoesNotExist, got: " + e.getFlyweightMessage(), e.isTableDoesNotExist());
+            }
+        }
+    }
+
+    private static void assertViewWriteRejected(TableToken viewToken, String expectedViewName) {
+        final String expectedMessage = "cannot modify view [view=" + expectedViewName + ']';
+        for (int i = 0; i < 4; i++) {
+            try (TableWriterAPI ignored = switch (i) {
+                case 0 -> engine.getWalWriter(viewToken);
+                case 1 -> engine.getWalWriterUnsafe(viewToken);
+                case 2 -> engine.getTableWriterAPI(viewToken, "test");
+                default -> engine.getTableWriterAPI(expectedViewName, "test");
+            }) {
+                Assert.fail("expected view write rejection for " + expectedViewName + " (case " + i + ')');
+            } catch (CairoException e) {
+                Assert.assertFalse("expected non-critical error: " + e.getFlyweightMessage(), e.isCritical());
+                Assert.assertEquals(CairoException.NON_CRITICAL, e.getErrno());
+                Assert.assertFalse("unexpected file-cannot-read error: " + e.getFlyweightMessage(), e.isFileCannotRead());
+                Assert.assertFalse("unexpected table-suspended error: " + e.getFlyweightMessage(), e.isTableSuspended());
+                Assert.assertFalse("unexpected table-dropped error: " + e.getFlyweightMessage(), e.isTableDropped());
+                Assert.assertFalse("unexpected table-does-not-exist error: " + e.getFlyweightMessage(), e.isTableDoesNotExist());
+                TestUtils.assertEquals(expectedMessage, e.getFlyweightMessage());
             }
         }
     }
