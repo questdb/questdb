@@ -8692,10 +8692,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     private void clearTodoLog() {
-        clearTodoLog(false);
-    }
-
-    private void clearTodoLog(boolean strict) {
         try {
             todoMem.putLong(0, ++todoTxn); // write txn, reader will first read txn at offset 24 and then at offset 0
             Unsafe.storeFence(); // make sure we do not write hash before writing txn (view from another thread)
@@ -8712,9 +8708,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             if (engine.isDataSyncFailureFatal(th)) {
                 distressed = true;
                 engine.handleDataSyncFailure(th);
-            }
-            if (strict) {
-                throw th;
             }
             // Otherwise the out-of-date _todo_ is ignored, as it always was: its txn no longer matches.
             handleHousekeepingException(th);
@@ -21772,13 +21765,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     private void rewriteAndSwapMetadata(TableWriterMetadata metadata) {
-        rewriteAndSwapMetadata(metadata, true);
-    }
-
-    private void rewriteAndSwapMetadata(TableWriterMetadata metadata, boolean incrementVersion) {
         final int metadataEffectiveCommitMode = metaSwapCommitMode(getFlushCommitMode());
         // create new _meta.swp
-        this.metaSwapIndex = rewriteMetadata(metadata, incrementVersion, metadataEffectiveCommitMode);
+        this.metaSwapIndex = rewriteMetadata(metadata, metadataEffectiveCommitMode);
 
         // validate new meta
         validateSwapMeta();
@@ -21799,7 +21788,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         metadata.setStorageVersion(storageVersionForCurrentState());
     }
 
-    private int rewriteMetadata(TableWriterMetadata metadata, boolean incrementVersion, int commitMode) {
+    private int rewriteMetadata(TableWriterMetadata metadata, int commitMode) {
         try {
             int columnCount = metadata.getColumnCount();
             int index = openMetaSwapFile(ff, ddlMem, path, pathSize, configuration.getMaxSwapFileCount());
@@ -21815,7 +21804,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             ddlMem.putInt(metadata.getMaxUncommittedRows());
             ddlMem.putLong(metadata.getO3MaxLag());
 
-            int version = txWriter.getMetadataVersion() + (incrementVersion ? 1 : 0);
+            int version = txWriter.getMetadataVersion() + 1;
             metadata.setMetadataVersion(version);
             ddlMem.putLong(metadata.getMetadataVersion());
             ddlMem.putBool(metadata.isWalEnabled());
