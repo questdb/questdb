@@ -5696,6 +5696,16 @@ public class CairoEngine implements Closeable, WriterSource {
         if (state == null) {
             return;
         }
+        // Only the boot load records a pending definition: the WAL apply job starts once the engine is READY
+        // (ServerMain), so it applies or skips the event on the state this load created. A promote hydrates a store
+        // while the WAL apply runs, which resolves an event it applies before the install on no state of that store,
+        // and would leave the recorded event pending, see MatViewState.isDefinitionPending(). A caller of this method
+        // with running jobs breaks that order.
+        // The walk runs before the state file read below: a promote hydrates while the WAL apply runs, and the apply
+        // writes a backfill's record to the state file before it commits the backfill. So a backfill that the walk
+        // finds applied, or whose purged event it cannot read, is in the file that the read below takes, and one
+        // that applies after the walk is in the walk's records. The other order loses a backfill that applies
+        // between the read and the walk.
         loadMatViewUnappliedWal(target, state, tableToken, path, pathLen, walEventReader, !forceCreateState);
         try {
             // Read persisted state before checking base-table existence or WAL mode so a missing/non-WAL base

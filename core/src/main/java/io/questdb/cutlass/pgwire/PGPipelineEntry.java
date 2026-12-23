@@ -143,8 +143,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     private static final int SYNC_DESCRIBE = 2;
     private static final int SYNC_DONE = 5;
     private static final int SYNC_PARSE = 0;
-    // Test seam before the parked INSERT commit and subsequent UPDATE apply fences.
-    // A demotion here must refuse before either mutation is accepted.
+    // Test seam: when non-null, fireParkedUpdateMintObserver() runs this hook just before the parked-writer
+    // UPDATE branch (index < 0) externalizes via commit() + apply(), i.e. inside the role-switch read-lock
+    // hold once the fence below is in place. This branch never reaches OperationDispatcher, so the
+    // dispatcher pre-apply hook cannot pause it; this hook is its counterpart. A test installs a hook that
+    // pauses there so a concurrent PRIMARY-to-REPLICA demote either blocks behind the read hold or expires
+    // its tryLock budget, exercising the demote race deterministically without host load. Null in
+    // production (the default): the fire-site is a single static volatile read with no side effect.
     @TestOnly
     private static volatile Runnable parkedUpdateMintObserver;
     // Test seam: when non-null, fireSyncCommitObserver() runs this hook at the top of commit(), just before
@@ -213,6 +218,10 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
         @Override
         public void commitNonStagedUnderFence() {
+            // The loop below commits one table at a time and undoes none, so a materialized view whose commit
+            // refuses the transaction's rows would refuse them after the tables ahead of it committed. Run the
+            // check the view's commit runs on every pending writer first, so that a refusal fails COMMIT before
+            // any table commits. The check does nothing on writers without a pre-commit validator.
             checkPendingWalWriters(commitPendingWriters);
             for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : commitPendingWriters) {
                 final TableWriterAPI writer = entry.value;
@@ -492,6 +501,8 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             return;
         }
         fireSyncCommitObserver();
+        // Cheap early-out: if the node is already read-only before we attempt to acquire the lock, skip
+        // the lock entirely. This is NOT the authoritative refusal -- the re-check under the lock is.
         if (engine.isReadOnlyMode()) {
             failCommit(pendingWriters, CairoException.readOnlyAccess());
         }
@@ -571,6 +582,11 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         pendingWriters.clear();
     }
 
+    // The failure is thrown wrapped as a processing exception (via kaput()), so the implicit-commit-at-SYNC
+    // path -- whose catch handles only the processing exception type -- delivers it to the client as a clean
+    // error with the connection kept open, rather than escaping to the connection's last-resort catch and
+    // force-disconnecting. The COMMIT-arm path has its own catch and is unaffected. The parked writers are
+    // rolled back so nothing lands on a demoting node.
     private void failCommit(
             ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters,
             Throwable failure
@@ -1901,6 +1917,15 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                         .put("cannot update table with delta partitions [table=").put(tableToken.getTableName())
                                         .put("]; delta tables are read-only for UPDATE");
                             }
+                            // Demote write-fence for the parked-writer UPDATE, mirroring the sibling
+                            // commit(pendingWriters) fence. The UPDATE implicitly commits the parked
+                            // writer mid-transaction (commit() + apply() below) -- so the explicit COMMIT
+                            // fence never sees these writes. Acquire the writer was done while PRIMARY; a
+                            // demote landing before commit()/apply() would externalize an unreplicated
+                            // change the drain never waited on. Hold the role-switch READ lock across an
+                            // authoritative in-lock re-check and the commit()/apply(): either the flip ran
+                            // first (we see read-only and refuse, rolling back the parked writers) or this
+                            // runs fully as PRIMARY while the flip's write acquire waits for the read hold.
                             if (engine.isReadOnlyMode()) {
                                 rollback(pendingWriters);
                                 throw CairoException.readOnlyAccess();

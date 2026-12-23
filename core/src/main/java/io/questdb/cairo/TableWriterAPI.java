@@ -113,9 +113,18 @@ public interface TableWriterAPI extends Closeable {
      * mode transition must perform that wait before acquiring the role fence.
      */
     default void commitWithRoleFence(CairoEngine engine, boolean withLag) {
+        // Cheap early-out: if the node is already read-only before we attempt to acquire the lock, skip the
+        // lock acquire entirely. This is NOT the authoritative refusal -- the in-lock re-check below is.
         if (engine.isReadOnlyMode()) {
             throw CairoException.readOnlyAccess();
         }
+        // Hold the role-switch READ lock across the authoritative re-check and the actual commit. The role-flip
+        // path in EntCairoEngine acquires the WRITE side of this lock around the REPLICA flag publish, so either:
+        //   (a) the flip runs first: we see REPLICA on the in-lock re-check and refuse without committing; or
+        //   (b) we run first: we commit as PRIMARY and the flip waits; when the flip publishes REPLICA
+        //       afterwards the row is already safely committed on the (still-PRIMARY-at-that-moment) node.
+        // This closes the TOCTOU window between the gate-read and the commit, while concurrent commits on other
+        // tables/protocols share the read side and never serialize against each other.
         final Lock lock = engine.getRoleSwitchReadLock();
         lock.lock();
         try {

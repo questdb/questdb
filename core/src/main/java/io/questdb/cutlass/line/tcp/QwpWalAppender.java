@@ -185,6 +185,7 @@ public class QwpWalAppender implements QuietCloseable {
 
     @Override
     public void close() {
+        // No resources to clean up - columnar path uses the ColumnarRowAppender's own resources
     }
 
     /**

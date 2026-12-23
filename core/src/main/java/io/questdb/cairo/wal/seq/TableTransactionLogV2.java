@@ -1033,9 +1033,18 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
             return PackTransport.isPacked(txn, packStartTxn, getWalId());
         }
 
-        // Legacy WAL records may predate checksums. Packed records are written by this
-        // format and require a CRC: walId 0 is a valid pack ID, so it cannot distinguish
-        // an empty slot from an address as the WAL replay path historically did.
+        // Verify the per-record CRC in the reserved trailing slot, if present. calculateCvAreaChecksum never
+        // returns 0, so a stored 0 means "no CRC written". Packed records are written by this format and require a
+        // CRC: walId 0 is a valid pack ID, so it cannot distinguish an empty slot from an address. For any other
+        // record a stored 0 has three causes the slot cannot tell apart, and all three read the record unverified,
+        // since rejecting them would suspend a table on records an older QuestDB wrote correctly:
+        //   (1) a record written by a binary that predates the per-record CRC. Its body is valid.
+        //   (2) an absent record: an all-zero slot the cursor reached because the header's MAX_TXN became
+        //       durable ahead of the record body. No unpacked record carries walId 0 (writers use walId >= 1,
+        //       STRUCTURAL_CHANGE_WAL_ID = -1, DROP_TABLE_WAL_ID = -2), and ApplyWal2TableJob rejects walId 0,
+        //       so nothing is applied from it.
+        //   (3) a torn write that zeroed only this slot. The checksum cannot catch it.
+        // A non-zero stored CRC that does not match the body means a torn or partially written record.
         private void verifyRecordChecksum() {
             final long recordBase = address + txnOffset;
             final long storedCrc = Unsafe.getLong(recordBase + RESERVED_OFFSET);
@@ -1044,7 +1053,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
                     throw CairoException.critical(CairoException.METADATA_VALIDATION)
                             .put("missing CRC on packed sequencer record [txn=").put(txn + 1).put(']');
                 }
-                // Legacy records may predate checksums.
+                // No checksum for this record: read it unverified.
                 return;
             }
             TxnLogRecordVerifier.verify(txn, recordBase, RESERVED_OFFSET, storedCrc, txnOffset);

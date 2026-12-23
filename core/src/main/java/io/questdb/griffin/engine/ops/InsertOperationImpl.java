@@ -122,6 +122,16 @@ public class InsertOperationImpl implements InsertOperation {
 
         @Override
         public void commit() {
+            // Demote write-fence, mirrored from the ILP twin TableUpdateDetails.commit and the
+            // pg-wire PGPipelineEntry.commit. The HTTP /exec path checks ReadOnlyStatementGate
+            // before compiling, but that gate read is check-then-act: the writer is acquired while
+            // the node is still PRIMARY and the rows are appended into its in-memory buffer; only
+            // this commit() externalizes them (assigns a seqTxn, hands them to the WAL sequencer).
+            // A PRIMARY->REPLICA flip anywhere between the gate read and this commit would otherwise
+            // append a local txn on the already-demoting node and acknowledge an HTTP 200 for a write
+            // no uploader will ever replicate. The append pump buffers everything; commit() is the
+            // sole externalization point, so commitWithRoleFence()'s in-lock re-check closes the whole
+            // window.
             try {
                 writer.commitWithRoleFence(engine, false);
             } catch (CairoException e) {

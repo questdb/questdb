@@ -75,6 +75,11 @@ public final class DeltaTableCoordinator {
      * Executes a DDL {@link Operation} fenced against demotion. Delta CTAS owns narrower fences for
      * metadata creation and each commit so Delta publication waits release the role fence between
      * batches. WAL CTAS and other DDL retain their operation-wide fence and read-only DROP exemption.
+     * <p>
+     * Both refusal checks consult the SAME ReadOnlyStatementGate predicate the pre-execution gate uses --
+     * NOT a blanket isReadOnlyMode() refusal -- because the gate carries the one DDL exemption a read-only
+     * replica must keep: the admin's DROP of the HTTP parquet exporter's leftover temp table. A blanket
+     * refusal here would refuse the exempted DROP the pre-gate just allowed through.
      */
     public OperationFuture executeDdlFenced(
             SqlExecutionContext sqlExecutionContext,
@@ -100,6 +105,9 @@ public final class DeltaTableCoordinator {
             lock.lock();
             boolean retry = false;
             try {
+                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
+                // lock around the REPLICA flag publish. op.execute() runs inside the read hold so the flip
+                // cannot interleave (its write acquire waits), while other commits share the read side.
                 if (engine.isReadOnlyMode()
                         && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
                     throw CairoException.readOnlyAccess();

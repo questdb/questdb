@@ -683,6 +683,10 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
      * Fences DDL against demotion. Delta CTAS owns narrower fences for metadata
      * creation and each commit, allowing publication waits between batches.
      * WAL CTAS and other DDL retain their operation-wide fence and read-only DROP exemption.
+     * <p>
+     * The retry path (retryQueryExecution) needs no second fence: it only awaits the already-submitted
+     * future and never re-invokes op.execute(). The operation's async apply path acquires the same fence,
+     * so the read hold is released before waiting for the future.
      */
     private int executeDdlFenced(
             SqlExecutionContextImpl sqlExecutionContext,

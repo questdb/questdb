@@ -202,7 +202,8 @@ public class LineHttpTudCache implements QuietCloseable {
         if (key < 0) {
             WalTableUpdateDetails tud = tableUpdateDetails.valueAt(key);
             // We only need to check for rename or drop if there are no uncommitted rows;
-            // it's too taxing to check for them for every row.
+            // it's too taxing to check for them for every row. A dropped WAL table keeps
+            // its token under its directory name until purge, so the rename check misses it.
             if (!tud.isFirstRow()
                     || !(tud.isTableRenamed() || engine.isTableDropped(tud.getTableToken()))) {
                 // The cache lives as long as the TCP connection, but every HTTP request on that
@@ -484,8 +485,11 @@ public class LineHttpTudCache implements QuietCloseable {
         droppedTuds.clear();
     }
 
-    // Refuse view frozen-zone violations before the first commit
-    // so retryable 503 responses never follow a partial commit.
+    // commitAll() commits WAL tables one at a time and undoes none, so a view whose commit refuses the request's
+    // rows would refuse them after the tables ahead of it committed, and the client's retry would commit those again.
+    // Refuses the request before its first commit instead, with what the view's commit runs: the insert
+    // authorization, then the view's frozen-zone check on the request's rows. Skips the entries the commits skip:
+    // dropped ones and ones without rows, whose identity may be an earlier request's.
     private void validatePreCommit() {
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         for (int i = 0, n = keys.size(); i < n; i++) {

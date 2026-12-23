@@ -46,7 +46,9 @@ public class WalColumnarRowAppender extends AbstractColumnarRowAppender {
         walWriter.checkDistressed();
         // Column files for a deferred schema change open when the segment rolls.
         // The roll opens an empty segment without copying rows, so it must never
-        // find uncommitted rows. QWP commit batching relies on this invariant.
+        // find uncommitted rows: the flag is set only after a commit and by
+        // rollUncommittedToNewSegment with nothing uncommitted. QWP commit batching
+        // keeps rows uncommitted across blocks and relies on this.
         assert !walWriter.rollSegmentOnNextRow || walWriter.getUncommittedRowCount() == 0;
         try {
             if (walWriter.rollSegmentOnNextRow) {

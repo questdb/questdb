@@ -261,15 +261,19 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                 lastFileVersion++;
                 currentOffset = newAppendOffset;
                 LOG.info().$("compacted tables file [path=").$(path2).I$();
-                // The rename above and the unlink below are two namespace changes in one directory. Publish the
-                // new version before removing the old one, so a power loss cannot leave the registry without a
-                // durable version. This is a no-op on restricted filesystems where renameDurable is the barrier.
+                // The rename above and the unlink below are two namespace changes in one directory, and neither is
+                // durable until the directory is fsynced, so a power loss between them may persist the unlink and
+                // lose the new version's entry, leaving no registry file. Every name resolves through the registry,
+                // and the directory-scan fallback cannot tell a dropped but unpurged table from a live one, so
+                // dropped tables would come back. Fsync the db root first, so at least one version is durable.
+                // Fail-stop (see TableUtils.fsyncDirDurable): without this barrier the unlink must not run.
                 TableUtils.fsyncDirDurable(ff, path.trimTo(pathRootLen).$());
-                // Keep the old version until the snapshot's directory entry is durable.
+                // best effort to remove old files, but we don't care if it fails
                 path.trimTo(pathRootLen).concat(TABLE_REGISTRY_NAME_FILE).putAscii('.').put(lastFileVersion - 1);
                 ff.removeQuiet(path.$());
                 return true;
             }
+            // Not critical, if rename fails, compaction will be done next time
             LOG.error().$("could not rename tables file, tables file will not be compacted [from=").$(path)
                     .$(", to=").$(path2).I$();
             return false;
