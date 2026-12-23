@@ -224,6 +224,14 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
         }
     }
 
+    public CharSequence getColumnName() {
+        return columnNameSink;
+    }
+
+    public long getColumnNameTxn() {
+        return columnNameTxn;
+    }
+
     @Override
     public int getSymbolCapacity() {
         return symbolCapacity;
@@ -247,6 +255,14 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     @Override
     public MemoryR getSymbolValuesColumn() {
         return charMem;
+    }
+
+    public Utf8Sequence getTableDir() {
+        return path;
+    }
+
+    public long getTruncateVersion() {
+        return truncateVersion;
     }
 
     @TestOnly

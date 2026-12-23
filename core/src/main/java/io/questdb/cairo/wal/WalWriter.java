@@ -150,6 +150,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private final BoolList symbolMapNullFlagsChanged = new BoolList();
     private final ObjList<SymbolMapReader> symbolMapReaders = new ObjList<>();
     private final ObjList<DirectCharSequenceIntHashMap> symbolMaps = new ObjList<>();
+    private final LongList symbolTableNameTxns;
     private final Telemetry<TelemetryWalTask> telemetryWal;
     private final TimestampDriver timestampDriver;
     private final int timestampIndex;
@@ -243,6 +244,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             nullSetters = new ObjList<>(columnCount);
             initialSymbolCounts = new AtomicIntList(columnCount);
             localSymbolIds = new IntList(columnCount);
+            symbolTableNameTxns = new LongList(columnCount);
 
             events.of(symbolMaps, initialSymbolCounts, symbolMapNullFlags, symbolMapNullFlagsChanged);
 
@@ -678,6 +680,70 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
     public SymbolMapReader getSymbolMapReader(int columnIndex) {
         return symbolMapReaders.getQuick(columnIndex);
+    }
+
+    public long getSymbolTableNameTxn(int columnIndex) {
+        if (columnIndex < 0 || columnIndex >= symbolTableNameTxns.size()) {
+            return COLUMN_NAME_TXN_NONE;
+        }
+        return symbolTableNameTxns.getQuick(columnIndex);
+    }
+
+    /**
+     * Writes NULL to a SYMBOL column of the current row and updates the symbol null flag.
+     */
+    public void putSymNull(int columnIndex) {
+        markSymbolMapNull(columnIndex);
+        columns.getQuick(getDataColumnOffset(columnIndex)).putInt(SymbolTable.VALUE_IS_NULL);
+        setRowValueNotNull(columnIndex);
+    }
+
+    /**
+     * Resolves {@code value} for {@code columnIndex}, writes its key to the current row,
+     * and returns that key. Unlike {@link RowImpl#putSym(int, CharSequence)}, when the
+     * symbol already exists in the column's {@link SymbolMapReader} (key {@code <}
+     * {@link #getSymbolCountWatermark(int)}), this method does not copy the string into
+     * the per-transaction {@code symbolMaps} hash map, because callers such as
+     * materialized view refresh cache the integer key translation externally.
+     */
+    public int putSymResolved(int columnIndex, CharSequence value) {
+        final SymbolMapReader symbolMapReader = symbolMapReaders.getQuick(columnIndex);
+        if (symbolMapReader == null) {
+            throw new UnsupportedOperationException();
+        }
+        int key;
+        if (value != null) {
+            final var utf16Map = symbolMaps.getQuick(columnIndex);
+            int hashCode = 0;
+            int index = -1;
+            if (utf16Map.size() > 0) {
+                hashCode = Chars.hashCode(value);
+                index = utf16Map.keyIndex(value, hashCode);
+                if (index < 0) {
+                    key = utf16Map.valueAt(index);
+                    columns.getQuick(getDataColumnOffset(columnIndex)).putInt(key);
+                    setRowValueNotNull(columnIndex);
+                    return key;
+                }
+            }
+            key = symbolMapReader.keyOf(value);
+            if (key == SymbolTable.VALUE_NOT_FOUND) {
+                final int initialSymCount = initialSymbolCounts.get(columnIndex);
+                key = initialSymCount + localSymbolIds.get(columnIndex);
+                if (index < 0) {
+                    hashCode = Chars.hashCode(value);
+                    index = utf16Map.keyIndex(value, hashCode);
+                }
+                utf16Map.putAt(index, value, key, hashCode);
+                localSymbolIds.increment(columnIndex);
+            }
+        } else {
+            key = SymbolTable.VALUE_IS_NULL;
+            markSymbolMapNull(columnIndex);
+        }
+        columns.getQuick(getDataColumnOffset(columnIndex)).putInt(key);
+        setRowValueNotNull(columnIndex);
+        return key;
     }
 
     @Override
@@ -1997,6 +2063,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         symbolMapNullFlagsChanged.extendAndSet(columnWriterIndex, false);
         symbolMaps.extendAndSet(columnWriterIndex, new DirectCharSequenceIntHashMap(8, 0.5, SymbolTable.VALUE_NOT_FOUND));
         utf8SymbolMaps.extendAndSet(columnWriterIndex, new Utf8StringIntHashMap(8, 0.5, SymbolTable.VALUE_NOT_FOUND));
+        symbolTableNameTxns.extendAndSet(columnWriterIndex, COLUMN_NAME_TXN_NONE);
     }
 
     private void configureSymbolMapWriter(
@@ -2092,6 +2159,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         localSymbolIds.extendAndSet(columnWriterIndex, 0);
         symbolMapNullFlags.extendAndSet(columnWriterIndex, symbolMapReader.containsNullValue());
         symbolMapNullFlagsChanged.extendAndSet(columnWriterIndex, false);
+        symbolTableNameTxns.extendAndSet(columnWriterIndex, columnNameTxn);
     }
 
     private void configureSymbolTable() {
@@ -2108,6 +2176,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 symbolMapReaders.extendAndSet(i, null);
                 symbolMaps.extendAndSet(i, null);
                 utf8SymbolMaps.extendAndSet(i, null);
+                symbolTableNameTxns.extendAndSet(i, COLUMN_NAME_TXN_NONE);
             } else {
                 if (txReader == null) {
                     txReader = new TxReader(ff);
@@ -2701,6 +2770,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     readerImpl.updateSymbolCount(symbolValueCount);
                     initialSymbolCounts.set(i, symbolValueCount);
                     symbolMapNullFlags.set(i, readerImpl.containsNullValue());
+                    symbolTableNameTxns.extendAndSet(i, symbolTableNameTxn);
                 }
             }
 
@@ -2742,6 +2812,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         localSymbolIds.set(index, 0);
         symbolMapNullFlags.set(index, false);
         symbolMapNullFlagsChanged.set(index, false);
+        symbolTableNameTxns.setQuick(index, COLUMN_NAME_TXN_NONE);
         removeSymbolFiles(path, pathSize, metadata.getColumnName(index));
     }
 

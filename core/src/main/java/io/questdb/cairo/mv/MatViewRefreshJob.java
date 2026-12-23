@@ -3195,24 +3195,42 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                             final Record record = cursor.getRecord();
                             final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
                             long insertedRows = 0;
-                            while (cursor.hasNext()) {
-                                final long timestamp = record.getTimestamp(cursorTimestampIndex);
-                                if (timestamp < replacementTimestampLo || timestamp >= replacementTimestampHi) {
-                                    throw CairoException.nonCritical()
-                                            .put("timestamp out of replace range [expected=").ts(driver, replacementTimestampLo)
-                                            .put(", ").ts(driver, replacementTimestampHi)
-                                            .put(", actual=").ts(driver, timestamp)
-                                            .put(']');
+                            boolean isSymbolTranslationPrepared = false;
+                            try {
+                                while (cursor.hasNext()) {
+                                    final long timestamp = record.getTimestamp(cursorTimestampIndex);
+                                    if (timestamp < replacementTimestampLo || timestamp >= replacementTimestampHi) {
+                                        throw CairoException.nonCritical()
+                                                .put("timestamp out of replace range [expected=").ts(driver, replacementTimestampLo)
+                                                .put(", ").ts(driver, replacementTimestampHi)
+                                                .put(", actual=").ts(driver, timestamp)
+                                                .put(']');
+                                    }
+                                    final TableWriter.Row row = walWriter.newRow(timestamp);
+                                    if (!isSymbolTranslationPrepared) {
+                                        if (!viewState.isClosed()) {
+                                            MatViewColumnMapping.prepareSymbolTranslation(
+                                                    copier,
+                                                    cursor,
+                                                    walWriter,
+                                                    viewState.getSymbolTranslationCache()
+                                            );
+                                        }
+                                        isSymbolTranslationPrepared = true;
+                                    }
+                                    try {
+                                        copier.copy(refreshSqlExecutionContext, record, row);
+                                    } catch (ImplicitCastException e) {
+                                        appendCastErrorColumns(viewTableToken, copier, factory.getMetadata(), walWriter.getMetadata(), record, e);
+                                        throw e;
+                                    }
+                                    row.append();
+                                    insertedRows++;
                                 }
-                                final TableWriter.Row row = walWriter.newRow(timestamp);
-                                try {
-                                    copier.copy(refreshSqlExecutionContext, record, row);
-                                } catch (ImplicitCastException e) {
-                                    appendCastErrorColumns(viewTableToken, copier, factory.getMetadata(), walWriter.getMetadata(), record, e);
-                                    throw e;
+                            } finally {
+                                if (isSymbolTranslationPrepared) {
+                                    MatViewColumnMapping.resetSymbolTranslation(copier);
                                 }
-                                row.append();
-                                insertedRows++;
                             }
                             final long scanNanos = System.nanoTime() - scanStart;
                             final long scanRangeTsUnits = intervalIterator.getTimestampHi() - intervalIterator.getTimestampLo();

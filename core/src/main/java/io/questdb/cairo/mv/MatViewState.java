@@ -219,6 +219,8 @@ public class MatViewState implements QuietCloseable {
     // enqueues the view's next incremental refresh, which increments it when it finishes. MatViewTimerJob
     // reads it to tell whether the refresh task it enqueued has left the queue.
     private final AtomicLong refreshSeq = new AtomicLong();
+    // Protected by this.latch.
+    private final MatViewSymbolTranslationCache symbolTranslationCache = new MatViewSymbolTranslationCache();
     private final MatViewTelemetryFacade telemetryFacade;
     // The sequencer txn up to which this node's WAL apply of the view has applied, or passed for good, every transaction
     // of the view's WAL, or -1: the WAL apply job raises it after each SQL transaction and definition event it finishes
@@ -1032,6 +1034,7 @@ public class MatViewState implements QuietCloseable {
         if (tryLock()) {
             try {
                 cursorFactory = Misc.free(cursorFactory);
+                symbolTranslationCache.close();
             } finally {
                 unlock();
             }
@@ -1341,6 +1344,16 @@ public class MatViewState implements QuietCloseable {
 
     public RecordToRowCopier getRecordToRowCopier() {
         return recordToRowCopier;
+    }
+
+    public MatViewSymbolTranslationCache getSymbolTranslationCache() {
+        assert latch.get();
+        return symbolTranslationCache;
+    }
+
+    @TestOnly
+    public MatViewSymbolTranslationCache getSymbolTranslationCacheForTesting() {
+        return symbolTranslationCache;
     }
 
     /**
@@ -2911,6 +2924,7 @@ public class MatViewState implements QuietCloseable {
         if (closed && tryLock()) {
             try {
                 cursorFactory = Misc.free(cursorFactory);
+                symbolTranslationCache.close();
             } finally {
                 unlock();
             }
@@ -2922,6 +2936,7 @@ public class MatViewState implements QuietCloseable {
             try {
                 closed = true;
                 cursorFactory = Misc.free(cursorFactory);
+                symbolTranslationCache.close();
             } finally {
                 unlock();
             }
