@@ -189,6 +189,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
     @SuppressWarnings("FieldMayBeFinal")
     private static Log LOG = LogFactory.getLog(QwpEgressUpgradeProcessor.class);
+    // the message of a query that ended because its client sent a CANCEL
+    private static final String CANCELLED_BY_CLIENT = "cancelled by client";
     private static final LocalValue<QwpEgressProcessorState> LV = new LocalValue<>();
     private static final NoOpAssociativeCache<RecordCursorFactory> NO_OP_SELECT_CACHE = new NoOpAssociativeCache<>();
     // Carries the byte count of a 4xx upgrade rejection staged in the raw
@@ -1012,6 +1014,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         }
 
         // 4. Otherwise, continue the streaming loop from the cursor's current position.
+        final QwpEgressCancelProbe cancelProbe = state.getCancelProbe();
+        cancelProbe.enter();
         try {
             // The deferred send has drained while both the cursor timer and SQL
             // execution owner were parked. Resume timing before admission, then
@@ -1050,6 +1054,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 throw sendFail;
             } catch (Throwable ignored) {
             }
+        } finally {
+            cancelProbe.exit();
         }
         // The stream has ended, or awaits credit.
         processFramesReadByCancelProbe(context, state);
@@ -1452,11 +1458,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * The frame loop reaches this handler only while no query holds the
      * connection: a stream that awaits credit. While a query runs, or a stream
      * runs on the send path after write backpressure, the IO dispatcher does
-     * not read the connection, so the query's circuit breaker hears the CANCEL
-     * through {@link QwpEgressCancelProbe} and cancels the query. The frame
-     * loop later drops that CANCEL here, as one for a query that has ended. A
-     * stream parked on write backpressure still hears it only once the send
-     * resumes.
+     * not read the connection. The query's circuit breaker then hears the
+     * CANCEL through {@link QwpEgressCancelProbe} and cancels the query, but
+     * only where the thread that serves the connection consults it. A parallel
+     * filter that finds few rows, and a statement that writes, do not, and run
+     * to their end. The frame loop later drops the CANCEL here, as one for a
+     * query that has ended. A stream parked on write backpressure still hears
+     * it only once the send resumes.
      */
     private void handleCancel(HttpConnectionContext context, QwpEgressProcessorState state, long payload, int length) {
         try {
@@ -2011,8 +2019,10 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         // While a frame below runs a query, the query's cancel probe appends what the client sends
         // meanwhile to the buffer: the loop reads the length back after every frame, and processes those
         // frames too, in order.
+        final QwpEgressCancelProbe cancelProbe = state.getCancelProbe();
         state.setRecvBufferLen(bufferLen);
         long pos = buffer;
+        cancelProbe.enter();
         try {
             while (pos < buffer + state.getRecvBufferLen()) {
                 final long bufferEnd = buffer + state.getRecvBufferLen();
@@ -2052,6 +2062,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 handleWebSocketFrame(context, state, opcode, frameParser.isFin(), payloadPtr, payloadLen);
             }
         } finally {
+            cancelProbe.exit();
             int remaining = (int) (buffer + state.getRecvBufferLen() - pos);
             if (remaining > 0 && pos > buffer) {
                 Unsafe.copyMemory(pos, buffer, remaining);
@@ -2215,6 +2226,9 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * {@link SqlParser#QUERY_VARIABLES_POSITION}, which the frame reports as
      * the offset into the variables, with {@code error_source} saying so, as
      * /exec reports it with {@code "errorSource":"variables"}.
+     * <p>
+     * A query that its client cancelled ends with the same message and position
+     * whether its circuit breaker or the frame loop heard the {@code CANCEL}.
      */
     private void sendQueryError(
             HttpConnectionContext context,
@@ -2223,6 +2237,10 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             byte status,
             Throwable e
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
+        if (status == QwpConstants.STATUS_CANCELLED && state.getCancelProbe().isCancelFound()) {
+            sendQueryError(context, state, requestId, status, CANCELLED_BY_CLIENT, QwpEgressMsgKind.NO_ERROR_POSITION);
+            return;
+        }
         int position = errorPosition(e);
         CharSequence msg = errorMessage(e, state.isErrorPositionRequested());
         // Only a statement sent with variables has positions that lie in them.
@@ -2677,7 +2695,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 batchBuffer.rollbackCurrentBatch();
                 state.endStreaming();
                 metrics.markQueryCancelled();
-                sendQueryError(context, state, requestId, QwpConstants.STATUS_CANCELLED, "cancelled by client",
+                sendQueryError(context, state, requestId, QwpConstants.STATUS_CANCELLED, CANCELLED_BY_CLIENT,
                         QwpEgressMsgKind.NO_ERROR_POSITION);
                 return;
             }

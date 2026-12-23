@@ -24,29 +24,47 @@
 
 package io.questdb.test.cutlass.qwp;
 
+import io.questdb.Bootstrap;
+import io.questdb.FactoryProviderImpl;
+import io.questdb.PropBootstrapConfiguration;
+import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
+import io.questdb.ServerConfiguration;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.cutlass.qwp.client.QwpQueryOptions;
 import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpParseException;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.griffin.QueryRegistry;
+import io.questdb.network.PlainSocket;
+import io.questdb.network.SocketFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.LongList;
+import io.questdb.std.Misc;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -74,6 +92,8 @@ import java.util.concurrent.TimeUnit;
  *       CANCEL through its circuit breaker and ends with
  *       {@code STATUS_CANCELLED}, and the frames the breaker read meanwhile are
  *       processed afterwards, in order.</li>
+ *   <li>Query workers that wait in {@code wait_wal_table()} consult the same
+ *       breaker, but leave the connection to the thread that serves it.</li>
  * </ul>
  */
 public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
@@ -338,6 +358,55 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
     }
 
     @Test
+    public void testCancelQueryReportsPositionZero() throws Exception {
+        // CANCEL QUERY is a cancellation on the server, whose error carries position
+        // 0, also on a connection whose client cancelled the query before it.
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    final TestServerMain serverMain = startFragmented();
+                    QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";failover=off;")
+            ) {
+                client.connect();
+                assertCancelStopsRunningQuery(serverMain, client, "SELECT * FROM sleep(600.0) /* client_first */", "client_first");
+
+                final QueryOutcome outcome = new QueryOutcome(client, false);
+                final Thread query = startQuery(client, "SELECT * FROM sleep(600.0) /* server_second */", outcome);
+                TestUtils.assertEventually(() -> Assert.assertTrue(isRunning(serverMain, "server_second")));
+                cancelQueries(serverMain, "server_second");
+                query.join();
+                Assert.assertNull(outcome.error);
+                Assert.assertEquals(STATUS_CANCELLED, outcome.status);
+                TestUtils.assertContains(outcome.message, "cancelled by user");
+                Assert.assertEquals(0, outcome.position);
+                assertSelect42(client);
+            }
+        });
+    }
+
+    @Test
+    public void testCancelReadWithItsQueryStopsIt() throws Exception {
+        // While the HTTP workers are busy, a query and its CANCEL wait in the socket
+        // and arrive in one read. The breaker then finds the CANCEL behind the frame
+        // the loop is running, although its own reads bring nothing more.
+        recvChunk = 500;
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    final TestServerMain ignored = startFragmented();
+                    WireClient wire = new WireClient()
+            ) {
+                wire.send(
+                        QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildQueryRequest(1, "SELECT * FROM sleep(600.0)")),
+                        QwpWireTestFixtures.maskedFrame(WebSocketOpcode.PING, PING_PAYLOAD),
+                        QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildCancelFrame(1))
+                );
+                wire.assertCancelledThenPong(1);
+                wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(2, "SELECT 42"));
+                Assert.assertEquals(QwpEgressMsgKind.RESULT_END, wire.readTerminator(2));
+            }
+        });
+    }
+
+    @Test
     public void testCancelStopsQueryAggregatingRows() throws Exception {
         // A query that reads rows checks its breaker once per
         // circuit.breaker.throttle rows, where the breaker hears the CANCEL.
@@ -375,6 +444,22 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
                     );
                     assertSelect42(client);
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testCancelStopsQueryWithoutFibers() throws Exception {
+        // The thread that serves the connection runs the query itself, without a
+        // fiber, and reads the CANCEL.
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    final TestServerMain serverMain = startFragmented(PropertyKey.HTTP_WORKER_FIBER_ENABLED.getEnvVarName(), "false");
+                    QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";failover=off;")
+            ) {
+                client.connect();
+                assertCancelStopsRunningQuery(serverMain, client, "SELECT * FROM sleep(600.0) /* no_fibers */", "no_fibers");
+                assertSelect42(client);
             }
         });
     }
@@ -647,6 +732,42 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
     }
 
     @Test
+    public void testIdleConnectionClosesWhileQueryWorkersWait() throws Exception {
+        // The stream awaits credit while the workers that filter its later rows wait
+        // for a WAL table, and the client goes silent in the middle of a frame. The
+        // idle timeout closes the connection, which frees its recv buffer before the
+        // workers stop: they must not look for a CANCEL in it.
+        TestUtils.assertMemoryLeak(() -> {
+            final Set<String> readers = ConcurrentHashMap.newKeySet();
+            try (final TestServerMain serverMain = startRecordingReaders(
+                    readers,
+                    PropertyKey.HTTP_NET_CONNECTION_TIMEOUT.getEnvVarName(), "2s",
+                    PropertyKey.GRIFFIN_QUERY_CONTINUATION_WAKE_INTERVAL.getEnvVarName(), "10"
+            )) {
+                createTablesToWaitFor(serverMain);
+                try (WireClient wire = new WireClient()) {
+                    // The first 20,000 rows pass without a wait, enough for the first batch.
+                    wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(
+                            1, "SELECT x FROM waiting WHERE x <= 20_000 OR wait_wal_table('awaited', 1)", 1, 0, 0, 0
+                    ));
+                    QwpWireTestFixtures.assertQwpMessageKind(wire.readFrame(WebSocketOpcode.BINARY), QwpEgressMsgKind.RESULT_BATCH);
+                    assertQueryWorkersWait(serverMain);
+                    final byte[] credit = QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildCreditFrame(1, 1 << 20));
+                    wire.send(Arrays.copyOf(credit, 5));
+                    wire.assertClosed();
+                }
+                TestUtils.assertEventually(() -> Assert.assertFalse(isRunning(serverMain, "wait_wal_table")));
+                assertNoQueryWorker(readers);
+
+                try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";failover=off;")) {
+                    client.connect();
+                    assertSelect42(client);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testMapErrorStatusAuthorization() {
         CairoException ce = CairoException.authorization().put("denied");
         Assert.assertEquals(STATUS_SECURITY_ERROR, QwpEgressUpgradeProcessor.mapErrorStatus(ce));
@@ -820,6 +941,47 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
         });
     }
 
+    @Test
+    public void testQueryWorkersLeaveTheConnectionToItsHandler() throws Exception {
+        // The workers that evaluate a parallel filter wait for a WAL table, and ask
+        // the connection's breaker whether to stop. Only the thread that serves the
+        // connection reads it meanwhile, so every PING gets its answer once the
+        // query has ended, and a CANCEL still stops the query.
+        TestUtils.assertMemoryLeak(() -> {
+            final Set<String> readers = ConcurrentHashMap.newKeySet();
+            try (final TestServerMain serverMain = startRecordingReaders(readers)) {
+                createTablesToWaitFor(serverMain);
+                final String sql = "SELECT count() FROM waiting WHERE x > 0 AND wait_wal_table('awaited', 1)";
+                try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";failover=off;")) {
+                    client.connect();
+                    final QueryOutcome outcome = new QueryOutcome(client, false);
+                    final Thread query = startQuery(client, sql + " /* cancel_wait */", outcome);
+                    assertQueryWorkersWait(serverMain);
+                    client.cancel();
+                    joinCancelled(serverMain, query, "cancel_wait");
+                    outcome.assertCancelled();
+                    assertSelect42(client);
+                }
+                try (WireClient wire = new WireClient()) {
+                    final long waitsBefore = awaitedTracker(serverMain).getWaiterRegistrationCount();
+                    wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(1, sql));
+                    TestUtils.assertEventually(() -> Assert.assertTrue(awaitedTracker(serverMain).getWaiterRegistrationCount() > waitsBefore + 1));
+                    final int pingCount = 200;
+                    for (int i = 0; i < pingCount; i++) {
+                        wire.send(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.PING, PING_PAYLOAD));
+                    }
+                    serverMain.execute("INSERT INTO awaited VALUES (1::TIMESTAMP)");
+
+                    Assert.assertEquals(QwpEgressMsgKind.RESULT_END, wire.readTerminator(1));
+                    for (int i = 0; i < pingCount; i++) {
+                        Assert.assertArrayEquals("PONG " + i, PING_PAYLOAD, wire.readFrame(WebSocketOpcode.PONG));
+                    }
+                }
+                assertNoQueryWorker(readers);
+            }
+        });
+    }
+
     // Runs the query on a thread of its own, has the client cancel it once the
     // server runs it, and asserts that the cancel ends it with STATUS_CANCELLED,
     // long before it would end on its own, and that it has left the server.
@@ -849,6 +1011,18 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
         Assert.assertFalse(isRunning(serverMain, marker));
     }
 
+    private static void assertNoQueryWorker(Set<String> readers) {
+        Assert.assertFalse("the server must have read the connection", readers.isEmpty());
+        for (String reader : readers) {
+            Assert.assertFalse("query worker " + reader + " read the connection", reader.startsWith("shared-query"));
+        }
+    }
+
+    // The query's owner waits for one page frame at most, so a second wait is a query worker's.
+    private static void assertQueryWorkersWait(TestServerMain serverMain) throws Exception {
+        TestUtils.assertEventually(() -> Assert.assertTrue(awaitedTracker(serverMain).getWaiterRegistrationCount() > 1));
+    }
+
     // The connection still serves queries.
     private static void assertSelect42(QwpQueryClient client) {
         final long[] value = {-1};
@@ -871,6 +1045,11 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
         Assert.assertEquals(42, value[0]);
     }
 
+    private static SeqTxnTracker awaitedTracker(TestServerMain serverMain) {
+        final CairoEngine engine = serverMain.getEngine();
+        return engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName("awaited"));
+    }
+
     private static void cancelQueries(TestServerMain serverMain, String marker) {
         final QueryRegistry registry = serverMain.getEngine().getQueryRegistry();
         final LongList ids = new LongList();
@@ -882,6 +1061,12 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
                 registry.cancel(ids.getQuick(i), serverMain.getSqlExecutionContext());
             }
         }
+    }
+
+    // A table of 40 page frames, and an empty WAL table: wait_wal_table('awaited', 1) waits for its first INSERT.
+    private static void createTablesToWaitFor(TestServerMain serverMain) {
+        serverMain.execute("CREATE TABLE waiting AS (SELECT x FROM long_sequence(40_000))");
+        serverMain.execute("CREATE TABLE awaited (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
     }
 
     // Whether the server runs a query whose text contains the marker.
@@ -913,13 +1098,64 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
     private static Thread startQuery(QwpQueryClient client, String sql, QueryOutcome outcome) {
         final Thread thread = new Thread(() -> {
             try {
-                client.execute(sql, outcome);
+                client.execute(sql, outcome, new QwpQueryOptions().errorPosition(true));
             } catch (Throwable th) {
                 outcome.error = th;
             }
         }, "qwp-query");
         thread.start();
         return thread;
+    }
+
+    // A server that filters a table on two query workers, 1,000 rows a page frame, and adds the name of every
+    // thread that reads an HTTP connection to readers.
+    private static TestServerMain startRecordingReaders(Set<String> readers, String... extraEnv) {
+        final Map<String, String> env = new HashMap<>(System.getenv());
+        env.put(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS.getEnvVarName(), "1000");
+        env.put(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS.getEnvVarName(), "1000");
+        env.put(PropertyKey.SHARED_QUERY_WORKER_COUNT.getEnvVarName(), "2");
+        for (int i = 0; i < extraEnv.length; i += 2) {
+            env.put(extraEnv[i], extraEnv[i + 1]);
+        }
+        final SocketFactory socketFactory = (nf, log) -> new PlainSocket(nf, log) {
+            @Override
+            public int recv(long bufferPtr, int bufferLen) {
+                readers.add(Thread.currentThread().getName());
+                return super.recv(bufferPtr, bufferLen);
+            }
+        };
+        final TestServerMain serverMain = new TestServerMain(new Bootstrap(new PropBootstrapConfiguration() {
+            @Override
+            public Map<String, String> getEnv() {
+                return env;
+            }
+
+            @Override
+            public ServerConfiguration getServerConfiguration(Bootstrap bootstrap) throws Exception {
+                return new PropServerConfiguration(
+                        bootstrap.getRootDirectory(),
+                        bootstrap.loadProperties(),
+                        getEnv(),
+                        bootstrap.getLog(),
+                        bootstrap.getBuildInformation(),
+                        FilesFacadeImpl.INSTANCE,
+                        bootstrap.getMicrosecondClock(),
+                        (configuration, engine, freeOnExit) -> new FactoryProviderImpl(configuration) {
+                            @Override
+                            public SocketFactory getHttpSocketFactory() {
+                                return socketFactory;
+                            }
+                        }
+                );
+            }
+        }, getServerMainArgs()));
+        try {
+            serverMain.start();
+            return serverMain;
+        } catch (Throwable th) {
+            Misc.free(serverMain);
+            throw th;
+        }
     }
 
     // What a query run on a thread of its own ended with.
@@ -929,6 +1165,7 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
         private volatile Throwable error;
         private volatile boolean isEndSeen;
         private volatile String message;
+        private volatile int position = Integer.MIN_VALUE;
         private volatile long rows;
         private volatile byte status = -1;
 
@@ -956,10 +1193,20 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
             this.message = message;
         }
 
+        @Override
+        public void onError(long requestId, byte status, String message, int position) {
+            this.position = position;
+            onError(status, message);
+        }
+
+        // The client's own CANCEL ended the query, whichever way the server heard it: the
+        // error points nowhere in the SQL text.
         void assertCancelled() {
             Assert.assertNull(error);
             Assert.assertFalse("the query ended on its own", isEndSeen);
             Assert.assertEquals("status=" + status + ", message=" + message, STATUS_CANCELLED, status);
+            Assert.assertEquals("cancelled by client", message);
+            Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, position);
         }
     }
 
@@ -987,6 +1234,11 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
         @Override
         public void close() throws Exception {
             socket.close();
+        }
+
+        // The server closes the connection, and sends nothing before.
+        void assertClosed() throws Exception {
+            Assert.assertEquals("the server must close the connection", -1, in.read());
         }
 
         // Reads the rest of the stream of the query, which must end in
@@ -1045,9 +1297,11 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
 
         // Masked frames, as one write.
         void send(byte[]... frames) throws Exception {
+            final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             for (byte[] frame : frames) {
-                out.write(frame);
+                bytes.write(frame);
             }
+            bytes.writeTo(out);
             out.flush();
         }
 

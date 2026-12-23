@@ -29,13 +29,20 @@ import io.questdb.cutlass.http.HttpConnectionContext;
 import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.cutlass.qwp.websocket.WebSocketFrameParser;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
+import io.questdb.mp.continuation.Fiber;
 import io.questdb.network.Socket;
 import io.questdb.std.Unsafe;
 
 /**
  * Hears the client of a QWP query connection ask for its running query to stop. The connection serves
  * the query until the query yields, and the IO dispatcher does not read it meanwhile, so the query's
- * circuit breaker consults this probe with its connection probe, on the thread that runs the query.
+ * circuit breaker consults this probe with its connection probe.
+ * <p>
+ * Only the thread, or the fiber, that serves the connection reads it, see {@link #enter()}. Other threads
+ * reach the probe too: a query worker that waits in {@code wait_wal_table()} consults the connection's own
+ * breaker, and may do so while the serving thread reads the connection, or once the connection has closed
+ * and freed its recv buffer. For them the probe leaves the connection alone and reports no request. They
+ * stop through the breaker's cancelled flag once the serving thread has heard the {@code CANCEL}.
  * <p>
  * The probe reads what the client has sent into the connection's recv buffer, after the bytes the frame
  * loop has yet to process, and looks there for a {@code CANCEL} of the running query. It neither unmasks
@@ -51,11 +58,37 @@ public final class QwpEgressCancelProbe implements NetworkSqlExecutionCircuitBre
     private static final int CANCEL_BODY_SIZE = 9;
     private final WebSocketFrameParser frameParser = new WebSocketFrameParser();
     private HttpConnectionContext context;
+    private boolean isCancelFound;
     private int recvChunkSize;
+    // What currentServer() returned to enter(), null while no thread serves the connection. Other threads
+    // read it without synchronization, but none finds itself here: each sees its own last write, or a later one.
+    private Object server;
     private QwpEgressProcessorState state;
+
+    /**
+     * Makes the calling thread, or the fiber it runs, the one that serves the connection, until {@link #exit()}.
+     */
+    public void enter() {
+        server = currentServer();
+    }
+
+    public void exit() {
+        server = null;
+    }
+
+    /**
+     * Returns whether the probe has found the client's CANCEL of the current query. The CANCEL cancels the
+     * query the way {@code CANCEL QUERY} does, so only this tells the two apart.
+     */
+    public boolean isCancelFound() {
+        return isCancelFound;
+    }
 
     @Override
     public boolean isCancelRequested() {
+        if (server != currentServer()) {
+            return false;
+        }
         // The request of the running query: the breaker consults the probe only while a query runs.
         final long requestId = state.getDecoder().requestId;
         final long buffer = context.getRecvBuffer();
@@ -82,6 +115,7 @@ public final class QwpEgressCancelProbe implements NetworkSqlExecutionCircuitBre
                     && frameParser.getPayloadLength() >= CANCEL_BODY_SIZE) {
                 final long payload = pos + frameParser.getHeaderSize();
                 if (unmaskedByte(payload, 0) == QwpEgressMsgKind.CANCEL && unmaskedLong(payload, 1) == requestId) {
+                    isCancelFound = true;
                     return true;
                 }
             }
@@ -99,6 +133,13 @@ public final class QwpEgressCancelProbe implements NetworkSqlExecutionCircuitBre
         this.context = context;
         this.state = state;
         this.recvChunkSize = recvChunkSize;
+        this.isCancelFound = false;
+    }
+
+    // The fiber can move between threads while it serves the connection, so it goes before the thread.
+    private static Object currentServer() {
+        final Fiber fiber = Fiber.current();
+        return fiber != null ? fiber : Thread.currentThread();
     }
 
     // The payload byte at offset, unmasked as WebSocketFrameParser.unmaskPayload() would: the most

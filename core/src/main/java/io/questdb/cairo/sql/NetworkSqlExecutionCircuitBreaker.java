@@ -456,8 +456,9 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
      * Tells a breaker whether the client of its connection has asked, on that same connection, for the
      * running query to stop, as a QWP client does with {@code CANCEL}. The connection serves the query
      * until the query yields, so nothing else hears such a request while the query runs. The breaker
-     * consults the probe with its connection probe, at the same throttle, on the thread that drives the
-     * connection.
+     * consults the probe with its connection probe, at the same throttle, on the thread that consults the
+     * breaker. That can be a query worker that waits in {@code wait_wal_table()}, so a probe that reads the
+     * connection must first check that the calling thread serves it.
      */
     @FunctionalInterface
     public interface CancelRequestProbe {
