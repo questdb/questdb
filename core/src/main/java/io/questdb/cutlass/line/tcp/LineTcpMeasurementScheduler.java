@@ -79,8 +79,8 @@ public class LineTcpMeasurementScheduler implements Closeable {
     static final int CLOSE_TUD_DEFERRED = 1;
     static final int CLOSE_TUD_KEEP = 2;
     static final int CLOSE_TUD_NOW = 0;
+    static final long DEFERRED_CLOSE_RETRY_DELAY_MS = 25L;
     private static final int DEFAULT_SHARED_JOB_COUNT = 2;
-    private static final long DEFERRED_CLOSE_RETRY_DELAY_MS = 25L;
     // An ILP/TCP worker serves many connections, so it retries a line for a busy table instead of waiting.
     private static final TableWriterAPI.WaitLimit NO_WAIT = _ -> System.nanoTime();
     private static final long SHUTDOWN_COMMIT_RETRY_SLEEP_MS = 10L;
@@ -716,16 +716,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
         if ((deferredBytes == 0 && writer.getUncommittedRowCount() == 0) || !writer.isUncommittedBytesLimitNear(deferredBytes)) {
             return true;
         }
-        if (writer.isCommitContended(engine)) {
-            return false;
-        }
-        if (!tud.tryCommit(false)) {
-            // The connection's next commit by time finds out when the table is free.
-            tud.setNextCommitTime(clock.getTicks() + DEFERRED_CLOSE_RETRY_DELAY_MS);
-            return false;
-        }
-        // A commit that found the table renamed marks the entry in error; the retry of the line then replaces it.
-        return deferredBytes == 0 && !tud.isWriterInError();
+        return tud.tryCommitBeforeLine() && deferredBytes == 0;
     }
 
     private Throwable closeDeferredClosingWalTuds(Throwable failure) {

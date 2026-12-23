@@ -187,6 +187,7 @@ public class LineWalAppender implements QuietCloseable {
                                             .put(columnNameUtf16)
                                             .put(']');
                                 }
+                                tud.commitBeforeNewColumn();
                                 writer.addColumn(columnNameUtf16, newColumnType, securityContext);
                                 // Adding a column can hand a retained WAL writer over to
                                 // Delta, replacing its metadata object. Resolve indexes from

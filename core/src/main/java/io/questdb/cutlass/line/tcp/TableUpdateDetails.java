@@ -245,6 +245,17 @@ public class TableUpdateDetails implements Closeable {
         commit(withLag, true);
     }
 
+    /**
+     * Commits the rows that wait in a Delta writer, as a new column would be filled for each of them, and that could
+     * take them over a byte limit. Only an entry that commits on close does so: a request over ILP/HTTP or QWP stores
+     * all of its rows or none.
+     */
+    void commitBeforeNewColumn() throws CommitFailedException {
+        if (commitOnClose && tableToken.isDelta() && writerAPI.getUncommittedRowCount() > 0 && !tryCommitBeforeLine()) {
+            throw EntryUnavailableException.instance("Delta publication");
+        }
+    }
+
     boolean tryCommit(boolean withLag) throws CommitFailedException {
         return commit(withLag, false);
     }
@@ -279,6 +290,22 @@ public class TableUpdateDetails implements Closeable {
             setWriterInError();
         }
         return true;
+    }
+
+    /**
+     * Commits the rows before a line of a Delta table. Returns false when the line has to be tried again later.
+     */
+    boolean tryCommitBeforeLine() throws CommitFailedException {
+        if (writerAPI.isCommitContended(engine)) {
+            return false;
+        }
+        if (!tryCommit(false)) {
+            // The connection's next commit by time finds out when the table is free.
+            nextCommitTime = millisecondClock.getTicks() + LineTcpMeasurementScheduler.DEFERRED_CLOSE_RETRY_DELAY_MS;
+            return false;
+        }
+        // A commit that found the table renamed marks the entry in error; the retry of the line then replaces it.
+        return !writerInError;
     }
 
     /**
@@ -398,10 +425,6 @@ public class TableUpdateDetails implements Closeable {
 
     void setLastMeasurementMillis(long lastMeasurementMillis) {
         this.lastMeasurementMillis = lastMeasurementMillis;
-    }
-
-    void setNextCommitTime(long nextCommitTime) {
-        this.nextCommitTime = nextCommitTime;
     }
 
     void setNextDeferredCommitMillis(long nextDeferredCommitMillis) {
