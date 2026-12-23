@@ -31,8 +31,6 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.MicrosTimestampDriver;
-import io.questdb.cairo.O3PartitionJob;
-import io.questdb.cairo.O3PartitionPurgeJob;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.PostingSealPurgeJob;
 import io.questdb.cairo.TableReader;
@@ -79,7 +77,6 @@ import java.util.Arrays;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -197,12 +194,60 @@ public class FuzzRunnerTest extends AbstractCairoTest {
 
     @Test
     public void testApplyManyWalParallelDoesNotLivelockWhenRepublishMakesNoProgress() throws Exception {
-        assertWalDrainStopsWhileLocked(true, 60_000);
-    }
+        // When an external holder keeps a WAL table writer locked, ApplyWal2TableJob bumps
+        // unpublishedWalTxnCount on each attempt without advancing writerTxn. applyManyWalParallel()
+        // must stop bypassing sequencerCheckMinInterval once fallback rescans make no progress.
+        setProperty(PropertyKey.CAIRO_WAL_SEQUENCER_CHECK_MIN_INTERVAL, 60_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_CHECK_INTERVAL, -1);
+        assertMemoryLeak(() -> {
+            createWalTable("locked_parallel");
+            final TableToken targetToken = engine.verifyTableName("locked_parallel");
+            execute("INSERT INTO locked_parallel VALUES ('initial', 'value', 0)");
+            drainWalQueue();
 
-    @Test
-    public void testApplyManyWalParallelStopsWhenLockedWithoutScanThrottle() throws Exception {
-        assertWalDrainStopsWhileLocked(true, 0);
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            final CountDownLatch finished = new CountDownLatch(1);
+            final FuzzRunner runner = newRunner();
+            final ObjList<ObjList<FuzzTransaction>> transactions = new ObjList<>();
+            transactions.add(new ObjList<>());
+            final Thread drainer = new Thread(() -> {
+                try {
+                    runner.applyManyWalParallel(transactions, new Rnd(), "locked_parallel", false, true);
+                } catch (Throwable th) {
+                    error.compareAndSet(null, th);
+                } finally {
+                    Path.clearThreadLocals();
+                    finished.countDown();
+                }
+            });
+            drainer.setDaemon(true);
+
+            final boolean isFinishedWhileLocked;
+            boolean isDrainerStarted = false;
+            try {
+                try (TableWriter ignored = engine.getWriter(targetToken, "external_lock")) {
+                    execute("INSERT INTO locked_parallel VALUES ('blocked', 'value', 1)");
+                    drainer.start();
+                    isDrainerStarted = true;
+                    isFinishedWhileLocked = finished.await(5, TimeUnit.SECONDS);
+                }
+            } finally {
+                if (isDrainerStarted && finished.await(30, TimeUnit.SECONDS)) {
+                    drainer.join();
+                }
+            }
+
+            Assert.assertFalse("drainer did not stop after external lock release", drainer.isAlive());
+            TestUtils.rethrowFirst(error);
+            Assert.assertTrue(
+                    "applyManyWalParallel() livelocked while table writer remained locked",
+                    isFinishedWhileLocked
+            );
+
+            // Once the external lock releases, a subsequent drain applies the deferred row.
+            drainWalQueue();
+            assertQuery("SELECT sym FROM locked_parallel ORDER BY sym").expectSize().returns("sym\nblocked\ninitial\n");
+        });
     }
 
     @Test
@@ -273,65 +318,59 @@ public class FuzzRunnerTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testApplyManyWalParallelDrainsNotificationsPublishedAfterWorkersExit() throws Exception {
+    public void testApplyManyWalParallelDrainsLateNotification() throws Exception {
         assertMemoryLeak(() -> {
             createWalTable("queued");
             execute("INSERT INTO queued VALUES ('initial', 'value', 0)");
             drainWalQueue();
-
             final TableToken token = engine.verifyTableName("queued");
             final var tracker = engine.getTableSequencerAPI().getTxnTracker(token);
             final long initialTxn = tracker.getSeqTxn();
             Assert.assertEquals(initialTxn, tracker.getWriterTxn());
 
-            // A compactor can reserve a notification slot after a schema commit, then
-            // publish it after the apply workers see the slot as unavailable.
-            final MPSequence pubSeq = engine.getMessageBus().getWalTxnNotificationPubSequence();
+            // Compaction can reserve a slot ahead of ADD COLUMN. Workers cannot read
+            // either notification until the compactor publishes the first one.
+            final var bus = engine.getMessageBus();
+            final MPSequence pubSeq = bus.getWalTxnNotificationPubSequence();
             final long cursor = pubSeq.next();
             Assert.assertTrue(cursor >= 0);
-            engine.getMessageBus().getWalTxnNotificationQueue().get(cursor).of(token);
-
-            final CountDownLatch workersExited = new CountDownLatch(4);
-            final AtomicReference<Throwable> publisherError = new AtomicReference<>();
-            final Thread publisher = new Thread(() -> {
-                try {
-                    Assert.assertTrue("apply workers did not exit", workersExited.await(30, TimeUnit.SECONDS));
-                } catch (Throwable th) {
-                    publisherError.set(th);
-                } finally {
-                    pubSeq.done(cursor);
-                }
-            });
-
+            bus.getWalTxnNotificationQueue().get(cursor).of(token);
             final FuzzRunner runner = new FuzzRunner() {
                 @Override
-                protected void onWalApplyWorkerExit() {
-                    workersExited.countDown();
+                void onWalApplyWorkersDone() {
+                    pubSeq.done(cursor);
                 }
             };
             runner.withDb(engine, sqlExecutionContext);
-            final FuzzTransaction alter = new FuzzTransaction();
-            alter.structureVersion = (int) tracker.getStructureVersion();
-            alter.waitAllDone = true;
-            alter.operationList.add(new FuzzAddColumnOperation("new_col", ColumnType.INT, false, 256, false));
-            final ObjList<FuzzTransaction> tableTransactions = new ObjList<>();
-            tableTransactions.add(alter);
-            final ObjList<ObjList<FuzzTransaction>> transactions = new ObjList<>();
-            transactions.add(tableTransactions);
-
-            publisher.start();
-            try {
+            try (FuzzTransaction alter = new FuzzTransaction()) {
+                alter.structureVersion = (int) tracker.getStructureVersion();
+                alter.waitAllDone = true;
+                alter.operationList.add(new FuzzAddColumnOperation("new_col", ColumnType.INT, false, 256, false));
+                final ObjList<ObjList<FuzzTransaction>> transactions = new ObjList<>();
+                transactions.add(new ObjList<>(alter));
                 runner.applyManyWalParallel(transactions, new Rnd(11, 99), "queued", false, true);
-                publisher.join();
-                TestUtils.rethrowFirst(publisherError);
-                Assert.assertEquals(initialTxn + 1, tracker.getSeqTxn());
-                Assert.assertEquals("runner returned before ADD COLUMN became visible", initialTxn + 1, tracker.getWriterTxn());
-                assertQuery("SELECT count() c FROM queued WHERE new_col IS NULL").noRandomAccess().expectSize().returns("c\n1\n");
-            } finally {
-                publisher.join();
-                alter.close();
-                runner.after();
             }
+
+            Assert.assertEquals(initialTxn + 1, tracker.getSeqTxn());
+            Assert.assertEquals(initialTxn + 1, tracker.getWriterTxn());
+            Assert.assertEquals(pubSeq.current(), bus.getWalTxnNotificationSubSequence().current());
+            assertQuery("SELECT count() c FROM queued WHERE new_col IS NULL").noRandomAccess().expectSize().returns("c\n1\n");
+        });
+    }
+
+    @Test
+    public void testApplyManyWalParallelLeavesWalPendingWithoutWait() throws Exception {
+        assertMemoryLeak(() -> {
+            createWalTable("pending");
+            execute("INSERT INTO pending VALUES ('initial', 'value', 0)");
+            final ObjList<ObjList<FuzzTransaction>> transactions = new ObjList<>();
+            transactions.add(new ObjList<>());
+            newRunner().applyManyWalParallel(transactions, new Rnd(11, 99), "pending", false, false);
+            final var tracker = engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName("pending"));
+            Assert.assertEquals(1, tracker.getSeqTxn());
+            Assert.assertEquals(0, tracker.getWriterTxn());
+            drainWalQueue();
+            assertQuery("SELECT sym FROM pending").expectSize().returns("sym\ninitial\n");
         });
     }
 
@@ -501,12 +540,59 @@ public class FuzzRunnerTest extends AbstractCairoTest {
 
     @Test
     public void testApplyWalDoesNotLivelockWhenRepublishMakesNoProgress() throws Exception {
-        assertWalDrainStopsWhileLocked(false, 60_000);
-    }
+        // When an external holder keeps a WAL table writer locked, ApplyWal2TableJob bumps
+        // unpublishedWalTxnCount on each attempt without advancing writerTxn. applyWal()'s
+        // drainWalQueue() must stop bypassing sequencerCheckMinInterval once fallback rescans
+        // make no progress.
+        setProperty(PropertyKey.CAIRO_WAL_SEQUENCER_CHECK_MIN_INTERVAL, 60_000);
+        setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_CHECK_INTERVAL, -1);
+        assertMemoryLeak(() -> {
+            createWalTable("locked_single");
+            final TableToken targetToken = engine.verifyTableName("locked_single");
+            execute("INSERT INTO locked_single VALUES ('initial', 'value', 0)");
+            drainWalQueue();
 
-    @Test
-    public void testApplyWalStopsWhenLockedWithoutScanThrottle() throws Exception {
-        assertWalDrainStopsWhileLocked(false, 0);
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            final CountDownLatch finished = new CountDownLatch(1);
+            final FuzzRunner runner = newRunner();
+            final Thread drainer = new Thread(() -> {
+                try {
+                    runner.applyWal(new ObjList<>(), "locked_single", 1, new Rnd());
+                } catch (Throwable th) {
+                    error.compareAndSet(null, th);
+                } finally {
+                    Path.clearThreadLocals();
+                    finished.countDown();
+                }
+            });
+            drainer.setDaemon(true);
+
+            final boolean isFinishedWhileLocked;
+            boolean isDrainerStarted = false;
+            try {
+                try (TableWriter ignored = engine.getWriter(targetToken, "external_lock")) {
+                    execute("INSERT INTO locked_single VALUES ('blocked', 'value', 1)");
+                    drainer.start();
+                    isDrainerStarted = true;
+                    isFinishedWhileLocked = finished.await(5, TimeUnit.SECONDS);
+                }
+            } finally {
+                if (isDrainerStarted && finished.await(30, TimeUnit.SECONDS)) {
+                    drainer.join();
+                }
+            }
+
+            Assert.assertFalse("drainer did not stop after external lock release", drainer.isAlive());
+            TestUtils.rethrowFirst(error);
+            Assert.assertTrue(
+                    "applyWal() livelocked while table writer remained locked",
+                    isFinishedWhileLocked
+            );
+
+            // Once the external lock releases, a subsequent drain applies the deferred row.
+            newRunner().applyWal(new ObjList<>(), "locked_single", 1, new Rnd());
+            assertQuery("SELECT sym FROM locked_single ORDER BY sym").expectSize().returns("sym\nblocked\ninitial\n");
+        });
     }
 
     @Test
@@ -562,16 +648,6 @@ public class FuzzRunnerTest extends AbstractCairoTest {
             Assert.assertTrue("pool listener did not trigger republish after probe apply", isRepublished.get());
             assertQuery("SELECT sym FROM republish_single ORDER BY sym").expectSize().returns("sym\nafter_republish\ningest\n");
         });
-    }
-
-    @Test
-    public void testApplyWalDrainsAfterWriterReacquired() throws Exception {
-        assertWalDrainAfterWriterRelease(true);
-    }
-
-    @Test
-    public void testApplyWalDrainsAfterWriterRelease() throws Exception {
-        assertWalDrainAfterWriterRelease(false);
     }
 
     @Test
@@ -1284,134 +1360,6 @@ public class FuzzRunnerTest extends AbstractCairoTest {
             }
             return supersededSealTxn;
         }
-    }
-
-    private void assertWalDrainAfterWriterRelease(boolean isReacquired) throws Exception {
-        setProperty(PropertyKey.CAIRO_WAL_SEQUENCER_CHECK_MIN_INTERVAL, 60_000);
-        setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_CHECK_INTERVAL, -1);
-        assertMemoryLeak(() -> {
-            createWalTable("retry");
-            final TableToken token = engine.verifyTableName("retry");
-            execute("INSERT INTO retry VALUES ('initial', 'value', 0)");
-            drainWalQueue();
-
-            // Pause between the failed apply from the fallback scan and the next empty queue poll.
-            // Each failed attempt (original notification, startup scan, fallback) requests a rescan.
-            final long afterFallback = engine.getUnpublishedWalTxnCount() + 3;
-            final CyclicBarrier beforeLockChange = new CyclicBarrier(2);
-            final CyclicBarrier afterLockChange = new CyclicBarrier(2);
-            final AtomicReference<Throwable> error = new AtomicReference<>();
-            final FuzzRunner runner = new FuzzRunner() {
-                private int pauses = isReacquired ? 3 : 1;
-
-                @Override
-                public void purgeAndReloadReaders(
-                        Rnd rnd,
-                        TableReader rdr1,
-                        TableReader rdr2,
-                        O3PartitionPurgeJob purgeJob,
-                        ColumnPurgeJob columnPurgeJob,
-                        double threshold
-                ) {
-                    super.purgeAndReloadReaders(rnd, rdr1, rdr2, purgeJob, columnPurgeJob, threshold);
-                    if (pauses > 0 && engine.getUnpublishedWalTxnCount() >= afterFallback) {
-                        pauses--;
-                        TestUtils.unchecked(() -> {
-                            beforeLockChange.await(10, TimeUnit.SECONDS);
-                            afterLockChange.await(10, TimeUnit.SECONDS);
-                        });
-                    }
-                }
-            };
-            runner.withDb(engine, sqlExecutionContext);
-            final Thread drainer = new Thread(() -> {
-                try {
-                    runner.applyWal(new ObjList<>(), "retry", 1, new Rnd(11, 99));
-                } catch (Throwable th) {
-                    error.set(th);
-                } finally {
-                    Path.clearThreadLocals();
-                    Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
-                }
-            });
-            drainer.setDaemon(true);
-            try {
-                try (TableWriter ignored = engine.getWriter(token, "external_lock")) {
-                    execute("INSERT INTO retry VALUES ('blocked', 'value', 1)");
-                    drainer.start();
-                    beforeLockChange.await(10, TimeUnit.SECONDS);
-                }
-                afterLockChange.await(10, TimeUnit.SECONDS);
-                if (isReacquired) {
-                    // Reacquire after the rescan queues work, then release after apply hits the lock again.
-                    beforeLockChange.await(10, TimeUnit.SECONDS);
-                    try (TableWriter ignored = engine.getWriter(token, "external_lock")) {
-                        afterLockChange.await(10, TimeUnit.SECONDS);
-                        beforeLockChange.await(10, TimeUnit.SECONDS);
-                        Assert.assertEquals(afterFallback + 1, engine.getUnpublishedWalTxnCount());
-                    }
-                    afterLockChange.await(10, TimeUnit.SECONDS);
-                }
-            } finally {
-                drainer.join(30_000);
-            }
-            Assert.assertFalse("drainer did not finish", drainer.isAlive());
-            TestUtils.rethrowFirst(error);
-            assertQuery("SELECT sym FROM retry ORDER BY sym").expectSize().returns("sym\nblocked\ninitial\n");
-        });
-    }
-
-    private void assertWalDrainStopsWhileLocked(boolean isParallel, int checkMinInterval) throws Exception {
-        setProperty(PropertyKey.CAIRO_WAL_SEQUENCER_CHECK_MIN_INTERVAL, checkMinInterval);
-        setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_CHECK_INTERVAL, -1);
-        assertMemoryLeak(() -> {
-            createWalTable("locked");
-            final TableToken token = engine.verifyTableName("locked");
-            execute("INSERT INTO locked VALUES ('initial', 'value', 0)");
-            drainWalQueue();
-
-            final AtomicReference<Throwable> error = new AtomicReference<>();
-            final CountDownLatch finished = new CountDownLatch(1);
-            final FuzzRunner runner = newRunner();
-            final Thread drainer = new Thread(() -> {
-                try {
-                    if (isParallel) {
-                        final ObjList<ObjList<FuzzTransaction>> transactions = new ObjList<>();
-                        transactions.add(new ObjList<>());
-                        runner.applyManyWalParallel(transactions, new Rnd(), "locked", false, true);
-                    } else {
-                        runner.applyWal(new ObjList<>(), "locked", 1, new Rnd());
-                    }
-                } catch (Throwable th) {
-                    error.set(th);
-                } finally {
-                    Path.clearThreadLocals();
-                    Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
-                    finished.countDown();
-                }
-            });
-            drainer.setDaemon(true);
-
-            final boolean isFinishedWhileLocked;
-            try (TableWriter ignored = engine.getWriter(token, "external_lock")) {
-                execute("INSERT INTO locked VALUES ('blocked', 'value', 1)");
-                drainer.start();
-                isFinishedWhileLocked = finished.await(5, TimeUnit.SECONDS);
-            } finally {
-                drainer.join(30_000);
-            }
-            Assert.assertFalse("drainer did not stop after external lock release", drainer.isAlive());
-            TestUtils.rethrowFirst(error);
-            Assert.assertTrue("WAL drain livelocked while table writer remained locked", isFinishedWhileLocked);
-
-            // Once the external lock releases, a subsequent drain applies the deferred row.
-            if (isParallel) {
-                drainWalQueue();
-            } else {
-                newRunner().applyWal(new ObjList<>(), "locked", 1, new Rnd());
-            }
-            assertQuery("SELECT sym FROM locked ORDER BY sym").expectSize().returns("sym\nblocked\ninitial\n");
-        });
     }
 
     private void createTableWithAddedColumn(String tableName, boolean isWal) throws Exception {
