@@ -225,7 +225,7 @@ public final class StagedTableWriterBatch<T> {
             boolean pinCarrierThread,
             CommitCallback<T> callback
     ) {
-        final long deadline = callback.getWaitDeadlineNanos(engine);
+        final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
         while (count > 0) {
             if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();
@@ -373,13 +373,6 @@ public final class StagedTableWriterBatch<T> {
         }
 
         void commitNonStagedUnderFence() throws Throwable;
-
-        /**
-         * Returns the {@link System#nanoTime()} at which the batch stops waiting for busy tables.
-         */
-        default long getWaitDeadlineNanos(CairoEngine engine) {
-            return System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
-        }
 
         default void onAllStagedDropped() throws Throwable {
         }

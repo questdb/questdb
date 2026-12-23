@@ -32,7 +32,6 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 import java.util.concurrent.locks.Lock;
-import java.util.function.LongSupplier;
 
 public interface TableWriterAPI extends Closeable {
 
@@ -285,11 +284,10 @@ public interface TableWriterAPI extends Closeable {
     }
 
     /**
-     * Makes every later wait for a busy table end at the {@link System#nanoTime()} that {@code deadlineNanos} returns
-     * when the wait starts, or at the writer's own timeout if that is sooner. Null leaves only the writer's timeout.
-     * It holds until the writer returns to its pool. Writers that never wait ignore it.
+     * Applies {@code waitLimit} to every later wait for a busy table, until the writer returns to its pool. Null leaves
+     * only the writer's own timeout. Writers that never wait ignore it.
      */
-    default void setWaitDeadline(@Nullable LongSupplier deadlineNanos) {
+    default void setWaitLimit(@Nullable WaitLimit waitLimit) {
     }
 
     /**
@@ -314,4 +312,22 @@ public interface TableWriterAPI extends Closeable {
      * {@link CairoEngine#lockReaders(TableToken)} lock is held, i.e. when there are no readers reading from the table.
      */
     void truncateSoft();
+
+    /**
+     * Limits the waits of a writer for a busy table on behalf of the client whose rows it holds.
+     */
+    @FunctionalInterface
+    interface WaitLimit {
+        /**
+         * Returns the {@link System#nanoTime()} at which a wait that starts now has to end, given the time at which
+         * the writer itself would end it.
+         */
+        long getDeadlineNanos(long writerDeadlineNanos);
+
+        /**
+         * Called after each few milliseconds of waiting, right before the writer tries again. Throws to end the wait.
+         */
+        default void onWaited(long nanos) {
+        }
+    }
 }

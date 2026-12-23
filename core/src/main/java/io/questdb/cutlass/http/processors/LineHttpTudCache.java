@@ -62,11 +62,9 @@ import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.function.LongSupplier;
-
 public class LineHttpTudCache implements QuietCloseable {
     // Clients give up after a few seconds and send the request again, so the server has to answer before that.
-    private static final long MAX_WAIT_MILLIS = 3_000;
+    private static final long MAX_WAIT_NANOS = 3_000_000_000L;
     private final boolean autoCreateNewColumns;
     private final boolean autoCreateNewTables;
     private final MemoryMARW ddlMem = Vm.getCMARWInstance();
@@ -101,11 +99,6 @@ public class LineHttpTudCache implements QuietCloseable {
         }
 
         @Override
-        public long getWaitDeadlineNanos(CairoEngine engine) {
-            return LineHttpTudCache.this.getWaitDeadlineNanos();
-        }
-
-        @Override
         public void onAllStagedDropped() throws Throwable {
             removeDroppedTuds();
             checkClientConnected();
@@ -117,14 +110,26 @@ public class LineHttpTudCache implements QuietCloseable {
     private final TableStructureAdapter tableStructureAdapter;
     private final LowerCaseUtf8SequenceObjHashMap<WalTableUpdateDetails> tableUpdateDetails = new LowerCaseUtf8SequenceObjHashMap<>();
     private final Telemetry<TelemetryTask> telemetry;
-    private final LongSupplier waitDeadline = this::getWaitDeadlineNanos;
+    private final TableWriterAPI.WaitLimit waitLimit = new TableWriterAPI.WaitLimit() {
+        @Override
+        public long getDeadlineNanos(long writerDeadlineNanos) {
+            final long deadline = System.nanoTime() + MAX_WAIT_NANOS - waitedNanos;
+            return deadline - writerDeadlineNanos < 0 ? deadline : writerDeadlineNanos;
+        }
+
+        @Override
+        public void onWaited(long nanos) {
+            waitedNanos += nanos;
+            checkClientConnected();
+        }
+    };
     private boolean committedAnyInLastBatch = false;
     private boolean distressed = false;
     // The connection of the current request, or -1.
     private long fd = -1;
     private boolean stagedBatchHasWalWriter = false;
-    // When the current request stops waiting for busy tables, or 0 if it has not waited yet.
-    private long waitDeadlineNanos;
+    // How long the current request has waited for busy tables.
+    private long waitedNanos;
 
     public LineHttpTudCache(
             CairoEngine engine,
@@ -159,7 +164,7 @@ public class LineHttpTudCache implements QuietCloseable {
         stagedBatch.clear();
         droppedTuds.clear();
         fd = -1;
-        waitDeadlineNanos = 0;
+        waitedNanos = 0;
     }
 
     @Override
@@ -229,7 +234,7 @@ public class LineHttpTudCache implements QuietCloseable {
         path.of(engine.getConfiguration().getDbRoot());
         Utf8String nameUtf8 = Utf8String.newInstance(parser.getMeasurementName());
         final TableWriterAPI writer = engine.getTableWriterAPI(tableToken, "ilpHttp");
-        writer.setWaitDeadline(waitDeadline);
+        writer.setWaitLimit(waitLimit);
         WalTableUpdateDetails tud = new WalTableUpdateDetails(
                 engine,
                 securityContext,
@@ -273,8 +278,12 @@ public class LineHttpTudCache implements QuietCloseable {
         this.distressed = true;
     }
 
-    // A client that gave up sends its rows again: committing them now would store them twice.
+    // A client that gave up sends its rows again: committing them now would store them twice. A client that only shut
+    // down its sending side looks the same, so a request that did not wait gets no check.
     private void checkClientConnected() {
+        if (waitedNanos == 0) {
+            return;
+        }
         final SqlExecutionCircuitBreakerConfiguration configuration = engine.getConfiguration().getCircuitBreakerConfiguration();
         if (fd != -1 && configuration.checkConnection() && configuration.getNetworkFacade().testConnection(fd, 0, 0)) {
             throw EntryUnavailableException.instance("client disconnected");
@@ -407,15 +416,6 @@ public class LineHttpTudCache implements QuietCloseable {
             throw parseException.of("cannot modify " + tableToken.getType().keyword(), tableToken.getTableName());
         }
         return tableToken;
-    }
-
-    // Every wait of a request ends at the same time, which its first wait sets.
-    private long getWaitDeadlineNanos() {
-        if (waitDeadlineNanos == 0) {
-            final long waitMillis = Math.min(MAX_WAIT_MILLIS, engine.getConfiguration().getWriterAsyncCommandMaxTimeout());
-            waitDeadlineNanos = System.nanoTime() + waitMillis * 1_000_000L;
-        }
-        return waitDeadlineNanos;
     }
 
     private boolean hasDirectStagedWriter() {

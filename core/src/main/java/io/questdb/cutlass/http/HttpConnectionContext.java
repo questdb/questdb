@@ -137,7 +137,8 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         throw RetryOperationException.INSTANCE;
     };
     private final AssociativeCache<RecordCursorFactory> selectCache;
-    // Ends the waits of a connection that switched to another protocol once its client is gone.
+    // Ends the waits of a connection that switched to another protocol once its client is gone. The socket itself is
+    // no help: a TLS socket knows only whether this side closed it.
     private final CancellationBinding.Source switchedProtocolCancellationSource = new CancellationBinding.Source() {
         @Override
         public void copyCancelledFlagTo(CancellationBinding target) {
@@ -146,7 +147,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
         @Override
         public void statefulThrowExceptionIfTrippedNoThrottle() {
-            if (socket.isPeerClosed()) {
+            if (nf.testConnection(getFd(), 0, 0)) {
                 throw CairoException.queryDisconnected(getFd());
             }
         }
@@ -558,18 +559,17 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
     public boolean handleClientOperation(int operation, HttpRequestProcessorSelector selector, RescheduleContext rescheduleContext)
             throws HeartBeatException, PeerIsSlowToReadException, ServerDisconnectException, PeerIsSlowToWriteException {
-        beginRecvTurn();
-        boolean keepGoing = switch (operation) {
-            case IOOperation.READ -> handleClientRecv(selector, rescheduleContext);
-            case IOOperation.WRITE -> handleClientSend(selector);
-            case IOOperation.HEARTBEAT -> throw registerDispatcherHeartBeat();
-            default -> throw registerDispatcherDisconnect(DISCONNECT_REASON_UNKNOWN_OPERATION);
-        };
-
-        if (keepGoing) {
-            serveNextRequests(selector, rescheduleContext);
+        if (!isProtocolSwitched) {
+            return handleClientOperation0(operation, selector, rescheduleContext);
         }
-        return keepGoing;
+        // Both reads and writes can commit rows that the client sent.
+        final CancellationBinding.Source previousSource = SuspensionScope.getCancellationSource();
+        SuspensionScope.enterCancellationSource(switchedProtocolCancellationSource);
+        try {
+            return handleClientOperation0(operation, selector, rescheduleContext);
+        } finally {
+            SuspensionScope.enterCancellationSource(previousSource);
+        }
     }
 
     /**
@@ -1368,6 +1368,22 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         return requestValidator.validateRequestType(processor, rejectProcessor);
     }
 
+    private boolean handleClientOperation0(int operation, HttpRequestProcessorSelector selector, RescheduleContext rescheduleContext)
+            throws HeartBeatException, PeerIsSlowToReadException, ServerDisconnectException, PeerIsSlowToWriteException {
+        beginRecvTurn();
+        boolean keepGoing = switch (operation) {
+            case IOOperation.READ -> handleClientRecv(selector, rescheduleContext);
+            case IOOperation.WRITE -> handleClientSend(selector);
+            case IOOperation.HEARTBEAT -> throw registerDispatcherHeartBeat();
+            default -> throw registerDispatcherDisconnect(DISCONNECT_REASON_UNKNOWN_OPERATION);
+        };
+
+        if (keepGoing) {
+            serveNextRequests(selector, rescheduleContext);
+        }
+        return keepGoing;
+    }
+
     private boolean handleClientRecv(HttpRequestProcessorSelector selector, RescheduleContext rescheduleContext) throws PeerIsSlowToReadException, PeerIsSlowToWriteException, ServerDisconnectException {
         // Handle protocol-switched connections (e.g., WebSocket)
         if (isProtocolSwitched && resumeHandlerId != NO_RESUME_PROCESSOR) {
@@ -1606,9 +1622,6 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
      */
     private boolean handleProtocolSwitchedRecv(HttpRequestProcessorSelector selector) throws PeerIsSlowToWriteException, ServerDisconnectException, PeerIsSlowToReadException {
         final HttpRequestProcessor processor = resolveResumeProcessor(selector);
-        if (SuspensionScope.isFiberMode()) {
-            SuspensionScope.enterCancellationSource(switchedProtocolCancellationSource);
-        }
         try {
             processor.resumeRecv(this);
 

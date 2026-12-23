@@ -145,6 +145,18 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     private final StringSink tableNameUtf16 = new StringSink();
     private final LowerCaseUtf8SequenceObjHashMap<WalTableUpdateDetails> tableUpdateDetails = new LowerCaseUtf8SequenceObjHashMap<>();
     private final Telemetry<TelemetryTask> telemetry;
+    private final TableWriterAPI.WaitLimit waitLimit = new TableWriterAPI.WaitLimit() {
+        @Override
+        public long getDeadlineNanos(long writerDeadlineNanos) {
+            return writerDeadlineNanos;
+        }
+
+        @Override
+        public void onWaited(long nanos) {
+            waitedNanos += nanos;
+            checkClientConnected();
+        }
+    };
     private CommittedTxnConsumer activeCommitConsumer;
     private Utf8Sequence activeDiscardedTableName;
     private volatile int cachedTableCount;
@@ -175,6 +187,8 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // Number of releasedTables entries in state TABLE_RELEASED.
     private int releasedTableCount;
     private WeakClosableObjectPool<SymbolCache> symbolCachePool;
+    // How long the current commit has waited for busy tables.
+    private long waitedNanos;
 
     public QwpTudCache(
             CairoEngine engine,
@@ -741,6 +755,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         Utf8String tableNameCopy = Utf8String.newInstance(tableNameUtf8);
 
         TableWriterAPI walWriter = engine.getTableWriterAPI(tableToken, "qwp");
+        walWriter.setWaitLimit(waitLimit);
         WalTableUpdateDetails tud = null;
         try {
             tud = new WalTableUpdateDetails(
@@ -901,10 +916,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         }
     }
 
-    // A client that left replays its rows once it reconnects: committing them now would store them twice.
-    private static void checkClientConnected() {
+    // A client that left replays its rows once it reconnects: committing them now would store them twice. A client that
+    // only shut down its sending side looks the same, so a commit that did not wait gets no check.
+    private void checkClientConnected() {
         final CancellationBinding.Source client = SuspensionScope.getCancellationSource();
-        if (client != null) {
+        if (waitedNanos > 0 && client != null) {
             client.statefulThrowExceptionIfTrippedNoThrottle();
         }
     }
@@ -1154,6 +1170,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         droppedTuds.clear();
         activeCommitConsumer = consumer;
         activeDiscardedTableName = null;
+        waitedNanos = 0;
         try {
             try {
                 prepareStagedWriters();

@@ -71,7 +71,6 @@ import org.jetbrains.annotations.Nullable;
 import java.io.Closeable;
 import java.util.Arrays;
 import java.util.concurrent.locks.ReadWriteLock;
-import java.util.function.LongSupplier;
 
 public class LineTcpMeasurementScheduler implements Closeable {
     public static final int SCHEDULE_OK = 0;
@@ -83,7 +82,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
     private static final int DEFAULT_SHARED_JOB_COUNT = 2;
     private static final long DEFERRED_CLOSE_RETRY_DELAY_MS = 25L;
     // An ILP/TCP worker serves many connections, so it retries a line for a busy table instead of waiting.
-    private static final LongSupplier NO_WAIT = System::nanoTime;
+    private static final TableWriterAPI.WaitLimit NO_WAIT = _ -> System.nanoTime();
     private static final long SHUTDOWN_COMMIT_RETRY_SLEEP_MS = 10L;
     private static final long SHUTDOWN_COMMIT_WAIT_CAP_MS = 2_000L;
     // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
@@ -676,7 +675,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
         final TableWriterAPI writer = engine.getTableWriterAPI(walTableToken, "ilpTcp");
         final TableUpdateDetails tud;
         try {
-            writer.setWaitDeadline(NO_WAIT);
+            writer.setWaitLimit(NO_WAIT);
             tud = new WalTableUpdateDetails(
                     engine,
                     securityContext,
