@@ -33,6 +33,7 @@ import io.questdb.std.Misc;
 
 public class HttpClientWindows extends HttpClient {
     private final SelectFacade sf;
+    private FDSet exceptFdSet;
     private FDSet fdSet;
 
     public HttpClientWindows(HttpClientConfiguration configuration, SocketFactory socketFactory) {
@@ -61,11 +62,28 @@ public class HttpClientWindows extends HttpClient {
             super.close();
         } finally {
             this.fdSet = Misc.free(fdSet);
+            this.exceptFdSet = Misc.free(exceptFdSet);
         }
     }
 
     @Override
-    protected void ioWait(int timeout, int op) {
+    protected int ioWaitConnectOnce(int timeout) {
+        // Winsock select() reports failed non-blocking connect() in exceptfds rather than writefds.
+        if (exceptFdSet == null) {
+            exceptFdSet = new FDSet(1);
+        }
+        final long fd = socket.getFd();
+        fdSet.clear();
+        fdSet.add(fd);
+        fdSet.setCount(1);
+        exceptFdSet.clear();
+        exceptFdSet.add(fd);
+        exceptFdSet.setCount(1);
+        return sf.select(0, fdSet.address(), exceptFdSet.address(), timeout);
+    }
+
+    @Override
+    protected int ioWaitOnce(int timeout, int op) {
         final long readAddr;
         final long writeAddr;
         fdSet.clear();
@@ -78,7 +96,7 @@ public class HttpClientWindows extends HttpClient {
             readAddr = 0;
             writeAddr = fdSet.address();
         }
-        dieWaiting(sf.select(readAddr, writeAddr, 0, timeout));
+        return sf.select(readAddr, writeAddr, 0, timeout);
     }
 
     @Override
