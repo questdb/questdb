@@ -182,6 +182,13 @@ public interface TableWriterAPI extends Closeable {
     }
 
     /**
+     * Makes the uncommitted rows go to the same table under its new name. A writer that ties its rows to the table's
+     * name otherwise refuses to commit them.
+     */
+    default void followRename(TableToken renamedToken) {
+    }
+
+    /**
      * Returns this writer's optional synchronous columnar append capability.
      * Batches share the existing transaction and never commit implicitly.
      */

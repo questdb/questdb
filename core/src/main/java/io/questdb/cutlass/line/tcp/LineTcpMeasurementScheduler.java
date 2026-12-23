@@ -373,18 +373,9 @@ public class LineTcpMeasurementScheduler implements Closeable {
 
         if (tud.isWal()) {
             final boolean isDelta = tud.getTableToken().isDelta();
-            if (tud.getWriter() != null && !tud.isWriterInError()) {
-                // Apply TCP backpressure once buffered Delta rows reach maxUncommittedRows while
-                // the exclusive TableWriter is held (e.g. during a long ADD INDEX build), keeping
-                // the network I/O worker free and preventing unbounded buffer growth or row loss.
-                if (tud.getWriter().getUncommittedRowCount() >= tud.getMetaMaxUncommittedRows()
-                        && tud.getWriter().isCommitContended(engine)) {
-                    ctx.scheduleEarlyCommit(tud.getNextCommitTime());
-                    return SCHEDULE_TABLE_BUSY;
-                }
-            }
             try {
                 if (isDelta && !canAppendToDelta(tud)) {
+                    // TCP back-pressure keeps the network I/O worker free and the buffered rows bounded.
                     ctx.scheduleEarlyCommit(tud.getNextCommitTime());
                     return SCHEDULE_TABLE_BUSY;
                 }
@@ -697,10 +688,14 @@ public class LineTcpMeasurementScheduler implements Closeable {
 
     /**
      * Whether the table can take one more line. Newer rows of a table with DEDUP keys must not commit before the rows
-     * of a closed connection, which would then replace them. The buffered rows of a table share its byte limit.
+     * of a closed connection, which would then replace them. The buffered rows of a table share its byte limit. At the
+     * row limit the append would commit, and wait for a table that another operation holds, e.g. a long ADD INDEX.
      */
     private boolean canAppendToDelta(TableUpdateDetails tud) throws CommitFailedException {
         final TableWriterAPI writer = tud.getWriter();
+        if (writer.getUncommittedRowCount() >= tud.getMetaMaxUncommittedRows() && writer.isCommitContended(engine)) {
+            return false;
+        }
         long deferredBytes = 0;
         if (deferredClosingCount > 0) {
             final int tableId = tud.getTableToken().getTableId();
@@ -767,7 +762,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
         if (!isSuspended && clock.getTicks() < shutdownDeadlineMillis) {
             return false;
         }
-        logDeferredDropAndRelease(tud, isSuspended ? "table suspended" : "scheduler shutting down");
+        tud.dropRows(isSuspended ? "table suspended" : "scheduler shutting down");
         return true;
     }
 
@@ -824,17 +819,6 @@ public class LineTcpMeasurementScheduler implements Closeable {
 
     private boolean isOpen() {
         return pubSeq != null;
-    }
-
-    private void logDeferredDropAndRelease(TableUpdateDetails tud, CharSequence reason) {
-        final TableWriterAPI writer = tud.getWriter();
-        final long droppedRows = writer != null ? writer.getUncommittedRowCount() : 0L;
-        if (droppedRows > 0) {
-            LOG.error().$("dropping uncommitted ILP/TCP rows [table=").$(tud.getTableToken())
-                    .$(", uncommittedRows=").$(droppedRows)
-                    .$(", reason=").$(reason).I$();
-        }
-        tud.releaseWriter(false);
     }
 
     /**
