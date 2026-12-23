@@ -63,6 +63,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.ColumnPurgeTask;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TableModel;
+import io.questdb.test.fuzz.FuzzAddColumnOperation;
 import io.questdb.test.fuzz.FuzzAddCoveringIndexOperation;
 import io.questdb.test.fuzz.FuzzDropIndexOperation;
 import io.questdb.test.fuzz.FuzzTransaction;
@@ -268,6 +269,69 @@ public class FuzzRunnerTest extends AbstractCairoTest {
             }
 
             assertQuery("SELECT sym FROM republish_drain ORDER BY sym").expectSize().returns("sym\nafter_republish\ningest\n");
+        });
+    }
+
+    @Test
+    public void testApplyManyWalParallelDrainsNotificationsPublishedAfterWorkersExit() throws Exception {
+        assertMemoryLeak(() -> {
+            createWalTable("queued");
+            execute("INSERT INTO queued VALUES ('initial', 'value', 0)");
+            drainWalQueue();
+
+            final TableToken token = engine.verifyTableName("queued");
+            final var tracker = engine.getTableSequencerAPI().getTxnTracker(token);
+            final long initialTxn = tracker.getSeqTxn();
+            Assert.assertEquals(initialTxn, tracker.getWriterTxn());
+
+            // A compactor can reserve a notification slot after a schema commit, then
+            // publish it after the apply workers see the slot as unavailable.
+            final MPSequence pubSeq = engine.getMessageBus().getWalTxnNotificationPubSequence();
+            final long cursor = pubSeq.next();
+            Assert.assertTrue(cursor >= 0);
+            engine.getMessageBus().getWalTxnNotificationQueue().get(cursor).of(token);
+
+            final CountDownLatch workersExited = new CountDownLatch(4);
+            final AtomicReference<Throwable> publisherError = new AtomicReference<>();
+            final Thread publisher = new Thread(() -> {
+                try {
+                    Assert.assertTrue("apply workers did not exit", workersExited.await(30, TimeUnit.SECONDS));
+                } catch (Throwable th) {
+                    publisherError.set(th);
+                } finally {
+                    pubSeq.done(cursor);
+                }
+            });
+
+            final FuzzRunner runner = new FuzzRunner() {
+                @Override
+                protected void onWalApplyWorkerExit() {
+                    workersExited.countDown();
+                }
+            };
+            runner.withDb(engine, sqlExecutionContext);
+            final FuzzTransaction alter = new FuzzTransaction();
+            alter.structureVersion = (int) tracker.getStructureVersion();
+            alter.waitAllDone = true;
+            alter.operationList.add(new FuzzAddColumnOperation("new_col", ColumnType.INT, false, 256, false));
+            final ObjList<FuzzTransaction> tableTransactions = new ObjList<>();
+            tableTransactions.add(alter);
+            final ObjList<ObjList<FuzzTransaction>> transactions = new ObjList<>();
+            transactions.add(tableTransactions);
+
+            publisher.start();
+            try {
+                runner.applyManyWalParallel(transactions, new Rnd(11, 99), "queued", false, true);
+                publisher.join();
+                TestUtils.rethrowFirst(publisherError);
+                Assert.assertEquals(initialTxn + 1, tracker.getSeqTxn());
+                Assert.assertEquals("runner returned before ADD COLUMN became visible", initialTxn + 1, tracker.getWriterTxn());
+                assertQuery("SELECT count() c FROM queued WHERE new_col IS NULL").noRandomAccess().expectSize().returns("c\n1\n");
+            } finally {
+                publisher.join();
+                alter.close();
+                runner.after();
+            }
         });
     }
 

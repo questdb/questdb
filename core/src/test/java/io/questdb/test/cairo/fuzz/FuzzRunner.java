@@ -460,6 +460,14 @@ public class FuzzRunner {
             throw new RuntimeException(e);
         }
 
+        if (waitApply) {
+            // A publisher can reserve a WAL notification slot before the apply workers stop,
+            // then publish it after they have all found the queue empty. All background
+            // publishers have joined now, so drain any notifications they left behind.
+            try (ApplyWal2TableJob job = new ApplyWal2TableJob(engine, 0)) {
+                job.drain(0);
+            }
+        }
         engine.releaseInactive();
     }
 
@@ -1640,6 +1648,9 @@ public class FuzzRunner {
         this.engine = engine;
         this.sqlExecutionContext = sqlExecutionContext;
         this.ff = new FailureFileFacade(engine.getConfiguration().getFilesFacade());
+    }
+
+    protected void onWalApplyWorkerExit() {
     }
 
     // the rows of the writer, those of its transaction and its max timestamp are as before the failed row
@@ -3463,6 +3474,7 @@ public class FuzzRunner {
             Path.clearThreadLocals();
             Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
             runningApplyThreads.decrementAndGet();
+            onWalApplyWorkerExit();
         }
     }
 
