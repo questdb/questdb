@@ -55,6 +55,7 @@ public class BlockFileWriter implements Closeable {
     private MemoryCMARW file;
     private boolean isCommitted;
     private MemoryCARW memory;
+    private long syncedFileSize;
 
     public BlockFileWriter(FilesFacade ff, int commitMode) {
         assert commitMode == CommitMode.ASYNC
@@ -77,6 +78,7 @@ public class BlockFileWriter implements Closeable {
         }
         reset();
         isCommitted = false;
+        syncedFileSize = 0;
     }
 
     public void commit() {
@@ -120,11 +122,9 @@ public class BlockFileWriter implements Closeable {
         // this barrier makes a durable version word imply durable region bytes.
         if (commitMode != CommitMode.NOSYNC) {
             file.sync(commitMode == CommitMode.ASYNC);
-            if (commitMode != CommitMode.ASYNC) {
-                // msync flushes dirty pages but does not persist inode i_size after a grow; fsync
-                // before publishing the version word (or renaming a newly created block file) so a
-                // power loss never truncates the new region or leaves a 0-byte file.
+            if (commitMode != CommitMode.ASYNC && file.size() > syncedFileSize) {
                 ff.fsync(file.getFd());
+                syncedFileSize = file.size();
             }
         }
 
@@ -132,9 +132,6 @@ public class BlockFileWriter implements Closeable {
 
         if (commitMode != CommitMode.NOSYNC) {
             file.sync(commitMode == CommitMode.ASYNC);
-            if (commitMode != CommitMode.ASYNC) {
-                ff.fsync(file.getFd());
-            }
         }
 
         reset();
@@ -162,7 +159,20 @@ public class BlockFileWriter implements Closeable {
         if (file == null) {
             file = Vm.getCMARWInstance();
         }
-        file.of(ff, path, pageSize, ff.length(path), MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE);
+        final long fileLength = ff.length(path);
+        file.of(ff, path, pageSize, fileLength, MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE);
+        if (fileLength >= HEADER_SIZE) {
+            final long committedVersion = getVersionVolatile();
+            if (committedVersion > 0) {
+                final long committedEnd = HEADER_SIZE + getRegionOffset(committedVersion) + getRegionLength(committedVersion);
+                final long alignedEnd = ((committedEnd + pageSize - 1) / pageSize) * pageSize;
+                syncedFileSize = Math.min(fileLength, alignedEnd);
+            } else {
+                syncedFileSize = 0L;
+            }
+        } else {
+            syncedFileSize = 0L;
+        }
 
         if (memory == null) {
             memory = Vm.getCARWInstance(pageSize, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);

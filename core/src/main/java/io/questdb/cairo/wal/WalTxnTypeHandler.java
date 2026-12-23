@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.wal;
 
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import org.jetbrains.annotations.Nullable;
 
@@ -43,6 +44,10 @@ public interface WalTxnTypeHandler {
      */
     default @Nullable String getMatViewInvalidationReason(byte walTxnType, WalEventCursor cursor) {
         return null;
+    }
+
+    default long getSkipUpToSeqTxn(TableToken tableToken, long seqTxn) {
+        return -1L;
     }
 
     /**

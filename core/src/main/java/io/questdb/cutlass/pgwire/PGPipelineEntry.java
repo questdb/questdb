@@ -479,6 +479,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 // check the view's commit runs on every pending writer first, so that a refusal fails COMMIT before
                 // any table commits. The check does nothing on writers without a pre-commit validator.
                 for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
+                    engine.checkTableWritable(pendingWriter.key);
                     if (pendingWriter.value instanceof WalWriter walWriter) {
                         walWriter.validateUncommittedUserRows();
                     }
@@ -1842,6 +1843,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                 if (engine.isReadOnlyMode()) {
                                     rollback(pendingWriters);
                                     throw CairoException.readOnlyAccess();
+                                }
+                                try {
+                                    engine.checkTableWritable(tableToken);
+                                } catch (Throwable th) {
+                                    rollback(pendingWriters);
+                                    throw th;
                                 }
                                 // Update implicitly commits. WAL table cannot do 2 commits in 1 call and require commits to be made upfront.
                                 fireParkedUpdateMintObserver();

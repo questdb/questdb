@@ -663,7 +663,7 @@ public class BlockFileTest extends AbstractCairoTest {
                     trackFf.startCommitWatch();
                     writer.commit();
                     trackFf.stopCommitWatch();
-                    assertCommitBarriers(trackFf, commitMode, 0, 1, initialFileSize);
+                    assertCommitBarriers(trackFf, commitMode, 0, 1, initialFileSize, true);
 
                     // Commit 2 (v1 -> v2): grow past the initial mapping so mremap runs before the barriers.
                     final int numLongs = (int) (ff.getPageSize() / Long.BYTES) + 64;
@@ -675,10 +675,10 @@ public class BlockFileTest extends AbstractCairoTest {
                     grownFileSize = ff.length(path.$());
                     Assert.assertTrue("commit 2 must grow the block file past its initial mapping", grownFileSize > initialFileSize);
                     Assert.assertTrue("commit 2 must trigger mremap on the grown block file", trackFf.getRemapCount() > 0);
-                    assertCommitBarriers(trackFf, commitMode, 1, 2, grownFileSize);
+                    assertCommitBarriers(trackFf, commitMode, 1, 2, grownFileSize, true);
                 }
 
-                // Commit 3 (v2 -> v3): reopen the writer and reuse region A at offset 0.
+                // Commit 3 (v2 -> v3): reopen the writer and reuse region A at offset 0 without growing.
                 try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
                     writer.of(path.$());
                     commitMsgA1(writer.append(), 3);
@@ -687,7 +687,7 @@ public class BlockFileTest extends AbstractCairoTest {
                     trackFf.stopCommitWatch();
 
                     Assert.assertEquals(0, writer.getRegionOffset(3));
-                    assertCommitBarriers(trackFf, commitMode, 2, 3, grownFileSize);
+                    assertCommitBarriers(trackFf, commitMode, 2, 3, grownFileSize, false);
                 }
 
                 readAllBlocks(path, 1, 3);
@@ -709,7 +709,8 @@ public class BlockFileTest extends AbstractCairoTest {
                     writer.commit();
 
                     trackFf.setFailNextFsync(true);
-                    commitMsgA2(writer.append(), 2);
+                    final int numLongs = (int) (ff.getPageSize() / Long.BYTES) + 64;
+                    commitLongsMsgAppendAPI(writer.append(), numLongs);
                     if (commitMode == CommitMode.SYNC || commitMode == CommitMode.ADAPTIVE) {
                         try {
                             writer.commit();
@@ -717,7 +718,6 @@ public class BlockFileTest extends AbstractCairoTest {
                         } catch (CairoException e) {
                             TestUtils.assertContains(e.getFlyweightMessage(), "injected fsync failure");
                         }
-                        // Pre-publish fsync failed before setVersionVolatile, so version 1 stays active.
                         Assert.assertEquals(1, writer.getVersionVolatile());
                     } else {
                         writer.commit();
@@ -728,7 +728,6 @@ public class BlockFileTest extends AbstractCairoTest {
                 if (commitMode == CommitMode.SYNC || commitMode == CommitMode.ADAPTIVE) {
                     readAllBlocks(path, 1, 1);
 
-                    // After fsync recovers, a subsequent commit publishes version 2 cleanly.
                     trackFf.setFailNextFsync(false);
                     try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
                         writer.of(path.$());
@@ -736,11 +735,15 @@ public class BlockFileTest extends AbstractCairoTest {
                         trackFf.startCommitWatch();
                         writer.commit();
                         trackFf.stopCommitWatch();
-                        assertCommitBarriers(trackFf, commitMode, 1, 2, ff.length(path.$()));
+                        assertCommitBarriers(trackFf, commitMode, 1, 2, ff.length(path.$()), true);
+
+                        commitMsgA2(writer.append(), 3);
+                        trackFf.startCommitWatch();
+                        writer.commit();
+                        trackFf.stopCommitWatch();
+                        assertCommitBarriers(trackFf, commitMode, 2, 3, ff.length(path.$()), false);
                     }
-                    readAllBlocks(path, 1, 2);
-                } else {
-                    readAllBlocks(path, 1, 2);
+                    readAllBlocks(path, 1, 3);
                 }
             }
         });
@@ -763,35 +766,42 @@ public class BlockFileTest extends AbstractCairoTest {
                     trackFf.startCommitWatch();
                     writer.commit();
                     trackFf.stopCommitWatch();
-                    assertCommitBarriers(trackFf, CommitMode.NOSYNC, 0, 1, fileSize);
+                    assertCommitBarriers(trackFf, CommitMode.NOSYNC, 0, 1, fileSize, false);
 
                     writer.setCommitMode(CommitMode.ASYNC);
                     commitMsgA1(writer.append(), 2);
                     trackFf.startCommitWatch();
                     writer.commit();
                     trackFf.stopCommitWatch();
-                    assertCommitBarriers(trackFf, CommitMode.ASYNC, 1, 2, fileSize);
+                    assertCommitBarriers(trackFf, CommitMode.ASYNC, 1, 2, fileSize, false);
 
                     writer.setCommitMode(CommitMode.SYNC);
                     commitMsgA1(writer.append(), 3);
                     trackFf.startCommitWatch();
                     writer.commit();
                     trackFf.stopCommitWatch();
-                    assertCommitBarriers(trackFf, CommitMode.SYNC, 2, 3, fileSize);
+                    assertCommitBarriers(trackFf, CommitMode.SYNC, 2, 3, fileSize, true);
 
                     writer.setCommitMode(CommitMode.ADAPTIVE);
                     commitMsgA1(writer.append(), 4);
                     trackFf.startCommitWatch();
                     writer.commit();
                     trackFf.stopCommitWatch();
-                    assertCommitBarriers(trackFf, CommitMode.ADAPTIVE, 3, 4, fileSize);
+                    assertCommitBarriers(trackFf, CommitMode.ADAPTIVE, 3, 4, fileSize, false);
 
-                    writer.setCommitMode(CommitMode.NOSYNC);
-                    commitMsgA1(writer.append(), 5);
+                    final int numLongs = (int) (ff.getPageSize() / Long.BYTES) + 64;
+                    commitLongsMsgAppendAPI(writer.append(), numLongs);
                     trackFf.startCommitWatch();
                     writer.commit();
                     trackFf.stopCommitWatch();
-                    assertCommitBarriers(trackFf, CommitMode.NOSYNC, 4, 5, fileSize);
+                    assertCommitBarriers(trackFf, CommitMode.ADAPTIVE, 4, 5, ff.length(path.$()), true);
+
+                    writer.setCommitMode(CommitMode.NOSYNC);
+                    commitMsgA1(writer.append(), 6);
+                    trackFf.startCommitWatch();
+                    writer.commit();
+                    trackFf.stopCommitWatch();
+                    assertCommitBarriers(trackFf, CommitMode.NOSYNC, 5, 6, ff.length(path.$()), false);
                 }
             }
         });
@@ -802,7 +812,8 @@ public class BlockFileTest extends AbstractCairoTest {
             int mode,
             long prevVersion,
             long nextVersion,
-            long expectedMinFileSize
+            long expectedMinFileSize,
+            boolean expectFsync
     ) {
         Assert.assertEquals("unexpected sync on non-target fd or address", 0, trackFf.getUnexpectedSyncCount());
         if (mode == CommitMode.NOSYNC || mode == CommitMode.ASYNC) {
@@ -813,26 +824,32 @@ public class BlockFileTest extends AbstractCairoTest {
         }
 
         Assert.assertEquals("mode " + CommitMode.toString(mode) + " must call msync twice per commit", 2, trackFf.getMsyncCount());
-        Assert.assertEquals("mode " + CommitMode.toString(mode) + " must call fsync twice per commit", 2, trackFf.getFsyncCount());
-        Assert.assertEquals(
-                Arrays.asList(
-                        "msync(sync)@v" + prevVersion,
-                        "fsync@v" + prevVersion,
-                        "msync(sync)@v" + nextVersion,
-                        "fsync@v" + nextVersion
-                ),
-                trackFf.getEvents()
-        );
-        final LongList fsyncFileLengths = trackFf.getFsyncFileLengths();
-        Assert.assertEquals(2, fsyncFileLengths.size());
-        Assert.assertTrue(
-                "pre-publish fsync must observe file length >= " + expectedMinFileSize + ", got " + fsyncFileLengths.getQuick(0),
-                fsyncFileLengths.getQuick(0) >= expectedMinFileSize
-        );
-        Assert.assertTrue(
-                "post-publish fsync must observe file length >= " + expectedMinFileSize + ", got " + fsyncFileLengths.getQuick(1),
-                fsyncFileLengths.getQuick(1) >= expectedMinFileSize
-        );
+        if (expectFsync) {
+            Assert.assertEquals("mode " + CommitMode.toString(mode) + " must call fsync once on create/grow", 1, trackFf.getFsyncCount());
+            Assert.assertEquals(
+                    Arrays.asList(
+                            "msync(sync)@v" + prevVersion,
+                            "fsync@v" + prevVersion,
+                            "msync(sync)@v" + nextVersion
+                    ),
+                    trackFf.getEvents()
+            );
+            final LongList fsyncFileLengths = trackFf.getFsyncFileLengths();
+            Assert.assertEquals(1, fsyncFileLengths.size());
+            Assert.assertTrue(
+                    "pre-publish fsync must observe file length >= " + expectedMinFileSize + ", got " + fsyncFileLengths.getQuick(0),
+                    fsyncFileLengths.getQuick(0) >= expectedMinFileSize
+            );
+        } else {
+            Assert.assertEquals("mode " + CommitMode.toString(mode) + " must not call fsync without grow", 0, trackFf.getFsyncCount());
+            Assert.assertEquals(
+                    Arrays.asList(
+                            "msync(sync)@v" + prevVersion,
+                            "msync(sync)@v" + nextVersion
+                    ),
+                    trackFf.getEvents()
+            );
+        }
     }
 
     private static void assertRegionOffset(BlockFileWriter writer, long expectedVersion, int expectedRegionLength, long expectedRegionOffset) {

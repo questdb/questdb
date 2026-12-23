@@ -222,6 +222,7 @@ public class QwpWalAppender implements QuietCloseable {
         if (tud.isRenamedAtLookup() && tud.isRenamed()) {
             throw tableRenamedException(tableToken);
         }
+        tud.checkTableWritable();
         final int columnIndex;
         try {
             columnIndex = addColumn0(securityContext, writer, metadata, columnName, columnType);

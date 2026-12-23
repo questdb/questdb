@@ -164,22 +164,14 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private ConversionSymbolMapWriter conversionSymbolMap;
     private ConversionSymbolTable conversionSymbolTable;
     private long currentTxnStartRowNum = -1;
-    // The highest seqTxn this writer sequenced under a group window whose batched device flush has not run yet;
-    // -1 when nothing is pending. Guarded by the writer monitor, as are the two fields below: the committing
-    // thread sets it, and both the committing thread and the background flusher read and clear it.
-    private long pendingDurableSeqTxn = -1L;
-    // Wall-clock micros of the oldest pending commit. The flush fires once now - pendingSinceMicros >= W.
-    private long pendingSinceMicros = -1L;
-    // The uncommitted row count the prepared record covers, see prepareCommit().
-    private long preparedRowCount;
+    private boolean hasDirtySymbolMaps;
+    private boolean hasRemoteWritesInTxn;
     // prepareCommit() appended a DATA record for the uncommitted rows and flushed this writer's private files,
     // and nothing has sequenced the record yet. commit() sequences it; rollback() and close abandon it.
     private boolean isCommitPrepared;
     private boolean isCommittingData;
     // A group flush fell due while a prepared commit sequenced; flushDueGroupCommit() runs it.
     private boolean isGroupFlushDue;
-    private boolean hasDirtySymbolMaps;
-    private boolean hasRemoteWritesInTxn;
     private boolean isRemoteColumnarDirty;
     private byte lastDedupMode = WAL_DEDUP_MODE_DEFAULT;
     private long lastMatViewPeriodHi = WAL_DEFAULT_LAST_PERIOD_HI;
@@ -193,7 +185,15 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private CharSequence matViewBacklogLostReason;
     // The base table id that the next view state event carries, see resetMatViewState().
     private int matViewBaseTableId = MatViewState.BASE_TABLE_ID_UNKNOWN;
+    // The highest seqTxn this writer sequenced under a group window whose batched device flush has not run yet;
+    // -1 when nothing is pending. Guarded by the writer monitor, as are the two fields below: the committing
+    // thread sets it, and both the committing thread and the background flusher read and clear it.
+    private long pendingDurableSeqTxn = -1L;
+    // Wall-clock micros of the oldest pending commit. The flush fires once now - pendingSinceMicros >= W.
+    private long pendingSinceMicros = -1L;
     private @Nullable WalPreCommitValidator preCommitValidator;
+    // The uncommitted row count the prepared record covers, see prepareCommit().
+    private long preparedRowCount;
     // What rollbackToSavepoint() restores: the transaction's bounds and its row count
     // at markSavepoint(). The row count is relative to currentTxnStartRowNum, which a
     // segment roll moves.

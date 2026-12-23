@@ -718,6 +718,29 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 assert walId == writer.getWalTnxDetails().getWalId(seqTxn);
                                 assert segmentId == writer.getWalTnxDetails().getSegmentId(seqTxn);
 
+                                final long skipUpTo = engine.getWalTxnTypeHandler().getSkipUpToSeqTxn(tableToken, seqTxn);
+                                if (skipUpTo >= seqTxn) {
+                                    long targetSkipEnd = Math.min(skipUpTo, Math.min(transactionLogCursor.getMaxTxn(), writer.getWalTnxDetails().getLastSeqTxn()));
+                                    for (long s = seqTxn; s <= targetSkipEnd; s++) {
+                                        if (writer.getWalTnxDetails().getWalId(s) <= 0) {
+                                            targetSkipEnd = s - 1;
+                                            break;
+                                        }
+                                    }
+                                    if (targetSkipEnd >= seqTxn) {
+                                        if (writer.hasWalLag()) {
+                                            writer.commitWalLag(pressureControl);
+                                        }
+                                        writer.skipWalTransactions(targetSkipEnd);
+                                        if (targetSkipEnd > seqTxn) {
+                                            transactionLogCursor.setPosition(targetSkipEnd);
+                                        }
+                                        seqTxnTracker.recordApplied(seqTxn, targetSkipEnd, true);
+                                        iTransaction += (int) (targetSkipEnd - seqTxn + 1);
+                                        continue WHILE_TRANSACTION_CURSOR;
+                                    }
+                                }
+
                                 final byte walTxnType = writer.getWalTnxDetails().getWalTxnType(seqTxn);
                                 if ((walTxnType == DATA || walTxnType == MAT_VIEW_DATA || walTxnType == REMOTE_DATA)
                                         && !writer.isDeltaWalApplyReady(seqTxn)) {

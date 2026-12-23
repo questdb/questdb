@@ -27,22 +27,33 @@ package io.questdb.test.cairo.mv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.RowExpiryCleanupJob;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateStore;
 import io.questdb.cairo.mv.MatViewTimerJob;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
+import io.questdb.cutlass.line.tcp.DefaultColumnTypes;
+import io.questdb.cutlass.line.tcp.SymbolCache;
+import io.questdb.cutlass.line.tcp.WalTableUpdateDetails;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.std.Pool;
+import io.questdb.std.WeakClosableObjectPool;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.LogCapture;
+import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -671,6 +682,95 @@ public class MatViewFrozenReadOnlyTest extends AbstractCairoTest {
                 onRoleSwitchReadLock = null;
                 logCapture.stop();
             }
+        });
+    }
+
+    @Test
+    public void testFrozenTableRejectsCachedWriterCommits() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_cached (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_cached VALUES (1, '2024-09-10T10:00:00.000000Z')");
+            drainWalQueue();
+
+            final TableToken token = engine.verifyTableName("t_cached");
+            final long seqBefore = engine.getTableSequencerAPI().lastTxn(token);
+            final DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration lineHttpConf =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            final DefaultColumnTypes defaultColumnTypes = new DefaultColumnTypes(lineHttpConf);
+            try (WeakClosableObjectPool<SymbolCache> symbolCachePool = new WeakClosableObjectPool<>(
+                    () -> new SymbolCache(lineHttpConf.getMicrosecondClock(), lineHttpConf.getSymbolCacheWaitUsBeforeReload()),
+                    1
+            )) {
+                try (WalTableUpdateDetails tud = new WalTableUpdateDetails(
+                        engine,
+                        AllowAllSecurityContext.INSTANCE,
+                        engine.getWalWriter(token),
+                        defaultColumnTypes,
+                        new Utf8String("t_cached"),
+                        symbolCachePool,
+                        -1,
+                        false,
+                        Long.MAX_VALUE
+                )) {
+                    final TableWriterAPI writer = tud.getWriter();
+                    TableWriter.Row row = writer.newRow(1_725_962_401_000_000L);
+                    row.putLong(0, 2L);
+                    row.append();
+
+                    frozenDirNames.add(token.getDirName());
+                    try {
+                        tud.commit(false);
+                        Assert.fail("expected frozen read-only refusal");
+                    } catch (CommitFailedException e) {
+                        Assert.assertFalse(e.isTableDropped());
+                        TestUtils.assertContains(e.getReason().getMessage(), "table is frozen read-only");
+                    }
+                    Assert.assertEquals(0, writer.getUncommittedRowCount());
+                    Assert.assertEquals(seqBefore, engine.getTableSequencerAPI().lastTxn(token));
+
+                    row = writer.newRow(1_725_962_402_000_000L);
+                    row.putLong(0, 3L);
+                    row.append();
+                    final Lock lock = engine.getRoleSwitchReadLock();
+                    lock.lock();
+                    try {
+                        tud.commitUnderRoleSwitchFence();
+                        Assert.fail("expected frozen read-only refusal under fence");
+                    } catch (CommitFailedException e) {
+                        Assert.assertFalse(e.isTableDropped());
+                        TestUtils.assertContains(e.getReason().getMessage(), "table is frozen read-only");
+                    } finally {
+                        lock.unlock();
+                    }
+                    Assert.assertEquals(0, writer.getUncommittedRowCount());
+                    Assert.assertEquals(seqBefore, engine.getTableSequencerAPI().lastTxn(token));
+                }
+
+                frozenDirNames.remove(token.getDirName());
+                try (WalTableUpdateDetails tud = new WalTableUpdateDetails(
+                        engine,
+                        AllowAllSecurityContext.INSTANCE,
+                        engine.getWalWriter(token),
+                        defaultColumnTypes,
+                        new Utf8String("t_cached"),
+                        symbolCachePool,
+                        -1,
+                        true,
+                        Long.MAX_VALUE
+                )) {
+                    final TableWriter.Row row = tud.getWriter().newRow(1_725_962_403_000_000L);
+                    row.putLong(0, 4L);
+                    row.append();
+                    frozenDirNames.add(token.getDirName());
+                }
+            }
+
+            Assert.assertEquals(seqBefore, engine.getTableSequencerAPI().lastTxn(token));
+            drainWalQueue();
+            assertQuery("SELECT x FROM t_cached")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("x\n1\n");
         });
     }
 

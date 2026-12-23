@@ -124,6 +124,25 @@ public class TableSequencerAPI implements QuietCloseable {
     }
 
     /**
+     * Closes the table's cached sequencer and evicts it, so that the next use of the sequencer opens the files the
+     * table's directory holds then: for a caller that has replaced the table's directory in place, under the same
+     * token, while the cached sequencer still maps the files it opened before. Waits for the threads that use the
+     * sequencer now and for any in-flight {@code computeIfAbsent} publishing a sequencer into the registry. Keeps
+     * the table's {@link SeqTxnTracker}.
+     */
+    public void evictSequencer(TableToken tableToken) {
+        // Use unconditional remove() rather than get() + remove(k, v): get() is lock-free and returns null
+        // while a concurrent computeIfAbsent() holds a ReservationNode, missing the in-flight open and
+        // letting it publish a stale sequencer after eviction. remove() synchronizes on the bin head
+        // (including ReservationNode), waits for computeIfAbsent() to finish publishing, and atomically
+        // removes the entry before we close it.
+        final TableSequencerImpl sequencer = seqRegistry.remove(tableToken.getDirName());
+        if (sequencer != null && !sequencer.isClosed()) {
+            sequencer.checkClose();
+        }
+    }
+
+    /**
      * Atomically removes both the table's cached sequencer and its {@link SeqTxnTracker} under the
      * {@code seqRegistry} bin lock, then closes the evicted sequencer outside the lock. Prevents a
      * concurrent sequencer open from binding to the old tracker while the old sequencer is closing
@@ -138,25 +157,6 @@ public class TableSequencerAPI implements QuietCloseable {
             return null;
         });
         final TableSequencerImpl sequencer = removed[0];
-        if (sequencer != null && !sequencer.isClosed()) {
-            sequencer.checkClose();
-        }
-    }
-
-    /**
-     * Closes the table's cached sequencer and evicts it, so that the next use of the sequencer opens the files the
-     * table's directory holds then: for a caller that has replaced the table's directory in place, under the same
-     * token, while the cached sequencer still maps the files it opened before. Waits for the threads that use the
-     * sequencer now and for any in-flight {@code computeIfAbsent} publishing a sequencer into the registry. Keeps
-     * the table's {@link SeqTxnTracker}.
-     */
-    public void evictSequencer(TableToken tableToken) {
-        // Use unconditional remove() rather than get() + remove(k, v): get() is lock-free and returns null
-        // while a concurrent computeIfAbsent() holds a ReservationNode, missing the in-flight open and
-        // letting it publish a stale sequencer after eviction. remove() synchronizes on the bin head
-        // (including ReservationNode), waits for computeIfAbsent() to finish publishing, and atomically
-        // removes the entry before we close it.
-        final TableSequencerImpl sequencer = seqRegistry.remove(tableToken.getDirName());
         if (sequencer != null && !sequencer.isClosed()) {
             sequencer.checkClose();
         }
