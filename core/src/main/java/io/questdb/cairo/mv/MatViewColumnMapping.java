@@ -163,33 +163,6 @@ public final class MatViewColumnMapping {
     }
 
     /**
-     * Binds the copier's static SYMBOL-to-SYMBOL column pairs to the active cursor, WAL writer,
-     * and per-view translation cache. Call after the cursor has yielded its first row and
-     * {@link WalWriter#newRow(long)} has run any pending segment roll.
-     */
-    public static void prepareSymbolTranslation(
-            RecordToRowCopier copier,
-            RecordCursor cursor,
-            WalWriter walWriter,
-            MatViewSymbolTranslationCache cache
-    ) {
-        if (copier instanceof MappedRecordToRowCopier mapped && mapped.hasTranslatedSymbols()) {
-            mapped.prepareSymbolTranslation(cursor, walWriter, cache);
-        } else if (cache.hasColumnCaches()) {
-            cache.close();
-        }
-    }
-
-    /**
-     * Clears transient cursor and WAL writer references held by the copier for the current batch.
-     */
-    public static void resetSymbolTranslation(RecordToRowCopier copier) {
-        if (copier instanceof MappedRecordToRowCopier mapped && mapped.hasTranslatedSymbols()) {
-            mapped.resetSymbolTranslation();
-        }
-    }
-
-    /**
      * Returns the copier that writes the query's records into the view's rows. With {@code isPositional} set, query
      * column i goes to the view's i-th column, past the slots of the columns the view dropped, and the caller has
      * already checked that the query has as many columns as the view. Otherwise the columns map by name.
@@ -321,6 +294,33 @@ public final class MatViewColumnMapping {
     }
 
     /**
+     * Binds the copier's static SYMBOL-to-SYMBOL column pairs to the active cursor, WAL writer,
+     * and per-view translation cache. Call after the cursor has yielded its first row and
+     * {@link WalWriter#newRow(long)} has run any pending segment roll.
+     */
+    public static void prepareSymbolTranslation(
+            RecordToRowCopier copier,
+            RecordCursor cursor,
+            WalWriter walWriter,
+            MatViewSymbolTranslationCache cache
+    ) {
+        if (copier instanceof MappedRecordToRowCopier mapped && mapped.hasTranslatedSymbols()) {
+            mapped.prepareSymbolTranslation(cursor, walWriter, cache);
+        } else if (cache.hasColumnCaches()) {
+            cache.close();
+        }
+    }
+
+    /**
+     * Clears transient cursor and WAL writer references held by the copier for the current batch.
+     */
+    public static void resetSymbolTranslation(RecordToRowCopier copier) {
+        if (copier instanceof MappedRecordToRowCopier mapped && mapped.hasTranslatedSymbols()) {
+            mapped.resetSymbolTranslation();
+        }
+    }
+
+    /**
      * Re-evaluates what the name mapping that {@code summary} describes leaves out against {@code viewMetadata}.
      * Returns null when {@code summary} is null or describes a positional copy, which knows no query column names
      * and whose validation is invalidated by a view schema change.
@@ -443,15 +443,6 @@ public final class MatViewColumnMapping {
         return RecordToRowCopierUtils.generateCopier(asm, fromTypes, viewMetadata, entityColumnFilter, configuration);
     }
 
-    private static int[] toIntArray(IntList list) {
-        final int n = list.size();
-        final int[] arr = new int[n];
-        for (int i = 0; i < n; i++) {
-            arr[i] = list.getQuick(i);
-        }
-        return arr;
-    }
-
     // Appends the name to a comma-separated list, which starts on the first name.
     private static StringSink putListed(@Nullable StringSink list, CharSequence name) {
         if (list == null) {
@@ -501,6 +492,15 @@ public final class MatViewColumnMapping {
                 ignoredQueryColumns != null ? ignoredQueryColumns.toString() : "",
                 queryColumnNames
         );
+    }
+
+    private static int[] toIntArray(IntList list) {
+        final int n = list.size();
+        final int[] arr = new int[n];
+        for (int i = 0; i < n; i++) {
+            arr[i] = list.getQuick(i);
+        }
+        return arr;
     }
 
     /**
@@ -615,15 +615,15 @@ public final class MatViewColumnMapping {
     // through SelectedRecord and translating static SYMBOL-to-SYMBOL columns via MatViewSymbolTranslationCache
     // when bound to a cursor and WAL writer.
     private static final class MappedRecordToRowCopier implements RecordToRowCopier {
-        private final @Nullable SymbolMapReaderImpl[] baseReaders;
-        private final @Nullable MatViewSymbolTranslationCache.ColumnCache[] columnCaches;
+        private final @Nullable ObjList<SymbolMapReaderImpl> baseReaders;
+        private final @Nullable ObjList<MatViewSymbolTranslationCache.ColumnCache> columnCaches;
         private final @Nullable RecordToRowCopier copier;
         private final @Nullable ArrayColumnTypes fromTypes;
+        private final @Nullable boolean[] isFastPath;
         private final @Nullable SelectedRecord projection;
         private final @Nullable IntList queryColumnIndexes;
         private final @Nullable int[] symbolQueryCols;
         private final @Nullable int[] symbolViewWriterCols;
-        private final @Nullable boolean[] useFastPath;
         private final @Nullable ListColumnFilter viewColumnFilter;
         private final @Nullable int[] viewInitialSymCounts;
         private @Nullable MatViewSymbolTranslationCache translationCache;
@@ -646,15 +646,17 @@ public final class MatViewColumnMapping {
             this.symbolViewWriterCols = symbolViewWriterCols;
             if (symbolQueryCols != null) {
                 final int n = symbolQueryCols.length;
-                this.baseReaders = new SymbolMapReaderImpl[n];
-                this.columnCaches = new MatViewSymbolTranslationCache.ColumnCache[n];
+                this.baseReaders = new ObjList<>(n);
+                this.baseReaders.setPos(n);
+                this.columnCaches = new ObjList<>(n);
+                this.columnCaches.setPos(n);
                 this.viewInitialSymCounts = new int[n];
-                this.useFastPath = new boolean[n];
+                this.isFastPath = new boolean[n];
             } else {
                 this.baseReaders = null;
                 this.columnCaches = null;
                 this.viewInitialSymCounts = null;
-                this.useFastPath = null;
+                this.isFastPath = null;
             }
         }
 
@@ -674,18 +676,18 @@ public final class MatViewColumnMapping {
         }
 
         private void copySymbols(Record record, TableWriter.Row row) {
-            assert symbolQueryCols != null && symbolViewWriterCols != null && useFastPath != null;
+            assert symbolQueryCols != null && symbolViewWriterCols != null && isFastPath != null;
             for (int i = 0, n = symbolQueryCols.length; i < n; i++) {
                 final int queryCol = symbolQueryCols[i];
                 final int viewWriterCol = symbolViewWriterCols[i];
-                if (useFastPath[i]) {
+                if (isFastPath[i]) {
                     assert walWriter != null && translationCache != null && baseReaders != null && columnCaches != null && viewInitialSymCounts != null;
                     final int baseKey = record.getInt(queryCol);
                     if (baseKey == SymbolTable.VALUE_IS_NULL) {
                         walWriter.putSymNull(viewWriterCol);
                     } else {
                         assert baseKey >= 0 : "negative symbol key from key-value symbol table: " + baseKey;
-                        final MatViewSymbolTranslationCache.ColumnCache colCache = columnCaches[i];
+                        final MatViewSymbolTranslationCache.ColumnCache colCache = columnCaches.getQuick(i);
                         final int viewKey = colCache.get(baseKey);
                         final int initialSymCount = viewInitialSymCounts[i];
                         if (viewKey >= 0 && viewKey < initialSymCount) {
@@ -693,7 +695,7 @@ public final class MatViewColumnMapping {
                             row.putSymIndex(viewWriterCol, viewKey);
                         } else {
                             translationCache.translateAndPutSlow(
-                                    baseReaders[i],
+                                    baseReaders.getQuick(i),
                                     baseKey,
                                     walWriter,
                                     viewWriterCol,
@@ -719,57 +721,62 @@ public final class MatViewColumnMapping {
         ) {
             assert symbolQueryCols != null && symbolViewWriterCols != null
                     && baseReaders != null && columnCaches != null
-                    && viewInitialSymCounts != null && useFastPath != null;
-            cache.pruneDroppedColumns(walWriter.getMetadata());
-            this.walWriter = walWriter;
-            this.translationCache = cache;
-            for (int i = 0, n = symbolQueryCols.length; i < n; i++) {
-                final int queryCol = symbolQueryCols[i];
-                final int viewWriterCol = symbolViewWriterCols[i];
-                final int initialSymCount = walWriter.getSymbolCountWatermark(viewWriterCol);
-                if (initialSymCount <= 0) {
-                    baseReaders[i] = null;
-                    columnCaches[i] = null;
-                    viewInitialSymCounts[i] = 0;
-                    useFastPath[i] = false;
-                    continue;
-                }
-                SymbolTable sourceSt = null;
-                try {
-                    sourceSt = cursor.getSymbolTable(queryCol);
-                } catch (UnsupportedOperationException ignored) {
-                    // Cursor does not expose symbol tables; fall back to text copy.
-                }
-                if (sourceSt != null
-                        && sourceSt.supportsKeyValueAccess()
-                        && sourceSt.getBackingSymbolMapReader() instanceof SymbolMapReaderImpl baseReader) {
-                    final MatViewSymbolTranslationCache.ColumnCache colCache = cache.prepareColumn(
-                            viewWriterCol,
-                            baseReader,
-                            walWriter
-                    );
-                    if (colCache != null) {
-                        baseReaders[i] = baseReader;
-                        columnCaches[i] = colCache;
-                        viewInitialSymCounts[i] = initialSymCount;
-                        useFastPath[i] = true;
+                    && viewInitialSymCounts != null && isFastPath != null;
+            try {
+                cache.pruneUnusedColumns(symbolViewWriterCols);
+                this.walWriter = walWriter;
+                this.translationCache = cache;
+                for (int i = 0, n = symbolQueryCols.length; i < n; i++) {
+                    final int queryCol = symbolQueryCols[i];
+                    final int viewWriterCol = symbolViewWriterCols[i];
+                    final int initialSymCount = walWriter.getSymbolCountWatermark(viewWriterCol);
+                    if (initialSymCount <= 0) {
+                        baseReaders.setQuick(i, null);
+                        columnCaches.setQuick(i, null);
+                        viewInitialSymCounts[i] = 0;
+                        isFastPath[i] = false;
                         continue;
                     }
+                    SymbolTable sourceSt = null;
+                    try {
+                        sourceSt = cursor.getSymbolTable(queryCol);
+                    } catch (UnsupportedOperationException ignored) {
+                        // Cursor does not expose symbol tables; fall back to text copy.
+                    }
+                    if (sourceSt != null
+                            && sourceSt.supportsKeyValueAccess()
+                            && sourceSt.getBackingSymbolMapReader() instanceof SymbolMapReaderImpl baseReader) {
+                        final MatViewSymbolTranslationCache.ColumnCache colCache = cache.prepareColumn(
+                                viewWriterCol,
+                                baseReader,
+                                walWriter
+                        );
+                        baseReaders.setQuick(i, baseReader);
+                        columnCaches.setQuick(i, colCache);
+                        viewInitialSymCounts[i] = initialSymCount;
+                        isFastPath[i] = true;
+                        continue;
+                    }
+                    baseReaders.setQuick(i, null);
+                    columnCaches.setQuick(i, null);
+                    viewInitialSymCounts[i] = 0;
+                    isFastPath[i] = false;
                 }
-                baseReaders[i] = null;
-                columnCaches[i] = null;
-                viewInitialSymCounts[i] = 0;
-                useFastPath[i] = false;
+            } catch (Throwable th) {
+                resetSymbolTranslation();
+                throw th;
             }
         }
 
         private void resetSymbolTranslation() {
-            assert baseReaders != null && columnCaches != null && useFastPath != null;
+            assert baseReaders != null && columnCaches != null && isFastPath != null;
             walWriter = null;
             translationCache = null;
-            Arrays.fill(baseReaders, null);
-            Arrays.fill(columnCaches, null);
-            Arrays.fill(useFastPath, false);
+            for (int i = 0, n = baseReaders.size(); i < n; i++) {
+                baseReaders.setQuick(i, null);
+                columnCaches.setQuick(i, null);
+            }
+            Arrays.fill(isFastPath, false);
         }
     }
 }

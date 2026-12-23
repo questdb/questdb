@@ -107,6 +107,7 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     private int symbolCapacity;
     private int symbolCount;
     private long symbolTableGeneration;
+    private int tableId = -1;
     private long truncateVersion;
     // Hashes of cached values, one (key + 1) << 32 | hash entry per slot, which every view of this reader
     // shares across queries. of() clears them on a generation change, while no query uses the reader. A slot
@@ -136,7 +137,20 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             @Nullable SymbolMapCachePool cachePool,
             long truncateVersion
     ) {
-        of(configuration, pathToTableDir, columnName, columnNameTxn, symbolCount, cachePool, truncateVersion);
+        of(configuration, pathToTableDir, columnName, columnNameTxn, symbolCount, cachePool, truncateVersion, -1);
+    }
+
+    public SymbolMapReaderImpl(
+            CairoConfiguration configuration,
+            @Transient Utf8Sequence pathToTableDir,
+            @Transient CharSequence columnName,
+            long columnNameTxn,
+            int symbolCount,
+            @Nullable SymbolMapCachePool cachePool,
+            long truncateVersion,
+            int tableId
+    ) {
+        of(configuration, pathToTableDir, columnName, columnNameTxn, symbolCount, cachePool, truncateVersion, tableId);
     }
 
     /**
@@ -261,6 +275,10 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
         return path;
     }
 
+    public int getTableId() {
+        return tableId;
+    }
+
     public long getTruncateVersion() {
         return truncateVersion;
     }
@@ -342,6 +360,19 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             @Nullable SymbolMapCachePool cachePool,
             long truncateVersion
     ) {
+        of(configuration, pathToTableDir, columnName, columnNameTxn, symbolCount, cachePool, truncateVersion, -1);
+    }
+
+    public void of(
+            CairoConfiguration configuration,
+            @Transient Utf8Sequence pathToTableDir,
+            @Transient CharSequence columnName,
+            long columnNameTxn,
+            int symbolCount,
+            @Nullable SymbolMapCachePool cachePool,
+            long truncateVersion,
+            int tableId
+    ) {
         releaseCache();
         final FilesFacade ff = configuration.getFilesFacade();
         this.configuration = configuration;
@@ -350,6 +381,7 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
         this.columnNameSink.put(columnName);
         this.columnNameTxn = columnNameTxn;
         this.symbolCount = symbolCount;
+        this.tableId = tableId;
         this.truncateVersion = truncateVersion;
         this.maxOffset = SymbolMapWriter.keyToOffset(symbolCount);
         final int plen = path.size();

@@ -2065,7 +2065,8 @@ public class TableReader implements Closeable, SymbolTableSource {
                 columnVersionReader.getSymbolTableNameTxn(metadata.getWriterIndex(columnIndex)),
                 txFile.getSymbolValueCount(symbolColumnIndex),
                 symbolMapCachePool,
-                txFile.getTruncateVersion()
+                txFile.getTruncateVersion(),
+                tableToken.getTableId()
         );
     }
 
@@ -2650,7 +2651,16 @@ public class TableReader implements Closeable, SymbolTableSource {
                     final int writerColumnIndex = metadata.getWriterIndex(columnIndex);
                     final long symbolTableNameTxn = columnVersionReader.getSymbolTableNameTxn(writerColumnIndex);
                     int symbolCount = txFile.getSymbolValueCount(metadata.getDenseSymbolIndex(columnIndex));
-                    symbolMapReader.of(configuration, path, metadata.getColumnName(columnIndex), symbolTableNameTxn, symbolCount, symbolMapCachePool, txFile.getTruncateVersion());
+                    symbolMapReader.of(
+                            configuration,
+                            path,
+                            metadata.getColumnName(columnIndex),
+                            symbolTableNameTxn,
+                            symbolCount,
+                            symbolMapCachePool,
+                            txFile.getTruncateVersion(),
+                            tableToken.getTableId()
+                    );
                 }
             }
         }
@@ -2942,11 +2952,29 @@ public class TableReader implements Closeable, SymbolTableSource {
             final long symbolTableNameTxn = columnVersionReader.getSymbolTableNameTxn(writerColumnIndex);
             String columnName = metadata.getColumnName(columnIndex);
             if (!(reader instanceof SymbolMapReaderImpl symbolMapReader)) {
-                reader = new SymbolMapReaderImpl(configuration, path.trimTo(rootLen), columnName, symbolTableNameTxn, 0, symbolMapCachePool, txFile.getTruncateVersion());
+                reader = new SymbolMapReaderImpl(
+                        configuration,
+                        path.trimTo(rootLen),
+                        columnName,
+                        symbolTableNameTxn,
+                        0,
+                        symbolMapCachePool,
+                        txFile.getTruncateVersion(),
+                        tableToken.getTableId()
+                );
             } else {
                 // Fully reopen the symbol map reader only when necessary
                 if (symbolMapReader.needsReopen(symbolTableNameTxn, txFile.getTruncateVersion())) {
-                    symbolMapReader.of(configuration, path.trimTo(rootLen), columnName, symbolTableNameTxn, 0, symbolMapCachePool, txFile.getTruncateVersion());
+                    symbolMapReader.of(
+                            configuration,
+                            path.trimTo(rootLen),
+                            columnName,
+                            symbolTableNameTxn,
+                            0,
+                            symbolMapCachePool,
+                            txFile.getTruncateVersion(),
+                            tableToken.getTableId()
+                    );
                 }
             }
         } else {

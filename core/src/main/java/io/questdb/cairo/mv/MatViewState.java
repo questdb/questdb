@@ -1033,8 +1033,11 @@ public class MatViewState implements QuietCloseable {
         closed = true;
         if (tryLock()) {
             try {
-                cursorFactory = Misc.free(cursorFactory);
-                symbolTranslationCache.close();
+                try {
+                    cursorFactory = Misc.free(cursorFactory);
+                } finally {
+                    symbolTranslationCache.close();
+                }
             } finally {
                 unlock();
             }
@@ -2036,6 +2039,7 @@ public class MatViewState implements QuietCloseable {
         assert latch.get();
         this.lastRefreshFinishTimestampUs = refreshTimestamp;
         markAsInvalid(errorMessage);
+        symbolTranslationCache.close();
         // Drop any pending transient-refresh backoff and the consecutive-failure counter: a view that
         // a non-retriable failure has just invalidated must not keep a stale retry deadline or count.
         // The view may have been deferred before this failure (e.g. it was re-driven by a base commit
@@ -2923,8 +2927,11 @@ public class MatViewState implements QuietCloseable {
         // discarded state's native factory is freed exactly once, off the teardown thread.
         if (closed && tryLock()) {
             try {
-                cursorFactory = Misc.free(cursorFactory);
-                symbolTranslationCache.close();
+                try {
+                    cursorFactory = Misc.free(cursorFactory);
+                } finally {
+                    symbolTranslationCache.close();
+                }
             } finally {
                 unlock();
             }
@@ -2935,8 +2942,11 @@ public class MatViewState implements QuietCloseable {
         if (dropped && tryLock()) {
             try {
                 closed = true;
-                cursorFactory = Misc.free(cursorFactory);
-                symbolTranslationCache.close();
+                try {
+                    cursorFactory = Misc.free(cursorFactory);
+                } finally {
+                    symbolTranslationCache.close();
+                }
             } finally {
                 unlock();
             }

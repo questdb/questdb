@@ -689,63 +689,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         return symbolTableNameTxns.getQuick(columnIndex);
     }
 
-    /**
-     * Writes NULL to a SYMBOL column of the current row and updates the symbol null flag.
-     */
-    public void putSymNull(int columnIndex) {
-        markSymbolMapNull(columnIndex);
-        columns.getQuick(getDataColumnOffset(columnIndex)).putInt(SymbolTable.VALUE_IS_NULL);
-        setRowValueNotNull(columnIndex);
-    }
-
-    /**
-     * Resolves {@code value} for {@code columnIndex}, writes its key to the current row,
-     * and returns that key. Unlike {@link RowImpl#putSym(int, CharSequence)}, when the
-     * symbol already exists in the column's {@link SymbolMapReader} (key {@code <}
-     * {@link #getSymbolCountWatermark(int)}), this method does not copy the string into
-     * the per-transaction {@code symbolMaps} hash map, because callers such as
-     * materialized view refresh cache the integer key translation externally.
-     */
-    public int putSymResolved(int columnIndex, CharSequence value) {
-        final SymbolMapReader symbolMapReader = symbolMapReaders.getQuick(columnIndex);
-        if (symbolMapReader == null) {
-            throw new UnsupportedOperationException();
-        }
-        int key;
-        if (value != null) {
-            final var utf16Map = symbolMaps.getQuick(columnIndex);
-            int hashCode = 0;
-            int index = -1;
-            if (utf16Map.size() > 0) {
-                hashCode = Chars.hashCode(value);
-                index = utf16Map.keyIndex(value, hashCode);
-                if (index < 0) {
-                    key = utf16Map.valueAt(index);
-                    columns.getQuick(getDataColumnOffset(columnIndex)).putInt(key);
-                    setRowValueNotNull(columnIndex);
-                    return key;
-                }
-            }
-            key = symbolMapReader.keyOf(value);
-            if (key == SymbolTable.VALUE_NOT_FOUND) {
-                final int initialSymCount = initialSymbolCounts.get(columnIndex);
-                key = initialSymCount + localSymbolIds.get(columnIndex);
-                if (index < 0) {
-                    hashCode = Chars.hashCode(value);
-                    index = utf16Map.keyIndex(value, hashCode);
-                }
-                utf16Map.putAt(index, value, key, hashCode);
-                localSymbolIds.increment(columnIndex);
-            }
-        } else {
-            key = SymbolTable.VALUE_IS_NULL;
-            markSymbolMapNull(columnIndex);
-        }
-        columns.getQuick(getDataColumnOffset(columnIndex)).putInt(key);
-        setRowValueNotNull(columnIndex);
-        return key;
-    }
-
     @Override
     public long getUncommittedRowCount() {
         return segmentRowCount - currentTxnStartRowNum;
@@ -913,6 +856,63 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             lastSegmentTxn = lastSegmentTxnBeforeAppend;
             throw th;
         }
+    }
+
+    /**
+     * Writes NULL to a SYMBOL column of the current row and updates the symbol null flag.
+     */
+    public void putSymNull(int columnIndex) {
+        markSymbolMapNull(columnIndex);
+        columns.getQuick(getDataColumnOffset(columnIndex)).putInt(SymbolTable.VALUE_IS_NULL);
+        setRowValueNotNull(columnIndex);
+    }
+
+    /**
+     * Resolves {@code value} for {@code columnIndex}, writes its key to the current row,
+     * and returns that key. Unlike {@link RowImpl#putSym(int, CharSequence)}, when the
+     * symbol already exists in the column's {@link SymbolMapReader} (key {@code <}
+     * {@link #getSymbolCountWatermark(int)}), this method does not copy the string into
+     * the per-transaction {@code symbolMaps} hash map, because callers such as
+     * materialized view refresh cache the integer key translation externally.
+     */
+    public int putSymResolved(int columnIndex, CharSequence value) {
+        final SymbolMapReader symbolMapReader = symbolMapReaders.getQuick(columnIndex);
+        if (symbolMapReader == null) {
+            throw new UnsupportedOperationException();
+        }
+        int key;
+        if (value != null) {
+            final var utf16Map = symbolMaps.getQuick(columnIndex);
+            int hashCode = 0;
+            int index = -1;
+            if (utf16Map.size() > 0) {
+                hashCode = Chars.hashCode(value);
+                index = utf16Map.keyIndex(value, hashCode);
+                if (index < 0) {
+                    key = utf16Map.valueAt(index);
+                    columns.getQuick(getDataColumnOffset(columnIndex)).putInt(key);
+                    setRowValueNotNull(columnIndex);
+                    return key;
+                }
+            }
+            key = symbolMapReader.keyOf(value);
+            if (key == SymbolTable.VALUE_NOT_FOUND) {
+                final int initialSymCount = initialSymbolCounts.get(columnIndex);
+                key = initialSymCount + localSymbolIds.get(columnIndex);
+                if (index < 0) {
+                    hashCode = Chars.hashCode(value);
+                    index = utf16Map.keyIndex(value, hashCode);
+                }
+                utf16Map.putAt(index, value, key, hashCode);
+                localSymbolIds.increment(columnIndex);
+            }
+        } else {
+            key = SymbolTable.VALUE_IS_NULL;
+            markSymbolMapNull(columnIndex);
+        }
+        columns.getQuick(getDataColumnOffset(columnIndex)).putInt(key);
+        setRowValueNotNull(columnIndex);
+        return key;
     }
 
     public long renameTable(@NotNull CharSequence oldName, String newTableName, SecurityContext securityContext) {
@@ -2754,7 +2754,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 }
             } else {
                 SymbolMapReaderImpl readerImpl = (SymbolMapReaderImpl) reader;
-                if (readerImpl.needsReopen(symbolTableNameTxn)) {
+                if (getSymbolTableNameTxn(i) != symbolTableNameTxn) {
                     // Capacity rebuild - re-hardlink and reopen via configureSymbolMapWriter.
                     // Null out list entries after freeing so that doClose() does not
                     // double-close if configureSymbolMapWriter() throws below.
@@ -2762,6 +2762,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     symbolMapReaders.setQuick(i, null);
                     Misc.free(symbolMaps.getQuick(i));
                     symbolMaps.setQuick(i, null);
+                    symbolTableNameTxns.setQuick(i, COLUMN_NAME_TXN_NONE);
                     // Remove old symbol files before re-hardlinking (files exist from previous segment)
                     removeSymbolFiles(path, pathSize, metadata.getColumnName(i));
                     configureSymbolMapWriter(i, metadata.getColumnName(i), symbolValueCount, symbolTableNameTxn);
@@ -2770,7 +2771,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     readerImpl.updateSymbolCount(symbolValueCount);
                     initialSymbolCounts.set(i, symbolValueCount);
                     symbolMapNullFlags.set(i, readerImpl.containsNullValue());
-                    symbolTableNameTxns.extendAndSet(i, symbolTableNameTxn);
                 }
             }
 

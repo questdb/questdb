@@ -3208,6 +3208,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                                     }
                                     final TableWriter.Row row = walWriter.newRow(timestamp);
                                     if (!isSymbolTranslationPrepared) {
+                                        isSymbolTranslationPrepared = true;
                                         if (!viewState.isClosed()) {
                                             MatViewColumnMapping.prepareSymbolTranslation(
                                                     copier,
@@ -3216,7 +3217,6 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                                                     viewState.getSymbolTranslationCache()
                                             );
                                         }
-                                        isSymbolTranslationPrepared = true;
                                     }
                                     try {
                                         copier.copy(refreshSqlExecutionContext, record, row);
@@ -5388,6 +5388,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
     private void setInvalidState(MatViewState viewState, WalWriter walWriter, CharSequence invalidationReason, long invalidationTimestamp) {
         viewState.markAsInvalid(invalidationReason);
+        viewState.getSymbolTranslationCache().close();
         viewState.setLastRefreshTimestampUs(invalidationTimestamp);
         viewState.setLastRefreshStartTimestampUs(invalidationTimestamp);
         fencedResetMatViewState(
