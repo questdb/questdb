@@ -164,6 +164,14 @@ public interface TableNameRegistry extends Closeable {
     void reconcile();
 
     /**
+     * Records the directory of a table whose CREATE failed as that of a dropped table, so that the jobs that remove
+     * dropped tables remove it. The caller holds the lock of the name, which keeps it, and the name is never visible.
+     *
+     * @param tableToken token returned by {@link #lockTableName(String, String, int, boolean, boolean, boolean)}
+     */
+    void registerDropped(TableToken tableToken);
+
+    /**
      * Registers table name and releases lock. This method must be called after {@link #lockTableName(String, String, int, boolean, boolean, boolean)}.
      *
      * @param tableToken table token returned by {@link #lockTableName(String, String, int, boolean, boolean, boolean)}

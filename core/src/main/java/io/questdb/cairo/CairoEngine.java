@@ -121,6 +121,7 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.SequencerMetadata;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
+import io.questdb.cairo.wal.seq.TableTransactionLog;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
@@ -1607,6 +1608,9 @@ public class CairoEngine implements Closeable, WriterSource {
         migrateTableFiles();
         tableNameRegistry = createTableNameRegistry(configuration, tableFlagResolver);
         tableNameRegistry.reload();
+        if (UnfinishedCreates.remove(configuration, tableNameRegistry)) {
+            tableNameRegistry.reload();
+        }
         // Adaptive recovery runs after the table registry loads, so tables are enumerable, and before any WAL
         // apply or table open. For each WAL table with a save point it restores _txn, _cv and _meta from it, and
         // WAL apply then replays (epoch.seqTxn, frontier]. Outside adaptive it removes the save point.
@@ -5299,6 +5303,7 @@ public class CairoEngine implements Closeable, WriterSource {
             // outer finally unwinds the locks the same way as a non-deferred
             // create.
             boolean deferredHandoff = false;
+            boolean isCreatedEventSent = false;
             try {
                 final String lockedReason = lockAllOfNewTable(tableToken);
                 boolean locked = true;
@@ -5348,6 +5353,7 @@ public class CairoEngine implements Closeable, WriterSource {
                             LOG.info().$("unlocked [table=").$(tableToken).$("]").$();
                         }
                         onTableOrViewOrMatViewCreated(securityContext, struct, tableToken, tableKind);
+                        isCreatedEventSent = true;
                         if (deferRegisterName) {
                             deferredHandoff = true;
                         } else {
@@ -5366,38 +5372,12 @@ public class CairoEngine implements Closeable, WriterSource {
                     throw CairoException.nonCritical().put("table busy [reason=").put(lockedReason).put(']');
                 }
             } catch (Throwable th) {
-                if (struct.isWalEnabled()) {
-                    // tableToken.getLoggingName() === tableName, table cannot be renamed while creation hasn't finished
-                    try {
-                        tableSequencerAPI.dropTable(tableToken, true);
-                    } catch (Throwable cleanupEx) {
-                        // A failed flush of the log stops the engine; its error carries the create's own.
-                        cleanupEx.addSuppressed(th);
-                        throw cleanupEx;
-                    }
-                } else if (filesystemCreated) {
-                    final FilesFacade ff = configuration.getFilesFacade();
-                    try {
-                        path.of(configuration.getDbRoot()).concat(tableToken).$();
-                        Path volumeTarget = null;
-                        if (ff.isSoftLink(path.$())) {
-                            volumeTarget = Path.getThreadLocal2("");
-                            if (!ff.readLink(path, volumeTarget)) {
-                                volumeTarget = null;
-                            }
-                        }
-                        if (!ff.unlinkOrRemove(path, LOG)) {
-                            LOG.error().$("could not clean up partial table after failed create [table=").$(tableToken)
-                                    .$(", errno=").$(ff.errno()).I$();
-                        }
-                        if (volumeTarget != null && !ff.unlinkOrRemove(volumeTarget, LOG)) {
-                            LOG.error().$("could not clean up partial table in volume [table=").$(tableToken)
-                                    .$(", errno=").$(ff.errno()).I$();
-                        }
-                    } catch (Throwable cleanupEx) {
-                        LOG.error().$("cleanup after failed create threw [table=").$(tableToken)
-                                .$(", err=").$(cleanupEx).I$();
-                    }
+                if (isCreatedEventSent) {
+                    revokeCreatedEvent(tableToken);
+                }
+                // A failure before this has removed its files itself, or found a directory that is not this statement's.
+                if (filesystemCreated) {
+                    removeFailedCreate(path, tableToken, th);
                 }
                 throw th;
             } finally {
@@ -6548,6 +6528,42 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    /**
+     * Removes what a CREATE leaves that fails after it wrote the table's files. No client knows the table, as the
+     * statement still holds its name. {@link UnfinishedCreates} removes at the next start what this could not.
+     */
+    private void removeFailedCreate(Path path, TableToken tableToken, Throwable failure) {
+        final FilesFacade ff = configuration.getFilesFacade();
+        if (tableToken.isWal()
+                && !TableTransactionLog.isCreationUnfinished(ff, path.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR))) {
+            // The WAL listener learned of the table once its log was complete, so the table goes the way of a dropped
+            // one: the listener gets the drop, and WalPurgeJob deletes the directory when nothing needs it any more.
+            try {
+                tableNameRegistry.registerDropped(tableToken);
+            } catch (Throwable th) {
+                LOG.error().$("could not register the table of a failed create as dropped [table=").$(tableToken)
+                        .$(", err=").$(th).I$();
+            }
+            // tableToken.getLoggingName() === tableName, table cannot be renamed while creation hasn't finished
+            try {
+                tableSequencerAPI.dropTable(tableToken, true);
+            } catch (Throwable cleanupEx) {
+                // A failed flush of the log stops the engine; its error carries the create's own.
+                cleanupEx.addSuppressed(failure);
+                throw cleanupEx;
+            }
+            return;
+        }
+        try {
+            if (UnfinishedCreates.removeTableDirectory(ff, path.of(configuration.getDbRoot()).concat(tableToken)) && tableToken.isWal()) {
+                removeTableToken(tableToken);
+            }
+        } catch (Throwable cleanupEx) {
+            LOG.error().$("cleanup after failed create threw [table=").$(tableToken)
+                    .$(", err=").$(cleanupEx).I$();
+        }
+    }
+
     private TableToken rename0(Path fromPath, TableToken fromTableToken, Path toPath, CharSequence toTableName) {
 
         // !!! we do not care what is inside the path1 & path2, we will reset them anyway
@@ -6639,6 +6655,17 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    // Takes back what onTableOrViewOrMatViewCreated() recorded for a table whose CREATE fails after it, such as the
+    // owner's permissions: they go by name, and the next table of the name can have another owner.
+    private void revokeCreatedEvent(TableToken tableToken) {
+        try {
+            getDdlListener(tableToken).onTableOrViewOrMatViewDropped(tableToken);
+        } catch (Throwable th) {
+            LOG.error().$("could not take back the created event of a failed create [table=").$(tableToken)
+                    .$(", err=").$(th).I$();
+        }
+    }
+
     // Best-effort cleanup for a live view CREATE that failed between
     // createTableOrViewOrMatViewUnsecure(deferRegisterName=true) and
     // commitDeferredTableNameAndRelease. dropTableOrViewOrMatView cannot run
@@ -6648,6 +6675,7 @@ public class CairoEngine implements Closeable, WriterSource {
     // because the caller's outer throw carries the original cause.
     private void rollbackDeferredLiveViewCreate(Path path, TableToken tableToken) {
         try {
+            revokeCreatedEvent(tableToken);
             try {
                 tableSequencerAPI.dropTable(tableToken, true);
             } catch (Throwable th) {
@@ -6657,7 +6685,7 @@ public class CairoEngine implements Closeable, WriterSource {
             try {
                 final FilesFacade ff = configuration.getFilesFacade();
                 path.of(configuration.getDbRoot()).concat(tableToken).$();
-                if (ff.exists(path.$()) && !ff.unlinkOrRemove(path, LOG)) {
+                if (ff.exists(path.$()) && !UnfinishedCreates.removeTableDirectory(ff, path)) {
                     LiveViewEvent.PARTIAL_CREATE_CLEANUP_FAILED.error(LOG).$("could not clean up partial live view fs [view=").$(tableToken)
                             .$(", errno=").$(ff.errno()).I$();
                 }

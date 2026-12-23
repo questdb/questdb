@@ -1021,7 +1021,13 @@ public final class TableUtils {
                 }
                 throw CairoException.critical(ff.errno()).put("could not create soft link [src=").put(path.trimTo(rootLen).$()).put(", tableDir=").put(tableDir).put(']');
             }
-            createTableOrViewOrMatViewFiles(ff, memory, blockFileWriter, telemetry, path, rootLen, tableDir, structure, tableVersion, tableId, commitMode);
+            try {
+                createTableOrViewOrMatViewFiles(ff, memory, blockFileWriter, telemetry, path, rootLen, tableDir, structure, tableVersion, tableId, commitMode);
+            } catch (Throwable e) {
+                ff.unlink(Path.getThreadLocal2(root).concat(tableDir).$());
+                ff.rmdir(path.trimTo(rootLen).slash());
+                throw e;
+            }
         } finally {
             path.trimTo(rootLen);
         }
@@ -2119,6 +2125,43 @@ public final class TableUtils {
 
     public static int lengthOf(@Nullable CharSequence columnValue) {
         return columnValue != null ? columnValue.length() : NULL_LEN;
+    }
+
+    /**
+     * Whether the file holds nothing but zeros in its first {@code limit} bytes, or in all it has when it is shorter.
+     * An empty file does; a missing file, and one that cannot be read, does not.
+     */
+    public static boolean isZeroFilled(FilesFacade ff, LPSZ path, long limit) {
+        final long size = Math.min(ff.length(path), limit);
+        if (size <= 0) {
+            return size == 0;
+        }
+        final long fd = ff.openRONoCache(path);
+        if (fd < 0) {
+            return false;
+        }
+        final long bufSize = Math.min(size, Files.PAGE_SIZE);
+        long buf = 0;
+        try {
+            buf = Unsafe.malloc(bufSize, MemoryTag.NATIVE_DEFAULT);
+            for (long offset = 0; offset < size; offset += bufSize) {
+                final long len = Math.min(bufSize, size - offset);
+                if (ff.read(fd, buf, len, offset) != len) {
+                    return false;
+                }
+                for (long i = 0; i < len; i++) {
+                    if (Unsafe.getByte(buf + i) != 0) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        } finally {
+            if (buf != 0) {
+                Unsafe.free(buf, bufSize, MemoryTag.NATIVE_DEFAULT);
+            }
+            ff.close(fd);
+        }
     }
 
     public static long lock(FilesFacade ff, LPSZ path, boolean logError) {
