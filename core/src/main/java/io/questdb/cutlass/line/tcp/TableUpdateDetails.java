@@ -605,7 +605,9 @@ public class TableUpdateDetails implements Closeable {
         return record.$(ex);
     }
 
-    /** As on WAL tables, the rows that wait in a Delta writer belong to the table, whatever its name is now. */
+    /**
+     * As on WAL tables, the rows that wait in a Delta writer belong to the table, whatever its name is now.
+     */
     private void followRename() {
         final TableToken currentToken = engine.getUpdatedTableTokenIfSameTable(tableToken);
         if (currentToken != null) {
