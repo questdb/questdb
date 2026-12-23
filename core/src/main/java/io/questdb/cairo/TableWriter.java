@@ -5190,6 +5190,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         publishDeferredPostingSealPurges(txWriter.getTxn(), true);
     }
 
+    /**
+     * Raises the table's versions to at least the given ones, without another change.
+     */
+    public void raiseVersions(long columnVersion, long txn) {
+        while (txWriter.getColumnVersion() < columnVersion || txWriter.getTxn() < txn) {
+            // One column version for each _txn: a writer that opens after a crash takes back only one.
+            columnVersionWriter.bumpVersion();
+            txWriter.setColumnVersion(columnVersionWriter.getVersion());
+            commitTxWriter();
+        }
+    }
+
     public void readWalTxnDetails(TransactionLogCursor transactionLogCursor) {
         readWalTxnDetails(transactionLogCursor, Long.MAX_VALUE);
     }

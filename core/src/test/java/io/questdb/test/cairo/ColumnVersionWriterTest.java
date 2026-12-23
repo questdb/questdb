@@ -72,6 +72,30 @@ public class ColumnVersionWriterTest extends AbstractCairoTest {
     private static final long CV_AREA_SIZE = 3L * BLOCK_SIZE_BYTES;
 
     @Test
+    public void testBumpVersionKeepsColumnVersions() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Path path = new Path()) {
+                final LPSZ cvPath = path.of(root).concat("_cv").$();
+                try (
+                        ColumnVersionWriter writer = new ColumnVersionWriter(configuration, cvPath, true);
+                        ColumnVersionReader reader = new ColumnVersionReader().ofRO(TestFilesFacadeImpl.INSTANCE, cvPath)
+                ) {
+                    writer.upsert(0, 0, 1, 10);
+                    writer.commit();
+                    final long version = writer.getVersion();
+                    for (int i = 1; i < 4; i++) {
+                        writer.commit();
+                        writer.bumpVersion();
+                        Assert.assertTrue(reader.readSafe());
+                        Assert.assertEquals(version + i, reader.getVersion());
+                        Assert.assertEquals(10, reader.getColumnTopQuick(0, 0));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCvReaderCopiedSnapshotStillVerifies() throws Exception {
         assertMemoryLeak(() -> {
             final FilesFacade ff = TestFilesFacadeImpl.INSTANCE;
