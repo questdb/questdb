@@ -314,32 +314,41 @@ public class AndFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * AND of more than six conjuncts. It reads them in groups of up to four, through functions that borrow them, and the
-     * first groups through fields: the JVM inlines such calls, but not those of a loop, nor those of a function that
-     * nests in another of its class.
+     * Some conjuncts of a {@link MultiAndBooleanFunction}, which owns them.
+     */
+    private abstract static class ConjunctGroup {
+        abstract boolean getBool(Record rec);
+    }
+
+    /**
+     * AND of more than six conjuncts. It reads them in groups of three or four, the first groups through fields: the JVM
+     * inlines such calls, but not those of a loop, nor those of a function that nests in another of its class. The
+     * groups have classes of their own, as the JVM also stops inlining the calls of a class that filters of few
+     * conjuncts share, once those have read other functions through it.
      */
     private static class MultiAndBooleanFunction extends BooleanFunction implements MultiArgFunction {
-        private static final int GROUP_SIZE = 4;
+        private static final int MAX_GROUP_SIZE = 4;
         private final int complexity;
         private final ObjList<Function> conjuncts;
-        private final Function group0;
-        private final Function group1;
-        private final Function group2;
-        private final Function group3;
+        private final ConjunctGroup group0;
+        private final ConjunctGroup group1;
+        // null for none, as is the fourth
+        private final ConjunctGroup group2;
+        private final ConjunctGroup group3;
         private final boolean isRuntimeConstant;
         // the groups past the fourth, null for none
-        private final ObjList<Function> moreGroups;
+        private final ObjList<ConjunctGroup> moreGroups;
 
         private MultiAndBooleanFunction(ObjList<Function> conjuncts) {
             this.conjuncts = conjuncts;
-            this.group0 = groupAt(conjuncts, 0);
-            this.group1 = groupAt(conjuncts, 1);
-            this.group2 = groupAt(conjuncts, 2);
-            this.group3 = groupAt(conjuncts, 3);
-            final int groupCount = (conjuncts.size() + GROUP_SIZE - 1) / GROUP_SIZE;
+            final int groupCount = (conjuncts.size() + MAX_GROUP_SIZE - 1) / MAX_GROUP_SIZE;
+            this.group0 = groupAt(conjuncts, 0, groupCount);
+            this.group1 = groupAt(conjuncts, 1, groupCount);
+            this.group2 = groupCount > 2 ? groupAt(conjuncts, 2, groupCount) : null;
+            this.group3 = groupCount > 3 ? groupAt(conjuncts, 3, groupCount) : null;
             this.moreGroups = groupCount > 4 ? new ObjList<>(groupCount - 4) : null;
             for (int i = 4; i < groupCount; i++) {
-                moreGroups.add(groupAt(conjuncts, i));
+                moreGroups.add(groupAt(conjuncts, i, groupCount));
             }
             int complexity = 0;
             boolean isRuntimeConstant = true;
@@ -359,7 +368,9 @@ public class AndFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            return group0.getBool(rec) && group1.getBool(rec) && group2.getBool(rec) && group3.getBool(rec)
+            return group0.getBool(rec) && group1.getBool(rec)
+                    && (group2 == null || group2.getBool(rec))
+                    && (group3 == null || group3.getBool(rec))
                     && (moreGroups == null || areMoreGroupsTrue(rec));
         }
 
@@ -388,10 +399,13 @@ public class AndFunctionFactory implements FunctionFactory {
             conjunctsToPlan(this, sink);
         }
 
-        private static Function groupAt(ObjList<Function> conjuncts, int index) {
-            final int lo = GROUP_SIZE * index;
-            final int hi = Math.min(lo + GROUP_SIZE, conjuncts.size());
-            return lo < hi ? join(conjuncts, lo, hi) : BooleanConstant.TRUE;
+        private static ConjunctGroup groupAt(ObjList<Function> conjuncts, int index, int groupCount) {
+            final int lo = (int) ((long) conjuncts.size() * index / groupCount);
+            final int hi = (int) ((long) conjuncts.size() * (index + 1) / groupCount);
+            assert hi - lo == 3 || hi - lo == 4;
+            return hi - lo == 3
+                    ? new TernaryGroup(conjuncts.getQuick(lo), conjuncts.getQuick(lo + 1), conjuncts.getQuick(lo + 2))
+                    : new QuaternaryGroup(conjuncts.getQuick(lo), conjuncts.getQuick(lo + 1), conjuncts.getQuick(lo + 2), conjuncts.getQuick(lo + 3));
         }
 
         private boolean areMoreGroupsTrue(Record rec) {
@@ -479,6 +493,25 @@ public class AndFunctionFactory implements FunctionFactory {
         }
     }
 
+    private static class QuaternaryGroup extends ConjunctGroup {
+        private final Function func0;
+        private final Function func1;
+        private final Function func2;
+        private final Function func3;
+
+        private QuaternaryGroup(Function func0, Function func1, Function func2, Function func3) {
+            this.func0 = func0;
+            this.func1 = func1;
+            this.func2 = func2;
+            this.func3 = func3;
+        }
+
+        @Override
+        boolean getBool(Record rec) {
+            return func0.getBool(rec) && func1.getBool(rec) && func2.getBool(rec) && func3.getBool(rec);
+        }
+    }
+
     private static class TernaryAndBooleanFunction extends BooleanFunction implements TernaryFunction {
         final Function center;
         final int complexity;
@@ -543,6 +576,23 @@ public class AndFunctionFactory implements FunctionFactory {
         @Override
         public void toPlan(PlanSink sink) {
             conjunctsToPlan(this, sink);
+        }
+    }
+
+    private static class TernaryGroup extends ConjunctGroup {
+        private final Function center;
+        private final Function left;
+        private final Function right;
+
+        private TernaryGroup(Function left, Function center, Function right) {
+            this.left = left;
+            this.center = center;
+            this.right = right;
+        }
+
+        @Override
+        boolean getBool(Record rec) {
+            return left.getBool(rec) && center.getBool(rec) && right.getBool(rec);
         }
     }
 }

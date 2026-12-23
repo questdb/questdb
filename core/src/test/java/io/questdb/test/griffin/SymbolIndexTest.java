@@ -25,10 +25,15 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.table.ListedSymbolKeyFunction;
+import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
@@ -108,6 +113,16 @@ public class SymbolIndexTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testListedSymbolKeyFunctionReadsItsKey() {
+        final CharSequenceHashSet values = new CharSequenceHashSet();
+        values.add("A");
+        final Function key = new ListedSymbolKeyFunction(StrConstant.newInstance("key"), values);
+        TestUtils.assertEquals("key", key.getStrA(null));
+        TestUtils.assertEquals("key", key.getStrB(null));
+        Assert.assertEquals(3, key.getStrLen(null));
+    }
+
+    @Test
     public void testLongExclusionChainAfterInList() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE indexed AS (SELECT ('s' || x)::SYMBOL sym, x FROM long_sequence(200)), INDEX(sym)");
@@ -130,7 +145,7 @@ public class SymbolIndexTest extends AbstractCairoTest {
                 all.add(i % 2 == 0 ? "sym != 's" + i + "'" : "sym NOT IN ('s" + i + "')");
             }
             for (String table : new String[]{"indexed", "plain"}) {
-                // the extractor reads the IN list first, so each exclusion conjunct removes one of its values
+                // the extractor reads the IN list last and removes the value of each exclusion conjunct from it
                 final String query = "SELECT count(), sum(x) FROM " + table + " WHERE " + in + " AND ";
                 assertQuery(query + conjunction(notEquals, 0, notEquals.size()))
                         .noRandomAccess()
@@ -604,7 +619,7 @@ public class SymbolIndexTest extends AbstractCairoTest {
                                 BindVarTuple.ok("not in the list", "id\n", s -> s.setStr(0, "'"))
                         ));
             }
-            // a list narrows to a constant key, and a sub-query stays the key beside an equality
+            // the filter keeps the sub-query, whose keys the equality narrows to one
             assertQuery("SELECT id FROM lp_index WHERE s='A' AND (id>1 AND " + list + ')')
                     .noLeakCheck()
                     .withPlanContaining("symbolFilter: s='A'\n          filter: 1<id\n")
@@ -612,8 +627,97 @@ public class SymbolIndexTest extends AbstractCairoTest {
             for (String predicate : new String[]{"s='A' AND s IN (SELECT s FROM lp_index WHERE id<3)", "s IN (SELECT s FROM lp_index WHERE id<3) AND s='A'"}) {
                 assertQuery("SELECT id FROM lp_index WHERE " + predicate)
                         .noLeakCheck()
-                        .withPlanContaining("FilterOnSubQuery\n")
+                        .withPlanContaining("symbolFilter: s='A'\n")
+                        .withPlanNotContaining("FilterOnSubQuery")
                         .returns("id\n1\n4\n5\n");
+                assertQuery("SELECT id FROM lp_index WHERE " + predicate + " LATEST ON ts PARTITION BY s")
+                        .noLeakCheck()
+                        .withPlanContaining("Index backward scan on: s\n", "symbolFilter: s='A'\n")
+                        .returns("id\n5\n");
+            }
+            assertQuery("SELECT id FROM lp_index WHERE s='A' AND t IN (SELECT t FROM lp_index WHERE id<3)")
+                    .noLeakCheck()
+                    .withPlanContaining("symbolFilter: s='A'\n")
+                    .returns("id\n1\n4\n");
+            // without an equality, the sub-query is the key
+            assertQuery("SELECT id FROM lp_index WHERE s IN (SELECT s FROM lp_index WHERE id<3) AND id>1")
+                    .noLeakCheck()
+                    .withPlanContaining("FilterOnSubQuery")
+                    .returns("id\n2\n4\n5\n");
+            assertQuery("SELECT id FROM lp_index WHERE s IN (SELECT s FROM lp_index WHERE id<3) LATEST ON ts PARTITION BY s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("id\n2\n5\n");
+            assertQuery("SELECT id FROM lp_index WHERE s='A' AND s='A'::CHAR AND id>1")
+                    .noLeakCheck()
+                    .withPlanContaining("symbolFilter: s='A'\n          filter: 1<id\n")
+                    .returns("id\n4\n5\n");
+            assertQuery("SELECT id FROM lp_index WHERE s='A' AND s='B'")
+                    .noLeakCheck()
+                    .withPlanContaining("Empty table")
+                    .returns("id\n");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "A");
+            assertQuery("SELECT id FROM lp_index WHERE s='A' AND s=$1")
+                    .noLeakCheck()
+                    .assertBinds(new ObjList<>(
+                            BindVarTuple.ok("same key", "id\n1\n4\n5\n", s -> s.setStr(0, "A")),
+                            BindVarTuple.ok("another key", "id\n", s -> s.setStr(0, "B"))
+                    ));
+            assertQuery("SELECT id FROM lp_index WHERE s='A' AND s IN (SELECT s FROM lp_index WHERE id=2)")
+                    .noLeakCheck()
+                    .returns("id\n");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "A");
+            final String boundSql = "SELECT id FROM lp_index WHERE s IN (SELECT s FROM lp_index WHERE id<3) AND s=$1";
+            assertQuery(boundSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("symbolFilter: s=$0::string\n");
+            assertQuery(boundSql)
+                    .noLeakCheck()
+                    .assertBinds(new ObjList<>(
+                            BindVarTuple.ok("in the sub-query", "id\n1\n4\n5\n", s -> s.setStr(0, "A")),
+                            BindVarTuple.ok("not in the sub-query", "id\n", s -> s.setStr(0, "'")),
+                            BindVarTuple.ok("NULL", "id\n", s -> s.setStr(0, null))
+                    ));
+        });
+    }
+
+    @Test
+    public void testBoundKeyOutsideListReadsNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            for (boolean isCovering : new boolean[]{false, true}) {
+                createRows(isCovering);
+                execute("INSERT INTO lp_index VALUES (98,8,'42','Z','eight','2020-01-02T00:00:05')");
+                final String list = "s=$1 AND s IN ('A','B')";
+                assertRowsReadOfKey(list, "A", "id\n1\n4\n5\n", "id\n5\n");
+                assertRowsReadOfKey(list, "B", "id\n2\n", "id\n2\n");
+                assertRowsReadOfKey(list, "'", "id\n", "id\n");
+                assertRowsReadOfKey(list, "", "id\n", "id\n");
+                assertRowsReadOfKey(list, "missing", "id\n", "id\n");
+                assertRowsReadOfKey(list, null, "id\n", "id\n");
+                final String nullList = "s IN (NULL,'B') AND s=$1";
+                assertRowsReadOfKey(nullList, null, "id\n3\n", "id\n3\n");
+                assertRowsReadOfKey(nullList, "", "id\n", "id\n");
+                assertRowsReadOfKey(nullList, "A", "id\n", "id\n");
+                final String charList = "s=$1 AND s IN ('A'::CHAR,'''')";
+                assertRowsReadOfKey(charList, "A", "id\n1\n4\n5\n", "id\n5\n");
+                assertRowsReadOfKey(charList, "'", "id\n6\n", "id\n6\n");
+                assertRowsReadOfKey(charList, "B", "id\n", "id\n");
+                final String twoLists = "s IN ('A','B') AND s=$1 AND s IN ('B','''')";
+                assertRowsReadOfKey(twoLists, "B", "id\n2\n", "id\n2\n");
+                assertRowsReadOfKey(twoLists, "A", "id\n", "id\n");
+                assertRowsReadOfKey(twoLists, "'", "id\n", "id\n");
+                assertRowsReadOfKey(twoLists, null, "id\n", "id\n");
+                // neither an exclusion nor a list of another column holds the values of the key
+                assertRowsReadOfKey("s=$1 AND s NOT IN ('B','42')", "A", "id\n1\n4\n5\n", "id\n5\n");
+                assertRowsReadOfKey("s=$1 AND t IN ('X','Y')", "A", "id\n1\n4\n", "id\n4\n");
+                assertRowsReadOfKey("s=$1 AND s IN ('A','B') AND t IN ('X','Y')", "'", "id\n", "id\n");
+                final String numbers = "s=$1 AND s IN ('42','B')";
+                assertRowsReadOfKey(numbers, 42L, "id\n8\n", "id\n8\n");
+                assertRowsReadOfKey(numbers, 43L, "id\n", "id\n");
+                assertRowsReadOfKey("s=$1 AND s IN ('43','B')", 42L, "id\n", "id\n");
+                execute("DROP TABLE lp_index");
             }
         });
     }
@@ -953,6 +1057,28 @@ public class SymbolIndexTest extends AbstractCairoTest {
                 .skipRandomAccessProbe()
                 .sizeMayVary()
                 .returns(expected);
+    }
+
+    /**
+     * Asserts the rows that the predicate keeps when {@code $1} is the key, those of its LATEST ON, and that a query
+     * without rows reads none, as its first conjunct counts them.
+     */
+    private void assertRowsReadOfKey(String predicate, Object key, String expected, String expectedLatest) throws Exception {
+        final String sql = "SELECT id FROM lp_index WHERE test_latched_counter() AND " + predicate;
+        for (String query : new String[]{sql, sql + " LATEST ON ts PARTITION BY s"}) {
+            bindVariableService.clear();
+            if (key instanceof Long value) {
+                bindVariableService.setLong(0, value);
+            } else {
+                bindVariableService.setStr(0, (CharSequence) key);
+            }
+            TestLatchedCounterFunctionFactory.reset(null);
+            try (RecordCursorFactory factory = select(query)) {
+                assertRowsOnly(factory, query.equals(sql) ? expected : expectedLatest);
+            }
+            final int count = TestLatchedCounterFunctionFactory.getCount();
+            Assert.assertTrue(query + ", key=" + key + ", rows read=" + count, expected.equals("id\n") == (count == 0));
+        }
     }
 
     private void createRows(boolean isCovering) throws SqlException {

@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.griffin.engine.functions.cast.CastLongToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.table.ListedSymbolKeyFunction;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
@@ -101,6 +102,35 @@ public final class SymbolKeyExtractor implements Mutable {
             Misc.free(function, th);
             throw th;
         }
+    }
+
+    /**
+     * Restricts the key of a scan of one key to the values of each list of constants that the residual tests the key
+     * column against, see {@link ListedSymbolKeyFunction}. The returned function owns the key.
+     */
+    public static Function restrictKey(Function key, BoundExpression residual, int columnId) {
+        if (!(residual instanceof FunctionExpression call)) {
+            return key;
+        }
+        if (call.isAnd()) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                key = restrictKey(key, call.argumentAt(i), columnId);
+            }
+            return key;
+        }
+        if (!isIn(call) || !LogicalPlans.isKeyColumn(call.argumentAt(0), columnId)) {
+            return key;
+        }
+        final CharSequenceHashSet values = new CharSequenceHashSet();
+        for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
+            final BoundExpression value = call.argumentAt(i);
+            if (!isKeyConstant(value)) {
+                return key;
+            }
+            final int code = charCodeOf(value);
+            values.add(code < 0 ? textOf(value) : Character.toString(code));
+        }
+        return new ListedSymbolKeyFunction(key, values);
     }
 
     /**
@@ -185,6 +215,18 @@ public final class SymbolKeyExtractor implements Mutable {
 
     public boolean isFalse() {
         return isFalse;
+    }
+
+    /**
+     * The code of a one-character constant, CHAR, STRING or VARCHAR, so that every spelling compares equal; -1 otherwise.
+     */
+    private static int charCodeOf(BoundExpression value) {
+        final ConstantExpression constant = (ConstantExpression) value;
+        if (ColumnType.tagOf(constant.getDataType()) == ColumnType.CHAR) {
+            return constant.getLongValue() == 0 ? -1 : (int) constant.getLongValue();
+        }
+        final CharSequence text = constant.getSymbolKeyText();
+        return text != null && text.length() == 1 ? text.charAt(0) : -1;
     }
 
     private static boolean isBind(BoundExpression value) {
@@ -280,7 +322,8 @@ public final class SymbolKeyExtractor implements Mutable {
             return;
         }
         if (isKeySubquery(call)) {
-            if (LogicalPlans.isKeyColumn(call.argumentAt(0), columnId)) {
+            // one key reads no more rows than the keys of the sub-query, which stays in the filter
+            if (included.size() != 1 && LogicalPlans.isKeyColumn(call.argumentAt(0), columnId)) {
                 startKey();
                 subquery = (CursorExpression) call.argumentAt(1);
                 mark(call);
@@ -320,29 +363,17 @@ public final class SymbolKeyExtractor implements Mutable {
             markIncluded(call);
             return;
         }
-        if (!included.isKnown || isBind(value) && included.size() > 0) {
+        // only equalities come before an equality, so the key is a single value
+        if (!included.isKnown || isBind(value)) {
             return;
         }
         if (included.contains(value)) {
-            if (included.size() > 1) {
-                included.clear();
-                included.add(value);
-                markIncluded(call);
-            }
-        } else if (included.size() > 0) {
+            markIncluded(call);
+        } else {
             included.clear();
             mark(call);
             isFalse = true;
-            return;
         }
-        if (!isNullKey(value) && excluded.contains(value)) {
-            excluded.clear();
-            mark(call);
-            isFalse = true;
-            return;
-        }
-        included.add(value);
-        markIncluded(call);
     }
 
     private void analyzeIn(FunctionExpression call) {
@@ -453,20 +484,6 @@ public final class SymbolKeyExtractor implements Mutable {
         }
     }
 
-    /**
-     * The code of a one-character constant, CHAR, STRING or VARCHAR, so that every spelling compares equal; -1 otherwise.
-     */
-    private int charCodeOf(BoundExpression value) {
-        if (!(value instanceof ConstantExpression constant)) {
-            return -1;
-        }
-        if (ColumnType.tagOf(constant.getDataType()) == ColumnType.CHAR) {
-            return constant.getLongValue() == 0 ? -1 : (int) constant.getLongValue();
-        }
-        final CharSequence text = constant.getSymbolKeyText();
-        return text != null && text.length() == 1 ? text.charAt(0) : -1;
-    }
-
     private void collectPending(FunctionExpression call) {
         pending.clear();
         for (int i = 1, n = call.getArgumentCount(); i < n; i++) {
@@ -512,10 +529,6 @@ public final class SymbolKeyExtractor implements Mutable {
             }
         }
         return false;
-    }
-
-    private boolean isNullKey(BoundExpression value) {
-        return !isBind(value) && charCodeOf(value) < 0 && textOf(value) == null;
     }
 
     private boolean isSameKey(BoundExpression left, BoundExpression right) {

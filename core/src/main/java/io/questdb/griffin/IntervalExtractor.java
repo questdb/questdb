@@ -64,6 +64,9 @@ import org.jetbrains.annotations.Nullable;
  * Timestamp bounds for a single generated scan occurrence.
  */
 public final class IntervalExtractor implements Mutable {
+    // Each timestamp of a union decodes a page of every column of a Parquet partition, however many of them share the
+    // page, so a longer union costs more than a filter over the rows the other conjuncts leave.
+    private static final int MAX_PARQUET_UNION_SIZE = 50;
     private static final int MAX_SPECULATIVE_SCALAR_BOUND_DEPTH = 4;
     private final CairoConfiguration configuration;
     private final ObjList<BoundExpression> conjuncts = new ObjList<>();
@@ -74,6 +77,7 @@ public final class IntervalExtractor implements Mutable {
     private final LongList points = new LongList();
     private IntervalAnalysis analysis;
     private IntervalBoundSource bounds;
+    private boolean hasParquetPartitions;
     private boolean isBoundSpeculationAllowed;
     private boolean isIntrinsicFalse;
     private IntervalExtractor offsetIntervals;
@@ -98,6 +102,7 @@ public final class IntervalExtractor implements Mutable {
 
     @Override
     public void clear() {
+        hasParquetPartitions = false;
         isIntrinsicFalse = false;
         bounds = null;
         isBoundSpeculationAllowed = false;
@@ -114,15 +119,17 @@ public final class IntervalExtractor implements Mutable {
     /**
      * Returns only the conjuncts the intervals do not implement.
      *
-     * @param depth the generation depth of the scan's query level, which caps sub-query bound speculation
+     * @param hasParquetPartitions whether the table has Parquet partitions, see {@link #extractUnion}
+     * @param depth                the generation depth of the scan's query level, which caps sub-query bound speculation
      */
-    public BoundExpression extract(BoundExpression predicate, int timestampColumnId, OutputSchema input, IntervalBoundSource bounds,
-                                   BoundExpressionRewriter rewriter, int depth, SqlExecutionContext executionContext) throws SqlException {
+    public BoundExpression extract(BoundExpression predicate, int timestampColumnId, OutputSchema input, boolean hasParquetPartitions,
+                                   IntervalBoundSource bounds, BoundExpressionRewriter rewriter, int depth,
+                                   SqlExecutionContext executionContext) throws SqlException {
         final int timestampType = input.getColumnType(input.getColumnIndexById(timestampColumnId));
-        final BoundExpression residual = extract(predicate, timestampColumnId, timestampType, depth < MAX_SPECULATIVE_SCALAR_BOUND_DEPTH,
-                bounds, input, rewriter, executionContext);
+        final BoundExpression residual = extract(predicate, timestampColumnId, timestampType, hasParquetPartitions,
+                depth < MAX_SPECULATIVE_SCALAR_BOUND_DEPTH, bounds, input, rewriter, executionContext);
         if (ParanoiaState.PLAN_PARANOIA_MODE) {
-            verifyAnalysis(predicate, timestampColumnId, timestampType, depth, rewriter, residual);
+            verifyAnalysis(predicate, timestampColumnId, timestampType, hasParquetPartitions, depth, rewriter, residual);
         }
         return residual;
     }
@@ -342,6 +349,25 @@ public final class IntervalExtractor implements Mutable {
         };
     }
 
+    /**
+     * The number of timestamps and intervals the union tests.
+     */
+    private static int unionSize(BoundExpression union) {
+        if (union instanceof FunctionExpression call) {
+            if (call.isMembershipTest()) {
+                return call.getArgumentCount() - 1;
+            }
+            if (call.isOr()) {
+                int size = 0;
+                for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                    size += unionSize(call.argumentAt(i));
+                }
+                return size;
+            }
+        }
+        return 1;
+    }
+
     // A literal bound must parse as a date; any other bound must have a type that reads as a timestamp, however the
     // query spells it: a literal, a folded constant, a cast or a bind variable.
     private static void validateRangeBound(BoundExpression bound) throws SqlException {
@@ -365,10 +391,11 @@ public final class IntervalExtractor implements Mutable {
                 : runtimeBound(bound, input, executionContext);
     }
 
-    private BoundExpression extract(BoundExpression predicate, int timestampColumnId, int timestampType, boolean isBoundSpeculationAllowed,
-                                    IntervalBoundSource bounds, OutputSchema input, BoundExpressionRewriter rewriter,
-                                    SqlExecutionContext executionContext) throws SqlException {
+    private BoundExpression extract(BoundExpression predicate, int timestampColumnId, int timestampType, boolean hasParquetPartitions,
+                                    boolean isBoundSpeculationAllowed, IntervalBoundSource bounds, OutputSchema input,
+                                    BoundExpressionRewriter rewriter, SqlExecutionContext executionContext) throws SqlException {
         of(timestampType);
+        this.hasParquetPartitions = hasParquetPartitions;
         this.isBoundSpeculationAllowed = isBoundSpeculationAllowed;
         this.bounds = bounds;
         if (!(predicate instanceof FunctionExpression call) || !call.isAnd()) {
@@ -395,13 +422,16 @@ public final class IntervalExtractor implements Mutable {
 
     /**
      * Makes the last of the {@link #conjuncts} that is a union of timestamps the first intervals of the model, drops it
-     * from the list and returns its index, or -1 when the model takes none.
+     * from the list and returns its index, or -1 when the model takes none. It passes over a long union when the table has
+     * Parquet partitions, see {@link #MAX_PARQUET_UNION_SIZE}: the model takes such a union only when no conjunct after
+     * it bounds the timestamp.
      */
     private int extractUnion(int timestampColumnId, OutputSchema input, BoundExpressionRewriter rewriter,
                              SqlExecutionContext executionContext) throws SqlException {
         for (int i = conjuncts.size() - 1; i > -1; i--) {
             final BoundExpression conjunct = conjuncts.getQuick(i);
-            if (isUnionShaped(conjunct) && intersect(conjunct, timestampColumnId, input, rewriter, executionContext) == null) {
+            if (isUnionShaped(conjunct) && !(hasParquetPartitions && unionSize(conjunct) > MAX_PARQUET_UNION_SIZE)
+                    && intersect(conjunct, timestampColumnId, input, rewriter, executionContext) == null) {
                 conjuncts.setQuick(i, null);
                 return i;
             }
@@ -1058,7 +1088,7 @@ public final class IntervalExtractor implements Mutable {
         final BoundExpression residual;
         try {
             residual = source.extract(rewriter.unwrapProjectedOffsets(predicate), timestampColumnId, timestampType,
-                    isBoundSpeculationAllowed, bounds, input, rewriter, executionContext);
+                    hasParquetPartitions, isBoundSpeculationAllowed, bounds, input, rewriter, executionContext);
         } catch (Throwable th) {
             Misc.clearBestEffort(th, source);
             throw th;
@@ -1328,13 +1358,13 @@ public final class IntervalExtractor implements Mutable {
         }
     }
 
-    private void verifyAnalysis(BoundExpression predicate, int timestampColumnId, int timestampType, int depth,
+    private void verifyAnalysis(BoundExpression predicate, int timestampColumnId, int timestampType, boolean hasParquetPartitions, int depth,
                                 BoundExpressionRewriter rewriter, BoundExpression residual) {
         if (analysis == null) {
             analysis = new IntervalAnalysis(configuration);
         }
         try {
-            analysis.analyse(predicate, timestampColumnId, timestampType, depth, rewriter);
+            analysis.analyse(predicate, timestampColumnId, timestampType, hasParquetPartitions, depth, rewriter);
         } catch (SqlException | CairoException e) {
             throw new AssertionError("interval analysis fails where extraction succeeds", e);
         }
@@ -1348,9 +1378,9 @@ public final class IntervalExtractor implements Mutable {
     /**
      * The residual of the predicate; throws as {@link #extract} would.
      */
-    BoundExpression analyse(BoundExpression predicate, int timestampColumnId, int timestampType, int depth, IntervalBoundSource bounds,
-                            BoundExpressionRewriter rewriter) throws SqlException {
-        return extract(predicate, timestampColumnId, timestampType, depth < MAX_SPECULATIVE_SCALAR_BOUND_DEPTH, bounds, null, rewriter, null);
+    BoundExpression analyse(BoundExpression predicate, int timestampColumnId, int timestampType, boolean hasParquetPartitions, int depth,
+                            IntervalBoundSource bounds, BoundExpressionRewriter rewriter) throws SqlException {
+        return extract(predicate, timestampColumnId, timestampType, hasParquetPartitions, depth < MAX_SPECULATIVE_SCALAR_BOUND_DEPTH, bounds, null, rewriter, null);
     }
 
     RuntimeIntervalModelBuilder getIntervals() {

@@ -689,17 +689,26 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createKeyedTables();
             final String[] queries = {
-                    "SELECT a.k FROM a ASOF JOIN b ON a.k = b.k AND #", "unsupported ASOF join expression [expr='a.x != 1001 and a.x != 1002",
-                    "SELECT a.k FROM a LT JOIN b ON a.k = b.k AND #", "unsupported LT join expression [expr='a.x != 1001 and a.x != 1002",
-                    "SELECT a.k FROM a SPLICE JOIN b ON a.k = b.k AND #", "unsupported SPLICE join expression [expr='a.x != 1001 and a.x != 1002",
+                    "SELECT a.k FROM a ASOF JOIN b ON a.k = b.k AND #", "unsupported ASOF join expression [expr='#']",
+                    "SELECT a.k FROM a LT JOIN b ON a.k = b.k AND #", "unsupported LT join expression [expr='#']",
+                    "SELECT a.k FROM a SPLICE JOIN b ON a.k = b.k AND #", "unsupported SPLICE join expression [expr='#']",
             };
             TestUtils.runOnStack(CONJUNCTION_STACK_SIZE, () -> {
                 for (int i = 0; i < queries.length; i += 2) {
-                    for (int count : new int[]{MAX_PREDICATE_CHAIN, MAX_PREDICATE_CHAIN + 1, LONG_CONJUNCTION}) {
-                        final String sql = queries[i].replace("#", exclusions("a.x", 1_001, count));
+                    for (int count : new int[]{1, 2, 10, MAX_PREDICATE_CHAIN, MAX_PREDICATE_CHAIN + 1, LONG_CONJUNCTION}) {
+                        final String chain = exclusions("a.x", 1_001, count);
+                        final String sql = queries[i].replace("#", chain);
                         // the error points at the operator of the last conjunct
-                        assertExceptionNoLeakCheck(sql, sql.lastIndexOf("!="), queries[i + 1]);
+                        assertExceptionNoLeakCheck(sql, sql.lastIndexOf("!="), queries[i + 1].replace("#", chain.replace("AND", "and")));
+                        // only an OR needs its parentheses
+                        final String groups = "(a.x = 1 OR a.x = 2) AND starts_with(a.s, 'x') AND " + chain + " AND (a.x = 3 OR a.x = 4)";
+                        final String groupsSql = queries[i].replace("#", groups);
+                        assertExceptionNoLeakCheck(groupsSql, groupsSql.lastIndexOf("OR"),
+                                queries[i + 1].replace("#", groups.replace("AND", "and").replace("OR", "or")));
                     }
+                    final String or = "a.x = 1 OR a.x = 2";
+                    final String orSql = queries[i].replace("#", '(' + or + ')');
+                    assertExceptionNoLeakCheck(orSql, orSql.lastIndexOf("OR"), queries[i + 1].replace("#", or.replace("OR", "or")));
                 }
                 final String[] sources = {
                         "a", "a JOIN b ON a.k = b.k", "a LEFT JOIN b ON a.k = b.k", "a RIGHT JOIN b ON a.k = b.k", "a FULL JOIN b ON a.k = b.k",
@@ -712,9 +721,6 @@ public class ExpressionMaxDepthTest extends AbstractCairoTest {
                     }
                 }
             });
-            final String shape = "SELECT a.k FROM a ASOF JOIN b ON a.k = b.k AND ";
-            final String ten = exclusions("a.x", 1, 10);
-            assertExceptionNoLeakCheck(shape + ten, (shape + ten).lastIndexOf("!="), "unsupported ASOF join expression [expr='" + ten.replace("AND", "and") + "']");
         });
     }
 

@@ -107,8 +107,10 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
     public void testAndOfManyConjuncts() {
         final AndFunctionFactory factory = new AndFunctionFactory();
         final String kinds = "FTftr";
-        for (int arity = 3; arity <= 6; arity++) {
-            for (int code = 0, n = (int) Math.pow(kinds.length(), arity); code < n; code++) {
+        for (int arity = 3; arity <= 9; arity++) {
+            // every shape of up to 6 conjuncts and as many of each longer list, with each kind at each position
+            final int step = arity < 7 ? 1 : (int) Math.pow(kinds.length(), arity - 6) + 1;
+            for (int code = 0, n = (int) Math.pow(kinds.length(), arity); code < n; code += step) {
                 // F and T are constants, f and t values read from a row, and r a runtime constant that is true
                 final StringBuilder sb = new StringBuilder();
                 for (int i = 0, rest = code; i < arity; i++, rest /= kinds.length()) {

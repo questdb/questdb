@@ -99,7 +99,7 @@ public class ConjunctionBenchmark {
             "s = 7",
             "(x > 5 AND i > 5) OR (d > 0.5 AND s > 50 AND x < 5_000_000)"
     };
-    @Param({"2", "4", "5", "6", "8", "16"})
+    @Param({"2", "4", "5", "6", "7", "8", "16"})
     public int conditions;
     @Param({"false", "true"})
     public boolean others;

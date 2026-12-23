@@ -838,10 +838,8 @@ final class JoinBinder implements Mutable {
                 }
                 tmpConjuncts.clear();
                 collectNonOuterKeys(onFilter, join, slave);
-                final ExpressionNode unsupported = combineConjuncts();
-                if (unsupported != null) {
-                    throw SqlException.$(unsupported.position, "unsupported ").put(joinType == JoinKind.ASOF ? "ASOF" : "LT")
-                            .put(" join expression [expr='").put(unsupported).put("']");
+                if (tmpConjuncts.size() > 0) {
+                    throw unsupportedConjunctsError(joinType == JoinKind.ASOF ? "ASOF" : "LT");
                 }
                 final BoundExpression outerKeys = bindJoinConjunct(onFilter, onFilter, hasKeyConjuncts, join, source, input, input, executionContext);
                 filteredTemporalSteps.add(input);
@@ -1131,15 +1129,16 @@ final class JoinBinder implements Mutable {
         tmpConjuncts.add(expression);
     }
 
+    private int andPrecedence() {
+        return OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence()).getOperatorDefinition("and").precedence;
+    }
+
     /**
      * Returns the conjunction of {@link #tmpConjuncts}, null when there are none, and clears them. It has the
      * precedence of AND, so that an error message writes it as the statement does.
      */
     private @Nullable ExpressionNode combineConjuncts() {
-        final ExpressionNode conjunction = ctx.combinePredicates(
-                tmpConjuncts,
-                OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence()).getOperatorDefinition("and").precedence
-        );
+        final ExpressionNode conjunction = ctx.combinePredicates(tmpConjuncts, andPrecedence());
         tmpConjuncts.clear();
         return conjunction;
     }
@@ -1776,11 +1775,12 @@ final class JoinBinder implements Mutable {
     private SqlException spliceResidualError(ExpressionNode residual, JoinPlan join) throws SqlException {
         tmpConjuncts.clear();
         collectConjuncts(residual);
-        residual = combineConjuncts();
         for (int i = 0, n = join.getInputs().size(); i < n; i++) {
-            validateSpliceOnSourceColumns(residual, join.getInputs().getQuick(i));
+            for (int k = 0, m = tmpConjuncts.size(); k < m; k++) {
+                validateSpliceOnSourceColumns(tmpConjuncts.getQuick(k), join.getInputs().getQuick(i));
+            }
         }
-        return SqlException.$(residual.position, "unsupported SPLICE join expression [expr='").put(residual).put("']");
+        return unsupportedConjunctsError("SPLICE");
     }
 
     private int resolveJoinHints(QueryModel master, QueryModel slave) {
@@ -1883,6 +1883,31 @@ final class JoinBinder implements Mutable {
         }
         filteredTemporalSteps.setPos(filteredTemporalBase);
         filteredTemporalInputs.setPos(filteredTemporalBase);
+    }
+
+    /**
+     * The error of {@link #tmpConjuncts}, the conjuncts that the ON clause of a join of the type does not support, at
+     * the last of them. It writes them as the statement does, where their conjunction may nest, see
+     * {@link BindContext#combinePredicates(ObjList, int)}.
+     */
+    private SqlException unsupportedConjunctsError(String joinType) {
+        final int precedence = andPrecedence();
+        final int n = tmpConjuncts.size();
+        final SqlException error = SqlException.$(tmpConjuncts.getLast().position, "unsupported ").put(joinType).put(" join expression [expr='");
+        for (int i = 0; i < n; i++) {
+            final ExpressionNode conjunct = tmpConjuncts.getQuick(i);
+            final boolean isGrouped = n > 1 && conjunct.type == ExpressionNode.OPERATION
+                    && (i == 0 ? conjunct.precedence > precedence : conjunct.precedence >= precedence);
+            if (i > 0) {
+                error.put(" and ");
+            }
+            if (isGrouped) {
+                error.put('(').put(conjunct).put(')');
+            } else {
+                error.put(conjunct);
+            }
+        }
+        return error.put("']");
     }
 
     /**
