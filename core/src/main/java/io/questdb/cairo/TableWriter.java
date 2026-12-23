@@ -5730,7 +5730,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             LOG.critical().$("Delta transaction is committed, but could not grow a symbol capacity [table=").$(tableToken)
                     .$(", error=").$(th)
                     .I$();
-            engine.poisonOnDataSyncFailure(th);
+            if (engine.isDataSyncFailureFatal(th)) {
+                engine.poisonOnDataSyncFailure(th);
+            }
         }
     }
 
