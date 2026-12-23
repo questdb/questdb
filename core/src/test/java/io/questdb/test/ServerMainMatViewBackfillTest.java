@@ -164,13 +164,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         // publish) may lose or corrupt any. This stresses the validator-floor read vs
         // refresh-floor publish race and the dual-WAL-writer + apply-ordering interaction
         // that the deterministic C1/C1' tests only cover sequentially.
-        // A quarter of the backfills run while queries hold every pooled reader of the view:
-        // the validator then reads the view's read-only partitions from its _txn file, which the
-        // worker pool's WAL apply commits backfills and refreshes to meanwhile. A refresh that
-        // finds no free reader either is retried.
         final Rnd rnd = TestUtils.generateRandom(LOG);
-        // A separate Rnd draws those backfills, which keeps the steps that each seed of rnd draws.
-        final Rnd fullPoolRnd = TestUtils.generateRandom(LOG);
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain serverMain = startWithEnvVariables(
                     PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true"
@@ -210,7 +204,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                         advanceTs += bucketMicros * (1 + rnd.nextInt(4));
                     }
                     final long ts = frozenTop - (long) i * bucketMicros; // distinct, descending, all frozen
-                    try (ExhaustedReaderPool ignored = fullPoolRnd.nextInt(4) == 0 ? new ExhaustedReaderPool(engine, viewToken) : null) {
+                    try {
                         serverMain.execute("insert into price_1h values('a', " + (i + 1) + ", " + ts + "::timestamp)");
                     } catch (Exception rejectedEx) {
                         // Count only an expected engine/SQL rejection; let Errors (AssertionError,
@@ -239,6 +233,67 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                     }
                 }
                 Assert.assertTrue("not all frozen backfills survived concurrent refresh", survived);
+            }
+        });
+    }
+
+    @Test
+    public void testConcurrentBackfillAndRefreshWithFullViewReaderPoolFuzz() throws Exception {
+        // As testConcurrentBackfillAndRefreshFuzz(), but queries hold every pooled reader of the view during half of the
+        // backfills: the validator then reads the view's read-only partitions from its _txn file, which the worker
+        // pool's WAL apply commits backfills and refreshes to meanwhile. Backfills follow each base row until the view
+        // has refreshed it, so a refresh is due, running or backing off throughout the loop.
+        // A refresh that finds no free reader either backs off, for a second by default, which would leave the
+        // backfills no refresh to race. This server retries it after a millisecond, and without a limit, as the default
+        // ten retries would run out while the pool is full.
+        // Oracle: the view accepts every backfill, and holds it and the bucket of every base row exactly once.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables(
+                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true",
+                    PropertyKey.CAIRO_MAT_VIEW_REFRESH_BUSY_RETRY_LIMIT.getEnvVarName(), String.valueOf(Integer.MAX_VALUE),
+                    PropertyKey.CAIRO_MAT_VIEW_REFRESH_BUSY_RETRY_TIMEOUT.getEnvVarName(), "1"
+            )) {
+                final CairoEngine engine = serverMain.getEngine();
+                createBackfillableView(serverMain, engine);
+                final TableToken viewToken = engine.verifyTableName("v");
+                final MatViewState viewState = engine.getMatViewStateStore().getViewState(viewToken);
+                // the backfills go down from the last bucket below the boundary, 11:00, which only rises from here on
+                final long backfillTop = parseFloorPartialTimestamp("2024-09-10T10:00");
+                final StringSink backfilledRows = new StringSink();
+                int backfillCount = 0;
+                // base row n has price n and a bucket of its own; createBackfillableView() inserted the first two
+                final StringSink refreshedRows = new StringSink();
+                refreshedRows.put("""
+                        a\t1.0\t2024-09-10T09:00:00.000000Z
+                        a\t2.0\t2024-09-10T12:00:00.000000Z
+                        """);
+                long baseTs = parseFloorPartialTimestamp("2024-09-10T12:00");
+                for (int baseRow = 3; baseRow <= 42; baseRow++) {
+                    baseTs += HOUR_MICROS;
+                    serverMain.execute("INSERT INTO base_price VALUES ('a', " + baseRow + ", " + baseTs + "::TIMESTAMP)");
+                    refreshedRows.put("a\t").put(baseRow).put(".0\t").put(Micros.toUSecString(baseTs)).put('\n');
+                    final long baseTxn = seqTxn(engine, "base_price");
+                    final long deadline = System.currentTimeMillis() + 60_000;
+                    do {
+                        Assert.assertTrue("the view did not refresh in time [baseTxn=" + baseTxn + ']', System.currentTimeMillis() < deadline);
+                        final long ts = backfillTop - backfillCount * HOUR_MICROS;
+                        try (ExhaustedReaderPool ignored = rnd.nextBoolean() ? new ExhaustedReaderPool(engine, viewToken) : null) {
+                            serverMain.execute("INSERT INTO v VALUES ('b', " + backfillCount + ", " + ts + "::TIMESTAMP)");
+                        }
+                        backfilledRows.put("b\t").put(backfillCount).put(".0\t").put(Micros.toUSecString(ts)).put('\n');
+                        backfillCount++;
+                    } while (viewState.getLastRefreshBaseTxn() < baseTxn);
+                }
+
+                awaitRefreshed(engine, "v", seqTxn(engine, "base_price"), true);
+                // no memory usage check: it reads process-wide counters per memory tag, which the started server's
+                // threads change on their own
+                new QueryAssertion(engine, serverMain.getSqlExecutionContext(), null, "SELECT sym, price, ts FROM v ORDER BY sym, price")
+                        .noLeakCheck()
+                        .noMemoryUsageCheck()
+                        .expectSize()
+                        .returns("sym\tprice\tts\n" + refreshedRows + backfilledRows);
             }
         });
     }
