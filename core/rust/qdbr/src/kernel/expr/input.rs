@@ -38,7 +38,7 @@
 //! descriptor does not name.
 
 use crate::kernel::error::{KernelError, KernelResult};
-use crate::kernel::expr::errors::{ErrorKind, RowError};
+use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::ops::kernels::{splat, LANES, V};
 use crate::kernel::expr::registry::Cx;
 use crate::kernel::expr::symbols::Symbols;
@@ -80,7 +80,7 @@ pub struct ColumnDesc {
     pub index: u64,
     pub identity_start: i32,
     pub identity_step: i32,
-    /// The physical rows that hold an error, ascending ints, or 0.
+    /// The address of the [`CellError`]s of the column, by physical row.
     pub errors: u64,
     pub error_count: u64,
     /// The address of the [`SymbolsDesc`](crate::kernel::expr::symbols::SymbolsDesc)
@@ -107,16 +107,63 @@ pub unsafe fn load(
     out: &mut Vector,
 ) -> KernelResult<()> {
     let ty = cx.ty;
-    let width = ty
-        .vector_width()
-        .ok_or_else(|| KernelError::invalid(format!("column {column} of {ty} has no values")))?;
     if ty.tag() == tag::SYMBOL {
         // SAFETY: forwarded to the caller.
         out.set_symbols(unsafe { Symbols::at(desc.symbols) }?);
     }
+    // SAFETY: forwarded to the caller, in both calls.
+    unsafe {
+        if !borrow_run(desc, ty, cx.rows, out) {
+            read(desc, column, cx, out)?;
+        }
+        if desc.error_count > 0 {
+            fail_errors(desc, column, cx)?;
+        }
+    }
+    Ok(())
+}
+
+/// Lends `out` the values of a fixed-width column whose rows are a run of
+/// aligned ones, as those of most columns are, and tells whether it did.
+///
+/// # Safety
+/// As for [`load`].
+#[inline(always)]
+unsafe fn borrow_run(desc: &ColumnDesc, ty: SqlType, rows: usize, out: &mut Vector) -> bool {
+    if desc.layout != layout::FIXED
+        || desc.ty != ty.code()
+        || ty.is_variable()
+        || desc.index != 0
+        || desc.identity_step != 1
+        || desc.identity_start < 0
+        || desc.data == 0
+    {
+        return false;
+    }
+    let width = out.width();
+    let from = desc.identity_start as u64 * width as u64;
+    let is_run = from + rows as u64 * width as u64 <= desc.data_size
+        && (desc.data + from).is_multiple_of(width.min(8) as u64);
+    if is_run {
+        // SAFETY: the rows lie in the column's data, and their address is aligned
+        // for the width.
+        unsafe { out.borrow((desc.data + from) as *const u8, rows, false) };
+    }
+    is_run
+}
+
+/// Reads a column of any layout and mapping into `out`, see [`load`], but for the
+/// errors of its cells.
+///
+/// # Safety
+/// As for [`load`].
+#[inline(never)]
+unsafe fn read(desc: &ColumnDesc, column: u32, cx: &Cx, out: &mut Vector) -> KernelResult<()> {
+    let ty = cx.ty;
     if desc.layout == layout::ABSENT {
         let null = null_bytes(ty)
             .ok_or_else(|| KernelError::invalid(format!("{ty} has no NULL value")))?;
+        let width = out.width();
         return out.set_scalar_bytes(&null[..width]);
     }
     if desc.ty != ty.code() {
@@ -126,40 +173,50 @@ pub unsafe fn load(
         )));
     }
     // SAFETY: forwarded to the caller, in every arm.
-    let mapping = unsafe {
+    unsafe {
         match (ty.tag(), desc.layout) {
-            (_, layout::FIXED) if !ty.is_variable() => load_fixed(desc, column, width, cx, out),
-            (tag::VARCHAR, layout::VARCHAR) => load_views::<VarcharEntries>(desc, column, cx, out),
+            (_, layout::FIXED) if !ty.is_variable() => read_fixed(desc, column, cx, out),
+            (tag::VARCHAR, layout::VARCHAR) => read_views::<VarcharEntries>(desc, column, cx, out),
             (tag::VARCHAR, layout::VARCHAR_SLICE) => {
-                load_views::<SliceEntries>(desc, column, cx, out)
+                read_views::<SliceEntries>(desc, column, cx, out)
             }
-            (tag::STRING, layout::STRING) => load_views::<StringEntries>(desc, column, cx, out),
-            (tag::BINARY, layout::BINARY) => load_views::<BinaryEntries>(desc, column, cx, out),
-            (tag::ARRAY, layout::ARRAY) => load_views::<ArrayEntries>(desc, column, cx, out),
+            (tag::STRING, layout::STRING) => read_views::<StringEntries>(desc, column, cx, out),
+            (tag::BINARY, layout::BINARY) => read_views::<BinaryEntries>(desc, column, cx, out),
+            (tag::ARRAY, layout::ARRAY) => read_views::<ArrayEntries>(desc, column, cx, out),
             _ => Err(KernelError::invalid(format!(
                 "column {column} of {ty} has layout {}, which holds no {ty}",
                 desc.layout
             ))),
         }
-    }?;
-    if desc.error_count > 0 {
-        check_address::<i32>(desc.errors, desc.error_count, column, "errors")?;
-        // SAFETY: Java's errors hold `error_count` ascending ints.
-        let errors =
-            unsafe { slice::from_raw_parts(desc.errors as *const i32, desc.error_count as usize) };
-        let failures = &mut *cx.failures;
-        cx.sel.try_for_each(|row| {
-            let physical = mapping.physical(row);
-            if errors.binary_search(&(physical as i32)).is_ok() {
-                failures.fail(
-                    row,
-                    RowError::new(ErrorKind::Input, [column as i64, physical as i64]),
-                )?;
-            }
-            Ok(())
-        })?;
     }
-    Ok(())
+}
+
+/// Fails the selected rows that read a cell of `desc` with an error. A column
+/// the batch does not have holds none.
+///
+/// # Safety
+/// As for [`load`], which read the column.
+#[cold]
+unsafe fn fail_errors(desc: &ColumnDesc, column: u32, cx: &mut Cx) -> KernelResult<()> {
+    if desc.layout == layout::ABSENT {
+        return Ok(());
+    }
+    check_address::<CellError>(desc.errors, desc.error_count, column, "errors")?;
+    // SAFETY: the column has `error_count` errors, which last as long as it does.
+    let errors = unsafe {
+        slice::from_raw_parts(desc.errors as *const CellError, desc.error_count as usize)
+    };
+    // SAFETY: forwarded to the caller; the read checked that the column holds the
+    // rows.
+    let mapping = unsafe { Mapping::of(desc, column, u64::MAX, cx.rows, cx.sel) }?;
+    let failures = &mut *cx.failures;
+    cx.sel.try_for_each(|row| {
+        let physical = mapping.physical(row);
+        if let Ok(at) = errors.binary_search_by_key(&(physical as u32), |error| error.row) {
+            failures.repeat(row, errors[at])?;
+        }
+        Ok(())
+    })
 }
 
 /// The physical row each row of the batch reads. Every physical row a
@@ -238,19 +295,18 @@ impl<'a> Mapping<'a> {
     }
 }
 
-/// Reads a fixed-width column of `width`-byte values, in place when the rows
-/// of the batch are a run of aligned values.
+/// Reads a fixed-width column whose rows [`borrow_run`] does not lend.
 ///
 /// # Safety
 /// As for [`load`].
-unsafe fn load_fixed<'a>(
+unsafe fn read_fixed(
     desc: &ColumnDesc,
     column: u32,
-    width: usize,
     cx: &Cx,
     out: &mut Vector,
-) -> KernelResult<Mapping<'a>> {
+) -> KernelResult<()> {
     let &Cx { rows, sel, .. } = cx;
+    let width = out.width();
     let physical_rows = desc.data_size / width as u64;
     let data = desc.data as *const u8;
     if physical_rows > 0 && data.is_null() {
@@ -259,19 +315,15 @@ unsafe fn load_fixed<'a>(
     // SAFETY: forwarded to the caller.
     let mapping = unsafe { Mapping::of(desc, column, physical_rows, rows, sel) }?;
     match mapping {
-        // SAFETY: an empty vector reads nothing.
-        Mapping::Empty => unsafe { out.borrow(data, 0, false) },
+        Mapping::Empty => {
+            // SAFETY: an empty vector reads nothing.
+            unsafe { out.borrow(data, 0, false) };
+            Ok(())
+        }
         Mapping::Shared(row) => {
             // SAFETY: the physical row is in the column's data.
             let value = unsafe { slice::from_raw_parts(data.add(row * width), width) };
-            out.set_scalar_bytes(value)?;
-        }
-        Mapping::Run { start, step: 1 }
-            if (desc.data as usize + start as usize * width).is_multiple_of(width.min(8)) =>
-        {
-            // SAFETY: the physical rows of the batch are a run of rows of the
-            // column's data, and their address is aligned for the width.
-            unsafe { out.borrow(data.add(start as usize * width), rows, false) }
+            out.set_scalar_bytes(value)
         }
         // SAFETY: the physical row of every selected row is in the column's
         // data.
@@ -279,9 +331,8 @@ unsafe fn load_fixed<'a>(
             gather(out, rows, sel, width, |row| {
                 data.add(mapping.physical(row) * width)
             })
-        }?,
+        },
     }
-    Ok(mapping)
 }
 
 /// How a layout of values that vary in size finds a value: the entries of its
@@ -320,12 +371,12 @@ trait Entries: Copy {
 ///
 /// # Safety
 /// As for [`load`].
-unsafe fn load_views<'a, E: Entries>(
+unsafe fn read_views<E: Entries>(
     desc: &ColumnDesc,
     column: u32,
     cx: &Cx,
     out: &mut Vector,
-) -> KernelResult<Mapping<'a>> {
+) -> KernelResult<()> {
     let physical_rows = desc.aux_size / E::SIZE as u64;
     if physical_rows > 0 && desc.aux == 0 {
         return Err(KernelError::invalid(format!(
@@ -341,8 +392,7 @@ unsafe fn load_views<'a, E: Entries>(
         unsafe { entries.view(physical) }.ok_or_else(|| outside(desc, column, physical))
     };
     if let Mapping::Shared(physical) = mapping {
-        out.set_scalar(read(physical)?)?;
-        return Ok(mapping);
+        return out.set_scalar(read(physical)?);
     }
     let (views, _) = out.views(cx.rows)?;
     let task = ReadViews { entries, mapping: &mapping, sel: cx.sel, views };
@@ -351,11 +401,11 @@ unsafe fn load_views<'a, E: Entries>(
         cx.sel
             .try_for_each(|row| read(mapping.physical(row)).map(|_| ()))?;
     }
-    Ok(mapping)
+    Ok(())
 }
 
 /// Writes the value of each selected row, and tells whether every entry
-/// points into the column. Only [`load_views`] makes one, from a mapping whose
+/// points into the column. Only [`read_views`] makes one, from a mapping whose
 /// rows lie in the column.
 struct ReadViews<'a, 'b, E> {
     entries: E,

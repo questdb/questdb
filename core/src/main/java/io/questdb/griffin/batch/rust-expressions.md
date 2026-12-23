@@ -12,9 +12,12 @@ passes by address. Rust never panics and allocates nothing per row.
   projection columns, filters, aggregate and window arguments, the ON residuals
   and the keys of joins, and the computed keys of partition aggregates. A
   function that a factory outside of this repository adds without saying how a
-  batch evaluates it fails the compilation of the query, see Host services.
-- **Three things stay outside.** A filter that asmjit compiles for the query runs
-  there; every other filter runs in Rust. An expression that a consumer reads
+  batch evaluates it fails the compilation of the query, see Server functions.
+- **Rust never calls Java.** Java hands it what it needs before a call, and acts
+  on what the call returns.
+- **Four things stay outside.** A filter that asmjit compiles for the query runs
+  there; every other filter runs in Rust. An expression that calls a function of
+  the server runs in Java, see Server functions. An expression that a consumer reads
   row by row, such as a column of a lazy projection or the argument of a window
   function without a batch kernel, is a tree of plain `Function`s, as in the
   LEGACY engine: vectors of one row gain nothing. And so is an expression that
@@ -46,11 +49,12 @@ BoundExpression            griffin/plan/logical, typed, after overload resolutio
    v
 program bytes              a flat, typed instruction list, see Program
    |
-   |  NativeExpressions.createProgram (JNI), once per plan build
+   |  NativeExpressions.createProgram, once per plan build
    v
 Program (Rust)             validated, with its compiled state: patterns,
    |                       zone rules, formats, constant sets
-   |  createState per driver; setBind, setBindList and open per execution
+   |  createState per driver; setBind, setBindList and open per execution,
+   |  which renewState ends; a large state goes with its execution
    v
 State (Rust)               the runtime values of one execution: bind
    |                       variables, now(), the random sequence,
@@ -60,6 +64,16 @@ State (Rust)               the runtime values of one execution: bind
 Output columns             Rust-owned buffers, which Java publishes as
                            ColumnViews, and the errors of their cells
 ```
+
+Java binds the `extern "C"` functions of libquestdbr through `java.lang.foreign`
+(`NativeCalls`, and `kernel/boundary.rs` on the other side), not through JNI.
+- *Arguments* are numbers and addresses. A function that can fail returns a long;
+  one value of it says that the call failed, and Java then reads the message from
+  the thread and throws a `CairoException`.
+- *One way.* No function calls Java. One that lacks something only Java has
+  returns, says what it lacks, and Java calls it again, see `NativeExpressions.nameCharacter`.
+- *Safepoints.* A function that works on a batch is no `critical` one, which the
+  garbage collector would wait for. A getter of a few fields is.
 
 ## Program
 
@@ -144,7 +158,15 @@ value its readers need, as an ascending list of rows or the whole batch:
   whose value no reader needs never raises an error, and records the failure
   of each failing row that has not failed yet.
 - A CONSTANT or BIND is a scalar vector of one value; a kernel whose operands
-  are all scalar computes one value.
+  are all scalar computes one value. The vector of a constant, or of a
+  fixed-width value computed from constants that cannot fail, keeps its value
+  from batch to batch.
+- **Straight trees need no stack.** Where every instruction of a tree evaluates on
+  the rows of its root (`Instr::levels`), as in most arithmetic and comparisons,
+  the operands evaluate by recursion, up to 16 levels deep, which costs a batch
+  less than the steps of the stack. A `Guarded` kernel is part of such a tree
+  when its later operands cannot fail; in a batch with a column that holds errors
+  every tree takes the stack.
 - **Operands that cost less than their selections evaluate whole.** Where no
   operand of a CASE or a COALESCE, or no right side of an AND or an OR, can fail,
   and a few light kernels compute them (`BLENDED_WORK` in `eval.rs`), they evaluate
@@ -182,15 +204,14 @@ would need to hand the rest of a batch back to the operator before it. A piece
 needs neither: every row of the batch evaluates in one call.
 
 No row evaluates twice, and the pieces run in the order of the rows. So the
-random sequence, the clocks, the sequences and the host see the calls they would
+random sequence, the clocks and the sequences see the calls they would
 see in one piece, in the same order. A program with such calls whose roots
-evaluate row by row does so within each piece. A failed row keeps its error and
-the later pieces go on; the arenas of the scratch empty between two pieces only
-while no row has failed, as an error may show a text among them.
+evaluate row by row does so within each piece. A failed row keeps its error, with a
+copy of the text it shows, and the later pieces go on.
 
-An allocation that would pass the limit first asks the query to give memory
-back, as `MemoryTracker.reserve` does for Java: `evaluate` calls
-`MemoryTracker.reclaim` through `allocator::with_reclaim` and tries again. An
+An allocation in Rust that would pass the limit fails the call, and the query
+with it. Only Java's own allocations have the query give memory back first
+(`MemoryTracker.reserve`). An
 arena that knows from the batches before what it will hold allocates that and
 1/64 more, so a kept batch wastes little.
 
@@ -229,7 +250,7 @@ The registry resolves a call into one of these operations:
   an operand that can fail, the `Staging` of the operation narrows the selection;
   the kernel itself computes from whole operands. `Guarded` is the case of one such stage.
 - `Ordered`: a prepared kernel whose rows act on something shared, the random
-  sequence or the server, see Random values and Host services.
+  sequence, see Random values.
 - `ConstantList` and `BindList`: a list, which only a setup reads.
 
 The evaluator knows these shapes and nothing else: no operation's name, and no
@@ -259,7 +280,8 @@ Three properties decide where the compiled state lives:
   and `run` takes `&self`. Whatever a run changes is the kernel's `Scratch`,
   which each state creates on first use and keeps from batch to batch.
 - **A setup value that no kernel can be prepared from is a cell error of row
-  0**, which `open` leaves in `errors()`, and Java fails the execution with it.
+  0**, which `open` leaves in the state's own values, and Java fails the execution
+  with it.
   That holds for a constant too: the parse leaves such a kernel unprepared, so
   a plan builds and its execution raises the error, as in Java.
 
@@ -517,7 +539,9 @@ the syntax and the matches of `java.util.regex` of JDK 25.
 - `syntax.rs` reads a pattern as `Pattern` does, into a tree: the same
   constructs, flags and Unicode 16 classes, and for a malformed pattern the same
   description at the same index. The names of characters (`\N{..}`) alone come
-  from the JVM, by a call of `Character.codePointOf` when the program compiles.
+  from the JVM. A state that opens with a name it does not know fails with
+  `RegexName`; Java looks the name up with `Character.codePointOf`, tells the state
+  (`qdb_expr_name_character`) and opens it again. The state keeps the names.
 - `machine.rs` runs every pattern. It backtracks in Java's order, with Java's
   rules for the captures that stay after a body matched. Its stack is its own, so a
   text of any length matches without a stack overflow. Vectors skip to where a
@@ -627,8 +651,8 @@ descriptors, one per input column the program reads:
 ```
 ColumnDesc: layout i32, type i32, data u64, data size u64, aux u64, aux size u64,
             index u64 (0: identity), identity start i32, identity step i32,
-            errors u64 (0, or the physical rows that hold an error, ascending i32),
-            error count u64,
+            errors u64 (the records of the cells that hold an error, by physical row,
+            see Errors), error count u64,
             symbols u64 (0, or the dictionary of a SYMBOL column, see Symbols)
 ```
 
@@ -652,8 +676,8 @@ name; Rust checks their form alone. A text is not validated: a VARCHAR may
 hold bytes that are no UTF-8, and each operation reads them as its Java
 counterpart does.
 
-A row whose physical row holds an error is an error cell of every value that
-reads it. Java lists the errors of a column only when the column has errors.
+A row whose physical row holds an error fails every value that reads it, with the
+record of the column's cell as its own.
 
 ### Outputs
 
@@ -675,32 +699,44 @@ that of a view that publishes its batches never does, and lasts as long as its
 the batch changes or the state evaluates again. Java
 publishes an output with `ColumnView.of` and the identity mapping. A root of
 one value for all rows writes one row, which Java maps with `mapConstant`, as
-`BatchProjection` does.
+`BatchProjection` does. A root that depends on constants and bind variables alone
+evaluates once per execution into each `Values`, which keep it for the batches that
+follow; one that fails evaluates, and fails, in every batch.
 
 ### Errors
 
-A failing cell does not abort the batch. Rust records the row, the root, an
-error kind and up to five arguments of the kind: the value, source type and
-target type of a failed cast (`InconvertibleChar`, `InconvertibleLong`,
-`InconvertibleDecimal`, `InconvertibleText`), the operator and the message of a
-failed decimal operation, the function and the size of a text past the limit
-(`TextLimit`, `BarLimit`), and so on. The cell then holds the type's NULL. A row
-fails once per root, with the first error an instruction raises for it.
+A failing cell does not abort the batch. It costs a record (`CellError`, 64 bytes)
+and the copy of what the error shows, and no Java object: the heap does not see how
+many rows of a batch fail. The record holds the row, the root, the position in the
+statement, an error kind, up to five numbers of the kind, such as the source and the
+target type of a failed cast, and the address of its data: the text of
+`InvalidIpv4`, `InvalidNetwork` or `InconvertibleText`, the lengths of the shapes of
+an array operation. The cell then holds the type's NULL. A row fails once per root,
+with the first error an instruction raises for it.
 
-An error that shows a text (`InvalidIpv4`, `InvalidNetwork`, `InconvertibleText`)
-records its address, length and encoding, and one of an array operation the
-addresses of the shapes. They last as long as the views of the evaluation do, so
-Java builds the exceptions of a batch before it evaluates the state again.
+**The errors belong to the memory of the column.** The records of an output lie in
+its `Values` next to the cells, by row (`CellErrors`), and live as long as they do;
+`OutputDesc` tells where. A `ColumnView` reads them in place, an input column passes
+them on to the next expression as they are, and an operator that copies rows copies
+their records. Columns that Java computes hold the same records
+(`CellErrors.java`), written through `qdb_expr_add_error`: an error that a Java
+function throws becomes a record of kind `Message`, the text of its message.
+
+**Only the reader that raises an error makes an exception of it**
+(`NativeExpressions.cellError`): the one Java's function throws for that row, through
+the same factory, so the messages are identical. A record whose cell no reader reads
+is never more than a record.
+
+**Errors that end the batch.** A division by zero, and a server function that fails
+other than with an error of its value (`Server`), belong to the query rather than to
+the cell. `ValuesDesc` tells the first of them, and `evaluate` returns the rows
+before it, which are those the batch keeps.
 
 **Positions.** Every instruction carries the position of its expression in the
 statement, that of the operand for a cast, and an error shows the position of the
 instruction it comes from. An error that names an argument takes it from the call,
 whose immediates hold the position of each argument after the declared types
 (`registry::argument_position`). The lowering writes them in `writeImmediates`.
-
-Java turns each record into the exception Java's function throws for that row,
-through the same factory, so the messages are identical. The exception becomes the
-error of the cell, which the reader of the cell raises.
 
 A value of the execution that fails as the state opens belongs to no row: it fails
 the query with a `SqlException` at the position of the value.
@@ -760,14 +796,13 @@ longs, moves between the Java `Rnd` of the context and the State at the start
 and end of each evaluation, so that one sequence spans the execution, as it does
 in Java.
 
-**The order of effects.** A projection with a random or host call evaluates row
+**The order of effects.** A projection with random calls evaluates row
 by row, left to right, in Java. Rust keeps that order (`order.rs`) and still
 evaluates by column where it can: a single such call needs nothing, since a
 kernel computes its rows in order; calls that every row evaluates run in a
 prologue, row by row, before everything else; and only where a condition
 decides which of several calls a row makes do the roots that hold them evaluate
-one row after another. One state evaluates all rows of such an execution
-(`NativeExecutionValues.isOrdered`).
+one row after another. One state evaluates all rows of such an execution.
 
 **Time.** The clock of the execution is a slot, the statement's now as a timestamp
 of the type of the slot. TODAY, TOMORROW and YESTERDAY read it, and an IN whose
@@ -811,31 +846,25 @@ mapped files.
   dictionary, which `NativeSymbolTable` reads. The interned keys of two states
   differ, so a consumer that merges their outputs compares texts.
 
-**Host services.** A few functions act on objects of the server:
+**Server functions.** A few functions act on objects of the server:
 `cancel_query`, `dump_memory_usage`, `dump_thread_stacks`, `flush_query_cache`,
-`reload_config`, the functions that read no record (`touch_table`, and most of
-`griffin/engine/functions/test`), and those of a `HostFunctionFactory`, such as an extension's. No Rust kernel can compute them,
-so the operation `HOST` calls Java, and nothing else does. A factory that is no
-`HostFunctionFactory` and registers no lowering fails the compilation with
-"function declares no batch route", at the position of the call.
-- The call is an instruction like any other. Rust evaluates its operands, and
-  whatever surrounds it; Java evaluates neither.
-- The kernel of `HOST` calls `NativeHost.call` once per piece of a batch, with the
-  number of the function, the operands of the selected rows, in order, and the place where
-  Java describes the column of the results (`host.rs` has the layout). An operand has
-  the layout of an output of an evaluation, and the results that of a column of a
-  batch, so a value of every type crosses as it does elsewhere: a SYMBOL as its
-  text, and an array with its type beside it.
-- `HOST` is an `Ordered` operation, so a row that a CASE or an AND does not select
-  makes no call, and several calls keep the order of the rows.
-- A record does not cross. A call that reads a field of the record a function
-  returns is one function of the host, with the arguments of the inner call as its
-  operands. A column of records, or of a regclass, that no consumer reads is an INT.
-- A call that throws ends the run at its row. Java keeps the exception and
-  returns a number for it; the row gets a cell error with that number, the next
-  rows go on, and `NativeExecutionValues.cellError` hands the exception back.
-- Only `evaluate` can call back, since only it holds the JNIEnv of the
-  current call. The memory of the operands stays Rust's.
+`reload_config`, `txid_current`, the functions that read no record (`touch_table`, and
+most of `griffin/engine/functions/test`), and those of a `HostFunctionFactory`, such as
+an extension's. They have nothing for Rust to compute, so Java computes them.
+- *Whole expressions.* An expression that calls one anywhere is a plain `Function`,
+  as in the LEGACY engine. `ServerColumns` evaluates it row by row over a batch before
+  the program runs, and the program reads the result as one more column of its input,
+  after those of the input. The other expressions of the projection stay in Rust.
+- *Order.* The rows run in order, and the expressions of a row from left to right,
+  so a row that a CASE or an AND does not select makes no call. Beside a server call,
+  the expressions that draw random values run in Java too (`NativeBindings.findServerExpressions`),
+  since the draws of a row and its calls keep their order.
+- *Failures.* A value that fails is an error of its cell. Any other failure ends the
+  batch at its row, and the reader of the rows before it raises it.
+- *Records.* A call that reads a field of the record a function returns for each row is a
+  server function. A column of records, or of a regclass, that no consumer reads is an INT.
+- A factory that is no `HostFunctionFactory` and registers no lowering fails the
+  compilation with "function declares no batch route", at the position of the call.
 
 ## Differences from Java
 
@@ -891,7 +920,7 @@ Rust returns what the functions of the LEGACY engine return, except here:
   the result open. Java reads both, so it fails a row whose second bound does, also
   where the first one decides.
 - **A row that failed in one column** may still draw random values and call the
-  host in the columns after it. Java stops at the row.
+  server in the other columns. Java stops at the row.
 - **DATEADD of months** whose count and month of the year add up to 2^31, such as
   `dateadd('M', 2147483647, ts)` for a `ts` in February, returns the instant
   that wraps, as every other count does. Java raises an
@@ -946,8 +975,8 @@ contradicts another one of Java's; then the case joins this list with its reason
   are classes of their own, `NativeSetLowering`, `NativeRandomLowering` and
   `NativeExecutionLowering`, which share `NativeLoweringScope`.
 - `NativeBindings`, `NativeExecutionValues`, `NativeDictionary` and
-  `NativeSymbolTable` carry slots, host calls and dictionaries, see Runtime
-  values.
+  `NativeSymbolTable` carry slots and dictionaries, and `ServerColumns` the values Java
+  computes, see Runtime values.
 - `NativeExpression` is the plan-scoped artifact: the Rust `Program`, created
   once per plan build by `ExecutionScope.planProgram` and kept in the
   `ExpressionPlanData` of the node. The node and each state hold it, and the last
@@ -1049,7 +1078,8 @@ Files to touch:
    number of the family's block (the documentation of `ErrorKind` lists the
    blocks), and in Java the constant and the case of
    `NativeExpressions.cellError` that builds the exception of Java's function. A
-   kernel reports it with `Failures::fail(row, RowError::new(kind, [..]))`.
+   kernel reports it with `Failures::fail(row, RowError::new(kind, [..]))`, and
+   `with_data` for what the message shows and no number holds.
 4. **`NativeExpressionLowering`**, only for a constant type it does not write
    yet or an operation that needs more than its arguments.
 5. **This note**: the sections the family affects.

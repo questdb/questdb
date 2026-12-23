@@ -1039,7 +1039,8 @@ impl<'a, S: TickScale> Ticks<'a, S> {
     /// `is_whole`.
     fn filter_days(&mut self, from: usize, days: u8, is_whole: bool) -> Parsed<()> {
         let day = <S as Scale>::DAY;
-        let is_kept = |instant| days >> weekday::<S>(instant) & 1 != 0;
+        // the smallest value is NULL, which has no weekday
+        let is_kept = |instant| instant != LONG_NULL && days >> weekday::<S>(instant) & 1 != 0;
         let count = self.buffers.ranges.len();
         for at in from..count {
             let range = self.buffers.ranges[at];
@@ -1048,6 +1049,9 @@ impl<'a, S: TickScale> Ticks<'a, S> {
                 if is_kept(range[0]) {
                     self.buffers.ranges.push(range)?;
                 }
+                continue;
+            }
+            if first == LONG_NULL {
                 continue;
             }
             let mut start = first;

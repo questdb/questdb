@@ -42,14 +42,16 @@ import java.util.concurrent.atomic.AtomicInteger;
  * tasks than items runs fewer items at once. A failure reports the error of the first item that failed. The tasks
  * decide how many run at once, see {@link #taskCount}, and give each task a circuit breaker of its own. A started group
  * lets an owner with a task wait return with saved state until the group completes. The tasks, the group, its wait and
- * the breakers serve every execution: a task is replaced only while a fiber still holds it.
+ * the breakers serve every execution. The groups of an execution share its tasks, also while a fiber the runtime gave
+ * an earlier group still holds one: it runs the task for the later group. An execution replaces a task only while a
+ * fiber of an earlier execution holds it.
  */
 final class BatchPartitionTasks extends QueryTaskGroup {
     private final ObjList<SqlExecutionCircuitBreakerWrapper> breakers;
     private final int maxTasks;
     // the next item of the latest group that no task claimed yet
     private final AtomicInteger nextItem = new AtomicInteger();
-    // the tasks of the latest group that have not ended
+    // the tasks of the latest group that have not ended, by which the last one knows to signal the owner, see Task#leave
     private final AtomicInteger remaining = new AtomicInteger();
     private final ObjList<Task> tasks;
     private final Work work;
@@ -88,7 +90,7 @@ final class BatchPartitionTasks extends QueryTaskGroup {
         }
         while (true) {
             observe();
-            if (remaining.get() == 0) {
+            if (hasGroupEnded()) {
                 break;
             }
             // the last task of the group to end signals the progress
@@ -239,6 +241,15 @@ final class BatchPartitionTasks extends QueryTaskGroup {
         }
     }
 
+    private boolean hasGroupEnded() {
+        for (int i = 0; i < pendingCount; i++) {
+            if (!tasks.getQuick(i).hasEnded()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Launches tasks {@code [lo, hi)} when workers of the runtime may run them. A task the runtime does not run stays
      * ready for its owner, unless the launch outcome fails it, see {@link QueryTaskGroup#launch}.
@@ -259,7 +270,7 @@ final class BatchPartitionTasks extends QueryTaskGroup {
         remaining.set(count);
         for (int i = 0; i < count; i++) {
             Task task = tasks.getQuick(i);
-            if (!task.isReusable()) {
+            if (!task.renew()) {
                 task = new Task(i);
                 tasks.setQuick(i, task);
             }
@@ -307,7 +318,9 @@ final class BatchPartitionTasks extends QueryTaskGroup {
         @Override
         void leave(int next) {
             super.leave(next);
-            if (remaining.decrementAndGet() == 0) {
+            // the owner may start the next group before a run of this one counts itself, so that the count of the next
+            // group reaches zero before its last task ends, and passes zero then
+            if (remaining.decrementAndGet() <= 0) {
                 signal();
             }
         }

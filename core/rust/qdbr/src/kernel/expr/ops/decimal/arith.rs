@@ -34,6 +34,7 @@ use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{ErrorKind, RowError};
 use crate::kernel::expr::ops::blocks::{self, Words};
+use crate::kernel::expr::ops::division::rem_long;
 use crate::kernel::expr::ops::kernels::{per_lane2, splat, ALL_LANES, V};
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::program::{Context, RawInstr};
@@ -593,14 +594,20 @@ impl Formula<2> for Remainder {
     fn apply(self, [a, b]: [V<i64>; 2]) -> (V<i64>, u64) {
         let is_null = a.simd_eq(splat(NULL)) | b.simd_eq(splat(NULL));
         let (power_a, power_b) = (self.0, self.1);
-        // no instruction set divides 64-bit integers in vectors
-        let value = per_lane2(a, b, |a, b| {
-            a.wrapping_mul(power_a)
-                .checked_rem(b.wrapping_mul(power_b))
-                .unwrap_or(0)
-        });
         let is_valid = is_null | b.simd_ne(splat(0));
-        (is_null.select(splat(NULL), value), is_valid.to_bitmask())
+        let value = if cfg!(target_arch = "aarch64") {
+            // its products of longs and its divisions are scalar
+            let value = per_lane2(a, b, |a, b| {
+                a.wrapping_mul(power_a)
+                    .checked_rem(b.wrapping_mul(power_b))
+                    .unwrap_or(0)
+            });
+            is_null.select(splat(NULL), value)
+        } else {
+            let (a, b) = (a * splat(power_a), b * splat(power_b));
+            rem_long(a, b, is_null | !is_valid, NULL)
+        };
+        (value, is_valid.to_bitmask())
     }
 
     fn error(self, _: [i64; 2]) -> RowError {

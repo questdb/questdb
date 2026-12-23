@@ -1340,6 +1340,9 @@ public class HorizonJoinTimeFrameHelper implements QueryBudget.Reclaimable, Quie
         }
         yieldKeyGrowthIfPressured();
         final boolean hasGrowth = keyCacheAccount.getBytes() > 0;
+        if (hasGrowth) {
+            reserveKeyMemory(keyCache, keyLimit);
+        }
         keyCacheState.set(KEY_CACHE_IDLE);
         if (hasGrowth) {
             // Re-check pressure after publishing KEY_CACHE_IDLE (Dekker ordering against reserveDecodePages/reclaim)
@@ -1592,11 +1595,18 @@ public class HorizonJoinTimeFrameHelper implements QueryBudget.Reclaimable, Quie
         // the cap grows into them before it doubles them, short of the load factor, where a map grows by itself past the
         // reach of the grant
         final long filled = ((long) (keyToRowIdMap.getKeyCapacity() * keyLoadFactor) - KEY_CACHE_SLOT_MARGIN - keyLimit) * keyEntryBytes;
-        final long wanted = Math.min(filled >= least ? filled : held, keyGrowthCeiling - keyCacheAccount.getBytes());
+        final boolean hasFreeSlots = filled >= least;
+        final long wanted = Math.min(hasFreeSlots ? filled : held, keyGrowthCeiling - keyCacheAccount.getBytes());
         if (wanted < least) {
             return -1;
         }
-        final long granted = budget.tryGrowKeyCache(keyCacheAccount, held, wanted, least);
+        // a map that doubles its slots allocates the new ones before it frees the old ones
+        final long peak = hasFreeSlots ? 0 : 2 * slotBytes(keyToRowIdMap, true);
+        if (keyCacheAccount.getBytes() > 0) {
+            // what the maps allocated since then no longer counts against the growth
+            reserveKeyMemory(keyToRowIdMap, keyLimit);
+        }
+        final long granted = budget.tryGrowKeyCache(keyCacheAccount, held, wanted, least, peak);
         if (granted == 0) {
             return -1;
         }
@@ -1610,6 +1620,7 @@ public class HorizonJoinTimeFrameHelper implements QueryBudget.Reclaimable, Quie
             // past the cap, so the map holds the cap short of its load factor; for a key of variable size, its keys
             // and the room the growth leaves
             keyToRowIdMap.setKeyCapacity((int) Math.min(Integer.MAX_VALUE, slotKeys + KEY_CACHE_SLOT_MARGIN));
+            reserveKeyMemory(keyToRowIdMap, grownLimit);
             isCommitted = true;
         } catch (CairoException e) {
             if (!e.isOutOfMemory()) {
@@ -1686,16 +1697,18 @@ public class HorizonJoinTimeFrameHelper implements QueryBudget.Reclaimable, Quie
      * take as it grows: an unordered VARCHAR map {@link #keyEntryBytes} a key in its slots, and the arena it copies its
      * keys into a chunk at a time, so a chunk more than the arena holds; an ordered map its 8-byte offsets, twice over
      * for slots that double past their load factor, and its key memory, which doubles as well, so twice what its keys
-     * use when that is more than it holds.
+     * use when that is more than it holds. Unless {@code isGrowthCounted}, the key memory counts as it is now.
      */
-    private long heldBytes(@Nullable Map map) {
+    private long heldBytes(@Nullable Map map, boolean isGrowthCounted) {
         if (map == null || !map.isOpen()) {
             return 0;
         }
+        final long keyMemory = map.getKeyMemorySize();
         if (map instanceof OrderedMap) {
-            return (long) Math.ceil(map.size() * 2.0 * Long.BYTES / keyLoadFactor) + Math.max(map.getKeyMemorySize(), 2 * map.getUsedHeapSize());
+            return (long) Math.ceil(map.size() * 2.0 * Long.BYTES / keyLoadFactor)
+                    + (isGrowthCounted ? Math.max(keyMemory, 2 * map.getUsedHeapSize()) : keyMemory);
         }
-        return map.size() * keyEntryBytes + map.getKeyMemorySize() + keyChunkBytes;
+        return map.size() * keyEntryBytes + keyMemory + (isGrowthCounted ? keyChunkBytes : 0);
     }
 
     /**
@@ -1707,8 +1720,21 @@ public class HorizonJoinTimeFrameHelper implements QueryBudget.Reclaimable, Quie
         if (!hasVarSizeKey) {
             return keyToRowIdMap.size() + (keyMissMap != null ? keyMissMap.size() : 0);
         }
-        final long bytes = heldBytes(keyToRowIdMap) + heldBytes(keyMissMap) + heldBytes(searchedKey);
+        final long bytes = heldBytes(keyToRowIdMap, true) + heldBytes(keyMissMap, true) + heldBytes(searchedKey, true);
         return (bytes + keyEntryBytes - 1) / keyEntryBytes;
+    }
+
+    /**
+     * Keeps the memory reserved that the maps may still allocate for the keys of a cap of {@code limit}, see
+     * {@link QueryBudget#reserveKeyMemory}: only the key memory of keys of variable size grows after the budget granted
+     * it, as a growth allocates its slots at once. A query that lost its limit since the growth reserves nothing.
+     */
+    private void reserveKeyMemory(Map keyToRowIdMap, long limit) {
+        if (hasVarSizeKey) {
+            final long held = heldBytes(keyToRowIdMap, false) + heldBytes(keyMissMap, false) + heldBytes(searchedKey, false);
+            final long bytes = limit == Long.MAX_VALUE ? 0 : Math.max(0, limit * keyEntryBytes - held);
+            keyCacheAccount.getBudget().reserveKeyMemory(keyCacheAccount, bytes);
+        }
     }
 
     /**

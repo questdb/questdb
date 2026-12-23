@@ -126,7 +126,6 @@ abstract class GroupFinalizer implements QuietCloseable {
         @Override
         void open(SqlExecutionContext executionContext, AggregateState target) {
             groupMerge.open(executionContext);
-            groupMerge.bindCountResize(target.rowCountDirectory());
         }
 
         @Override

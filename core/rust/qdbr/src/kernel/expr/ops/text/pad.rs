@@ -188,28 +188,36 @@ fn pad<E: Padded, const LEFT: bool>(
                 None => 0,
             };
             let size = units.len() + fill_size;
-            Ok(store::<E>(arena, size, |to| {
-                let (text_to, fill_to) = if LEFT {
-                    let (fill, text) = to.split_at_mut(fill_size);
-                    (text, fill)
+            Ok(store::<E>(arena, size + FILL, |to| {
+                let (text_at, fill_at) = if LEFT {
+                    (fill_size, 0)
                 } else {
-                    to.split_at_mut(units.len())
+                    (0, units.len())
                 };
-                copy_units::<E>(units, text_to);
-                repeat(fill_units, fill_to);
+                // the text goes over what the fill has too much
+                repeat(fill_units, &mut to[fill_at..], fill_size);
+                copy_units::<E>(units, &mut to[text_at..][..units.len()]);
                 (size, is_ascii && fill.is_ascii())
             })?)
         },
     )
 }
 
-/// Fills `to` with `pattern`, over and over.
+/// The units [`repeat`] writes at once.
+const FILL: usize = 16;
+
+/// Fills the first `len` units of `to` with `pattern`, over and over. `to` has
+/// [`FILL`] units more, which then hold anything.
 #[inline(always)]
-fn repeat<U: Copy>(pattern: &[U], to: &mut [U]) {
+fn repeat<U: Copy>(pattern: &[U], to: &mut [U], len: usize) {
     if let [unit] = pattern {
-        to.fill(*unit);
+        let (blocks, _) = to.as_chunks_mut::<FILL>();
+        for block in blocks.iter_mut().take(len.div_ceil(FILL)) {
+            *block = [*unit; FILL];
+        }
         return;
     }
+    let to = &mut to[..len];
     let mut done = pattern.len().min(to.len());
     to[..done].copy_from_slice(&pattern[..done]);
     // each copy doubles what the next one copies

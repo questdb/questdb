@@ -32,8 +32,12 @@
 
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
-use crate::kernel::expr::ops::division::{div_int, div_long, rem_double, rem_int, rem_long};
-use crate::kernel::expr::ops::kernels::{boolean, is_true, kernel1, kernel2, splat, LANES, V};
+use crate::kernel::expr::ops::division::{
+    div_int, div_long, rem_double, rem_int, rem_long, Divisor,
+};
+use crate::kernel::expr::ops::kernels::{
+    boolean, is_true, kernel1, kernel2, map1, splat, LANES, V,
+};
 use crate::kernel::expr::ops::vmath;
 use crate::kernel::expr::ops::{convert_arg, Family};
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
@@ -41,7 +45,7 @@ use std::simd::num::{SimdFloat, SimdInt, SimdUint};
 use std::simd::{Mask, Select, StdFloat};
 
 use crate::kernel::expr::program::{Context, RawInstr};
-use crate::kernel::expr::registry::{Conversion, Kernel, Mode, Op};
+use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op};
 use crate::kernel::expr::rows;
 use crate::kernel::expr::types::{nulls, SqlType};
 use crate::kernel::expr::vector::{Sel, Vector};
@@ -70,6 +74,18 @@ pub fn is_finite(value: f64) -> bool {
 #[cfg(test)]
 pub fn double_equals(l: f64, r: f64) -> bool {
     (!is_finite(l) && !is_finite(r)) || (l - r).abs() <= DOUBLE_TOLERANCE
+}
+
+/// `Numbers.lessThan(double, double, negated)`: `a < b` by more than the
+/// tolerance, or its complement for values that compare.
+#[cfg(test)]
+pub fn less_than_double(a: f64, b: f64, negated: bool) -> bool {
+    let eq = double_equals(a, b);
+    if negated {
+        eq || a > b
+    } else {
+        !eq && a < b
+    }
 }
 
 /// `Numbers.lessThan(long, long, negated)`: `a < b`, or `a >= b` when
@@ -151,30 +167,39 @@ pub fn v_double_equals(l: V<f64>, r: V<f64>) -> Mask<i64, LANES> {
     (!l.is_finite() & !r.is_finite()) | (l - r).abs().simd_le(splat(DOUBLE_TOLERANCE))
 }
 
+/// [`less_than_double`] of each pair of lanes.
+#[inline(always)]
+fn v_less_than_double(a: V<f64>, b: V<f64>, negated: bool) -> Mask<i64, LANES> {
+    // the difference tells the order too, unless both are NULL: that of
+    // -Infinity and Infinity is infinite
+    let has_value = a.is_finite() | b.is_finite();
+    if negated {
+        !has_value | (a - b).simd_ge(splat(-DOUBLE_TOLERANCE))
+    } else {
+        has_value & (b - a).simd_gt(splat(DOUBLE_TOLERANCE))
+    }
+}
+
 /// [`less_than_long`] of each pair of lanes.
 #[inline(always)]
 pub fn v_less_than_long(a: V<i64>, b: V<i64>, negated: bool) -> Mask<i64, LANES> {
-    let eq = a.simd_eq(b);
-    let comparable = eq | !long_nulls(a, b);
-    comparable
-        & if negated {
-            eq | a.simd_gt(b)
-        } else {
-            !eq & a.simd_lt(b)
-        }
+    // NULL is the smallest value, which none is less than
+    if negated {
+        a.simd_eq(b) | (b.simd_ne(splat(LONG_NULL)) & a.simd_gt(b))
+    } else {
+        a.simd_ne(splat(LONG_NULL)) & a.simd_lt(b)
+    }
 }
 
 /// [`less_than_int`] of each pair of lanes.
 #[inline(always)]
 fn v_less_than_int(a: V<i32>, b: V<i32>, negated: bool) -> Mask<i32, LANES> {
-    let eq = a.simd_eq(b);
-    let comparable = eq | !int_nulls(a, b);
-    comparable
-        & if negated {
-            eq | a.simd_gt(b)
-        } else {
-            !eq & a.simd_lt(b)
-        }
+    // as in `v_less_than_long`
+    if negated {
+        a.simd_eq(b) | (b.simd_ne(splat(INT_NULL)) & a.simd_gt(b))
+    } else {
+        a.simd_ne(splat(INT_NULL)) & a.simd_lt(b)
+    }
 }
 
 /// The generator's `finite` of each lane: a value that is not finite is
@@ -210,9 +235,84 @@ macro_rules! integral {
 
 integral!(ADD_INT, SUB_INT, MUL_INT, DIV_INT, REM_INT, i32, int_nulls, INT_NULL, div_int, rem_int);
 integral!(
-    ADD_LONG, SUB_LONG, MUL_LONG, DIV_LONG, REM_LONG, i64, long_nulls, LONG_NULL, div_long,
+    ADD_LONG,
+    SUB_LONG,
+    MUL_LONG,
+    DIV_LONG_EACH,
+    REM_LONG_EACH,
+    i64,
+    long_nulls,
+    LONG_NULL,
+    div_long,
     rem_long
 );
+
+const DIV_LONG: Kernel = Kernel {
+    name: "DIV_LONG",
+    run: |cx, args, out| match shared_divisor(args)? {
+        // a quotient by a negative divisor is minus that by its magnitude
+        Some((divisor, true)) => by_shared(
+            cx,
+            args,
+            out,
+            #[inline(always)]
+            |a| -divisor.div(a),
+        ),
+        Some((divisor, false)) => by_shared(
+            cx,
+            args,
+            out,
+            #[inline(always)]
+            |a| divisor.div(a),
+        ),
+        None => (DIV_LONG_EACH.run)(cx, args, out),
+    },
+    ..DIV_LONG_EACH
+};
+
+const REM_LONG: Kernel = Kernel {
+    name: "REM_LONG",
+    run: |cx, args, out| match shared_divisor(args)? {
+        Some((divisor, _)) => by_shared(
+            cx,
+            args,
+            out,
+            #[inline(always)]
+            |a| divisor.rem(a),
+        ),
+        None => (REM_LONG_EACH.run)(cx, args, out),
+    },
+    ..REM_LONG_EACH
+};
+
+/// The magnitude of the second operand, a LONG, and whether it is negative, when
+/// all rows share it and it divides: it is neither 0 nor NULL.
+fn shared_divisor(args: &Args) -> KernelResult<Option<(Divisor, bool)>> {
+    let divisor = args.get(1)?;
+    if !divisor.is_scalar() {
+        return Ok(None);
+    }
+    let divisor = divisor.first::<i64>()?;
+    // the magnitude of NULL is no LONG
+    let magnitude = divisor.checked_abs().and_then(Divisor::new);
+    Ok(magnitude.map(|magnitude| (magnitude, divisor < 0)))
+}
+
+/// `f` of the first operand, a LONG, or NULL where that is.
+fn by_shared(
+    cx: &mut Cx,
+    args: &Args,
+    out: &mut Vector,
+    f: impl Fn(V<i64>) -> V<i64> + Copy,
+) -> KernelResult<()> {
+    map1(
+        cx,
+        args.get(0)?,
+        out,
+        #[inline(always)]
+        |a: V<i64>| a.simd_eq(splat(LONG_NULL)).select(splat(LONG_NULL), f(a)),
+    )
+}
 
 kernel2!(ADD_FLOAT: f32, f32 => f32, |a, b| a + b);
 kernel2!(SUB_FLOAT: f32, f32 => f32, |a, b| a - b);
@@ -327,8 +427,8 @@ kernel2!(LT_LONG: i64, i64 => u8, |a, b| boolean(v_less_than_long(a, b, false)))
 kernel2!(GE_LONG: i64, i64 => u8, |a, b| boolean(v_less_than_long(a, b, true)));
 kernel2!(EQ_DOUBLE: f64, f64 => u8, |a, b| boolean(v_double_equals(a, b)));
 kernel2!(NE_DOUBLE: f64, f64 => u8, |a, b| boolean(!v_double_equals(a, b)));
-kernel2!(LT_DOUBLE: f64, f64 => u8, |a, b| boolean(!v_double_equals(a, b) & a.simd_lt(b)));
-kernel2!(GE_DOUBLE: f64, f64 => u8, |a, b| boolean(v_double_equals(a, b) | a.simd_gt(b)));
+kernel2!(LT_DOUBLE: f64, f64 => u8, |a, b| boolean(v_less_than_double(a, b, false)));
+kernel2!(GE_DOUBLE: f64, f64 => u8, |a, b| boolean(v_less_than_double(a, b, true)));
 
 kernel1!(NOT: u8 => u8, |a| boolean(!is_true(a)));
 
@@ -524,7 +624,7 @@ mod tests {
         i64::MAX - 1,
         i64::MAX,
     ];
-    const DOUBLES: [f64; 14] = [
+    const DOUBLES: [f64; 20] = [
         f64::NAN,
         f64::INFINITY,
         f64::NEG_INFINITY,
@@ -539,6 +639,12 @@ mod tests {
         f64::MAX,
         f64::MIN,
         123.456,
+        DOUBLE_TOLERANCE,
+        -DOUBLE_TOLERANCE,
+        DOUBLE_TOLERANCE.next_up(),
+        DOUBLE_TOLERANCE.next_down(),
+        1.0 + DOUBLE_TOLERANCE,
+        1.0 + 2.0 * DOUBLE_TOLERANCE,
     ];
 
     /// Every pair of `values`, as vectors of [`LANES`] lanes each.
@@ -593,6 +699,18 @@ mod tests {
             }
         }
         for (a, b) in pairs(&DOUBLES) {
+            for negated in [false, true] {
+                let lanes = v_less_than_double(a, b, negated).to_array();
+                for lane in 0..LANES {
+                    assert_eq!(
+                        lanes[lane],
+                        less_than_double(a[lane], b[lane], negated),
+                        "{} {}",
+                        a[lane],
+                        b[lane]
+                    );
+                }
+            }
             let lanes = v_double_equals(a, b).to_array();
             for lane in 0..LANES {
                 assert_eq!(

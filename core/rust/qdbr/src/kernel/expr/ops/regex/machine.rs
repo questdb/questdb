@@ -267,12 +267,16 @@ impl Machine {
             start += count;
         }
         let mut end = start;
-        loop {
-            let (bits, count) = self.members(run, text, end);
-            let more = bits.trailing_ones() as usize;
-            end += more;
-            if more < count || count == 0 {
-                break;
+        if run.is_one {
+            end += text.code_at(start).1;
+        } else {
+            loop {
+                let (bits, count) = self.members(run, text, end);
+                let more = bits.trailing_ones() as usize;
+                end += more;
+                if more < count || count == 0 {
+                    break;
+                }
             }
         }
         for group in [Some(0), run.group].into_iter().flatten() {

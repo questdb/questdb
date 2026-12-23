@@ -55,13 +55,16 @@
 //!   borrowed slices. Raw pointers become slices only in `unsafe`
 //!   constructors at the boundary; the kernels themselves are safe Rust,
 //!   apart from documented, proven-in-bounds hot-loop reads.
-//! - **No panics.** A panic in Rust called through JNI aborts the JVM. Kernels
+//! - **No panics.** A panic in Rust that Java called aborts the JVM. Kernels
 //!   use no `unwrap`/`expect` and no indexing that input could push out of
 //!   bounds. Bad input is an error, not a crash.
-//! - **Errors are values.** Kernels return [`error::KernelResult`]. Only the
-//!   JNI layer converts a [`error::KernelError`] into a Java
-//!   `CairoException`, keeping the out-of-memory flag, so Java can tell a
+//! - **Errors are values.** Kernels return [`error::KernelResult`]. Only an
+//!   entry point hands a [`error::KernelError`] to Java, which throws it as a
+//!   `CairoException` with the out-of-memory flag, so it can tell a
 //!   memory-limit breach from a bug.
+//! - **Java binds the entry points through `java.lang.foreign`.** They are
+//!   `extern "C"` functions in the `ffi` module of each kernel, over what
+//!   `boundary` shares. Java's `NativeCalls` has the other side.
 //!
 //! # Kernels
 //!

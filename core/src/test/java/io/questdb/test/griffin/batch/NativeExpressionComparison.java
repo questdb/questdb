@@ -559,7 +559,7 @@ final class NativeExpressionComparison {
             final ObjList<String> cells = failed.getQuick(Unsafe.getShort(error + NativeExpressions.CELL_ERROR_ROOT_OFFSET));
             final int row = Unsafe.getInt(error + NativeExpressions.CELL_ERROR_ROW_OFFSET);
             Assert.assertNull(where + ", two failures of a cell", cells.getQuick(row));
-            final String message = message(projected.values.cellError(error));
+            final String message = message(NativeExpressions.cellError(error));
             cells.setQuick(row, message);
             recordFailure(message);
         }
@@ -748,7 +748,7 @@ final class NativeExpressionComparison {
                         Unsafe.putInt(desc + NativeExpressions.COLUMN_DESC_IDENTITY_STEP_OFFSET, mapping == -3 ? 1 : mapping == -2 ? -1 : 0);
                     }
                 }
-                values.evaluate(projected.state, null, descs, columnCount, rows);
+                values.evaluate(projected.state, descs, columnCount, rows);
                 assertRows(projected, projection + " mapping " + mapping, mapped, firstRow, expected, rowFailure);
             }
         } finally {
@@ -943,7 +943,7 @@ final class NativeExpressionComparison {
                 }
                 program = NativeExpressions.createProgram(allocator, writer.program(), writer.size());
             }
-            state = NativeExpressions.createState(program, allocator, null);
+            state = NativeExpressions.createState(program, allocator);
             values = new NativeExecutionValues(bindings, instantiator, input, context);
         }
 

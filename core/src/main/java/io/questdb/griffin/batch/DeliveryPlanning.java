@@ -58,13 +58,13 @@ import static io.questdb.griffin.batch.JoinStepRules.buildsEverySlave;
  * instantiates. A filter, a projection, a non-sorting LIMIT, a DISTINCT and a set operation pass their consumer's
  * requirement on, with what they evaluate over the rows that can fail; a sort, an aggregate, a join and every operation
  * that reads its input in order start their own. A SEMI or ANTI join step reads the keys of its slave as a set.
- * A keyed hash aggregate keeps the first-occurrence layout of its groups only where its rows reach a consumer that
- * reads them in order as they are: the result, a LIMIT, an order-reading operation such as a window, or an aggregate
- * whose own layout or result depends on that order. A sort establishes an order of its own and a join emits other rows,
- * so under them the groups have no order, and an order a consumer requires above a join that probes with them has
- * nothing to restore, except the order of the rows that match one probe row, which only a consumer that reads the order
- * within keys can tell, see {@link OutputOrder}. The section on the order of rows of physical-plan.md, next to this
- * class, describes the rules as a whole.
+ * The groups of a GROUP BY with keys have no order, as those of legacy's parallel GROUP BY have none, whatever reads
+ * them, a client or a LIMIT too: an order a consumer requires above them has nothing to restore, except the order of the
+ * rows of a join that match one group, which only a consumer that reads the order within keys can tell, see
+ * {@link OutputOrder}. Two aggregations keep the order of the first rows of their groups: one that streams its groups in
+ * the order of a key, and one a SAMPLE BY lowered to, where its rows reach a fill or another consumer that reads them in
+ * order as they are. The section on the order of rows of physical-plan.md, next to this class, describes the rules as a
+ * whole.
  */
 final class DeliveryPlanning implements Mutable {
     private static final String GROUP_BY = "Group By";
@@ -102,7 +102,7 @@ final class DeliveryPlanning implements Mutable {
 
     /**
      * What a keyed or global aggregate requires of its input: the input order where {@code isLayoutObserved}, as the
-     * aggregate's layout of first occurrences reaches the consumer that requires {@code delivery}, or where its result
+     * layout of first occurrences it keeps reaches the consumer that requires {@code delivery}, or where its result
      * depends on the input order; order tokens where its first and last values compare them; nothing otherwise. A keyed
      * aggregate that reads no order takes the first failure to arrive, as legacy's parallel GROUP BY raises the first
      * error to arrive; every other aggregate raises a serial execution's error.
@@ -226,15 +226,16 @@ final class DeliveryPlanning implements Mutable {
 
     OutputOrder requireAggregate(AggregatePlan aggregate, BatchDelivery delivery, boolean isDirect) {
         final boolean isKeyed = aggregate.getGroupingExpressions().size() > 0;
+        // a GROUP BY promises no order of its groups but that of the key it streams by
         final boolean isLayoutObserved = isKeyed && delivery.mode() != BatchDelivery.Mode.UNORDERED
-                && (aggregate.getStreamKeyIndex() >= 0 || isDirect && aggregate.getRowOrder() == RowOrder.REQUIRED);
+                && (aggregate.getStreamKeyIndex() >= 0 || aggregate.isSampleBy() && isDirect && aggregate.getRowOrder() == RowOrder.REQUIRED);
         final BatchDelivery input = aggregateInput(aggregate, delivery, isLayoutObserved);
         final OutputOrder inputOrder = require(aggregate.getChild(), input, input.mode() != BatchDelivery.Mode.UNORDERED);
         if (!isKeyed) {
             return OutputOrder.TOTAL;
         }
-        // the groups have an order only when they register in the order of an ordered input
-        return input.mode() == BatchDelivery.Mode.ORDERED ? inputOrder : OutputOrder.NONE;
+        // the groups of a SAMPLE BY have an order whenever they register in the order of an ordered input
+        return isLayoutObserved || aggregate.isSampleBy() && input.mode() == BatchDelivery.Mode.ORDERED ? inputOrder : OutputOrder.NONE;
     }
 
     /**
@@ -293,7 +294,7 @@ final class DeliveryPlanning implements Mutable {
      */
     enum OutputOrder {
         /**
-         * None: the groups of an aggregate whose layout nobody reads, and what passes them on.
+         * None: the groups of a GROUP BY, or of a SAMPLE BY whose layout nobody reads, and what passes them on.
          */
         NONE,
         /**

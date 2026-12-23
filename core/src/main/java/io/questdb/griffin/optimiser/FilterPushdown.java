@@ -26,6 +26,7 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
@@ -574,6 +575,25 @@ final class FilterPushdown implements OptimiserPass {
         final int source = joinSourceOrdinal(conjunct, join);
         return source >= 0 && (LogicalPlans.isOrderIndependent(conjunct) || isColumnValueComparison(conjunct))
                 && LogicalPlans.canPushJoinFilter(join, source, lastInput) ? source : -1;
+    }
+
+    /**
+     * The input of the join that a conjunct of the ON clause of the LEFT or RIGHT step at {@code position} filters
+     * before the step joins it, or -1 when it stays: the input of a LEFT step, or one input of the master of a RIGHT
+     * step. A conjunct that reads the side the step preserves decides which of its rows match, not which it emits. An
+     * unstable conjunct and one that may fail on a column value stay too, as the step evaluates them only for the pairs
+     * of rows its keys match.
+     */
+    private int outerStepTarget(BoundExpression conjunct, JoinPlan join, int position) {
+        final int source = joinSourceOrdinal(conjunct, join);
+        if (source < 0 || isUnstable(conjunct) || Fallibility.mayFailOnColumnValue(conjunct)) {
+            return -1;
+        }
+        final JoinInput step = join.getOrderedInputs().getQuick(position);
+        final boolean isMatchedOnly = step.getJoinType() == JoinKind.LEFT_OUTER
+                ? join.getInputs().getQuick(source) == step
+                : LogicalPlans.canPushJoinFilter(join, source, position - 1);
+        return isMatchedOnly ? source : -1;
     }
 
     private int joinSourceOrdinal(BoundExpression expression, JoinPlan join) {
@@ -2009,6 +2029,36 @@ final class FilterPushdown implements OptimiserPass {
     }
 
     /**
+     * Moves the conjuncts of the ON clause of the LEFT or RIGHT step at {@code position} that read only the side the
+     * step NULL-extends to that side, see {@link #outerStepTarget}: a row of it that fails such a conjunct matches no
+     * row, and the step emits no row for one that matches none. What reads several inputs of the master of a RIGHT step
+     * filters the earliest step that joins them. The step still NULL-extends the same rows, as the rows left pass what
+     * moved; it keeps an ON residual where it needs one: without keys, or to decide the NULL extension by it.
+     */
+    private void pushOuterStepFilter(JoinPlan join, JoinInput step, int position) throws SqlException {
+        final JoinKind type = step.getJoinType();
+        if (type != JoinKind.LEFT_OUTER && type != JoinKind.RIGHT_OUTER) {
+            return;
+        }
+        final BoundExpression predicate = step.getOnResidual();
+        final int base = joinConjunctTargets.size();
+        tmpExpressions.clear();
+        LogicalPlans.collectConjuncts(predicate, tmpExpressions);
+        for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
+            joinConjunctTargets.add(outerStepTarget(tmpExpressions.getQuick(i), join, position));
+        }
+        tmpExpressions.clear();
+        BoundExpression residual = pushTargetedConjuncts(join, predicate, base);
+        if (type == JoinKind.RIGHT_OUTER) {
+            residual = hoistEarlierJoinConjuncts(join, residual, position, true);
+        }
+        step.setOnResidual(residual);
+        if (!step.isKeyed() || step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL) {
+            context.requireOnResidual(step);
+        }
+    }
+
+    /**
      * Pushes each conjunct of the predicate, which filters the rows of the step at ordered position {@code lastInput},
      * that reads one input of the join into that input when {@link #joinConjunctTarget} lets it, and returns the
      * conjuncts that stay. A conjunct that may fail on a column value stays when {@code isFallibleKept}, behind an
@@ -2037,12 +2087,7 @@ final class FilterPushdown implements OptimiserPass {
             joinConjunctTargets.add(target);
         }
         tmpExpressions.clear();
-        final BoundExpression residual = selectJoinConjuncts(predicate, base, -1);
-        for (int i = 0, n = join.getInputs().size(); i < n; i++) {
-            pushSourceJoinFilter(join.getInputs().getQuick(i), selectJoinConjuncts(predicate, base, i));
-        }
-        joinConjunctTargets.setPos(base);
-        return residual;
+        return pushTargetedConjuncts(join, predicate, base);
     }
 
     /**
@@ -2062,12 +2107,14 @@ final class FilterPushdown implements OptimiserPass {
 
     /**
      * Pushes the filters of the steps of the join into its inputs: key filters, the conjuncts of the filter after each
-     * step and those of the ON clause of each INNER or CROSS step, hoisting what stays to the earliest step that can
-     * evaluate it, then keys the steps on the equalities left among them and on those their keys imply, see
-     * {@link #keyStep}.
+     * step, those of the ON clause of each INNER or CROSS step and, for the BATCH engine, those of the ON clause of a
+     * LEFT or RIGHT step that drop rows it only matches, see {@link #pushOuterStepFilter}, hoisting what stays to the
+     * earliest step that can evaluate it, then keys the steps on the equalities left among them and on those their keys
+     * imply, see {@link #keyStep}.
      */
     private void pushStepFilters(JoinPlan join) throws SqlException {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final boolean isBatchEngine = context.getExecutionContext().getQueryEngine() == QueryEngine.BATCH;
         for (int i = 0, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
             final BoundExpression keyFilter = step.getKeyFilter();
@@ -2083,6 +2130,8 @@ final class FilterPushdown implements OptimiserPass {
                 final boolean isReduced = step.getReducedJoinType() != null;
                 step.setOnResidual(hoistEarlierJoinConjuncts(join, pushSingleSourceJoinFilter(join, step.getOnResidual(), i, isReduced), i, isReduced));
                 step.setPostJoinFilter(hoistEarlierJoinConjuncts(join, step.getPostJoinFilter(), i, false));
+            } else if (isBatchEngine && i > 0 && step.getOnResidual() != null) {
+                pushOuterStepFilter(join, step, i);
             }
         }
         for (int i = 1, n = ordered.size(); i < n; i++) {
@@ -2100,6 +2149,19 @@ final class FilterPushdown implements OptimiserPass {
                 step.setOnResidual(pushKeySubstitutedConjuncts(join, step.getOnResidual(), i));
             }
         }
+    }
+
+    /**
+     * Pushes each conjunct of the predicate into the input of the join that {@link #joinConjunctTargets} gives for it
+     * from {@code base} on, and returns the conjuncts whose target is -1, which stay.
+     */
+    private BoundExpression pushTargetedConjuncts(JoinPlan join, BoundExpression predicate, int base) throws SqlException {
+        final BoundExpression residual = selectJoinConjuncts(predicate, base, -1);
+        for (int i = 0, n = join.getInputs().size(); i < n; i++) {
+            pushSourceJoinFilter(join.getInputs().getQuick(i), selectJoinConjuncts(predicate, base, i));
+        }
+        joinConjunctTargets.setPos(base);
+        return residual;
     }
 
     /**

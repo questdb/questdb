@@ -180,7 +180,7 @@ fn binary<F: Formula>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResul
             let mut shape = Shape::new(ty.array_dims())?;
             if !broadcast(&a, &b, shape.as_mut_slice()) {
                 let kind = ErrorKind::ArrayShapesIncompatible;
-                return Err(shapes_error(kind, position, &a, &b));
+                return Err(shapes_error(kind, position, &a, &b, arena));
             }
             let shape = shape.as_slice();
             limit.check(count(shape), shape, arena)?;

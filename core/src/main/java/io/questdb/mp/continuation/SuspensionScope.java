@@ -99,7 +99,14 @@ public final class SuspensionScope {
             @Nullable FiberCancellationSignal cancellationSignal,
             long cancellationSignalGeneration
     ) {
-        final CarrierScope scope = SCOPE.get();
+        enterSupplementalCancellationSignal(SCOPE.get(), cancellationSignal, cancellationSignalGeneration);
+    }
+
+    public static void enterSupplementalCancellationSignal(
+            CarrierScope scope,
+            @Nullable FiberCancellationSignal cancellationSignal,
+            long cancellationSignalGeneration
+    ) {
         scope.supplementalCancellationSignal = cancellationSignal;
         scope.supplementalCancellationSignalGeneration = cancellationSignalGeneration;
     }

@@ -56,6 +56,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.JoinOrderHints;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -104,6 +105,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private final TableFunctionSources functionSources;
     private final PlannerHost host;
     private final JoinGraphBuilder joinGraphBuilder;
+    private final JoinOrderHints joinOrderHints = new JoinOrderHints();
     private final LiveViewDefinitionCompiler liveViewDefinitions;
     private final LiveViewPlanShape liveViewPlanShape = new LiveViewPlanShape();
     private final NonDeterministicCalls nonDeterministicCalls = new NonDeterministicCalls();
@@ -184,7 +186,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             this.liveViewDefinitions = codeGenerator.newLiveViewDefinitionCompiler();
             this.binder = newBinder(functionParser, scopes, expressionRewriter, functionInstantiator);
             this.optimiser = new SqlOptimiser(configuration, characterStore, functionParser.getFunctionFactoryCache(), planNodePools,
-                    temporaries, planReadIds, expressionRewriter, binder.getCallBinder(), functionSources, planTables);
+                    temporaries, planReadIds, expressionRewriter, binder.getCallBinder(), functionSources, planTables, joinOrderHints);
             binder.setOuterJoinReduction(optimiser.getOuterJoinReduction());
         } catch (Throwable th) {
             close();
@@ -405,7 +407,14 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     RecordCursorFactory generateExplain(ExecutionModel model, @Nullable RecordCursorFactory factory, int format) {
-        return codeGenerator.generateExplain(model, factory, format);
+        final ObjList<String> notes = new ObjList<>();
+        try {
+            joinOrderHints.addNotes(notes);
+        } catch (Throwable th) {
+            Misc.free(factory, th);
+            throw th;
+        }
+        return codeGenerator.generateExplain(model, factory, format, notes);
     }
 
     /**
@@ -1059,6 +1068,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private Throwable clearPlan(Throwable failure, boolean isEndOfStatement) {
         bareNoArgCallNames.clear();
         bareNoArgCallPositions.clear();
+        joinOrderHints.clear();
         root = null;
         subqueries.clear();
         compiledSubqueryModels.clear();
@@ -1170,7 +1180,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private SqlBinder newBinder(FunctionParser functionParser, BindScopeStack scopes, BoundExpressionRewriter rewriter, FunctionInstantiator instantiator) {
         return new SqlBinder(configuration, functionParser, this, this, new ExpiryPolicyParser(sqlParser), scopes,
                 sqlNodePool, characterStore, planNodePools, planTables, functionSources, rewriter, instantiator, joinGraphBuilder,
-                updateTarget, emptySchema, traversalAlgo, planReadIds, temporaries);
+                updateTarget, emptySchema, traversalAlgo, planReadIds, joinOrderHints, temporaries);
     }
 
     private BoundExpressionRewriter newExpressionRewriter(FunctionParser parser) {

@@ -26,15 +26,21 @@
 //!
 //! A kernel that fails on a row records a [`CellError`] and leaves the row's
 //! value as anything; the evaluator then writes the type's NULL into the
-//! root's output at that row. Java reads the records after the evaluation
-//! and builds, for each, the exception its own kernel throws for that row,
-//! from the record's kind and arguments, so the messages match.
+//! root's output at that row. The records leave the evaluation with the outputs,
+//! as [`CellErrors`]: they last as long as the column they belong to, and a
+//! program that reads the column fails with them in turn. Java builds the
+//! exception of a record, from its kind, arguments and data, only when a reader
+//! raises it.
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
+use crate::kernel::expr::types::SqlType;
 use std::alloc::AllocError;
 use std::collections::TryReserveError;
+use std::mem::size_of;
+use std::ptr::copy_nonoverlapping;
+use std::slice;
 
 /// Why a cell failed, and how Java builds its exception from a
 /// [`CellError`]'s arguments.
@@ -47,10 +53,9 @@ use std::collections::TryReserveError;
 #[repr(u16)]
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ErrorKind {
-    /// The cell reads a cell of an input column that holds an error: `a` is
-    /// the input column, `b` the physical row. Java rethrows that cell's
-    /// own exception.
-    Input = 1,
+    /// A function that Java computes failed, and not with an error of its
+    /// value. Java holds the exception.
+    Server = 1,
     /// `ImplicitCastException.inconvertibleValue(char a, int b, int c)`: a
     /// CHAR that is no digit, or no BOOLEAN letter.
     InconvertibleChar = 2,
@@ -77,15 +82,18 @@ pub enum ErrorKind {
     DecimalOperation = 7,
     /// A rounded decimal with more digits than its type, `a`.
     DecimalRounding = 8,
+    /// The error of a value that Java computed: the data is its message, UTF-16,
+    /// and `a` the class of its exception, one of `NativeExpressions.MESSAGE_*`.
+    Message = 9,
     /// The stride of a DATEADD is NULL; `a` is its position.
     NullStride = 16,
     /// A time zone is NULL: `a` is its position, `b` the message, one of
     /// `NativeExpressions.ZONE_*`.
     NullZone = 17,
-    /// The text `a`, `b`, `c`, as [`ErrorKind::InconvertibleText`] has it,
-    /// names no time zone; `e` is its position.
+    /// The data, a text as [`ErrorKind::InconvertibleText`] has it, names no time
+    /// zone; `c` is its position.
     InvalidZone = 18,
-    /// The text `a`, `b`, `c`, at the position `e`, is no offset from UTC.
+    /// The data, a text at the position `c`, is no offset from UTC.
     InvalidOffset = 19,
     /// The unit of a DATEADD, the character `a` at position `b`, is none.
     InvalidPeriod = 20,
@@ -94,10 +102,10 @@ pub enum ErrorKind {
     /// The length of a SUBSTRING is negative.
     NegativeSubstringLength = 32,
     /// `ImplicitCastException.inconvertibleValue(text, int, int)`: a text that
-    /// spells no value of its target. `a` is its address, valid until the next
-    /// evaluation, `b` its length in units and `c` the type that tells its
-    /// encoding, VARCHAR or STRING. The low half of `d` is the type of the
-    /// operand, the high half the target, and `e` the position of the text.
+    /// spells no value of its target. The data is the text, and `a` the type that
+    /// tells its encoding, VARCHAR or STRING, as for every kind with a text of
+    /// the query's data. The low half of `b` is the type of the operand, the high
+    /// half the target, and `c` the position of the text.
     InconvertibleText = 33,
     /// The result of the function `a`, one of `NativeExpressions.LIMITED_*`,
     /// takes `c` units, more than its limit `b`.
@@ -107,11 +115,9 @@ pub enum ErrorKind {
     BarLimit = 35,
     /// The field of a SPLIT_PART is 0, at the position `a` of the query.
     ZeroField = 36,
-    /// A text that is no IPv4 address: `a` is the address of the text, `b` its
-    /// length in units and `c` its type, VARCHAR or STRING. As every text of a
-    /// record, it lasts until the state evaluates or opens again.
+    /// The data, a text of the type `a`, is no IPv4 address.
     InvalidIpv4 = 48,
-    /// The text `a`, `b`, `c` is no IPv4 network, at the position `d`.
+    /// The data, a text of the type `a` at the position `c`, is no IPv4 network.
     InvalidNetwork = 49,
     /// The DOUBLE of the bits `a` is no latitude, or with `b` no longitude; `c`
     /// is the position of the argument.
@@ -121,13 +127,10 @@ pub enum ErrorKind {
     /// position of the geohash argument.
     InvalidGeohashPrefix = 51,
     /// An array has more elements than the server allows: `a` is the position
-    /// of the error, `b` the address of the array's lengths, INTs, `c` their
-    /// number and `d` the limit. An address in a record is that of memory of
-    /// the evaluation, which Java reads before the next one starts.
+    /// of the error, `b` the limit, and the data the array's lengths, INTs.
     ArrayTooLarge = 64,
-    /// Two arrays have shapes no broadcast makes equal: `a` is the position,
-    /// `b` and `c` the address and the number of the lengths of the left
-    /// array, `d` and `e` those of the right one.
+    /// Two arrays have shapes no broadcast makes equal: `a` is the position, and
+    /// the data the lengths of the left array, `b` INTs, and those of the right.
     ArrayShapesIncompatible = 65,
     /// The arrays of a dot product differ in shape: the arguments are those of
     /// [`ErrorKind::ArrayShapesIncompatible`].
@@ -168,24 +171,18 @@ pub enum ErrorKind {
     /// The `ArithmeticException` of a division by 0 of integers: a random
     /// number from a range whose size wraps to 0.
     DivisionByZero = 112,
-    /// A row the host threw on: `a` is what the host set as the error of its
-    /// [`HostCall`](crate::kernel::expr::host::HostCall).
-    Host = 113,
     /// The limit of a correlated lateral sub-query is negative: `a`.
     NegativeLimit = 114,
-    /// A random array has more elements than the server allows: `a` is the
-    /// position of the call, `b` the address of the array's lengths, INTs that
-    /// stay until the next evaluation, `c` their number and `d` the limit.
+    /// A random array has more elements than the server allows: the arguments and
+    /// the data are those of [`ErrorKind::ArrayTooLarge`].
     RandomArraySize = 115,
     /// `SqlException.parserErr(int, CharSequence, CharSequence)`: the pattern
-    /// of a LIKE ends with the escape character, at index `a`. The pattern is
-    /// the `c` UTF-16 units at address `b`, which stay until the state opens
-    /// again or evaluates.
+    /// of a LIKE ends with the escape character, at index `a`. The data is the
+    /// pattern, UTF-16.
     LikeEscape = 80,
     /// The `PatternSyntaxException` of a regular expression: `a` is its
-    /// position in the query, `b` the index of the error, and `c` the address
-    /// of UTF-16 units, the `d` of the description and the `e` of the pattern,
-    /// which stay until the state opens again or evaluates.
+    /// position in the query, `b` the index of the error, and the data, UTF-16,
+    /// the description, of `c` units, and the pattern.
     RegexSyntax = 81,
     /// `SqlException`: REGEXP_REPLACE takes the group `b`, which the pattern
     /// lacks; `a` is the position of the replacement in the query.
@@ -195,31 +192,40 @@ pub enum ErrorKind {
     /// The result of REGEXP_REPLACE is longer than `a` units before a match.
     ReplaceLength = 84,
     /// `Matcher.appendReplacement` rejects the replacement of a REGEXP_REPLACE
-    /// at the position `a`, with a message of `c` UTF-16 units at address `b`,
-    /// which stay as long as the state.
+    /// at the position `a`, with the message in the data, UTF-16.
     ReplaceFailed = 85,
     /// `SqlException`: BASE64 encodes less than a byte; `a` is the position of
     /// the limit in the query.
     Base64Limit = 86,
     /// FROM_BASE64 of a text with the UTF-16 unit `a`, which is no digit.
     Base64Character = 87,
-    /// FROM_BASE64 of a text with a digit too few or too many: the `b` UTF-16
-    /// units at address `a`, which stay until the state evaluates again.
+    /// FROM_BASE64 of a text with a digit too few or too many: the data, UTF-16.
     Base64Length = 88,
+    /// A pattern names a character that Java has to tell the state, see
+    /// [`State::name_character`](crate::kernel::expr::state::State::name_character):
+    /// the data, UTF-16.
+    RegexName = 89,
 }
 
-/// One failed cell, as Java reads it.
+/// One failed cell, as Java reads it. Whoever keeps a record keeps its data too,
+/// whatever its kind, see [`CellErrors::push`].
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct CellError {
-    /// The row of the batch.
+    /// The row of the batch, or of the column's storage once the record belongs to
+    /// a column.
     pub row: u32,
     /// The root whose output the cell belongs to.
     pub root: u16,
     /// The [`ErrorKind`].
     pub kind: u16,
     /// Where the query has the expression that failed.
-    pub position: i64,
+    pub position: i32,
+    pub data_size: u32,
+    /// The address of the `data_size` bytes that the error tells besides its
+    /// arguments, such as a text, at a multiple of [`DATA_ALIGNMENT`] once they
+    /// left the evaluation, or 0 without any.
+    pub data: u64,
     pub a: i64,
     pub b: i64,
     pub c: i64,
@@ -227,16 +233,144 @@ pub struct CellError {
     pub e: i64,
 }
 
-/// Why a kernel has no value for a row: the kind of the row's record and the
-/// arguments `a` to `e` of the kind.
+/// The size Java reads for each [`CellError`].
+pub const CELL_ERROR_SIZE: usize = size_of::<CellError>();
+/// The alignment of the data of a record: that of the INTs of a shape.
+const DATA_ALIGNMENT: usize = 4;
+
+impl CellError {
+    /// Whether the error is not that of a value, which only a reader of the cell
+    /// raises: the batch then ends before its row.
+    pub fn ends_batch(&self) -> bool {
+        self.kind == ErrorKind::DivisionByZero as u16 || self.kind == ErrorKind::Server as u16
+    }
+
+    /// The bytes that the error tells besides its arguments.
+    ///
+    /// # Safety
+    /// The memory that the record points at lasts for `'a`.
+    pub unsafe fn data<'a>(&self) -> &'a [u8] {
+        if self.data_size == 0 {
+            return &[];
+        }
+        // SAFETY: forwarded to the caller.
+        unsafe { slice::from_raw_parts(self.data as *const u8, self.data_size as usize) }
+    }
+}
+
+/// What Java reads of [`CellErrors`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CellErrorsDesc {
+    /// The address of the records, by root, and within a root by row.
+    pub records: u64,
+    pub count: u64,
+}
+
+/// The errors of the cells of a column, or of the outputs of an evaluation, with
+/// the data they point at.
+#[repr(C)]
+pub struct CellErrors {
+    /// Java reads it at the address of the errors.
+    desc: CellErrorsDesc,
+    records: AcVec<CellError>,
+    data: Arena,
+}
+
+impl CellErrors {
+    pub fn new(allocator: QdbAllocator) -> Self {
+        Self {
+            desc: CellErrorsDesc::default(),
+            records: AcVec::new_in(allocator.clone()),
+            data: Arena::new(allocator),
+        }
+    }
+
+    pub fn allocator(&self) -> &QdbAllocator {
+        self.records.allocator()
+    }
+
+    /// The bytes that the errors allocated.
+    pub fn allocated(&self) -> usize {
+        self.records.capacity() * CELL_ERROR_SIZE + self.data.allocated()
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+        self.data.clear();
+        self.describe();
+    }
+
+    /// Adds a copy of `error` and of its data.
+    ///
+    /// # Safety
+    /// The data of `error` is readable for the call.
+    pub unsafe fn push(&mut self, error: CellError) -> KernelResult<()> {
+        let address = self.push_unwritten(error)?;
+        // SAFETY: the record has room for its data; the rest is the caller's.
+        unsafe {
+            let data = error.data();
+            copy_nonoverlapping(data.as_ptr(), address as *mut u8, data.len());
+        }
+        Ok(())
+    }
+
+    /// Adds `error`, whose data its caller writes: returns where, room for the
+    /// `data_size` bytes the record tells.
+    pub fn push_unwritten(&mut self, error: CellError) -> KernelResult<u64> {
+        let size = error.data_size as usize;
+        self.data.reserve(size, DATA_ALIGNMENT)?;
+        let data = match self.data.commit(size)? {
+            [] => 0,
+            data => data.as_ptr() as u64,
+        };
+        self.records.push(CellError { data, ..error })?;
+        self.describe();
+        Ok(data)
+    }
+
+    /// Orders the records by root, and within a root by row, after several pieces
+    /// of a batch.
+    pub fn sort(&mut self) {
+        self.records
+            .sort_unstable_by_key(|record| (record.root, record.row));
+    }
+
+    /// Forgets the errors of the rows from `row` on, of a column.
+    pub fn truncate(&mut self, row: u32) {
+        if row == 0 {
+            return self.clear();
+        }
+        let count = self.records.partition_point(|record| record.row < row);
+        self.records.truncate(count);
+        self.describe();
+    }
+
+    pub fn records(&self) -> &[CellError] {
+        &self.records
+    }
+
+    fn describe(&mut self) {
+        self.desc = CellErrorsDesc {
+            records: self.records.as_ptr() as u64,
+            count: self.records.len() as u64,
+        };
+    }
+}
+
+/// Why a kernel has no value for a row: the kind of the row's record, the
+/// arguments `a` to `e` of the kind, and its data.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct RowError {
     pub kind: ErrorKind,
+    data_size: u32,
+    data: u64,
     pub args: [i64; 5],
 }
 
 impl RowError {
-    /// The error of `kind` with its first arguments; the others are 0.
+    /// The error of `kind` with its first arguments; the others are 0, and it has
+    /// no data.
     pub const fn new<const N: usize>(kind: ErrorKind, first: [i64; N]) -> Self {
         const { assert!(N <= 5) };
         let mut args = [0; 5];
@@ -245,7 +379,49 @@ impl RowError {
             args[at] = first[at];
             at += 1;
         }
-        Self { kind, args }
+        Self { kind, data_size: 0, data: 0, args }
+    }
+
+    /// The error with `data`, which stays where it is until the evaluation ends:
+    /// memory of the batch, of a kernel or of an arena.
+    pub fn with_data(self, data: &[u8]) -> Self {
+        Self {
+            data_size: data.len() as u32,
+            data: data.as_ptr() as u64,
+            ..self
+        }
+    }
+
+    /// The error of `kind` over `text`, in the encoding of the type `encoding`, at
+    /// `position` of the query: `types` is the argument `b` of the kind.
+    #[cold]
+    pub fn of_text(
+        kind: ErrorKind,
+        text: &[u8],
+        encoding: SqlType,
+        types: i64,
+        position: i64,
+    ) -> Self {
+        Self::new(kind, [encoding.code() as i64, types, position]).with_data(text)
+    }
+
+    /// The record of the error of the expression at `position`, for row 0 of root
+    /// 0.
+    fn at(self, position: i32) -> CellError {
+        let [a, b, c, d, e] = self.args;
+        CellError {
+            row: 0,
+            root: 0,
+            kind: self.kind as u16,
+            position,
+            data_size: self.data_size,
+            data: self.data,
+            a,
+            b,
+            c,
+            d,
+            e,
+        }
     }
 }
 
@@ -289,6 +465,7 @@ impl From<RowError> for Fault {
 /// evaluates.
 pub struct Failures {
     records: AcVec<CellError>,
+    /// A bit for each row up to the last that failed, set for those of the root.
     failed: AcVec<u64>,
     /// Whether `failed` holds a set bit, which the next root clears.
     is_dirty: bool,
@@ -298,8 +475,8 @@ pub struct Failures {
     root_end: usize,
     /// Failures of rows before their root evaluates, by root.
     held: AcVec<CellError>,
-    /// The texts that records point to.
-    texts: Arena,
+    /// The data of records that no other memory holds.
+    data: Arena,
     /// See [`Failures::locate`].
     position: i32,
 }
@@ -314,40 +491,31 @@ impl Failures {
             root: 0,
             root_start: 0,
             root_end: usize::MAX,
-            texts: Arena::new(allocator),
+            data: Arena::new(allocator),
             position: 0,
         }
     }
 
-    /// Forgets the records of the previous evaluation.
+    /// Forgets the records of the previous evaluation, or piece of a batch.
     pub fn clear(&mut self) {
-        self.begin_piece();
-        self.texts.clear();
-    }
-
-    /// Forgets the records of the previous piece of the batch, but not the texts
-    /// they point to.
-    pub fn begin_piece(&mut self) {
+        self.data.clear();
         self.records.clear();
         self.held.clear();
         self.root_start = 0;
         self.root_end = usize::MAX;
     }
 
-    /// Where the texts of records are, which stay as long as these.
-    pub fn texts(&mut self) -> &mut Arena {
-        &mut self.texts
+    /// Where the data of a record lies that no other memory holds, as long as the
+    /// record.
+    pub fn data(&mut self) -> &mut Arena {
+        &mut self.data
     }
 
-    /// Starts the root `root` of a batch of `rows` rows.
-    pub fn begin_root(&mut self, root: u16, rows: usize) -> KernelResult<()> {
+    /// Starts the root `root`.
+    pub fn begin_root(&mut self, root: u16) -> KernelResult<()> {
         if self.is_dirty {
             self.failed.iter_mut().for_each(|word| *word = 0);
             self.is_dirty = false;
-        }
-        let words = rows.div_ceil(64);
-        if self.failed.len() < words {
-            self.failed.resize(words, 0)?;
         }
         self.root = root;
         self.root_start = self.records.len();
@@ -358,7 +526,7 @@ impl Failures {
             if record.root != root {
                 break;
             }
-            self.repeat(record.row as usize, &record)?;
+            self.repeat(record.row as usize, record)?;
         }
         Ok(())
     }
@@ -406,19 +574,7 @@ impl Failures {
     /// failed before: the exception Java throws first is the cell's.
     #[cold]
     pub fn fail(&mut self, row: usize, error: RowError) -> KernelResult<()> {
-        let [a, b, c, d, e] = error.args;
-        let record = CellError {
-            row: 0,
-            root: 0,
-            kind: error.kind as u16,
-            position: self.position as i64,
-            a,
-            b,
-            c,
-            d,
-            e,
-        };
-        self.repeat(row, &record)
+        self.repeat(row, error.at(self.position))
     }
 
     /// Tells where the query has the expression whose rows fail from now on.
@@ -428,17 +584,20 @@ impl Failures {
     }
 
     /// Records the failure `record` holds as that of `row`, as
-    /// [`Failures::fail`] does.
-    fn repeat(&mut self, row: usize, record: &CellError) -> KernelResult<()> {
+    /// [`Failures::fail`] does: that of a cell which the row reads, say.
+    pub fn repeat(&mut self, row: usize, record: CellError) -> KernelResult<()> {
         if self.is_failed(row) {
             return Ok(());
+        }
+        if self.failed.len() <= row / 64 {
+            self.failed.resize(row / 64 + 1, 0)?;
         }
         if let Some(word) = self.failed.get_mut(row / 64) {
             *word |= 1u64 << (row % 64);
             self.is_dirty = true;
         }
         self.records
-            .push(CellError { row: row as u32, root: self.root, ..*record })?;
+            .push(CellError { row: row as u32, root: self.root, ..record })?;
         Ok(())
     }
 
@@ -476,7 +635,7 @@ mod tests {
         assert_eq!(first.args, [7, 8, 0, 0, 0]);
         let second = RowError::new(ErrorKind::DecimalOperation, [1, 2, 3, 4, 5]);
         for root in 0..2 {
-            failures.begin_root(root, 100).unwrap();
+            failures.begin_root(root).unwrap();
             assert!(!failures.has_root_failures());
             // a kernel after another, so the rows are out of order
             for (row, error) in [(70, first), (3, second), (70, second), (3, first)] {
@@ -497,6 +656,7 @@ mod tests {
                 c,
                 d,
                 e,
+                ..CellError::default()
             }
         };
         assert_eq!(
@@ -508,5 +668,69 @@ mod tests {
                 record(1, 70, first)
             ]
         );
+    }
+
+    /// The rows of `errors`, and the data of each.
+    fn read(errors: &CellErrors) -> Vec<(u32, String)> {
+        assert_eq!(errors.desc.records, errors.records().as_ptr() as u64);
+        assert_eq!(errors.desc.count, errors.records().len() as u64);
+        errors
+            .records()
+            .iter()
+            .map(|error| {
+                assert!(error.data.is_multiple_of(DATA_ALIGNMENT as u64));
+                // SAFETY: the errors keep the data of their records.
+                let data = unsafe { error.data() };
+                (error.row, String::from_utf8(data.to_vec()).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn errors_keep_the_data_of_their_records() {
+        let tas = TestAllocatorState::new();
+        let mut errors = CellErrors::new(tas.allocator());
+        assert_eq!(errors.allocated(), 0);
+        let mut expected = Vec::new();
+        for row in 0..500u32 {
+            // among them one without data
+            let text = "x".repeat(row as usize % 7) + &row.to_string()[(row == 7) as usize..];
+            let error = RowError::of_text(
+                ErrorKind::InconvertibleText,
+                text.as_bytes(),
+                SqlType::VARCHAR,
+                0,
+                0,
+            );
+            let error = CellError { row: 2 * row, ..error.at(9) };
+            if row % 2 == 0 {
+                // SAFETY: the text lives here.
+                unsafe { errors.push(error) }.unwrap();
+            } else {
+                let address = errors.push_unwritten(error).unwrap();
+                // SAFETY: there is room for the text.
+                unsafe { std::ptr::copy(text.as_ptr(), address as *mut u8, text.len()) };
+            }
+            expected.push((2 * row, text));
+        }
+        assert_eq!(read(&errors), expected);
+        // between two rows, and at one
+        for (row, count) in [(401, 201), (400, 200), (1_000, 200)] {
+            errors.truncate(row);
+            assert_eq!(read(&errors), expected[..count]);
+        }
+        let allocated = errors.allocated();
+        for _ in 0..2 {
+            errors.truncate(0);
+            assert_eq!(read(&errors), []);
+            for (row, text) in &expected[..200] {
+                let error = RowError::new(ErrorKind::RegexName, []).with_data(text.as_bytes());
+                // SAFETY: the text lives here.
+                unsafe { errors.push(CellError { row: *row, ..error.at(0) }) }.unwrap();
+            }
+            assert_eq!(read(&errors), expected[..200]);
+        }
+        // the memory serves one batch after another
+        assert_eq!(errors.allocated(), allocated);
     }
 }

@@ -38,7 +38,6 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.map.MapValueMergeFunction;
 import io.questdb.cairo.map.Unordered4Map;
 import io.questdb.cairo.map.Unordered4MapCursor;
-import io.questdb.cairo.map.Unordered8MapCursor;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -51,7 +50,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.kernel.AggregateKernels;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.columns.IntColumn;
-import io.questdb.griffin.engine.functions.columns.LongColumn;
 import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.std.BytecodeAssembler;
@@ -343,7 +341,7 @@ public final class AggregateState implements QuietCloseable {
         return keyed().getKeyOffset();
     }
 
-    /** The source-ordered directory whose sole value is an eight-byte row count. */
+    /** The map of an INT, IPv4 or SYMBOL key whose sole value is an eight-byte row count, or null. */
     @Nullable Unordered4Map rowCountDirectory() {
         return kernels != null && kernels.size() == 1 && kernels.getKernel(0) == AggregateKernels.CountStar
                 && groups instanceof GroupStore.KeyedGroups keyed ? keyed.intDirectory() : null;
@@ -401,16 +399,6 @@ public final class AggregateState implements QuietCloseable {
                     return count;
                 }
             }
-            if (count > 0 && slots != null && slots.holdsSums() && interpolation == null && keyCount == 1 && columns.size() == 2
-                    && columns.getQuick(0) instanceof LongColumn key && key.getColumnIndex() == getKeyOffset()) {
-                final Unordered8MapCursor cursor = keyed().longOutputCursor();
-                if (cursor != null) {
-                    final long sums = buffers.getQuick(1).appendFixedRows(count);
-                    cursor.copyLongLong(buffers.getQuick(0).appendFixedRows(count), sums, count);
-                    GroupSlots.finishSums(sums, count);
-                    return count;
-                }
-            }
             final boolean releasePages = slots != null && interpolation == null && slots.canReleaseOutputPages();
             final DirectLongList states = kernels.rowStates();
             states.clear();
@@ -423,7 +411,7 @@ public final class AggregateState implements QuietCloseable {
                 if (interpolation != null) {
                     interpolation.append(group);
                 }
-                if (slots == null || slots.holdsSums()) {
+                if (slots == null) {
                     states.add(kernels.stateOfGroup(group));
                 } else {
                     final long slot = group.getLong(0);
@@ -654,6 +642,11 @@ public final class AggregateState implements QuietCloseable {
 
     long rowId(BatchView input, long base, int row) {
         return useScanOrder ? input.getRowId(row) : base + row;
+    }
+
+    /** Hands out the groups of {@code that}, a state of the same aggregation, which must stay open until the release. */
+    void useGroups(AggregateState that) {
+        keyed().useMergedShards(that.keyed().maps);
     }
 
     void useMergedShards(ObjList<Map> shards) {

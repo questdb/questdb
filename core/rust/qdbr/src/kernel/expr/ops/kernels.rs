@@ -36,6 +36,12 @@
 //! vector padded with zeros, so every formula is total: it never panics on
 //! any lane, whatever value it holds.
 //!
+//! A formula of more than a few instructions is a closure marked
+//! `#[inline(always)]`. The compiler judges any other closure, and the shim
+//! that makes a function an `impl Fn`, by its size, and compiles one that it
+//! leaves out of the loop for the baseline of x86-64: a long formula, the one
+//! with the most to gain, would run on SSE2 on every tier.
+//!
 //! A formula that has no vector instructions, such as a division or the
 //! `StrictMath` functions, computes lane by lane through [`per_lane1`] and
 //! [`per_lane2`].
@@ -45,8 +51,10 @@
 //! cold path that records the failures of the selected rows.
 
 use std::marker::PhantomData;
+use std::simd::cmp::SimdPartialOrd;
 use std::simd::num::SimdUint;
 use std::simd::{Mask, MaskElement, Select, Simd, SimdCast, SimdElement};
+use std::sync::atomic::{compiler_fence, Ordering};
 
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{Failures, RowError};
@@ -102,7 +110,11 @@ pub fn is_true(value: V<u8>) -> Mask<i8, LANES> {
 /// Computes `f` on each lane of `a`, for a formula with no vector form.
 #[inline(always)]
 pub fn per_lane1<A: Lane, R: Lane>(a: V<A>, f: impl Fn(A) -> R) -> V<R> {
-    V::from_array(a.to_array().map(f))
+    let mut out = [R::default(); LANES];
+    for (out, a) in out.iter_mut().zip(a.to_array()) {
+        *out = f(a);
+    }
+    V::from_array(out)
 }
 
 /// Computes `f` on each pair of lanes of `a` and `b`, for a formula with no
@@ -149,14 +161,32 @@ pub fn sparse<'a>(sel: Sel<'a>, rows: usize) -> Option<&'a [u32]> {
 #[inline(always)]
 pub fn lanes(rows: &[u32]) -> (Simd<usize, LANES>, Mask<isize, LANES>) {
     let indexes = Simd::<u32, LANES>::load_or_default(rows).cast::<usize>();
-    let enable = Mask::from_bitmask(ALL_LANES >> (LANES - rows.len().min(LANES)));
-    (indexes, enable)
+    // only AVX-512 makes a mask of bits at once
+    let numbers = Simd::<isize, LANES>::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+    (indexes, numbers.simd_lt(Simd::splat(rows.len() as isize)))
+}
+
+/// Whether every lane is enabled and holds one of the first `count` rows,
+/// which all but the last lanes of a batch do. A load or a store per lane then
+/// takes less than half the time of a masked gather or scatter, for which the
+/// compiler tests and branches lane by lane on NEON and AVX2.
+#[inline(always)]
+fn are_all_within(rows: Simd<usize, LANES>, enable: Mask<isize, LANES>, count: usize) -> bool {
+    (enable & rows.simd_lt(Simd::splat(count))).all()
 }
 
 /// The values of `values` at the rows of the enabled lanes, zero in the
 /// others; a row outside `values` reads zero.
 #[inline(always)]
 pub fn gather<T: Lane>(values: &[T], rows: Simd<usize, LANES>, enable: Mask<isize, LANES>) -> V<T> {
+    if are_all_within(rows, enable, values.len()) {
+        let mut out = [T::default(); LANES];
+        for (out, row) in out.iter_mut().zip(rows.to_array()) {
+            // SAFETY: `values` holds every row.
+            *out = unsafe { *values.get_unchecked(row) };
+        }
+        return V::from_array(out);
+    }
     V::gather_select(values, enable, rows, splat(T::default()))
 }
 
@@ -169,6 +199,13 @@ pub fn scatter<T: Lane>(
     rows: Simd<usize, LANES>,
     enable: Mask<isize, LANES>,
 ) {
+    if are_all_within(rows, enable, values.len()) {
+        for (row, value) in rows.to_array().into_iter().zip(value.to_array()) {
+            // SAFETY: `values` holds every row.
+            unsafe { *values.get_unchecked_mut(row) = value };
+        }
+        return;
+    }
     value.scatter_select(values, enable, rows)
 }
 
@@ -209,6 +246,35 @@ impl<'a, T: Lane> Operand<'a, T> {
     }
 }
 
+/// The rows a dense loop computes at a step where [`is_paired`].
+const PAIR: usize = 2 * LANES;
+
+/// Whether the dense loop of a formula computes two vectors at a step: when
+/// their values fill a cache line of 128 bytes, see [`store_pair`], and the
+/// formula is light, as a longer one would run out of registers.
+const fn is_paired<R>(is_light: bool) -> bool {
+    is_light && size_of::<R>() * PAIR == 128
+}
+
+/// Stores two vectors in `target`, the second one first: Apple's cores, whose
+/// cache lines have 128 bytes, compute a column that is not in the caches faster
+/// when a loop writes the second half of each line before the first.
+#[inline(always)]
+fn store_pair<T: Lane>(first: V<T>, second: V<T>, target: &mut [T; PAIR]) {
+    let (low, high) = target.split_at_mut(LANES);
+    second.copy_to_slice(high);
+    // no instruction, but the compiler keeps the order
+    compiler_fence(Ordering::SeqCst);
+    first.copy_to_slice(low);
+}
+
+/// The two vectors of `values`.
+#[inline(always)]
+fn load_pair<T: Lane>(values: &[T; PAIR]) -> (V<T>, V<T>) {
+    let (first, second) = values.split_at(LANES);
+    (V::from_slice(first), V::from_slice(second))
+}
+
 /// The first `tail.len()` lanes of a vector from `tail`, fewer than
 /// [`LANES`] values, and zeros.
 #[inline(always)]
@@ -231,10 +297,25 @@ pub fn map1<A: Lane, R: Lane, F: Fn(V<A>) -> V<R> + Copy>(
     out: &mut Vector,
     f: F,
 ) -> KernelResult<()> {
-    dispatch(cx.tier, Map1 { cx, a, out, f, types: PhantomData })
+    run_map1::<A, R, F, false>(cx, a, out, f)
 }
 
-struct Map1<'a, 'c, A, R, F> {
+/// As [`map1`], for a formula that takes a few vector instructions when
+/// `IS_LIGHT`, see [`Kernel::is_light`](crate::kernel::expr::registry::Kernel::is_light).
+#[inline(always)]
+pub fn run_map1<A: Lane, R: Lane, F: Fn(V<A>) -> V<R> + Copy, const IS_LIGHT: bool>(
+    cx: &Cx,
+    a: &Vector,
+    out: &mut Vector,
+    f: F,
+) -> KernelResult<()> {
+    dispatch(
+        cx.tier,
+        Map1::<_, _, _, IS_LIGHT> { cx, a, out, f, types: PhantomData },
+    )
+}
+
+struct Map1<'a, 'c, A, R, F, const IS_LIGHT: bool> {
     cx: &'a Cx<'c>,
     a: &'a Vector,
     out: &'a mut Vector,
@@ -242,7 +323,9 @@ struct Map1<'a, 'c, A, R, F> {
     types: PhantomData<(A, R)>,
 }
 
-impl<A: Lane, R: Lane, F: Fn(V<A>) -> V<R> + Copy> SimdTask for Map1<'_, '_, A, R, F> {
+impl<A: Lane, R: Lane, F: Fn(V<A>) -> V<R> + Copy, const IS_LIGHT: bool> SimdTask
+    for Map1<'_, '_, A, R, F, IS_LIGHT>
+{
     type Output = KernelResult<()>;
 
     #[inline(always)]
@@ -260,7 +343,7 @@ impl<A: Lane, R: Lane, F: Fn(V<A>) -> V<R> + Copy> SimdTask for Map1<'_, '_, A, 
             }
             return Ok(());
         }
-        map_dense(xs, ys, f);
+        map_dense::<_, _, IS_LIGHT>(xs, ys, f);
         Ok(())
     }
 }
@@ -268,7 +351,20 @@ impl<A: Lane, R: Lane, F: Fn(V<A>) -> V<R> + Copy> SimdTask for Map1<'_, '_, A, 
 /// Applies `f` to every value of `xs`, into `ys` of the same length; the
 /// caller runs it inside a tier.
 #[inline(always)]
-fn map_dense<A: Lane, R: Lane>(xs: &[A], ys: &mut [R], f: impl Fn(V<A>) -> V<R>) {
+fn map_dense<A: Lane, R: Lane, const IS_LIGHT: bool>(
+    mut xs: &[A],
+    mut ys: &mut [R],
+    f: impl Fn(V<A>) -> V<R>,
+) {
+    if const { is_paired::<R>(IS_LIGHT) } {
+        let (x_pairs, x_rest) = xs.as_chunks::<PAIR>();
+        let (y_pairs, y_rest) = ys.as_chunks_mut::<PAIR>();
+        for (y, x) in y_pairs.iter_mut().zip(x_pairs) {
+            let (a, b) = load_pair(x);
+            store_pair(f(a), f(b), y);
+        }
+        (xs, ys) = (x_rest, y_rest);
+    }
     let (x_chunks, x_tail) = xs.as_chunks::<LANES>();
     let (y_chunks, y_tail) = ys.as_chunks_mut::<LANES>();
     for (y, x) in y_chunks.iter_mut().zip(x_chunks) {
@@ -289,10 +385,31 @@ pub fn map2<A: Lane, B: Lane, R: Lane, F: Fn(V<A>, V<B>) -> V<R> + Copy>(
     out: &mut Vector,
     f: F,
 ) -> KernelResult<()> {
-    dispatch(cx.tier, Map2 { cx, a, b, out, f, types: PhantomData })
+    run_map2::<A, B, R, F, false>(cx, a, b, out, f)
 }
 
-struct Map2<'a, 'c, A, B, R, F> {
+/// As [`map2`], for a formula that is light when `IS_LIGHT`, see [`run_map1`].
+#[inline(always)]
+pub fn run_map2<
+    A: Lane,
+    B: Lane,
+    R: Lane,
+    F: Fn(V<A>, V<B>) -> V<R> + Copy,
+    const IS_LIGHT: bool,
+>(
+    cx: &Cx,
+    a: &Vector,
+    b: &Vector,
+    out: &mut Vector,
+    f: F,
+) -> KernelResult<()> {
+    dispatch(
+        cx.tier,
+        Map2::<_, _, _, _, IS_LIGHT> { cx, a, b, out, f, types: PhantomData },
+    )
+}
+
+struct Map2<'a, 'c, A, B, R, F, const IS_LIGHT: bool> {
     cx: &'a Cx<'c>,
     a: &'a Vector,
     b: &'a Vector,
@@ -301,8 +418,8 @@ struct Map2<'a, 'c, A, B, R, F> {
     types: PhantomData<(A, B, R)>,
 }
 
-impl<A: Lane, B: Lane, R: Lane, F: Fn(V<A>, V<B>) -> V<R> + Copy> SimdTask
-    for Map2<'_, '_, A, B, R, F>
+impl<A: Lane, B: Lane, R: Lane, F: Fn(V<A>, V<B>) -> V<R> + Copy, const IS_LIGHT: bool> SimdTask
+    for Map2<'_, '_, A, B, R, F, IS_LIGHT>
 {
     type Output = KernelResult<()>;
 
@@ -328,19 +445,30 @@ impl<A: Lane, B: Lane, R: Lane, F: Fn(V<A>, V<B>) -> V<R> + Copy> SimdTask
         }
         // one loop of its own for each shape of the operands
         match (x, y) {
-            (Operand::Dense(xs), Operand::Scalar(y)) => map_dense(
+            (Operand::Dense(xs), Operand::Scalar(y)) => map_dense::<_, _, IS_LIGHT>(
                 xs,
                 zs,
                 #[inline(always)]
                 |x: V<A>| f(x, y),
             ),
-            (Operand::Scalar(x), Operand::Dense(ys)) => map_dense(
+            (Operand::Scalar(x), Operand::Dense(ys)) => map_dense::<_, _, IS_LIGHT>(
                 ys,
                 zs,
                 #[inline(always)]
                 |y: V<B>| f(x, y),
             ),
-            (Operand::Dense(xs), Operand::Dense(ys)) => {
+            (Operand::Dense(mut xs), Operand::Dense(mut ys)) => {
+                let mut zs = zs;
+                if const { is_paired::<R>(IS_LIGHT) } {
+                    let (x_pairs, x_rest) = xs.as_chunks::<PAIR>();
+                    let (y_pairs, y_rest) = ys.as_chunks::<PAIR>();
+                    let (z_pairs, z_rest) = zs.as_chunks_mut::<PAIR>();
+                    for ((z, x), y) in z_pairs.iter_mut().zip(x_pairs).zip(y_pairs) {
+                        let ((a, b), (c, d)) = (load_pair(x), load_pair(y));
+                        store_pair(f(a, c), f(b, d), z);
+                    }
+                    (xs, ys, zs) = (x_rest, y_rest, z_rest);
+                }
                 let (x_chunks, x_tail) = xs.as_chunks::<LANES>();
                 let (y_chunks, y_tail) = ys.as_chunks::<LANES>();
                 let (z_chunks, z_tail) = zs.as_chunks_mut::<LANES>();
@@ -560,26 +688,14 @@ macro_rules! kernel1 {
                 name: stringify!($name),
                 can_fail: false,
                 is_light: $is_light,
-                run: {
-                    #[inline(always)]
-                    fn formula(
-                        $x: $crate::kernel::expr::ops::kernels::V<$a>,
-                    ) -> $crate::kernel::expr::ops::kernels::V<$r> {
-                        $body
-                    }
-                    fn run(
-                        cx: &mut $crate::kernel::expr::registry::Cx<'_>,
-                        args: &$crate::kernel::expr::registry::Args<'_>,
-                        out: &mut $crate::kernel::expr::vector::Vector,
-                    ) -> $crate::kernel::error::KernelResult<()> {
-                        $crate::kernel::expr::ops::kernels::map1::<$a, $r, _>(
-                            cx,
-                            args.get(0)?,
-                            out,
-                            formula,
-                        )
-                    }
-                    run
+                run: |cx, args, out| {
+                    $crate::kernel::expr::ops::kernels::run_map1::<$a, $r, _, $is_light>(
+                        cx,
+                        args.get(0)?,
+                        out,
+                        #[inline(always)]
+                        |$x| $body,
+                    )
                 },
             };
     };
@@ -602,28 +718,15 @@ macro_rules! kernel2 {
                 name: stringify!($name),
                 can_fail: false,
                 is_light: $is_light,
-                run: {
-                    #[inline(always)]
-                    fn formula(
-                        $x: $crate::kernel::expr::ops::kernels::V<$a>,
-                        $y: $crate::kernel::expr::ops::kernels::V<$b>,
-                    ) -> $crate::kernel::expr::ops::kernels::V<$r> {
-                        $body
-                    }
-                    fn run(
-                        cx: &mut $crate::kernel::expr::registry::Cx<'_>,
-                        args: &$crate::kernel::expr::registry::Args<'_>,
-                        out: &mut $crate::kernel::expr::vector::Vector,
-                    ) -> $crate::kernel::error::KernelResult<()> {
-                        $crate::kernel::expr::ops::kernels::map2::<$a, $b, $r, _>(
-                            cx,
-                            args.get(0)?,
-                            args.get(1)?,
-                            out,
-                            formula,
-                        )
-                    }
-                    run
+                run: |cx, args, out| {
+                    $crate::kernel::expr::ops::kernels::run_map2::<$a, $b, $r, _, $is_light>(
+                        cx,
+                        args.get(0)?,
+                        args.get(1)?,
+                        out,
+                        #[inline(always)]
+                        |$x, $y| $body,
+                    )
                 },
             };
     };

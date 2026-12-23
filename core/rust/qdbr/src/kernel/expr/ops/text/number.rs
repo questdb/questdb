@@ -260,15 +260,14 @@ pub fn inconvertible_text(
     position: i64,
 ) -> RowError {
     let types = source.code() as u32 as i64 | (target.code() as i64) << 32;
-    RowError::new(
+    // SAFETY: a row's view points at its text for as long as the evaluation.
+    let text = unsafe { text.bytes(encoding) };
+    RowError::of_text(
         ErrorKind::InconvertibleText,
-        [
-            text.address() as i64,
-            text.len() as i64,
-            encoding.code() as i64,
-            types,
-            position,
-        ],
+        text,
+        encoding,
+        types,
+        position,
     )
 }
 

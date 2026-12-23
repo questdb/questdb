@@ -26,7 +26,6 @@ package io.questdb.griffin.batch;
 
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
-import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
@@ -35,8 +34,9 @@ import io.questdb.std.ObjList;
  * collects it as it writes the program, and {@link NativeExecutionValues} provides it to each execution:
  * <ul>
  * <li>the {@link NativeSlot slots}, the values an execution fixes as it opens;
- * <li>the host calls, the functions of the server the program calls by their number here, see {@link NativeHost};
- * <li>the fields of the RECORD columns of the input, which the program reads as columns after those of the input;
+ * <li>the {@link ServerColumns server columns}, whose values Java computes, which the program reads as columns after those
+ * of the input;
+ * <li>the fields of the RECORD columns of the input, which the program reads as columns after the server columns;
  * <li>whether the program draws random values, from the sequence of the execution.
  * </ul>
  * The locals serve the lowering alone: a call that reads one of its arguments more than once evaluates it once, see
@@ -47,8 +47,8 @@ public final class NativeBindings {
     private static final int LOCAL_COLUMN_ID = Integer.MAX_VALUE;
     private final IntList fieldColumns = new IntList();
     private final IntList fieldIndexes = new IntList();
-    private final ObjList<FunctionExpression> hostCalls = new ObjList<>();
     private final IntList locals = new IntList();
+    private final ObjList<BoundExpression> serverExpressions = new ObjList<>();
     private final ObjList<NativeSlot> slots = new ObjList<>();
     private boolean isRandom;
 
@@ -66,8 +66,25 @@ public final class NativeBindings {
     }
 
     /**
+     * Takes from {@code expressions}, before their lowering, those that Java computes: the ones that call a function of
+     * the server, and beside them the ones that draw random values, as the draws of a row and its calls keep their order.
+     */
+    void findServerExpressions(ObjList<BoundExpression> expressions) {
+        boolean hasServerCalls = false;
+        for (int i = 0, n = expressions.size(); i < n && !hasServerCalls; i++) {
+            hasServerCalls = NativeExecutionLowering.callsServer(expressions.getQuick(i));
+        }
+        for (int i = 0, n = expressions.size(); i < n && hasServerCalls; i++) {
+            final BoundExpression expression = expressions.getQuick(i);
+            if ((expression.getFunctionFlags() & BoundExpression.RANDOM) != 0 || NativeExecutionLowering.callsServer(expression)) {
+                serverExpressions.add(expression);
+            }
+        }
+    }
+
+    /**
      * The number of the INT field {@code field} of the RECORD column {@code column} of the input, which the program
-     * reads as the column of that number after those of the input.
+     * reads as the column of that number after the server columns.
      */
     int field(int column, int field) {
         for (int i = 0, n = fieldColumns.size(); i < n; i++) {
@@ -88,24 +105,19 @@ public final class NativeBindings {
         return fieldIndexes.getQuick(number);
     }
 
-    ObjList<FunctionExpression> getHostCalls() {
-        return hostCalls;
-    }
-
     /** The instruction whose value {@code column} names, or -1 for a column of the input. */
     int getLocal(ColumnExpression column) {
         final int number = LOCAL_COLUMN_ID - column.getColumnId();
         return number < locals.size() ? locals.getQuick(number) : -1;
     }
 
-    ObjList<NativeSlot> getSlots() {
-        return slots;
+    /** The expressions of the server columns, by their number. */
+    ObjList<BoundExpression> getServerExpressions() {
+        return serverExpressions;
     }
 
-    /** The number by which the program calls the function of {@code call}. */
-    int hostCall(FunctionExpression call) {
-        hostCalls.add(call);
-        return hostCalls.size() - 1;
+    ObjList<NativeSlot> getSlots() {
+        return slots;
     }
 
     /** An expression that names the value of {@code instruction}, of {@code type}, which a LET evaluates before. */
@@ -114,9 +126,9 @@ public final class NativeBindings {
         return new ColumnExpression().of(LOCAL_COLUMN_ID - locals.size() + 1, type, position);
     }
 
-    /** Whether the program calls functions of the server. */
-    boolean hasHostCalls() {
-        return hostCalls.size() > 0;
+    /** Whether Java computes values for the program, which call functions of the server. */
+    boolean hasServerColumns() {
+        return serverExpressions.size() > 0;
     }
 
     void markRandom() {

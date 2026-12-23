@@ -27,8 +27,9 @@
 //! identical results; it never ships. Its slot scans are its own, not the
 //! ones the tiers share.
 
-use super::{KeyRange, RowMask, SetBits, Simd, Words, CHUNK, TUPLE_PADDING};
+use super::{shuffle_each, KeyRange, RowMask, SetBits, Simd, Words, CHUNK, TUPLE_PADDING};
 use crate::kernel::hash::hash_word;
+use std::simd::u8x16;
 
 #[derive(Clone, Copy)]
 pub struct Scalar;
@@ -107,6 +108,10 @@ impl Simd for Scalar {
                     .position(|tuple| u32::from_le_bytes(*tuple) == key)
             })
             .map_or(end, |i| begin + i)
+    }
+
+    fn shuffle(self, table: u8x16, indexes: u8x16) -> u8x16 {
+        shuffle_each(table, indexes)
     }
 
     fn compress(self, mask: &RowMask, base: usize, out: &mut [i32], mut written: usize) -> usize {

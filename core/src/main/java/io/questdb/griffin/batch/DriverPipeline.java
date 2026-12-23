@@ -27,7 +27,6 @@ package io.questdb.griffin.batch;
 import io.questdb.cairo.CairoException;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
-import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -113,37 +112,36 @@ final class DriverPipeline extends StageChain {
             needsInputCheck = false;
         }
         demand = Long.MAX_VALUE;
-        final TaskWait.Sink waitSink = TaskWait.current();
         final int stage;
         BatchView input;
         if (resumableStages.notEmpty()) {
             stage = resumableStages.pop();
             input = pendingInputs.popLast();
         } else if (endingStage >= 0) {
-            return endMorsel(sink, stageOutputs, stageCount, waitSink);
+            return endMorsel(sink, stageOutputs, stageCount);
         } else {
             stage = 0;
             source.demand(tellDemand(0, stageCount));
-            ProgressWait.injectPending(pendingInjection, this, waitSink, -1);
+            injectPending(-1);
             input = source.next();
             if (input == null) {
                 endingStage = 0;
-                return endMorsel(sink, stageOutputs, stageCount, waitSink);
+                return endMorsel(sink, stageOutputs, stageCount);
             }
         }
-        return deliver(sink, runStages(stage, input, stageOutputs, stageCount, waitSink), stageCount, waitSink);
+        return deliver(sink, runStages(stage, input, stageOutputs, stageCount), stageCount);
     }
 
     /**
      * Hands {@code output}, the output of the last stage or null for none, to {@code sink}.
      */
-    private Step deliver(Consumer<BatchView> sink, @Nullable BatchView output, int stageCount, @Nullable TaskWait.Sink waitSink) {
+    private Step deliver(Consumer<BatchView> sink, @Nullable BatchView output, int stageCount) {
         assert finishStage < 0 : "an operator of a driver ended its output early";
         if (output == null) {
             return Step.NO_OUTPUT;
         }
         try {
-            ProgressWait.injectPending(pendingInjection, this, waitSink, stageCount);
+            injectPending(stageCount);
             sink.accept(output);
         } catch (QueryPendingException pending) {
             resumableStages.push(stageCount);
@@ -158,17 +156,17 @@ final class DriverPipeline extends StageChain {
      * stages after it, and ends with the morsel once the last ended it. A stage that meets a wait ends the morsel again
      * on the next advance.
      */
-    private Step endMorsel(Consumer<BatchView> sink, ObjList<BatchView> stageOutputs, int stageCount, @Nullable TaskWait.Sink waitSink) {
+    private Step endMorsel(Consumer<BatchView> sink, ObjList<BatchView> stageOutputs, int stageCount) {
         while (endingStage < stageCount) {
             final int stage = endingStage;
             final BatchView output = stageOutputs.getQuick(stage);
-            ProgressWait.injectPending(pendingInjection, this, waitSink, stage);
+            injectPending(stage);
             tellDemand(stage, stageCount);
             if (operators.getQuick(stage).endMorsel(output) == BatchOperator.Progress.NEED_INPUT) {
                 endingStage++;
             }
             if (output.getRowCount() > 0) {
-                return deliver(sink, runStages(stage + 1, output, stageOutputs, stageCount, waitSink), stageCount, waitSink);
+                return deliver(sink, runStages(stage + 1, output, stageOutputs, stageCount), stageCount);
             }
         }
         endingStage = -1;

@@ -76,13 +76,14 @@ use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
 use std::simd::{Mask, Select, Simd, StdFloat};
 
+use crate::kernel::expr::ops::cast::{small_d2l, small_l2d};
 use crate::kernel::expr::ops::fdlibm::{
     self as scalar, AT, ATANHI, ATANLO, BP, C1, C2, C3, C4, C5, C6, CP, CP_H, CP_L, DP_H, DP_L,
     HUGE, INVLN2, INVPIO2, IVLN10, L1, L2, L3, L4, L5, L6, LG1, LG2, LG2_FULL, LG2_H, LG2_L, LG3,
     LG4, LG5, LG6, LG7, LN2HI, LN2LO, LN2_HI, LN2_LO, LOG10_2HI, LOG10_2LO, ONE_THIRD, O_THRESHOLD,
     P1, P2, P3, P4, P5, PI, PIO2_1, PIO2_1T, PIO2_2, PIO2_2T, PIO2_3, PIO2_3T, PIO2_HI, PIO2_LO,
-    PIO4, PIO4LO, PIO4_HI, PI_LO, PI_O_2, PS0, PS1, PS2, PS3, PS4, PS5, QS1, QS2, QS3, QS4, S1, S2,
-    S3, S4, S5, S6, T, TWO53, TWO54, TWOM1000, U_THRESHOLD,
+    PIO4, PIO4LO, PIO4_HI, PI_LO, PS0, PS1, PS2, PS3, PS4, PS5, QS1, QS2, QS3, QS4, S1, S2, S3, S4,
+    S5, S6, T, TWO53, TWO54, TWOM1000, U_THRESHOLD,
 };
 use crate::kernel::expr::ops::kernels::LANES;
 
@@ -226,10 +227,10 @@ fn kernel_tan(x: F, y: F, iy: I) -> F {
     let r = y1 + z * (s * (r + v) + y1);
     let r = r + f(T[0]) * s;
     let w = x1 + r;
-    let iy_f = iy.cast::<f64>();
+    let iy_f = small_l2d(iy);
     // the one division of each form: w*w/(w+v) for big, -1/w for iy == -1
     let quotient = big.select(w * w, f(-1.0)) / big.select(w + iy_f, w);
-    let sign = (n(1) - ((hx >> 30) & n(2))).cast::<f64>();
+    let sign = small_l2d(n(1) - ((hx >> 30) & n(2)));
     let big_value = sign * (iy_f - f(2.0) * (x1 - (quotient - r)));
     // -1/(x+r), accurately
     let z_hi = clear_lo(w);
@@ -274,8 +275,8 @@ fn rem_pio2(x: F, hx: I, ix: I) -> (I, F, F) {
     let near_y0 = near_z - near_tail;
     let near_y1 = (near_z - near_y0) - near_tail;
     // |x| <= 2^19 * pi/2
-    let quadrants = (t * f(INVPIO2) + f(0.5)).cast::<i64>();
-    let fq = quadrants.cast::<f64>();
+    let fq = (t * f(INVPIO2) + f(0.5)).trunc();
+    let quadrants = small_d2l(fq);
     let w1 = fq * f(PIO2_1);
     let mut r = t - w1;
     let mut w = fq * f(PIO2_1T);
@@ -504,30 +505,30 @@ pub fn acos(x: F) -> F {
 // atan, atan2
 // ---------------------------------------------------------------------------
 
-/// `atan(x)` for the lanes with `|x| < 2^66`.
+/// `atan(x)` for the lanes with `0 <= x < 2^66`, whose high words are `hx`.
+/// fdlibm returns an `x` below 2^-29 itself, which is what the formula rounds to.
 #[inline(always)]
-fn atan_finite(x: F, hx: I, ix: I) -> F {
-    let ax = x.abs();
-    // the interval of |x| that the reduction picks: below 7/16 none, then
+fn atan_positive(x: F, hx: I) -> F {
+    // the interval of x that the reduction picks: below 7/16 none, then
     // around 0.5, 1, 1.5 and infinity
-    let below_7_16 = ix.simd_lt(n(0x3fdc_0000));
-    let below_39_16 = ix.simd_lt(n(0x4003_8000));
-    // the numerator and the denominator of what |x| reduces to, and the
+    let below_7_16 = hx.simd_lt(n(0x3fdc_0000));
+    let below_39_16 = hx.simd_lt(n(0x4003_8000));
+    // the numerator and the denominator of what x reduces to, and the
     // arctangent of the interval's centre
     let (numerator, denominator, atan_hi, atan_lo) = if !below_39_16.any() {
-        (f(-1.0), ax, f(ATANHI[3]), f(ATANLO[3]))
+        (f(-1.0), x, f(ATANHI[3]), f(ATANLO[3]))
     } else if below_7_16.all() {
         let (even, odd) = atan_terms(x);
-        return atan_tiny(x, ix, x - x * (even + odd));
+        return x - x * (even + odd);
     } else {
-        let below_11_16 = ix.simd_lt(n(0x3fe6_0000));
-        let below_19_16 = ix.simd_lt(n(0x3ff3_0000));
+        let below_11_16 = hx.simd_lt(n(0x3fe6_0000));
+        let below_19_16 = hx.simd_lt(n(0x3ff3_0000));
         let pick = |a: F, b: F, c: F, d: F| {
             below_19_16.select(below_11_16.select(a, b), below_39_16.select(c, d))
         };
         (
-            pick(f(2.0) * ax - f(1.0), ax - f(1.0), ax - f(1.5), f(-1.0)),
-            pick(f(2.0) + ax, ax + f(1.0), f(1.0) + f(1.5) * ax, ax),
+            pick(f(2.0) * x - f(1.0), x - f(1.0), x - f(1.5), f(-1.0)),
+            pick(f(2.0) + x, x + f(1.0), f(1.0) + f(1.5) * x, x),
             pick(f(ATANHI[0]), f(ATANHI[1]), f(ATANHI[2]), f(ATANHI[3])),
             pick(f(ATANLO[0]), f(ATANLO[1]), f(ATANLO[2]), f(ATANLO[3])),
         )
@@ -536,8 +537,7 @@ fn atan_finite(x: F, hx: I, ix: I) -> F {
     let (even, odd) = atan_terms(xr);
     let tail = xr * (even + odd);
     let reduced = atan_hi - ((tail - atan_lo) - xr);
-    let reduced = hx.simd_lt(n(0)).select(-reduced, reduced);
-    atan_tiny(x, ix, below_7_16.select(xr - tail, reduced))
+    below_7_16.select(xr - tail, reduced)
 }
 
 /// The two halves of the polynomial of `atan` at `x`.
@@ -552,18 +552,11 @@ fn atan_terms(x: F) -> (F, F) {
     (even, odd)
 }
 
-/// `value`, and `x` where `|x| < 2^-29`.
-#[inline(always)]
-fn atan_tiny(x: F, ix: I, value: F) -> F {
-    ix.simd_lt(n(0x3e20_0000)).select(x, value)
-}
-
 /// The arctangent of `x`, as `StrictMath.atan`.
 #[inline(always)]
 pub fn atan(x: F) -> F {
-    let hx = hi(x);
-    let ix = hx & n(0x7fff_ffff);
-    let out = atan_finite(x, hx, ix);
+    let ix = hi(x) & n(0x7fff_ffff);
+    let out = atan_positive(x.abs(), ix).copysign(x);
     // |x| >= 2^66
     let rare = numbers(ix.simd_ge(n(0x4410_0000)), x);
     if rare.any() {
@@ -578,29 +571,21 @@ pub fn atan(x: F) -> F {
 pub fn atan2(y: F, x: F) -> F {
     let hx = hi(x);
     let ix = hx & n(0x7fff_ffff);
-    let hy = hi(y);
-    let iy = hy & n(0x7fff_ffff);
-    // 2*sign(x) + sign(y)
-    let m = ((hy >> 31) & n(1)) | ((hx >> 30) & n(2));
-    let k = (iy - ix) >> 20;
+    let iy = hi(y) & n(0x7fff_ffff);
     let q = (y / x).abs();
-    let hq = hi(q);
-    let z = atan_finite(q, hq, hq & n(0x7fff_ffff));
-    // |y/x| > 2^60 gives pi/2; |y|/x < -2^60 gives 0
-    let z = k.simd_gt(n(60)).select(
-        f(PI_O_2) + f(0.5) * f(PI_LO),
-        (hx.simd_lt(n(0)) & k.simd_lt(n(-60))).select(f(0.0), z),
-    );
-    let out = quadrant(m, z, -z, f(PI) - (z - f(PI_LO)), (z - f(PI_LO)) - f(PI));
-    let nan = x.is_nan() | y.is_nan();
-    let out = nan.select(x + y, out);
-    // an infinity, a zero, or a subnormal as small as its high word shows
-    let is_usual = |high: I| {
-        (high - n(1))
+    let z = atan_positive(q, hi(q));
+    let z = hx.simd_lt(n(0)).select(f(PI) - (z - f(PI_LO)), z);
+    let out = z.copysign(y);
+    let is_in = |word: I, from: i64, to: i64| {
+        (word - n(from))
             .cast::<u64>()
-            .simd_lt(Simd::splat(0x7ff0_0000 - 1))
+            .simd_lt(Simd::splat((to - from) as u64))
     };
-    let rare = !(nan | is_usual(ix) & is_usual(iy));
+    // an infinity, a zero, or a subnormal as small as its high word shows
+    let is_usual = |high: I| is_in(high, 1, 0x7ff0_0000);
+    // fdlibm does not divide numbers whose exponents are more than 60 apart
+    let is_near = is_in(iy - ix, -60 << 20, 61 << 20);
+    let rare = numbers(numbers(!(is_usual(ix) & is_usual(iy) & is_near), x), y);
     if rare.any() {
         per_lane2(y, x, out, rare, scalar::atan2)
     } else {
@@ -624,9 +609,9 @@ pub fn exp(x: F) -> F {
     let reduce = ix.simd_gt(n(0x3fd6_2e42));
     let near = ix.simd_lt(n(0x3ff0_a2b2));
     let half = negative.select(f(-0.5), f(0.5));
-    let far = (f(INVLN2) * x + half).cast::<i64>();
-    let k = reduce.select(near.select(negative.select(n(-1), n(1)), far), n(0));
-    let t = k.cast::<f64>();
+    let far = (f(INVLN2) * x + half).trunc();
+    let t = reduce.select(near.select(negative.select(f(-1.0), f(1.0)), far), f(0.0));
+    let k = small_d2l(t);
     // with k = 0, hi = x - 0 = x and lo = 0, which fdlibm's k = 0 form uses
     let hi_part = x - t * f(LN2HI[0]);
     let lo_part = t * f(LN2LO[0]);
@@ -681,7 +666,7 @@ fn log_normal(x: F, k0: I) -> F {
     let x = with_hi(x, hx | (i ^ n(0x3ff0_0000)));
     let k = k + (i >> 20);
     let fr = x - f(1.0);
-    let dk = k.cast::<f64>();
+    let dk = small_l2d(k);
     let s = fr / (f(2.0) + fr);
     let z = s * s;
     let w = z * z;
@@ -755,7 +740,7 @@ pub fn log10(x: F) -> F {
     // n = ilogb(x), plus one when negative, and x / 2^n
     let i = k.simd_lt(n(0)).select(n(1), n(0));
     let reduced = with_hi(scaled, (hs & n(0x000f_ffff)) | ((n(0x3ff) - i) << 20));
-    let y = (k + i).cast::<f64>();
+    let y = small_l2d(k + i);
     let z = y * f(LOG10_2LO) + f(IVLN10) * log_normal(reduced, n(0));
     let out = x.is_nan().select(x, z + y * f(LOG10_2HI));
     if rare.any() {
@@ -856,7 +841,7 @@ pub fn pow(x: F, y: F) -> F {
     let p_l = v - (p_h - u);
     let z_h = f(CP_H) * p_h;
     let z_l = f(CP_L) * p_h + p_l * f(CP) + dp_l;
-    let t = exponent.cast::<f64>();
+    let t = small_l2d(exponent);
     let t1 = clear_lo(((z_h + z_l) + dp_h) + t);
     let t2 = z_l - (((t1 - t) - dp_h) - z_h);
 

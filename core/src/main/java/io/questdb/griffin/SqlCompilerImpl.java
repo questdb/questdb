@@ -87,11 +87,9 @@ import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cutlass.parquet.CopyExportRequestTask;
 import io.questdb.griffin.batch.BatchExecution;
 import io.questdb.griffin.batch.BatchPlan;
-import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.bind.ExpiryPolicyBinder;
 import io.questdb.griffin.bind.SqlBinder;
 import io.questdb.griffin.bind.UpdateTarget;
-import io.questdb.griffin.engine.ExplainPlanFactory;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.StaleViewCheckFactory;
 import io.questdb.griffin.engine.ops.AlterOperation;
@@ -7564,9 +7562,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     updateQueryModel,
                     executionContext
             );
-            return recordCursorFactory instanceof BatchRecordCursorFactory
-                    ? new ExplainPlanFactory(recordCursorFactory, model.getFormat())
-                    : planner.generateExplain(updateQueryModel, recordCursorFactory, model.getFormat());
+            return planner.generateExplain(updateQueryModel, recordCursorFactory, model.getFormat());
         }
         final QueryModel queryModel = innerModel.getQueryModel();
         executionContext.setLiveViewCompileMode(innerModel.getModelType() == ExecutionModel.CREATE_LIVE_VIEW

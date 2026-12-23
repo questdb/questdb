@@ -43,6 +43,7 @@ public final class FunctionSourcePlan extends LeafPlan {
     private boolean isPageFrameSupported;
     private boolean isProjectable;
     private boolean isRandomAccess;
+    private boolean isStableAcrossRewinds;
     private RequirementFact nonDeterministicFact;
     private int orderedColumnIndex = -1;
     private CharSequence recordName;
@@ -68,6 +69,7 @@ public final class FunctionSourcePlan extends LeafPlan {
         isPageFrameSupported = false;
         isProjectable = false;
         isRandomAccess = false;
+        isStableAcrossRewinds = false;
         nonDeterministicFact = null;
         orderedColumnIndex = -1;
         recordName = null;
@@ -185,6 +187,16 @@ public final class FunctionSourcePlan extends LeafPlan {
         return isRandomAccess;
     }
 
+    /**
+     * True when every pass over one open cursor of the source yields the same rows, see
+     * {@link io.questdb.cairo.sql.RecordCursorFactory#isStableAcrossRewinds()}. It asks less than
+     * {@link #isDeterministic()}: a second cursor of {@code read_parquet()} may see that the file changed, but an open
+     * one reads the file it opened.
+     */
+    public boolean isStableAcrossRewinds() {
+        return isStableAcrossRewinds;
+    }
+
     public FunctionSourcePlan of(int position) {
         setPosition(position);
         return this;
@@ -222,6 +234,10 @@ public final class FunctionSourcePlan extends LeafPlan {
         this.isRandomAccess = isRandomAccess;
     }
 
+    public void setStableAcrossRewinds(boolean isStableAcrossRewinds) {
+        this.isStableAcrossRewinds = isStableAcrossRewinds;
+    }
+
     public void setRecordName(CharSequence recordName) {
         this.recordName = recordName;
     }
@@ -248,6 +264,7 @@ public final class FunctionSourcePlan extends LeafPlan {
         visitor.fact("isPageFrameSupported", isPageFrameSupported);
         visitor.fact("isProjectable", isProjectable);
         visitor.fact("isRandomAccess", isRandomAccess);
+        visitor.fact("isStableAcrossRewinds", isStableAcrossRewinds);
         visitor.fact("nonDeterministicFact", nonDeterministicFact);
         visitor.fact("orderedColumnIndex", orderedColumnIndex);
         visitor.fact("recordName", recordName);

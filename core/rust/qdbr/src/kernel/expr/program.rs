@@ -61,12 +61,12 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::eval::{Batch, Evaluator, Memory};
-use crate::kernel::expr::host::Services;
 use crate::kernel::expr::keyed::{self, Site};
 use crate::kernel::expr::ops;
 use crate::kernel::expr::order::Order;
 use crate::kernel::expr::prepared::{prepare, Preparation};
 use crate::kernel::expr::registry::{self, Conversion, Op, Scope};
+use crate::kernel::expr::services::Services;
 use crate::kernel::expr::slots::{SlotType, Slots};
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::simd::Tier;
@@ -90,6 +90,9 @@ pub mod flags {
 
 /// The most instructions a program holds, so that an index fits in a u16.
 pub const MAX_INSTRUCTIONS: usize = u16::MAX as usize;
+
+/// The most levels of a tree that evaluates by recursion.
+const MAX_LEVELS: u8 = 16;
 
 /// The work of an instruction that takes more than light kernels.
 pub const HEAVY: u16 = u16::MAX;
@@ -121,6 +124,14 @@ pub struct Instr {
     /// The index of the site the instruction is the root of, see
     /// [`Program::sites`].
     pub site: Option<u16>,
+    /// The levels of the instruction's tree when it is straight, or 0: every
+    /// instruction in it evaluates on the rows of this one, unless a column
+    /// holds errors, and none is a site or prepares a kernel. A tree of more
+    /// than [`MAX_LEVELS`] is not straight.
+    pub levels: u8,
+    /// Whether the value depends on constants alone, cannot fail and points at
+    /// nothing a batch writes, so that a vector that holds it keeps it.
+    pub is_lasting: bool,
 }
 
 impl Instr {
@@ -184,9 +195,9 @@ impl Program {
         {
             return Ok(());
         }
-        let allocator = self.pool.allocator().clone();
+        let allocator = self.allocator().clone();
         let tier = Tier::detect();
-        let slots = Slots::new(&[], tier, allocator.clone())?;
+        let slots = Slots::new(self, tier, &allocator)?;
         let mut memory = Memory::new(self, &allocator)?;
         let mut evaluator = Evaluator::new(allocator.clone(), tier);
         for at in 0..self.preparations.len() {
@@ -200,6 +211,7 @@ impl Program {
                 columns: &[],
                 rows: 1,
                 fallible: &[],
+                has_input_errors: false,
                 keyed: None,
                 services: Services::NONE,
                 is_drawn: false,
@@ -222,6 +234,36 @@ impl Program {
         self.instrs
             .get(index)
             .ok_or_else(|| KernelError::invalid(format!("no instruction {index}")))
+    }
+
+    /// The [`Instr::levels`] of `instr`, whose operands know theirs.
+    fn levels(&self, instr: &Instr) -> u8 {
+        match instr.op {
+            _ if instr.site.is_some() => 0,
+            Op::Column { .. }
+            | Op::Constant { .. }
+            | Op::ConstantList { .. }
+            | Op::Bind { .. }
+            | Op::BindList { .. }
+            | Op::Fixed { .. }
+            | Op::Ref => 1,
+            Op::Kernel(_) | Op::Reversed(_) | Op::Guarded { .. } => {
+                let mut below = self.args(instr).iter().enumerate().map(|(at, &arg)| {
+                    let arg = self.instrs.get(arg as usize)?;
+                    let is_straight = (1..MAX_LEVELS).contains(&arg.levels)
+                        && match instr.op {
+                            // the guard spares an operand its failures alone
+                            Op::Guarded { first, .. } => at == first as usize || !arg.can_fail,
+                            _ => true,
+                        };
+                    is_straight.then_some(arg.levels)
+                });
+                below
+                    .try_fold(0, |all: u8, levels| Some(all.max(levels?)))
+                    .map_or(0, |below| below + 1)
+            }
+            _ => 0,
+        }
     }
 
     pub fn args(&self, instr: &Instr) -> &[u16] {
@@ -251,6 +293,12 @@ impl Program {
 
     pub fn pool(&self) -> &[u8] {
         &self.pool
+    }
+
+    /// The allocator of the program, and of what a state keeps for as long as it
+    /// holds the program.
+    pub fn allocator(&self) -> &QdbAllocator {
+        self.pool.allocator()
     }
 
     /// One more than the highest input column a COLUMN instruction reads.
@@ -539,6 +587,15 @@ impl Builder {
         for (site, &Site { instr, .. }) in program.sites.iter().enumerate() {
             program.instrs[instr as usize].site = Some(site as u16);
         }
+        for at in 0..program.instrs.len() {
+            let levels = program.levels(&program.instrs[at]);
+            let instr = &mut program.instrs[at];
+            instr.levels = levels;
+            // the texts a kernel makes lie in an arena, which the next batch clears
+            instr.is_lasting = instr.scope == Scope::Program
+                && !instr.can_fail
+                && (instr.is_leaf() || !instr.ty.is_variable());
+        }
         Ok(program)
     }
 
@@ -634,6 +691,8 @@ impl Builder {
             work,
             scope,
             site: None,
+            levels: 0,
+            is_lasting: false,
         })?;
         self.prepare(op, instr, setup_scope)?;
         Ok(instr)
@@ -751,6 +810,8 @@ impl Builder {
             work,
             scope,
             site: None,
+            levels: 0,
+            is_lasting: false,
         })?;
         // a conversion prepares from its argument, or from its type and mode alone
         let setup_scope = if op.is_setup(0) {

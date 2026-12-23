@@ -41,6 +41,7 @@ import io.questdb.griffin.batch.BatchExplain;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.model.ExplainModel;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -57,21 +58,22 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
     private boolean isBaseClosed;
 
     public ExplainPlanFactory(RecordCursorFactory base, int format) {
-        this(base, format, null, null);
+        this(base, format, null, null, new ObjList<>());
     }
 
     /**
      * {@code statement}: the operation EXPLAIN shows above the operations of {@code base}, a batch plan, for the
      * statement on {@code table} that consumes the plan's rows, see {@link BatchExplain#statement}; null for a query.
+     * {@code notes}: what EXPLAIN says about the statement after a batch plan.
      */
-    public ExplainPlanFactory(RecordCursorFactory base, int format, @Nullable String statement, @Nullable String table) {
+    public ExplainPlanFactory(RecordCursorFactory base, int format, @Nullable String statement, @Nullable String table, ObjList<String> notes) {
         super(METADATA);
         assert statement == null || StaleViewCheckFactory.unwrap(base) instanceof BatchRecordCursorFactory;
         this.base = base;
         this.statement = statement;
         this.table = table;
         try {
-            this.cursor = new ExplainPlanRecordCursor(format);
+            this.cursor = new ExplainPlanRecordCursor(format, notes);
         } catch (Throwable th) {
             Misc.free(base, th);
             throw th;
@@ -123,6 +125,7 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
 
     public class ExplainPlanRecordCursor implements RecordCursor {
         private final int format;
+        private final ObjList<String> notes;
         private final PlanSink planSink;
         private final Record record = new ExplainPlanRecord();
         private BatchExplain batchExplain;
@@ -130,8 +133,9 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
         private int row = 0;
         private int rowCount;
 
-        public ExplainPlanRecordCursor(int format) {
+        public ExplainPlanRecordCursor(int format, ObjList<String> notes) {
             this.format = format;
+            this.notes = notes;
             this.planSink = format == ExplainModel.FORMAT_JSON ? new JsonPlanSink() : new TextPlanSink();
         }
 
@@ -213,7 +217,7 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
                     case ExplainModel.FORMAT_BASIC -> BatchExplain.LEVEL_BASIC;
                     case ExplainModel.FORMAT_ALL -> BatchExplain.LEVEL_ALL;
                     default -> BatchExplain.LEVEL_TYPICAL;
-                });
+                }, notes);
             }
             return batchExplain;
         }

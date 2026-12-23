@@ -34,6 +34,7 @@ use super::{
 };
 use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3, WORD_S0, WORD_S1};
 use std::arch::aarch64::*;
+use std::simd::u8x16;
 
 #[derive(Clone, Copy)]
 pub struct Neon;
@@ -218,6 +219,12 @@ impl Simd for Neon {
             ))
         };
         first as usize
+    }
+
+    #[inline(always)]
+    fn shuffle(self, table: u8x16, indexes: u8x16) -> u8x16 {
+        // SAFETY: register-only NEON arithmetic.
+        unsafe { vqtbl1q_u8(table.into(), indexes.into()) }.into()
     }
 
     #[inline(always)]

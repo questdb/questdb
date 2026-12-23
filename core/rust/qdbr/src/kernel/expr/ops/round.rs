@@ -30,8 +30,8 @@
 //! binds it: a NULL scale, or one outside the range, makes the call the
 //! constant NULL, and ROUND to a constant 0 places rounds as `Math.round`.
 
-use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
-use std::simd::num::SimdFloat;
+use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
+use std::simd::num::{SimdFloat, SimdInt};
 use std::simd::{Mask, Select, StdFloat};
 
 use crate::allocator::AcVec;
@@ -67,9 +67,10 @@ const POW10_NEG: [f64; 18] = [
 
 /// What a value multiplies by to round at a scale from -17 to 17, and what
 /// the rounded number multiplies by, `Numbers.pow10` or `Numbers.pow10dNeg`
-/// of the scale each.
-const FACTORS: [[f64; 2]; 2 * POW10_MAX as usize - 1] = {
-    let mut table = [[1.0; 2]; 2 * POW10_MAX as usize - 1];
+/// of the scale each. The entries after those are of no scale, and a power of
+/// two of them has the lookup check no bounds.
+const FACTORS: [[f64; 2]; 64] = {
+    let mut table = [[1.0; 2]; 64];
     let zero = POW10_MAX as usize - 1;
     let mut i = 1;
     while i < POW10_MAX as usize {
@@ -84,20 +85,23 @@ const FACTORS: [[f64; 2]; 2 * POW10_MAX as usize - 1] = {
 /// The two factors of each scale, 1 for a scale out of range.
 #[inline(always)]
 fn factors(scale: V<i32>) -> [V<f64>; 2] {
-    let of = |scale: i32| {
-        let index = scale.wrapping_add(POW10_MAX - 1) as usize;
-        FACTORS.get(index).copied().unwrap_or([1.0; 2])
-    };
+    let last = FACTORS.len() - 1;
+    let index = (scale + splat(POW10_MAX - 1))
+        .cast::<u32>()
+        .simd_min(splat(last as u32));
+    let of = |index: u32| FACTORS[index as usize & last];
     // most calls round every value to the same scale
-    let first = scale.as_array()[0];
-    if scale == splat(first) {
-        return of(first).map(splat);
+    let first = index.as_array()[0];
+    if index == splat(first) {
+        let [factor, inverse] = of(first);
+        return [splat(factor), splat(inverse)];
     }
-    let of = scale.to_array().map(of);
-    [
-        V::from_array(of.map(|[x, _]| x)),
-        V::from_array(of.map(|[_, x]| x)),
-    ]
+    let mut factors = [[0.0; LANES]; 2];
+    for (lane, &index) in index.as_array().iter().enumerate() {
+        [factors[0][lane], factors[1][lane]] = of(index);
+    }
+    let [factor, inverse] = factors;
+    [V::from_array(factor), V::from_array(inverse)]
 }
 
 /// The double of `value as i64`, for a value that is not negative.
@@ -111,7 +115,8 @@ fn whole(value: V<f64>) -> V<f64> {
 #[inline(always)]
 fn last_digits(value: V<f64>) -> V<f64> {
     let whole = value.trunc();
-    if whole.simd_lt(splat((1u64 << 52) as f64)).all() {
+    // a NaN has no digits, and the rounding of one ignores them
+    if !whole.simd_ge(splat((1u64 << 52) as f64)).any() {
         // the quotient truncates exactly, as in `ops::division`
         whole - (whole / splat(100.0)).trunc() * splat(100.0)
     } else {
@@ -132,6 +137,9 @@ fn round(
     magnitude: impl Fn(V<f64>, [V<f64>; 2]) -> V<f64>,
 ) -> V<f64> {
     let is_in_range = scale.simd_gt(splat(-POW10_MAX)) & scale.simd_lt(splat(end));
+    if !is_in_range.any() {
+        return value.is_finite().select(splat(f64::NAN), value);
+    }
     let rounded = magnitude(value.abs(), factors(scale)).copysign(sign);
     let rounded = is_in_range.cast::<i64>().select(rounded, splat(f64::NAN));
     value.is_finite().select(rounded, value)
@@ -167,7 +175,6 @@ pub fn half_up_fraction(a: V<f64>, scale: V<i32>) -> V<f64> {
 #[inline(always)]
 fn half_up_where(a: V<f64>, scale: V<i32>, is_fraction: Mask<i32, LANES>) -> V<f64> {
     let is_fraction = is_fraction.cast::<i64>();
-    let [finer, _] = factors(scale + splat(2));
     round(
         a,
         scale,
@@ -175,6 +182,7 @@ fn half_up_where(a: V<f64>, scale: V<i32>, is_fraction: Mask<i32, LANES>) -> V<f
         a,
         #[inline(always)]
         |x, by| {
+            let [finer, _] = factors(scale + splat(2));
             let digits = last_digits(is_fraction.select(
                 (x + splat(TOLERANCE)) * finer,
                 x * by[0] * splat(100.0) + splat(TOLERANCE),

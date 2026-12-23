@@ -30,11 +30,10 @@
 //! kernel fails for only two reasons: memory ran out (the allocator refused,
 //! usually because the query hit its memory limit), or Java handed it input
 //! that breaks the call's contract. [`KernelError`] names exactly those, keeps
-//! the allocator's diagnostic, and converts to a `CairoException` with the
-//! out-of-memory flag set when it should be.
+//! the allocator's diagnostic, and tells whether memory ran out, which Java's
+//! `CairoException` tells in turn.
 
 use crate::allocator::{take_last_alloc_error, AllocFailure};
-use qdb_core::cairo::CairoException;
 use std::alloc::AllocError;
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::collections::TryReserveError;
@@ -54,9 +53,13 @@ pub enum KernelErrorKind {
 }
 
 /// A failed kernel call. Construction is cold: it happens once per failed
-/// query, never per row.
+/// query, never per row. The box keeps a [`KernelResult`] as small as its
+/// value, so that a call that succeeds returns it in registers.
 #[derive(Clone)]
-pub struct KernelError {
+pub struct KernelError(Box<Failure>);
+
+#[derive(Clone)]
+struct Failure {
     kind: KernelErrorKind,
     message: String,
     backtrace: Arc<Backtrace>,
@@ -69,11 +72,7 @@ impl KernelError {
     #[cold]
     #[inline(never)]
     pub fn invalid(message: impl Into<String>) -> Self {
-        Self {
-            kind: KernelErrorKind::InvalidArgument,
-            message: message.into(),
-            backtrace: Backtrace::capture().into(),
-        }
+        Self::new(KernelErrorKind::InvalidArgument, message.into())
     }
 
     /// An out-of-memory error carrying the allocator's last recorded failure
@@ -86,44 +85,45 @@ impl KernelError {
             Some(failure) => failure.to_string(),
             None => "memory allocation failed".to_string(),
         };
-        Self {
-            kind: KernelErrorKind::OutOfMemory(failure),
+        Self::new(KernelErrorKind::OutOfMemory(failure), message)
+    }
+
+    fn new(kind: KernelErrorKind, message: String) -> Self {
+        Self(Box::new(Failure {
+            kind,
             message,
             backtrace: Backtrace::capture().into(),
-        }
+        }))
     }
 
     pub fn kind(&self) -> &KernelErrorKind {
-        &self.kind
+        &self.0.kind
     }
 
     pub fn is_out_of_memory(&self) -> bool {
-        matches!(self.kind, KernelErrorKind::OutOfMemory(_))
+        matches!(self.0.kind, KernelErrorKind::OutOfMemory(_))
     }
 
     pub fn message(&self) -> &str {
-        &self.message
+        &self.0.message
     }
 
     /// Prefixes the message with what the kernel was doing, for example
     /// `"could not build join key set"`.
     #[cold]
     pub fn with_context(mut self, context: &str) -> Self {
-        self.message = format!("{context}: {}", self.message);
+        self.0.message = format!("{context}: {}", self.0.message);
         self
     }
 
-    pub fn into_cairo_exception(self) -> CairoException {
-        let is_out_of_memory = self.is_out_of_memory();
-        CairoException::new(self.message)
-            .out_of_memory(is_out_of_memory)
-            .backtrace(self.backtrace)
+    pub fn backtrace(&self) -> &Backtrace {
+        &self.0.backtrace
     }
 }
 
 impl Display for KernelError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        f.write_str(&self.0.message)
     }
 }
 
@@ -132,10 +132,10 @@ impl Debug for KernelError {
         writeln!(
             f,
             "KernelError\n    Kind: {:?}\n    Message: {}",
-            self.kind, self.message
+            self.0.kind, self.0.message
         )?;
-        if self.backtrace.status() == BacktraceStatus::Captured {
-            writeln!(f, "    Backtrace:\n{}", self.backtrace)?;
+        if self.0.backtrace.status() == BacktraceStatus::Captured {
+            writeln!(f, "    Backtrace:\n{}", self.0.backtrace)?;
         }
         Ok(())
     }
@@ -143,7 +143,7 @@ impl Debug for KernelError {
 
 impl std::error::Error for KernelError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &self.kind {
+        match &self.0.kind {
             KernelErrorKind::OutOfMemory(Some(failure)) => Some(failure),
             _ => None,
         }

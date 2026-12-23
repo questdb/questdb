@@ -35,7 +35,7 @@ use crate::kernel::error::KernelResult;
 use crate::kernel::expr::ops::regex::automaton::{self, Automaton, Form, Goal};
 use crate::kernel::expr::ops::regex::machine::{Found, Machine};
 use crate::kernel::expr::ops::regex::program::Program;
-use crate::kernel::expr::ops::regex::syntax::{parse, SyntaxError, Tree};
+use crate::kernel::expr::ops::regex::syntax::{parse, Names, ParseError, Tree};
 use crate::kernel::expr::ops::regex::text::{Bytes, Text, Units};
 use crate::kernel::expr::ops::text::utf;
 use crate::kernel::expr::view::{Encoding, Utf16};
@@ -102,8 +102,8 @@ pub fn code_points(pattern: &[Unit16]) -> Vec<u32> {
 }
 
 /// Parses `pattern`: `Pattern.compile`.
-pub fn compile(pattern: &[Unit16]) -> Result<Tree, SyntaxError> {
-    parse(&code_points(pattern))
+pub fn compile(pattern: &[Unit16], names: &Names) -> Result<Tree, ParseError> {
+    parse(&code_points(pattern), names)
 }
 
 impl Regex {

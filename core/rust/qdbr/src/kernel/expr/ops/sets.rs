@@ -36,7 +36,7 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::ops::arith::DOUBLE_TOLERANCE;
 use crate::kernel::expr::ops::blocks::equal;
-use crate::kernel::expr::ops::kernels::{splat, LANES, V};
+use crate::kernel::expr::ops::kernels::{gather, splat, LANES, V};
 use crate::kernel::expr::ops::text::kernels::{heads, keys, longer_than, settle, Views};
 use crate::kernel::expr::ops::text::utf::equal_bytes;
 use crate::kernel::expr::view::{Encoding, View, KEY_MASK};
@@ -166,8 +166,7 @@ impl WordSet {
         let mut open = keyed;
         // the table has an empty slot, so every probe ends
         while open.any() {
-            let slots =
-                Simd::gather_select(&self.slots, open.cast::<isize>(), at.cast::<usize>(), empty);
+            let slots = gather(&self.slots, at.cast(), Mask::splat(true));
             let equal = open & slots.simd_eq(keys);
             on_found(equal, at);
             found |= equal;
@@ -256,10 +255,8 @@ fn numbers<T>(
 /// The number at the slot of each lane that a set found, and [`ABSENT`].
 #[inline(always)]
 fn number_at(values: &[i32], (found, slots): (Lanes, V<u32>)) -> V<i32> {
-    V::gather_select(
-        values,
-        found.cast::<isize>(),
-        slots.cast::<usize>(),
+    found.cast::<i32>().select(
+        gather(values, slots.cast(), Mask::splat(true)),
         splat(ABSENT),
     )
 }
@@ -364,12 +361,7 @@ impl<const N: usize> WideSet<N> {
         let at = slots.cast::<usize>() * Simd::splat(N);
         let mut equal = found;
         for (index, key) in keys.iter().enumerate() {
-            let words = Simd::gather_select(
-                &self.values,
-                found.cast::<isize>(),
-                at + Simd::splat(index),
-                splat(0),
-            );
+            let words = gather(&self.values, at + Simd::splat(index), Mask::splat(true));
             equal &= words.simd_eq(*key);
         }
         if self.others.is_empty() {
@@ -488,7 +480,9 @@ fn search(elements: &[f64], keys: V<f64>) -> (Lanes, Simd<usize, LANES>) {
 /// The elements at the positions `at`; past the end, NaN, which equals nothing.
 #[inline(always)]
 fn element_at(elements: &[f64], at: Simd<usize, LANES>) -> V<f64> {
-    V::gather_or(elements, at, splat(f64::NAN))
+    let is_element = at.simd_lt(Simd::splat(elements.len()));
+    let values = gather(elements, at, is_element);
+    is_element.cast::<i64>().select(values, splat(f64::NAN))
 }
 
 /// Maps doubles to numbers. Values are equal as those of a [`DoubleSet`] are, so a
@@ -539,7 +533,8 @@ impl DoubleMap {
             .select(splat(ABSENT), splat(self.null));
         if self.is_sorted {
             let (found, at) = search(&self.keys, keys);
-            return V::gather_select(&self.values, found.cast::<isize>(), at, number);
+            let numbers = gather(&self.values, at, Mask::splat(true));
+            return found.cast::<i32>().select(numbers, number);
         }
         for (&key, &value) in self.keys.iter().zip(self.values.iter()).rev() {
             let equal = double_equals(keys, splat(key));

@@ -30,51 +30,16 @@
 //! byte past ASCII, which no syntax accepts.
 
 use crate::kernel::error::KernelResult;
-use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::errors::{ErrorKind, RowError};
 use crate::kernel::expr::ops::kernels::rows;
-use crate::kernel::expr::ops::text::utf::widen;
+use crate::kernel::expr::ops::text::units::{copy_ascii, Units};
 use crate::kernel::expr::registry::{Args, Cx};
 use crate::kernel::expr::vector::{Value, Vector};
-use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View};
+use crate::kernel::expr::view::{Encoding, View};
 use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask};
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::{simd_swizzle, Select, Simd};
-
-/// An encoding whose units read as bytes, and that ASCII bytes write.
-pub trait Ascii: Encoding {
-    /// The byte of an ASCII unit, and for any other unit a byte past ASCII.
-    fn byte(unit: Self::Unit) -> u8;
-
-    /// The view of a copy in `arena` of `bytes`, which are ASCII.
-    fn store(bytes: &[u8], arena: &mut Arena) -> KernelResult<View>;
-}
-
-impl Ascii for Utf8 {
-    #[inline(always)]
-    fn byte(unit: u8) -> u8 {
-        unit
-    }
-
-    #[inline(always)]
-    fn store(bytes: &[u8], arena: &mut Arena) -> KernelResult<View> {
-        View::text::<Self>(arena.store(bytes, 1)?, true)
-    }
-}
-
-impl Ascii for Utf16 {
-    #[inline(always)]
-    fn byte(unit: [u8; 2]) -> u8 {
-        u16::from_le_bytes(unit).min(0xFF) as u8
-    }
-
-    #[inline(always)]
-    fn store(bytes: &[u8], arena: &mut Arena) -> KernelResult<View> {
-        let size = 2 * bytes.len();
-        widen(bytes, arena.reserve(size, 1)?.as_chunks_mut().0);
-        View::text::<Self>(arena.commit(size)?.as_chunks().0, true)
-    }
-}
+use std::slice;
 
 /// The units of a text, or `None` for NULL.
 ///
@@ -142,36 +107,20 @@ impl<S: Value, F: Fn(usize) -> Result<S, RowError>> SimdTask for Read<'_, '_, F>
     }
 }
 
-/// The error of `kind` over the text of `units`: its address, its length and
-/// its type, and the argument `d` of the kind. The text lasts as long as its
-/// view, so Java reads it before the state evaluates again.
+/// The error of `kind` over the text of `units`, at `position` of the query.
 #[cold]
-pub fn text_error<E: Encoding>(kind: ErrorKind, units: &[E::Unit], d: i64) -> RowError {
-    RowError::new(
-        kind,
-        [
-            units.as_ptr() as i64,
-            units.len() as i64,
-            E::TYPE.code() as i64,
-            d,
-        ],
-    )
+pub fn text_error<E: Encoding>(kind: ErrorKind, units: &[E::Unit], position: i64) -> RowError {
+    // SAFETY: units are bytes, or arrays of bytes.
+    let text = unsafe { slice::from_raw_parts(units.as_ptr() as *const u8, size_of_val(units)) };
+    RowError::of_text(kind, text, E::TYPE, 0, position)
 }
 
 /// The first `N` units as bytes, which are 0 past the end of the text.
 #[inline(always)]
-pub fn bytes<E: Ascii, const N: usize>(units: &[E::Unit]) -> [u8; N] {
+pub fn bytes<E: Units, const N: usize>(units: &[E::Unit]) -> [u8; N] {
     let mut out = [0; N];
-    if let Some(units) = units.first_chunk::<N>() {
-        // as many as an array holds: this loop is vector code
-        for (out, unit) in out.iter_mut().zip(units) {
-            *out = E::byte(*unit);
-        }
-    } else {
-        for (out, unit) in out.iter_mut().zip(units) {
-            *out = E::byte(*unit);
-        }
-    }
+    let units = units.get(..N).unwrap_or(units);
+    copy_ascii::<E>(units, &mut out[..units.len()]);
     out
 }
 
@@ -241,15 +190,13 @@ const DASHES: [usize; 4] = [8, 13, 18, 23];
 /// where a character of its own digits is no digit; both are `None` when the
 /// text has another length or no dash where one belongs.
 #[inline(always)]
-pub fn uuid_words<E: Ascii>(text: &[E::Unit]) -> [Option<u64>; 2] {
+pub fn uuid_words<E: Units>(text: &[E::Unit]) -> [Option<u64>; 2] {
     let Ok(text) = <&[E::Unit; UUID_LEN]>::try_from(text) else {
         return [None; 2];
     };
     let chars = bytes::<E, UUID_LEN>(text);
-    let dashes = Simd::from_array(DASHES.map(
-        #[inline(always)]
-        |at| chars[at],
-    ));
+    let [a, b, c, d] = DASHES;
+    let dashes = Simd::from_array([chars[a], chars[b], chars[c], chars[d]]);
     if dashes.simd_ne(Simd::splat(b'-')).any() {
         return [None; 2];
     }
@@ -288,12 +235,10 @@ pub const LONG256_DIGITS: usize = 64;
 /// first; `None` when a character is no digit or there are more than
 /// [`LONG256_DIGITS`]. No digits spell 0.
 #[inline(always)]
-pub fn long256_words<E: Ascii>(digits: &[E::Unit]) -> Option<[u64; 4]> {
+pub fn long256_words<E: Units>(digits: &[E::Unit]) -> Option<[u64; 4]> {
     let from = LONG256_DIGITS.checked_sub(digits.len())?;
     let mut chars = [b'0'; LONG256_DIGITS];
-    for (slot, unit) in chars.get_mut(from..)?.iter_mut().zip(digits) {
-        *slot = E::byte(*unit);
-    }
+    copy_ascii::<E>(digits, chars.get_mut(from..)?);
     let (halves, _) = chars.as_chunks::<32>();
     let ([w3, w2], front) = hex_words(&halves[0]);
     let ([w1, w0], back) = hex_words(&halves[1]);
@@ -323,6 +268,7 @@ pub fn long256_text(words: [u64; 4]) -> ([u8; LONG256_DIGITS + 2], usize) {
 mod tests {
     use super::*;
     use crate::kernel::expr::tests::layouts::utf16;
+    use crate::kernel::expr::view::{Utf16, Utf8};
 
     /// `uuid_words` of `text` in both encodings, which agree.
     fn uuid(text: &str) -> [Option<u64>; 2] {

@@ -97,10 +97,7 @@ final class BatchSlotAggregate implements BatchOperator {
 
     @Override
     public Progress execute(BatchView input, BatchView output) {
-        if (slots.holdsSums()) {
-            ownerBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
-            slots.addSums(input);
-        } else if (bufferedSource != null && canRetain(input)) {
+        if (bufferedSource != null && canRetain(input)) {
             updatePublished(input);
         } else {
             if (buffered != null) {
@@ -114,10 +111,6 @@ final class BatchSlotAggregate implements BatchOperator {
 
     @Override
     public Progress finish(BatchView output) {
-        if (slots.holdsSums()) {
-            output.setRowCount(0);
-            return Progress.FINISHED;
-        }
         // Result slots may still point into a worker's heap. Its row selections are exhausted in either case.
         Throwable failure = buffered == null ? null : buffered.release(null);
         for (int i = 0; i < workers.size(); i++) {
@@ -155,10 +148,6 @@ final class BatchSlotAggregate implements BatchOperator {
         final SqlExecutionContext context = open.getExecutionContext();
         symbols = input;
         ownerBreaker = context.getCircuitBreaker();
-        if (input instanceof DriverSegment segment && segment.isReadingSingleFrame() && canSumInDirectory()) {
-            slots.useSums(kernels.getQuick(0).singleSumColumn());
-            return;
-        }
         tasks.open(context);
         final MemoryTracker tracker = context.getMemoryTracker();
         if (timestampRuns != null) {
@@ -207,10 +196,6 @@ final class BatchSlotAggregate implements BatchOperator {
 
     void bind(GroupSlots slots) {
         this.slots = slots;
-    }
-
-    boolean canSumInDirectory() {
-        return canBuffer && slots.hasLongKey() && kernels.getQuick(0).singleSumColumn() >= 0;
     }
 
     private boolean canRetain(BatchView input) {
@@ -402,22 +387,10 @@ final class BatchSlotAggregate implements BatchOperator {
             }
             return;
         }
-        final boolean countCopies = repeatedKeys && buffered.canCountCopies(worker.kernels);
         for (int batch = 0, n = buffered.count(); batch < n; batch++) {
             tasks.breaker(task).statefulThrowExceptionIfTrippedTimeThrottled();
-            if (countCopies) {
-                final int count = (int) worker.rows.size();
-                worker.kernels.updateExisting(buffered.get(batch), worker.rows.getAddress(), 0, worker.kernels.rowStates().getAddress(),
-                        count, batch + 1 == n ? n : 0);
-                worker.rowIdLo += count;
-                continue;
-            }
             if (!repeatedKeys) {
-                final int updated = buffered.loadOrUpdate(batch, p, worker.rows, worker.kernels);
-                if (updated >= 0) {
-                    worker.rowIdLo += updated;
-                    continue;
-                }
+                buffered.load(batch, p, worker.rows, worker.kernels);
             }
             if (worker.rows.size() > 0) {
                 worker.updateBuffered(buffered.get(batch));

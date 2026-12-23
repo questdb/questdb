@@ -22,20 +22,70 @@
  *
  ******************************************************************************/
 
-//! What the JNI entry points of the kernels share: the checks of the
-//! addresses and counts Java passes, the boxes Java holds by address, and
-//! the exceptions. Each entry point is a thin wrapper over an `unsafe fn`
-//! that checks Java's arguments and returns a [`KernelResult`], so the checks
-//! run under Rust unit tests without a JVM.
+//! What the entry points of the kernels share: the checks of the addresses and
+//! counts Java passes, the boxes Java holds by address, and the result of a
+//! call.
+//!
+//! Java binds the entry points through `java.lang.foreign`, see `NativeCalls`:
+//! each is an `extern "C"` function named `qdb_*` of numbers and addresses. A
+//! function that can fail returns an `i64`, see [`returned`]. Each is a thin
+//! wrapper over an `unsafe fn` that checks Java's arguments and returns a
+//! [`KernelResult`], so the checks run under Rust unit tests without a JVM.
+//!
+//! Calls go one way: no kernel calls Java. Java passes what a kernel needs of
+//! it before the call, and acts on what the call returns.
 
-use crate::allocator::{with_reclaim, QdbAllocator, Reclaim};
+use crate::allocator::QdbAllocator;
 use crate::kernel::error::{KernelError, KernelResult};
-use jni::objects::{JObject, JValue};
-use jni::sys::jlong;
-use jni::JNIEnv;
+use std::backtrace::BacktraceStatus;
 use std::cell::RefCell;
+use std::fmt::Display;
 use std::mem::align_of;
 use std::slice;
+
+/// What a call that failed returns, which is the result of no other.
+const FAILED: i64 = i64::MIN;
+
+/// The error of the last call of a thread that failed, as Java reads it.
+#[repr(C)]
+struct FailureDesc {
+    message: *const u8,
+    message_size: i64,
+    backtrace: *const u8,
+    /// 0 without a backtrace.
+    backtrace_size: i64,
+    is_out_of_memory: i64,
+}
+
+struct Failure {
+    desc: FailureDesc,
+    message: String,
+    backtrace: String,
+}
+
+thread_local! {
+    static FAILURE: RefCell<Failure> = const {
+        RefCell::new(Failure {
+            desc: FailureDesc {
+                message: std::ptr::null(),
+                message_size: 0,
+                backtrace: std::ptr::null(),
+                backtrace_size: 0,
+                is_out_of_memory: 0,
+            },
+            message: String::new(),
+            backtrace: String::new(),
+        })
+    };
+}
+
+/// The address of the [`FailureDesc`] of the last call of the thread that
+/// failed, which the next one that fails writes again.
+#[no_mangle]
+extern "C" fn qdb_kernel_failure() -> *const FailureDesc {
+    // SAFETY: the cell is live, and only its address is taken.
+    FAILURE.with(|failure| unsafe { &raw const (*failure.as_ptr()).desc })
+}
 
 /// A kernel object that Java holds by address, in a box from the object's own
 /// allocator.
@@ -43,72 +93,82 @@ pub trait Handle: Sized {
     fn allocator(&self) -> &QdbAllocator;
 }
 
-/// The value of `result`, or the type's default after it threw the error of
-/// the kernel `context` as a `CairoException`.
-pub fn or_throw<T: Default>(env: &mut JNIEnv, context: &str, result: KernelResult<T>) -> T {
+/// The result of a call, as an entry point returns it.
+pub trait Returned {
+    fn into_long(self) -> i64;
+}
+
+impl Returned for () {
+    fn into_long(self) -> i64 {
+        0
+    }
+}
+
+impl Returned for bool {
+    fn into_long(self) -> i64 {
+        self as i64
+    }
+}
+
+impl Returned for i32 {
+    fn into_long(self) -> i64 {
+        self as i64
+    }
+}
+
+impl Returned for i64 {
+    fn into_long(self) -> i64 {
+        self
+    }
+}
+
+impl Returned for usize {
+    fn into_long(self) -> i64 {
+        self as i64
+    }
+}
+
+impl<T> Returned for *const T {
+    fn into_long(self) -> i64 {
+        self as i64
+    }
+}
+
+impl<T> Returned for *mut T {
+    fn into_long(self) -> i64 {
+        self as i64
+    }
+}
+
+/// The value of `result`, or [`FAILED`] once the error of the kernel `context`
+/// waits for `qdb_kernel_failure`, from which Java makes a `CairoException`.
+pub fn returned<T: Returned>(context: &str, result: KernelResult<T>) -> i64 {
     match result {
-        Ok(value) => value,
-        Err(error) => error
-            .with_context(context)
-            .into_cairo_exception()
-            .throw(env),
-    }
-}
-
-/// The environment of the thread, for the calls of Java from within a kernel.
-pub struct Calls<'e, 'o>(RefCell<&'e mut JNIEnv<'o>>);
-
-impl<'e, 'o> Calls<'e, 'o> {
-    pub fn new(env: &'e mut JNIEnv<'o>) -> Self {
-        Self(RefCell::new(env))
-    }
-
-    /// Calls the method `name` of `object`, which takes a long, returns nothing
-    /// and does not throw.
-    pub fn call(&self, object: &JObject, name: &str, argument: jlong) -> KernelResult<()> {
-        let mut env = self
-            .0
-            .try_borrow_mut()
-            .map_err(|_| KernelError::invalid("a call of Java within another"))?;
-        let result = env.call_method(object, name, "(J)V", &[JValue::Long(argument)]);
-        if let Err(error) = result {
-            // the caller throws an exception of its own
-            let _ = env.exception_clear();
-            return Err(KernelError::invalid(format!(
-                "Java does not answer {name}: {error}"
-            )));
+        Ok(value) => value.into_long(),
+        Err(error) => {
+            fail(error.with_context(context));
+            FAILED
         }
-        Ok(())
     }
 }
 
-/// The Java `MemoryTracker` of the allocations of a call.
-struct Tracker<'a, 'e, 'o> {
-    calls: &'a Calls<'e, 'o>,
-    object: JObject<'o>,
-}
-
-impl Reclaim for Tracker<'_, '_, '_> {
-    fn reclaim(&self, bytes: usize) {
-        // an allocation that finds no memory fails either way
-        let _ = self.calls.call(&self.object, "reclaim", bytes as jlong);
-    }
-}
-
-/// Runs `run`, whose allocations ask `tracker`, the `MemoryTracker` of their
-/// allocators or null, to free memory before one that would pass a limit fails.
-/// Every entry point that allocates runs so: the query may hold memory that it
-/// can do without.
-pub fn with_tracker<'o, R>(
-    calls: &Calls<'_, 'o>,
-    tracker: JObject<'o>,
-    run: impl FnOnce() -> R,
-) -> R {
-    if tracker.is_null() {
-        run()
-    } else {
-        with_reclaim(&Tracker { calls, object: tracker }, run)
-    }
+#[cold]
+fn fail(error: KernelError) {
+    FAILURE.with_borrow_mut(|failure| {
+        failure.message.clear();
+        failure.message.push_str(error.message());
+        failure.backtrace = match error.backtrace().status() {
+            BacktraceStatus::Captured => error.backtrace().to_string(),
+            _ => String::new(),
+        };
+        failure.desc = FailureDesc {
+            message: failure.message.as_ptr(),
+            message_size: failure.message.len() as i64,
+            backtrace: failure.backtrace.as_ptr(),
+            backtrace_size: failure.backtrace.len() as i64,
+            is_out_of_memory: error.is_out_of_memory() as i64,
+        };
+    });
 }
 
 /// Moves `value` into a box that Java holds until it passes the address to
@@ -182,7 +242,7 @@ pub unsafe fn slice_at_mut<'a, T>(
 
 /// The count or width a Java int or long holds. A value from a Java int fits
 /// in a `u32`.
-pub fn non_negative(value: i64, what: &str) -> KernelResult<u64> {
+pub fn non_negative(value: i64, what: impl Display) -> KernelResult<u64> {
     u64::try_from(value)
         .map_err(|_| KernelError::invalid(format!("{what} must not be negative [value={value}]")))
 }
@@ -206,4 +266,62 @@ fn check_address<T>(ptr: *const T, what: &str) -> KernelResult<()> {
 #[cold]
 fn null_pointer(what: &str) -> KernelError {
     KernelError::invalid(format!("{what} pointer is null"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::{AcVec, TestAllocatorState};
+
+    /// What Java reads after a failed call.
+    fn failure() -> (String, bool) {
+        // SAFETY: the description is the thread's, and no call fails meanwhile.
+        unsafe {
+            let desc = &*qdb_kernel_failure();
+            let message = slice::from_raw_parts(desc.message, desc.message_size as usize);
+            (
+                String::from_utf8(message.to_vec()).unwrap(),
+                desc.is_out_of_memory != 0,
+            )
+        }
+    }
+
+    #[test]
+    fn a_call_returns_its_value() {
+        assert_eq!(returned("test", Ok(())), 0);
+        assert_eq!(returned("test", Ok(true)), 1);
+        assert_eq!(returned("test", Ok(-1)), -1);
+        assert_eq!(returned("test", Ok(5usize)), 5);
+        let value = 7u64;
+        assert_eq!(
+            returned("test", Ok(&raw const value)),
+            &raw const value as i64
+        );
+    }
+
+    #[test]
+    fn a_failed_call_leaves_its_error_to_its_thread() {
+        let error = |message: &str| Err::<(), _>(KernelError::invalid(message));
+        assert_eq!(returned("first", error("bad [é]")), FAILED);
+        assert_eq!(failure(), ("first: bad [é]".to_string(), false));
+        std::thread::spawn(move || {
+            assert_eq!(returned("other", error("worse")), FAILED);
+            assert_eq!(failure(), ("other: worse".to_string(), false));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(failure(), ("first: bad [é]".to_string(), false));
+
+        let tas = TestAllocatorState::new().with_memory_tracker();
+        tas.set_tracker_limit(1024);
+        let mut bytes: AcVec<u8> = AcVec::new_in(tas.allocator());
+        let result = bytes.reserve(4096).map_err(KernelError::from);
+        assert_eq!(returned("second", result), FAILED);
+        let (message, is_out_of_memory) = failure();
+        assert!(
+            message.starts_with("second: query memory limit exceeded when allocating 4096"),
+            "{message}"
+        );
+        assert!(is_out_of_memory);
+    }
 }

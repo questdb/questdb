@@ -41,6 +41,7 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinOrderHints;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -127,7 +128,8 @@ public final class SqlOptimiser implements Mutable {
             BoundExpressionRewriter rewriter,
             CallBinder callBinder,
             TableFunctionSources functionSources,
-            PlanTables planTables
+            PlanTables planTables,
+            JoinOrderHints joinOrderHints
     ) {
         this.columnIds = temporaries.ids;
         final IntList tmpIndexes = temporaries.indexes;
@@ -141,7 +143,7 @@ public final class SqlOptimiser implements Mutable {
         this.tmpSchema = temporaries.scope;
         final IntIntHashMap substitution = temporaries.idMap;
         final UniqueColumnNames takenNames = temporaries.uniqueNames;
-        context = new OptimiserContext(rewriter, callBinder, functionSources, planNodes, planTables, characterStore);
+        context = new OptimiserContext(rewriter, callBinder, functionSources, planNodes, planTables, joinOrderHints, characterStore);
         nullRowEvaluator = new NullRowEvaluator(context);
         final ObjectPool<ConstantExpression> constants = planNodes.constants;
         final ObjectPool<FilterPlan> filters = planNodes.filters;
@@ -171,6 +173,8 @@ public final class SqlOptimiser implements Mutable {
         passes.add(new SemiJoinReduction(context, planNodes));
         // Inlining copies a source after placement moved its filters into it.
         passes.add(new SourceReadInlining(context, planNodes, copier, columnReads, filterPushdown));
+        // Placement reads which inputs filters reach, and the source reads that inlining leaves.
+        passes.add(new SemiJoinPlacement(context));
         // Nesting comes before pruning, which fills the read sets of the join steps that nesting builds.
         passes.add(new JoinNesting(context, planNodes.joins, planNodes.joinInputs, filters));
         // Window calls merge before pruning drops the columns a merge leaves unread.

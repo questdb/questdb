@@ -68,34 +68,6 @@ public final class Unordered8MapCursor implements MapRecordCursor {
         // no-op
     }
 
-    /** Copies the LONG key and first eight value bytes in cursor order, including the separate zero key last. */
-    public void copyLongLong(long keys, long values, int rows) {
-        assert rows > 0 && rows <= remaining && entrySize >= Long.BYTES + Long.BYTES;
-        final boolean endWithZero = rows == remaining && zeroKeyAddress != 0;
-        final int nonzero = endWithZero ? rows - 1 : rows;
-        long src = address;
-        for (int row = 0; row < nonzero; ) {
-            assert src < memLimit;
-            final long key = Unsafe.getLong(src);
-            // An empty bucket can write the next destination. The next occupied bucket will replace it.
-            Unsafe.putLong(keys + ((long) row << 3), key);
-            Unsafe.putLong(values + ((long) row << 3), Unsafe.getLong(src + Unordered8Map.KEY_SIZE));
-            row += key != 0 ? 1 : 0;
-            src += entrySize;
-        }
-        if (endWithZero) {
-            Unsafe.putLong(keys + ((long) nonzero << 3), 0);
-            Unsafe.putLong(values + ((long) nonzero << 3), Unsafe.getLong(zeroKeyAddress + Unordered8Map.KEY_SIZE));
-        }
-        // The cursor's record remains positioned on the last emitted entry, as after hasNext().
-        recordA.of(endWithZero ? zeroKeyAddress : src - entrySize);
-        while (src < memLimit && map.isZeroKey(src)) {
-            src += entrySize;
-        }
-        address = src;
-        remaining -= rows;
-    }
-
     @Override
     public MapRecord getRecord() {
         return recordA;

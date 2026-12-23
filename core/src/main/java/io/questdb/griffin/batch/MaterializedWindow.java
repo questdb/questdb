@@ -60,6 +60,8 @@ final class MaterializedWindow implements BatchOperator {
     private final @Nullable WindowPartitions partitions;
     // The other input fields whose errors are retained for the window callbacks.
     private final @Nullable IntList copiedErrorColumns;
+    // the errors of those fields, by their place among them
+    private final ObjList<CellErrors> copiedErrors = new ObjList<>();
     // A cached comparator group copies each input record before any sorted callback.
     private final @Nullable IntList sortedInputCopy;
     // the input columns the window passes on without reading them, null when it keeps every column in the copy
@@ -133,6 +135,9 @@ final class MaterializedWindow implements BatchOperator {
             }
         }
         copiedErrorColumns = errorColumns;
+        for (int i = 0, n = errorColumns != null ? errorColumns.size() : 0; i < n; i++) {
+            copiedErrors.add(new CellErrors(null));
+        }
         copier = BatchCopier.forValues(metadata, retained);
         partitions = copies != null ? new WindowPartitions(configuration, partitionColumn, metadata, copier, rows, evaluator, copies) : null;
         // last, as the scan owns the rows it keeps for the payload
@@ -179,7 +184,9 @@ final class MaterializedWindow implements BatchOperator {
             final int first = rows.getRowCount() - count;
             for (int i = 0, n = copiedErrorColumns.size(); i < n; i++) {
                 final int column = copiedErrorColumns.getQuick(i);
-                rows.getColumn(column).appendCopiedErrors(input.getColumn(column), first, count);
+                final CellErrors errors = copiedErrors.getQuick(i);
+                errors.copyRows(first, input.getColumn(column), count);
+                rows.getColumn(column).setErrors(errors);
             }
         }
         output.setRowCount(0);
@@ -234,6 +241,9 @@ final class MaterializedWindow implements BatchOperator {
         circuitBreaker = executionContext.getCircuitBreaker();
         evaluator.open(input, executionContext, circuitBreaker);
         rows.open(executionContext.getMemoryTracker());
+        for (int i = 0, n = copiedErrors.size(); i < n; i++) {
+            copiedErrors.getQuick(i).setMemoryTracker(executionContext.getMemoryTracker());
+        }
         if (payload != null) {
             payload.open(executionContext);
         }
@@ -258,6 +268,7 @@ final class MaterializedWindow implements BatchOperator {
         if (copiedErrorColumns != null) {
             for (int i = 0, n = copiedErrorColumns.size(); i < n; i++) {
                 rows.getColumn(copiedErrorColumns.getQuick(i)).ofAbsent();
+                failure = Misc.freeBestEffort(failure, copiedErrors.getQuick(i));
             }
         }
         failure = rows.release(failure);

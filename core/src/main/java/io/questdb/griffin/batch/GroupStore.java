@@ -43,7 +43,7 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.map.OrderedMap;
 import io.questdb.cairo.map.Unordered4Map;
 import io.questdb.cairo.map.Unordered4MapCursor;
-import io.questdb.cairo.map.Unordered8MapCursor;
+import io.questdb.cairo.map.Unordered8Map;
 import io.questdb.cairo.map.MapValueMergeFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -56,6 +56,7 @@ import io.questdb.griffin.engine.groupby.SimpleMapValue;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.Hash;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
@@ -647,16 +648,13 @@ abstract class GroupStore implements QuietCloseable {
         // the input column of a TIMESTAMP key, alone or after an INT key of timestampIntColumn, or -1
         private final int timestampColumn;
         private final int timestampIntColumn;
-        private final boolean tracksIntCountRange;
+        private final boolean countsRowsByInt;
         // the row of the batch whose key or input failed the latest update that failed, see getFailedRow
         private int failedRow;
         // the layout of the maps a batch looks its groups up in, as the batch started, see aggregateKernels
         private long resolvedLayout;
         // the rows of a batch that a wait interrupted whose groups the store looked up
         private int resolvedRows;
-        // Bounds of all keys seen by the ordered gather during this execution.
-        private int registeredHi = Integer.MIN_VALUE;
-        private int registeredLo = Integer.MAX_VALUE;
 
         private KeyedGroups(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata inputMetadata, ColumnFilter keyColumns,
                             ArrayColumnTypes keyTypes, ArrayColumnTypes valueTypes, ObjList<Function> keyFunctions, boolean isOrdered,
@@ -685,7 +683,7 @@ abstract class GroupStore implements QuietCloseable {
             this.map = isOrdered ? MapFactory.createOrderedMap(configuration, keyTypes, valueTypes, false)
                     : createMap(configuration, keyTypes, valueTypes, kernels);
             // Other four-byte keys retain their own dictionary or type semantics.
-            tracksIntCountRange = keyType == ColumnType.INT && map instanceof Unordered4Map
+            countsRowsByInt = keyType == ColumnType.INT && map instanceof Unordered4Map
                     && kernels != null && kernels.size() == 1 && kernels.getKernel(0) == AggregateKernels.CountStar;
             maps.add(map);
         }
@@ -765,7 +763,7 @@ abstract class GroupStore implements QuietCloseable {
         void aggregate(AggregateState state, BatchView input, int rowLo, int rowHi, long rowIdLo, @Nullable DirectIntList newKeys) {
             if (kernels != null) {
                 assert rowLo == 0 && rowHi == input.getRowCount();
-                if (newKeys == null && tracksIntCountRange && kernels.isRowCountOnly() && countDirect(input)) {
+                if (newKeys == null && countsRowsByInt && kernels.isRowCountOnly() && countDirect(input)) {
                     return;
                 }
                 aggregateKernels(state, input, rowIdLo, newKeys, null);
@@ -779,7 +777,7 @@ abstract class GroupStore implements QuietCloseable {
          */
         void aggregateSharded(AggregateState state, BatchView input, BatchPartialAggregate partial, DirectIntList newKeys) {
             if (directKeyType == ColumnType.INT && state.rowCountDirectory() != null
-                    && partial.countDense(input.getColumn(sink.getDirectColumnIndex()), input.getRowCount(), newKeys)) {
+                    && partial.countDense(input.getColumn(sink.getDirectColumnIndex()), input.getRowCount())) {
                 return;
             }
             if (kernels != null) {
@@ -822,11 +820,7 @@ abstract class GroupStore implements QuietCloseable {
         }
 
         @Nullable Unordered4MapCursor intOutputCursor() {
-            return resultMaps == maps && cursor instanceof Unordered4MapCursor ints ? ints : null;
-        }
-
-        @Nullable Unordered8MapCursor longOutputCursor() {
-            return resultMaps == maps && cursor instanceof Unordered8MapCursor longs ? longs : null;
+            return resultMaps.size() == 1 && cursor instanceof Unordered4MapCursor ints ? ints : null;
         }
 
         @Nullable Unordered4Map intDirectory() {
@@ -843,7 +837,11 @@ abstract class GroupStore implements QuietCloseable {
 
         MapKey keyOf(long value) {
             assert directKeyType == ColumnType.INT || directKeyType == ColumnType.LONG;
-            final MapKey key = map.withKey();
+            return keyOf(map, value);
+        }
+
+        private MapKey keyOf(Map directory, long value) {
+            final MapKey key = directory.withKey();
             if (directKeyType == ColumnType.INT) {
                 key.putInt((int) value);
             } else {
@@ -913,37 +911,12 @@ abstract class GroupStore implements QuietCloseable {
         @Nullable Throwable release(@Nullable Throwable failure) {
             // an execution that ends while a batch waits leaves no batch to resume to the next one
             resolvedRows = 0;
-            registeredHi = Integer.MIN_VALUE;
-            registeredLo = Integer.MAX_VALUE;
             return super.release(failure);
         }
 
         // The gather supplies first occurrences in scan order, preserving the serial map's insertion and resize order.
         @Override
         void registerKeys(AggregateState state, BatchView input) {
-            if (tracksIntCountRange) {
-                if (containsRegisteredKeys(input)) {
-                    return;
-                }
-                final ColumnView column = input.getColumn(sink.getDirectColumnIndex());
-                final long indexes = column.getIndexAddress();
-                final long data = intColumnAddress(column, indexes);
-                // The partials publish their counts only after this gather has registered every group.
-                if (data != 0 && kernels.isRowCountOnly() && ((Unordered4Map) map).tryRegisterIntCountKeys(data, indexes, input.getRowCount())) {
-                    return;
-                }
-            }
-            final long base = probeCountBatch(input);
-            if (base != 0) {
-                final long packed = kernels.rowStates().getAddress();
-                for (int row = 0, n = input.getRowCount(); row < n; row++) {
-                    final long entry = Unsafe.getLong(packed + ((long) row << 3));
-                    if (Map.isNewBatchEntry(entry)) {
-                        kernels.empty(base + Map.decodeBatchOffset(entry));
-                    }
-                }
-                return;
-            }
             final BatchRecord record = state.getRecord();
             record.of(input);
             for (int row = 0, n = input.getRowCount(); row < n; row++) {
@@ -969,38 +942,8 @@ abstract class GroupStore implements QuietCloseable {
             }
             final ColumnView column = input.getColumn(sink.getDirectColumnIndex());
             final long indexes = column.getIndexAddress();
-            final long data = intColumnAddress(column, indexes);
+            final long data = numericColumnAddress(column, indexes, true);
             return data != 0 && ((Unordered4Map) map).tryCountIntBatch(data, indexes, rows);
-        }
-
-        private boolean containsRegisteredKeys(BatchView input) {
-            // A range wider than any possible directory cannot be complete. This also covers an unreadable batch.
-            if ((long) registeredHi - registeredLo >= Integer.MAX_VALUE) {
-                return false;
-            }
-            final ColumnView column = input.getColumn(sink.getDirectColumnIndex());
-            final long indexes = column.getIndexAddress();
-            final long data = intColumnAddress(column, indexes);
-            if (data == 0) {
-                registeredLo = Integer.MIN_VALUE;
-                registeredHi = Integer.MAX_VALUE;
-                return false;
-            }
-            int lo = Integer.MAX_VALUE;
-            int hi = Integer.MIN_VALUE;
-            for (int i = 0, n = input.getRowCount(); i < n; i++) {
-                final int row = indexes == 0 ? i : Unsafe.getInt(indexes + ((long) i << 2));
-                final int key = Unsafe.getInt(data + ((long) row << 2));
-                lo = Math.min(lo, key);
-                hi = Math.max(hi, key);
-            }
-            // Once every distinct signed key between the endpoints is present, any subset is already registered.
-            if (lo >= registeredLo && hi <= registeredHi && (long) registeredHi - registeredLo + 1 == map.size()) {
-                return true;
-            }
-            registeredLo = Math.min(lo, registeredLo);
-            registeredHi = Math.max(hi, registeredHi);
-            return false;
         }
 
         /**
@@ -1044,10 +987,24 @@ abstract class GroupStore implements QuietCloseable {
         }
 
         /**
-         * Hands the groups out of {@code shards}, the maps a sharded merge merged this store's groups into.
+         * Hands the groups out of {@code shards}, the maps a merge of partial states merged this store's groups into.
          */
         void useMergedShards(ObjList<Map> shards) {
             resultMaps = shards;
+        }
+
+        /**
+         * The memory of the values of {@code column}, a column of INT or LONG values, which the row indexes at
+         * {@code indexes} select from unless that is 0, or 0 where the column has no such memory.
+         */
+        private static long numericColumnAddress(ColumnView column, long indexes, boolean intKey) {
+            return indexes == 0 ? column.contiguousAddress(intKey ? 2 : 3)
+                    : column.getLayout() == ColumnView.LAYOUT_FIXED && !column.hasRowErrors() ? column.getDataAddress() : 0;
+        }
+
+        private static long numericKey(long column, long indexes, boolean intKey, int row) {
+            final long physical = indexes == 0 ? row : Unsafe.getInt(indexes + ((long) row << 2));
+            return intKey ? Unsafe.getInt(column + (physical << 2)) : Unsafe.getLong(column + (physical << 3));
         }
 
         /**
@@ -1057,30 +1014,9 @@ abstract class GroupStore implements QuietCloseable {
          * rows before it update their groups, the key's error first, as legacy reads a row's key before its arguments.
          * A wait resumes at the row whose key waited, or computes the inputs again, the groups looked up kept. The rows
          * that created groups join {@code newKeys} when the batch is done. A map that grows as it takes the groups of the
-         * batch moves the values the rows before found, which those rows then look up again: the maps grow as legacy's
-         * do, and so lay the groups out in legacy's order.
+         * batch moves the values the rows before found, which those rows then look up again. The map of a store that
+         * is no partial state grows as legacy's does, and so lays the groups out in legacy's order.
          */
-        private long probeCountBatch(BatchView input) {
-            if (kernels == null || kernels.size() != 1 || kernels.getKernel(0) != AggregateKernels.CountStar
-                    || directKeyType != ColumnType.INT || !(map instanceof Unordered4Map ints)
-                    || map.size() <= KEY_CACHE_ROWS || input.getRowCount() > kernels.rowStates().getCapacity()) {
-                return 0;
-            }
-            final ColumnView column = input.getColumn(sink.getDirectColumnIndex());
-            final long indexes = column.getIndexAddress();
-            final long data = intColumnAddress(column, indexes);
-            return data != 0 ? ints.tryProbeIntBatch(data, indexes, input.getRowCount(), kernels.rowStates().getAddress()) : 0;
-        }
-
-        private static long intColumnAddress(ColumnView column, long indexes) {
-            return indexes == 0 ? column.contiguousAddress(2)
-                    : column.getLayout() == ColumnView.LAYOUT_FIXED && !column.hasRowErrors() ? column.getDataAddress() : 0;
-        }
-
-        private static long numericKey(long column, boolean intKey, int row) {
-            return intKey ? Unsafe.getInt(column + ((long) row << 2)) : Unsafe.getLong(column + ((long) row << 3));
-        }
-
         private void aggregateKernels(AggregateState state, BatchView input, long rowIdLo, @Nullable DirectIntList newKeys,
                                       @Nullable BatchPartialAggregate partial) {
             final int rowCount = input.getRowCount();
@@ -1093,32 +1029,8 @@ abstract class GroupStore implements QuietCloseable {
             int row = resolvedRows;
             final long timestamps = timestampColumn >= 0 ? input.getColumn(timestampColumn).contiguousAddress(3) : 0;
             try {
-                if (partial == null && row == 0 && rowCount >= KEY_CACHE_ROWS) {
-                    final long base = probeCountBatch(input);
-                    if (base != 0) {
-                        final long packed = kernels.rowStates().getAddress();
-                        for (; row < rowCount; row++) {
-                            final long entry = Unsafe.getLong(packed + ((long) row << 3));
-                            kernels.setSlot(row, base + Map.decodeBatchOffset(entry), Map.isNewBatchEntry(entry));
-                        }
-                    }
-                }
-                if (row == 0 && rowCount >= KEY_CACHE_ROWS && (directKeyType == ColumnType.INT || directKeyType == ColumnType.LONG)
-                        && hasFewGroups(partial)) {
-                    final boolean intKey = directKeyType == ColumnType.INT;
-                    final long column = input.getColumn(sink.getDirectColumnIndex()).contiguousAddress(intKey ? 2 : 3);
-                    if (column != 0) {
-                        row = resolveExistingGroups(column, intKey, rowCount, partial, record);
-                    }
-                }
-                if (row == 0 && rowCount >= KEY_CACHE_ROWS && partial == null && map instanceof OrderedMap ordered
-                        && map.size() > KEY_CACHE_ROWS && kernels.getStateSize() > 0
-                        && (directKeyType == ColumnType.INT || directKeyType == ColumnType.LONG)) {
-                    final boolean intKey = directKeyType == ColumnType.INT;
-                    final long column = input.getColumn(sink.getDirectColumnIndex()).contiguousAddress(intKey ? 2 : 3);
-                    if (column != 0) {
-                        row = resolveOrderedGroupRun(ordered, column, intKey, rowCount);
-                    }
+                if (row == 0 && (directKeyType == ColumnType.INT || directKeyType == ColumnType.LONG)) {
+                    row = resolveNumericKeys(input, newKeys != null, partial, record);
                 }
                 if (timestampIntColumn >= 0 && row == 0 && rowCount >= KEY_CACHE_ROWS) {
                     final long ints = input.getColumn(timestampIntColumn).contiguousAddress(2);
@@ -1214,6 +1126,65 @@ abstract class GroupStore implements QuietCloseable {
         }
 
         /**
+         * Looks up the groups of a batch whose one key is an INT, LONG or SYMBOL column in memory, reading the column
+         * rather than a record, and returns the row to go on at: the row count, or 0 where the column has no such
+         * memory. With {@code canReserve}, nobody reads the layout of the map, so it can grow ahead of the batch.
+         */
+        private int resolveNumericKeys(BatchView input, boolean canReserve, @Nullable BatchPartialAggregate partial, BatchRecord record) {
+            final int rowCount = input.getRowCount();
+            final boolean intKey = directKeyType == ColumnType.INT;
+            final ColumnView keys = input.getColumn(sink.getDirectColumnIndex());
+            final long indexes = keys.getIndexAddress();
+            final long column = numericColumnAddress(keys, indexes, intKey);
+            if (column == 0) {
+                return 0;
+            }
+            int row = 0;
+            if (rowCount >= KEY_CACHE_ROWS) {
+                if (hasFewGroups(partial)) {
+                    row = resolveExistingGroups(column, indexes, intKey, rowCount, partial, record);
+                } else if (partial == null) {
+                    if (probeNumericKeys(column, indexes, rowCount, canReserve)) {
+                        return rowCount;
+                    }
+                    if (map instanceof OrderedMap ordered && map.size() > 0 && kernels.getStateSize() > 0) {
+                        row = resolveOrderedGroupRun(ordered, column, indexes, intKey, rowCount);
+                    }
+                }
+            }
+            for (; row < rowCount; row++) {
+                final long value = numericKey(column, indexes, intKey, row);
+                // the hash of a key depends on the map
+                final long hash = map instanceof Unordered4Map ? Hash.hashInt64((int) value) : Hash.hashLong64(value);
+                final MapKey key = keyOf(partial == null ? map : partial.openShard(hash), value);
+                kernels.setGroup(row, key.createValue(hash));
+            }
+            return row;
+        }
+
+        /**
+         * Looks up the groups of a batch in one pass over a map that has room for a new group per row, or that grows
+         * to have it with {@code canReserve}, and returns whether it did. The map of LONG keys reads no row indexes.
+         */
+        private boolean probeNumericKeys(long column, long indexes, int rowCount, boolean canReserve) {
+            if (canReserve) {
+                map.reserveCapacity(rowCount);
+                resolvedLayout = layoutOf(map);
+            }
+            final long entries = kernels.rowStates().getAddress();
+            final long base = map instanceof Unordered4Map ints ? ints.tryProbeIntBatch(column, indexes, rowCount, entries)
+                    : indexes == 0 && map instanceof Unordered8Map longs ? longs.tryProbeLongBatch(column, rowCount, entries) : 0;
+            if (base == 0) {
+                return false;
+            }
+            for (int row = 0; row < rowCount; row++) {
+                final long entry = Unsafe.getLong(entries + ((long) row << 3));
+                kernels.setSlot(row, base + Map.decodeBatchOffset(entry), Map.isNewBatchEntry(entry));
+            }
+            return true;
+        }
+
+        /**
          * Finds a group without opening a shard or inserting the key. The ordinary row lookup owns the first new key.
          */
         private @Nullable MapValue findShardGroup(BatchPartialAggregate partial, BatchRecord record) {
@@ -1240,8 +1211,8 @@ abstract class GroupStore implements QuietCloseable {
          * An ordered map appends fixed-width entries in first-key order. Repeated input can follow these entries;
          * the first mismatch returns to normal lookup, which owns every insert and may grow the heap.
          */
-        private int resolveOrderedGroupRun(OrderedMap ordered, long column, boolean intKey, int rowCount) {
-            final MapValue first = keyOf(numericKey(column, intKey, 0)).findValue();
+        private int resolveOrderedGroupRun(OrderedMap ordered, long column, long indexes, boolean intKey, int rowCount) {
+            final MapValue first = keyOf(numericKey(column, indexes, intKey, 0)).findValue();
             if (first == null) {
                 return 0;
             }
@@ -1252,7 +1223,7 @@ abstract class GroupStore implements QuietCloseable {
             final DirectLongList states = kernels.rowStates();
             long entry = first.getStartAddress();
             for (int row = 0; row < rowCount; row++) {
-                if ((intKey ? Unsafe.getInt(entry) : Unsafe.getLong(entry)) != numericKey(column, intKey, row)) {
+                if ((intKey ? Unsafe.getInt(entry) : Unsafe.getLong(entry)) != numericKey(column, indexes, intKey, row)) {
                     return row;
                 }
                 states.set(row, entry + keyWidth);
@@ -1283,15 +1254,16 @@ abstract class GroupStore implements QuietCloseable {
          * The cache holds only row indexes within this batch. The normal layout check refreshes the states if the map
          * moves while finding a key here or while inserting a later one.
          */
-        private int resolveExistingGroups(long column, boolean intKey, int rowCount, @Nullable BatchPartialAggregate partial, BatchRecord record) {
+        private int resolveExistingGroups(long column, long indexes, boolean intKey, int rowCount, @Nullable BatchPartialAggregate partial,
+                                          BatchRecord record) {
             final long cache = kernels.borrowEmptyFirstRows(KEY_CACHE_ROWS);
             final DirectLongList states = kernels.rowStates();
             for (int row = 0; row < rowCount; row++) {
-                final long value = numericKey(column, intKey, row);
+                final long value = numericKey(column, indexes, intKey, row);
                 final int hash = (int) (value ^ (value >>> 32));
                 final long bucket = cache + ((long) ((hash ^ (hash >>> KEY_CACHE_SHIFT)) & (KEY_CACHE_ROWS - 1)) << 2);
                 final int prior = Unsafe.getInt(bucket) - 1;
-                if (prior >= 0 && value == numericKey(column, intKey, prior)) {
+                if (prior >= 0 && value == numericKey(column, indexes, intKey, prior)) {
                     states.set(row, states.get(prior));
                 } else {
                     final MapValue found;

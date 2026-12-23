@@ -42,10 +42,11 @@ use std::simd::Select;
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
+use crate::kernel::expr::ops::division::{Divisor, IntDivisor};
 use crate::kernel::expr::ops::kernels::{map1, splat, V};
 use crate::kernel::expr::ops::time::calendar::{
     ceil_with_step, day_of, day_start, day_start_or_null, days_in_month, floor_with_remainder,
-    is_leap_year, split, Civil, Divisor, Micros, Nanos, Unit, LONG_NULL,
+    is_leap_year, split, Civil, Micros, Nanos, Unit, LONG_NULL,
 };
 use crate::kernel::expr::ops::time::number::parse_int;
 use crate::kernel::expr::ops::time::{setup_text, timestamp_arg};
@@ -156,7 +157,7 @@ impl MonthGrid {
 
         const YEARS: i32 = 4_000_000;
         let shifted = (start + splat(12 * YEARS)).cast::<u32>();
-        let year = shifted / splat(12);
+        let year = const { IntDivisor::of(12) }.quotient(shifted);
         let month = (shifted - year * splat(12)).cast::<i32>() + splat(1);
         let year = year.cast::<i32>() - splat(YEARS);
         let last = days_in_month(month, is_leap_year(year));

@@ -48,9 +48,18 @@ public final class BatchExplain implements PlanLines {
     private final IntList lineEnds = new IntList();
     private final ObjList<ExplainNode> rows = new ObjList<>();
     private final StringSink sink = new StringSink();
+    private final ObjList<String> statementNotes;
 
     public BatchExplain(int level) {
+        this(level, new ObjList<>());
+    }
+
+    /**
+     * Renders plans at {@code level} with {@code statementNotes} after the notes of each plan.
+     */
+    public BatchExplain(int level, ObjList<String> statementNotes) {
         this.level = level;
+        this.statementNotes = statementNotes;
     }
 
     /**
@@ -140,7 +149,7 @@ public final class BatchExplain implements PlanLines {
             return;
         }
         details(idWidth);
-        boolean hasNotes = notes.size() > 0;
+        boolean hasNotes = notes.size() > 0 || statementNotes.size() > 0;
         for (int i = 0, n = rows.size(); i < n && !hasNotes; i++) {
             hasNotes = rows.getQuick(i).getNote() != null;
         }
@@ -155,10 +164,8 @@ public final class BatchExplain implements PlanLines {
                     newLine();
                 }
             }
-            for (int i = 0, n = notes.size(); i < n; i++) {
-                sink.put("  - ").put(notes.getQuick(i));
-                newLine();
-            }
+            putNotes(notes);
+            putNotes(statementNotes);
         }
     }
 
@@ -261,4 +268,10 @@ public final class BatchExplain implements PlanLines {
         }
     }
 
+    private void putNotes(ObjList<String> notes) {
+        for (int i = 0, n = notes.size(); i < n; i++) {
+            sink.put("  - ").put(notes.getQuick(i));
+            newLine();
+        }
+    }
 }

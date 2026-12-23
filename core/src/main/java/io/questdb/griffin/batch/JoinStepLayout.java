@@ -187,9 +187,9 @@ final class JoinStepLayout {
      */
     JoinKeys keys(ObjList<JoinInput> steps, int position, RecordMetadata master, RecordMetadata slave) {
         final JoinInput step = steps.getQuick(position);
-        // SYMBOL keys of one table compare by their ids
+        // SYMBOL keys of one table compare by their ids, which a projection of the columns of a build keeps
         final ScanPlan left = position == 1 ? scanUnderFilter(steps.getQuick(0).getInput()) : null;
-        final ScanPlan right = scanUnderFilter(step.getInput());
+        final ScanPlan right = scanUnderFilter(LogicalPlans.unwrapColumnProjections(step.getInput()));
         final boolean isSelfJoin = left != null && right != null && left.getTableToken().equals(right.getTableToken());
         return keys(steps.getQuick(position - 1).getOutput(), step.getInput().getOutput(), step.getKeys(), master, slave, isSelfJoin, null);
     }

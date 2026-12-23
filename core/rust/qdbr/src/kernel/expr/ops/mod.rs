@@ -49,7 +49,6 @@ mod decimal;
 mod encoding;
 mod execution;
 mod extreme;
-mod host;
 pub(crate) mod json;
 mod membership;
 mod pattern;
@@ -105,7 +104,6 @@ const FAMILIES: &[Family] = &[
     switch::FAMILY,
     execution::FAMILY,
     extreme::FAMILY,
-    host::FAMILY,
     regex::predicate::FAMILY,
     regex::replace::FAMILY,
     round::FAMILY,

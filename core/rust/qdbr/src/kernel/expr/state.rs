@@ -29,6 +29,12 @@
 //! prepares the kernels that depend on those values, and evaluates batches.
 //! It may set slots again and open the state again.
 //!
+//! A plan keeps its small states from one execution to the next, which spares a
+//! query of few rows the making of one. What depends on the program alone, an entry
+//! for each instruction, stays in the memory of the program. The values belong to
+//! the execution, whose query answers for their memory: [`State::renew`] frees
+//! them.
+//!
 //! A state evaluates one batch at a time; drivers that run concurrently each
 //! hold a state of their own, and share the program, which no evaluation
 //! changes.
@@ -44,40 +50,45 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::CellError;
 use crate::kernel::expr::eval::{Batch, Evaluator, Memory};
-use crate::kernel::expr::host::{Host, Services};
 use crate::kernel::expr::input::ColumnDesc;
 use crate::kernel::expr::keyed::KeyTables;
-use crate::kernel::expr::output::{self, Lifetime, OutputDesc, Root, Values};
+use crate::kernel::expr::ops::regex::matcher::code_points;
+use crate::kernel::expr::ops::regex::syntax::Names;
+use crate::kernel::expr::output::{self, Execution, Lifetime, OutputDesc, Root, Values};
 use crate::kernel::expr::pieces::{columns_from, Piece, Pieces};
 use crate::kernel::expr::prepared::prepare;
 use crate::kernel::expr::program::Program;
 use crate::kernel::expr::random::Rnd;
 use crate::kernel::expr::registry::Op;
 use crate::kernel::expr::rows;
+use crate::kernel::expr::services::Services;
 use crate::kernel::expr::slots::Slots;
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::expr::vector::Vector;
 use crate::kernel::simd::Tier;
 use std::cell::Cell;
+use std::mem::size_of;
 use std::sync::Arc;
 
 /// How a driver evaluates a batch.
 #[derive(Copy, Clone, Default)]
-pub struct Options<'a> {
+pub struct Options {
     /// The bytes the values between the columns and the outputs may take, or 0
     /// without a memory limit, see [`crate::kernel::expr::pieces`].
     pub share: usize,
     pub lifetime: Lifetime,
-    /// Answers the calls of the program.
-    pub host: Option<&'a dyn Host>,
 }
 
 pub struct State {
     program: Arc<Program, QdbAllocator>,
+    /// Takes the memory of the values.
+    allocator: QdbAllocator,
     slots: Slots,
     /// Whether every kernel is prepared, from the current values of the
     /// slots.
     is_open: bool,
+    /// Changes with the values of the slots.
+    execution: Execution,
     /// Per instruction, whether it or an instruction of its subtree can fail
     /// on a row of the batch.
     fallible: AcVec<bool>,
@@ -90,49 +101,74 @@ pub struct State {
     /// The random sequence of the execution, which Java hands over around
     /// every call that may draw from it.
     random: Cell<Rnd>,
+    /// The characters that patterns name, see [`State::name_character`].
+    names: Names,
     roots: AcVec<Root>,
     pieces: Pieces,
     /// The columns from the first row of a piece on.
     columns: AcVec<ColumnDesc>,
-    /// The errors of the last batch.
-    errors: AcVec<CellError>,
-    /// The outputs of a driver that passes no values.
+    /// The outputs of a driver that passes no values, and the error of an open.
     own: Values,
 }
 
 impl State {
     /// The state of `program`, whose kernels compute with the instructions of
-    /// `tier`.
+    /// `tier`, and whose first execution takes its memory from `allocator`.
     pub fn new(
         program: Arc<Program, QdbAllocator>,
         tier: Tier,
         allocator: QdbAllocator,
     ) -> KernelResult<Self> {
-        let mut fallible = AcVec::with_capacity_in(program.instrs().len(), allocator.clone())?;
+        let kept = program.allocator();
+        let mut fallible = AcVec::with_capacity_in(program.instrs().len(), kept.clone())?;
         for instr in program.instrs() {
             fallible.push(instr.can_fail)?;
         }
-        let roots = output::roots(&program, &allocator)?;
+        let roots = output::roots(&program, kept)?;
         let is_open = program
             .preparations()
             .iter()
             .all(|preparation| preparation.kernel.is_some());
         Ok(Self {
-            slots: Slots::new(program.slots(), tier, allocator.clone())?,
+            slots: Slots::new(&program, tier, &allocator)?,
             is_open,
+            execution: Execution::next(),
             fallible,
             has_input_errors: false,
             memory: Memory::new(&program, &allocator)?,
             keyed: KeyTables::new(&program, &allocator)?,
-            pieces: Pieces::new(&program, &roots, &allocator)?,
+            pieces: Pieces::new(&program, &roots, kept)?,
             roots,
             columns: AcVec::new_in(allocator.clone()),
-            errors: AcVec::new_in(allocator.clone()),
             own: Values::new(&allocator),
-            evaluator: Evaluator::new(allocator, tier),
+            evaluator: Evaluator::new(allocator.clone(), tier),
+            allocator,
             program,
             random: Cell::new(Rnd::default()),
+            names: Names::new(),
         })
+    }
+
+    /// About the bytes that a state of `program` takes between two executions: a
+    /// vector for each instruction and slot, without values.
+    pub fn idle_size(program: &Program) -> usize {
+        let vectors = program.instrs().len() + program.slots().len();
+        size_of::<Self>() + vectors * size_of::<Vector>()
+    }
+
+    /// Ends the execution: frees the values, those of the slots among them, and
+    /// takes the memory of the next execution from `allocator`.
+    pub fn renew(&mut self, allocator: QdbAllocator) {
+        self.close();
+        self.keyed.renew(&allocator);
+        self.slots.renew(&allocator);
+        self.memory.renew(&allocator);
+        self.evaluator = Evaluator::new(allocator.clone(), self.evaluator.tier());
+        self.pieces.renew();
+        self.roots.iter_mut().for_each(Root::renew);
+        self.columns = AcVec::new_in(allocator.clone());
+        self.own = Values::new(&allocator);
+        self.allocator = allocator;
     }
 
     /// The address of the random sequence, which the owner of the state may
@@ -144,10 +180,6 @@ impl State {
     /// Continues the random sequence from `random`.
     pub fn set_random(&mut self, random: Rnd) {
         self.random.set(random);
-    }
-
-    pub fn allocator(&self) -> &QdbAllocator {
-        self.fallible.allocator()
     }
 
     pub fn program(&self) -> &Program {
@@ -177,8 +209,17 @@ impl State {
         unsafe { self.slots.set_list(slot, values, count) }
     }
 
+    /// Tells the state the character with the name `name`, UTF-16, or `None` when
+    /// there is none. The JVM has the names: a pattern with a name the state
+    /// has not heard of leaves it closed with an [`ErrorKind::RegexName`], and
+    /// Java opens it again once it told the character.
+    pub fn name_character(&mut self, name: &[[u8; 2]], character: Option<u32>) {
+        self.names.insert(code_points(name), character);
+    }
+
     /// Forgets the kernels that depend on the values of the slots.
     fn close(&mut self) {
+        self.execution = Execution::next();
         self.keyed.end_execution(&self.program);
         for kernel in self.memory.kernels.iter_mut() {
             if kernel.is_prepared() {
@@ -197,21 +238,26 @@ impl State {
     /// no kernel can be prepared from, such as a malformed pattern, leaves the
     /// state closed and an error in [`State::errors`], of row 0 and root 0.
     pub fn open(&mut self) -> KernelResult<()> {
-        self.errors.clear();
+        self.own.clear_errors();
         self.memory.failures.clear();
+        self.execution = Execution::next();
         self.keyed.end_execution(&self.program);
-        let services = Services { random: Some(&self.random), ..Services::NONE };
+        let services = Services {
+            random: Some(&self.random),
+            names: Some(&self.names),
+        };
         let batch = Batch {
             program: &self.program,
             slots: &self.slots,
             columns: &[],
             rows: 1,
             fallible: &self.fallible,
+            has_input_errors: self.has_input_errors,
             keyed: None,
             services,
             is_drawn: false,
         };
-        let allocator = self.fallible.allocator().clone();
+        let allocator = self.allocator.clone();
         for (at, preparation) in self.program.preparations().iter().enumerate() {
             if !self.is_open && preparation.kernel.is_none() {
                 self.memory.begin();
@@ -223,9 +269,8 @@ impl State {
                     &allocator,
                 )?;
                 if kernel.is_none() {
-                    for error in self.memory.failures.records() {
-                        self.errors.push(*error)?;
-                    }
+                    self.own.add_errors(&self.memory.failures, 0)?;
+                    self.own.describe_errors();
                     return Ok(());
                 }
                 if let Some(target) = self.memory.kernels.get_mut(at) {
@@ -252,7 +297,7 @@ impl State {
 
     /// Evaluates every root over the `rows` rows of a batch whose columns
     /// `columns` describes, into the values of the state and without a memory
-    /// limit or a host.
+    /// limit.
     ///
     /// # Safety
     /// As for [`State::evaluate_into`].
@@ -272,7 +317,7 @@ impl State {
         rows: usize,
         options: Options,
     ) -> KernelResult<()> {
-        let empty = Values::new(self.fallible.allocator());
+        let empty = Values::new(&self.allocator);
         let mut values = std::mem::replace(&mut self.own, empty);
         // SAFETY: forwarded to the caller.
         let result = unsafe { self.evaluate_into(&mut values, columns, rows, options) };
@@ -282,8 +327,7 @@ impl State {
 
     /// Evaluates every root over the `rows` rows of a batch whose columns
     /// `columns` describes, into `values`, whose outputs stay valid until another
-    /// evaluation writes them. The errors stay valid until the next evaluation
-    /// of the state.
+    /// evaluation writes them, as do their errors.
     ///
     /// # Safety
     /// The columns describe memory that stays valid and unchanged for the
@@ -303,41 +347,40 @@ impl State {
                 columns.len()
             )));
         }
-        let Options { share, host, .. } = options;
-        self.errors.clear();
+        let share = options.share;
+        if values.is_complete(self.execution) {
+            return Ok(());
+        }
         self.mark_fallible(columns);
-        values.begin(&self.program)?;
+        values.begin(&self.program, self.execution)?;
         values.expect(&self.roots, rows);
-        let batch = Batch {
-            program: &self.program,
-            slots: &self.slots,
-            columns,
-            rows,
-            fallible: &self.fallible,
-            keyed: None,
-            services: Services { random: Some(&self.random), host, first_row: 0 },
-            is_drawn: false,
-        };
-        self.keyed
-            .refresh(&batch, share, &mut self.evaluator, &mut self.memory)?;
+        if !self.program.sites().is_empty() {
+            let batch = Batch {
+                program: &self.program,
+                slots: &self.slots,
+                columns,
+                rows,
+                fallible: &self.fallible,
+                has_input_errors: self.has_input_errors,
+                keyed: None,
+                services: Services { random: Some(&self.random), names: None },
+                is_drawn: false,
+            };
+            self.keyed
+                .refresh(&batch, share, &mut self.evaluator, &mut self.memory)?;
+        }
         self.memory.begin();
         let mut piece = self.pieces.first(share, rows);
         loop {
             // SAFETY: forwarded to the caller.
             unsafe { self.evaluate_piece(values, columns, &piece, options) }?;
-            for error in self.memory.failures.records() {
-                let row = error.row + piece.first as u32;
-                self.errors.push(CellError { row, ..*error })?;
-            }
+            values.add_errors(&self.memory.failures, piece.first)?;
             self.pieces.measure(piece.rows, &self.memory.vectors);
             if piece.is_last() {
                 break;
             }
-            // the errors point at texts among the scratch
-            if self.errors.is_empty() {
-                self.pieces.clear(&mut self.memory.vectors);
-            }
-            self.memory.failures.begin_piece();
+            self.pieces.clear(&mut self.memory.vectors);
+            self.memory.failures.clear();
             piece = self.pieces.next(share, &piece);
         }
         values.finish(&mut self.roots, rows);
@@ -360,6 +403,7 @@ impl State {
             program,
             slots,
             fallible,
+            has_input_errors,
             evaluator,
             memory,
             keyed,
@@ -382,16 +426,20 @@ impl State {
             columns,
             rows,
             fallible,
+            has_input_errors: *has_input_errors,
             keyed: Some(keyed),
-            services: Services {
-                random: Some(random),
-                host: options.host,
-                first_row: piece.first,
-            },
+            services: Services { random: Some(random), names: None },
             is_drawn: order.is_prologue() && rows > 0,
         };
         values.exchange(roots, &mut memory.vectors, piece.is_whole());
         let mut run = || -> KernelResult<()> {
+            let complete = |values: &mut Values, index: usize, root: &Root, memory: &mut Memory| {
+                let Memory { vectors, failures, .. } = memory;
+                let vector = vectors
+                    .get_mut(root.instr as usize)
+                    .ok_or_else(|| KernelError::invalid(format!("no vector for root {index}")))?;
+                values.complete(index, root, piece, vector, failures, options.lifetime)
+            };
             if batch.is_drawn {
                 evaluator.draw(&batch, memory)?;
             }
@@ -399,28 +447,22 @@ impl State {
                 // SAFETY: forwarded to the caller.
                 unsafe { evaluator.evaluate_by_row(&batch, memory) }?;
                 memory.failures.sort();
-            }
-            // the roots that are done come first, while nothing follows their
-            // sorted failures
-            for is_done in [true, false] {
+                // while no other root follows their sorted failures
                 for (index, root) in roots.iter().enumerate() {
-                    let at = index as u16;
-                    if (is_by_row && order.has_root(at)) != is_done {
-                        continue;
+                    if order.has_root(index as u16) {
+                        memory.failures.reenter_root(index as u16);
+                        complete(values, index, root, memory)?;
                     }
-                    if is_done {
-                        memory.failures.reenter_root(at);
-                    } else {
-                        memory.failures.begin_root(at, rows)?;
-                        // SAFETY: forwarded to the caller.
-                        unsafe { evaluator.evaluate(root.instr, &batch, memory) }?;
-                    }
-                    let Memory { vectors, failures, .. } = &mut *memory;
-                    let vector = vectors.get_mut(root.instr as usize).ok_or_else(|| {
-                        KernelError::invalid(format!("no vector for root {index}"))
-                    })?;
-                    values.complete(index, root, piece, vector, failures, options.lifetime)?;
                 }
+            }
+            for (index, root) in roots.iter().enumerate() {
+                if values.is_lasting(index) || is_by_row && order.has_root(index as u16) {
+                    continue;
+                }
+                memory.failures.begin_root(index as u16)?;
+                // SAFETY: forwarded to the caller.
+                unsafe { evaluator.evaluate(root.instr, &batch, memory) }?;
+                complete(values, index, root, memory)?;
             }
             if is_by_row {
                 memory.failures.sort();
@@ -485,7 +527,7 @@ impl State {
                 "root {root} is a {ty}, not a BOOLEAN"
             )));
         }
-        let mut values = Vector::new(1, self.fallible.allocator().clone());
+        let mut values = Vector::new(1, self.allocator.clone());
         // SAFETY: the output holds a byte for each of its rows until the next
         // evaluation.
         unsafe {
@@ -498,12 +540,17 @@ impl State {
         rows::select(self.evaluator.tier(), &values, target)
     }
 
+    /// The outputs and the errors of the last evaluation that took no values.
+    pub fn values(&self) -> &Values {
+        &self.own
+    }
+
     /// The outputs of the last evaluation into the values of the state.
     pub fn outputs(&self) -> &[OutputDesc] {
         self.own.outputs()
     }
 
     pub fn errors(&self) -> &[CellError] {
-        &self.errors
+        self.own.errors()
     }
 }

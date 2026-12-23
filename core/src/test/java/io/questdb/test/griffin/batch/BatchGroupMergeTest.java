@@ -41,6 +41,8 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.BitSet;
+
 public class BatchGroupMergeTest extends AbstractCairoTest {
     @Test
     public void testMergeAfterRuntimeCapacityChanges() throws Exception {
@@ -66,7 +68,7 @@ public class BatchGroupMergeTest extends AbstractCairoTest {
             FiberRuntime runtime,
             String sql,
             String planNode,
-            boolean ascending
+            boolean isOrdered
     ) throws SqlException {
         final StringSink plan = new StringSink();
         TestUtils.printSql(compiler, context, "explain " + sql, plan);
@@ -81,9 +83,12 @@ public class BatchGroupMergeTest extends AbstractCairoTest {
                     final MemoryTracker tracker;
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         tracker = context.getMemoryTracker();
+                        final BitSet keys = new BitSet();
                         for (int i = 0; i < rows; i++) {
                             Assert.assertTrue(cursor.hasNext());
-                            Assert.assertEquals(ascending ? i + 1 : 128 - i, cursor.getRecord().getInt(0));
+                            final int k = cursor.getRecord().getInt(0);
+                            Assert.assertTrue(isOrdered ? k == i + 1 : k > 0 && k <= 128 && !keys.get(k));
+                            keys.set(k);
                             Assert.assertEquals(2, cursor.getRecord().getLong(1));
                         }
                         if (rows == 128) {

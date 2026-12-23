@@ -283,6 +283,13 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
     }
 
     /**
+     * True when a SAMPLE BY states the grouping, whichever operator computes it; false for a GROUP BY.
+     */
+    public boolean isSampleBy() {
+        return timestampColumnId >= 0;
+    }
+
+    /**
      * True when the query level of the SAMPLE BY reads its bucket: a SELECT or ORDER BY expression reads the timestamp,
      * or a FILL steps through the buckets. The SAMPLE BY cursor buckets its rows whether or not a key outputs the
      * bucket, so it groups by no bucket key the level leaves unread.

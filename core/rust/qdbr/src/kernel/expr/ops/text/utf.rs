@@ -30,11 +30,13 @@
 //! takes any units and does with the malformed ones what its Java counterpart
 //! does.
 
-use crate::kernel::expr::view::{copy_bytes, map_units};
+use crate::kernel::expr::ops::text::units::first_sixteen;
+use crate::kernel::expr::view::{copy_bytes, covering, map_units, Utf8};
+use crate::kernel::simd::{dispatch, Simd as Isa, SimdTask, Tier};
 use std::cmp::Ordering;
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::SimdUint;
-use std::simd::{simd_swizzle, Select, Simd};
+use std::simd::{simd_swizzle, u64x2, Mask, Select, Simd, ToBytes};
 
 type Unit16 = [u8; 2];
 
@@ -52,7 +54,11 @@ pub fn equal_bytes(a: &[u8], b: &[u8]) -> bool {
         Some(a0 == b0 && a1 == b1)
     }
     match a.len() {
-        0..4 => a == b,
+        0 => true,
+        // the first, the middle and the last byte: `==` calls `memcmp`
+        len @ 1..4 => [0, len / 2, len - 1]
+            .iter()
+            .all(|&at| a.get(at) == b.get(at)),
         4..=8 => ends::<4>(a, b).unwrap_or(false),
         9..=16 => ends::<8>(a, b).unwrap_or(false),
         17..=32 => ends::<16>(a, b).unwrap_or(false),
@@ -89,6 +95,7 @@ pub fn equal_ascii(text: &[Unit16], bytes: &[u8]) -> bool {
 /// `Utf8s.equalsUtf16`: whether `bytes` encodes `text`. A byte sequence that is
 /// no UTF-8 equals the unit its bits spell, as it does in Java, which checks
 /// the bytes that continue a sequence of four alone.
+#[inline(always)]
 pub fn equal_encodings(text: &[Unit16], bytes: &[u8]) -> bool {
     const BYTES: usize = 16;
     let (mut text, mut bytes) = (text, bytes);
@@ -156,6 +163,7 @@ pub fn equal_encodings(text: &[Unit16], bytes: &[u8]) -> bool {
 ///
 /// UTF-16 units order as code points do, except that a pair, which starts
 /// with a unit below 0xE000, follows every other code point.
+#[inline(always)]
 pub fn compare_utf16(a: &[Unit16], b: &[Unit16]) -> Ordering {
     let shared = a.len().min(b.len());
     let at = common_units(&a[..shared], &b[..shared]);
@@ -245,29 +253,51 @@ fn start_bits<const BYTES: usize>(block: &[u8; BYTES]) -> u64 {
 /// continue no character, valid or not.
 #[inline(always)]
 pub fn count_chars(text: &[u8]) -> usize {
-    const BYTES: usize = 32;
-    let (chunks, rest) = text.as_chunks::<BYTES>();
-    let whole: usize = chunks
-        .iter()
-        .map(|chunk| start_bits(chunk).count_ones() as usize)
-        .sum();
-    whole + rest.iter().filter(|&&byte| byte as i8 >= -0x40).count()
+    /// The starts in a text of `N` to `2 * N` bytes: the last bytes of it are
+    /// also some of the first.
+    #[inline(always)]
+    fn of_ends<const N: usize>(text: &[u8]) -> u32 {
+        let (Some(first), Some(last)) = (text.first_chunk::<N>(), text.last_chunk::<N>()) else {
+            return 0;
+        };
+        let twice = 2 * N - text.len();
+        start_bits(first).count_ones() + (start_bits(last) >> twice).count_ones()
+    }
+    const BLOCK: usize = 64;
+    let (mut rest, mut whole) = (text, 0);
+    while rest.len() > BLOCK {
+        let Some((block, after)) = rest.split_first_chunk::<BLOCK>() else {
+            break;
+        };
+        whole += start_bits(block).count_ones() as usize;
+        rest = after;
+    }
+    let last = match rest.len() {
+        0..4 => rest.iter().map(|&byte| (byte as i8 >= -0x40) as u32).sum(),
+        4..8 => of_ends::<4>(rest),
+        8..=16 => of_ends::<8>(rest),
+        len => {
+            let mut starts = 0;
+            for at in covering::<16>(len) {
+                let block = rest.get(at..).and_then(|rest| rest.first_chunk::<16>());
+                starts |= block.map_or(0, |block| start_bits(block) << at);
+            }
+            starts.count_ones()
+        }
+    };
+    whole + last as usize
 }
 
 /// The offset in `text`, valid UTF-8, of its character `index`, or the length
 /// of the text when it has no more characters.
+#[inline(always)]
 pub fn char_offset(text: &[u8], index: usize) -> usize {
-    const BYTES: usize = 16;
     let mut left = index;
-    for at in (0..text.len()).step_by(BYTES) {
+    for at in (0..text.len()).step_by(BLOCK) {
         let rest = &text[at..];
         // no character starts after the text
-        let mut last = [0x80; BYTES];
-        let block = rest.first_chunk().unwrap_or_else(|| {
-            copy_bytes(rest, &mut last[..rest.len()]);
-            &last
-        });
-        let mut starts = start_bits(block);
+        let is_text = !u64::MAX.unbounded_shl(rest.len() as u32);
+        let mut starts = start_bits(load(rest).as_array()) & is_text;
         let count = starts.count_ones() as usize;
         if left < count {
             for _ in 0..left {
@@ -302,169 +332,326 @@ pub fn narrow(text: &[Unit16], out: &mut [u8]) {
     );
 }
 
-/// The bytes [`decode`] reads at a time.
+/// The bytes a [`Reader`] reads at a time.
 const BLOCK: usize = 16;
-/// The bytes of a character past its first.
-const MORE: usize = 3;
 
-/// The bytes of `text` from [`MORE`] before `at`, which lies in it, to
-/// [`MORE`] after the block that starts there, zeros for those outside of the
-/// text.
+type Block = Simd<u8, BLOCK>;
+
 #[inline(always)]
-fn window<'a>(
-    text: &'a [u8],
-    at: usize,
-    padded: &'a mut [u8; BLOCK + 2 * MORE],
-) -> &'a [u8; BLOCK + 2 * MORE] {
-    let inside = at.checked_sub(MORE).and_then(|from| text.get(from..));
-    if let Some(window) = inside.and_then(|bytes| bytes.first_chunk()) {
-        return window;
+fn splat(byte: u8) -> Block {
+    Block::splat(byte)
+}
+
+/// The first [`BLOCK`] bytes of `text`, and zeros after its end.
+#[inline(always)]
+fn load(text: &[u8]) -> Block {
+    match text.first_chunk() {
+        Some(block) => Block::from_array(*block),
+        None => u64x2::from_array(first_sixteen::<Utf8>(text)).to_le_bytes(),
     }
-    *padded = [0; BLOCK + 2 * MORE];
-    let from = at.saturating_sub(MORE);
-    let to = &mut padded[MORE - (at - from)..];
-    let len = to.len().min(text.len() - from);
-    copy_bytes(&text[from..from + len], &mut to[..len]);
-    padded
 }
 
-/// The units of the characters `bytes` holds, when they are four of three
-/// bytes, as most of CJK are, and well formed.
-#[inline(always)]
-fn four_threes(bytes: &[u8; 12]) -> Option<[Unit16; 4]> {
-    let bytes = Simd::from_array(*bytes);
-    let of_each = |[a, b, c]: [u8; 3]| Simd::from_array([a, b, c, a, b, c, a, b, c, a, b, c]);
-    let high_bits = of_each([0xF0, 0xC0, 0xC0]);
-    if bytes & high_bits != of_each([0xE0, 0x80, 0x80]) {
-        return None;
+/// What is wrong with two bytes that follow each other, a bit for each mistake:
+/// a pair makes the mistakes that all three tables hold, for the high and the
+/// low half of its first byte and for the high half of its second. This is the
+/// lookup of Keiser and Lemire, "Validating UTF-8 In Less Than One Instruction
+/// Per Byte".
+mod mistakes {
+    use super::Block;
+
+    /// A first byte without one that continues it.
+    const TOO_SHORT: u8 = 1;
+    /// A byte that continues after ASCII.
+    const TOO_LONG: u8 = 1 << 1;
+    /// Three bytes for a character that takes fewer.
+    const OVERLONG_3: u8 = 1 << 2;
+    /// A character past the last one, from 0x11_0000 on.
+    const TOO_LARGE: u8 = 1 << 3;
+    /// Half of a pair.
+    const SURROGATE: u8 = 1 << 4;
+    /// Two bytes for a character that takes one.
+    const OVERLONG_2: u8 = 1 << 5;
+    /// A character past the last one, from 0x14_0000 on, or four bytes for one
+    /// that takes fewer: the low half of the first byte tells them apart.
+    const TOO_LARGE_OR_OVERLONG_4: u8 = 1 << 6;
+    /// Two bytes that continue, right for the third and the fourth of a
+    /// character only.
+    pub const BOTH_CONTINUE: u8 = 1 << 7;
+
+    /// The mistakes that the low half of the first byte does not tell.
+    const ANY_LOW: u8 = TOO_SHORT | TOO_LONG | BOTH_CONTINUE;
+    const PAST_4: u8 = ANY_LOW | TOO_LARGE | TOO_LARGE_OR_OVERLONG_4;
+    /// The mistakes of any second byte that continues.
+    const CONTINUES: u8 = TOO_LONG | OVERLONG_2 | BOTH_CONTINUE;
+
+    pub const FIRST_HIGH: Block = Block::from_array([
+        TOO_LONG,
+        TOO_LONG,
+        TOO_LONG,
+        TOO_LONG,
+        TOO_LONG,
+        TOO_LONG,
+        TOO_LONG,
+        TOO_LONG,
+        BOTH_CONTINUE,
+        BOTH_CONTINUE,
+        BOTH_CONTINUE,
+        BOTH_CONTINUE,
+        TOO_SHORT | OVERLONG_2,
+        TOO_SHORT,
+        TOO_SHORT | OVERLONG_3 | SURROGATE,
+        TOO_SHORT | TOO_LARGE | TOO_LARGE_OR_OVERLONG_4,
+    ]);
+    pub const FIRST_LOW: Block = Block::from_array([
+        ANY_LOW | OVERLONG_2 | OVERLONG_3 | TOO_LARGE_OR_OVERLONG_4,
+        ANY_LOW | OVERLONG_2,
+        ANY_LOW,
+        ANY_LOW,
+        ANY_LOW | TOO_LARGE,
+        PAST_4,
+        PAST_4,
+        PAST_4,
+        PAST_4,
+        PAST_4,
+        PAST_4,
+        PAST_4,
+        PAST_4,
+        PAST_4 | SURROGATE,
+        PAST_4,
+        PAST_4,
+    ]);
+    pub const SECOND_HIGH: Block = Block::from_array([
+        TOO_SHORT,
+        TOO_SHORT,
+        TOO_SHORT,
+        TOO_SHORT,
+        TOO_SHORT,
+        TOO_SHORT,
+        TOO_SHORT,
+        TOO_SHORT,
+        CONTINUES | OVERLONG_3 | TOO_LARGE_OR_OVERLONG_4,
+        CONTINUES | OVERLONG_3 | TOO_LARGE,
+        CONTINUES | SURROGATE | TOO_LARGE,
+        CONTINUES | SURROGATE | TOO_LARGE,
+        TOO_SHORT,
+        TOO_SHORT,
+        TOO_SHORT,
+        TOO_SHORT,
+    ]);
+}
+
+/// Reads a text block by block and tells whether it is UTF-8.
+#[derive(Default)]
+struct Reader {
+    /// The block before.
+    last: Block,
+    /// Whether a character of the block before continues in the next.
+    is_open: bool,
+    /// Not zero once a block was wrong.
+    mistakes: Block,
+}
+
+impl Reader {
+    /// Reads the next bytes of the text, [`BLOCK`] or the last ones, or returns
+    /// `None` when they are ASCII and end no character.
+    #[inline(always)]
+    fn read<S: Isa>(&mut self, simd: S, text: &[u8]) -> Option<Characters> {
+        /// The last bytes of a block that start a character which ends in it are
+        /// at most these.
+        const CLOSED: Block = {
+            let mut most = [0xFF; BLOCK];
+            most[BLOCK - 3] = 0xEF;
+            most[BLOCK - 2] = 0xDF;
+            most[BLOCK - 1] = 0xBF;
+            Block::from_array(most)
+        };
+        let (byte, last) = (load(text), self.last);
+        self.last = byte;
+        if !self.is_open && byte & splat(0x80) == splat(0) {
+            return None;
+        }
+        let before = [
+            simd_swizzle!(
+                last,
+                byte,
+                [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+            ),
+            simd_swizzle!(
+                last,
+                byte,
+                [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+            ),
+            simd_swizzle!(
+                last,
+                byte,
+                [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+            ),
+        ];
+        let of_pairs = simd.shuffle(mistakes::FIRST_HIGH, before[0] >> splat(4))
+            & simd.shuffle(mistakes::FIRST_LOW, before[0] & splat(0x0F))
+            & simd.shuffle(mistakes::SECOND_HIGH, byte >> splat(4));
+        // both bits of `BOTH_CONTINUE` are set, or none is, where a character has
+        // its third or fourth byte
+        let is_more = before[1].saturating_sub(splat(0xE0 - mistakes::BOTH_CONTINUE))
+            | before[2].saturating_sub(splat(0xF0 - mistakes::BOTH_CONTINUE));
+        self.mistakes |= is_more & splat(mistakes::BOTH_CONTINUE) ^ of_pairs;
+        self.is_open = byte.simd_gt(CLOSED).any();
+        Some(Characters { byte, before })
     }
-    let bits = (bytes & !high_bits).cast::<u16>();
-    let units = simd_swizzle!(bits, [0, 3, 6, 9]) << Simd::splat(12)
-        | simd_swizzle!(bits, [1, 4, 7, 10]) << Simd::splat(6)
-        | simd_swizzle!(bits, [2, 5, 8, 11]);
-    let is_half = (units & Simd::splat(0xF800)).simd_eq(Simd::splat(0xD800));
-    let is_wrong = is_half | units.simd_lt(Simd::splat(0x800));
-    (!is_wrong.any()).then(|| units.to_array().map(u16::to_le_bytes))
+
+    /// Whether the bytes were UTF-8, after the last of them.
+    #[inline(always)]
+    fn is_utf8(&self) -> bool {
+        !self.is_open && self.mistakes == splat(0)
+    }
 }
 
-/// Whether the character before `at` in `text` lacks a byte there.
-#[inline(always)]
-fn is_cut(text: &[u8], at: usize) -> bool {
-    let is_first = |back: usize, least: u8| {
-        let byte = at.checked_sub(back).and_then(|at| text.get(at));
-        byte.is_some_and(|&byte| byte >= least)
-    };
-    is_first(1, 0xC0) | is_first(2, 0xE0) | is_first(3, 0xF0)
+/// The bytes of a block, and those one, two and three before each.
+struct Characters {
+    byte: Block,
+    before: [Block; 3],
 }
 
-/// Reads the characters of `text` a block at a time, without a branch on what
-/// they are, and returns their units in UTF-16, or `None` when the text is no
-/// UTF-8. With `WRITE`, writes them to `out`, which holds a unit per byte.
-///
-/// Each byte that starts a character computes its unit from the bytes after
-/// it, and so does the byte after the first of four, for the second unit.
-#[inline(always)]
-fn scan<const WRITE: bool>(text: &[u8], out: &mut [Unit16]) -> Option<usize> {
-    type Units = Simd<u16, BLOCK>;
-    let (mut at, mut len, mut is_valid) = (0, 0, true);
-    while at < text.len() {
-        if text[at] >= 0xE0 && !is_cut(text, at) {
-            if let Some(units) = text[at..].first_chunk().and_then(four_threes) {
-                if WRITE {
-                    *out.get_mut(len..)?.first_chunk_mut()? = units;
-                }
-                (at, len) = (at + 12, len + 4);
-                continue;
-            }
+impl Characters {
+    /// The low and the high bytes of the units of the characters in UTF-16, and
+    /// where they stand: a unit at the last byte of its character, and the first
+    /// of two at the byte before.
+    #[inline(always)]
+    fn units(&self) -> (Block, Block, Mask<i8, BLOCK>) {
+        let Self { byte, before: [first, second, third] } = *self;
+        let is_ascii = byte.simd_lt(splat(0x80));
+        let ends_two = first.simd_ge(splat(0xC0)) & first.simd_lt(splat(0xE0));
+        let ends_three = second.simd_ge(splat(0xE0));
+        let low = byte & splat(0x3F) | first << splat(6);
+        let high = first >> splat(2) & splat(0x0F);
+        let high = ends_two.select(high & splat(0x07), high);
+        let high = high | ends_three.select(second << splat(4), splat(0));
+        let (low, high) = (is_ascii.select(byte, low), is_ascii.select(splat(0), high));
+        let is_unit = is_ascii | ends_two | ends_three;
+        // the third and the fourth byte of four
+        let (is_first, is_second) = (second.simd_ge(splat(0xF0)), third.simd_ge(splat(0xF0)));
+        if !(is_first | is_second).any() {
+            return (low, high, is_unit);
         }
-        let mut padded = [0; BLOCK + 2 * MORE];
-        let window = window(text, at, &mut padded);
-        let count = (text.len() - at).min(BLOCK);
-        let from = at;
-        at += count;
-        let bytes = |skipped: usize| Simd::<u8, BLOCK>::from_slice(&window[skipped..]);
-        let byte = bytes(MORE);
-        if ((byte | bytes(0)) & Simd::splat(0x80)) == Simd::splat(0) {
-            // no character before the block continues in it
-            if WRITE {
-                widen(&text[from..at], out.get_mut(len..len + count)?);
-            }
-            len += count;
-            continue;
-        }
-        // the bytes one to three before
-        let before = [bytes(2), bytes(1), bytes(0)];
-        let splat = Simd::<u8, BLOCK>::splat;
-        let continues = before[0].simd_ge(splat(0xC0))
-            | before[1].simd_ge(splat(0xE0))
-            | before[2].simd_ge(splat(0xF0));
-        let is_marked = byte.cast::<i8>().simd_lt(Simd::splat(-0x40));
-        is_valid &= continues == is_marked;
+        // the bits of the character from 16 on, less the 0x1_0000 of a pair
+        let plane =
+            ((second & splat(0x07)) << splat(2) | first >> splat(4) & splat(0x03)) - splat(1);
+        let pair_low =
+            plane << splat(6) | (first & splat(0x0F)) << splat(2) | byte >> splat(4) & splat(0x03);
+        let pair_high = splat(0xD8) | plane >> splat(2) & splat(0x03);
+        let last_high = splat(0xDC) | (first & splat(0x0F)) >> splat(2);
+        (
+            is_first.select(pair_low, low),
+            is_first.select(pair_high, is_second.select(last_high, high)),
+            is_unit | is_second,
+        )
+    }
 
-        let bits = |skipped: usize, bits: u8| (bytes(MORE + skipped) & splat(bits)).cast::<u16>();
-        let shifted = |units: Units, by: u16| units << Units::splat(by);
-        let (second, third) = (bits(1, 0x3F), bits(2, 0x3F));
-        let of_two = shifted(bits(0, 0x1F), 6) | second;
-        let of_three = shifted(bits(0, 0x0F), 12) | shifted(second, 6) | third;
-        let first = Units::splat(0xD7C0)
-            + (shifted(bits(0, 0x07), 8) | shifted(second, 2) | third >> Units::splat(4));
-        let last = Units::splat(0xDC00) | shifted(bits(1, 0x0F), 6) | third;
-        let is_last = before[0].simd_ge(splat(0xF0));
-        let (twos, threes, fours) = (
-            byte.simd_ge(splat(0xC0)),
-            byte.simd_ge(splat(0xE0)),
-            byte.simd_ge(splat(0xF0)),
-        );
-        // an overlong form, a half of a pair, a character past the last one
-        let is_half = (of_three & Units::splat(0xF800)).simd_eq(Units::splat(0xD800));
-        let is_wrong = twos & !threes & byte.simd_lt(splat(0xC2))
-            | threes & !fours & (is_half | of_three.simd_lt(Units::splat(0x800))).cast::<i8>()
-            | fours
-                & (first & Units::splat(0xFC00))
-                    .simd_ne(Units::splat(0xD800))
-                    .cast::<i8>()
-            | byte.simd_ge(splat(0xF8));
-        is_valid &= !is_wrong.any();
-
-        let is_kept = !is_marked | is_last;
-        if !WRITE {
-            len += (is_kept.to_bitmask() & (u64::MAX >> (64 - count))).count_ones() as usize;
-            continue;
-        }
-        let units = byte.cast::<u16>();
-        let units = twos.cast::<i16>().select(of_two, units);
-        let units = threes.cast::<i16>().select(of_three, units);
-        let units = fours.cast::<i16>().select(first, units);
-        let units = is_last.cast::<i16>().select(last, units).to_array();
-        let is_kept = is_kept.to_simd().to_array();
-        let mut to = 0;
-        let out = &mut out[len..];
-        if let Some(out) = out.first_chunk_mut::<BLOCK>() {
-            for (index, unit) in units.iter().enumerate() {
-                out[to % BLOCK] = unit.to_le_bytes();
-                to += (is_kept[index] & (index < count) as i8) as usize & 1;
-            }
+    /// Writes the units of the characters that end in the first `count` bytes to
+    /// `out`, and returns their number.
+    #[inline(always)]
+    fn write<S: Isa>(&self, simd: S, count: usize, out: &mut [Unit16]) -> Option<usize> {
+        let (low, high, is_unit) = self.units();
+        let is_unit = is_unit.to_bitmask() as u16 & u16::MAX >> (BLOCK - count);
+        let [front, back] = is_unit.to_le_bytes().map(|half| &KEPT[half as usize]);
+        let (first, second) = low.interleave(high);
+        let first = simd.shuffle(first, Block::from_array(*front));
+        let second = simd.shuffle(second, Block::from_array(*back));
+        let middle = 2 * (is_unit as u8).count_ones() as usize;
+        let write = |to: &mut [Unit16; BLOCK]| {
+            let to = to.as_flattened_mut();
+            to[..BLOCK].copy_from_slice(first.as_array());
+            to[middle..middle + BLOCK].copy_from_slice(second.as_array());
+        };
+        let len = is_unit.count_ones() as usize;
+        if let Some(to) = out.first_chunk_mut() {
+            write(to);
         } else {
-            for (unit, is_kept) in units.iter().zip(is_kept).take(count) {
-                *out.get_mut(to)? = unit.to_le_bytes();
-                to += is_kept as usize & 1;
-            }
+            let mut units = [[0; 2]; BLOCK];
+            write(&mut units);
+            copy_bytes(
+                units[..len].as_flattened(),
+                out.get_mut(..len)?.as_flattened_mut(),
+            );
         }
-        len += to;
+        Some(len)
     }
-    (is_valid && !is_cut(text, text.len())).then_some(len)
+}
+
+/// The bytes of the units of a half block that each mask of units keeps.
+static KEPT: [[u8; BLOCK]; 256] = {
+    let mut table = [[0; BLOCK]; 256];
+    let mut mask = 0;
+    while mask < table.len() {
+        let (mut unit, mut to) = (0, 0);
+        while unit < 8 {
+            if mask >> unit & 1 != 0 {
+                table[mask][to] = 2 * unit;
+                table[mask][to + 1] = 2 * unit + 1;
+                to += 2;
+            }
+            unit += 1;
+        }
+        mask += 1;
+    }
+    table
+};
+
+/// The units past those of a text that [`decode`] may write.
+pub const DECODE_SPARE: usize = BLOCK;
+
+struct Decode<'a> {
+    text: &'a [u8],
+    out: &'a mut [Unit16],
+}
+
+impl SimdTask for Decode<'_> {
+    type Output = Option<usize>;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> Option<usize> {
+        let Self { text, out } = self;
+        let (mut reader, mut len) = (Reader::default(), 0);
+        for block in text.chunks(BLOCK) {
+            let out = out.get_mut(len..)?;
+            len += match reader.read(simd, block) {
+                Some(characters) => characters.write(simd, block.len(), out)?,
+                None => {
+                    widen(block, out.get_mut(..block.len())?);
+                    block.len()
+                }
+            };
+        }
+        reader.is_utf8().then_some(len)
+    }
+}
+
+struct IsUtf8<'a>(&'a [u8]);
+
+impl SimdTask for IsUtf8<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run<S: Isa>(self, simd: S) -> bool {
+        let mut reader = Reader::default();
+        for block in self.0.chunks(BLOCK) {
+            reader.read(simd, block);
+        }
+        reader.is_utf8()
+    }
 }
 
 /// Writes `text` as UTF-16 into `out`, which holds a unit per byte of it, and
 /// returns the units, or `None` when the text is no UTF-8, as
-/// `Utf8s.utf8ToUtf16` reads it.
+/// `Utf8s.utf8ToUtf16` reads it. It writes faster into [`DECODE_SPARE`] units
+/// more, which then hold anything.
 pub fn decode(text: &[u8], out: &mut [Unit16]) -> Option<usize> {
-    scan::<true>(text, out)
+    dispatch(Tier::detect(), Decode { text, out })
 }
 
 /// Whether `text` is UTF-8, as [`decode`] reads it.
 pub fn is_utf8(text: &[u8]) -> bool {
-    scan::<false>(text, &mut []).is_some()
+    dispatch(Tier::detect(), IsUtf8(text))
 }
 
 /// The units of `text`, valid UTF-8, in UTF-16: a character takes one, and
@@ -481,6 +668,7 @@ pub const UTF8_BYTES_PER_UNIT: usize = 3;
 /// unit, and returns the bytes, as `Utf8Sink.put(CharSequence)` does: `?`
 /// stands for a surrogate without its other half, and for the unit after it
 /// when it is the first half.
+#[inline(always)]
 pub fn encode(text: &[Unit16], out: &mut [u8]) -> usize {
     const UNITS: usize = 8;
     // the last of the units writes four bytes
@@ -725,6 +913,14 @@ mod tests {
                 let text = vec![byte; len];
                 let expected = if (0x80..0xC0).contains(&byte) { 0 } else { len };
                 assert_eq!(count_chars(&text), expected, "{byte:#x} x {len}");
+            }
+        }
+        // each byte counts once, wherever it is
+        for len in 1..150 {
+            for at in 0..len {
+                let mut text = vec![0x80; len];
+                text[at] = b'a';
+                assert_eq!(count_chars(&text), 1, "{at} of {len}");
             }
         }
         let text = "a\u{e9}\u{20ac}\u{1f600}".repeat(20);

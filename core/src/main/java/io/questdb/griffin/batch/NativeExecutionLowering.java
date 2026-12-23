@@ -39,6 +39,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.millitime.MillisecondClock;
@@ -46,29 +47,30 @@ import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.millitime.MillisecondClockImpl;
 
 /**
- * Lowers the calls that read the execution or act on the server:
+ * Lowers the calls that read the execution:
  * <ul>
  * <li>a value the execution fixes, such as {@code now()}, {@code current_user()} or that of a scalar sub-query, is a
  * {@link NativeSlot slot};
- * <li>a clock and a sequence are operations of Rust, see {@code qdbr/src/kernel/expr/ops/execution.rs};
- * <li>a function that acts on the server is a call of the host, see {@link NativeHost}.
+ * <li>a clock and a sequence are operations of Rust, see {@code qdbr/src/kernel/expr/ops/execution.rs}.
  * </ul>
+ * No program has a call of a function that acts on the server: Java computes the whole expression, see
+ * {@link ServerColumns}.
  */
 final class NativeExecutionLowering {
-    private static final String HOST = "HOST";
     private static final String SYSTEM_CLOCK = "SYSTEM_CLOCK";
 
     private NativeExecutionLowering() {
+    }
+
+    /** Whether {@code expression} calls a function that acts on the server, an extension's included. */
+    static boolean callsServer(BoundExpression expression) {
+        return !expression.walk(node -> node instanceof FunctionExpression call && isServerCall(call) ? TreeWalk.STOP : TreeWalk.CONTINUE);
     }
 
     /** Writes {@code call} and returns its instruction, or -1 when it is none of these calls. */
     static int lower(FunctionExpression call, int flags, NativeLoweringScope scope) throws SqlException {
         final FunctionFactoryDescriptor overload = call.getOverload();
         final ScalarLowering.Operation operation = overload.getScalarLowering();
-        if (overload.getImplementation() instanceof RecordFreeFunctionFactory
-                || operation == null && overload.getImplementation() instanceof HostFunctionFactory) {
-            return host(call, flags, scope);
-        }
         if (GuardedFilterFunctionFactory.isGuardedFilter(call)) {
             return guardedFilter(call, flags, scope);
         }
@@ -76,8 +78,6 @@ final class NativeExecutionLowering {
             return -1;
         }
         return switch (operation) {
-            case CANCEL_QUERY, DUMP_MEMORY_USAGE, DUMP_THREAD_STACKS, FLUSH_QUERY_CACHE, RELOAD_CONFIG, TXID_CURRENT ->
-                    host(call, flags, scope);
             case CURRENT_USER, SESSION_USER -> NativeExpressionLowering.lowerValue(call, scope.writer(), scope.bindings());
             case CURSOR_EQ -> cursor(call, '=', flags, scope);
             case CURSOR_GT -> cursor(call, '>', flags, scope);
@@ -86,7 +86,7 @@ final class NativeExecutionLowering {
             case NOW -> scope.writer().bind(scope.bindings().now(call.getDataType()), call.getDataType(), BoundExpression.RUNTIME_CONSTANT);
             case PG_POSTMASTER_START_TIME ->
                     scope.writer().constant(call.getDataType(), Micros.STARTUP_TIMESTAMP, BoundExpression.CONSTANT);
-            case RECORD_FIELD -> recordField(call, flags, scope);
+            case RECORD_FIELD -> recordField(call, scope);
             case SYSDATE -> clock(call, 1_000_000, NativeExecutionLowering::readMillis, flags, scope);
             case SYSTIMESTAMP -> clock(call, 1_000, NativeExecutionLowering::readMicros, flags, scope);
             case SYSTIMESTAMP_NS -> clock(call, 1, NativeExecutionLowering::readNanos, flags, scope);
@@ -192,31 +192,6 @@ final class NativeExecutionLowering {
         return scope.writer().call(ScalarLowering.Operation.OR.name(), flags, ColumnType.BOOLEAN, 2);
     }
 
-    /** A call of a function of the server, whose arguments that read a row are the operands. */
-    private static int host(FunctionExpression call, int flags, NativeLoweringScope scope) throws SqlException {
-        final int count = hostArguments(call, scope);
-        scope.writer().immediate(scope.bindings().hostCall(call));
-        // every row calls the function, whatever the call declares
-        final int volatile_ = flags & ~(BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT);
-        final int result = scope.writer().call(HOST, volatile_, NativeHost.typeOf(call.getDataType()), count);
-        return ColumnType.isSymbol(call.getDataType()) ? NativeExpressionLowering.toSymbol(result, volatile_, scope.writer()) : result;
-    }
-
-    /** Writes the operands of {@code call}, in the order {@link NativeHost} numbers them, and returns their count. */
-    private static int hostArguments(FunctionExpression call, NativeLoweringScope scope) throws SqlException {
-        int count = 0;
-        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
-            final BoundExpression argument = call.argumentAt(i);
-            if (NativeHost.isRecordCall(argument)) {
-                count += hostArguments((FunctionExpression) argument, scope);
-            } else if (NativeHost.isOperand(argument)) {
-                scope.argument(argument, NativeHost.typeOf(argument.getDataType()));
-                count++;
-            }
-        }
-        return count;
-    }
-
     /** {@code symbol IN (sub-query)}: the texts the sub-query returns are the list. */
     private static int inCursor(FunctionExpression call, int flags, NativeLoweringScope scope) throws SqlException {
         final BoundExpression right = call.argumentAt(1);
@@ -231,6 +206,20 @@ final class NativeExecutionLowering {
             scope.argument(scope.writer().bindList(slot, ColumnType.STRING, BoundExpression.RUNTIME_CONSTANT));
         }
         return scope.negated(call, flags, scope.writer().call(ScalarLowering.Operation.IN_SYMBOL.name(), flags, ColumnType.BOOLEAN, 2));
+    }
+
+    private static boolean isServerCall(FunctionExpression call) {
+        final FunctionFactoryDescriptor overload = call.getOverload();
+        final ScalarLowering.Operation operation = overload.getScalarLowering();
+        if (operation == null) {
+            return overload.getImplementation() instanceof RecordFreeFunctionFactory || overload.getImplementation() instanceof HostFunctionFactory;
+        }
+        return switch (operation) {
+            case CANCEL_QUERY, DUMP_MEMORY_USAGE, DUMP_THREAD_STACKS, FLUSH_QUERY_CACHE, RELOAD_CONFIG, TXID_CURRENT -> true;
+            // the field of a record that a function returns for each row
+            case RECORD_FIELD -> call.argumentAt(0) instanceof FunctionExpression record && !PlanRules.hasNoInputRow(record);
+            default -> overload.getImplementation() instanceof RecordFreeFunctionFactory;
+        };
     }
 
     private static void operand(BoundExpression left, boolean isNull, int type, NativeLoweringScope scope) throws SqlException {
@@ -257,10 +246,10 @@ final class NativeExecutionLowering {
     }
 
     /**
-     * An INT field of a record: of a RECORD column, a column of its own, of a record no row changes, a value, and of any
-     * other, a function of the server.
+     * An INT field of a record: of a RECORD column, a column of its own, and of a record no row changes, a value. Any
+     * other is that of a function of the server.
      */
-    private static int recordField(FunctionExpression call, int flags, NativeLoweringScope scope) throws SqlException {
+    private static int recordField(FunctionExpression call, NativeLoweringScope scope) throws SqlException {
         final BoundExpression record = call.argumentAt(0);
         if (record instanceof ColumnExpression column) {
             final int index = scope.input().getColumnIndexById(column.getColumnId());
@@ -269,9 +258,9 @@ final class NativeExecutionLowering {
             }
             final CharSequence name = ((ConstantExpression) call.argumentAt(1)).getStrValue();
             final int field = scope.bindings().field(index, scope.input().getMetadata(index).getColumnIndexQuiet(name));
-            return scope.writer().column(scope.input().getColumnCount() + field, call.getDataType());
+            return scope.writer().column(scope.input().getColumnCount() + scope.bindings().getServerExpressions().size() + field, call.getDataType());
         }
-        return NativeHost.isRecordCall(record) ? host(call, flags, scope) : NativeExpressionLowering.lowerValue(call, scope.writer(), scope.bindings());
+        return NativeExpressionLowering.lowerValue(call, scope.writer(), scope.bindings());
     }
 
     /** {@code timestamp_sequence(start, step)}. The sequence of a constant start that is NULL is NULL. */

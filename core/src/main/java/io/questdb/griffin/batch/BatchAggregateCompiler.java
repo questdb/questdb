@@ -613,11 +613,11 @@ public final class BatchAggregateCompiler {
             case AVG, AVG_RESCALE -> switch (ColumnType.tagOf(argumentType(call, 0))) {
                 case ColumnType.DECIMAL8, ColumnType.DECIMAL16, ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128 -> MergeRule.EXACT;
                 case ColumnType.DECIMAL256 -> isExactWideSum(call, input) ? MergeRule.EXACT : MergeRule.PER_GROUP_ORDER;
-                default -> MergeRule.PER_GROUP_ORDER;
+                default -> MergeRule.ROUNDING;
             };
             case CORR, COVAR_POP, COVAR_SAMP, GEOMEAN, KSUM, KURTOSIS_POP, KURTOSIS_SAMP, NSUM, REGR_INTERCEPT, REGR_R2, REGR_SLOPE,
                  SKEWNESS_POP, SKEWNESS_SAMP, STDDEV_POP, STDDEV_SAMP, VAR_POP, VAR_SAMP, VWAP, WEIGHTED_AVG, WEIGHTED_STDDEV_FREQ,
-                 WEIGHTED_STDDEV_REL -> MergeRule.PER_GROUP_ORDER;
+                 WEIGHTED_STDDEV_REL -> MergeRule.ROUNDING;
             // the sets of text values live in no state that legacy merges, which plans them on one driver
             case COUNT_DISTINCT -> isText(argumentType(call, 0)) ? MergeRule.NONE : MergeRule.EXACT;
             case HAVERSINE_DIST_DEG -> MergeRule.NONE;
@@ -631,9 +631,10 @@ public final class BatchAggregateCompiler {
                 // neither wraps nor fails, and adds up to the same exact sum in any order of the rows and the merges
                 case ColumnType.DECIMAL32, ColumnType.DECIMAL64, ColumnType.DECIMAL128 -> MergeRule.EXACT;
                 case ColumnType.DECIMAL256 -> isExactWideSum(call, input) ? MergeRule.EXACT : MergeRule.PER_GROUP_ORDER;
-                // a DOUBLE or FLOAT sum rounds at each addition, and a DECIMAL8 or DECIMAL16 sum that lands on NULL
-                // restarts at the next value, at a row that depends on the rows' order
-                case ColumnType.DOUBLE, ColumnType.FLOAT, ColumnType.DECIMAL8, ColumnType.DECIMAL16 -> MergeRule.PER_GROUP_ORDER;
+                case ColumnType.DOUBLE, ColumnType.FLOAT -> MergeRule.ROUNDING;
+                // a DECIMAL8 or DECIMAL16 sum that lands on NULL restarts at the next value, at a row that depends on the
+                // rows' order
+                case ColumnType.DECIMAL8, ColumnType.DECIMAL16 -> MergeRule.PER_GROUP_ORDER;
                 default -> MergeRule.EXACT;
             };
         };
@@ -977,17 +978,21 @@ public final class BatchAggregateCompiler {
 
     /**
      * How the partial states of a family merge: in any order ({@link #EXACT}), in any order by the tokens of the rows
-     * the states keep, which the scan's row ids must give ({@link #BY_TOKEN}), only in the input order of each group's
-     * rows, which the merge of partial states does not keep ({@link #PER_GROUP_ORDER}), not at all, as the result
-     * depends on the order of all the rows ({@link #INPUT_ORDER}), or not at all, as legacy keeps the state where no
-     * merge reaches it ({@link #NONE}): the last two run on one driver.
+     * the states keep, which the scan's row ids must give ({@link #BY_TOKEN}), in any order up to the last digits of
+     * the result, as the additions of DOUBLE or FLOAT values round ({@link #ROUNDING}), only in the input order of each
+     * group's rows, which the merge of partial states does not keep ({@link #PER_GROUP_ORDER}), not at all, as the
+     * result depends on the order of all the rows ({@link #INPUT_ORDER}), or not at all, as legacy keeps the state where
+     * no merge reaches it ({@link #NONE}): the last two run on one driver. Only a GROUP BY with keys lets its results
+     * round differently from execution to execution, see {@link BatchAggregatePlanner#roundsInAnyOrder}; to every other
+     * aggregation, ROUNDING is PER_GROUP_ORDER.
      */
     enum MergeRule {
         BY_TOKEN,
         EXACT,
         INPUT_ORDER,
         NONE,
-        PER_GROUP_ORDER
+        PER_GROUP_ORDER,
+        ROUNDING
     }
 
     /**

@@ -33,7 +33,6 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.IntList;
-import io.questdb.std.IntObjHashMap;
 import io.questdb.std.LongList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
@@ -61,7 +60,9 @@ public final class ColumnView {
     // the owners of the value buffers and of the mapping, null for storage that outlives the execution's batches
     private @Nullable BufferOwner dataOwner;
     private long dataSize;
-    private IntObjHashMap<RuntimeException> errors;
+    private int errorCount;
+    // the records of the cells that hold an error, by physical row, see NativeExpressions#CELL_ERROR_SIZE
+    private long errors;
     private int identityStart;
     private boolean hasRowArrayTypes;
     private int identityStep = 1;
@@ -90,6 +91,7 @@ public final class ColumnView {
     public void copyFrom(ColumnView that) {
         dataOwner = that.dataOwner;
         mappingOwner = that.mappingOwner;
+        errorCount = that.errorCount;
         errors = that.errors;
         jitIneligible = that.jitIneligible;
         isNativePage = that.isNativePage;
@@ -126,7 +128,7 @@ public final class ColumnView {
     }
 
     long contiguousAddress(int shift) {
-        return layout == LAYOUT_FIXED && dataAddress != 0 && isIdentity() && identityStart >= 0 && identityStep == 1 && errors == null
+        return layout == LAYOUT_FIXED && dataAddress != 0 && isIdentity() && identityStart >= 0 && identityStep == 1 && errorCount == 0
                 ? dataAddress + ((long) identityStart << shift) : 0;
     }
 
@@ -186,11 +188,11 @@ public final class ColumnView {
     }
 
     boolean hasRowErrors() {
-        return errors != null;
+        return errorCount > 0;
     }
 
     boolean isJitIneligible() {
-        return jitIneligible || errors != null;
+        return jitIneligible || errorCount > 0;
     }
 
     public boolean isNativePage() {
@@ -203,6 +205,14 @@ public final class ColumnView {
      */
     public @Nullable QuietCloseable retainData() {
         return indexAddress == 0 && dataOwner != null ? dataOwner.pin() : null;
+    }
+
+    /**
+     * Pins the value buffers as {@link #retainData()} does, without an object for the pin, and returns their owner, whose
+     * pin the caller ends with {@link BufferOwner#unpin}, or null.
+     */
+    public @Nullable BufferOwner tryPinData() {
+        return indexAddress == 0 && dataOwner != null && dataOwner.tryPin() ? dataOwner : null;
     }
 
     /**
@@ -291,7 +301,8 @@ public final class ColumnView {
 
     public void of(int layout, long dataAddress, long dataSize, long auxAddress, long auxSize, SymbolTable symbolTable) {
         this.dataOwner = null;
-        this.errors = null;
+        this.errorCount = 0;
+        this.errors = 0;
         this.jitIneligible = false;
         this.isNativePage = false;
         this.hasRowArrayTypes = false;
@@ -324,6 +335,8 @@ public final class ColumnView {
         } else {
             mapIdentity(0);
         }
+        errors = Unsafe.getLong(address + NativeExpressions.OUTPUT_DESC_ERRORS_OFFSET);
+        errorCount = (int) Unsafe.getLong(address + NativeExpressions.OUTPUT_DESC_ERROR_COUNT_OFFSET);
     }
 
     BatchCopier getRecordCopier() {
@@ -339,22 +352,6 @@ public final class ColumnView {
         recordFields = fields;
         recordCopier = copier;
         mapIdentity(0);
-    }
-
-    /** Retains the errors of selected source rows whose values the payload stores separately. */
-    void appendCopiedErrors(ColumnView source, int first, int count) {
-        assert layout == LAYOUT_ABSENT && indexAddress == 0 && identityStart == 0 && identityStep == 1;
-        if (source.hasRowErrors()) {
-            for (int i = 0; i < count; i++) {
-                final RuntimeException error = source.rowError(i);
-                if (error != null) {
-                    if (errors == null) {
-                        errors = new IntObjHashMap<>();
-                    }
-                    errors.put(first + i, error);
-                }
-            }
-        }
     }
 
     public void ofAbsent() {
@@ -380,10 +377,10 @@ public final class ColumnView {
 
     public long physicalRow(int row) {
         final long physicalRow = mappedRow(row);
-        if (errors != null) {
-            final RuntimeException error = errors.get((int) physicalRow);
-            if (error != null) {
-                throw error;
+        if (errorCount > 0) {
+            final long error = findError(physicalRow);
+            if (error != 0) {
+                throw NativeExpressions.cellError(error);
             }
         }
         return physicalRow;
@@ -398,30 +395,8 @@ public final class ColumnView {
     }
 
     /**
-     * The error of the cell at {@code physicalRow} of the column's storage, or null.
-     */
-    @Nullable RuntimeException physicalRowError(int physicalRow) {
-        return errors != null ? errors.get(physicalRow) : null;
-    }
-
-    /**
-     * Adds to {@code rows} the physical rows whose cells hold an error, in no order.
-     */
-    void readErrorRows(IntList rows) {
-        if (errors != null) {
-            final int[] keys = errors.getKeys();
-            final int none = errors.getNoEntryKey();
-            for (int key : keys) {
-                if (key != none) {
-                    rows.add(key);
-                }
-            }
-        }
-    }
-
-    /**
      * Writes the descriptor of the column, whose values are of {@code type}, at {@code address}, see
-     * {@link NativeExpressions}: its storage and its row mapping, which the Rust engine reads in place, and no error.
+     * {@link NativeExpressions}: its storage and its row mapping, which the Rust engine reads in place, and its errors.
      */
     void describe(long address, int type) {
         Unsafe.putInt(address + NativeExpressions.COLUMN_DESC_LAYOUT_OFFSET, layout);
@@ -433,16 +408,23 @@ public final class ColumnView {
         Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_INDEX_OFFSET, indexAddress);
         Unsafe.putInt(address + NativeExpressions.COLUMN_DESC_IDENTITY_START_OFFSET, identityStart);
         Unsafe.putInt(address + NativeExpressions.COLUMN_DESC_IDENTITY_STEP_OFFSET, identityStep);
-        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_ERRORS_OFFSET, 0);
-        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_ERROR_COUNT_OFFSET, 0);
+        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_ERRORS_OFFSET, errors);
+        Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_ERROR_COUNT_OFFSET, errorCount);
         Unsafe.putLong(address + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, 0);
     }
 
     /**
-     * The error that reading the value of {@code row} raises, or null.
+     * The address of the error of {@code row}, which its owner keeps as long as the values of the column, or 0.
      */
-    @Nullable RuntimeException rowError(int row) {
-        return errors != null ? errors.get((int) mappedRow(row)) : null;
+    long errorAddress(int row) {
+        return errorCount > 0 ? findError(mappedRow(row)) : 0;
+    }
+
+    /**
+     * Whether reading the value of {@code row} raises an error.
+     */
+    boolean hasRowError(int row) {
+        return errorAddress(row) != 0;
     }
 
     int physicalRunLength(int row, int hi, long first) {
@@ -486,7 +468,7 @@ public final class ColumnView {
     }
 
     boolean canRetain() {
-        return errors == null && recordFields == null && (indexAddress == 0 || mappingOwner != null)
+        return errorCount == 0 && recordFields == null && (indexAddress == 0 || mappingOwner != null)
                 && (dataOwner != null || (auxAddress | dataAddress) == 0);
     }
 
@@ -541,8 +523,9 @@ public final class ColumnView {
         dataOwner = owner;
     }
 
-    void setErrors(IntObjHashMap<RuntimeException> errors) {
-        this.errors = errors;
+    void setErrors(@Nullable CellErrors errors) {
+        this.errorCount = errors != null ? errors.getCount() : 0;
+        this.errors = errors != null ? errors.getRecords() : 0;
     }
 
     public void setHasRowArrayTypes(boolean hasRowArrayTypes) {
@@ -562,5 +545,25 @@ public final class ColumnView {
 
     @Nullable BufferOwner getSymbolOwner() {
         return symbolOwner;
+    }
+
+    /** The address of the error of the cell at {@code physicalRow} of the column's storage, or 0. */
+    private long findError(long physicalRow) {
+        int lo = 0;
+        int hi = errorCount - 1;
+        while (lo <= hi) {
+            final int mid = (lo + hi) >>> 1;
+            final long error = errors + (long) mid * NativeExpressions.CELL_ERROR_SIZE;
+            final int row = Unsafe.getInt(error + NativeExpressions.CELL_ERROR_ROW_OFFSET);
+            if (row == physicalRow) {
+                return error;
+            }
+            if (row < physicalRow) {
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return 0;
     }
 }

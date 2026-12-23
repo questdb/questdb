@@ -24,14 +24,22 @@
 
 package io.questdb.test.griffin.batch;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.FlatArrayView;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.vm.api.MemoryA;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -206,18 +214,35 @@ public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testHostCalls() throws Exception {
+    public void testServerCalls() throws Exception {
+        // Java computes the columns that call the server, and beside them those that draw random values; Rust the others
         assertMemoryLeak(() -> {
             createTable();
-            final NativeExpressionComparison x = new NativeExpressionComparison(sqlExecutionContext, COLUMNS, "x WHERE i > 0").ordered();
+            // no query has these ids
+            final String call = "cancel_query(l + 1_000_000_000)";
+            // true without a call for some rows, and false after one for the others
+            final String choice = "(i > 5 OR " + call + ")";
+            for (String projection : new String[]{
+                    "dump_thread_stacks(), dump_memory_usage(), i + 1",
+                    // only the rows that reach the call make it
+                    "CASE WHEN i > 1000 THEN dump_memory_usage() ELSE o END, i > 1000 AND dump_memory_usage()",
+                    "l, " + call + ", l * 2, " + choice,
+                    "CASE WHEN l > 1000 THEN " + call + " END, cancel_query(1_000_000_000), length(s)",
+                    // texts, a symbol and a decimal around a call
+                    "CASE WHEN " + choice + " THEN 'x' ELSE s END, CASE WHEN " + choice + " THEN NULL ELSE y END, concat(v, " + call + ")",
+                    "CASE WHEN " + choice + " THEN NULL ELSE m END + 1m, m + 1m",
+                    // the draws of a row alternate with its calls
+                    "rnd_int(), " + call + ", rnd_double(), i + 1, CASE WHEN i > 0 THEN rnd_long() END, rnd_symbol('a', 'b', NULL)",
+                    // a value that fails before and after the call
+                    "c::INT, " + call + ", CASE WHEN " + choice + " THEN 0 ELSE c::INT END"
+            }) {
+                assertSameInBothEngines("SELECT " + projection + " FROM x WHERE i > 0");
+            }
+            assertSameInBothEngines("SELECT i FROM x WHERE " + choice);
+            assertSameInBothEngines("SELECT " + choice + " k, count(), sum(i) FROM x ORDER BY k");
+            assertSameInBothEngines("SELECT rnd_int(), dump_memory_usage() FROM x WHERE i > 0 LIMIT 3");
             // a flush succeeds until its queue is full
-            new NativeExpressionComparison(sqlExecutionContext, COLUMNS, "x LIMIT 1").ordered().compare("flush_query_cache(), i");
-            x.compare("dump_thread_stacks(), dump_memory_usage()");
-            // only the rows that reach the call make it
-            x.compare("CASE WHEN i > 1000 THEN dump_memory_usage() ELSE o END, i > 1000 AND dump_memory_usage()");
-            x.compare("cancel_query(l), l");
-            x.compare("CASE WHEN l > 1000 THEN cancel_query(l) END, cancel_query(-5)");
-            x.compare("reload_config()");
+            assertSameInBothEngines("SELECT flush_query_cache(), reload_config(), i FROM x LIMIT 1");
         });
     }
 
@@ -430,6 +455,31 @@ public class NativeExecutionValueExpressionTest extends AbstractCairoTest {
     }
 
     /** As many rows as make the strides of the columns meet, of several batches. */
+    /** Compares the rows of {@code sql}, up to its error if it has one, with the same random sequence for each engine. */
+    private static void assertSameInBothEngines(String sql) throws Exception {
+        final StringSink expected = new StringSink();
+        final StringSink actual = new StringSink();
+        printRows(sql, QueryEngine.LEGACY, expected);
+        printRows(sql, QueryEngine.BATCH, actual);
+        TestUtils.assertEquals(sql, expected, actual);
+    }
+
+    private static void printRows(String sql, QueryEngine queryEngine, StringSink sink) throws Exception {
+        sqlExecutionContext.setQueryEngine(queryEngine);
+        try (RecordCursorFactory factory = select(sql)) {
+            sqlExecutionContext.setRandom(new Rnd(11, 13));
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                while (cursor.hasNext()) {
+                    CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), sink);
+                }
+            } catch (CairoException | ImplicitCastException e) {
+                sink.put("error: ").put(e.getMessage()).put('\n');
+            }
+        } finally {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        }
+    }
+
     private void createTable() throws Exception {
         execute("CREATE TABLE x (o BOOLEAN, b BYTE, h SHORT, c CHAR, i INT, j INT, l LONG, d DATE, ts TIMESTAMP, tn TIMESTAMP_NS, f FLOAT, g DOUBLE,"
                 + " p IPv4, u UUID, w LONG256, s STRING, v VARCHAR, y SYMBOL, m DECIMAL(9, 2))");

@@ -34,9 +34,11 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::{ErrorKind, Fault};
 use crate::kernel::expr::ops::kernels::{boolean, map1, splat, V};
+use crate::kernel::expr::ops::text::format::ipv4;
 use crate::kernel::expr::ops::text::kernels::compute;
 use crate::kernel::expr::ops::text::text_arg;
-use crate::kernel::expr::ops::wide::text::{read, text_error, units, Ascii};
+use crate::kernel::expr::ops::text::units::{first_sixteen, Units};
+use crate::kernel::expr::ops::wide::text::{read, text_error, units};
 use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::prepared::{Prepared, PreparedKernel, Preparer, SetupArgs, SetupCx};
 use crate::kernel::expr::program::{Context, RawInstr};
@@ -183,8 +185,8 @@ fn encoding_of(raw: &RawInstr, cx: &Context, index: usize) -> KernelResult<SqlTy
 /// `Numbers.parseInt0`: digits after an optional sign, with an underscore
 /// anywhere after a digit and before another; `None` when the text is no INT.
 #[inline(always)]
-fn parse_int<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
-    let first = E::byte(*text.first()?);
+fn parse_int<E: Units>(text: &[E::Unit]) -> Option<i32> {
+    let first = E::ascii(*text.first()?);
     let is_negative = first == b'-';
     let digits = if is_negative || first == b'+' {
         &text[1..]
@@ -194,7 +196,7 @@ fn parse_int<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
     let mut value = 0i32;
     let mut is_after_digit = false;
     for unit in digits {
-        let c = E::byte(*unit);
+        let c = E::ascii(*unit);
         if c == b'_' && is_after_digit {
             is_after_digit = false;
             continue;
@@ -219,28 +221,28 @@ fn parse_int<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
 
 /// A number between two dots: at most 255, though it may be negative.
 #[inline(always)]
-fn octet<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
+fn octet<E: Units>(text: &[E::Unit]) -> Option<i32> {
     parse_int::<E>(text).filter(|&value| value <= 255)
 }
 
 /// The place of the first `c` in `text`.
 #[inline(always)]
-fn find<E: Ascii>(text: &[E::Unit], c: u8) -> Option<usize> {
+fn find<E: Units>(text: &[E::Unit], c: u8) -> Option<usize> {
     text.iter().position(
         #[inline(always)]
-        |unit| E::byte(*unit) == c,
+        |unit| E::ascii(*unit) == c,
     )
 }
 
 /// `Numbers.parseIPv4_0` over the whole of `text`; `None` when it is no
 /// address.
 #[inline(always)]
-fn parse_address<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
-    let first = E::byte(*text.first()?);
+fn parse_address<E: Units>(text: &[E::Unit]) -> Option<i32> {
+    let first = E::ascii(*text.first()?);
     let mut rest = text;
     if first == b'.' {
         while let [dot, others @ ..] = rest {
-            if E::byte(*dot) != b'.' {
+            if E::ascii(*dot) != b'.' {
                 break;
             }
             rest = others;
@@ -256,7 +258,7 @@ fn parse_address<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
     }
     let last = match find::<E>(rest, b'.') {
         Some(dot) => {
-            if rest[dot..].iter().any(|unit| E::byte(*unit) != b'.') {
+            if rest[dot..].iter().any(|unit| E::ascii(*unit) != b'.') {
                 return None;
             }
             &rest[..dot]
@@ -270,33 +272,29 @@ fn parse_address<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
 /// nearly every address is written; `None` for any other text, which may still
 /// be an address. No branch depends on the lengths of the numbers.
 #[inline(always)]
-fn parse_plain<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
-    /// The characters before the text, so that 4 end wherever a number does.
-    const BEFORE: usize = 4;
+fn parse_plain<E: Units>(text: &[E::Unit]) -> Option<i32> {
     const LEN: usize = 16;
     if text.len() >= LEN {
         return None;
     }
-    // the dots after the text end the last number
-    let mut chars = [b'.'; BEFORE + LEN];
-    for (slot, unit) in chars[BEFORE..].iter_mut().zip(text) {
-        *slot = E::byte(*unit);
-    }
-    let block = Simd::<u8, LEN>::from_slice(&chars[BEFORE..]);
-    let is_dot = block.simd_eq(Simd::splat(b'.'));
+    let [low, high] = first_sixteen::<E>(text);
+    let chars = low as u128 | (high as u128) << 64;
+    let block = Simd::<u8, LEN>::from_array(chars.to_le_bytes());
     let is_digit = (block - Simd::splat(b'0')).simd_le(Simd::splat(9));
-    let mut is_plain = (is_dot | is_digit).all();
-    let mut dots = is_dot.to_bitmask() as u32;
+    // the end of the text ends the last number, as a dot would
+    let dots = block.simd_eq(Simd::splat(b'.')).to_bitmask() as u32 | u32::MAX << text.len();
+    let mut is_plain = dots | is_digit.to_bitmask() as u32 == u32::MAX;
+    let mut ends = dots;
     let mut address = 0;
     let mut start = 0;
     for _ in 0..4 {
-        let end = (dots.trailing_zeros() as usize).min(LEN);
-        dots &= dots.wrapping_sub(1);
+        let end = (ends.trailing_zeros() as usize).min(LEN);
+        ends &= ends.wrapping_sub(1);
         let len = end.wrapping_sub(start);
         is_plain &= matches!(len, 1..=3);
-        let last = chars.get(end..)?.first_chunk::<BEFORE>()?;
         // the digits of this number alone, the last in the highest byte
-        let digits = u32::from_le_bytes(*last) & 0x0F0F_0F0F & !(u32::MAX >> (8 * (len & 3)));
+        let last = (chars.unbounded_shl(8 * (LEN - end) as u32) >> 96) as u32;
+        let digits = last & 0x0F0F_0F0F & !(u32::MAX >> (8 * (len & 3)));
         let [_, hundreds, tens, ones] = digits.to_le_bytes().map(u32::from);
         let number = hundreds * 100 + tens * 10 + ones;
         is_plain &= number <= 255;
@@ -308,7 +306,7 @@ fn parse_plain<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
 
 /// `Numbers.parseIPv4`: also `null`, in any case, is the NULL address.
 #[inline(always)]
-pub fn parse_ipv4<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
+pub fn parse_ipv4<E: Units>(text: &[E::Unit]) -> Option<i32> {
     match parse_plain::<E>(text) {
         None => parse_unusual::<E>(text),
         address => address,
@@ -317,11 +315,11 @@ pub fn parse_ipv4<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
 
 #[cold]
 #[inline(never)]
-fn parse_unusual<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
+fn parse_unusual<E: Units>(text: &[E::Unit]) -> Option<i32> {
     if text.len() == 4 {
         let mut word = [0; 4];
         for (byte, unit) in word.iter_mut().zip(text) {
-            *byte = E::byte(*unit).to_ascii_lowercase();
+            *byte = E::ascii(*unit).to_ascii_lowercase();
         }
         if word == *b"null" {
             return Some(NULL);
@@ -340,7 +338,7 @@ struct Network {
 /// `Numbers.getIPv4Netmask`: the mask of the length after the `/`, all bits
 /// without one, or `None` when it is no length.
 #[inline(always)]
-fn parse_netmask<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
+fn parse_netmask<E: Units>(text: &[E::Unit]) -> Option<i32> {
     let Some(slash) = find::<E>(text, b'/') else {
         return Some(-1);
     };
@@ -354,7 +352,7 @@ fn parse_netmask<E: Ascii>(text: &[E::Unit]) -> Option<i32> {
 impl Network {
     /// `Numbers.getIPv4Subnet`, with the address under the mask.
     #[inline(always)]
-    fn parse<E: Ascii>(text: &[E::Unit]) -> Option<Self> {
+    fn parse<E: Units>(text: &[E::Unit]) -> Option<Self> {
         let mask = parse_netmask::<E>(text)?;
         let address = match find::<E>(text, b'/') {
             None => parse_ipv4::<E>(text)?,
@@ -372,8 +370,8 @@ impl Network {
     /// `Numbers.parseSubnet0`: an address without its last numbers, unless the
     /// mask of `length` bits covers one of them.
     #[inline(always)]
-    fn parse_short<E: Ascii>(text: &[E::Unit], length: u32) -> Option<i32> {
-        if !E::byte(*text.first()?).is_ascii_digit() {
+    fn parse_short<E: Units>(text: &[E::Unit], length: u32) -> Option<i32> {
+        if !E::ascii(*text.first()?).is_ascii_digit() {
             return None;
         }
         let mut address = 0i32;
@@ -399,7 +397,7 @@ impl Network {
     /// `INCLUSIVE`: Java tells by the mask, and takes the mask of a
     /// length of 0 for a network.
     #[inline(always)]
-    fn find<E: Ascii, const INCLUSIVE: bool>(text: Option<&[E::Unit]>) -> Option<Self> {
+    fn find<E: Units, const INCLUSIVE: bool>(text: Option<&[E::Unit]>) -> Option<Self> {
         Self::parse::<E>(text?).filter(
             #[inline(always)]
             |network| network.is_searched::<INCLUSIVE>(),
@@ -418,7 +416,7 @@ impl Network {
     }
 }
 
-fn cast_text<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+fn cast_text<E: Units>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     read::<E, i32>(
         cx,
         args,
@@ -430,7 +428,7 @@ fn cast_text<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResu
 }
 
 /// `SqlUtil.implicitCastStrAsIPv4`: a text that is no address fails.
-fn read_text<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+fn read_text<E: Units>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     read::<E, i32>(
         cx,
         args,
@@ -447,7 +445,7 @@ fn read_text<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResu
 
 /// The address of a text an address compares with, which does not change from
 /// row to row: one that is none fails before any row is read.
-fn prepare_address<E: Ascii>(cx: &SetupCx, args: &Args) -> Result<Prepared, Fault> {
+fn prepare_address<E: Units>(cx: &SetupCx, args: &Args) -> Result<Prepared, Fault> {
     let view = args.get(0)?.first::<View>()?;
     // SAFETY: the setup evaluated the text, which the address does not keep.
     let address = match unsafe { units::<E>(view) } {
@@ -473,7 +471,7 @@ impl PreparedKernel for Address {
     }
 }
 
-fn netmask_of<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+fn netmask_of<E: Units>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     read::<E, i32>(
         cx,
         args,
@@ -484,46 +482,7 @@ fn netmask_of<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelRes
     )
 }
 
-/// The most characters of an address: four numbers of three digits, each with
-/// a dot after it.
-const MAX_ADDRESS: usize = 16;
-
-/// The digits of every octet with a dot after them, and their count.
-const OCTETS: [([u8; 4], u8); 256] = {
-    let mut octets = [([b'.'; 4], 0); 256];
-    let mut octet = 0;
-    while octet < octets.len() {
-        let digits = [octet / 100, octet / 10 % 10, octet % 10];
-        let len = 1 + (octet > 9) as usize + (octet > 99) as usize;
-        let mut index = 0;
-        while index < len {
-            octets[octet].0[index] = b'0' + digits[3 - len + index] as u8;
-            index += 1;
-        }
-        octets[octet].1 = len as u8;
-        octet += 1;
-    }
-    octets
-};
-
-/// Writes the dotted form of `address` into `out`, and returns its length.
-#[inline(always)]
-fn show(address: i32, out: &mut [u8; MAX_ADDRESS]) -> usize {
-    let mut end = 0;
-    for octet in address.to_be_bytes() {
-        let (digits, len) = OCTETS[octet as usize];
-        // writes 4 characters whatever the length, so that no branch depends
-        // on it: what a short number leaves behind the next one overwrites
-        if let Some(slot) = out.get_mut(end..end + digits.len()) {
-            slot.copy_from_slice(&digits);
-        }
-        end += len as usize + 1;
-    }
-    // the last number has no dot
-    end - 1
-}
-
-fn to_text<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+fn to_text<E: Units>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let a = args.get(0)?;
     let addresses = a.per_row::<i32>(cx.rows)?;
     compute(
@@ -533,17 +492,13 @@ fn to_text<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult
         #[inline(always)]
         |row, arena| match addresses.at(row) {
             NULL => Ok(View::NULL),
-            address => {
-                let mut text = [0; MAX_ADDRESS];
-                let len = show(address, &mut text);
-                Ok(E::store(&text[..len], arena)?)
-            }
+            address => Ok(ipv4(address as u32).store::<E>(arena)?),
         },
     )
 }
 
 /// Keeps the rows whose text is a network an address may be in.
-fn keep_networks<E: Ascii, const INCLUSIVE: bool>(
+fn keep_networks<E: Units, const INCLUSIVE: bool>(
     _: Tier,
     networks: &Vector,
     sel: Sel,
@@ -563,7 +518,7 @@ fn keep_networks<E: Ascii, const INCLUSIVE: bool>(
 
 /// Whether the network of argument `AT`, which changes from row to row, holds
 /// the address of the other: a text that is no network holds none.
-fn holds<E: Ascii, const AT: usize, const INCLUSIVE: bool>(
+fn holds<E: Units, const AT: usize, const INCLUSIVE: bool>(
     cx: &mut Cx,
     args: &Args,
     out: &mut Vector,
@@ -587,7 +542,7 @@ fn holds<E: Ascii, const AT: usize, const INCLUSIVE: bool>(
 
 /// The network of a text that does not change from row to row; NULL holds no
 /// address, and any other text that is no network fails.
-fn prepare<E: Ascii, const AT: usize, const INCLUSIVE: bool>(
+fn prepare<E: Units, const AT: usize, const INCLUSIVE: bool>(
     cx: &SetupCx,
     args: &Args,
 ) -> Result<Prepared, Fault> {
@@ -653,7 +608,7 @@ mod tests {
         }};
     }
 
-    fn network<E: Ascii>(text: &[E::Unit]) -> Option<(u32, u32)> {
+    fn network<E: Units>(text: &[E::Unit]) -> Option<(u32, u32)> {
         Network::parse::<E>(text).map(|network| (network.address as u32, network.mask as u32))
     }
 
@@ -798,21 +753,6 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(both!(network, text), expected, "{text}");
-        }
-    }
-
-    #[test]
-    fn addresses_show_without_leading_zeros() {
-        for (address, expected) in [
-            (0x0102_0304u32, "1.2.3.4"),
-            (0x0A63_64FF, "10.99.100.255"),
-            (0xFFFF_FFFF, "255.255.255.255"),
-            (0x0000_0001, "0.0.0.1"),
-            (0xC8C8_0009, "200.200.0.9"),
-        ] {
-            let mut text = [0; MAX_ADDRESS];
-            let len = show(address as i32, &mut text);
-            assert_eq!(std::str::from_utf8(&text[..len]).unwrap(), expected);
         }
     }
 }

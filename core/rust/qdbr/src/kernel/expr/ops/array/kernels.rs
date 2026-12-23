@@ -97,7 +97,8 @@ pub fn is_shared(args: &Args) -> KernelResult<bool> {
 
 /// Computes a fixed-width value for each selected row that has not failed.
 /// With `is_shared`, every operand has one value for all rows, and so does the
-/// result. A row that fails holds any value: the root reads NULL there.
+/// result. A row that fails holds any value: the root reads NULL there. `f` takes
+/// the arena of the data of its errors.
 pub fn compute_values<T, F>(
     cx: &mut Cx,
     is_shared: bool,
@@ -106,7 +107,7 @@ pub fn compute_values<T, F>(
 ) -> KernelResult<()>
 where
     T: Value,
-    F: FnMut(usize) -> Result<T, Fault>,
+    F: FnMut(usize, &mut Arena) -> Result<T, Fault>,
 {
     let tier = cx.tier;
     dispatch(tier, ComputeValues { cx, is_shared, out, f })
@@ -119,7 +120,10 @@ struct ComputeValues<'a, 'c, F> {
     f: F,
 }
 
-impl<T: Value, F: FnMut(usize) -> Result<T, Fault>> SimdTask for ComputeValues<'_, '_, F> {
+impl<T: Value, F> SimdTask for ComputeValues<'_, '_, F>
+where
+    F: FnMut(usize, &mut Arena) -> Result<T, Fault>,
+{
     type Output = KernelResult<()>;
 
     #[inline(always)]
@@ -127,7 +131,7 @@ impl<T: Value, F: FnMut(usize) -> Result<T, Fault>> SimdTask for ComputeValues<'
         let Self { cx, is_shared, out, mut f } = self;
         let failures = &mut *cx.failures;
         if is_shared {
-            return match f(0) {
+            return match f(0, failures.data()) {
                 Ok(value) => out.set_scalar(value),
                 Err(Fault::Kernel(error)) => Err(error),
                 Err(Fault::Value(error)) => {
@@ -145,7 +149,7 @@ impl<T: Value, F: FnMut(usize) -> Result<T, Fault>> SimdTask for ComputeValues<'
             let Some(out) = values.get_mut(row) else {
                 continue;
             };
-            match f(row) {
+            match f(row, failures.data()) {
                 Ok(value) => *out = value,
                 Err(Fault::Value(error)) => failures.fail(row, error)?,
                 Err(Fault::Kernel(error)) => return Err(error),
@@ -242,40 +246,37 @@ impl Limit {
 
     #[cold]
     fn exceeded(self, shape: &[Int], arena: &mut Arena) -> Fault {
-        // the error outlives the kernel: Java reads the lengths from the arena
-        let stored = arena.store(shape.as_flattened(), size_of::<Int>());
-        match stored {
-            Ok(bytes) => RowError::new(
-                ErrorKind::ArrayTooLarge,
-                [
-                    self.position,
-                    bytes.as_ptr() as i64,
-                    shape.len() as i64,
-                    self.max as i64,
-                ],
-            )
-            .into(),
+        let error = RowError::new(ErrorKind::ArrayTooLarge, [self.position, self.max as i64]);
+        // the shape may lie on the stack of the kernel, which the error outlives
+        match arena.store(shape.as_flattened(), size_of::<Int>()) {
+            Ok(shape) => error.with_data(shape).into(),
             Err(error) => error.into(),
         }
     }
 }
 
-/// The error `kind` about the shapes of two operands, at `position`: the
-/// address and the number of the lengths of each.
+/// The error `kind` about the shapes of two operands, at `position`, which
+/// `arena` keeps one after the other.
 #[cold]
-pub fn shapes_error(kind: ErrorKind, position: i64, a: &Array, b: &Array) -> Fault {
-    let (a, b) = (a.shape(), b.shape());
-    RowError::new(
-        kind,
-        [
-            position,
-            a.as_ptr() as i64,
-            a.len() as i64,
-            b.as_ptr() as i64,
-            b.len() as i64,
-        ],
-    )
-    .into()
+pub fn shapes_error(
+    kind: ErrorKind,
+    position: i64,
+    a: &Array,
+    b: &Array,
+    arena: &mut Arena,
+) -> Fault {
+    let error = RowError::new(kind, [position, a.shape().len() as i64]);
+    let (a, b) = (a.shape().as_flattened(), b.shape().as_flattened());
+    let size = a.len() + b.len();
+    let shapes = arena.reserve(size, size_of::<Int>()).map(|shapes| {
+        let (left, right) = shapes.split_at_mut(a.len());
+        left.copy_from_slice(a);
+        right.copy_from_slice(b);
+    });
+    match shapes.and_then(|()| arena.commit(size)) {
+        Ok(shapes) => error.with_data(shapes).into(),
+        Err(error) => error.into(),
+    }
 }
 
 /// The elements of one chunk.

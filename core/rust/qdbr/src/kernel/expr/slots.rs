@@ -36,9 +36,10 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::Failures;
-use crate::kernel::expr::host::Services;
 use crate::kernel::expr::input::{self, ColumnDesc};
+use crate::kernel::expr::program::Program;
 use crate::kernel::expr::registry::Cx;
+use crate::kernel::expr::services::Services;
 use crate::kernel::expr::types::{null_bytes, SqlType};
 use crate::kernel::expr::vector::{Sel, Vector};
 use crate::kernel::expr::view::View;
@@ -69,12 +70,11 @@ struct Slot {
 }
 
 impl Slots {
-    pub fn new(
-        declared: &[Option<SlotType>],
-        tier: Tier,
-        allocator: QdbAllocator,
-    ) -> KernelResult<Self> {
-        let mut slots = AcVec::with_capacity_in(declared.len(), allocator.clone())?;
+    /// The slots of `program`, which take the memory of their values from
+    /// `allocator`.
+    pub fn new(program: &Program, tier: Tier, allocator: &QdbAllocator) -> KernelResult<Self> {
+        let declared = program.slots();
+        let mut slots = AcVec::with_capacity_in(declared.len(), program.allocator().clone())?;
         for &declared in declared {
             let width = declared
                 .and_then(|slot| slot.ty.vector_width())
@@ -85,7 +85,20 @@ impl Slots {
                 has_value: false,
             })?;
         }
-        Ok(Self { tier, slots, failures: Failures::new(allocator) })
+        Ok(Self {
+            tier,
+            slots,
+            failures: Failures::new(allocator.clone()),
+        })
+    }
+
+    /// Frees the values, and takes the memory of the next ones from `allocator`.
+    pub fn renew(&mut self, allocator: &QdbAllocator) {
+        for slot in self.slots.iter_mut() {
+            slot.values = Vector::new(slot.values.width(), allocator.clone());
+            slot.has_value = false;
+        }
+        self.failures = Failures::new(allocator.clone());
     }
 
     /// Sets the value of `slot`: the little-endian bytes of a fixed-width

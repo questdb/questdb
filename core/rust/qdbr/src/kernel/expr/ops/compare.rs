@@ -86,14 +86,12 @@ fn clamped_digit(c: u16) -> i64 {
 #[inline(always)]
 fn v_less_than_ipv4(a: V<i32>, b: V<i32>, negated: bool) -> Mask<i32, LANES> {
     let (a1, b1) = (a.cast::<u32>(), b.cast::<u32>());
-    let eq = a1.simd_eq(b1);
-    let comparable = eq | (a.simd_ne(splat(IPV4_NULL)) & b.simd_ne(splat(IPV4_NULL)));
-    comparable
-        & if negated {
-            eq | a1.simd_gt(b1)
-        } else {
-            !eq & a1.simd_lt(b1)
-        }
+    // NULL is the smallest value, which none is less than
+    if negated {
+        a.simd_eq(b) | (b.simd_ne(splat(IPV4_NULL)) & a1.simd_gt(b1))
+    } else {
+        a.simd_ne(splat(IPV4_NULL)) & a1.simd_lt(b1)
+    }
 }
 
 /// [`micros_equals_nanos`] of each pair of lanes.
@@ -131,10 +129,11 @@ kernel2!(NE_SHORT: i16, i16 => u8, |a, b| boolean(a.simd_ne(b)));
 kernel2!(EQ_CHAR: u16, u16 => u8, |a, b| boolean(a.simd_eq(b)));
 kernel2!(NE_CHAR: u16, u16 => u8, |a, b| boolean(a.simd_ne(b)));
 kernel2!(LT_CHAR: u16, u16 => u8, |a, b| boolean(
-    a.simd_ne(splat(0)) & b.simd_ne(splat(0)) & a.simd_lt(b)
+    // NULL, 0, is less than any other CHAR
+    a.simd_ne(splat(0)) & a.simd_lt(b)
 ));
 kernel2!(GE_CHAR: u16, u16 => u8, |a, b| boolean(
-    a.simd_ne(splat(0)) & b.simd_ne(splat(0)) & a.simd_ge(b)
+    b.simd_ne(splat(0)) & a.simd_ge(b)
 ));
 kernel2!(EQ_IPV4: i32, i32 => u8, |a, b| boolean(a.simd_eq(b)));
 kernel2!(NE_IPV4: i32, i32 => u8, |a, b| boolean(a.simd_ne(b)));

@@ -260,6 +260,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         clone.setExplicitTimestamp(join.hasExplicitTimestamp());
         clone.setDomainCrossed(join.isDomainCrossed());
         clone.setLeadingCrossJoinFixed(join.isLeadingCrossJoinFixed());
+        clone.setOrderHinted(join.isOrderHinted());
         return clone;
     }
 

@@ -535,8 +535,8 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         scheduler.stopAfter(ordinal);
     }
 
-    void enterStopSignal() {
-        SuspensionScope.enterSupplementalCancellationSignal(stopSignal, stopGeneration);
+    void enterStopSignal(SuspensionScope.CarrierScope scope) {
+        SuspensionScope.enterSupplementalCancellationSignal(scope, stopSignal, stopGeneration);
     }
 
     long getTicks() {
@@ -551,17 +551,13 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
         return metadata;
     }
 
-    boolean isReadingSingleFrame() {
-        return readingSingleFrame;
-    }
-
     boolean isSmallJoinInput() {
         return isSmallJoinInput;
     }
 
     /**
-     * Only the result filter and a direct input to the final aggregate can borrow the frame here. Neither
-     * retains the batch across reads or uses the gather's ordinals, scan controls or row ids.
+     * Only the result filter can borrow the frame here. It neither retains the batch across reads nor uses the
+     * gather's ordinals, scan controls or row ids.
      */
     void allowSingleFrame(ObjList<BatchOperator> consumers) {
         if (!(scan instanceof TableScan table) || !table.canReadSingleFrame() || local != null || !canReadTail
@@ -574,10 +570,7 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             }
         }
         final ObjList<BatchOperator> stages = drivers.getQuick(0).getPipeline().operators;
-        if (stages.size() == 0 && consumers.size() > 0 && consumers.getQuick(0) instanceof BatchSlotAggregate aggregate
-                && aggregate.canSumInDirectory()) {
-            singleFrame = new SingleFrame(table, null);
-        } else if (consumers.size() == 0 && stages.size() == 1 && stages.getQuick(0) instanceof BatchFilter filter
+        if (consumers.size() == 0 && stages.size() == 1 && stages.getQuick(0) instanceof BatchFilter filter
                 && filter.traits().canReadAhead() && !filter.waitsAtOpen()) {
             singleFrame = new SingleFrame(table, filter);
         }
@@ -1036,20 +1029,20 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
     /**
      * A scan whose entire snapshot fits one mapped frame. The cursor pins the columns until release. The first
-     * driver's filter, when present, is borrowed only while the drivers are idle and owns no frame memory.
+     * driver's filter is borrowed only while the drivers are idle and owns no frame memory.
      */
     private static final class SingleFrame implements QuietCloseable {
-        private final @Nullable BatchFilter filter;
+        private final BatchFilter filter;
         private final BatchView input;
-        private final @Nullable BatchView output;
+        private final BatchView output;
         private final TableScan table;
         private boolean consumed;
 
-        SingleFrame(TableScan table, @Nullable BatchFilter filter) {
+        SingleFrame(TableScan table, BatchFilter filter) {
             this.table = table;
             this.filter = filter;
             this.input = new BatchView(table.getColumnCount());
-            this.output = filter == null ? null : new BatchView(table.getColumnCount());
+            this.output = new BatchView(table.getColumnCount());
         }
 
         @Override
@@ -1077,10 +1070,6 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
             if (consumed) {
                 return null;
             }
-            if (filter == null) {
-                consumed = true;
-                return input;
-            }
             // A deferred predicate error is delivered on the pull after its successful prefix.
             consumed = filter.execute(input, output) == BatchOperator.Progress.NEED_INPUT;
             return output.getRowCount() == 0 ? null : output;
@@ -1088,14 +1077,12 @@ public final class DriverSegment extends QueryTaskGroup implements BatchSource, 
 
         void open(BatchOpen open) throws SqlException {
             consumed = false;
-            if (filter != null) {
-                output.open(open.getExecutionContext().getMemoryTracker());
-                filter.beginOpen(table.getPageFrameCursor(), input.getRowCount(), open);
-            }
+            output.open(open.getExecutionContext().getMemoryTracker());
+            filter.beginOpen(table.getPageFrameCursor(), input.getRowCount(), open);
         }
 
         @Nullable Throwable release(@Nullable Throwable failure) {
-            return filter == null ? failure : output.release(filter.release(failure));
+            return output.release(filter.release(failure));
         }
     }
 }

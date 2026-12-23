@@ -160,10 +160,11 @@ final class BufferedGroupInput implements QuietCloseable, QueryBudget.SpareHolde
         return false;
     }
 
-    /** Returns the number already updated from a rotated span, or -1 when the worker must update this selection. */
-    int loadOrUpdate(int batch, int partition, BatchMapping selection, AggregateKernelSet kernels) {
+    /** Loads the rows of the batch that belong to the partition, and the states of their groups. */
+    void load(int batch, int partition, BatchMapping selection, AggregateKernelSet kernels) {
         if (usingCycle) {
-            return loadRotated(batch, partition, selection, kernels);
+            loadRotated(batch, partition, selection, kernels);
+            return;
         }
         final int lo = start(batch, partition);
         final int n = ends[batch * partitionCount + partition] - lo;
@@ -182,19 +183,6 @@ final class BufferedGroupInput implements QuietCloseable, QueryBudget.SpareHolde
                 Vect.memcpy(kernels.rowStates().getAddress(), addresses.getAddress() + ((long) lo << 3), (long) n << 3);
             }
         }
-        return -1;
-    }
-
-    boolean canCountCopies(AggregateKernelSet kernels) {
-        if (count < 2 || !kernels.hasRowCount()) {
-            return false;
-        }
-        for (int i = 0; i < count; i++) {
-            if (!kernels.canUpdateExisting(get(i))) {
-                return false;
-            }
-        }
-        return true;
     }
 
     void open(SqlExecutionContext context) {
@@ -430,28 +418,24 @@ final class BufferedGroupInput implements QuietCloseable, QueryBudget.SpareHolde
     }
 
     /**
-     * Updates directly from existing states when the kernels can read an indexed span. Otherwise copies the
-     * partition selection. The first and last ranges can be partial, and only the row numbers change.
+     * Copies the partition's selection from the template. The first and last ranges can be partial, and only the row
+     * numbers change.
      */
-    private int loadRotated(int batch, int partition, BatchMapping selection, AggregateKernelSet kernels) {
-        final BatchView input = get(batch);
+    private void loadRotated(int batch, int partition, BatchMapping selection, AggregateKernelSet kernels) {
         final int from = cycleOffsets[batch];
-        final int rowCount = input.getRowCount();
+        final int rowCount = get(batch).getRowCount();
         final int to = from + rowCount;
         final int lo = start(templateBatch, partition);
         final int hi = cyclePartitionEnds[partition];
         int first = firstRowAtOrAfter(lo, hi, from);
         final int last = firstRowAtOrAfter(lo, hi, to % cycleBlockRows);
         final int selected = (to / cycleBlockRows) * (hi - lo) + last - first;
-        final boolean direct = kernels.canUpdateExisting(input);
-        if (!direct) {
-            kernels.beginBatch(selected);
-            selection.clear();
-            selection.ensureCapacity(selected);
-            selection.setPos(selected);
-        }
+        kernels.beginBatch(selected);
+        selection.clear();
+        selection.ensureCapacity(selected);
+        selection.setPos(selected);
         if (selected == 0) {
-            return direct ? 0 : -1;
+            return;
         }
         final long states = kernels.rowStates().getAddress();
         int offset = from;
@@ -461,15 +445,10 @@ final class BufferedGroupInput implements QuietCloseable, QueryBudget.SpareHolde
             final int n = (stop == cycleBlockRows ? hi : last) - first;
             final int delta = row - offset;
             if (n > 0) {
-                final long spanStates = addresses.getAddress() + ((long) first << 3);
-                if (direct) {
-                    kernels.updateExisting(input, rows.getAddress() + ((long) first << 2), delta, spanStates, n, 1);
-                } else {
-                    for (int i = 0; i < n; i++) {
-                        selection.set(written + i, rows.get(first + i) + delta);
-                    }
-                    Vect.memcpy(states + ((long) written << 3), spanStates, (long) n << 3);
+                for (int i = 0; i < n; i++) {
+                    selection.set(written + i, rows.get(first + i) + delta);
                 }
+                Vect.memcpy(states + ((long) written << 3), addresses.getAddress() + ((long) first << 3), (long) n << 3);
                 written += n;
             }
             row += stop - offset;
@@ -477,7 +456,6 @@ final class BufferedGroupInput implements QuietCloseable, QueryBudget.SpareHolde
             first = lo;
         }
         assert written == selected;
-        return direct ? selected : -1;
     }
 
     /**

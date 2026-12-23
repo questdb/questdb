@@ -62,10 +62,10 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::Failures;
-use crate::kernel::expr::host::Services;
 use crate::kernel::expr::ops;
 use crate::kernel::expr::prepared::Preparer;
 use crate::kernel::expr::program::{Context, Instr, Program, RawInstr, HEAVY};
+use crate::kernel::expr::services::Services;
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::expr::vector::{Sel, Vector, MAX_WIDTH};
 use crate::kernel::expr::view::View;
@@ -253,7 +253,7 @@ pub enum Op {
     /// read, which every selected row reads, in order.
     Prepared(Preparer),
     /// A prepared kernel whose rows act on something other calls act on too: it
-    /// draws from the random sequence of the execution, or calls the host. It
+    /// draws from the random sequence of the execution. It
     /// computes the rows of its selection, in order, and no other, and the
     /// engine keeps the order among such calls, see
     /// [`crate::kernel::expr::order`].

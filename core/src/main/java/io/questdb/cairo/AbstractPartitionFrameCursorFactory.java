@@ -247,6 +247,8 @@ public abstract class AbstractPartitionFrameCursorFactory implements PartitionFr
         private CairoEngine detachedFrom;
         private boolean hasTableScan;
         private TableReaderSnapshot partitions;
+        // the snapshot of the latest execution, which the next one opens again unless a batch still reads it
+        private TableReaderSnapshot spare;
 
         @Override
         public void close() {
@@ -297,7 +299,7 @@ public abstract class AbstractPartitionFrameCursorFactory implements PartitionFr
                     if (partitions == null && hasTableScan) {
                         final TableReader reader = engine.getReaderAtTxn(anchor, context, true);
                         try {
-                            partitions = new TableReaderSnapshot(anchor, detachedFrom, reader, columns);
+                            partitions = openPartitions(reader);
                         } catch (Throwable th) {
                             Misc.free(reader, th);
                             throw th;
@@ -311,6 +313,14 @@ public abstract class AbstractPartitionFrameCursorFactory implements PartitionFr
                 }
                 close();
             }
+        }
+
+        private TableReaderSnapshot openPartitions(TableReader reader) {
+            if (spare == null || !spare.tryOpen(anchor, detachedFrom, reader, columns)) {
+                spare = new TableReaderSnapshot();
+                spare.tryOpen(anchor, detachedFrom, reader, columns);
+            }
+            return spare;
         }
     }
 }

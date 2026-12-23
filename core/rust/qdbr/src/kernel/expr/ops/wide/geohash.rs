@@ -34,11 +34,13 @@ use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::ops::arith::{EQ_LONG, NE_LONG};
 use crate::kernel::expr::ops::blocks::{self, Source};
+use crate::kernel::expr::ops::cast::small_d2l;
 use crate::kernel::expr::ops::compare::{EQ_BYTE, EQ_IPV4, EQ_SHORT, NE_BYTE, NE_IPV4, NE_SHORT};
 use crate::kernel::expr::ops::kernels::{boolean, map1, map2, splat, Lane, LANES, V};
 use crate::kernel::expr::ops::text::is_constant;
 use crate::kernel::expr::ops::text::kernels::compute;
-use crate::kernel::expr::ops::wide::text::{read, Ascii};
+use crate::kernel::expr::ops::text::units::{store_ascii, Units};
+use crate::kernel::expr::ops::wide::text::read;
 use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::prepared::{Prepared, PreparedKernel, Preparer, SetupArgs, SetupCx};
 use crate::kernel::expr::program::{flags, Context, RawInstr};
@@ -416,12 +418,12 @@ const CHAR_BITS: u32 = 5;
 /// geohash in base 32, or `None` when the text is too short or one of the
 /// characters that hold them is none of base 32.
 #[inline(always)]
-fn hash_of<E: Ascii>(text: &[E::Unit], bits: u32) -> Option<i64> {
+fn hash_of<E: Units>(text: &[E::Unit], bits: u32) -> Option<i64> {
     let count = bits.div_ceil(CHAR_BITS);
     let mut hash = 0;
     let mut seen = 0;
     for unit in text.get(..count as usize)? {
-        let digit = DIGITS[E::byte(*unit) as usize];
+        let digit = DIGITS[E::ascii(*unit) as usize];
         seen |= digit;
         hash = hash << CHAR_BITS | (digit & 31) as i64;
     }
@@ -430,7 +432,7 @@ fn hash_of<E: Ascii>(text: &[E::Unit], bits: u32) -> Option<i64> {
 
 /// A geohash from text. NULL for a text that is none; and in a comparison,
 /// which reads a VARCHAR as UTF-16, also for one that is no UTF-8.
-fn parse<E: Ascii, T: Storage>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+fn parse<E: Units, T: Storage>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let bits = bits_of(cx.ty)?;
     let decodes =
         E::TYPE == SqlType::VARCHAR && cx.imms.get(1).copied() == Some(Mode::Compare as i64);
@@ -474,7 +476,7 @@ fn parse_char<T: Storage>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelR
 
 /// A geohash as text: in base 32 when its bits fill the characters, else in
 /// binary. NULL shows as the empty text.
-fn to_text<S: Storage, E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+fn to_text<S: Storage, E: Units>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let bits = bits_of(source_type(cx))?;
     // the bits of a character, and the characters of a geohash
     let (step, count) = if bits.is_multiple_of(CHAR_BITS) {
@@ -499,7 +501,7 @@ fn to_text<S: Storage, E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> 
                 *slot = BASE32[(hash & ((1 << step) - 1)) as usize];
                 hash >>= step;
             }
-            Ok(E::store(&text[..count], arena)?)
+            Ok(store_ascii::<E>(&text[..count], arena)?)
         },
     )
 }
@@ -517,7 +519,12 @@ fn spread(x: V<u64>) -> V<u64> {
 /// `GeoHashes.fromCoordinatesDeg` of a longitude and a latitude: NULL out of
 /// their ranges, though a NULL coordinate is in every range and reads as 0.
 fn of_place<T: Storage>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
-    const STEPS: f64 = (1u64 << 32) as f64;
+    /// The step of `share`, from 0 to 1 in the lanes inside the ranges, out of
+    /// 2^32, as Java's cast to LONG: that of NULL is 0.
+    #[inline(always)]
+    fn step(share: V<f64>) -> V<u64> {
+        small_d2l(share * splat((1u64 << 32) as f64)).cast()
+    }
     let unused = 64 - bits_of(cx.ty)? as u64;
     map2(
         cx,
@@ -527,10 +534,9 @@ fn of_place<T: Storage>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelRes
         #[inline(always)]
         |lon: V<f64>, lat: V<f64>| {
             let is_outside = lat.abs().simd_gt(splat(90.0)) | lon.abs().simd_gt(splat(180.0));
-            // Java's cast to LONG: NaN to 0
-            let latitude = ((lat + splat(90.0)) / splat(180.0) * splat(STEPS)).cast::<i64>();
-            let longitude = ((lon + splat(180.0)) / splat(360.0) * splat(STEPS)).cast::<i64>();
-            let hash = spread(latitude.cast()) | spread(longitude.cast()) << splat(1);
+            let latitude = step((lat + splat(90.0)) / splat(180.0));
+            let longitude = step((lon + splat(180.0)) / splat(360.0));
+            let hash = spread(latitude) | spread(longitude) << splat(1);
             let hash = (hash >> splat(unused)).cast::<i64>();
             T::narrow(is_outside.select(splat(NULL), hash))
         },

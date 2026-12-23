@@ -33,7 +33,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.IntList;
-import io.questdb.std.IntObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -47,38 +46,40 @@ import org.jetbrains.annotations.Nullable;
  * its input as the execution opens, see {@link NativeExecutionValues}, evaluates the expressions over the columns of each
  * batch in place, and publishes their columns without copying them.
  * <p>
- * One Rust state serves the whole execution of the driver: it holds what lasts from batch to batch, such as the
- * dictionary of a computed SYMBOL or the count of a call that numbers its rows. The columns it computes for the view of
+ * One Rust state serves the executions of the driver, one after another: in each it holds what lasts from batch to
+ * batch, such as the dictionary of a computed SYMBOL or the count of a call that numbers its rows. The columns it computes for the view of
  * an operator lie in the {@link BatchView#getNativeOutputs memory of the view}, as those that Java computes do, and last
  * as long as the batch does. Columns that the caller reads before the next evaluation lie in the state.
  */
 final class NativeExpressionState implements QuietCloseable {
-    // the descriptors of the input's columns, of which the expression reads those of NativeExpression#getColumns, and of
-    // the fields of its RECORD columns
+    // the most bytes that a state keeps between two executions: a larger one takes little time to make next to what it
+    // computes
+    private static final int MAX_IDLE_BYTES = 6 * 1024;
+    // the descriptors of the input's columns and the server columns, of which the expression reads those of
+    // NativeExpression#getColumns, and of the fields of the input's RECORD columns
     private final int descriptorCount;
     // describe the dictionaries of the SYMBOL columns the expression reads, by their place among those columns
     private final ObjList<NativeDictionary> dictionaries;
-    // the rows of the input's columns that hold an error
-    private final DirectIntList errorRows = new DirectIntList(0, MemoryTag.NATIVE_DEFAULT, true);
-    // the errors of the cells of each expression in the last evaluation, null where no cell failed
-    private final ObjList<IntObjHashMap<RuntimeException>> errors;
     private final NativeExecutionValues execution;
     // whether an expression reads or computes a SYMBOL, whose dictionaries take memory by the number of their keys
     private final boolean hasSymbols;
-    private final IntList sortedRows = new IntList();
     // the dictionaries of the SYMBOL expressions, by expression, null for any other
     private final ObjList<NativeSymbolTable> symbols;
     private long descriptors;
     // null once the state closed
     private NativeExpression expression;
+    // see #keep
+    private boolean isKept;
     private boolean isOpen;
     // the Rust state holds the values of the execution
     private boolean isStateOpen;
     // where the last evaluation wrote the columns, or null for the state itself
     private @Nullable NativeOutputs outputs;
-    // the Rust state, 0 until the execution has fixed every value the first execution of the state opens with
+    // the Rust state, 0 until the first execution that finds none has fixed every value the state opens with
     private long state;
     private @Nullable MemoryTracker tracker;
+    // the address of the values the last evaluation wrote, those of the outputs or of the state itself
+    private long values;
 
     /**
      * The state owns {@code execution}, and holds {@code expression} until it closes.
@@ -87,8 +88,6 @@ final class NativeExpressionState implements QuietCloseable {
         this.expression = expression.retain();
         this.execution = execution;
         final int count = expression.getExpressionCount();
-        this.errors = new ObjList<>(count);
-        errors.setPos(count);
         this.symbols = new ObjList<>(count);
         boolean hasSymbols = false;
         for (int i = 0; i < count; i++) {
@@ -104,12 +103,13 @@ final class NativeExpressionState implements QuietCloseable {
             hasSymbols |= isSymbol;
         }
         this.hasSymbols = hasSymbols;
-        this.descriptorCount = expression.getInputColumnCount() + expression.getBindings().getFieldCount();
+        this.descriptorCount = expression.getInputColumnCount() + expression.getBindings().getServerExpressions().size() + expression.getBindings().getFieldCount();
     }
 
     @Override
     public void close() {
         final Throwable failure = Misc.freeBestEffort(Misc.freeObjListBestEffort(release(null), dictionaries), execution);
+        freeState();
         final NativeExpression held = expression;
         expression = null;
         CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, held));
@@ -136,25 +136,38 @@ final class NativeExpressionState implements QuietCloseable {
      */
     int evaluate(BatchView input, @Nullable NativeOutputs outputs, int rowCount, AsyncQueryErrorState error) {
         this.outputs = outputs;
+        rowCount = execution.getServerColumns().compute(input, rowCount);
         describe(input, rowCount);
-        final int errorCount;
+        final int completed;
         try {
-            errorCount = execution.evaluate(state, input, descriptors, descriptorCount, rowCount, outputs);
+            completed = execution.evaluate(state, descriptors, descriptorCount, rowCount, outputs);
         } finally {
             if (outputs != null) {
                 outputs.measure(expression.hasFixedSizeOutputs());
             }
         }
-        for (int i = 0, n = errors.size(); i < n; i++) {
-            // a published column keeps the map it reads
-            errors.setQuick(i, null);
+        values = outputs != null ? outputs.getAddress() : NativeExpressions.values(state);
+        for (int i = 0, n = symbols.size(); i < n; i++) {
             final NativeSymbolTable dictionary = symbols.getQuick(i);
             if (dictionary != null) {
                 // the texts of the keys may have moved as the dictionary grew
                 dictionary.of(Unsafe.getLong(output(i) + NativeExpressions.OUTPUT_DESC_SYMBOLS_OFFSET));
             }
         }
-        return errorCount == 0 ? rowCount : collectErrors(errorCount, input, rowCount, error);
+        if (completed < rowCount) {
+            BatchOperator.deferRowError(error, completed, getFailure());
+        }
+        return completed;
+    }
+
+    /**
+     * Has the Rust state stay from one execution to the next, unless it is large, which spares a query of few rows the
+     * making of one. For the operators of a pipeline, of which a plan has few: the states of the arguments of its
+     * aggregate and window functions would add up.
+     */
+    NativeExpressionState keep() {
+        isKept = expression.getIdleStateSize() + descriptorBytes() <= MAX_IDLE_BYTES;
+        return this;
     }
 
     /**
@@ -165,8 +178,7 @@ final class NativeExpressionState implements QuietCloseable {
         if (!isOpen) {
             final MemoryTracker nextTracker = context.getMemoryTracker();
             if (tracker != nextTracker) {
-                freeState();
-                tracker = nextTracker;
+                freeScratch(nextTracker);
             }
             isOpen = true;
             if (descriptors == 0 && descriptorCount > 0) {
@@ -176,7 +188,7 @@ final class NativeExpressionState implements QuietCloseable {
         execution.open(input, context);
         if (!isStateOpen) {
             if (state == 0) {
-                state = NativeExpressions.createState(expression.getProgram(), Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT, tracker), tracker);
+                state = NativeExpressions.createState(expression.getProgram(), Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT, tracker));
             }
             execution.openState(state);
             isStateOpen = true;
@@ -184,28 +196,20 @@ final class NativeExpressionState implements QuietCloseable {
     }
 
     /**
-     * The error of row {@code row}, a row {@link #findErrorRow} found.
-     */
-    RuntimeException getError(int index, int row) {
-        return errors.getQuick(index).get(row);
-    }
-
-    /**
      * The first row before row {@code rowCount} whose value of expression {@code index} failed in the last evaluation,
      * or {@code rowCount}.
      */
     int findErrorRow(int index, int rowCount) {
-        final IntObjHashMap<RuntimeException> cells = errors.getQuick(index);
-        int first = rowCount;
-        if (cells != null) {
-            final int none = cells.getNoEntryKey();
-            for (int row : cells.getKeys()) {
-                if (row != none && row < first) {
-                    first = row;
-                }
-            }
-        }
-        return first;
+        final long output = output(index);
+        return Unsafe.getLong(output + NativeExpressions.OUTPUT_DESC_ERROR_COUNT_OFFSET) == 0 ? rowCount : Math.min(rowCount,
+                Unsafe.getInt(Unsafe.getLong(output + NativeExpressions.OUTPUT_DESC_ERRORS_OFFSET) + NativeExpressions.CELL_ERROR_ROW_OFFSET));
+    }
+
+    /**
+     * The error of the row that {@link #findErrorRow} found.
+     */
+    RuntimeException getFirstError(int index) {
+        return NativeExpressions.cellError(Unsafe.getLong(output(index) + NativeExpressions.OUTPUT_DESC_ERRORS_OFFSET));
     }
 
     /**
@@ -230,7 +234,6 @@ final class NativeExpressionState implements QuietCloseable {
         column.ofOutput(output(index), rowCount, symbols.getQuick(index));
         column.setHasRowArrayTypes(ColumnType.isArray(expression.getType(index)));
         column.setDataOwner(outputs != null ? outputs.allocation : null);
-        column.setErrors(errors.getQuick(index));
     }
 
     /**
@@ -241,30 +244,25 @@ final class NativeExpressionState implements QuietCloseable {
     }
 
     /**
-     * As {@link #release}; with {@code retainScratch} the Rust state keeps its memory for the next execution, unless
-     * values of varying sizes take part of it.
+     * As {@link #release}; with {@code retainScratch} the Rust state keeps the memory of its values for the next
+     * execution, unless values of varying sizes take part of it.
      */
     @Nullable Throwable releaseScratch(@Nullable Throwable failure, boolean retainScratch) {
         isOpen = false;
         isStateOpen = false;
         outputs = null;
+        values = 0;
         if (!retainScratch || hasSymbols || getVariableBytes() > 0) {
-            freeState();
-            if (descriptors != 0) {
-                Unsafe.free(descriptors, descriptorBytes(), MemoryTag.NATIVE_DEFAULT);
-                descriptors = 0;
-            }
-            tracker = null;
+            freeScratch(null);
         }
-        failure = Misc.freeBestEffort(execution.release(failure), errorRows);
+        failure = execution.release(failure);
         for (int i = 0, n = dictionaries.size(); i < n; i++) {
             final NativeDictionary dictionary = dictionaries.getQuick(i);
             if (dictionary != null) {
                 failure = dictionary.release(failure);
             }
         }
-        for (int i = 0, n = errors.size(); i < n; i++) {
-            errors.setQuick(i, null);
+        for (int i = 0, n = symbols.size(); i < n; i++) {
             final NativeSymbolTable dictionary = symbols.getQuick(i);
             if (dictionary != null) {
                 dictionary.clear();
@@ -283,37 +281,17 @@ final class NativeExpressionState implements QuietCloseable {
         selected.setPos(size + NativeExpressions.select(state, index, rowCount, selected.getAddress() + size * Integer.BYTES));
     }
 
-    private int collectErrors(int errorCount, BatchView input, int rowCount, AsyncQueryErrorState error) {
-        final long address = NativeExpressions.errors(state);
-        int completed = rowCount;
-        RuntimeException failure = null;
-        for (int i = 0; i < errorCount; i++) {
-            final long cell = address + (long) i * NativeExpressions.CELL_ERROR_SIZE;
-            final int row = Unsafe.getInt(cell + NativeExpressions.CELL_ERROR_ROW_OFFSET);
-            final int index = Unsafe.getShort(cell + NativeExpressions.CELL_ERROR_ROOT_OFFSET) & 0xFFFF;
-            final RuntimeException exception;
-            if ((Unsafe.getShort(cell + NativeExpressions.CELL_ERROR_KIND_OFFSET) & 0xFFFF) == NativeExpressions.ERROR_INPUT) {
-                final int inputColumn = (int) Unsafe.getLong(cell + NativeExpressions.CELL_ERROR_A_OFFSET);
-                exception = input.getColumn(inputColumn).physicalRowError((int) Unsafe.getLong(cell + NativeExpressions.CELL_ERROR_B_OFFSET));
-            } else {
-                exception = execution.cellError(cell);
-            }
-            if (ColumnBuffer.isValueError(exception)) {
-                IntObjHashMap<RuntimeException> cells = errors.getQuick(index);
-                if (cells == null) {
-                    cells = new IntObjHashMap<>();
-                    errors.setQuick(index, cells);
-                }
-                cells.put(row, exception);
-            } else if (row < completed || failure == null && row == completed) {
-                completed = row;
-                failure = exception;
-            }
-        }
-        if (failure != null) {
-            BatchOperator.deferRowError(error, completed, failure);
-        }
-        return completed;
+    /** The failure that ended the last batch, which is not that of a value. */
+    private RuntimeException getFailure() {
+        final long cell = Unsafe.getLong(values + NativeExpressions.VALUES_DESC_FAILURE_OFFSET);
+        final int kind = Unsafe.getShort(cell + NativeExpressions.CELL_ERROR_KIND_OFFSET) & 0xFFFF;
+        return kind == NativeExpressions.ERROR_SERVER ? execution.getServerColumns().getFailure() : NativeExpressions.cellError(cell);
+    }
+
+    /** Column {@code index} of those the expression reads, see {@link NativeExpression#getColumns}. */
+    private ColumnView columnAt(BatchView input, int index) {
+        final int count = expression.getInputColumnCount();
+        return index < count ? input.getColumn(index) : execution.getServerColumns().getColumn(index - count);
     }
 
     /**
@@ -323,53 +301,21 @@ final class NativeExpressionState implements QuietCloseable {
     private void describe(BatchView input, int rowCount) {
         final IntList columns = expression.getColumns();
         final IntList columnTypes = expression.getColumnTypes();
-        boolean hasErrors = false;
         for (int i = 0, n = columns.size(); i < n; i++) {
             final int index = columns.getQuick(i);
-            final ColumnView column = input.getColumn(index);
+            final ColumnView column = columnAt(input, index);
             final long descriptor = descriptors + (long) index * NativeExpressions.COLUMN_DESC_SIZE;
             column.describe(descriptor, columnTypes.getQuick(i));
             final NativeDictionary dictionary = dictionaries.getQuick(i);
             if (dictionary != null) {
                 Unsafe.putLong(descriptor + NativeExpressions.COLUMN_DESC_SYMBOLS_OFFSET, dictionary.describe(column, tracker));
             }
-            hasErrors |= column.hasRowErrors();
         }
         final NativeBindings bindings = expression.getBindings();
+        final int fieldLo = expression.getInputColumnCount() + bindings.getServerExpressions().size();
         for (int i = 0, n = bindings.getFieldCount(); i < n; i++) {
             execution.describeField(i, input.getColumn(bindings.getFieldColumn(i)), rowCount,
-                    descriptors + (long) (expression.getInputColumnCount() + i) * NativeExpressions.COLUMN_DESC_SIZE);
-        }
-        if (hasErrors) {
-            describeErrors(input, columns);
-        }
-    }
-
-    /**
-     * Adds to the descriptors of {@code columns} the rows that hold an error, which the expressions that read them
-     * fail with.
-     */
-    private void describeErrors(BatchView input, IntList columns) {
-        errorRows.clear();
-        for (int i = 0, n = columns.size(); i < n; i++) {
-            sortedRows.clear();
-            input.getColumn(columns.getQuick(i)).readErrorRows(sortedRows);
-            sortedRows.sortGroups(1);
-            for (int j = 0, m = sortedRows.size(); j < m; j++) {
-                errorRows.add(sortedRows.getQuick(j));
-            }
-            Unsafe.putLong(descriptors + (long) columns.getQuick(i) * NativeExpressions.COLUMN_DESC_SIZE
-                    + NativeExpressions.COLUMN_DESC_ERROR_COUNT_OFFSET, sortedRows.size());
-        }
-        // the list stands still once every column added its rows
-        long rows = errorRows.getAddress();
-        for (int i = 0, n = columns.size(); i < n; i++) {
-            final long descriptor = descriptors + (long) columns.getQuick(i) * NativeExpressions.COLUMN_DESC_SIZE;
-            final long count = Unsafe.getLong(descriptor + NativeExpressions.COLUMN_DESC_ERROR_COUNT_OFFSET);
-            if (count > 0) {
-                Unsafe.putLong(descriptor + NativeExpressions.COLUMN_DESC_ERRORS_OFFSET, rows);
-                rows += count * Integer.BYTES;
-            }
+                    descriptors + (long) (fieldLo + i) * NativeExpressions.COLUMN_DESC_SIZE);
         }
     }
 
@@ -377,16 +323,29 @@ final class NativeExpressionState implements QuietCloseable {
         return (long) descriptorCount * NativeExpressions.COLUMN_DESC_SIZE;
     }
 
+    /** Frees the values of the Rust state, and charges those of the next execution to {@code nextTracker}. */
+    private void freeScratch(@Nullable MemoryTracker nextTracker) {
+        if (!isKept) {
+            freeState();
+        } else if (state != 0) {
+            NativeExpressions.renewState(state, Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT, nextTracker));
+        }
+        tracker = nextTracker;
+    }
+
     private void freeState() {
         if (state != 0) {
             NativeExpressions.destroyState(state);
             state = 0;
         }
+        if (descriptors != 0) {
+            Unsafe.free(descriptors, descriptorBytes(), MemoryTag.NATIVE_DEFAULT);
+            descriptors = 0;
+        }
     }
 
     /** The address of the description of the last values of expression {@code index}. */
     private long output(int index) {
-        final long outputs = this.outputs != null ? this.outputs.getDescriptions() : NativeExpressions.outputs(state);
-        return outputs + (long) index * NativeExpressions.OUTPUT_DESC_SIZE;
+        return Unsafe.getLong(values + NativeExpressions.VALUES_DESC_OUTPUTS_OFFSET) + (long) index * NativeExpressions.OUTPUT_DESC_SIZE;
     }
 }

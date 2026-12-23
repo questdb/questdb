@@ -30,7 +30,7 @@ use super::automaton::{Form, Goal};
 use super::machine::{Machine, OutOfSteps};
 use super::matcher::{compile, Group, Matcher, Regex, Source, Subject};
 use super::program::Program;
-use super::syntax::{link_character_names, Node, Tree};
+use super::syntax::{Names, Node, ParseError, Tree};
 use super::text::{Bytes, Text, Units};
 use crate::allocator::TestAllocatorState;
 
@@ -41,10 +41,7 @@ fn units(text: &str) -> Vec<Unit> {
 }
 
 fn tree(pattern: &str) -> Tree {
-    match compile(&units(pattern)) {
-        Ok(tree) => tree,
-        Err(e) => panic!("{pattern}: {} at {}", e.description, e.index),
-    }
+    compile(&units(pattern), &Names::new()).unwrap_or_else(|e| panic!("{pattern}: {e:?}"))
 }
 
 /// The matches of a pattern in a text, each with its groups, as [`MATCHES`]
@@ -184,7 +181,7 @@ fn matches_are_those_of_java() {
 /// of them, so they check each other.
 #[test]
 fn engines_agree_on_long_texts() {
-    const PATTERNS: [&str; 21] = [
+    const PATTERNS: [&str; 27] = [
         r"^https?://(?:www\.)?([^/]+)/.*$",
         "([a-m]+)([n-z]*)",
         "([^/]*)/",
@@ -208,6 +205,13 @@ fn engines_agree_on_long_texts() {
         "([^/]+)",
         "([a-z9]+)",
         r"\w+",
+        // one character, whose set is the same, or has some of the others
+        "a",
+        "[0-9]",
+        "([^a-z])",
+        ".",
+        "\u{e9}",
+        "[a\u{20ac}]",
     ];
     const PARTS: [&str; 13] = [
         "https://",
@@ -258,9 +262,11 @@ fn engines_agree_on_long_texts() {
 
 #[test]
 fn malformed_patterns_fail_as_in_java() {
-    link_character_names(|name| (name == "LATIN SMALL LETTER A").then_some('a' as u32));
+    let name = |name: &str| name.chars().map(u32::from).collect::<Vec<_>>();
+    let letter = name("LATIN SMALL LETTER A");
+    let names = Names::from([(letter.clone(), Some('a' as u32)), (name("NOPE"), None)]);
     for (pattern, index, description) in ERRORS {
-        let Err(e) = compile(&units(pattern)) else {
+        let Err(ParseError::Syntax(e)) = compile(&units(pattern), &names) else {
             panic!("{pattern}")
         };
         assert_eq!(
@@ -272,9 +278,19 @@ fn malformed_patterns_fail_as_in_java() {
     for pattern in VALID {
         tree(pattern);
     }
+    let pattern = units(r"\N{LATIN SMALL LETTER A}");
     assert_eq!(
-        run_machine(&tree(r"\N{LATIN SMALL LETTER A}"), Units(&units("ba")), 100),
+        run_machine(
+            &compile(&pattern, &names).unwrap(),
+            Units(&units("ba")),
+            100
+        ),
         Ok("1-2".to_string())
+    );
+    // Java has yet to tell the character
+    assert_eq!(
+        compile(&pattern, &Names::new()).err(),
+        Some(ParseError::Name(letter))
     );
 }
 
@@ -360,7 +376,7 @@ fn a_long_text_does_not_nest() {
 /// Patterns, texts, and the matches: the start and the end of the whole match
 /// and of each group.
 #[rustfmt::skip]
-const MATCHES: [(&str, &str, &str); 158] = [
+const MATCHES: [(&str, &str, &str); 168] = [
     ("abc", "xabcabc", "1-4 4-7"),
     ("a|ab", "abab", "0-1 2-3"),
     ("(a|ab)(c|bcd)(d*)", "abcd", "0-4,0-1,1-4,4-4"),
@@ -519,6 +535,17 @@ const MATCHES: [(&str, &str, &str); 158] = [
     ("\u{1F600}{2}", "\u{1F600}\u{1F600}", "0-4"),
     ("a{0}b", "ab", "1-2"),
     ("(?:){3}a", "a", "0-1"),
+    // one run, only at the start of the text
+    (r"^a", "baca", ""),
+    (r"^a", "aba", "0-1"),
+    (r"(?d)^a", "baca", ""),
+    (r"^[ab]+", "cab", ""),
+    (r"^[ab]+", "abcab", "0-2"),
+    (r"^(\s+)", "a  b", ""),
+    (r"^(\s+)", "  a  b", "0-2,0-2"),
+    (r"^(a)", "ba", ""),
+    (r"^.", "ab", "0-1"),
+    (r"\Aa+", "baa", ""),
 ];
 
 /// Patterns, and the index and the description of their

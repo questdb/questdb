@@ -49,7 +49,7 @@ final class NativePredicate implements BatchPredicate {
     private int rowCount;
 
     private NativePredicate(NativeExpressionState state) {
-        this.state = state;
+        this.state = state.keep();
     }
 
     /** The predicate over rows of {@code input}, which cannot wait for WAL progress, see {@link BatchPredicate#of}. */
@@ -74,11 +74,7 @@ final class NativePredicate implements BatchPredicate {
         if (row >= rowCount) {
             error.throwError();
         }
-        final RuntimeException failure = column.rowError(row);
-        if (failure != null) {
-            throw failure;
-        }
-        return Unsafe.getByte(column.getDataAddress() + column.mappedRow(row)) == 1;
+        return Unsafe.getByte(column.getDataAddress() + column.physicalRow(row)) == 1;
     }
 
     @Override
@@ -113,7 +109,7 @@ final class NativePredicate implements BatchPredicate {
         final int stop = state.findErrorRow(0, rowCount);
         state.select(0, stop, selected);
         if (stop < rowCount) {
-            throw state.getError(0, stop);
+            throw state.getFirstError(0);
         }
         if (rowCount < count) {
             error.throwError();

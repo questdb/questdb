@@ -24,9 +24,12 @@
 
 package io.questdb.griffin.batch.kernel;
 
-import io.questdb.std.MemoryTracker;
-import io.questdb.std.Os;
-import org.jetbrains.annotations.Nullable;
+
+import java.lang.invoke.MethodHandle;
+
+import static java.lang.foreign.ValueLayout.JAVA_BYTE;
+import static java.lang.foreign.ValueLayout.JAVA_INT;
+import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
 /**
  * The key set of the SEMI and ANTI joins of the batch engine, which qdbr's key-set kernel builds in parallel and probes
@@ -90,6 +93,25 @@ public final class NativeKeySet {
     // a row cursor of probeRows: the probe row it resumes at, an int, and the kernel's place among its candidates
     public static final int ROW_CURSOR_ROW_OFFSET = 0;
     public static final int ROW_CURSOR_SIZE = 16;
+    private static final MethodHandle COLLECT = NativeCalls.bind("qdb_key_set_collect", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle COLLECT_PAYLOAD = NativeCalls.bind("qdb_key_set_collect_payload", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle CREATE = NativeCalls.bind("qdb_key_set_create", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle CREATE_LANE = NativeCalls.bind("qdb_key_set_create_lane", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle CREATE_ROWS = NativeCalls.bind("qdb_key_set_create_rows", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle CREATE_SUMMARY = NativeCalls.bind("qdb_key_set_create_summary", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_BYTE);
+    private static final MethodHandle DESTROY = NativeCalls.bind("qdb_key_set_destroy", null, JAVA_LONG);
+    private static final MethodHandle DESTROY_LANE = NativeCalls.bind("qdb_key_set_destroy_lane", null, JAVA_LONG);
+    private static final MethodHandle DISTINCT_COUNT = NativeCalls.bindGetter("qdb_key_set_distinct_count", JAVA_LONG);
+    private static final MethodHandle FINALIZE_PARTITION = NativeCalls.bind("qdb_key_set_finalize_partition", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle MAX_BUILD_BYTES = NativeCalls.bind("qdb_key_set_max_build_bytes", JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle MEMORY_USED = NativeCalls.bindGetter("qdb_key_set_memory_used", JAVA_LONG);
+    private static final MethodHandle PARTITION_COUNT = NativeCalls.bindGetter("qdb_key_set_partition_count", JAVA_LONG);
+    private static final MethodHandle PROBE = NativeCalls.bind("qdb_key_set_probe", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle PROBE_ROWS = NativeCalls.bind("qdb_key_set_probe_rows", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle PROBE_SUMMARY = NativeCalls.bind("qdb_key_set_probe_summary", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle REPRESENTATION = NativeCalls.bindGetter("qdb_key_set_representation", JAVA_LONG);
+    private static final MethodHandle SIZE_OF_KEY_BATCH = NativeCalls.bindGetter("qdb_key_set_key_batch_size");
+    private static final MethodHandle SIZE_OF_ROW_CURSOR = NativeCalls.bindGetter("qdb_key_set_row_cursor_size");
 
     private NativeKeySet() {
     }
@@ -97,60 +119,124 @@ public final class NativeKeySet {
     /**
      * Collects the keys of the batch at {@code keyBatch} into the lane of a KEYS set.
      */
-    public static native void collect(long lane, long keyBatch, @Nullable MemoryTracker tracker);
+    public static void collect(long lane, long keyBatch) {
+        try {
+            NativeCalls.check((long) COLLECT.invokeExact(lane, keyBatch));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * Collects the keys of the batch at {@code keyBatch} into the lane of a ROWS or SUMMARY set, each row's with the
      * row's payload in the batch at {@code payloadBatch}: an 8-byte row reference of a ROWS set, a value of the width of
      * a SUMMARY set's values.
      */
-    public static native void collectPayload(long lane, long keyBatch, long payloadBatch, @Nullable MemoryTracker tracker);
+    public static void collectPayload(long lane, long keyBatch, long payloadBatch) {
+        try {
+            NativeCalls.check((long) COLLECT_PAYLOAD.invokeExact(lane, keyBatch, payloadBatch));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * A key set of keys {@code keyWidth} bytes wide, 1 to {@link #MAX_KEY_WIDTH}, or 0 for variable-width keys, of
      * {@code keyKind}, that allocates through the {@code QdbAllocator} at {@code allocator}. {@code estimatedKeys}, the
      * build rows the caller expects, and {@code laneCount} fix its partitions.
      * <p>
-     * {@code tracker} is the tracker of the allocator, here and in every call that allocates: an allocation past its limit
-     * asks it to {@link MemoryTracker#reclaim reclaim} memory first.
      */
-    public static native long create(long allocator, int keyWidth, int keyKind, long estimatedKeys, int laneCount, @Nullable MemoryTracker tracker);
+    public static long create(long allocator, int keyWidth, int keyKind, long estimatedKeys, int laneCount) {
+        try {
+            return NativeCalls.check((long) CREATE.invokeExact(allocator, keyWidth, keyKind, estimatedKeys, laneCount));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native long createLane(long keySet, @Nullable MemoryTracker tracker);
+    public static long createLane(long keySet) {
+        try {
+            return NativeCalls.check((long) CREATE_LANE.invokeExact(keySet));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * A ROWS set, see {@link #create} for the arguments; {@code estimatedRows} counts build rows, duplicate keys
      * included.
      */
-    public static native long createRows(long allocator, int keyWidth, int keyKind, long estimatedRows, int laneCount, @Nullable MemoryTracker tracker);
+    public static long createRows(long allocator, int keyWidth, int keyKind, long estimatedRows, int laneCount) {
+        try {
+            return NativeCalls.check((long) CREATE_ROWS.invokeExact(allocator, keyWidth, keyKind, estimatedRows, laneCount));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * A SUMMARY set, see {@link #create} for the first arguments, of the comparison {@code op}, one of the
      * {@code OP_} constants, over values {@code valueWidth} bytes wide, 1, 2, 4 or 8, little-endian signed integers
      * whose smallest value is NULL with {@code valueHasNull}.
      */
-    public static native long createSummary(long allocator, int keyWidth, int keyKind, long estimatedKeys, int laneCount, int op, int valueWidth,
-                                            boolean valueHasNull, @Nullable MemoryTracker tracker);
+    public static long createSummary(long allocator, int keyWidth, int keyKind, long estimatedKeys, int laneCount, int op, int valueWidth,
+                                            boolean valueHasNull) {
+        try {
+            return NativeCalls.check((long) CREATE_SUMMARY.invokeExact(allocator, keyWidth, keyKind, estimatedKeys, laneCount, op, valueWidth, (byte) (valueHasNull ? 1 : 0)));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native void destroy(long keySet);
+    public static void destroy(long keySet) {
+        try {
+            DESTROY.invokeExact(keySet);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native void destroyLane(long lane);
+    public static void destroyLane(long lane) {
+        try {
+            DESTROY_LANE.invokeExact(lane);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * The distinct keys of a KEYS or SUMMARY set, the rows of a ROWS set.
      */
-    public static native long distinctCount(long keySet);
+    public static long distinctCount(long keySet) {
+        try {
+            return NativeCalls.check((long) DISTINCT_COUNT.invokeExact(keySet));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * Finalizes partition {@code partition} from the {@code laneCount} lanes whose addresses the 8-byte words at
      * {@code lanes} hold, and frees what they collected for it. A call that fails leaves the partition to another call.
      */
-    public static native void finalizePartition(long keySet, int partition, long lanes, int laneCount, @Nullable MemoryTracker tracker);
+    public static void finalizePartition(long keySet, int partition, long lanes, int laneCount) {
+        try {
+            NativeCalls.check((long) FINALIZE_PARTITION.invokeExact(keySet, partition, lanes, laneCount));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * The size of a key batch descriptor as Rust lays it out, which {@link #KEY_BATCH_SIZE} must equal.
      */
-    public static native long keyBatchSize();
+    public static long keyBatchSize() {
+        try {
+            return NativeCalls.check((long) SIZE_OF_KEY_BATCH.invokeExact());
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * The bytes a build of {@code rows} rows takes at most, its lanes and its set of {@code content}, one of the
@@ -158,18 +244,42 @@ public final class NativeKeySet {
      * {@code laneCount} drivers collect them and then finalize the set as concurrently, for keys whose hashes spread over
      * the partitions.
      */
-    public static native long maxBuildBytes(int content, int keyWidth, long rows, int laneCount);
+    public static long maxBuildBytes(int content, int keyWidth, long rows, int laneCount) {
+        try {
+            return NativeCalls.check((long) MAX_BUILD_BYTES.invokeExact(content, keyWidth, rows, laneCount));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native long memoryUsed(long keySet);
+    public static long memoryUsed(long keySet) {
+        try {
+            return NativeCalls.check((long) MEMORY_USED.invokeExact(keySet));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native int partitionCount(long keySet);
+    public static int partitionCount(long keySet) {
+        try {
+            return (int) NativeCalls.check((long) PARTITION_COUNT.invokeExact(keySet));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * Writes to the ints at {@code out}, room for every row of the batch, the rows of the batch at {@code keyBatch}
      * whose key the set holds, in {@link #MODE_SEMI}, or does not hold, in {@link #MODE_ANTI}, in ascending order, and
      * returns their count.
      */
-    public static native int probe(long keySet, long keyBatch, int mode, long out);
+    public static int probe(long keySet, long keyBatch, int mode, long out) {
+        try {
+            return (int) NativeCalls.check((long) PROBE.invokeExact(keySet, keyBatch, mode, out));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * Writes up to {@code capacity} candidate pairs of a ROWS set, rows ascending: to the ints at {@code outRows} a row
@@ -180,7 +290,13 @@ public final class NativeKeySet {
      * {@code r / 64} at {@code done}, which the caller sets between calls, tells that row {@code r} is decided, for
      * which the probe emits no further pair.
      */
-    public static native int probeRows(long keySet, long keyBatch, long cursor, long done, long outRows, long outRefs, int capacity);
+    public static int probeRows(long keySet, long keyBatch, long cursor, long done, long outRows, long outRefs, int capacity) {
+        try {
+            return (int) NativeCalls.check((long) PROBE_ROWS.invokeExact(keySet, keyBatch, cursor, done, outRows, outRefs, capacity));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * Writes to the ints at {@code out}, room for every row of the batch, the rows of the batch at {@code keyBatch} for
@@ -188,16 +304,30 @@ public final class NativeKeySet {
      * in {@link #MODE_ANTI}, in ascending order, and returns their count; the batch at {@code valueBatch} holds the
      * rows' probe values, of the set's value width.
      */
-    public static native int probeSummary(long keySet, long keyBatch, long valueBatch, int mode, long out);
+    public static int probeSummary(long keySet, long keyBatch, long valueBatch, int mode, long out) {
+        try {
+            return (int) NativeCalls.check((long) PROBE_SUMMARY.invokeExact(keySet, keyBatch, valueBatch, mode, out));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native int representation(long keySet);
+    public static int representation(long keySet) {
+        try {
+            return (int) NativeCalls.check((long) REPRESENTATION.invokeExact(keySet));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * The size of a row cursor as Rust lays it out, which {@link #ROW_CURSOR_SIZE} must equal.
      */
-    public static native long rowCursorSize();
-
-    static {
-        Os.init();
+    public static long rowCursorSize() {
+        try {
+            return NativeCalls.check((long) SIZE_OF_ROW_CURSOR.invokeExact());
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
     }
 }

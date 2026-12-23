@@ -35,6 +35,7 @@ import io.questdb.griffin.plan.logical.JoinGraph;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.JoinKind;
+import io.questdb.griffin.plan.logical.JoinOrderHints;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -48,6 +49,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Selects the order of a join of more than two inputs from the {@link JoinGraph} binding collected for it, with the
@@ -180,13 +182,14 @@ final class JoinOrderSolver implements Mutable {
      * step. The first input stays first when the join designates its timestamp and a part of the query requires it,
      * {@code isTimestampRequired}; when the order leads with another input, the join designates no timestamp. It also
      * stays first when an input may yield other rows on another evaluation, judged by the columns the query reads,
-     * {@code readColumnIds}. Unless decorrelation rewrites the join, {@code isDecorrelated}, a key-less CROSS or LEFT
-     * input of the master side of a RIGHT or FULL step joins after that step, see {@link #liftKeylessInputs}:
-     * decorrelation, which runs after ordering, adds domain inputs to the join and keys its steps on correlation
-     * columns, see {@link CorrelationKeys}, while an {@link JoinKind#OUTER_CROSS} or {@link JoinKind#OUTER_LEFT} step
-     * must follow its outer step with no other step between, or only INNER steps for the latter, and hold no key. The
-     * order leads with the inputs a join_order hint names, unless the join semantics forbid it, see
-     * {@link #applyOrderHint}.
+     * {@code readColumnIds}, or a step reads columns of other inputs, as a LATERAL one does. Unless decorrelation
+     * rewrites the join, {@code isDecorrelated}, a key-less CROSS or LEFT input of the master side of a RIGHT or FULL
+     * step joins after that step, see {@link #liftKeylessInputs}: decorrelation, which runs after ordering, adds
+     * domain inputs to the join and keys its steps on correlation columns, see {@link CorrelationKeys}, while an
+     * {@link JoinKind#OUTER_CROSS} or {@link JoinKind#OUTER_LEFT} step must follow its outer step with no other step
+     * between, or only INNER steps for the latter, and hold no key. The order leads with the inputs a join_order hint
+     * names, unless the join semantics forbid it, see {@link #applyOrderHint}, which may move the first input where
+     * only the caution of this rule keeps it first.
      */
     void order(JoinPlan join, boolean isTimestampRequired, IntHashSet readColumnIds, boolean isDecorrelated) throws SqlException {
         of(join, join.getGraph(), isTimestampRequired, readColumnIds);
@@ -194,7 +197,7 @@ final class JoinOrderSolver implements Mutable {
             for (int i = dependencies.size(), n = join.getInputs().size(); i < n; i++) {
                 dependencies.add(null);
             }
-            join.setLeadingCrossJoinFixed(isFirstInputFixed && !hasLeadingJoinDependency(join));
+            final boolean isLeadingCrossJoin = !hasLeadingJoinDependency(join);
             indexOrderingConstraints();
             linkDependencies();
             for (int i = 0, n = dependencies.size(); i < n; i++) {
@@ -219,7 +222,9 @@ final class JoinOrderSolver implements Mutable {
                     addParent(precedingAnchor(i), i);
                 }
             }
-            applyOrderHint();
+            applyOrderHint(join, isTimestampRequired, readColumnIds);
+            join.setLeadingCrossJoinFixed(isFirstInputFixed && isLeadingCrossJoin);
+            join.setOrderHinted(hintedCount > 0);
             reorder();
             keyRepeatedColumnsEarlier(join);
             validateOrder();
@@ -298,20 +303,28 @@ final class JoinOrderSolver implements Mutable {
      * Leads the order with the inputs the join_order hint names, see {@link JoinGraph#getOrderHint}, which
      * {@link #topologicalOrder} joins first, in the order the hint names them; it orders the other inputs after them as
      * it does without the hint. The join ignores the hint when its first input must stay first and the hint names
-     * another one first, or when the edges of the hinted order, each named input after the one the hint names before
-     * it and every other input after the last named one, form a cycle with the edges the join semantics impose, which
-     * {@link #orderBySemantics()} orders by: then no order obeys both, and the hint never changes what the join
-     * returns. Without such a cycle, {@link #orderBySemantics()} always finds the hinted order. The edges of the
-     * hinted order join no dependency, which would order every other input after the last named one as a step with a
-     * parent, rather than as a CROSS step that waits until nothing else is ready. A candidate of the order search
-     * that moves a key against the hinted order, see {@link #swap}, costs {@link Integer#MAX_VALUE}, and the search
-     * keeps another one.
+     * another one first, see {@link #firstInputReason}, or when the edges of the hinted order, each named input after
+     * the one the hint names before it and every other input after the last named one, form a cycle with the edges the
+     * join semantics impose, which {@link #orderBySemantics()} orders by: then no order obeys both, and the hint never
+     * changes what the join returns. EXPLAIN shows why the join ignores the hint, see {@link JoinOrderHints}. Without
+     * such a cycle, {@link #orderBySemantics()} always finds the hinted order. The edges of the hinted order join no
+     * dependency, which would order every other input after the last named one as a step with a parent, rather than as
+     * a CROSS step that waits until nothing else is ready. A candidate of the order search that moves a key against
+     * the hinted order, see {@link #swap}, costs {@link Integer#MAX_VALUE}, and the search keeps another one.
      */
-    private void applyOrderHint() {
+    private void applyOrderHint(JoinPlan join, boolean isTimestampRequired, IntHashSet readColumnIds) {
         final IntList hint = graph.getOrderHint();
         final int hintCount = hint.size();
-        if (hintCount == 0 || isFirstInputFixed && hint.getQuick(0) != 0) {
+        if (hintCount == 0) {
             return;
+        }
+        final boolean isFirstInputMoved = hint.getQuick(0) != 0;
+        if (isFirstInputFixed && isFirstInputMoved) {
+            final String reason = firstInputReason(join, isTimestampRequired, readColumnIds);
+            if (reason != null) {
+                context.getJoinOrderHints().ignore(graph, reason);
+                return;
+            }
         }
         final int count = dependencies.size();
         // the edges orderBySemantics() orders by: the parents of the outer and temporal inputs, which it keeps, the keys
@@ -362,6 +375,9 @@ final class JoinOrderSolver implements Mutable {
         }
         if (JoinGraph.sortTopologically(edges, count, children, inCounts, ready, candidateOrder) == count) {
             hintedCount = hintCount;
+            isFirstInputFixed = isFirstInputFixed && !isFirstInputMoved;
+        } else {
+            context.getJoinOrderHints().ignore(graph, JoinOrderHints.FORBIDDEN);
         }
         // the sort linked its edges into the child sets
         linkDependencies();
@@ -499,6 +515,35 @@ final class JoinOrderSolver implements Mutable {
         pendingSources.clear();
         pendingSources.add(source);
         return isReachedFromPending(target, graph.getOrderingConstraints());
+    }
+
+    /**
+     * Why the first input of the join must stay first whatever input the join_order hint names first, null when the
+     * hint may move it. {@link #of} keeps the first input first in more joins when no hint names another one: a
+     * dependent step, LATERAL or of a sub-query predicate, only joins after the inputs it reads, and an input that may
+     * yield other rows to a second cursor yields the same ones to the only cursor the join opens over it, see
+     * {@link LogicalPlans#isStableAcrossRewinds}.
+     */
+    private @Nullable String firstInputReason(JoinPlan join, boolean isTimestampRequired, IntHashSet readColumnIds) {
+        if (isTimestampRequired && join.getOutput().getTimestampIndex() >= 0 || join.hasExplicitTimestamp()) {
+            return JoinOrderHints.TIMESTAMP_READ;
+        }
+        final ObjList<JoinInput> inputs = join.getInputs();
+        boolean isStable = true;
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            final JoinInput input = inputs.getQuick(i);
+            final JoinKind type = input.getJoinType();
+            if (type.isTemporal() || type == JoinKind.UNNEST) {
+                return JoinOrderHints.TEMPORAL_STEP;
+            }
+            isStable = isStable && (LogicalPlans.isStableAcrossRewinds(input.getInput())
+                    || LogicalPlans.isResultStable(input.getInput(), context.isParallelGroupByEnabled(), readColumnIds));
+        }
+        final ObjList<BoundExpression> residuals = graph.getResiduals();
+        for (int i = 0, n = residuals.size(); i < n; i++) {
+            isStable = isStable && LogicalPlans.isOrderIndependent(residuals.getQuick(i));
+        }
+        return isStable ? null : JoinOrderHints.VOLATILE_INPUT;
     }
 
     private boolean hasLeadingJoinDependency(JoinPlan join) {

@@ -2159,9 +2159,9 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                     """;
             engine.getBatchTestHooks().setPinShare(0);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                // {join, rows}
+                // the ON condition reads a too, or it would filter the scan of b and the build would not keep v; {join, rows}
                 for (String[] step : new String[][]{{"LEFT", preserved}, {"RIGHT", extended}, {"FULL", extended}}) {
-                    final String sql = "SELECT a.id aid, b.id bid, c.id cid FROM nk_a a " + step[0] + " JOIN nk_b b ON length(b.v) > 150"
+                    final String sql = "SELECT a.id aid, b.id bid, c.id cid FROM nk_a a " + step[0] + " JOIN nk_b b ON length(b.v) > 150 + a.id * 0"
                             + " JOIN nk_c c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2, 3";
                     final String reference = "SELECT ab.aid, ab.bid, c.id cid FROM (SELECT a.id aid, a.w aw, b.id bid, b.k bk FROM nk_a a "
                             + step[0] + " JOIN nk_b b ON length(b.v) > 150 LIMIT 1_000_000) ab JOIN nk_c c ON c.k = ab.aw AND c.k = ab.bk ORDER BY 1, 2, 3";
@@ -2176,7 +2176,7 @@ public class BatchExplicitReadTest extends AbstractCairoTest {
                 }
                 // the open, or a read, of the read-back of the first probe row, whose key is NULL, fails as the step tests
                 // the ON condition for it: the query fails with the error, and the table reads again
-                final String sql = "SELECT a.id aid, b.id bid, c.id cid FROM nk_a a LEFT JOIN nk_b b ON length(b.v) > 150"
+                final String sql = "SELECT a.id aid, b.id bid, c.id cid FROM nk_a a LEFT JOIN nk_b b ON length(b.v) > 150 + a.id * 0"
                         + " JOIN nk_c c ON a.w = c.k AND b.k = c.k ORDER BY 1, 2, 3";
                 for (boolean isOpenFailing : new boolean[]{true, false}) {
                     sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);

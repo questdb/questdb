@@ -24,13 +24,13 @@
 
 //! Values an execution fixes or changes from row to row: the sets of IN, the
 //! choices of SWITCH, clocks and sequences, the random functions and the calls
-//! of the host. Java's comparison tests check every operation against the
+//! Java's comparison tests check every operation against the
 //! kernel it ports; these pin what evaluates, on which rows and in which
 //! order.
 
-use super::layouts::{read, read_arrays, utf16, Bytes, Column, Shaped};
+use super::layouts::{read, utf16, Bytes, Column};
 use super::*;
-use crate::kernel::expr::host::{Host, HostCall};
+use crate::kernel::expr::output::{Lifetime, Values};
 use crate::kernel::expr::random::Rnd;
 use crate::kernel::expr::state::Options;
 use crate::kernel::expr::types::{null_bytes, tag};
@@ -38,7 +38,6 @@ use crate::kernel::simd::Isa;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::array::from_fn;
-use std::cell::RefCell;
 
 /// The texts of a STRING output.
 fn strings(s: &State, root: usize, rows: usize) -> Vec<Option<String>> {
@@ -162,6 +161,76 @@ fn a_choice_evaluates_the_chosen_arm_alone() {
         }
         assert!(s.errors().is_empty());
     }
+}
+
+/// CASE k WHEN .. of cheap arms, which are all computed, and of so many that
+/// the rows of each are.
+#[test]
+fn a_choice_of_cheap_arms_blends_them() {
+    let tas = TestAllocatorState::new();
+    const NULL: [i64; 4] = [i64::MIN; 4];
+    // more rows than a vector has lanes, and a rest
+    let index: Vec<i32> = (0..100)
+        .map(|row| [2, -1, 0, INT_NULL, 1, 25][row % 6])
+        .collect();
+    let values: Vec<i64> = (0..100).map(|row| row * 10).collect();
+    let longs: Vec<[i64; 4]> = (0..100).map(|row| [row, 1, 2, 3]).collect();
+    for arms in [3, 26] {
+        for has_else in [true, false] {
+            let mut w = Writer::default();
+            // an instruction has one reader
+            let mut narrow = vec![w.column(0, SqlType::INT)];
+            let mut wide = vec![w.column(0, SqlType::INT)];
+            for arm in 0..arms {
+                narrow.push(if arm == 1 {
+                    w.column(1, SqlType::LONG)
+                } else {
+                    w.constant(SqlType::LONG, &(arm as i64).to_le_bytes())
+                });
+                wide.push(w.column(2, SqlType::LONG256));
+            }
+            if has_else {
+                narrow.push(w.constant(SqlType::LONG, &(-7i64).to_le_bytes()));
+                wide.push(w.column(2, SqlType::LONG256));
+            }
+            let imms = [has_else as i64];
+            let narrow = w.instr("CHOOSE", 0, SqlType::LONG, &narrow, &imms);
+            let wide = w.instr("CHOOSE", 0, SqlType::LONG256, &wide, &imms);
+            w.root(narrow);
+            w.root(wide);
+            let mut s = state(&w, &tas);
+            let columns = [
+                fixed(SqlType::INT, &index),
+                fixed(SqlType::LONG, &values),
+                fixed(SqlType::LONG256, &longs),
+            ];
+            attempt(&mut s, &columns, 100);
+            let chosen = values_of_rows(&index, arms, has_else, &values);
+            assert_eq!(super::values::<i64>(&s.outputs()[0], 100), chosen);
+            let expected: Vec<[i64; 4]> = (0..100)
+                .map(|row| match has_else || (0..arms).contains(&index[row]) {
+                    true => longs[row],
+                    false => NULL,
+                })
+                .collect();
+            assert_eq!(super::values::<[i64; 4]>(&s.outputs()[1], 100), expected);
+        }
+    }
+}
+
+/// What the arms of `a_choice_of_cheap_arms_blends_them` give each row: arm 1
+/// the value of the row, any other its number.
+fn values_of_rows(index: &[i32], arms: i32, has_else: bool, values: &[i64]) -> Vec<i64> {
+    index
+        .iter()
+        .zip(values)
+        .map(|(&index, &value)| match index {
+            1 => value,
+            _ if (0..arms).contains(&index) => index as i64,
+            _ if has_else => -7,
+            _ => i64::MIN,
+        })
+        .collect()
 }
 
 #[test]
@@ -721,6 +790,10 @@ fn a_random_call_fails_as_java_divides() {
     }
     assert_eq!(rows_failed(&s), expected);
     assert_eq!(s.errors()[0].kind, ErrorKind::DivisionByZero as u16);
+    // no error of a value: the batch ends before the first row that fails
+    let first = expected[0].1 as usize;
+    assert_eq!(s.values().completed_rows(rows), first);
+    assert_eq!(s.values().desc().failure, s.errors().as_ptr() as u64);
 }
 
 #[test]
@@ -751,300 +824,51 @@ fn random_symbols_share_a_dictionary() {
     }
 }
 
-/// The function of a [`Recorder`] that returns its operand, of the type whose
-/// code is added to it.
-const ECHO: i32 = 1_000;
-
-/// A host that records the calls it answers.
-#[derive(Default)]
-struct Recorder {
-    /// The function of each call, and the rows of the batch it computes.
-    calls: RefCell<Vec<(i32, Vec<u32>)>>,
-    /// The results of the last call.
-    results: RefCell<Option<Column>>,
-}
-
-impl Host for Recorder {
-    /// Function 1 returns whether its LONG is even, and throws for a negative
-    /// one; function 2 returns the letter of its call, and NULL for every
-    /// third; an echo returns its operand, the values it finds where the engine
-    /// left them.
-    fn call(&self, call: &mut HostCall) -> crate::kernel::error::KernelResult<()> {
-        let count = call.count as usize;
-        // SAFETY: the engine describes the rows and the operands of the call,
-        // and has room for the column of the results.
-        let (rows, operand, results) = unsafe {
-            (
-                std::slice::from_raw_parts(call.rows as *const u32, count),
-                (call.args as *const OutputDesc).as_ref(),
-                &mut *(call.results as *mut ColumnDesc),
-            )
-        };
-        self.calls.borrow_mut().push((call.function, rows.to_vec()));
-        call.computed = count as i64;
-        let column = match (call.function, operand) {
-            (1, Some(operand)) => {
-                let longs = values::<i64>(operand, count);
-                if let Some(at) = longs.iter().position(|&value| value < 0) {
-                    call.computed = at as i64;
-                    call.error = longs[at];
-                }
-                let even = |value: &i64| Some(vec![(value % 2 == 0) as u8]);
-                let results: Vec<Bytes> = longs.iter().map(even).collect();
-                Column::fixed(SqlType::BOOLEAN, &results)
-            }
-            (2, _) => {
-                let letter = |index: usize| (index % 3 != 2).then(|| vec![b'a' + index as u8, 0]);
-                Column::strings(&(0..count).map(letter).collect::<Vec<_>>())
-            }
-            (echo, Some(operand)) => {
-                *results = ColumnDesc {
-                    layout: operand.layout,
-                    ty: echo - ECHO,
-                    data: operand.data,
-                    data_size: operand.data_size,
-                    aux: operand.aux,
-                    aux_size: operand.aux_size,
-                    // one value every row shares
-                    identity_step: (operand.rows as usize == count) as i32,
-                    ..ColumnDesc::default()
-                };
-                return Ok(());
-            }
-            (function, None) => panic!("function {function} without its operand"),
-        };
-        *results = column.desc();
-        *self.results.borrow_mut() = Some(column);
-        Ok(())
-    }
-}
-
-fn hosted(host: &Recorder) -> Options<'_> {
-    Options { host: Some(host), ..Options::default() }
-}
-
+/// The JVM has the names of the characters, so a pattern that uses one opens
+/// once Java told it.
 #[test]
-fn the_host_computes_the_rows_that_evaluate_its_call() {
+fn a_pattern_opens_once_java_named_its_characters() {
     let tas = TestAllocatorState::new();
-    let mut w = Writer::default();
-    let condition = w.column(0, SqlType::BOOLEAN);
-    let value = w.column(1, SqlType::LONG);
-    let declared = SqlType::LONG.code() as i64;
-    let host = w.instr("HOST", 0, SqlType::BOOLEAN, &[value], &[declared, 1]);
-    let root = w.call("AND", SqlType::BOOLEAN, &[condition, host]);
-    w.root(root);
-    let mut s = state(&w, &tas);
-    let conditions = [1u8, 0, 1, 1, 1];
-    let host = Recorder::default();
-    let run = |s: &mut State, longs: [i64; 5]| {
-        let columns = [
-            fixed(SqlType::BOOLEAN, &conditions),
-            fixed(SqlType::LONG, &longs),
-        ];
-        // SAFETY: the columns outlive the evaluation.
-        unsafe { s.evaluate_own(&columns, 5, hosted(&host)) }.unwrap();
-        values::<u8>(&s.outputs()[0], 5)
-    };
-    assert_eq!(run(&mut s, [2, -9, 3, 4, 6]), [1, 0, 0, 1, 1]);
-    assert!(s.errors().is_empty());
-    // the call ends at the row that throws, as the query does
-    assert_eq!(run(&mut s, [2, 0, -5, 4, -7])[..2], [1, 0]);
-    let failed: Vec<_> = s.errors().iter().map(|e| (e.row, e.kind, e.a)).collect();
-    let kind = ErrorKind::Host as u16;
-    assert_eq!(failed, [(2, kind, -5), (3, kind, -5), (4, kind, -5)]);
-    assert_eq!(
-        *host.calls.borrow(),
-        [(1, vec![0, 2, 3, 4]), (1, vec![0, 2, 3, 4])]
-    );
-    // without a host the program cannot run
-    let columns = [
-        fixed(SqlType::BOOLEAN, &conditions),
-        fixed(SqlType::LONG, &[0i64; 5]),
-    ];
-    // SAFETY: the columns outlive the evaluation.
-    let error = unsafe { s.evaluate(&columns, 5) }.unwrap_err();
-    assert_eq!(error.message(), "a call of the host outside a server");
-}
-
-#[test]
-fn the_host_computes_texts_row_by_row() {
-    let tas = TestAllocatorState::new();
-    let mut w = Writer::default();
-    let text = w.instr("HOST", 0, SqlType::STRING, &[], &[2]);
-    w.root(text);
-    let mut s = state(&w, &tas);
-    let host = Recorder::default();
-    // SAFETY: the program reads no column.
-    unsafe { s.evaluate_own(&[], 4, hosted(&host)) }.unwrap();
-    let text = |text: &str| Some(text.to_string());
-    // the first row tells what a text takes, and the others are one call
-    assert_eq!(strings(&s, 0, 4), [text("a"), text("a"), text("b"), None]);
-    assert_eq!(host.calls.borrow().len(), 2);
-    // two calls alternate, so each row is a call of its own
-    let text = w.instr("HOST", 0, SqlType::STRING, &[], &[2]);
-    w.root(text);
-    let mut s = state(&w, &tas);
-    // SAFETY: the program reads no column.
-    unsafe { s.evaluate_own(&[], 3, hosted(&host)) }.unwrap();
-    assert_eq!(strings(&s, 1, 3), vec![Some("a".to_string()); 3]);
-    assert_eq!(host.calls.borrow().len(), 2 + 6);
-}
-
-/// Checks an output, given the row of the column that each of its rows takes,
-/// or none for NULL.
-type Check<'a> = &'a dyn Fn(&OutputDesc, &dyn Fn(usize) -> Option<usize>);
-
-/// The echo of every type a value can have, over a column, over the rows a
-/// condition selects of it, and over one value.
-#[test]
-fn the_host_takes_and_returns_every_type() {
-    use SqlType as T;
-    let array = T::double_array(2);
-    let bytes = |width: usize, row: usize| -> Vec<u8> {
-        (0..width).map(|at| (row * 31 + at) as u8 | 1).collect()
-    };
-    let rows = 7;
-    let texts = [
-        Some("a"),
-        None,
-        Some(""),
-        Some("a text longer than a view"),
-        Some("\u{e9}\u{1f600}"),
-        Some("b"),
-        None,
-    ];
-    let shaped: Vec<Shaped> = (0..rows)
-        .map(|row| (row % 3 != 1).then(|| (vec![1, row as i32], vec![row as f64 + 0.5; row])))
-        .collect();
-    let types = [
-        tag::BOOLEAN,
-        tag::BYTE,
-        tag::SHORT,
-        tag::CHAR,
-        tag::INT,
-        tag::LONG,
-        tag::DATE,
-        tag::TIMESTAMP,
-        tag::FLOAT,
-        tag::DOUBLE,
-        tag::LONG256,
-        tag::GEOBYTE,
-        tag::GEOSHORT,
-        tag::GEOINT,
-        tag::GEOLONG,
-        tag::UUID,
-        tag::LONG128,
-        tag::IPV4,
-        tag::INTERVAL,
-        tag::DECIMAL8,
-        tag::DECIMAL16,
-        tag::DECIMAL32,
-        tag::DECIMAL64,
-        tag::DECIMAL128,
-        tag::DECIMAL256,
-    ];
-    let mut columns: Vec<(T, Column, Vec<Bytes>)> = types
-        .map(|tag| {
-            let ty = T::of(tag as i32);
-            let width = ty.fixed_width().unwrap();
-            // a BOOLEAN of 1 alone, and no NULL of any type
-            let cells: Vec<Bytes> = (0..rows)
-                .map(|row| {
-                    Some(if width == 1 {
-                        vec![1]
-                    } else {
-                        bytes(width, row)
-                    })
-                })
-                .collect();
-            (ty, Column::fixed(ty, &cells), cells)
-        })
-        .into();
-    let encoded = |encode: fn(&str) -> Vec<u8>| -> Vec<Bytes> {
-        texts.iter().map(|text| text.map(encode)).collect()
-    };
-    let (utf16_texts, utf8_texts) = (encoded(utf16), encoded(|text| text.as_bytes().to_vec()));
-    columns.push((T::STRING, Column::strings(&utf16_texts), utf16_texts));
-    columns.push((T::VARCHAR, Column::varchar(&utf8_texts), utf8_texts.clone()));
-    columns.push((T::BINARY, Column::binary(&utf8_texts), utf8_texts));
-    let tas = TestAllocatorState::new();
-    let selected: Vec<u8> = (0..rows).map(|row| (row % 2 == 0) as u8).collect();
-    let run = |ty: T, column: &Column, check: Check| {
+    let units =
+        |text: &str| -> Vec<[u8; 2]> { text.encode_utf16().map(u16::to_le_bytes).collect() };
+    for (name, character) in [("DIGIT ONE", Some('1' as u32)), ("A \u{1f600}", None)] {
         let mut w = Writer::default();
-        let imms = [ty.code() as i64, (ECHO + ty.code()) as i64];
-        let value = w.column(0, ty);
-        let root = w.instr("HOST", 0, ty, &[value], &imms);
-        w.root(root);
-        let flag = w.column(1, T::BOOLEAN);
-        let value = w.column(0, ty);
-        let host = w.instr("HOST", 0, ty, &[value], &imms);
-        let root = w.call("CASE", ty, &[flag, host]);
-        w.root(root);
-        let value = w.bind(0, ty);
-        let root = w.instr("HOST", 0, ty, &[value], &imms);
+        let text = w.column(0, SqlType::STRING);
+        let pattern = w.bind(0, SqlType::STRING);
+        let root = w.instr(
+            "MATCH",
+            0,
+            SqlType::BOOLEAN,
+            &[text, pattern],
+            &[
+                SqlType::STRING.code() as i64,
+                SqlType::STRING.code() as i64,
+                7,
+            ],
+        );
         w.root(root);
         let mut s = state(&w, &tas);
-        s.set_bind(0, None).unwrap();
-        s.open().unwrap();
-        let host = Recorder::default();
-        let descs = [column.desc(), fixed(T::BOOLEAN, &selected)];
-        for _ in 0..2 {
-            // SAFETY: the columns outlive the evaluation.
-            unsafe { s.evaluate_own(&descs, rows, hosted(&host)) }.unwrap();
-            assert!(s.errors().is_empty());
-            check(&s.outputs()[0], &Some);
-            check(&s.outputs()[1], &|row| (row % 2 == 0).then_some(row));
-            check(&s.outputs()[2], &|_| None);
+        s.set_bind(0, Some(&utf16(&format!(r"\N{{DIGIT TWO}}|\N{{{name}}}"))))
+            .unwrap();
+        for (asked, answer) in [("DIGIT TWO", Some('2' as u32)), (name, character)] {
+            s.open().unwrap();
+            let error = s.errors()[0];
+            assert_eq!(error.kind, ErrorKind::RegexName as u16);
+            // SAFETY: the data lasts until the state opens again.
+            let told = unsafe { error.data() };
+            assert_eq!(told, utf16(asked));
+            s.name_character(&units(asked), answer);
         }
-    };
-    for (ty, column, cells) in &columns {
-        let null = null_bytes(*ty).unwrap()[..ty.vector_width().unwrap()].to_vec();
-        run(*ty, column, &|output, source| {
-            let actual = if ty.is_variable() {
-                read(output, rows)
-            } else {
-                let held = output.rows as usize;
-                // SAFETY: the output holds its values until the next evaluation.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(output.data as *const u8, output.data_size as usize)
-                };
-                let width = bytes.len() / held;
-                (0..rows)
-                    .map(|row| Some(bytes[row % held * width..][..width].to_vec()))
-                    .collect()
-            };
-            let null = (!ty.is_variable()).then(|| null.clone());
-            let expected: Vec<Bytes> = (0..rows)
-                .map(|row| source(row).map_or(null.clone(), |at| cells[at].clone()))
-                .collect();
-            assert_eq!(actual, expected, "{ty}");
-        });
-    }
-    run(
-        array,
-        &Column::shaped_arrays(&shaped, array),
-        &|output, source| {
-            let expected: Vec<Shaped> = (0..rows)
-                .map(|row| source(row).and_then(|at| shaped[at].clone()))
-                .collect();
-            assert_eq!(read_arrays(output, rows, 2), expected);
-        },
-    );
-}
-
-/// The keys of a dictionary do not cross, whose texts do.
-#[test]
-fn the_host_takes_no_symbol() {
-    let tas = TestAllocatorState::new();
-    for (operand, result) in [
-        (SqlType::SYMBOL, SqlType::INT),
-        (SqlType::INT, SqlType::SYMBOL),
-    ] {
-        let mut w = Writer::default();
-        let value = w.column(0, operand);
-        let root = w.instr("HOST", 0, result, &[value], &[operand.code() as i64, 1]);
-        w.root(root);
-        assert!(parse_error(&w, &tas).contains("unsupported operation"));
+        s.open().unwrap();
+        if character.is_none() {
+            assert_eq!(s.errors()[0].kind, ErrorKind::RegexSyntax as u16);
+            continue;
+        }
+        let texts = ["1", "2", "3"].map(|text| Some(utf16(text)));
+        let texts = Column::strings(&texts);
+        attempt(&mut s, &[texts.desc()], 3);
+        assert!(s.errors().is_empty());
+        assert_eq!(values::<u8>(&s.outputs()[0], 3), [1, 1, 0]);
     }
 }
 
@@ -1069,10 +893,10 @@ fn random_arrays_fail_past_the_limit() {
         }
         let error = s.errors()[0];
         assert_eq!(error.kind, ErrorKind::RandomArraySize as u16);
-        assert_eq!((error.a, error.c, error.d), (7, 2, 11));
-        // SAFETY: the record holds the address of two INTs until the next evaluation.
-        let shape = unsafe { (error.b as *const [i32; 2]).read_unaligned() };
-        assert_eq!(shape, lengths);
+        assert_eq!((error.a, error.b), (7, 11));
+        // SAFETY: the data lasts until the next evaluation.
+        let shape = unsafe { error.data() };
+        assert_eq!(shape, lengths.map(i32::to_le_bytes).as_flattened());
     }
 }
 
@@ -1151,9 +975,6 @@ fn batches_after_the_first_allocate_nothing() {
         &[declared, 1_000],
     );
     w.root(root);
-    // the host, for texts
-    let root = w.instr("HOST", 0, T::STRING, &[], &[2]);
-    w.root(root);
     let mut s = state(&w, &tas);
     s.set_random(Rnd::new(42, -7));
     s.open().unwrap();
@@ -1163,10 +984,9 @@ fn batches_after_the_first_allocate_nothing() {
     let texts: Vec<Bytes> = (0..rows).map(|row| texts.get(row % 5).cloned()).collect();
     let texts = Column::strings(&texts);
     let columns = [fixed(T::LONG, &keys), texts.desc()];
-    let host = Recorder::default();
     let run = |s: &mut State| {
         // SAFETY: the columns outlive the evaluation.
-        unsafe { s.evaluate_own(&columns, rows, hosted(&host)) }.unwrap();
+        unsafe { s.evaluate(&columns, rows) }.unwrap();
         assert!(s.errors().is_empty());
     };
     run(&mut s);
@@ -1176,4 +996,121 @@ fn batches_after_the_first_allocate_nothing() {
         run(&mut s);
     }
     assert_eq!(allocated, (tas.malloc_count(), tas.realloc_count()));
+}
+
+/// A plan keeps its states: between two executions one holds no value and none
+/// of the memory of a query, and the next computes as the first did.
+#[test]
+fn a_renewed_state_holds_no_memory_of_the_query() {
+    use SqlType as T;
+    let plan = TestAllocatorState::new();
+    let mut w = Writer::default();
+    // a set and a pattern of the execution, a table by the keys of a dictionary, and a failure
+    let args = [w.column(0, T::LONG), w.bind(0, T::LONG)];
+    let root = w.call("IN_LONG", T::BOOLEAN, &args);
+    w.root(root);
+    let args = [w.column(1, T::STRING), w.bind(1, T::STRING)];
+    let root = w.call("CONCAT", T::STRING, &args);
+    w.root(root);
+    let root = digit(&mut w, 2);
+    w.root(root);
+    let program = shared(parse(&w, &plan).unwrap(), &plan);
+    let keys = [1i64, 2, LONG_NULL];
+    let texts = Column::strings(&["a", "", "a text longer than a view"].map(|t| Some(utf16(t))));
+    let chars: Vec<u16> = "1x3".encode_utf16().collect();
+    let columns = [fixed(T::LONG, &keys), texts.desc(), fixed(T::CHAR, &chars)];
+    let first = TestAllocatorState::new().with_memory_tracker();
+    let mut s = State::new(Arc::clone(&program), Tier::detect(), first.allocator()).unwrap();
+    let mut idle = None;
+    for (key, suffix) in [(1i64, "-one"), (2, "-another, longer than a view")] {
+        let query = TestAllocatorState::new().with_memory_tracker();
+        s.renew(query.allocator());
+        s.set_bind(0, Some(&key.to_le_bytes())).unwrap();
+        s.set_bind(1, Some(&utf16(suffix))).unwrap();
+        s.open().unwrap();
+        attempt(&mut s, &columns, 3);
+        let expected = keys.map(|k| (k == key) as u8);
+        assert_eq!(values::<u8>(&s.outputs()[0], 3), expected);
+        let expected =
+            ["a", "", "a text longer than a view"].map(|text| Some(format!("{text}{suffix}")));
+        assert_eq!(strings(&s, 1, 3), expected);
+        assert_eq!(values::<i32>(&s.outputs()[2], 3), [1, INT_NULL, 3]);
+        assert_eq!(rows_failed(&s), [(2, 1)]);
+        assert!(query.tracker_used() > 0);
+        s.renew(plan.allocator());
+        assert_eq!((0, 0), (query.tracker_used(), query.rss_mem_used()));
+        // the second execution leaves what the first did
+        assert_eq!(
+            *idle.get_or_insert(plan.rss_mem_used()),
+            plan.rss_mem_used()
+        );
+        // no value of the execution stays
+        assert!(s.open().is_err());
+    }
+    assert_eq!(0, first.rss_mem_used());
+    drop((s, program));
+    assert_eq!(0, plan.rss_mem_used());
+}
+
+/// The errors of an evaluation belong to its values: each output tells its own,
+/// also when the batch evaluates in pieces, and they and their texts last until
+/// another evaluation writes the values.
+#[test]
+fn errors_last_as_long_as_the_values() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    for column in 0..2 {
+        let text = w.column(column, SqlType::STRING);
+        let number = w.call("READ", SqlType::LONG, &[text]);
+        w.root(number);
+    }
+    let rows = 40;
+    let batch = |name: &str| -> [Vec<Option<Vec<u8>>>; 2] {
+        [3, 4].map(|step| {
+            (0..rows)
+                .map(|row| match row % step {
+                    0 => Some(utf16(&format!("{name} {step} {row}"))),
+                    _ => Some(utf16("17")),
+                })
+                .collect()
+        })
+    };
+    for share in [0, 1] {
+        let options = Options { share, lifetime: Lifetime::Values };
+        let mut s = state(&w, &tas);
+        s.open().unwrap();
+        let mut values = [Values::new(&tas.allocator()), Values::new(&tas.allocator())];
+        let names = ["first", "second"];
+        for (values, name) in values.iter_mut().zip(names) {
+            let columns = batch(name).map(|texts| Column::strings(&texts));
+            let descs = [columns[0].desc(), columns[1].desc()];
+            // SAFETY: the columns outlive the evaluation.
+            unsafe { s.evaluate_into(values, &descs, rows, options) }.unwrap();
+        }
+        for (values, name) in values.iter().zip(names) {
+            assert_eq!(values.completed_rows(rows), rows);
+            for (root, (output, step)) in values.outputs().iter().zip([3, 4]).enumerate() {
+                // SAFETY: the values have the errors of their outputs.
+                let errors = unsafe {
+                    std::slice::from_raw_parts(
+                        output.errors as *const CellError,
+                        output.error_count as usize,
+                    )
+                };
+                let told: Vec<_> = errors
+                    .iter()
+                    .map(|error| {
+                        assert_eq!(error.root as usize, root);
+                        // SAFETY: as for the errors.
+                        (error.row as usize, unsafe { error.data() }.to_vec())
+                    })
+                    .collect();
+                let expected: Vec<_> = (0..rows)
+                    .step_by(step)
+                    .map(|row| (row, utf16(&format!("{name} {step} {row}"))))
+                    .collect();
+                assert_eq!(told, expected, "{share}");
+            }
+        }
+    }
 }

@@ -2218,6 +2218,9 @@ final class JoinBinder implements Mutable {
             lo = hi + 1;
         }
         aliases.clear();
+        if (order.size() > 0) {
+            ctx.joinOrderHints.match(names, graph);
+        }
     }
 
     private int resolveJoinHints(QueryModel master, QueryModel slave) {

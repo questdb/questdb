@@ -33,9 +33,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.math.LateralLimitFunctionFactory;
 import io.questdb.std.Decimal256;
 import io.questdb.std.IntList;
-import io.questdb.std.MemoryTracker;
 import io.questdb.std.NumericException;
-import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.std.json.SimdJsonParser;
 import io.questdb.std.str.StringSink;
@@ -43,7 +41,12 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.invoke.MethodHandle;
 import java.util.regex.PatternSyntaxException;
+
+import static java.lang.foreign.ValueLayout.JAVA_BYTE;
+import static java.lang.foreign.ValueLayout.JAVA_INT;
+import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
 /**
  * The expression engine in Rust ({@code qdbr/src/kernel/expr}): Java lowers a bound expression into a program, see
@@ -52,17 +55,23 @@ import java.util.regex.PatternSyntaxException;
  * the sizes Rust reports.
  */
 public final class NativeExpressions {
-    public static final int CELL_ERROR_A_OFFSET = 16;
-    public static final int CELL_ERROR_B_OFFSET = 24;
-    public static final int CELL_ERROR_C_OFFSET = 32;
-    public static final int CELL_ERROR_D_OFFSET = 40;
-    public static final int CELL_ERROR_E_OFFSET = 48;
+    /** The address of the {@link #CELL_ERROR_SIZE records} of a column's errors, by row. */
+    public static final int CELL_ERRORS_DESC_RECORDS_OFFSET = 0;
+    public static final int CELL_ERRORS_DESC_COUNT_OFFSET = 8;
+    public static final int CELL_ERROR_A_OFFSET = 24;
+    public static final int CELL_ERROR_B_OFFSET = 32;
+    public static final int CELL_ERROR_C_OFFSET = 40;
+    /** The address of the bytes an error tells besides its arguments, such as a text, which last as long as the record. */
+    public static final int CELL_ERROR_DATA_OFFSET = 16;
+    public static final int CELL_ERROR_DATA_SIZE_OFFSET = 12;
+    public static final int CELL_ERROR_D_OFFSET = 48;
+    public static final int CELL_ERROR_E_OFFSET = 56;
     public static final int CELL_ERROR_KIND_OFFSET = 6;
     /** Where the query has the expression that failed. */
     public static final int CELL_ERROR_POSITION_OFFSET = 8;
     public static final int CELL_ERROR_ROOT_OFFSET = 4;
     public static final int CELL_ERROR_ROW_OFFSET = 0;
-    public static final int CELL_ERROR_SIZE = 56;
+    public static final int CELL_ERROR_SIZE = 64;
     public static final int COLUMN_DESC_AUX_OFFSET = 24;
     public static final int COLUMN_DESC_AUX_SIZE_OFFSET = 32;
     public static final int COLUMN_DESC_DATA_OFFSET = 8;
@@ -89,8 +98,8 @@ public final class NativeExpressions {
     /** A BAR of {@code c} characters, more than its limit {@code b}; {@code a} is the position of the width. */
     public static final int ERROR_BAR_LIMIT = 35;
     /**
-     * The errors of the array operations, whose {@code a} is the position the exception shows. A shape is the address and
-     * the number of its INT lengths, in memory of the evaluation: read the exceptions before the next one starts.
+     * The errors of the array operations, whose {@code a} is the position the exception shows. The data holds shapes, INT
+     * lengths.
      * <p>
      * The sizes of ARRAY_BUILD: {@code b} is negative or too large.
      */
@@ -113,15 +122,15 @@ public final class NativeExpressions {
     public static final int ERROR_ARRAY_NOT_ONE_DIMENSIONAL = 76;
     /** The prices and the sizes of L2PRICE differ in number. */
     public static final int ERROR_ARRAY_PRICE_COUNT = 77;
-    /** The shapes {@code b, c} and {@code d, e} of a dot product differ. */
+    /** The shapes of a dot product differ: the left one of {@code b} dimensions, and then the right one. */
     public static final int ERROR_ARRAY_SHAPES_DIFFER = 66;
-    /** The shapes {@code b, c} and {@code d, e} do not broadcast. */
+    /** The left shape, of {@code b} dimensions, and then the right one do not broadcast. */
     public static final int ERROR_ARRAY_SHAPES_INCOMPATIBLE = 65;
     /** The lower bound, when {@code c} is 0, or the upper bound of the slice of dimension {@code b} is 0. */
     public static final int ERROR_ARRAY_SLICE_BOUND_ZERO = 69;
     /** The sub-arrays of a literal differ in shape. */
     public static final int ERROR_ARRAY_SUB_SHAPE = 74;
-    /** An array of the shape {@code b, c} has more than {@code d} elements. */
+    /** An array of the shape has more than {@code b} elements. */
     public static final int ERROR_ARRAY_TOO_LARGE = 64;
     /**
      * A decimal operation failed with the message {@code b}, one of {@code DECIMAL_*}, and its number {@code c}:
@@ -132,16 +141,12 @@ public final class NativeExpressions {
     public static final int ERROR_DECIMAL_ROUNDING = 8;
     /** A random function or a remainder divided by zero, as Java's operator does. */
     public static final int ERROR_DIVISION_BY_ZERO = 112;
-    /** The host failed: {@code a} is the number of its error, see {@code NativeHost}. */
-    public static final int ERROR_HOST = 113;
     /** FROM_BASE64 read the character {@code a}, which is no digit. */
     public static final int ERROR_BASE64_CHARACTER = 87;
-    /** FROM_BASE64 read a text with a digit too few or too many: {@code b} UTF-16 units at address {@code a}. */
+    /** FROM_BASE64 read a text with a digit too few or too many: the data, UTF-16. */
     public static final int ERROR_BASE64_LENGTH = 88;
     /** The most characters of a BASE64 at position {@code a} of the query leave no byte. */
     public static final int ERROR_BASE64_LIMIT = 86;
-    /** A row of an input column holds an error: {@code a} is the column, {@code b} the physical row. */
-    public static final int ERROR_INPUT = 1;
     /** {@code ImplicitCastException.inconvertibleValue((char) a, (int) b, (int) c)}. */
     public static final int ERROR_INCONVERTIBLE_CHAR = 2;
     /**
@@ -156,29 +161,27 @@ public final class NativeExpressions {
     /** {@code ImplicitCastException.inconvertibleValue(a, (int) b, (int) c)}. */
     public static final int ERROR_INCONVERTIBLE_LONG = 3;
     /**
-     * {@code ImplicitCastException.inconvertibleValue(text, from, to)} of the text of {@code b} units at the address
-     * {@code a}, UTF-8 when {@code c} is VARCHAR and UTF-16 when it is STRING. The address is valid until the next
-     * evaluation. The low half of {@code d} is the type the text converts from, the high half the type it converts to,
-     * and {@code e} the position of the text.
+     * {@code ImplicitCastException.inconvertibleValue(text, from, to)} of the text in the data, UTF-8 when {@code a} is
+     * VARCHAR and UTF-16 when it is STRING. The low half of {@code b} is the type the text converts from, the high half
+     * the type it converts to, and {@code c} the position of the text.
      */
     public static final int ERROR_INCONVERTIBLE_TEXT = 33;
     /** The DOUBLE of bits {@code a} is no latitude, or with {@code b} no longitude; {@code c} is the argument's position. */
     public static final int ERROR_INVALID_COORDINATE = 50;
     /** The geohash {@code a} of the type {@code b} is no prefix a WITHIN takes; {@code c} is the position of its geohash. */
     public static final int ERROR_INVALID_GEOHASH_PREFIX = 51;
-    /**
-     * A text is no IPv4 address: {@code a} is the address of the text, {@code b} its length and {@code c} its type,
-     * VARCHAR for UTF-8 bytes or STRING for UTF-16 units. The text lasts until the state evaluates again.
-     */
+    /** The data, a text of the type {@code a} as for {@link #ERROR_INCONVERTIBLE_TEXT}, is no IPv4 address. */
     public static final int ERROR_INVALID_IPV4 = 48;
-    /** The text {@code a}, {@code b}, {@code c} is no IPv4 network; {@code d} is the position of the argument. */
+    /** The data, a text of the type {@code a} at the position {@code c}, is no IPv4 network. */
     public static final int ERROR_INVALID_NETWORK = 49;
     /** The limit {@code a} of a lateral sub-query is negative. */
     public static final int ERROR_NEGATIVE_LIMIT = 114;
     /** The start of an INTERVAL, at position {@code a}, is after its end. */
     public static final int ERROR_INTERVAL_BOUNDARIES = 21;
-    /** A LIKE pattern of {@code c} UTF-16 units at address {@code b} ends with its escape character, at index {@code a}. */
+    /** A LIKE pattern, the data, UTF-16, ends with its escape character, at index {@code a}. */
     public static final int ERROR_LIKE_ESCAPE = 80;
+    /** The error of a value that Java computed: the data is its message, UTF-16, and {@code a} one of {@code MESSAGE_*}. */
+    public static final int ERROR_MESSAGE = 9;
     /** SUBSTRING of a negative length. */
     public static final int ERROR_NEGATIVE_SUBSTRING_LENGTH = 32;
     /** The result of the function {@code a}, one of {@code LIMITED_*}, takes {@code c} units, more than its limit {@code b}. */
@@ -186,13 +189,13 @@ public final class NativeExpressions {
     /** The field of a SPLIT_PART is 0; {@code a} is its position. */
     public static final int ERROR_ZERO_FIELD = 36;
     /**
-     * A random array has more than {@code d} elements: its call is at position {@code a}, and its {@code c} lengths,
-     * INTs, are at address {@code b} until the next evaluation.
+     * A random array has more than {@code b} elements: its call is at position {@code a}, and the data its shape, INT
+     * lengths.
      */
     public static final int ERROR_RANDOM_ARRAY_SIZE = 115;
     /** The CHAR {@code a}, at position {@code b}, is no unit of a DATEADD. */
     public static final int ERROR_INVALID_PERIOD = 20;
-    /** The text {@code a}, {@code b}, {@code c} names no time zone; {@code e} is its position. */
+    /** The data, a STRING at the position {@code c}, names no time zone. */
     public static final int ERROR_INVALID_ZONE = 18;
     /** As {@link #ERROR_INVALID_ZONE}, of a text that is no offset from UTC. */
     public static final int ERROR_INVALID_ZONE_OFFSET = 19;
@@ -202,33 +205,27 @@ public final class NativeExpressions {
     public static final int ERROR_NULL_ZONE = 17;
     /** REGEXP_REPLACE at position {@code a} takes the group {@code b}, which its pattern lacks. */
     public static final int ERROR_REGEX_GROUP = 82;
+    /** A pattern names a character, see {@link #nameCharacter}: the data, UTF-16. */
+    public static final int ERROR_REGEX_NAME = 89;
     /** The regular expressions of a batch took more than {@code a} steps. */
     public static final int ERROR_REGEX_STEPS = 83;
     /**
      * A malformed regular expression at position {@code a} of the query, with the error at index {@code b} of the
-     * pattern. Address {@code c} has {@code d} UTF-16 units of the description, and then {@code e} of the pattern.
+     * pattern. The data, UTF-16, is the description, of {@code c} units, and then the pattern.
      */
     public static final int ERROR_REGEX_SYNTAX = 81;
-    /** The REGEXP_REPLACE at position {@code a} failed with a message of {@code c} UTF-16 units at address {@code b}. */
+    /** The REGEXP_REPLACE at position {@code a} failed with the message in the data, UTF-16. */
     public static final int ERROR_REPLACE_FAILED = 85;
     /** The result of a REGEXP_REPLACE is longer than {@code a} UTF-16 units. */
     public static final int ERROR_REPLACE_LENGTH = 84;
+    /**
+     * A function that Java computes failed, and not with an error of its value: Java holds the exception, and the batch
+     * ends before the row.
+     */
+    public static final int ERROR_SERVER = 1;
     public static final int FLAG_NEGATED = 1 << 8;
     /** The flags of a bound expression a program keeps: CONSTANT to RANDOM, the same bits. */
     public static final int FLAG_MASK = 0x1F;
-    /** The operands of a host call: the address of their {@link #OUTPUT_DESC_SIZE outputs}. */
-    public static final int HOST_CALL_ARGS_OFFSET = 16;
-    /** The rows the host computed before one failed; Rust sets it to the count of the rows. */
-    public static final int HOST_CALL_COMPUTED_OFFSET = 32;
-    public static final int HOST_CALL_COUNT_OFFSET = 4;
-    /** The number of the error of the first row the host did not compute. */
-    public static final int HOST_CALL_ERROR_OFFSET = 40;
-    public static final int HOST_CALL_FUNCTION_OFFSET = 0;
-    /** The address of the {@link #COLUMN_DESC_SIZE column} of the results, which the host describes. */
-    public static final int HOST_CALL_RESULTS_OFFSET = 24;
-    /** The rows of the batch the call computes, ascending INTs. */
-    public static final int HOST_CALL_ROWS_OFFSET = 8;
-    public static final int HOST_CALL_SIZE = 48;
     public static final int LAYOUT_ABSENT = 0;
     public static final int LAYOUT_ARRAY = 1;
     public static final int LAYOUT_BINARY = 2;
@@ -247,15 +244,22 @@ public final class NativeExpressions {
     public static final int LIMITED_RPAD_FILL = 5;
     public static final int LIMITED_RPAD_VARCHAR = 6;
     public static final int LIMITED_RPAD_VARCHAR_FILL = 7;
+    /** The exceptions of an {@link #ERROR_MESSAGE}. */
+    public static final int MESSAGE_CAIRO = 0;
+    public static final int MESSAGE_IMPLICIT_CAST = 1;
+    public static final int MESSAGE_NUMERIC = 2;
     /** The length of a NULL value of a slot, see {@link #setBind}. */
     public static final int NULL_LENGTH = -1;
     public static final int OUTPUT_DESC_AUX_OFFSET = 24;
     public static final int OUTPUT_DESC_AUX_SIZE_OFFSET = 32;
     public static final int OUTPUT_DESC_DATA_OFFSET = 8;
     public static final int OUTPUT_DESC_DATA_SIZE_OFFSET = 16;
+    /** The address of the {@link #CELL_ERROR_SIZE records} of the errors of the output's cells, by row. */
+    public static final int OUTPUT_DESC_ERRORS_OFFSET = 48;
+    public static final int OUTPUT_DESC_ERROR_COUNT_OFFSET = 56;
     public static final int OUTPUT_DESC_LAYOUT_OFFSET = 0;
     public static final int OUTPUT_DESC_ROWS_OFFSET = 4;
-    public static final int OUTPUT_DESC_SIZE = 48;
+    public static final int OUTPUT_DESC_SIZE = 64;
     /** The address of the {@link #SYMBOLS_DESC_SIZE dictionary} of a SYMBOL output, 0 for any other. */
     public static final int OUTPUT_DESC_SYMBOLS_OFFSET = 40;
     /** "QXP1", little-endian. */
@@ -273,13 +277,51 @@ public final class NativeExpressions {
     public static final int SYMBOLS_DESC_VALUES_OFFSET = 8;
     public static final int SYMBOLS_DESC_VALUES_SIZE_OFFSET = 16;
     public static final int VALUES_DESC_CAPACITY_OFFSET = 16;
+    /** The address of the {@link #CELL_ERROR_SIZE records} of every output's errors, by root, and within a root by row. */
+    public static final int VALUES_DESC_ERRORS_OFFSET = 24;
+    public static final int VALUES_DESC_ERROR_COUNT_OFFSET = 32;
+    /** The address of the first error that is not that of a value, before whose row the batch ends, or 0. */
+    public static final int VALUES_DESC_FAILURE_OFFSET = 40;
     /** The address of an {@link #OUTPUT_DESC_SIZE output} for each root. */
     public static final int VALUES_DESC_OUTPUTS_OFFSET = 0;
-    public static final int VALUES_DESC_SIZE = 24;
+    public static final int VALUES_DESC_SIZE = 48;
     /** The bytes the outputs take in the values. */
     public static final int VALUES_DESC_WRITTEN_OFFSET = 8;
     /** The message of an {@link #ERROR_NULL_ZONE} of DATEADD; the other is that of TO_TIMEZONE and TO_UTC. */
     public static final int ZONE_IS_NULL = 1;
+    private static final MethodHandle ADD_ERROR = NativeCalls.bind("qdb_expr_add_error", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final MethodHandle CAN_FAIL = NativeCalls.bindGetter("qdb_expr_can_fail", JAVA_LONG);
+    private static final MethodHandle COPY_ERROR = NativeCalls.bind("qdb_expr_copy_error", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle CREATE_ERRORS = NativeCalls.bind("qdb_expr_create_errors", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle CREATE_PROGRAM = NativeCalls.bind("qdb_expr_create_program", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle CREATE_STATE = NativeCalls.bind("qdb_expr_create_state", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle CREATE_VALUES = NativeCalls.bind("qdb_expr_create_values", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle DESTROY_ERRORS = NativeCalls.bind("qdb_expr_destroy_errors", null, JAVA_LONG);
+    private static final MethodHandle DESTROY_PROGRAM = NativeCalls.bind("qdb_expr_destroy_program", null, JAVA_LONG);
+    private static final MethodHandle DESTROY_STATE = NativeCalls.bind("qdb_expr_destroy_state", null, JAVA_LONG);
+    private static final MethodHandle DESTROY_VALUES = NativeCalls.bind("qdb_expr_destroy_values", null, JAVA_LONG);
+    private static final MethodHandle EVALUATE = NativeCalls.bind("qdb_expr_evaluate", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_BYTE, JAVA_LONG);
+    private static final MethodHandle IDLE_STATE_SIZE = NativeCalls.bindGetter("qdb_expr_idle_state_size", JAVA_LONG);
+    private static final MethodHandle LINK_JSON = NativeCalls.bind("qdb_expr_link_json", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle NAME_CHARACTER = NativeCalls.bind("qdb_expr_name_character", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final MethodHandle OPEN = NativeCalls.bind("qdb_expr_open", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RANDOM = NativeCalls.bindGetter("qdb_expr_random", JAVA_LONG);
+    private static final MethodHandle REGISTER_DATE_LOCALE = NativeCalls.bind("qdb_expr_register_date_locale", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle REGISTER_TICK_CALENDARS = NativeCalls.bind("qdb_expr_register_tick_calendars", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle REGISTER_TIME_ZONES = NativeCalls.bind("qdb_expr_register_time_zones", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle RENEW_STATE = NativeCalls.bind("qdb_expr_renew_state", JAVA_LONG, JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle SELECT = NativeCalls.bind("qdb_expr_select", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG);
+    private static final MethodHandle SET_BIND = NativeCalls.bind("qdb_expr_set_bind", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle SET_BIND_LIST = NativeCalls.bind("qdb_expr_set_bind_list", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle SIZE_OF_CELL_ERROR = NativeCalls.bindGetter("qdb_expr_cell_error_size");
+    private static final MethodHandle SIZE_OF_COLUMN_DESC = NativeCalls.bindGetter("qdb_expr_column_desc_size");
+    private static final MethodHandle SIZE_OF_OUTPUT_DESC = NativeCalls.bindGetter("qdb_expr_output_desc_size");
+    private static final MethodHandle SIZE_OF_SYMBOLS_DESC = NativeCalls.bindGetter("qdb_expr_symbols_desc_size");
+    private static final MethodHandle SIZE_OF_VALUES_DESC = NativeCalls.bindGetter("qdb_expr_values_desc_size");
+    private static final MethodHandle TO_TOP = NativeCalls.bind("qdb_expr_to_top", JAVA_LONG, JAVA_LONG);
+    private static final MethodHandle TRUNCATE_ERRORS = NativeCalls.bind("qdb_expr_truncate_errors", JAVA_LONG, JAVA_LONG, JAVA_INT);
+    private static final MethodHandle VALUES = NativeCalls.bindGetter("qdb_expr_values", JAVA_LONG);
+    private static final MethodHandle VARIABLE_BYTES = NativeCalls.bindGetter("qdb_expr_variable_bytes", JAVA_LONG);
 
     private NativeExpressions() {
     }
@@ -290,10 +332,18 @@ public final class NativeExpressions {
     }
 
     /**
-     * The exception of the cell error at {@code address}, other than {@link #ERROR_INPUT}, which rethrows the error the
-     * input column holds for the row. An error that points at a value of the state must be read before the state evaluates
-     * again.
+     * Adds an error of {@code row}, which follows the rows of the others in {@code errors}, and returns the address where
+     * the caller writes its {@code dataSize} bytes of data.
      */
+    public static long addError(long errors, int row, int kind, long argument, int position, int dataSize) {
+        try {
+            return NativeCalls.check((long) ADD_ERROR.invokeExact(errors, row, kind, argument, position, dataSize));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** The exception of the cell error at {@code address}, other than {@link #ERROR_SERVER}, for the reader that raises it. */
     public static RuntimeException cellError(long address) {
         final int kind = Unsafe.getShort(address + CELL_ERROR_KIND_OFFSET) & 0xFFFF;
         final long a = Unsafe.getLong(address + CELL_ERROR_A_OFFSET);
@@ -317,9 +367,8 @@ public final class NativeExpressions {
                     .put(Double.longBitsToDouble(a)).put(']');
             case ERROR_INVALID_GEOHASH_PREFIX ->
                     CairoException.nonCritical().position(c).put("could not process geohash: ").put(GeoHashes.toString0(a, b));
-            case ERROR_INVALID_IPV4 -> ImplicitCastException.instance().put("invalid IPv4 format: ").put(asciiText(a, b, c));
-            case ERROR_INVALID_NETWORK -> CairoException.nonCritical().position((int) Unsafe.getLong(address + CELL_ERROR_D_OFFSET))
-                    .put("invalid argument: ").put(text(a, b, c));
+            case ERROR_INVALID_IPV4 -> ImplicitCastException.instance().put("invalid IPv4 format: ").put(asciiText(address));
+            case ERROR_INVALID_NETWORK -> textError(address, "invalid argument: ");
             case ERROR_NEGATIVE_SUBSTRING_LENGTH -> CairoException.nonCritical().put("negative substring length is not allowed");
             case ERROR_INCONVERTIBLE_TEXT -> inconvertibleText(address);
             case ERROR_TEXT_LIMIT -> textLimit((int) a, b, c);
@@ -331,6 +380,7 @@ public final class NativeExpressions {
                  ERROR_ARRAY_PRICE_COUNT, ERROR_ARRAY_SHAPES_DIFFER, ERROR_ARRAY_SHAPES_INCOMPATIBLE, ERROR_ARRAY_SLICE_BOUND_ZERO,
                  ERROR_ARRAY_SUB_SHAPE, ERROR_ARRAY_TOO_LARGE -> arrayError(kind, address);
             case ERROR_DIVISION_BY_ZERO -> new ArithmeticException("/ by zero");
+            case ERROR_MESSAGE -> message(address);
             case ERROR_NEGATIVE_LIMIT -> LateralLimitFunctionFactory.negativeLimit(a);
             case ERROR_RANDOM_ARRAY_SIZE -> randomArraySize(address);
             case ERROR_NULL_STRIDE -> CairoException.nonCritical().position((int) a).put("`null` is not a valid stride");
@@ -348,12 +398,12 @@ public final class NativeExpressions {
                         : e.put("invalid base64 character [ch=").put((char) a).put(']');
             }
             case ERROR_BASE64_LENGTH -> CairoException.nonCritical()
-                    .put("invalid base64 encoding [string=").putAsPrintable(text(a, b, ColumnType.STRING)).put(']');
+                    .put("invalid base64 encoding [string=").putAsPrintable(data(address)).put(']');
             case ERROR_REGEX_STEPS -> CairoException.nonCritical()
                     .put("regular expression takes too many steps [limit=").put(a).put(']');
             case ERROR_REPLACE_FAILED -> CairoException.nonCritical()
                     .put("regexp_replace failed [position=").put((int) a)
-                    .put(", ex=").put(text(Unsafe.getLong(address + CELL_ERROR_B_OFFSET), c, ColumnType.STRING)).put(']');
+                    .put(", ex=").put(data(address)).put(']');
             case ERROR_REPLACE_LENGTH -> CairoException.nonCritical()
                     .put("breached memory limit set for regexp_replace(SSS) [maxLength=").put(a).put(']');
             default -> CairoException.critical(0).put("unexpected native expression error [kind=").put(kind).put(']');
@@ -361,134 +411,338 @@ public final class NativeExpressions {
     }
 
     /** Whether a row of an expression of {@code program} can fail. */
-    public static native boolean canFail(long program);
+    public static boolean canFail(long program) {
+        try {
+            return NativeCalls.check((long) CAN_FAIL.invokeExact(program)) != 0;
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native long cellErrorSize();
+    public static long cellErrorSize() {
+        try {
+            return NativeCalls.check((long) SIZE_OF_CELL_ERROR.invokeExact());
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native long columnDescSize();
+    public static long columnDescSize() {
+        try {
+            return NativeCalls.check((long) SIZE_OF_COLUMN_DESC.invokeExact());
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native long createProgram(long allocator, long program, int length);
+    public static long createProgram(long allocator, long program, int length) {
+        try {
+            return NativeCalls.check((long) CREATE_PROGRAM.invokeExact(allocator, program, length));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
-     * Makes a state of {@code program}. {@code tracker} is the tracker of {@code allocator}, here and in every call that
-     * allocates: an allocation past its limit asks it to {@link MemoryTracker#reclaim reclaim} memory first.
+     * Makes a state of {@code program}, whose first execution takes its memory from {@code allocator}, see
+     * {@link #renewState}. What the state keeps from one execution to the next lies in the memory of the program.
      */
-    public static native long createState(long program, long allocator, @Nullable MemoryTracker tracker);
+    public static long createState(long program, long allocator) {
+        try {
+            return NativeCalls.check((long) CREATE_STATE.invokeExact(program, allocator));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
-     * Makes memory for the outputs of evaluations, of any program, which is empty until the first.
+     * Makes memory for the outputs of evaluations, of any program, which is empty until the first. A
+     * {@link #VALUES_DESC_SIZE description} of the last evaluation into the values stands at the address it returns.
      */
-    public static native long createValues(long allocator, @Nullable MemoryTracker tracker);
+    public static long createValues(long allocator) {
+        try {
+            return NativeCalls.check((long) CREATE_VALUES.invokeExact(allocator));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    /**
-     * The address of the {@link #VALUES_DESC_SIZE description} of the last evaluation into {@code values}, which stays
-     * the same for as long as they live.
-     */
-    public static native long describeValues(long values);
+    public static void destroyProgram(long program) {
+        try {
+            DESTROY_PROGRAM.invokeExact(program);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native void destroyProgram(long program);
+    public static void destroyState(long state) {
+        try {
+            DESTROY_STATE.invokeExact(state);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native void destroyState(long state);
+    /** Adds a copy of the record at {@code error}, as that of {@code row}, which follows the rows of the others in {@code errors}. */
+    public static void copyError(long errors, int row, long error) {
+        try {
+            NativeCalls.check((long) COPY_ERROR.invokeExact(errors, row, error));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native void destroyValues(long values);
+    /** Creates errors of the cells of one column, whose memory {@code allocator} provides. */
+    public static long createErrors(long allocator) {
+        try {
+            return NativeCalls.check((long) CREATE_ERRORS.invokeExact(allocator));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native int errorCount(long state);
+    public static void destroyErrors(long errors) {
+        try {
+            DESTROY_ERRORS.invokeExact(errors);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native long errors(long state);
+    /** Forgets the errors of the rows from {@code row} on, and keeps the memory. */
+    public static void truncateErrors(long errors, int row) {
+        try {
+            NativeCalls.check((long) TRUNCATE_ERRORS.invokeExact(errors, row));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static void destroyValues(long values) {
+        try {
+            DESTROY_VALUES.invokeExact(values);
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /** The number of the {@link #errors} of the last evaluation into the values of {@code state}, or of {@link #open}. */
+    public static int errorCount(long state) {
+        return (int) Unsafe.getLong(values(state) + VALUES_DESC_ERROR_COUNT_OFFSET);
+    }
+
+    /** The address of the {@link #CELL_ERROR_SIZE records} of those errors, by root, and within a root by row. */
+    public static long errors(long state) {
+        return Unsafe.getLong(values(state) + VALUES_DESC_ERRORS_OFFSET);
+    }
 
     /**
      * Evaluates the program over the {@code rows} rows of the columns that {@code columns} describes, into the
-     * {@link #outputs} of the state, without a memory limit, and returns the number of {@link #errors}.
+     * {@link #values} of the state, without a memory limit, and returns the rows that completed.
      */
     public static int evaluate(long state, long columns, int columnCount, int rows) {
-        return evaluate0(state, 0, columns, columnCount, rows, false, 0, null, null);
+        return evaluate(state, 0, columns, columnCount, rows, false, 0);
     }
 
     /**
-     * Evaluates the program over the {@code rows} rows of the columns that {@code columns} describes, and returns the
-     * number of {@link #errors}.
+     * Evaluates the program over the {@code rows} rows of the columns that {@code columns} describes, and returns the rows
+     * that completed: those before the first that failed other than with an error of a value, see
+     * {@link #VALUES_DESC_FAILURE_OFFSET}.
      *
-     * @param values  receives the outputs, or 0 for the {@link #outputs} of the state
+     * @param values  receives the outputs and their errors, or 0 for the {@link #values} of the state
      * @param isKept  the outputs may last longer than the columns, so they point at none of their memory
      * @param share   the bytes that the values between the columns and the outputs may take: the engine evaluates as
      *                many rows at once as keep within them; 0 without a memory limit
-     * @param host    for a program that calls the host, an object with the method {@code void call(long)}, which
-     *                receives the address of a {@link #HOST_CALL_SIZE host call} and throws nothing
-     * @param tracker the tracker of the allocators of the state and the values, see {@link #createState}
      */
-    public static int evaluate(long state, long values, long columns, int columnCount, int rows, boolean isKept, long share,
-                                @Nullable Object host, @Nullable MemoryTracker tracker) {
-        return evaluate0(state, values, columns, columnCount, rows, isKept, share, host, tracker);
+    public static int evaluate(long state, long values, long columns, int columnCount, int rows, boolean isKept, long share) {
+        try {
+            return (int) NativeCalls.check((long) EVALUATE.invokeExact(state, values, columns, columnCount, rows,
+                    (byte) (isKept ? 1 : 0), share));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
     }
 
-    public static native long hostCallSize();
+    /** About the bytes that a state of {@code program} takes between two executions, see {@link #renewState}. */
+    public static long idleStateSize(long program) {
+        try {
+            return NativeCalls.check((long) IDLE_STATE_SIZE.invokeExact(program));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * Gives the engine the JSON parser, which JSON_EXTRACT needs: a program with the operation follows the call. The
      * parser is the one of {@link SimdJsonParser}, in a library the engine's does not link. Another call changes nothing.
      */
     public static void linkJson() {
-        linkJson0(SimdJsonParser.getNativeApi());
+        final long api = SimdJsonParser.getNativeApi();
+        try {
+            NativeCalls.check((long) LINK_JSON.invokeExact(api));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Tells {@code state} the character that a pattern names, when that is why it failed to {@link #open}: the JVM has
+     * the names. Returns false when the state opened or failed for another reason, and true when it is to open again.
+     */
+    public static boolean nameCharacter(long state) {
+        if (errorCount(state) == 0) {
+            return false;
+        }
+        final long address = errors(state);
+        if ((Unsafe.getShort(address + CELL_ERROR_KIND_OFFSET) & 0xFFFF) != ERROR_REGEX_NAME) {
+            return false;
+        }
+        int character;
+        try {
+            character = Character.codePointOf(data(address).toString());
+        } catch (IllegalArgumentException e) {
+            character = -1;
+        }
+        try {
+            NativeCalls.check((long) NAME_CHARACTER.invokeExact(state, Unsafe.getLong(address + CELL_ERROR_DATA_OFFSET), Unsafe.getInt(address + CELL_ERROR_DATA_SIZE_OFFSET) / Character.BYTES, character));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+        return true;
     }
 
     /**
      * Prepares the kernels that depend on the slots, once an execution has set every slot and before it evaluates. A
      * value no kernel can be prepared from is an error of row 0, see {@link #errors}, which fails the execution with
-     * {@link #cellError}.
+     * {@link #cellError}, unless {@link #nameCharacter} has the state open again.
      */
-    public static native void open(long state, @Nullable MemoryTracker tracker);
+    public static void open(long state) {
+        try {
+            NativeCalls.check((long) OPEN.invokeExact(state));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native long outputDescSize();
+    public static long outputDescSize() {
+        try {
+            return NativeCalls.check((long) SIZE_OF_OUTPUT_DESC.invokeExact());
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * The address of an {@link #OUTPUT_DESC_SIZE output} for each root, of the last evaluation into the values of
      * {@code state}, which the next one writes again.
      */
-    public static native long outputs(long state);
+    public static long outputs(long state) {
+        return Unsafe.getLong(values(state) + VALUES_DESC_OUTPUTS_OFFSET);
+    }
 
     /**
      * Registers the names of a locale, whose {@code size} bytes {@link NativeDateLocales} writes, and returns the number
      * programs name it by.
      */
-    static native int registerDateLocale(long address, long size);
+    static int registerDateLocale(long address, long size) {
+        try {
+            return (int) NativeCalls.check((long) REGISTER_DATE_LOCALE.invokeExact(address, size));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * Registers the sessions of the exchanges a server knows, whose {@code size} bytes {@link NativeTickCalendars}
      * writes, and returns the number programs name them by, the same one for the same bytes.
      */
-    static native int registerTickCalendars(long address, long size);
+    static int registerTickCalendars(long address, long size) {
+        try {
+            return (int) NativeCalls.check((long) REGISTER_TICK_CALENDARS.invokeExact(address, size));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /** Registers the rules of every time zone, before any locale: {@code size} bytes {@link NativeDateLocales} writes. */
-    static native void registerTimeZones(long address, long size);
+    static void registerTimeZones(long address, long size) {
+        try {
+            NativeCalls.check((long) REGISTER_TIME_ZONES.invokeExact(address, size));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * The address of the two longs of the random sequence, those of an {@code Rnd}: the caller writes them before
      * {@link #open} and each evaluation of a program that draws random values, and reads them after it, so that the
      * sequence goes on in the {@code Rnd} of the execution.
      */
-    public static native long random(long state);
+    public static long random(long state) {
+        try {
+            return NativeCalls.check((long) RANDOM.invokeExact(state));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * Copies the value of {@code slot}: the little-endian bytes of a fixed-width value, the UTF-8 bytes of a VARCHAR
      * or the UTF-16 bytes of a STRING. A length of {@link #NULL_LENGTH} sets NULL.
      */
-    public static native void setBind(long state, int slot, long value, int length, @Nullable MemoryTracker tracker);
+    public static void setBind(long state, int slot, long value, int length) {
+        try {
+            NativeCalls.check((long) SET_BIND.invokeExact(state, slot, value, length));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /** Copies the list of {@code slot}: the first {@code count} rows of the column descriptor at {@code values}. */
-    public static native void setBindList(long state, int slot, long values, int count, @Nullable MemoryTracker tracker);
+    public static void setBindList(long state, int slot, long values, int count) {
+        try {
+            NativeCalls.check((long) SET_BIND_LIST.invokeExact(state, slot, values, count));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * The bytes that the values of varying sizes of the last evaluation into the values of {@code state} take, but for
      * those that point into its input, and the memory of those between the columns and the outputs, which the state keeps.
      */
-    public static native long variableBytes(long state);
+    public static long variableBytes(long state) {
+        try {
+            return NativeCalls.check((long) VARIABLE_BYTES.invokeExact(state));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    /**
+     * Ends the execution of {@code state}: frees every value it holds, those of its slots among them, and has the next
+     * execution take its memory from {@code allocator}.
+     */
+    public static void renewState(long state, long allocator) {
+        try {
+            NativeCalls.check((long) RENEW_STATE.invokeExact(state, allocator));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * Writes the rows of the last evaluation of {@code state}, one of {@code rows} rows, where its BOOLEAN root
      * {@code root} is true to {@code target}, an array of an INT for each of the rows, in ascending order, and returns
      * how many there are.
      */
-    public static native int select(long state, int root, int rows, long target);
+    public static int select(long state, int root, int rows, long target) {
+        try {
+            return (int) NativeCalls.check((long) SELECT.invokeExact(state, root, rows, target));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /**
      * The error of the query at {@code address} that a state recorded as it opened, such as a malformed pattern, or null
@@ -501,33 +755,64 @@ public final class NativeExpressions {
         final long c = Unsafe.getLong(address + CELL_ERROR_C_OFFSET);
         return switch (kind) {
             case ERROR_BASE64_LIMIT -> SqlException.$(position, "maxLength has to be greater than 0");
-            case ERROR_LIKE_ESCAPE -> SqlException.parserErr(position, text(b, (int) c, ColumnType.STRING), "LIKE pattern must not end with escape character");
+            case ERROR_LIKE_ESCAPE -> SqlException.parserErr(position, data(address), "LIKE pattern must not end with escape character");
             case ERROR_REGEX_GROUP -> SqlException.$(position, "no group ").put(b);
             case ERROR_REGEX_SYNTAX -> {
-                final int length = (int) Unsafe.getLong(address + CELL_ERROR_D_OFFSET);
-                final CharSequence pattern = text(c + 2L * length, (int) Unsafe.getLong(address + CELL_ERROR_E_OFFSET), ColumnType.STRING);
-                final String description = text(c, length, ColumnType.STRING).toString();
-                yield SqlException.$(position + (int) b + 1, new PatternSyntaxException(description, pattern.toString(), (int) b).getMessage());
+                final String text = data(address).toString();
+                final String description = text.substring(0, (int) c);
+                final String pattern = text.substring((int) c);
+                yield SqlException.$(position + (int) b + 1, new PatternSyntaxException(description, pattern, (int) b).getMessage());
             }
             default -> null;
         };
     }
 
-    public static native long symbolsDescSize();
+    public static long symbolsDescSize() {
+        try {
+            return NativeCalls.check((long) SIZE_OF_SYMBOLS_DESC.invokeExact());
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /** Rewinds what the kernels keep from row to row, such as the next value of a sequence, for another pass. */
-    public static native void toTop(long state);
+    public static void toTop(long state) {
+        try {
+            NativeCalls.check((long) TO_TOP.invokeExact(state));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
-    public static native long valuesDescSize();
+    /**
+     * The address of the {@link #VALUES_DESC_SIZE values} that {@code state} holds, which an evaluation without others
+     * writes: the state keeps them in one place.
+     */
+    public static long values(long state) {
+        try {
+            return NativeCalls.check((long) VALUES.invokeExact(state));
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
+
+    public static long valuesDescSize() {
+        try {
+            return NativeCalls.check((long) SIZE_OF_VALUES_DESC.invokeExact());
+        } catch (Throwable th) {
+            throw NativeCalls.rethrow(th);
+        }
+    }
 
     /** {@link #text}, but each byte of a VARCHAR as {@link Utf8Sequence#asAsciiCharSequence} reads it. */
-    private static CharSequence asciiText(long address, int length, int type) {
-        if (type != ColumnType.VARCHAR) {
-            return text(address, length, type);
+    private static CharSequence asciiText(long address) {
+        if (Unsafe.getLong(address + CELL_ERROR_A_OFFSET) != ColumnType.VARCHAR) {
+            return data(address);
         }
+        final long data = Unsafe.getLong(address + CELL_ERROR_DATA_OFFSET);
         final StringSink sink = new StringSink();
-        for (int i = 0; i < length; i++) {
-            sink.put((char) Unsafe.getByte(address + i));
+        for (int i = 0, n = Unsafe.getInt(address + CELL_ERROR_DATA_SIZE_OFFSET); i < n; i++) {
+            sink.put((char) Unsafe.getByte(data + i));
         }
         return sink;
     }
@@ -536,8 +821,9 @@ public final class NativeExpressions {
     private static CairoException arrayError(int kind, long address) {
         final long b = Unsafe.getLong(address + CELL_ERROR_B_OFFSET);
         final long c = Unsafe.getLong(address + CELL_ERROR_C_OFFSET);
-        final long d = Unsafe.getLong(address + CELL_ERROR_D_OFFSET);
-        final long e = Unsafe.getLong(address + CELL_ERROR_E_OFFSET);
+        final long data = Unsafe.getLong(address + CELL_ERROR_DATA_OFFSET);
+        // the dimensions of the shape in the data, or of two, of which the left one has b
+        final long dims = Unsafe.getInt(address + CELL_ERROR_DATA_SIZE_OFFSET) / Integer.BYTES;
         final CairoException error = CairoException.nonCritical().position((int) Unsafe.getLong(address + CELL_ERROR_A_OFFSET));
         switch (kind) {
             case ERROR_ARRAY_BUILD_SIZE -> {
@@ -561,26 +847,26 @@ public final class NativeExpressions {
             case ERROR_ARRAY_NOT_ONE_DIMENSIONAL -> error.put(b == 0 ? "array is not one-dimensional" : "not a one-dimensional array");
             case ERROR_ARRAY_PRICE_COUNT -> error.put("prices array length doesn't match sizes array length");
             case ERROR_ARRAY_SHAPES_DIFFER -> {
-                if (c != e) {
+                if (dims != 2 * b) {
                     // the arrays of a bind variable, whose type does not tell the dimensions
-                    error.put("arrays have different number of dimensions [dimsLeft=").put(c).put(", dimsRight=").put(e).put(']');
+                    error.put("arrays have different number of dimensions [dimsLeft=").put(b).put(", dimsRight=").put(dims - b).put(']');
                 } else {
                     error.put("arrays have different shapes [leftShape=");
-                    putShape(error, b, c).put(", rightShape=");
-                    putShape(error, d, e).put(']');
+                    putShape(error, data, b).put(", rightShape=");
+                    putShape(error, data + b * Integer.BYTES, dims - b).put(']');
                 }
             }
             case ERROR_ARRAY_SHAPES_INCOMPATIBLE -> {
                 error.put("arrays have incompatible shapes [leftShape=");
-                putShape(error, b, c).put(", rightShape=");
-                putShape(error, d, e).put(']');
+                putShape(error, data, b).put(", rightShape=");
+                putShape(error, data + b * Integer.BYTES, dims - b).put(']');
             }
             case ERROR_ARRAY_SLICE_BOUND_ZERO -> error.put("array slice bounds must be non-zero [dim=").put(b)
                     .put(c == 0 ? ", lowerBound=0]" : ", upperBound=0]");
             case ERROR_ARRAY_SUB_SHAPE -> error.put("array shapes don't match");
             case ERROR_ARRAY_TOO_LARGE -> {
-                error.put("array element count exceeds max [max=").put(d).put(", shape=");
-                putShape(error, b, c).put(']');
+                error.put("array element count exceeds max [max=").put(b).put(", shape=");
+                putShape(error, data, dims).put(']');
             }
             default -> throw new AssertionError(kind);
         }
@@ -624,14 +910,14 @@ public final class NativeExpressions {
     }
 
     private static RuntimeException inconvertibleText(long address) {
-        final long types = Unsafe.getLong(address + CELL_ERROR_D_OFFSET);
+        final long types = Unsafe.getLong(address + CELL_ERROR_B_OFFSET);
         final int to = (int) (types >>> 32);
         final int position = ColumnType.isDecimal(to) ? position(address) : errorPosition(address);
         return ImplicitCastException.inconvertibleValue(errorText(address), (int) types, to).position(position);
     }
 
     private static int position(long address) {
-        return (int) Unsafe.getLong(address + CELL_ERROR_POSITION_OFFSET);
+        return Unsafe.getInt(address + CELL_ERROR_POSITION_OFFSET);
     }
 
     private static RuntimeException textLimit(int function, int limit, int required) {
@@ -654,17 +940,36 @@ public final class NativeExpressions {
                 .put(isSize ? ", requiredSize=" : ", requiredLength=").put(required).put(']');
     }
 
-    /** The text of an error: {@code length} UTF-8 bytes of a VARCHAR, or UTF-16 units of a STRING. */
-    private static CharSequence text(long address, int length, int type) {
-        final StringSink sink = new StringSink();
-        if (type == ColumnType.VARCHAR) {
-            Utf8s.utf8ToUtf16(address, address + length, sink);
-            return sink;
+    /** The text of the error at {@code address}, UTF-8 or UTF-16 as its {@code a} tells, see {@link #ERROR_INCONVERTIBLE_TEXT}. */
+    private static CharSequence errorText(long address) {
+        if (Unsafe.getLong(address + CELL_ERROR_A_OFFSET) != ColumnType.VARCHAR) {
+            return data(address);
         }
-        for (int i = 0; i < length; i++) {
-            sink.put(Unsafe.getChar(address + (long) i * Character.BYTES));
+        final long data = Unsafe.getLong(address + CELL_ERROR_DATA_OFFSET);
+        final StringSink sink = new StringSink();
+        Utf8s.utf8ToUtf16(data, data + Unsafe.getInt(address + CELL_ERROR_DATA_SIZE_OFFSET), sink);
+        return sink;
+    }
+
+    /** The data of the error at {@code address}, which is UTF-16. */
+    private static StringSink data(long address) {
+        final long data = Unsafe.getLong(address + CELL_ERROR_DATA_OFFSET);
+        final StringSink sink = new StringSink();
+        for (int i = 0, n = Unsafe.getInt(address + CELL_ERROR_DATA_SIZE_OFFSET); i < n; i += Character.BYTES) {
+            sink.put(Unsafe.getChar(data + i));
         }
         return sink;
+    }
+
+    /** The error of a value that Java computed, see {@link #ERROR_MESSAGE}. */
+    private static RuntimeException message(long address) {
+        final CharSequence message = data(address);
+        final int position = position(address);
+        return switch ((int) Unsafe.getLong(address + CELL_ERROR_A_OFFSET)) {
+            case MESSAGE_IMPLICIT_CAST -> ImplicitCastException.instance().position(position).put(message);
+            case MESSAGE_NUMERIC -> NumericException.instance().position(position).put(message);
+            default -> CairoException.nonCritical().position(position).put(message);
+        };
     }
 
     /** Appends the shape of {@code dims} INT lengths at {@code address}. */
@@ -681,38 +986,23 @@ public final class NativeExpressions {
 
     /** The exception {@code MutableArray} throws for a shape of too many elements. */
     private static RuntimeException randomArraySize(long address) {
-        final long lengths = Unsafe.getLong(address + CELL_ERROR_B_OFFSET);
+        final long lengths = Unsafe.getLong(address + CELL_ERROR_DATA_OFFSET);
         final IntList shape = new IntList();
-        for (long i = 0, n = Unsafe.getLong(address + CELL_ERROR_C_OFFSET); i < n; i++) {
-            shape.add(Unsafe.getInt(lengths + i * Integer.BYTES));
+        for (int i = 0, n = Unsafe.getInt(address + CELL_ERROR_DATA_SIZE_OFFSET); i < n; i += Integer.BYTES) {
+            shape.add(Unsafe.getInt(lengths + i));
         }
         return CairoException.nonCritical().position((int) Unsafe.getLong(address + CELL_ERROR_A_OFFSET))
-                .put("array element count exceeds max [max=").put(Unsafe.getLong(address + CELL_ERROR_D_OFFSET))
+                .put("array element count exceeds max [max=").put(Unsafe.getLong(address + CELL_ERROR_B_OFFSET))
                 .put(", shape=").put(shape)
                 .put(']');
     }
 
     /** The position a cell error with a text tells. */
     private static int errorPosition(long address) {
-        return (int) Unsafe.getLong(address + CELL_ERROR_E_OFFSET);
-    }
-
-    /** The text {@code a}, {@code b}, {@code c} of a cell error. */
-    private static CharSequence errorText(long address) {
-        return text(Unsafe.getLong(address + CELL_ERROR_A_OFFSET), (int) Unsafe.getLong(address + CELL_ERROR_B_OFFSET),
-                (int) Unsafe.getLong(address + CELL_ERROR_C_OFFSET));
+        return (int) Unsafe.getLong(address + CELL_ERROR_C_OFFSET);
     }
 
     private static CairoException textError(long address, String message) {
         return CairoException.nonCritical().position(errorPosition(address)).put(message).put(errorText(address));
-    }
-
-    private static native int evaluate0(long state, long values, long columns, int columnCount, int rows, boolean isKept,
-                                         long share, Object host, Object tracker);
-
-    private static native void linkJson0(long api);
-
-    static {
-        Os.init();
     }
 }

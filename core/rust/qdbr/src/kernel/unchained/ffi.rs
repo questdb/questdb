@@ -22,11 +22,11 @@
  *
  ******************************************************************************/
 
-//! JNI entry points of the kernels.
+//! The entry points of the SEMI/ANTI join key set, which
+//! `io.questdb.griffin.batch.kernel.NativeKeySet` binds through
+//! `java.lang.foreign` (see [`crate::kernel::boundary`]).
 //!
-//! # `io.questdb.griffin.batch.kernel.NativeKeySet`
-//!
-//! The SEMI/ANTI join key set ([`KeySet`]) in its three contents: KEYSET
+//! The set ([`KeySet`]) has three contents: KEYSET
 //! (the distinct keys, for a join without residual), KEYROWS (every build
 //! row's key and an opaque 8-byte row reference, for a general residual
 //! that Java evaluates) and SUMMARY (per distinct key, a summary of one
@@ -44,9 +44,7 @@
 //! NULL keys (the type's smallest value) are ordinary keys in every
 //! content: a NULL probe key matches NULL build keys.
 //!
-//! A failed call throws `CairoException` (out-of-memory flagged when the
-//! allocator refused) and returns 0. `create` fails on an unknown key kind
-//! or an integer kind of another width than 1, 2, 4 or 8, and
+//! `create` fails on an unknown key kind or an integer kind of another width than 1, 2, 4 or 8, and
 //! `createSummary` also on an unknown operator or value width. A call meant
 //! for another content (`collect` on a KEYROWS lane, `probe` on a SUMMARY
 //! set, ...) fails. `finalizePartition`
@@ -66,16 +64,14 @@
 //!    once, each probe with its own cursor, done bitmap and outputs.
 //! 6. `destroy` after the last probe returned.
 //!
-//! Java passes every argument by value or by native address, but for the
-//! `MemoryTracker` of the allocator, see [`with_tracker`]; Rust keeps no
-//! reference to a key batch or output buffer past the call.
+//! Rust keeps no reference to a key batch or output buffer past the call.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::allocator::QdbAllocator;
 use crate::kernel::boundary::{
-    check_aligned, free_handle, into_handle, live, live_mut, non_negative, or_throw, slice_at,
-    slice_at_mut, with_tracker, Calls, Handle,
+    check_aligned, free_handle, into_handle, live, live_mut, non_negative, returned, slice_at,
+    slice_at_mut, Handle,
 };
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::keys::{KeyBatch, Keys};
@@ -83,9 +79,6 @@ use crate::kernel::simd::Isa;
 use crate::kernel::unchained::{
     self, CompareOp, Content, KeyKind, KeySet, KeyShape, Lane, ProbeMode, RowCursor, SummarySpec,
 };
-use jni::objects::{JClass, JObject};
-use jni::sys::{jboolean, jint, jlong};
-use jni::JNIEnv;
 use std::mem::size_of;
 use std::slice;
 
@@ -104,7 +97,7 @@ impl Handle for Lane {
 }
 
 /// What a SUMMARY set keeps: see [`SummarySpec::new`].
-fn summary_content(op: jint, value_width: jint, value_has_null: jboolean) -> KernelResult<Content> {
+fn summary_content(op: i32, value_width: i32, value_has_null: i8) -> KernelResult<Content> {
     let op = CompareOp::from_i32(op)?;
     let value_width = non_negative(value_width as i64, "value width")? as u32;
     SummarySpec::new(op, value_width, value_has_null != 0).map(Content::Summary)
@@ -115,10 +108,10 @@ fn summary_content(op: jint, value_width: jint, value_has_null: jboolean) -> Ker
 unsafe fn create(
     allocator: *const QdbAllocator,
     content: Content,
-    key_width: jint,
-    key_kind: jint,
-    estimated_rows: jlong,
-    lane_count: jint,
+    key_width: i32,
+    key_kind: i32,
+    estimated_rows: i64,
+    lane_count: i32,
 ) -> KernelResult<*mut KeySet> {
     // SAFETY: forwarded to the caller.
     let allocator = unsafe { live(allocator, "allocator") }?.clone();
@@ -174,9 +167,9 @@ unsafe fn collect_payload(
 /// `create_lane` that nothing mutates during the call.
 unsafe fn finalize_partition(
     set: *const KeySet,
-    partition: jint,
+    partition: i32,
     lanes: *const *const Lane,
-    lane_count: jint,
+    lane_count: i32,
 ) -> KernelResult<()> {
     // SAFETY: forwarded to the caller.
     let set = unsafe { live(set, "key set") }?;
@@ -201,9 +194,9 @@ unsafe fn finalize_partition(
 unsafe fn probe(
     set: *const KeySet,
     batch: *const KeyBatch,
-    mode: jint,
+    mode: i32,
     out: *mut i32,
-) -> KernelResult<jint> {
+) -> KernelResult<i32> {
     // SAFETY: forwarded to the caller.
     let set = unsafe { live(set, "key set") }?;
     let mode = ProbeMode::from_i32(mode)?;
@@ -212,7 +205,7 @@ unsafe fn probe(
     // SAFETY: forwarded to the caller.
     let out = unsafe { slice_at_mut(out, keys.count(), "probe output") }?;
     // At most `count` <= i32::MAX rows, so the cast is exact.
-    set.probe(&keys, mode, out).map(|rows| rows as jint)
+    set.probe(&keys, mode, out).map(|rows| rows as i32)
 }
 
 /// # Safety
@@ -222,9 +215,9 @@ unsafe fn probe_summary(
     set: *const KeySet,
     batch: *const KeyBatch,
     values: *const KeyBatch,
-    mode: jint,
+    mode: i32,
     out: *mut i32,
-) -> KernelResult<jint> {
+) -> KernelResult<i32> {
     // SAFETY: forwarded to the caller.
     let set = unsafe { live(set, "key set") }?;
     let mode = ProbeMode::from_i32(mode)?;
@@ -236,7 +229,7 @@ unsafe fn probe_summary(
     let out = unsafe { slice_at_mut(out, keys.count(), "probe output") }?;
     // At most `count` <= i32::MAX rows, so the cast is exact.
     set.probe_summary(&keys, &values, mode, out)
-        .map(|rows| rows as jint)
+        .map(|rows| rows as i32)
 }
 
 /// # Safety
@@ -255,8 +248,8 @@ unsafe fn probe_rows(
     done: *const u64,
     out_rows: *mut i32,
     out_refs: *mut u64,
-    capacity: jint,
-) -> KernelResult<jint> {
+    capacity: i32,
+) -> KernelResult<i32> {
     // SAFETY: forwarded to the caller.
     let set = unsafe { live(set, "key set") }?;
     // SAFETY: forwarded to the caller.
@@ -278,16 +271,11 @@ unsafe fn probe_rows(
     let out_refs = unsafe { slice_at_mut(out_refs, capacity, "probe references") }?;
     // At most `capacity` <= i32::MAX pairs, so the cast is exact.
     set.probe_rows(&keys, cursor, done, out_rows, out_refs)
-        .map(|pairs| pairs as jint)
+        .map(|pairs| pairs as i32)
 }
 
 /// See [`unchained::max_build_bytes`].
-fn max_build_bytes(
-    content: jint,
-    key_width: jint,
-    rows: jlong,
-    lane_count: jint,
-) -> KernelResult<jlong> {
+fn max_build_bytes(content: i32, key_width: i32, rows: i64, lane_count: i32) -> KernelResult<i64> {
     let content = match content {
         0 => Content::Keys,
         1 => Content::Rows,
@@ -308,22 +296,19 @@ fn max_build_bytes(
     };
     let rows = non_negative(rows, "row count")?;
     let lanes = non_negative(lane_count as i64, "lane count")? as u32;
-    Ok(unchained::max_build_bytes(content, width, rows, lanes).min(i64::MAX as u64) as jlong)
+    Ok(unchained::max_build_bytes(content, width, rows, lanes).min(i64::MAX as u64) as i64)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_create<'o>(
-    mut env: JNIEnv<'o>,
-    _class: JClass<'o>,
+pub extern "C" fn qdb_key_set_create(
     allocator: *const QdbAllocator,
-    key_width: jint,
-    key_kind: jint,
-    estimated_keys: jlong,
-    lane_count: jint,
-    tracker: JObject<'o>,
-) -> *mut KeySet {
+    key_width: i32,
+    key_kind: i32,
+    estimated_keys: i64,
+    lane_count: i32,
+) -> i64 {
     // SAFETY: Java passes the address of a QdbAllocator that outlives the set.
-    let result = with_tracker(&Calls::new(&mut env), tracker, || unsafe {
+    let result = unsafe {
         create(
             allocator,
             Content::Keys,
@@ -332,23 +317,20 @@ pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_create<
             estimated_keys,
             lane_count,
         )
-    });
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    };
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_createRows<'o>(
-    mut env: JNIEnv<'o>,
-    _class: JClass<'o>,
+pub extern "C" fn qdb_key_set_create_rows(
     allocator: *const QdbAllocator,
-    key_width: jint,
-    key_kind: jint,
-    estimated_rows: jlong,
-    lane_count: jint,
-    tracker: JObject<'o>,
-) -> *mut KeySet {
+    key_width: i32,
+    key_kind: i32,
+    estimated_rows: i64,
+    lane_count: i32,
+) -> i64 {
     // SAFETY: Java passes the address of a QdbAllocator that outlives the set.
-    let result = with_tracker(&Calls::new(&mut env), tracker, || unsafe {
+    let result = unsafe {
         create(
             allocator,
             Content::Rows,
@@ -357,254 +339,186 @@ pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_createR
             estimated_rows,
             lane_count,
         )
-    });
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    };
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_createSummary<'o>(
-    mut env: JNIEnv<'o>,
-    _class: JClass<'o>,
+pub extern "C" fn qdb_key_set_create_summary(
     allocator: *const QdbAllocator,
-    key_width: jint,
-    key_kind: jint,
-    estimated_keys: jlong,
-    lane_count: jint,
-    op: jint,
-    value_width: jint,
-    value_has_null: jboolean,
-    tracker: JObject<'o>,
-) -> *mut KeySet {
+    key_width: i32,
+    key_kind: i32,
+    estimated_keys: i64,
+    lane_count: i32,
+    op: i32,
+    value_width: i32,
+    value_has_null: i8,
+) -> i64 {
     // SAFETY: Java passes the address of a QdbAllocator that outlives the set.
-    let result = summary_content(op, value_width, value_has_null).and_then(|content| {
-        with_tracker(&Calls::new(&mut env), tracker, || unsafe {
-            create(
-                allocator,
-                content,
-                key_width,
-                key_kind,
-                estimated_keys,
-                lane_count,
-            )
-        })
+    let result = summary_content(op, value_width, value_has_null).and_then(|content| unsafe {
+        create(
+            allocator,
+            content,
+            key_width,
+            key_kind,
+            estimated_keys,
+            lane_count,
+        )
     });
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_destroy(
-    _env: JNIEnv,
-    _class: JClass,
-    set: *mut KeySet,
-) {
+pub extern "C" fn qdb_key_set_destroy(set: *mut KeySet) {
     // SAFETY: Java destroys a set once, after every other call on it returned.
     unsafe { free_handle(set) }
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_createLane<'o>(
-    mut env: JNIEnv<'o>,
-    _class: JClass<'o>,
-    set: *const KeySet,
-    tracker: JObject<'o>,
-) -> *mut Lane {
+pub extern "C" fn qdb_key_set_create_lane(set: *const KeySet) -> i64 {
     // SAFETY: Java passes a live set.
-    let result = with_tracker(&Calls::new(&mut env), tracker, || unsafe {
-        create_lane(set)
-    });
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    let result = unsafe { create_lane(set) };
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_destroyLane(
-    _env: JNIEnv,
-    _class: JClass,
-    lane: *mut Lane,
-) {
+pub extern "C" fn qdb_key_set_destroy_lane(lane: *mut Lane) {
     // SAFETY: Java destroys a lane once, after every collect and finalize
     // that used it returned.
     unsafe { free_handle(lane) }
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_collect<'o>(
-    mut env: JNIEnv<'o>,
-    _class: JClass<'o>,
-    lane: *mut Lane,
-    batch: *const KeyBatch,
-    tracker: JObject<'o>,
-) {
+pub extern "C" fn qdb_key_set_collect(lane: *mut Lane, batch: *const KeyBatch) -> i64 {
     // SAFETY: one Java thread at a time uses a lane, and Java leaves the
     // batch and its buffers alone until the call returns.
-    let result = with_tracker(&Calls::new(&mut env), tracker, || unsafe {
-        collect(lane, batch)
-    });
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    let result = unsafe { collect(lane, batch) };
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_collectPayload<'o>(
-    mut env: JNIEnv<'o>,
-    _class: JClass<'o>,
+pub extern "C" fn qdb_key_set_collect_payload(
     lane: *mut Lane,
     batch: *const KeyBatch,
     payload: *const KeyBatch,
-    tracker: JObject<'o>,
-) {
+) -> i64 {
     // SAFETY: one Java thread at a time uses a lane, and Java leaves the
     // batches and their buffers alone until the call returns.
-    let result = with_tracker(&Calls::new(&mut env), tracker, || unsafe {
-        collect_payload(lane, batch, payload)
-    });
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    let result = unsafe { collect_payload(lane, batch, payload) };
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_finalizePartition<'o>(
-    mut env: JNIEnv<'o>,
-    _class: JClass<'o>,
+pub extern "C" fn qdb_key_set_finalize_partition(
     set: *const KeySet,
-    partition: jint,
+    partition: i32,
     lanes: *const *const Lane,
-    lane_count: jint,
-    tracker: JObject<'o>,
-) {
+    lane_count: i32,
+) -> i64 {
     // SAFETY: Java passes a live set and the addresses of its live lanes,
     // which no thread collects into while finalize runs.
-    let result = with_tracker(&Calls::new(&mut env), tracker, || unsafe {
-        finalize_partition(set, partition, lanes, lane_count)
-    });
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    let result = unsafe { finalize_partition(set, partition, lanes, lane_count) };
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_maxBuildBytes(
-    mut env: JNIEnv,
-    _class: JClass,
-    content: jint,
-    key_width: jint,
-    rows: jlong,
-    lane_count: jint,
-) -> jlong {
+pub extern "C" fn qdb_key_set_max_build_bytes(
+    content: i32,
+    key_width: i32,
+    rows: i64,
+    lane_count: i32,
+) -> i64 {
     let result = max_build_bytes(content, key_width, rows, lane_count);
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_partitionCount(
-    mut env: JNIEnv,
-    _class: JClass,
-    set: *const KeySet,
-) -> jint {
+pub extern "C" fn qdb_key_set_partition_count(set: *const KeySet) -> i64 {
     // SAFETY: Java passes a live set.
-    let result = unsafe { live(set, "key set") }.map(|set| set.partition_count() as jint);
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    let result = unsafe { live(set, "key set") }.map(|set| set.partition_count() as i32);
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_probe(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "C" fn qdb_key_set_probe(
     set: *const KeySet,
     batch: *const KeyBatch,
-    mode: jint,
+    mode: i32,
     out: *mut i32,
-) -> jint {
+) -> i64 {
     // SAFETY: Java passes a live set, a filled batch and an output buffer of
     // `count` ints that only this call uses.
     let result = unsafe { probe(set, batch, mode, out) };
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_probeRows(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "C" fn qdb_key_set_probe_rows(
     set: *const KeySet,
     batch: *const KeyBatch,
     cursor: *mut RowCursor,
     done: *const u64,
     out_rows: *mut i32,
     out_refs: *mut u64,
-    capacity: jint,
-) -> jint {
+    capacity: i32,
+) -> i64 {
     // SAFETY: Java passes a live set, a filled batch, and a cursor, done
     // bitmap and outputs that only this call uses.
     let result = unsafe { probe_rows(set, batch, cursor, done, out_rows, out_refs, capacity) };
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_probeSummary(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "C" fn qdb_key_set_probe_summary(
     set: *const KeySet,
     batch: *const KeyBatch,
     values: *const KeyBatch,
-    mode: jint,
+    mode: i32,
     out: *mut i32,
-) -> jint {
+) -> i64 {
     // SAFETY: Java passes a live set, a filled batch and the batch of its
     // values, and an output buffer of `count` ints that only this call uses.
     let result = unsafe { probe_summary(set, batch, values, mode, out) };
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_distinctCount(
-    mut env: JNIEnv,
-    _class: JClass,
-    set: *const KeySet,
-) -> jlong {
+pub extern "C" fn qdb_key_set_distinct_count(set: *const KeySet) -> i64 {
     // SAFETY: Java passes a live set.
-    let result = unsafe { live(set, "key set") }.map(|set| set.distinct_count() as jlong);
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    let result = unsafe { live(set, "key set") }.map(|set| set.distinct_count() as i64);
+    returned(KEY_SET_CONTEXT, result)
 }
 
 /// The set's representation as Java's `REPRESENTATION_*` constant.
-fn representation_code(set: &KeySet) -> jint {
+fn representation_code(set: &KeySet) -> i32 {
     set.representation()
-        .map_or(-1, |representation| representation as jint)
+        .map_or(-1, |representation| representation as i32)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_representation(
-    mut env: JNIEnv,
-    _class: JClass,
-    set: *const KeySet,
-) -> jint {
+pub extern "C" fn qdb_key_set_representation(set: *const KeySet) -> i64 {
     // SAFETY: Java passes a live set.
     let result = unsafe { live(set, "key set") }.map(representation_code);
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_memoryUsed(
-    mut env: JNIEnv,
-    _class: JClass,
-    set: *const KeySet,
-) -> jlong {
+pub extern "C" fn qdb_key_set_memory_used(set: *const KeySet) -> i64 {
     // SAFETY: Java passes a live set.
-    let result = unsafe { live(set, "key set") }.map(|set| set.memory_used() as jlong);
-    or_throw(&mut env, KEY_SET_CONTEXT, result)
+    let result = unsafe { live(set, "key set") }.map(|set| set.memory_used() as i64);
+    returned(KEY_SET_CONTEXT, result)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_keyBatchSize(
-    _env: JNIEnv,
-    _class: JClass,
-) -> jlong {
-    size_of::<KeyBatch>() as jlong
+pub extern "C" fn qdb_key_set_key_batch_size() -> i64 {
+    size_of::<KeyBatch>() as i64
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_questdb_griffin_batch_kernel_NativeKeySet_rowCursorSize(
-    _env: JNIEnv,
-    _class: JClass,
-) -> jlong {
-    size_of::<RowCursor>() as jlong
+pub extern "C" fn qdb_key_set_row_cursor_size() -> i64 {
+    size_of::<RowCursor>() as i64
 }
 
 #[cfg(test)]
@@ -620,13 +534,13 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     unsafe fn create_summary(
         allocator: *const QdbAllocator,
-        key_width: jint,
-        key_kind: jint,
-        estimated_keys: jlong,
-        lane_count: jint,
-        op: jint,
-        value_width: jint,
-        value_has_null: jboolean,
+        key_width: i32,
+        key_kind: i32,
+        estimated_keys: i64,
+        lane_count: i32,
+        op: i32,
+        value_width: i32,
+        value_has_null: i8,
     ) -> KernelResult<*mut KeySet> {
         let content = summary_content(op, value_width, value_has_null)?;
         // SAFETY: forwarded to the caller.
@@ -668,7 +582,7 @@ mod tests {
         }
     }
 
-    fn lifecycle(kind: jint, expected_representation: jint) {
+    fn lifecycle(kind: i32, expected_representation: i32) {
         let tas = TestAllocatorState::new().with_memory_tracker();
         let allocator = tas.allocator();
         // SAFETY: every pointer below comes from the calls under test or
@@ -686,7 +600,7 @@ mod tests {
             collect(lanes[0], &fixed_batch(&first, 8)).unwrap();
             collect(lanes[1], &fixed_batch(&second, 8)).unwrap();
             let addresses = [lanes[0] as *const Lane, lanes[1] as *const Lane];
-            for partition in 0..partitions as jint {
+            for partition in 0..partitions as i32 {
                 finalize_partition(set, partition, addresses.as_ptr(), 2).unwrap();
             }
             free_handle(lanes[0]);
@@ -840,7 +754,7 @@ mod tests {
 
             let mut out = [0i32; 3];
             let probe_message =
-                |result: KernelResult<jint>| result.unwrap_err().message().to_string();
+                |result: KernelResult<i32>| result.unwrap_err().message().to_string();
             assert_eq!(
                 probe_message(probe(ptr::null(), &batch, 0, out.as_mut_ptr())),
                 "key set pointer is null"
@@ -875,9 +789,8 @@ mod tests {
         let addresses: Vec<*const Lane> = lanes.iter().map(|&lane| lane as *const Lane).collect();
         // SAFETY: forwarded to the caller.
         unsafe {
-            for partition in 0..(*set).partition_count() as jint {
-                finalize_partition(set, partition, addresses.as_ptr(), lanes.len() as jint)
-                    .unwrap();
+            for partition in 0..(*set).partition_count() as i32 {
+                finalize_partition(set, partition, addresses.as_ptr(), lanes.len() as i32).unwrap();
             }
             for &lane in lanes {
                 free_handle(lane);
@@ -1080,7 +993,7 @@ mod tests {
         let tas = TestAllocatorState::new();
         let allocator = tas.allocator();
         let message = |result: KernelResult<()>| result.unwrap_err().message().to_string();
-        let count_message = |result: KernelResult<jint>| result.unwrap_err().message().to_string();
+        let count_message = |result: KernelResult<i32>| result.unwrap_err().message().to_string();
         // SAFETY: every non-null pointer below is live.
         unsafe {
             let create_message =
@@ -1166,7 +1079,7 @@ mod tests {
                              done: *const u64,
                              rows: *mut i32,
                              refs: *mut u64,
-                             capacity: jint| {
+                             capacity: i32| {
                 count_message(probe_rows(set, batch, cursor, done, rows, refs, capacity))
             };
             let (r, f) = (rows.as_mut_ptr(), refs.as_mut_ptr());

@@ -26,6 +26,7 @@
 //! reasons that take more than one operand to tell.
 
 use std::marker::PhantomData;
+use std::simd::cmp::SimdPartialOrd;
 use std::simd::{Mask, Simd};
 
 use crate::kernel::error::KernelResult;
@@ -100,21 +101,24 @@ where
             return cx.sel.try_for_each(|row| failures.fail(row, failure));
         }
         let ys = out.dense::<R>(cx.rows)?;
-        let chunk = |rows: Rows, enable: Enable| -> KernelResult<()> {
-            let (value, ok) = f(rows, enable);
-            scatter(value, ys, rows, enable);
-            let mut failed = enable.to_bitmask() & !ok;
-            while failed != 0 {
-                let row = rows.as_array()[failed.trailing_zeros() as usize % LANES];
-                failed &= failed - 1;
-                if !cx.failures.is_failed(row) {
-                    let error = error(Rows::splat(row), one.1)?;
-                    cx.failures.fail(row, error)?;
+        for_lanes(
+            cx.sel,
+            #[inline(always)]
+            |rows, enable| {
+                let (value, ok) = f(rows, enable);
+                scatter(value, ys, rows, enable);
+                let mut failed = enable.to_bitmask() & !ok;
+                while failed != 0 {
+                    let row = rows.as_array()[failed.trailing_zeros() as usize % LANES];
+                    failed &= failed - 1;
+                    if !cx.failures.is_failed(row) {
+                        let error = error(Rows::splat(row), one.1)?;
+                        cx.failures.fail(row, error)?;
+                    }
                 }
-            }
-            Ok(())
-        };
-        for_lanes(cx.sel, chunk)
+                Ok(())
+            },
+        )
     }
 }
 
@@ -129,10 +133,7 @@ pub fn for_lanes(
             let first = Rows::from_array(std::array::from_fn(|lane| lane));
             for from in (0..count).step_by(LANES) {
                 let rows = first + Rows::splat(from);
-                let enable = Mask::from_bitmask(
-                    ((1u64 << LANES) - 1) >> (LANES - (count - from).min(LANES)),
-                );
-                f(rows, enable)?;
+                f(rows, rows.simd_lt(Rows::splat(count)))?;
             }
         }
         Sel::Rows(selected) => {

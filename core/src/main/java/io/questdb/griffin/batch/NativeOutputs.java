@@ -40,11 +40,10 @@ import org.jetbrains.annotations.Nullable;
 final class NativeOutputs implements QuietCloseable {
     /** The entry of the pool, or null for the memory of a view that owns it. */
     final @Nullable BufferPool.OutputsAllocation allocation;
-    // the Rust values, 0 until an evaluation needs them, and again once the pool freed their memory
+    // the Rust values, 0 until an evaluation needs them, and again once the pool freed their memory; they begin with the
+    // description of what the last evaluation wrote
     private long address;
     private long capacity;
-    // the address of what the last evaluation wrote, which the values keep there
-    private long description;
     private boolean isFixedSize;
     private @Nullable MemoryTracker tracker;
     private long writtenBytes;
@@ -82,17 +81,9 @@ final class NativeOutputs implements QuietCloseable {
      */
     long getAddress() {
         if (address == 0) {
-            address = NativeExpressions.createValues(Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT, tracker), tracker);
-            description = NativeExpressions.describeValues(address);
+            address = NativeExpressions.createValues(Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT, tracker));
         }
         return address;
-    }
-
-    /**
-     * The address of the descriptions of the columns the last evaluation wrote.
-     */
-    long getDescriptions() {
-        return Unsafe.getLong(description + NativeExpressions.VALUES_DESC_OUTPUTS_OFFSET);
     }
 
     /**
@@ -115,8 +106,8 @@ final class NativeOutputs implements QuietCloseable {
     void measure(boolean isFixedSize) {
         this.isFixedSize = isFixedSize;
         if (address != 0) {
-            capacity = Unsafe.getLong(description + NativeExpressions.VALUES_DESC_CAPACITY_OFFSET);
-            writtenBytes = Unsafe.getLong(description + NativeExpressions.VALUES_DESC_WRITTEN_OFFSET);
+            capacity = Unsafe.getLong(address + NativeExpressions.VALUES_DESC_CAPACITY_OFFSET);
+            writtenBytes = Unsafe.getLong(address + NativeExpressions.VALUES_DESC_WRITTEN_OFFSET);
         }
     }
 

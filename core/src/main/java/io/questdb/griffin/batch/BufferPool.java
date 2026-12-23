@@ -71,8 +71,8 @@ final class BufferPool implements QueryBudget.SpareHolder {
     // an earlier execution stood for them
     private int freshColumnCount;
     private int freshMappingCount;
-    private long generation;
-    private boolean isOpen;
+    // each release ends one; volatile, as a buffer's last holder compares it before it takes the lock
+    private volatile long generation;
     // the capacity of the pooled buffers that a charge of the query had the pool free since the execution opened
     private long reclaimedBytes;
     // the capacity of the pooled buffers
@@ -117,7 +117,6 @@ final class BufferPool implements QueryBudget.SpareHolder {
         assert spareHandle.getBudget() == null;
         synchronized (this) {
             this.tracker = tracker;
-            isOpen = true;
             reclaimedBytes = 0;
             for (int kind = 0, n = held.size(); kind < n; kind++) {
                 held.setQuick(kind, 0);
@@ -163,7 +162,6 @@ final class BufferPool implements QueryBudget.SpareHolder {
             budget.unregister(spareHandle);
         }
         synchronized (this) {
-            isOpen = false;
             generation++;
             tracker = null;
             failure = spend(outputs, spend(mappings, failure));
@@ -299,8 +297,8 @@ final class BufferPool implements QueryBudget.SpareHolder {
         return Math.min(freed, targetBytes);
     }
 
-    private synchronized boolean isRecycled(Allocation allocation) {
-        return isOpen && allocation.generation == generation;
+    private boolean isRecycled(Allocation allocation) {
+        return allocation.generation == generation;
     }
 
     /**

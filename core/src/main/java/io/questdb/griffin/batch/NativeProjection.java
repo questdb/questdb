@@ -58,7 +58,7 @@ final class NativeProjection implements BatchOperator, LiveViewWalInput.ScratchR
         for (int i = 0, n = inputIndexes.size(); i < n; i++) {
             expressions.add(inputIndexes.getQuick(i) >= 0 ? -1 : computed++);
         }
-        this.state = state;
+        this.state = state.keep();
         this.traits = traits;
     }
 

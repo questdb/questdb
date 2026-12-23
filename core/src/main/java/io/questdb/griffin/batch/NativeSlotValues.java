@@ -39,7 +39,6 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -115,41 +114,41 @@ final class NativeSlotValues implements QuietCloseable {
         return failure;
     }
 
-    private static void setList(long state, int slot, ColumnView values, int type, int count, @Nullable MemoryTracker tracker) {
+    private static void setList(long state, int slot, ColumnView values, int type, int count) {
         final long descriptor = Unsafe.malloc(NativeExpressions.COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
         try {
             NativeExecutionValues.describe(descriptor, values, type);
-            NativeExpressions.setBindList(state, slot, descriptor, count, tracker);
+            NativeExpressions.setBindList(state, slot, descriptor, count);
         } finally {
             Unsafe.free(descriptor, NativeExpressions.COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
         }
     }
 
     /** Sets {@code slot} of {@code state} to the first value of {@code values}; {@code bytes} is a buffer for a VARCHAR. */
-    private static void setValue(long state, int slot, ColumnView values, int type, DirectUtf8Sink bytes, @Nullable MemoryTracker tracker) {
+    private static void setValue(long state, int slot, ColumnView values, int type, DirectUtf8Sink bytes) {
         final long data = values.getDataAddress();
         final long aux = values.getAuxAddress();
         switch (values.getLayout()) {
-            case ColumnView.LAYOUT_ABSENT -> NativeExpressions.setBind(state, slot, 0, NativeExpressions.NULL_LENGTH, tracker);
-            case ColumnView.LAYOUT_FIXED -> NativeExpressions.setBind(state, slot, data, ColumnType.sizeOf(type), tracker);
+            case ColumnView.LAYOUT_ABSENT -> NativeExpressions.setBind(state, slot, 0, NativeExpressions.NULL_LENGTH);
+            case ColumnView.LAYOUT_FIXED -> NativeExpressions.setBind(state, slot, data, ColumnType.sizeOf(type));
             case ColumnView.LAYOUT_STRING -> {
                 final long text = data + Unsafe.getLong(aux);
                 final int length = Unsafe.getInt(text);
-                NativeExpressions.setBind(state, slot, text + Integer.BYTES, length < 0 ? NativeExpressions.NULL_LENGTH : length * Character.BYTES, tracker);
+                NativeExpressions.setBind(state, slot, text + Integer.BYTES, length < 0 ? NativeExpressions.NULL_LENGTH : length * Character.BYTES);
             }
             case ColumnView.LAYOUT_BINARY -> {
                 final long value = data + Unsafe.getLong(aux);
                 final long length = Unsafe.getLong(value);
-                NativeExpressions.setBind(state, slot, value + Long.BYTES, length < 0 ? NativeExpressions.NULL_LENGTH : Math.toIntExact(length), tracker);
+                NativeExpressions.setBind(state, slot, value + Long.BYTES, length < 0 ? NativeExpressions.NULL_LENGTH : Math.toIntExact(length));
             }
             case ColumnView.LAYOUT_VARCHAR -> {
                 final Utf8Sequence text = values.varchar(0, new Utf8SplitString());
                 if (text == null) {
-                    NativeExpressions.setBind(state, slot, 0, NativeExpressions.NULL_LENGTH, tracker);
+                    NativeExpressions.setBind(state, slot, 0, NativeExpressions.NULL_LENGTH);
                 } else {
                     bytes.clear();
                     bytes.put(text);
-                    NativeExpressions.setBind(state, slot, bytes.ptr(), bytes.size(), tracker);
+                    NativeExpressions.setBind(state, slot, bytes.ptr(), bytes.size());
                 }
             }
             case ColumnView.LAYOUT_ARRAY -> {
@@ -157,24 +156,24 @@ final class NativeSlotValues implements QuietCloseable {
                 final long entry = data + (Unsafe.getLong(aux) & ArrayTypeDriver.OFFSET_MAX);
                 final int size = Unsafe.getInt(aux + Long.BYTES);
                 if (size == 0) {
-                    NativeExpressions.setBind(state, slot, 0, NativeExpressions.NULL_LENGTH, tracker);
+                    NativeExpressions.setBind(state, slot, 0, NativeExpressions.NULL_LENGTH);
                 } else if (!ColumnType.isArrayWithWeakDims(type)) {
-                    NativeExpressions.setBind(state, slot, entry, size, tracker);
+                    NativeExpressions.setBind(state, slot, entry, size);
                 } else {
                     // the slot does not know the dimensions, which the type of the value tells
                     bytes.clear();
                     bytes.reserve(Long.BYTES + size);
                     Unsafe.putLong(bytes.ptr(), values.arrayAt(0, type, new BorrowedArray()).getType());
                     Vect.memcpy(bytes.ptr() + Long.BYTES, entry, size);
-                    NativeExpressions.setBind(state, slot, bytes.ptr(), Long.BYTES + size, tracker);
+                    NativeExpressions.setBind(state, slot, bytes.ptr(), Long.BYTES + size);
                 }
             }
             default -> throw new UnsupportedOperationException(ColumnType.nameOf(type));
         }
     }
 
-    /** Gives {@code state}, a state of the program that charges {@code tracker}, the values {@link #open} computed. */
-    void copyTo(long state, @Nullable MemoryTracker tracker) {
+    /** Gives {@code state}, a state of the program, the values {@link #open} computed. */
+    void copyTo(long state) {
         assert readCount == slots.size();
         if (readCount == 0) {
             return;
@@ -188,9 +187,9 @@ final class NativeSlotValues implements QuietCloseable {
                 }
                 buffers.getQuick(i).publish(view, null);
                 if (slot.isList()) {
-                    setList(state, i, view, slot.getType(), counts.getQuick(i), tracker);
+                    setList(state, i, view, slot.getType(), counts.getQuick(i));
                 } else {
-                    setValue(state, i, view, slot.getType(), bytes, tracker);
+                    setValue(state, i, view, slot.getType(), bytes);
                 }
             }
         }

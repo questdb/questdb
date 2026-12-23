@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.batch;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -52,11 +53,13 @@ final class NativeExpression implements QuietCloseable {
     // see #canReadAhead
     private final boolean canReadAhead;
     private final ObjList<BoundExpression> expressions;
-    // the columns of the input the program reads, and their types
+    // the columns of the input the program reads, and the server columns, which follow them, and their types
     private final IntList columnTypes;
     private final IntList columns;
     // see #hasFixedSizeOutputs
     private final boolean hasFixedSizeOutputs;
+    // see #getIdleStateSize
+    private final long idleStateSize;
     private final OutputSchema input;
     // the node of the plan, and the states of the drivers of any execution, which may outlive it
     private final AtomicInteger references = new AtomicInteger(1);
@@ -80,7 +83,8 @@ final class NativeExpression implements QuietCloseable {
             isFixedSize &= ColumnView.layoutOf(types.getQuick(i), false) == ColumnView.LAYOUT_FIXED;
         }
         this.hasFixedSizeOutputs = isFixedSize;
-        this.canReadAhead = !isVolatile && bindings.getHostCalls().size() == 0 && !NativeExpressions.canFail(program);
+        this.idleStateSize = NativeExpressions.idleStateSize(program);
+        this.canReadAhead = !isVolatile && !bindings.hasServerColumns() && !NativeExpressions.canFail(program);
     }
 
     /**
@@ -95,22 +99,29 @@ final class NativeExpression implements QuietCloseable {
                                FunctionInstantiator instantiator, SqlExecutionContext context) throws SqlException {
         assert !BatchOpen.canSuspend(expressions);
         final NativeBindings bindings = new NativeBindings();
+        bindings.findServerExpressions(expressions);
+        final ObjList<BoundExpression> serverExpressions = bindings.getServerExpressions();
         final IntList rootTypes = new IntList(expressions.size());
         try (NativeProgramWriter writer = new NativeProgramWriter()) {
             final NativeLoweringScope scope = new NativeLoweringScope(input, writer, bindings, instantiator, context);
+            int serverCount = 0;
             for (int i = 0, n = expressions.size(); i < n; i++) {
                 final int type = typeOf(expressions, types, i);
+                final BoundExpression expression = expressions.getQuick(i);
+                final int value = serverExpressions.getQuiet(serverCount) == expression
+                        ? serverColumn(expression, input.getColumnCount() + serverCount++, writer) : scope.lower(expression);
                 rootTypes.add(type);
-                writer.root(writer.read(scope.lower(expressions.getQuick(i)), NativeExpressionLowering.valueType(type)));
+                writer.root(writer.read(value, NativeExpressionLowering.valueType(type)));
             }
             final IntList columns = new IntList();
             final IntList columnTypes = new IntList();
             for (int i = 0, n = writer.getColumns().size(); i < n; i++) {
                 final int column = writer.getColumns().getQuick(i);
-                // the fields of RECORD columns follow the columns of the input
-                if (column < input.getColumnCount()) {
+                final int server = column - input.getColumnCount();
+                // the fields of RECORD columns follow, which each batch describes on its own
+                if (server < serverCount) {
                     columns.add(column);
-                    columnTypes.add(input.getColumnType(column));
+                    columnTypes.add(server < 0 ? input.getColumnType(column) : ServerColumns.typeOf(serverExpressions.getQuick(server).getDataType()));
                 }
             }
             final long program = NativeExpressions.createProgram(Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT), writer.program(), writer.size());
@@ -165,7 +176,7 @@ final class NativeExpression implements QuietCloseable {
     }
 
     /**
-     * The columns of the input the program reads.
+     * The columns of the input the program reads, and the {@link ServerColumns server columns}, which follow them.
      */
     IntList getColumns() {
         return columns;
@@ -177,6 +188,13 @@ final class NativeExpression implements QuietCloseable {
 
     int getInputColumnCount() {
         return input.getColumnCount();
+    }
+
+    /**
+     * The bytes a state of the program takes between two executions, see {@link NativeExpressions#idleStateSize}.
+     */
+    long getIdleStateSize() {
+        return idleStateSize;
     }
 
     long getProgram() {
@@ -223,6 +241,16 @@ final class NativeExpression implements QuietCloseable {
      */
     private NativeExpressionState newState(FunctionInstantiator instantiator, OutputSchema input, SqlExecutionContext context) throws SqlException {
         return new NativeExpressionState(this, new NativeExecutionValues(bindings, instantiator, input, context));
+    }
+
+    /** Writes the read of the column {@code index} that Java computes for {@code expression}. */
+    private static int serverColumn(BoundExpression expression, int index, NativeProgramWriter writer) {
+        final int type = expression.getDataType();
+        final int previous = writer.at(expression.getPosition());
+        final int column = writer.column(index, ServerColumns.typeOf(type));
+        final int value = ColumnType.isSymbol(type) ? NativeExpressionLowering.toSymbol(column, 0, writer) : column;
+        writer.at(previous);
+        return value;
     }
 
     private static int typeOf(ObjList<BoundExpression> expressions, @Nullable IntList types, int index) {

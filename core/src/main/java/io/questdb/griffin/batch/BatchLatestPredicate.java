@@ -131,7 +131,7 @@ final class BatchLatestPredicate implements QuietCloseable {
                     // no program tells whether the predicate also calls a function that may read any column
                     return new Descriptor(planData, predicate, true, true, input, metadata);
                 }
-                final boolean observesInput = scope.planProgram(planData, NativePredicate.expressions(predicate), null, input).getBindings().getHostCalls().size() > 0;
+                final boolean observesInput = scope.planProgram(planData, NativePredicate.expressions(predicate), null, input).getBindings().hasServerColumns();
                 return new Descriptor(planData, predicate, observesInput, observesInput || predicate.isVolatile(), input, metadata);
             } catch (Throwable th) {
                 Misc.free(planData, th);

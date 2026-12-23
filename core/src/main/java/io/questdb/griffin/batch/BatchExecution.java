@@ -588,10 +588,11 @@ public final class BatchExecution implements QuietCloseable {
             if (reportedFailure.hasError()) {
                 reportedFailure.throwError();
             }
-            if (BatchOpen.current() == null) {
-                return pull(TaskWait.current());
+            final TaskWait.Sink outer = TaskWait.current();
+            if (!(outer instanceof BatchOpen)) {
+                return pull(outer);
             }
-            final TaskWait.Sink outer = TaskWait.enter(null);
+            TaskWait.enter(null);
             try {
                 return pull(null);
             } finally {

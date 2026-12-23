@@ -46,7 +46,7 @@ mod automaton;
 mod blocks;
 mod grapheme;
 mod machine;
-mod matcher;
+pub(crate) mod matcher;
 mod program;
 mod set;
 #[cfg(test)]
@@ -58,7 +58,7 @@ use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::ops::regex::matcher::{Subject, MAX_STEPS};
-use crate::kernel::expr::ops::regex::syntax::{SyntaxError, Tree};
+use crate::kernel::expr::ops::regex::syntax::{Names, ParseError, SyntaxError, Tree};
 use crate::kernel::expr::prepared::SetupCx;
 use crate::kernel::expr::registry::Args;
 use crate::kernel::expr::types::{tag, SqlType};
@@ -105,16 +105,33 @@ fn setup_text<'a>(args: &Args<'a>, index: usize) -> KernelResult<Option<&'a [Uni
 
 /// Parses `pattern`, which is at `position` in the query.
 fn compile(cx: &SetupCx, pattern: &[Unit16], position: i64) -> Result<Tree, Fault> {
-    match matcher::compile(pattern) {
+    let none = Names::new();
+    match matcher::compile(pattern, cx.services.names.unwrap_or(&none)) {
         Ok(tree) => Ok(tree),
-        Err(SyntaxError { description, index }) => {
+        Err(ParseError::Name(name)) => {
+            let mut units = AcVec::new_in(cx.allocator.clone());
+            for ch in name {
+                // a surrogate that stands alone is a unit of its own
+                match char::from_u32(ch) {
+                    Some(ch) => units.extend(
+                        ch.encode_utf16(&mut [0; 2])
+                            .iter()
+                            .copied()
+                            .map(u16::to_le_bytes),
+                    )?,
+                    None => units.push((ch as u16).to_le_bytes())?,
+                }
+            }
+            let error = RowError::new(ErrorKind::RegexName, []);
+            Err(cx.with_copy(error, units.as_flattened())?.into())
+        }
+        Err(ParseError::Syntax(SyntaxError { description, index })) => {
             let mut text = AcVec::new_in(cx.allocator.clone());
             text.extend(description.encode_utf16().map(u16::to_le_bytes))?;
-            let len = text.len() as i64;
+            let args = [position, index, text.len() as i64];
             text.extend_from_slice(pattern)?;
-            let address = cx.keep(text.as_flattened())?;
-            let args = [position, index, address, len, pattern.len() as i64];
-            Err(RowError::new(ErrorKind::RegexSyntax, args).into())
+            let error = RowError::new(ErrorKind::RegexSyntax, args);
+            Err(cx.with_copy(error, text.as_flattened())?.into())
         }
     }
 }

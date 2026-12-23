@@ -33,7 +33,6 @@ import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.map.Unordered8Map;
-import io.questdb.cairo.map.Unordered8MapCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.griffin.engine.functions.columns.LongColumn;
@@ -306,46 +305,6 @@ public class Unordered8MapTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testCopyLongLongInChunks() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            final int count = 131;
-            final long bytes = 2L * count * Long.BYTES;
-            final long keys = Unsafe.malloc(bytes, MemoryTag.NATIVE_DEFAULT);
-            final long values = keys + count * Long.BYTES;
-            try (Unordered8Map map = new Unordered8Map(ColumnType.LONG, new SingleColumnType(ColumnType.LONG), 16, 0.5, 24)) {
-                for (int start = 0; start <= 1; start++) {
-                    map.clear();
-                    for (int i = start; i < count + start; i++) {
-                        final MapKey key = map.withKey();
-                        key.putLong(splitKey(i));
-                        key.createValue().putLong(0, ~splitKey(i));
-                    }
-                    try (Unordered8MapCursor cursor = (Unordered8MapCursor) map.getCursor()) {
-                        final MapRecord record = cursor.getRecord();
-                        for (int row = 0; row < count; ) {
-                            final int n = Math.min(13, count - row);
-                            cursor.copyLongLong(keys + row * Long.BYTES, values + row * Long.BYTES, n);
-                            row += n;
-                            Assert.assertEquals(record.getLong(1), Unsafe.getLong(keys + (row - 1) * Long.BYTES));
-                            Assert.assertEquals(record.getLong(0), Unsafe.getLong(values + (row - 1) * Long.BYTES));
-                        }
-                        Assert.assertFalse(cursor.hasNext());
-                        cursor.toTop();
-                        for (int row = 0; row < count; row++) {
-                            Assert.assertTrue(cursor.hasNext());
-                            Assert.assertEquals(record.getLong(1), Unsafe.getLong(keys + row * Long.BYTES));
-                            Assert.assertEquals(record.getLong(0), Unsafe.getLong(values + row * Long.BYTES));
-                        }
-                        Assert.assertFalse(cursor.hasNext());
-                    }
-                }
-            } finally {
-                Unsafe.free(keys, bytes, MemoryTag.NATIVE_DEFAULT);
-            }
-        });
-    }
-
-    @Test
     public void testCursorVisitsEveryEntryOnce() throws Exception {
         final Rnd rnd = TestUtils.generateRandom(LOG);
         TestUtils.assertMemoryLeak(() -> {
@@ -419,6 +378,58 @@ public class Unordered8MapTest extends AbstractCairoTest {
                     Assert.assertEquals((long) e.getKey(), value.getLong(0));
                     Assert.assertEquals((long) e.getValue(), value.getLong(0));
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testProbeLongBatchMatchesRowLookups() throws Exception {
+        // a batch finds and creates the groups that lookups row by row do, zero among the keys, and touches nothing when
+        // the table has no room for a new group per row
+        TestUtils.assertMemoryLeak(() -> {
+            final Rnd rnd = TestUtils.generateRandom(LOG);
+            final int rows = 200;
+            final long keys = Unsafe.malloc(rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final long entries = Unsafe.malloc(rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            try (Unordered8Map map = new Unordered8Map(ColumnType.LONG, new SingleColumnType(ColumnType.LONG), 64, 0.5, 24)) {
+                final HashMap<Long, Long> counts = new HashMap<>();
+                for (int batch = 0; batch < 20; batch++) {
+                    for (int i = 0; i < rows; i++) {
+                        Unsafe.putLong(keys + (long) i * Long.BYTES, switch (rnd.nextInt(8)) {
+                            case 0 -> 0;
+                            case 1 -> Numbers.LONG_NULL;
+                            default -> rnd.nextLong(500) - 250;
+                        });
+                    }
+                    long base = map.tryProbeLongBatch(keys, rows, entries);
+                    if (batch == 0) {
+                        Assert.assertEquals("64 slots have no room for 200 groups", 0, base);
+                        Assert.assertEquals(0, map.size());
+                    }
+                    if (base == 0) {
+                        map.reserveCapacity(rows);
+                        base = map.tryProbeLongBatch(keys, rows, entries);
+                    }
+                    Assert.assertNotEquals(0, base);
+                    for (int i = 0; i < rows; i++) {
+                        final long key = Unsafe.getLong(keys + (long) i * Long.BYTES);
+                        final long entry = Unsafe.getLong(entries + (long) i * Long.BYTES);
+                        final long value = base + io.questdb.cairo.map.Map.decodeBatchOffset(entry);
+                        Assert.assertEquals(!counts.containsKey(key), io.questdb.cairo.map.Map.isNewBatchEntry(entry));
+                        Unsafe.putLong(value, (io.questdb.cairo.map.Map.isNewBatchEntry(entry) ? 0 : Unsafe.getLong(value)) + 1);
+                        counts.merge(key, 1L, Long::sum);
+                    }
+                    Assert.assertEquals(counts.size(), map.size());
+                    assertCursorVisits(map.getCursor(), counts);
+                    for (Map.Entry<Long, Long> count : counts.entrySet()) {
+                        final MapKey key = map.withKey();
+                        key.putLong(count.getKey());
+                        Assert.assertEquals((long) count.getValue(), key.findValue().getLong(0));
+                    }
+                }
+            } finally {
+                Unsafe.free(keys, rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(entries, rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
             }
         });
     }

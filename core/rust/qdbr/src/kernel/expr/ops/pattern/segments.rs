@@ -244,7 +244,12 @@ impl<E: SearchEncoding> Segment<E> {
             Some(Piece::Literal { needle, .. }) => Some((needle, before)),
             _ => None,
         }) else {
-            return (from..=text.len()).find_map(|at| self.match_from::<S>(text, at));
+            for at in from..=text.len() {
+                if let Some(end) = self.match_from::<S>(text, at) {
+                    return Some(end);
+                }
+            }
+            return None;
         };
         let mut from = from + before;
         loop {

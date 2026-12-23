@@ -25,16 +25,13 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.CairoException;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
-import io.questdb.cairo.map.Unordered4Map;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.kernel.AggregateKernels;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -42,17 +39,13 @@ import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.function.ObjIntConsumer;
-
 /** Merges each hash shard independently across drivers. */
-final class BatchGroupMerge implements QuietCloseable, Unordered4Map.CountResizeTasks {
+final class BatchGroupMerge implements QuietCloseable {
     // every driver partitions its groups by this count, so equal keys meet in one partition whatever the workers
     static final int SHARD_COUNT = 16;
     private static final int DENSE_COUNTS = 3;
-    private static final int DENSE_DIRECTORY = 4;
     private static final int MERGE = 1;
     private static final int PUBLISH = 2;
-    private static final int RESIZE_COUNTS = 5;
     private static final int SPLIT = 0;
     private final ObjList<MapRecordCursor> cursors = new ObjList<>();
     private final int maxWorkers;
@@ -62,12 +55,8 @@ final class BatchGroupMerge implements QuietCloseable, Unordered4Map.CountResize
     private final @Nullable ObjList<Map> resultShards;
     private final ObjList<DirectLongList> rows = new ObjList<>();
     private final BatchPartitionTasks tasks;
-    private long denseBase;
-    private long denseSize;
     private SqlExecutionCircuitBreaker breaker;
     private int phase;
-    private ObjIntConsumer<SqlExecutionCircuitBreaker> resizePart;
-    private @Nullable Unordered4Map rowCounts;
     private int threshold;
     private int workers;
 
@@ -94,7 +83,6 @@ final class BatchGroupMerge implements QuietCloseable, Unordered4Map.CountResize
     @Override
     public void close() {
         tasks.release();
-        rowCounts = null;
         openPartials.clear();
         Misc.freeObjListAndClear(cursors);
         if (resultShards != null) {
@@ -113,13 +101,15 @@ final class BatchGroupMerge implements QuietCloseable, Unordered4Map.CountResize
                 openPartials.add(partial);
             }
         }
-        phase = SPLIT;
-        runTasks(openPartials.size(), workers);
-        // The gather has registered every key. Equal keys belong to one shard, whose task alone updates their counts.
-        rowCounts = resultShards == null ? target.rowCountDirectory() : null;
-        phase = MERGE;
-        // a merging task merges values with the state of the partial its index names
-        runTasks(SHARD_COUNT, Math.min(openPartials.size(), workers));
+        if (hasDenseCountsAlone()) {
+            mergeDenseCounts();
+        } else {
+            phase = SPLIT;
+            runTasks(openPartials.size(), workers);
+            phase = MERGE;
+            // a merging task merges values with the state of the partial its index names
+            runTasks(SHARD_COUNT, Math.min(openPartials.size(), workers));
+        }
         if (resultShards != null) {
             for (int i = 0; i < SHARD_COUNT; i++) {
                 final Map shard = merged.getQuick(i);
@@ -130,37 +120,9 @@ final class BatchGroupMerge implements QuietCloseable, Unordered4Map.CountResize
             target.useMergedShards(resultShards);
             return;
         }
-        if (rowCounts == null) {
-            publish(target);
-        } else {
-            for (int i = 0; i < openPartials.size(); i++) {
-                if (openPartials.getQuick(i).hasDenseCounts()) {
-                    phase = useDenseDirectory(openPartials.getQuick(i)) ? DENSE_DIRECTORY : DENSE_COUNTS;
-                    runTasks(SHARD_COUNT, Math.min(openPartials.size(), workers));
-                    break;
-                }
-            }
-        }
-        rowCounts = null;
+        publish(target);
         for (int i = 0; i < partials.size(); i++) {
             partials.getQuick(i).releaseMergedMaps();
-        }
-    }
-
-    void bindCountResize(@Nullable Unordered4Map directory) {
-        if (directory != null) {
-            directory.setCountResizeTasks(workers > 1 ? this : null);
-        }
-    }
-
-    @Override
-    public void resize(int parts, ObjIntConsumer<SqlExecutionCircuitBreaker> copy) {
-        phase = RESIZE_COUNTS;
-        resizePart = copy;
-        try {
-            runTasks(parts, workers);
-        } finally {
-            resizePart = null;
         }
     }
 
@@ -196,52 +158,30 @@ final class BatchGroupMerge implements QuietCloseable, Unordered4Map.CountResize
         return groups > threshold || cardinality > 10L * threshold;
     }
 
-    private static void addCounts(Unordered4Map destination, Map source, int keyColumn, SqlExecutionCircuitBreaker breaker) {
-        final MapRecordCursor cursor = source.getCursor();
-        final MapRecord record = cursor.getRecord();
-        int rows = 0;
-        while (cursor.hasNext()) {
-            if ((rows++ & 255) == 0) {
-                breaker.statefulThrowExceptionIfTrippedTimeThrottled();
-            }
-            final long address = destination.findValueAddress(record.getInt(keyColumn));
-            if (address == 0) {
-                throw CairoException.critical(0).put("partial row count key is missing from the aggregate directory");
-            }
-            AggregateKernels.CountStar.addRows(address, record.getLong(0));
-        }
-    }
-
-    private long denseCount(int key) {
-        final long index = (long) key - denseBase;
-        if (index < 0 || index >= denseSize) {
-            return 0;
-        }
-        long count = 0;
-        for (int i = 0; i < openPartials.size(); i++) {
-            count += openPartials.getQuick(i).denseCountAt(index);
-        }
-        return count;
-    }
-
-    private boolean useDenseDirectory(BatchPartialAggregate first) {
-        denseBase = first.denseCountBase();
-        denseSize = first.denseCountSize();
-        if (rowCounts.size() > denseSize) {
-            return false;
-        }
-        int sources = 0;
+    /** Whether every group is one that a partial counts by its key, see {@link BatchPartialAggregate#countDense}. */
+    private boolean hasDenseCountsAlone() {
+        boolean hasDenseCounts = false;
         for (int i = 0; i < openPartials.size(); i++) {
             final BatchPartialAggregate partial = openPartials.getQuick(i);
-            if (partial.hasDenseCounts()) {
-                if (partial.denseCountBase() != denseBase || partial.denseCountSize() != denseSize) {
-                    return false;
-                }
-                sources++;
+            if (partial.hasHashedGroups()) {
+                return false;
             }
+            hasDenseCounts |= partial.hasDenseCounts();
         }
-        // The existing plan visits every cell of each compact source and hashes the nonzero keys.
-        return rowCounts.getKeyCapacity() <= denseSize * sources;
+        return hasDenseCounts;
+    }
+
+    /** Adds the counts up by blocks of keys, which no two tasks share, into the shards of the first partial. */
+    private void mergeDenseCounts() {
+        final BatchPartialAggregate first = openPartials.getQuick(0);
+        for (int i = 0; i < SHARD_COUNT; i++) {
+            merged.setQuick(i, first.openShard(i));
+        }
+        phase = DENSE_COUNTS;
+        runTasks(SHARD_COUNT, workers);
+        for (int i = 0; i < openPartials.size(); i++) {
+            openPartials.getQuick(i).clearDenseCounts();
+        }
     }
 
     private void mergeShard(int shard, AggregateState state, SqlExecutionCircuitBreaker breaker) {
@@ -250,10 +190,7 @@ final class BatchGroupMerge implements QuietCloseable, Unordered4Map.CountResize
             final Map source = openPartials.getQuick(i).shard(shard);
             if (source != null && source.isOpen()) {
                 breaker.statefulThrowExceptionIfTrippedTimeThrottled();
-                if (rowCounts != null) {
-                    addCounts(rowCounts, source, state.getKeyOffset(), breaker);
-                    source.close();
-                } else if (destination == null) {
+                if (destination == null) {
                     destination = source;
                 } else {
                     state.mergeShard(destination, source, breaker);
@@ -309,15 +246,9 @@ final class BatchGroupMerge implements QuietCloseable, Unordered4Map.CountResize
     private void run(int item, int task) {
         final SqlExecutionCircuitBreaker breaker = tasks.breaker(task);
         switch (phase) {
-            case RESIZE_COUNTS -> resizePart.accept(breaker, item);
             case SPLIT -> openPartials.getQuick(item).split(breaker);
             case MERGE -> mergeShard(item, openPartials.getQuick(task).getState(), breaker);
-            case DENSE_DIRECTORY -> rowCounts.addLongValues(item, SHARD_COUNT, this::denseCount, breaker);
-            case DENSE_COUNTS -> {
-                for (int i = 0; i < openPartials.size(); i++) {
-                    openPartials.getQuick(i).addDenseCounts(rowCounts, item, breaker);
-                }
-            }
+            case DENSE_COUNTS -> BatchPartialAggregate.mergeDenseCounts(openPartials, item, merged.getQuick(item), breaker);
             default -> publishShard(item, breaker);
         }
     }

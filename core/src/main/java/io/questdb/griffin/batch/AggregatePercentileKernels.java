@@ -105,6 +105,7 @@ final class AggregatePercentileKernels {
         private final Function function;
         private final int position;
         private final DoubleList values = new DoubleList();
+        // why no group with values has a result, null for percentiles within their range
         private @Nullable String failure;
 
         /**
@@ -122,24 +123,30 @@ final class AggregatePercentileKernels {
         }
 
         /**
-         * The number of percentiles, or the error of the array.
+         * Appends the group {@code index}, which has values, as failed, and returns true, when the percentiles are not
+         * valid.
+         */
+        boolean appendFailure(int index, ColumnBuffer output) {
+            if (failure == null) {
+                return false;
+            }
+            output.appendFailedValue(index, position, failure);
+            return true;
+        }
+
+        /**
+         * The number of percentiles.
          */
         int count() {
-            if (failure != null) {
-                throw CairoException.nonCritical().position(position).put(failure);
-            }
             return values.size();
         }
 
-        /**
-         * Percentile {@code index}, or its error.
-         */
         double get(int index) {
-            return SqlUtil.validatePercentile(values.getQuick(index), position);
+            return values.getQuick(index);
         }
 
         /**
-         * Reads the percentiles of the execution.
+         * Reads the percentiles of the execution, and tells once whether they are valid.
          */
         void open(SqlExecutionContext context) throws SqlException {
             function.init(null, context);
@@ -147,13 +154,17 @@ final class AggregatePercentileKernels {
             failure = null;
             if (!isArray) {
                 values.add(function.getDouble(null));
-                return;
             }
-            final ArrayView percentiles = function.getArray(null);
             try {
-                final int count = SqlUtil.getPercentileCount(percentiles, position);
-                for (int i = 0; i < count; i++) {
-                    values.add(percentiles.getDouble(i * percentiles.getStride(0)));
+                if (isArray) {
+                    final ArrayView percentiles = function.getArray(null);
+                    final int count = SqlUtil.getPercentileCount(percentiles, position);
+                    for (int i = 0; i < count; i++) {
+                        values.add(percentiles.getDouble(i * percentiles.getStride(0)));
+                    }
+                }
+                for (int i = 0, n = values.size(); i < n; i++) {
+                    SqlUtil.validatePercentile(values.getQuick(i), position);
                 }
             } catch (CairoException e) {
                 failure = e.getFlyweightMessage().toString();
@@ -328,17 +339,16 @@ final class AggregatePercentileKernels {
                     output.appendArray(ArrayConstant.NULL);
                     continue;
                 }
-                try {
-                    final int percentileCount = percentiles.count();
-                    final long values = result.values(percentileCount);
-                    histogram.of(ptr);
-                    for (int j = 0; j < percentileCount; j++) {
-                        Unsafe.putDouble(values + ((long) j << 3), histogram.getValueAtPercentile(percentiles.get(j) * 100));
-                    }
-                    output.appendArray(result.view());
-                } catch (CairoException e) {
-                    output.appendFailedValue(i, e);
+                if (percentiles.appendFailure(i, output)) {
+                    continue;
                 }
+                final int percentileCount = percentiles.count();
+                final long values = result.values(percentileCount);
+                histogram.of(ptr);
+                for (int j = 0; j < percentileCount; j++) {
+                    Unsafe.putDouble(values + ((long) j << 3), histogram.getValueAtPercentile(percentiles.get(j) * 100));
+                }
+                output.appendArray(result.view());
             }
         }
 
@@ -371,19 +381,18 @@ final class AggregatePercentileKernels {
                     output.appendArray(ArrayConstant.NULL);
                     continue;
                 }
-                try {
-                    final int percentileCount = percentiles.count();
-                    final GroupByDoubleList list = listA.of(ptr);
-                    final long values = result.values(percentileCount);
-                    if (isContinuous) {
-                        finishContinuous(list, percentileCount, values);
-                    } else {
-                        finishDiscrete(list, percentileCount, values);
-                    }
-                    output.appendArray(result.view());
-                } catch (CairoException e) {
-                    output.appendFailedValue(i, e);
+                if (percentiles.appendFailure(i, output)) {
+                    continue;
                 }
+                final int percentileCount = percentiles.count();
+                final GroupByDoubleList list = listA.of(ptr);
+                final long values = result.values(percentileCount);
+                if (isContinuous) {
+                    finishContinuous(list, percentileCount, values);
+                } else {
+                    finishDiscrete(list, percentileCount, values);
+                }
+                output.appendArray(result.view());
             }
         }
 
@@ -482,16 +491,12 @@ final class AggregatePercentileKernels {
                     output.appendLong(Numbers.LONG_NULL);
                     continue;
                 }
-                final double validated;
-                try {
-                    validated = percentiles.get(0);
-                } catch (CairoException e) {
-                    output.appendFailedValue(i, e);
+                if (percentiles.appendFailure(i, output)) {
                     continue;
                 }
                 final GroupByLongList list = listA.of(ptr);
                 final int size = list.size();
-                final int index = (int) SqlUtil.getPercentileDiscIndex(validated, size);
+                final int index = (int) SqlUtil.getPercentileDiscIndex(percentiles.get(0), size);
                 list.quickSelect(0, size - 1, index);
                 output.appendLong(list.getQuick(index));
             }
@@ -567,15 +572,11 @@ final class AggregatePercentileKernels {
                     output.appendDouble(Double.NaN);
                     continue;
                 }
-                final double validated;
-                try {
-                    validated = percentiles.get(0);
-                } catch (CairoException e) {
-                    output.appendFailedValue(i, e);
+                if (percentiles.appendFailure(i, output)) {
                     continue;
                 }
                 final GroupByDoubleList list = listA.of(ptr);
-                output.appendDouble(isContinuous ? continuous(list, validated) : discrete(list, validated));
+                output.appendDouble(isContinuous ? continuous(list, percentiles.get(0)) : discrete(list, percentiles.get(0)));
             }
         }
 

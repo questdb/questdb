@@ -40,6 +40,7 @@ import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -481,17 +482,11 @@ final class AggregateArguments implements QuietCloseable {
         return true;
     }
 
-    void prepareSelected(BatchView input, long indexes, int delta, int count) {
+    void prepareSelected(BatchView input, long indexes, int count) {
         for (int i = 0, n = arguments.size(); i < n; i++) {
             final Column column = (Column) arguments.getQuick(i);
-            column.readSelected(input.getColumn(column.index), indexes, delta, count, column.sameInput);
+            column.readSelected(input.getColumn(column.index), indexes, count, column.sameInput);
         }
-    }
-
-    /** A single physical DOUBLE argument needs neither evaluation nor conversion. */
-    int singleDoubleColumn() {
-        return arguments.size() == 1 && arguments.getQuick(0) instanceof Column column && column.type == ColumnType.DOUBLE
-                ? column.index : -1;
     }
 
     /** Binds the direct columns of a partitioned aggregation once, sharing equal input vectors between calls. */
@@ -762,9 +757,7 @@ final class AggregateArguments implements QuietCloseable {
          * computation.
          */
         RuntimeException failure(int row) {
-            final RuntimeException failure = view.rowError(row);
-            assert failure != null;
-            return failure;
+            return NativeExpressions.cellError(view.errorAddress(row));
         }
 
         /**
@@ -792,7 +785,7 @@ final class AggregateArguments implements QuietCloseable {
         }
 
         /** Earlier occurrences of the same physical column have already gathered the selected values. */
-        void readSelected(ColumnView source, long indexes, int delta, int count, @Nullable Argument sameInput) {
+        void readSelected(ColumnView source, long indexes, int count, @Nullable Argument sameInput) {
             view = source;
             limit = errorRow = firstErrorRow = count;
             if (sameInput != null) {
@@ -800,7 +793,7 @@ final class AggregateArguments implements QuietCloseable {
                 return;
             }
             values = gatherBuffer(count);
-            final long data = source.contiguousAddress(shift) + ((long) delta << shift);
+            final long data = source.contiguousAddress(shift);
             if (shift == 3) {
                 for (int row = 0; row < count; row++) {
                     final int physical = Unsafe.getInt(indexes + ((long) row << 2));
@@ -843,7 +836,7 @@ final class AggregateArguments implements QuietCloseable {
          * Whether the failure at row {@code row} is an error of the row's value, see {@link #raise}.
          */
         boolean isValueError(int row) {
-            return row < limit && view.rowError(row) != null;
+            return row < limit && view.hasRowError(row);
         }
 
         /**
@@ -899,7 +892,7 @@ final class AggregateArguments implements QuietCloseable {
                 return gatherEntries(row);
             }
             final long data = view.getDataAddress();
-            for (; row < limit && view.rowError(row) == null; row++) {
+            for (; row < limit && !view.hasRowError(row); row++) {
                 ColumnBuffer.copyValue(data + (view.mappedRow(row) << shift), values + ((long) row << shift), shift);
             }
             return row;
@@ -913,17 +906,17 @@ final class AggregateArguments implements QuietCloseable {
             // a loop per type, each of one kind of entry
             switch (ColumnType.tagOf(type)) {
                 case ColumnType.STRING -> {
-                    for (; row < limit && view.rowError(row) == null; row++) {
+                    for (; row < limit && !view.hasRowError(row); row++) {
                         putStringEntry(view, row, values + ((long) row << shift));
                     }
                 }
                 case ColumnType.VARCHAR -> {
-                    for (; row < limit && view.rowError(row) == null; row++) {
+                    for (; row < limit && !view.hasRowError(row); row++) {
                         putVarcharEntry(view, row, values + ((long) row << shift), varchar);
                     }
                 }
                 default -> {
-                    for (; row < limit && view.rowError(row) == null; row++) {
+                    for (; row < limit && !view.hasRowError(row); row++) {
                         putArrayEntry(view, row, type, values + ((long) row << shift), array);
                     }
                 }

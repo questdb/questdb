@@ -331,6 +331,37 @@ fn negated_comparison_selects_the_complement() {
 }
 
 #[test]
+fn a_long_divides_by_a_shared_divisor_as_by_one_per_row() {
+    let tas = TestAllocatorState::new();
+    let mut dividends = vec![LONG_NULL, LONG_NULL + 1, i64::MAX, i64::MAX - 1, -1, 0, 1];
+    // around multiples of the divisors, and more rows than a vector has lanes
+    dividends.extend((-20..20).map(|k| k * 7 + 3 * (k % 3)));
+    dividends.extend((1..40).map(|k| (i64::MAX / 41 * k) ^ -(k % 2)));
+    let rows = dividends.len();
+    for divisor in [1i64, 2, 7, 10, 1 << 40, i64::MAX, 0, LONG_NULL] {
+        for divisor in [divisor, divisor.wrapping_neg()] {
+            let mut w = Writer::default();
+            for name in ["DIV_LONG", "REM_LONG"] {
+                let a = w.column(0, SqlType::LONG);
+                let b = w.constant(SqlType::LONG, &divisor.to_le_bytes());
+                let root = w.call(name, SqlType::LONG, &[a, b]);
+                w.root(root);
+            }
+            let mut s = state(&w, &tas);
+            let out = evaluate::<i64>(&mut s, &[fixed(SqlType::LONG, &dividends)], rows);
+            for (row, &a) in dividends.iter().enumerate() {
+                let expected = if a == LONG_NULL || matches!(divisor, 0 | LONG_NULL) {
+                    [LONG_NULL; 2]
+                } else {
+                    [a / divisor, a % divisor]
+                };
+                assert_eq!([out[0][row], out[1][row]], expected, "{a} by {divisor}");
+            }
+        }
+    }
+}
+
+#[test]
 fn rem_long_reads_the_dividend_only_where_the_divisor_is_usable() {
     // RemLong reads its divisor first: a row whose divisor is 0 or NULL
     // never reads the dividend, so the dividend's error does not surface
@@ -396,6 +427,95 @@ fn and_evaluates_its_right_operand_where_the_left_holds() {
 /// The right operand reads a column that holds errors, which fail the rows
 /// that read them only: the rows the left operand decides raise none, as Java
 /// never reads the right operand's value there.
+/// The operands of a tree of any depth evaluate in order: `x` minus a digit per
+/// level, nested in the first operand or the second. The digit a row fails with
+/// is the first that is none.
+#[test]
+fn a_tree_of_any_depth_evaluates_its_operands_in_order() {
+    let tas = TestAllocatorState::new();
+    let longs = [1_000i64, LONG_NULL, -3, 7];
+    // no digit in either column, in one of them, and in none
+    let chars = [["1", "x", "3", "y"], ["2", "4", "x", "x"]]
+        .map(|units| units.map(|unit| unit.as_bytes()[0] as u16));
+    for levels in [1, 2, 14, 15, 16, 17, 18, 40, 200] {
+        for is_first in [true, false] {
+            let mut w = Writer::default();
+            let digit = |w: &mut Writer, level: usize| {
+                w.position = level as i32;
+                let unit = w.column(1 + level as u32 % 2, SqlType::CHAR);
+                w.call("CAST", SqlType::LONG, &[unit])
+            };
+            let subtract = |w: &mut Writer, a: u16, b: u16| {
+                w.position = -1;
+                w.call("SUB_LONG", SqlType::LONG, &[a, b])
+            };
+            // the levels as the rows evaluate them
+            let mut order: Vec<usize> = (0..levels).collect();
+            let mut tree;
+            if is_first {
+                tree = w.column(0, SqlType::LONG);
+                for level in 0..levels {
+                    let digit = digit(&mut w, level);
+                    tree = subtract(&mut w, tree, digit);
+                }
+            } else {
+                order.reverse();
+                let digits: Vec<u16> = (0..levels).map(|level| digit(&mut w, level)).collect();
+                tree = w.column(0, SqlType::LONG);
+                for digit in digits {
+                    tree = subtract(&mut w, digit, tree);
+                }
+            }
+            w.root(tree);
+            let mut s = state(&w, &tas);
+            let columns = [
+                fixed(SqlType::LONG, &longs),
+                fixed(SqlType::CHAR, &chars[0]),
+                fixed(SqlType::CHAR, &chars[1]),
+            ];
+            let mut expected = vec![];
+            let mut failed = vec![];
+            for (row, &x) in longs.iter().enumerate() {
+                let unit = |level: usize| chars[level % 2][row] as i64;
+                let is_digit = |level: &usize| (b'0' as i64..=b'9' as i64).contains(&unit(*level));
+                if let Some(&level) = order.iter().find(|level| !is_digit(level)) {
+                    failed.push((row as u32, unit(level), level as i32));
+                    expected.push(LONG_NULL);
+                    continue;
+                }
+                expected.push((0..levels).fold(x, |x, level| {
+                    let digit = unit(level) - b'0' as i64;
+                    match x {
+                        LONG_NULL => LONG_NULL,
+                        _ if is_first => x - digit,
+                        _ => digit - x,
+                    }
+                }));
+            }
+            let actual = evaluate::<i64>(&mut s, &columns, longs.len()).remove(0);
+            assert_eq!(actual, expected, "{levels} levels, first {is_first}");
+            let errors: Vec<_> = s
+                .errors()
+                .iter()
+                .map(|e| (e.row, e.a, e.position))
+                .collect();
+            assert_eq!(errors, failed, "{levels} levels, first {is_first}");
+        }
+    }
+}
+
+/// Errors of the cells of a column at `rows`, as another evaluation leaves them.
+fn cell_errors(rows: &[u32]) -> Vec<CellError> {
+    let error = |&row: &u32| CellError {
+        row,
+        kind: ErrorKind::NegativeLimit as u16,
+        position: 3,
+        a: -(row as i64) - 1,
+        ..CellError::default()
+    };
+    rows.iter().map(error).collect()
+}
+
 #[test]
 fn a_column_error_fails_the_rows_that_read_it() {
     let tas = TestAllocatorState::new();
@@ -411,7 +531,7 @@ fn a_column_error_fails_the_rows_that_read_it() {
     let mut s = state(&w, &tas);
     let left = [1u8, 0, 1, 0];
     let right = [1u8, 1, 0, 0];
-    let failing = [1i32, 2];
+    let failing = cell_errors(&[1, 2]);
     let columns = [
         fixed(SqlType::BOOLEAN, &left),
         ColumnDesc {
@@ -420,13 +540,16 @@ fn a_column_error_fails_the_rows_that_read_it() {
             ..fixed(SqlType::BOOLEAN, &right)
         },
     ];
-    let failed = |s: &State| -> Vec<(u16, u32, u16)> {
-        s.errors().iter().map(|e| (e.root, e.row, e.kind)).collect()
-    };
     evaluate::<u8>(&mut s, &columns, 4);
-    // AND reads the right operand of rows 0 and 2, OR of rows 1 and 3
-    let input = ErrorKind::Input as u16;
-    assert_eq!(failed(&s), [(0, 2, input), (1, 1, input)]);
+    // AND reads the right operand of rows 0 and 2, OR of rows 1 and 3, each with
+    // the error of the cell
+    let failed: Vec<CellError> = s
+        .errors()
+        .iter()
+        .map(|error| CellError { data: 0, ..*error })
+        .collect();
+    let expected = [failing[1], CellError { root: 1, ..failing[0] }];
+    assert_eq!(failed, expected);
     // a batch without errors reads the right operand whole again
     let out = evaluate::<u8>(
         &mut s,
@@ -438,6 +561,97 @@ fn a_column_error_fails_the_rows_that_read_it() {
     );
     assert_eq!(out, vec![vec![1, 0, 0, 0], vec![1, 1, 1, 0]]);
     assert!(s.errors().is_empty());
+}
+
+#[test]
+fn a_guard_spares_an_operand_the_errors_of_its_column() {
+    // LONG % LONG reads the dividend only where the divisor is usable
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let (dividend, divisor) = (w.column(0, SqlType::LONG), w.column(1, SqlType::LONG));
+    let rem = w.call("REM_LONG", SqlType::LONG, &[dividend, divisor]);
+    w.root(rem);
+    for divisor in [7, 0] {
+        let (dividend, divisor) = (w.column(0, SqlType::LONG), w.int(divisor));
+        let rem = w.call("REM_LONG", SqlType::LONG, &[dividend, divisor]);
+        w.root(rem);
+    }
+    let mut s = state(&w, &tas);
+    let dividends = [10i64, 11, -12, LONG_NULL, i64::MAX];
+    let divisors = [0i64, 4, 5, 6, LONG_NULL];
+    let expected = [
+        [LONG_NULL, 3, -2, LONG_NULL, LONG_NULL],
+        [3, 4, -5, LONG_NULL, 0],
+        [LONG_NULL; 5],
+    ];
+    let failing = [0, 1, 4];
+    let errors = cell_errors(&failing);
+    let without = fixed(SqlType::LONG, &dividends);
+    let with = ColumnDesc {
+        errors: errors.as_ptr() as u64,
+        error_count: 3,
+        ..without
+    };
+    let divisors = fixed(SqlType::LONG, &divisors);
+    // a batch with errors comes between batches without
+    for dividends in [without, with, with, without] {
+        let out = evaluate::<i64>(&mut s, &[dividends, divisors], 5);
+        let failed: Vec<_> = s.errors().iter().map(|e| (e.root, e.row)).collect();
+        if dividends.error_count == 0 {
+            assert_eq!(out, expected);
+            assert_eq!(failed, []);
+        } else {
+            let mut nulls = expected;
+            nulls[0][1] = LONG_NULL;
+            for row in failing {
+                nulls[1][row as usize] = LONG_NULL;
+            }
+            assert_eq!(out, nulls);
+            assert_eq!(failed, [(0, 1), (1, 0), (1, 1), (1, 4)]);
+        }
+    }
+}
+
+#[test]
+fn a_converted_constant_keeps_its_value_from_batch_to_batch() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    // conversions that hold, one that fails, and one whose text lies in an arena
+    let (column, seven) = (w.column(0, SqlType::LONG), w.int(7));
+    let sum = w.call("ADD_LONG", SqlType::LONG, &[column, seven]);
+    w.root(sum);
+    let (column, digit) = (
+        w.column(0, SqlType::LONG),
+        w.constant(SqlType::CHAR, &[b'x', 0]),
+    );
+    let digit = w.call("CAST", SqlType::LONG, &[digit]);
+    let sum = w.call("ADD_LONG", SqlType::LONG, &[column, digit]);
+    w.root(sum);
+    let number = w.int(-1_234);
+    let text = w.call("CAST", SqlType::VARCHAR, &[number]);
+    let length = w.call("LENGTH_VARCHAR", SqlType::INT, &[text]);
+    let (column, length) = (w.column(0, SqlType::LONG), length);
+    let sum = w.call("ADD_LONG", SqlType::LONG, &[column, length]);
+    w.root(sum);
+    let mut s = state(&w, &tas);
+    for longs in [vec![1i64, 2, LONG_NULL], vec![5], vec![-7, 8]] {
+        let sums = |value: i64| -> Vec<i64> {
+            let sum = |&long: &i64| {
+                if long == LONG_NULL {
+                    long
+                } else {
+                    long + value
+                }
+            };
+            longs.iter().map(sum).collect()
+        };
+        let rows = longs.len();
+        let out = evaluate::<i64>(&mut s, &[fixed(SqlType::LONG, &longs)], rows);
+        assert_eq!(out, [sums(7), vec![LONG_NULL; rows], sums(5)]);
+        let failed: Vec<_> = s.errors().iter().map(|e| (e.root, e.row, e.a)).collect();
+        let every: Vec<_> = (0..rows as u32).map(|row| (1, row, b'x' as i64)).collect();
+        assert_eq!(failed, every);
+    }
 }
 
 #[test]
@@ -637,7 +851,7 @@ fn a_conversion_fails_where_the_query_has_it() {
     }
     let mut s = state(&w, &tas);
     evaluate::<i32>(&mut s, &[fixed(SqlType::CHAR, &[b'a' as u16])], 1);
-    let positions: Vec<i64> = s.errors().iter().map(|error| error.position).collect();
+    let positions: Vec<i32> = s.errors().iter().map(|error| error.position).collect();
     assert_eq!(positions, [7, 3]);
 }
 
@@ -960,6 +1174,57 @@ fn every_tier_computes_the_rows_of_the_scalar_oracle() {
         }
     }
     assert!(failed > 0, "no row failed");
+}
+
+/// A dense loop computes each row in its place, whatever part of the batch its
+/// steps of several vectors, its steps of one and its tail take.
+#[test]
+fn a_dense_loop_computes_every_row_in_its_place() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let (x, y) = (w.column(0, SqlType::DOUBLE), w.column(1, SqlType::DOUBLE));
+    let difference = w.call("SUB_DOUBLE", SqlType::DOUBLE, &[x, y]);
+    let (x, c) = (
+        w.column(0, SqlType::DOUBLE),
+        w.constant(SqlType::DOUBLE, &0.5f64.to_le_bytes()),
+    );
+    let less = w.call("SUB_DOUBLE", SqlType::DOUBLE, &[x, c]);
+    let (c, y) = (
+        w.constant(SqlType::DOUBLE, &0.5f64.to_le_bytes()),
+        w.column(1, SqlType::DOUBLE),
+    );
+    let rest = w.call("SUB_DOUBLE", SqlType::DOUBLE, &[c, y]);
+    let x = w.column(0, SqlType::DOUBLE);
+    let negated = w.call("NEG_DOUBLE", SqlType::DOUBLE, &[x]);
+    for root in [difference, less, rest, negated] {
+        w.root(root);
+    }
+    let mut s = state(&w, &tas);
+    let x: Vec<f64> = (0..70).map(|row| row as f64).collect();
+    let y: Vec<f64> = (0..70).map(|row| (row * row) as f64).collect();
+    for rows in 1..=70 {
+        let columns = [
+            fixed(SqlType::DOUBLE, &x[..rows]),
+            fixed(SqlType::DOUBLE, &y[..rows]),
+        ];
+        let of = |f: fn(f64, f64) -> f64| -> Vec<f64> {
+            x.iter()
+                .zip(&y)
+                .take(rows)
+                .map(|(&x, &y)| f(x, y))
+                .collect()
+        };
+        assert_eq!(
+            evaluate::<f64>(&mut s, &columns, rows),
+            [
+                of(|x, y| x - y),
+                of(|x, _| x - 0.5),
+                of(|_, y| 0.5 - y),
+                of(|x, _| -x),
+            ],
+            "{rows} rows"
+        );
+    }
 }
 
 /// A kernel over a sparse selection gathers its rows, computes them and

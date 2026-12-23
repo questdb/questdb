@@ -34,9 +34,10 @@ use std::simd::{Select, SimdElement};
 
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
+use crate::kernel::expr::ops::division::{div_small, Divisor, IntDivisor};
 use crate::kernel::expr::ops::kernels::{boolean, map1, splat, Lane, V};
 use crate::kernel::expr::ops::time::calendar::{
-    is_leap_year, quotient, split, Civil, Divisor, Micros, Nanos, Unit, INT_NULL, LONG_NULL,
+    is_leap_year, quotient, split, Civil, Micros, Nanos, Unit, INT_NULL, LONG_NULL,
 };
 use crate::kernel::expr::ops::time::{constant_text, timestamp_arg};
 use crate::kernel::expr::ops::Family;
@@ -88,10 +89,16 @@ fn units_of_day<U: Unit>(instant: V<i64>, width: i64) -> V<i32> {
 
 /// The instants since the last whole second.
 #[inline(always)]
-fn fraction<U: Unit>(instant: V<i64>) -> V<i32> {
+fn fraction<U: Unit>(instant: V<i64>) -> V<u32> {
     let (_, time) = split::<U>(instant);
     let seconds = quotient(time.cast::<u64>(), U::SECOND as u64);
-    (time - seconds.cast::<i64>() * splat(U::SECOND)).cast::<i32>()
+    (time - seconds.cast::<i64>() * splat(U::SECOND)).cast::<u32>()
+}
+
+/// The remainder by 60 of a number of minutes or seconds of a day.
+#[inline(always)]
+fn of_60(number: V<i32>) -> V<i32> {
+    number - div_small(number, 60) * splat(60)
 }
 
 /// The day of the week, from 0, of the days since 1970, where the day
@@ -101,7 +108,7 @@ fn day_of_week(day: V<i32>, first: i32) -> V<i32> {
     // a multiple of 7 that makes the number of every day positive
     const WEEKS: i32 = 7 * 100_000_000;
     let day = (day + splat(WEEKS + first)).cast::<u32>();
-    (day % splat(7)).cast::<i32>()
+    const { IntDivisor::of(7) }.remainder(day).cast::<i32>()
 }
 
 /// The day of the week from Monday, 1, to Sunday, 7.
@@ -120,8 +127,11 @@ pub fn day_of_week_from_sunday(day: V<i32>) -> V<i32> {
 /// is no day of the week, but decides the weeks of the year in Java.
 #[inline(always)]
 fn last_day_of_week(year: V<i32>) -> V<i32> {
-    let magnitude = |divisor: i32| (year / splat(divisor)).abs();
-    (year + magnitude(4) - magnitude(100) + magnitude(400)) % splat(7)
+    // Java takes the magnitudes of the quotients by 4, 100 and 400
+    let magnitude = year.abs();
+    let century = div_small(magnitude, 100);
+    let days = year + (magnitude >> splat(2)) - century + (century >> splat(2));
+    days - div_small(days, 7) * splat(7)
 }
 
 /// `CommonUtils.getWeeks`: the ISO weeks of a year.
@@ -139,7 +149,7 @@ pub fn iso_week(day: V<i32>, civil: &Civil) -> (V<i32>, V<i32>) {
     let (zero, one) = (splat(0), splat(1));
     // 0 in the last week of the year before
     let days = splat(10) + civil.day_of_year - iso_day_of_week(day);
-    let week = (days.cast::<u32>() / splat(7)).cast::<i32>();
+    let week = div_small(days, 7);
     let is_before = week.simd_lt(one);
     let is_next = week.simd_gt(weeks_of_year(civil.year));
     let last = weeks_of_year(civil.year - one);
@@ -156,21 +166,36 @@ int_part!(DayOfYear, U, |instant| civil::<U>(instant).day_of_year);
 int_part!(DaysInMonth, U, |instant| civil::<U>(instant)
     .days_in_month());
 int_part!(Hour, U, |instant| units_of_day::<U>(instant, U::HOUR));
-int_part!(Minute, U, |instant| units_of_day::<U>(instant, U::MINUTE)
-    % splat(60));
-int_part!(Second, U, |instant| units_of_day::<U>(instant, U::SECOND)
-    % splat(60));
-int_part!(MilliOfSecond, U, |instant| fraction::<U>(instant)
-    / splat(U::MILLI as i32));
-int_part!(MicroOfSecond, U, |instant| fraction::<U>(instant)
-    / splat(U::MICRO as i32));
+int_part!(Minute, U, |instant| of_60(units_of_day::<U>(
+    instant,
+    U::MINUTE
+)));
+int_part!(Second, U, |instant| of_60(units_of_day::<U>(
+    instant,
+    U::SECOND
+)));
+int_part!(MilliOfSecond, U, |instant| {
+    const { IntDivisor::of(U::MILLI as u32) }
+        .quotient(fraction::<U>(instant))
+        .cast()
+});
+int_part!(MicroOfSecond, U, |instant| {
+    const { IntDivisor::of(U::MICRO as u32) }
+        .quotient(fraction::<U>(instant))
+        .cast()
+});
 int_part!(NanoOfSecond, U, |instant| fraction::<U>(instant)
+    .cast::<i32>()
     * splat((Nanos::MICRO / U::MICRO) as i32));
-int_part!(MicroOfMilli, U, |instant| (fraction::<U>(instant)
-    / splat(U::MICRO as i32))
-    % splat(1000));
-int_part!(NanoOfMicro, U, |instant| fraction::<U>(instant)
-    % splat(U::MICRO as i32));
+int_part!(MicroOfMilli, U, |instant| {
+    let micros = const { IntDivisor::of(U::MICRO as u32) }.quotient(fraction::<U>(instant));
+    const { IntDivisor::of(1000) }.remainder(micros).cast()
+});
+int_part!(NanoOfMicro, U, |instant| {
+    const { IntDivisor::of(U::MICRO as u32) }
+        .remainder(fraction::<U>(instant))
+        .cast()
+});
 int_part!(IsoDayOfWeek, U, |instant| iso_day_of_week(
     split::<U>(instant).0
 ));
@@ -180,14 +205,14 @@ int_part!(DayOfWeekSundayFirst, U, |instant| day_of_week_from_sunday(
 int_part!(DayOfWeek, U, |instant| day_of_week_from_sunday(
     split::<U>(instant).0
 ));
-int_part!(Quarter, U, |instant| (civil::<U>(instant).month - splat(1))
-    / splat(3)
-    + splat(1));
+int_part!(Quarter, U, |instant| {
+    div_small(civil::<U>(instant).month + splat(2), 3)
+});
 int_part!(
     /// `getDecade`, which rounds towards the year 0.
     Decade,
     U,
-    |instant| civil::<U>(instant).year / splat(10)
+    |instant| div_small(civil::<U>(instant).year, 10)
 );
 int_part!(
     /// `getCentury`, whose centuries before the year 1 are one less than its
@@ -197,7 +222,7 @@ int_part!(
     U,
     |instant| {
         let year = civil::<U>(instant).year;
-        let century = year / splat(100);
+        let century = div_small(year, 100);
         let is_past = year.simd_gt(century * splat(100));
         let century = century + is_past.select(splat(1), splat(0));
         century - year.simd_lt(splat(1)).select(splat(1), splat(0))
@@ -209,8 +234,8 @@ int_part!(
     U,
     |instant| {
         let year = civil::<U>(instant).year;
-        let first = (year + splat(999)) / splat(1000) * splat(1000) - splat(999);
-        first / splat(1000) + splat(1)
+        let first = div_small(year + splat(999), 1000) * splat(1000) - splat(999);
+        div_small(first, 1000) + splat(1)
     }
 );
 int_part!(Week, U, |instant| {

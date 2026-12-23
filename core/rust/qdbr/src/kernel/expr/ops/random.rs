@@ -61,7 +61,6 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
-use crate::kernel::expr::host::Services;
 use crate::kernel::expr::ops::arith::DOUBLE_TOLERANCE;
 use crate::kernel::expr::ops::kernels::{splat, LANES, V};
 use crate::kernel::expr::ops::text::kernels::compute;
@@ -72,6 +71,7 @@ use crate::kernel::expr::prepared::{
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::random::Rnd;
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Mode, Op, Scope};
+use crate::kernel::expr::services::Services;
 use crate::kernel::expr::symbols::{Interner, Symbols};
 use crate::kernel::expr::types::{nulls, tag, SqlType};
 use crate::kernel::expr::vector::{Value, Vector};
@@ -1375,9 +1375,9 @@ impl PreparedKernel for AnyArray {
                 for (target, length) in shape.as_chunks_mut::<4>().0.iter_mut().zip(lengths) {
                     *target = length.to_le_bytes();
                 }
-                let shape = arena.commit(dims * 4)?.as_ptr() as i64;
-                let args = [self.position as i64, shape, dims as i64, self.limit as i64];
-                return Err(RowError::new(ErrorKind::RandomArraySize, args).into());
+                let args = [self.position as i64, self.limit as i64];
+                let error = RowError::new(ErrorKind::RandomArraySize, args);
+                return Err(error.with_data(arena.commit(dims * 4)?).into());
             }
             // the shape, and the elements from the next multiple of 8 on
             let shape_size = (dims * 4).next_multiple_of(8);

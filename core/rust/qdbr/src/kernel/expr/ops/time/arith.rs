@@ -37,10 +37,11 @@ use std::simd::Select;
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::{ErrorKind, RowError};
+use crate::kernel::expr::ops::division::{Divisor, IntDivisor};
 use crate::kernel::expr::ops::kernels::{kernel2, map2, splat, Operand, ALL_LANES, V};
 use crate::kernel::expr::ops::time::calendar::{
     bounded_year_start, day_start, days_before_month, days_in_month, is_leap_year, split,
-    year_start, Civil, Divisor, Lanes, Micros, Nanos, Unit, INT_NULL, LONG_NULL,
+    year_start, Civil, Lanes, Micros, Nanos, Unit, INT_NULL, LONG_NULL,
 };
 use crate::kernel::expr::ops::time::rows::map_rows;
 use crate::kernel::expr::ops::time::{constant_text, imm, is_constant, timestamp_arg};
@@ -68,7 +69,7 @@ fn add_months<U: Unit>(instant: V<i64>, months: V<i32>) -> V<i64> {
     let civil = Civil::of(day);
     // months from January of the year, which Java adds in 32 bits
     let sum = civil.month - splat(1) + months;
-    let years = sum / splat(12);
+    let years = const { IntDivisor::of(12) }.div(sum);
     let month = sum - years * splat(12);
     // rounds down: -1 is December of the year before
     let is_before = month.simd_lt(splat(0));
@@ -120,7 +121,7 @@ pub fn add<U: Unit>(unit: u8, instant: V<i64>, count: V<i32>) -> V<i64> {
     match unit {
         b'M' => add_months::<U>(instant, count),
         b'y' => add_years::<U>(instant, count),
-        b'n' if U::MICRO == 1 => instant + (count / splat(1000)).cast::<i64>(),
+        b'n' if U::MICRO == 1 => instant + const { IntDivisor::of(1000) }.div(count).cast::<i64>(),
         _ => {
             let width = width::<U>(unit);
             if width == 0 {
@@ -143,7 +144,7 @@ pub fn is_add_unit(unit: u8) -> bool {
 /// The months between the instants of each lane, as `getMonthsBetween` counts
 /// them.
 #[inline(always)]
-fn months_between<U: Unit>(a: V<i64>, b: V<i64>) -> V<i64> {
+fn months_between<U: Unit>(a: V<i64>, b: V<i64>) -> V<i32> {
     let is_reversed = b.simd_lt(a);
     let (from, to) = (is_reversed.select(b, a), is_reversed.select(a, b));
     #[inline(always)]
@@ -155,7 +156,8 @@ fn months_between<U: Unit>(a: V<i64>, b: V<i64>) -> V<i64> {
     }
     let (from_month, from_rest) = month_and_rest::<U>(from);
     let (to_month, to_rest) = month_and_rest::<U>(to);
-    (to_month - from_month).cast::<i64>() - from_rest.simd_gt(to_rest).select(splat(1), splat(0))
+    let is_partial = from_rest.simd_gt(to_rest).cast::<i32>();
+    to_month - from_month - is_partial.select(splat(1), splat(0))
 }
 
 /// `getPeriodBetween(unit)` of each lane, neither of whose instants is NULL.
@@ -165,8 +167,10 @@ fn between<U: Unit>(unit: u8, a: V<i64>, b: V<i64>) -> V<i64> {
     // Math.abs: the smallest LONG is its own absolute value
     let distance = (a - b).abs();
     match unit {
-        b'M' => months_between::<U>(a, b),
-        b'y' => const { Divisor::of(12) }.div(months_between::<U>(a, b)),
+        b'M' => months_between::<U>(a, b).cast(),
+        b'y' => const { IntDivisor::of(12) }
+            .div(months_between::<U>(a, b))
+            .cast(),
         b'n' => distance * splat(Nanos::MICRO / U::MICRO),
         b'u' => const { Divisor::of(U::MICRO) }.div(distance),
         b'T' => const { Divisor::of(U::MILLI) }.div(distance),
@@ -260,9 +264,12 @@ fn add_any<U: Unit>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<
             let units = units.gather(rows, enable);
             let count = counts.gather(rows, enable);
             let instant = instants.gather(rows, enable);
-            let sum = by_unit(units, enable.to_bitmask(), |unit| {
-                add::<U>(unit, instant, count)
-            });
+            let sum = by_unit(
+                units,
+                enable.to_bitmask(),
+                #[inline(always)]
+                |unit| add::<U>(unit, instant, count),
+            );
             let is_null = instant.simd_eq(splat(LONG_NULL));
             let ok = !count.simd_eq(splat(INT_NULL));
             (is_null.select(splat(LONG_NULL), sum), ok.to_bitmask())
@@ -301,7 +308,12 @@ fn between_rows<U: Unit, const A: bool, const B: bool, const IS_CONSTANT: bool>(
             let is_null = nulls(a, b);
             let (a, is_a) = to_nanos::<A>(a);
             let (b, is_b) = to_nanos::<B>(b);
-            let between = by_unit(units, enable.to_bitmask(), |unit| between::<U>(unit, a, b));
+            let between = by_unit(
+                units,
+                enable.to_bitmask(),
+                #[inline(always)]
+                |unit| between::<U>(unit, a, b),
+            );
             let is_unread = is_null & Lanes::splat(!IS_CONSTANT);
             let ok = is_unread | (is_a & is_b);
             (is_null.select(splat(LONG_NULL), between), ok.to_bitmask())

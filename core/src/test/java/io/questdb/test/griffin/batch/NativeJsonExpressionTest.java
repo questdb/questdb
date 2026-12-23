@@ -46,7 +46,7 @@ import java.util.regex.Pattern;
  */
 public class NativeJsonExpressionTest extends AbstractCairoTest {
     /** A string that is ASCII but for a character it writes as an escape. */
-    private static final Pattern ASCII_ESCAPE = Pattern.compile("\"[\\p{ASCII}&&[^\"]]*\\\\u00e9");
+    private static final Pattern ASCII_ESCAPE = Pattern.compile("\"[\\p{ASCII}&&[^\"]]*\\\\u(?!00[0-7]|[dD][89a-fA-F])[0-9a-fA-F]{4}");
     private static final String COLUMNS = "v, s, n";
     private static final String[] TYPES = {
             "BOOLEAN", "SHORT", "INT", "LONG", "FLOAT", "DOUBLE", "DATE", "TIMESTAMP", "TIMESTAMP_NS", "IPv4", "VARCHAR", "STRING"

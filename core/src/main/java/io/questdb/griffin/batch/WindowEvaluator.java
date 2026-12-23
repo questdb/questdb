@@ -41,6 +41,7 @@ import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.kernel.NativeExpressions;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
@@ -303,9 +304,9 @@ public final class WindowEvaluator implements QuietCloseable, WindowSPI {
         for (int i = 0, n = sources.size(); i < n; i++) {
             final int column = sources.getQuick(i);
             if (column >= 0) {
-                final RuntimeException error = rows.getColumn(column).rowError(row);
-                if (error != null) {
-                    throw error;
+                final long error = rows.getColumn(column).errorAddress(row);
+                if (error != 0) {
+                    throw NativeExpressions.cellError(error);
                 }
             }
         }

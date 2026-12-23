@@ -27,13 +27,19 @@
 //! division of doubles, whose results are exact where the operands are small
 //! enough, and leave the other lanes to scalar code. AArch64 processors divide
 //! a pair of longs as fast as a pair of doubles, so there scalar code divides
-//! all of them.
+//! all of them. A divisor that all rows share is a [`Divisor`], which multiplies.
+//!
+//! A constant divisor of 32-bit numbers is an [`IntDivisor`], or that of
+//! [`div_small`] where the numbers are small. The operators `/` and `%` of
+//! vectors are no substitute: the compiler leaves them out of a long formula,
+//! and there they divide by an unknown number, lane by lane.
 
 use std::simd::cmp::SimdPartialOrd;
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
-use std::simd::{Mask, Select, StdFloat};
+use std::simd::{Mask, Select, Simd, StdFloat, ToBytes};
 
-use crate::kernel::expr::ops::kernels::{per_lane2, splat, LANES, V};
+use crate::kernel::expr::ops::cast::d2i;
+use crate::kernel::expr::ops::kernels::{per_lane1, per_lane2, splat, LANES, V};
 
 /// Up to this magnitude, a double holds an integer in its low bits once it
 /// adds [`SHIFT`], and the quotient of two integers truncates exactly.
@@ -48,14 +54,14 @@ const INTEGRAL: f64 = (1u64 << 52) as f64;
 pub fn div_int(a: V<i32>, b: V<i32>, is_null: Mask<i32, LANES>, null: i32) -> V<i32> {
     // A quotient lies at least 1 / b below the next integer, and its rounding
     // moves it by less, since `a` has fewer than 53 bits.
-    let quotient = (a.cast::<f64>() / b.cast::<f64>()).cast::<i32>();
+    let quotient = d2i(a.cast::<f64>() / b.cast::<f64>());
     is_null.select(splat(null), quotient)
 }
 
 /// The remainder of [`div_int`], which has the sign of `a`.
 #[inline(always)]
 pub fn rem_int(a: V<i32>, b: V<i32>, is_null: Mask<i32, LANES>, null: i32) -> V<i32> {
-    let quotient = (a.cast::<f64>() / b.cast::<f64>()).cast::<i32>();
+    let quotient = d2i(a.cast::<f64>() / b.cast::<f64>());
     is_null.select(splat(null), a - quotient * b)
 }
 
@@ -95,8 +101,10 @@ pub fn rem_long(a: V<i64>, b: V<i64>, is_null: Mask<i64, LANES>, null: i64) -> V
 pub fn rem_double(a: V<f64>, b: V<f64>) -> V<f64> {
     let (x, y) = (a.abs(), b.abs());
     let quotient = x / y;
-    // false for a NaN, a divisor 0 and an infinite dividend too
-    if (quotient.simd_lt(splat(INTEGRAL)) & y.is_finite()).all() {
+    let is_exact = quotient.simd_lt(splat(INTEGRAL)) & y.is_finite();
+    // the remainder is a NaN, which the formula computes too
+    let is_undefined = !x.is_finite() | !y.simd_gt(splat(0.0));
+    if (is_exact | is_undefined).all() {
         // The quotient may round up to the next integer, which makes the
         // difference negative. Either difference is a multiple of the unit of
         // `y` no larger than `y`, or is `x`, so that the multiply-add and the
@@ -127,6 +135,210 @@ pub fn to_double(x: V<i64>) -> V<f64> {
 #[inline(always)]
 pub fn to_long(x: V<f64>) -> V<i64> {
     (x + splat(SHIFT)).to_bits().cast::<i64>() - splat(SHIFT.to_bits() as i64)
+}
+
+/// A divisor from 1 to 2^63 - 1 that a query chooses.
+#[derive(Copy, Clone, Debug)]
+pub struct Divisor {
+    pub value: i64,
+    /// `2^(63 + bits) / value`, rounded up, where `2^bits` is the smallest
+    /// power of two not below `value`. It exceeds the quotient by less than
+    /// 1, and so errs by less than `1 / value` on a dividend of 63 bits.
+    multiplier: u64,
+    /// `bits - 1`.
+    shift: u32,
+}
+
+impl Divisor {
+    /// The divisor `value`, or `None` when it is not positive.
+    pub const fn new(value: i64) -> Option<Self> {
+        if value <= 0 {
+            return None;
+        }
+        if value == 1 {
+            // the high half of the product with 2^64 - 1 is the dividend
+            // less 1, or 0, so `floor_mod` asks for no quotient by 1
+            return Some(Self { value, multiplier: 0, shift: 0 });
+        }
+        let bits = 64 - (value as u64 - 1).leading_zeros();
+        let multiplier = (1u128 << (63 + bits)) / value as u128 + 1;
+        Some(Self {
+            value,
+            multiplier: multiplier as u64,
+            shift: bits - 1,
+        })
+    }
+
+    /// The constant divisor `value`, which is positive.
+    pub const fn of(value: i64) -> Self {
+        match Self::new(value) {
+            Some(divisor) => divisor,
+            None => panic!("a divisor is positive"),
+        }
+    }
+
+    /// The quotient of each lane, rounded down.
+    #[inline(always)]
+    pub fn floor_div(self, dividend: V<i64>) -> V<i64> {
+        if self.value == 1 {
+            return dividend;
+        }
+        let sign = dividend >> splat(63);
+        let magnitude = (dividend ^ sign).cast::<u64>();
+        let quotient = multiply_high(magnitude, self.multiplier) >> splat(self.shift as u64);
+        quotient.cast::<i64>() ^ sign
+    }
+
+    /// The quotient of each lane, rounded towards 0, as Java's `/`.
+    #[inline(always)]
+    pub fn div(self, dividend: V<i64>) -> V<i64> {
+        if self.value == 1 {
+            return dividend;
+        }
+        let sign = dividend >> splat(63);
+        // 2^63 for the smallest LONG, whose quotient is exact as well when
+        // the divisor is even: its remainder is even, so not the largest
+        let magnitude = ((dividend ^ sign) - sign).cast::<u64>();
+        let quotient = multiply_high(magnitude, self.multiplier) >> splat(self.shift as u64);
+        (quotient.cast::<i64>() ^ sign) - sign
+    }
+
+    /// The remainder of [`Self::div`] in each lane, as Java's `%`.
+    #[inline(always)]
+    pub fn rem(self, dividend: V<i64>) -> V<i64> {
+        if cfg!(target_arch = "aarch64") && self.value != 1 {
+            // as in `floor_mod`
+            return per_lane1(dividend, |dividend| {
+                let sign = dividend >> 63;
+                let magnitude = dividend.unsigned_abs();
+                let quotient = high_product(magnitude, self.multiplier) >> self.shift;
+                let remainder = magnitude - quotient * self.value as u64;
+                (remainder as i64 ^ sign) - sign
+            });
+        }
+        dividend - self.div(dividend) * splat(self.value)
+    }
+
+    /// `Math.floorMod` of each lane, from 0 to the divisor less 1.
+    #[inline(always)]
+    pub fn floor_mod(self, dividend: V<i64>) -> V<i64> {
+        if cfg!(target_arch = "aarch64") && self.value != 1 {
+            // both products are scalar there, so the lanes stay in those
+            // registers between them
+            return per_lane1(dividend, |dividend| {
+                let sign = dividend >> 63;
+                let magnitude = (dividend ^ sign) as u64;
+                let quotient = high_product(magnitude, self.multiplier) >> self.shift;
+                dividend.wrapping_sub((quotient as i64 ^ sign).wrapping_mul(self.value))
+            });
+        }
+        dividend - self.floor_div(dividend) * splat(self.value)
+    }
+}
+
+/// The high 64 bits of the product.
+#[inline(always)]
+fn high_product(a: u64, b: u64) -> u64 {
+    ((a as u128 * b as u128) >> 64) as u64
+}
+
+/// The high 64 bits of each product. No instruction set multiplies vectors of
+/// 64-bit numbers to 128 bits: AArch64 has an instruction for one lane, which
+/// takes less than products of 32-bit halves.
+#[inline(always)]
+fn multiply_high(a: V<u64>, b: u64) -> V<u64> {
+    if cfg!(target_arch = "aarch64") {
+        return per_lane1(a, |a| high_product(a, b));
+    }
+    let low = splat(0xFFFF_FFFFu64);
+    let half = splat(32);
+    let (a_low, a_high) = (a & low, a >> half);
+    let (b_low, b_high) = (splat(b & 0xFFFF_FFFF), splat(b >> 32));
+    let middle = a_high * b_low + ((a_low * b_low) >> half);
+    let carry = a_low * b_high + (middle & low);
+    a_high * b_high + (middle >> half) + (carry >> half)
+}
+
+/// A constant divisor of 32-bit numbers.
+#[derive(Copy, Clone, Debug)]
+pub struct IntDivisor {
+    value: u32,
+    /// `2^(31 + bits) / value`, rounded up, where `2^bits` is the smallest
+    /// power of two not below `value`. As that of a [`Divisor`], it errs by
+    /// less than `1 / value` on a dividend of up to 2^31.
+    multiplier: u32,
+    /// `bits - 1`.
+    shift: u32,
+}
+
+impl IntDivisor {
+    /// The divisor `value`, from 1 to 2^31.
+    pub const fn of(value: u32) -> Self {
+        assert!(value > 0 && value <= 1 << 31);
+        if value == 1 {
+            // `quotient` is the dividend
+            return Self { value, multiplier: 0, shift: 0 };
+        }
+        let bits = 32 - (value - 1).leading_zeros();
+        Self {
+            value,
+            multiplier: ((1u64 << (31 + bits)) / value as u64 + 1) as u32,
+            shift: bits - 1,
+        }
+    }
+
+    /// The quotient of each lane, from 0 to 2^31.
+    #[inline(always)]
+    pub fn quotient(self, dividend: V<u32>) -> V<u32> {
+        if self.value == 1 {
+            return dividend;
+        }
+        multiply_high_int(dividend, self.multiplier) >> splat(self.shift)
+    }
+
+    /// The remainder of [`Self::quotient`].
+    #[inline(always)]
+    pub fn remainder(self, dividend: V<u32>) -> V<u32> {
+        dividend - self.quotient(dividend) * splat(self.value)
+    }
+
+    /// The quotient of any INT, rounded towards 0, as Java's `/`.
+    #[inline(always)]
+    pub fn div(self, dividend: V<i32>) -> V<i32> {
+        let sign = dividend >> splat(31);
+        let magnitude = ((dividend ^ sign) - sign).cast::<u32>();
+        (self.quotient(magnitude).cast::<i32>() ^ sign) - sign
+    }
+}
+
+/// Each lane, of a magnitude of at most 2^22, divided by the constant
+/// `divisor`, from 2 on, and rounded towards 0, as Java's `/`. It takes half
+/// the instructions of an [`IntDivisor`].
+///
+/// The reciprocal and the product exceed the quotient by a relative error of
+/// less than 2^-22, and so by less than `1 / divisor`, the least distance of
+/// a quotient from the next integer.
+#[inline(always)]
+pub fn div_small(dividend: V<i32>, divisor: i32) -> V<i32> {
+    let reciprocal = (1.0 / divisor as f32).next_up();
+    // SAFETY: the quotient of any INT by 2 or more is an INT.
+    unsafe { (dividend.cast::<f32>() * splat(reciprocal)).to_int_unchecked() }
+}
+
+/// The high 32 bits of each product.
+#[inline(always)]
+fn multiply_high_int(a: V<u32>, b: u32) -> V<u32> {
+    if cfg!(target_arch = "aarch64") {
+        return ((a.cast::<u64>() * splat(b as u64)) >> splat(32)).cast();
+    }
+    // x86 multiplies the even 32-bit lanes to 64 bits, so that widening the
+    // lanes would only move them back and forth
+    let (half, low) = (Simd::splat(32), Simd::splat(0xFFFF_FFFF));
+    let b = Simd::splat(b as u64);
+    let pairs = Simd::<u64, { LANES / 2 }>::from_ne_bytes(a.to_ne_bytes());
+    let even = ((pairs & low) * b) >> half;
+    let odd = ((pairs >> half) * b) & !low;
+    V::from_ne_bytes((even | odd).to_ne_bytes())
 }
 
 #[cfg(test)]
@@ -238,6 +450,110 @@ mod tests {
                     a[lane],
                     b[lane],
                     out[lane]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_int_divisor_divides_as_scalars() {
+        const LAST: u32 = 1 << 31;
+        let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+        let mut divisors = vec![1, 2, 3, 7, 10, 12, 60, 100, 1_000, 146_097, 1_000_000];
+        divisors.extend([LAST / 2 - 1, LAST / 2, LAST / 2 + 1, LAST - 1, LAST]);
+        divisors.extend((0..2_000).map(|_| (rng.next_u32() >> rng.random_range(1..32)).max(1)));
+        for value in divisors {
+            let divisor = IntDivisor::of(value);
+            for round in 0..200 {
+                // The error grows with the dividend, so that the last multiple
+                // and the dividend before it are the first to go wrong.
+                let multiple = match round {
+                    0 => LAST / value,
+                    1 => LAST / value - 1,
+                    2 => 1,
+                    _ => rng.random_range(0..=LAST / value),
+                } * value;
+                let mut lanes = [0, 1, LAST - 1, LAST, 0, 0, 0, 0];
+                for (at, lane) in lanes[4..].iter_mut().enumerate() {
+                    *lane = (multiple + at as u32).saturating_sub(1).min(LAST);
+                }
+                let dividend = V::from_array(lanes);
+                let quotients = divisor.quotient(dividend);
+                let remainders = divisor.remainder(dividend);
+                let positive = divisor.div(dividend.cast());
+                let negative = divisor.div(-dividend.cast::<i32>());
+                for (lane, n) in lanes.into_iter().enumerate() {
+                    assert_eq!(quotients[lane], n / value, "{n} / {value}");
+                    assert_eq!(remainders[lane], n % value, "{n} % {value}");
+                    let (n, value) = (n as i32, value as i32);
+                    if value > 0 {
+                        assert_eq!(positive[lane], n / value, "{n} / {value}");
+                        let n = n.wrapping_neg();
+                        assert_eq!(negative[lane], n / value, "{n} / {value}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_ints_divide_as_scalars() {
+        const LAST: i32 = 1 << 22;
+        for divisor in [2, 3, 7, 10, 60, 100, 1_000, 1_461, LAST - 1, LAST] {
+            for multiple in (0..=LAST).step_by(divisor as usize) {
+                let near = [multiple - 1, multiple, (multiple + 1).min(LAST)];
+                let mut lanes = [LAST; LANES];
+                lanes[..3].copy_from_slice(&near);
+                lanes[3..6].copy_from_slice(&near.map(|lane| -lane));
+                let quotients = div_small(V::from_array(lanes), divisor);
+                for (lane, n) in lanes.into_iter().enumerate() {
+                    assert_eq!(quotients[lane], n / divisor, "{n} / {divisor}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_divisor_divides_as_scalars() {
+        let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+        let mut divisors = vec![1, 2, 3, 7, 1_000, 86_400_000_000, 604_800_000_000_000];
+        divisors.extend([1 << 32, (1 << 62) - 1, 1 << 62, i64::MAX - 1, i64::MAX]);
+        divisors
+            .extend((0..2_000).map(|_| (rng.next_u64() >> rng.random_range(1..64)).max(1) as i64));
+        for value in divisors {
+            let divisor = Divisor::of(value);
+            for round in 0..20 {
+                let lanes = std::array::from_fn(|lane| match (round, lane) {
+                    (0, _) => [i64::MIN, i64::MIN + 1, -2, -1, 0, 1, i64::MAX - 1, i64::MAX][lane],
+                    // around a multiple of the divisor
+                    (1..10, _) => (rng.next_u64() as i64 / value * value)
+                        .wrapping_add(rng.random_range(-1..2)),
+                    _ => rng.next_u64() as i64 >> rng.random_range(0..64),
+                });
+                let dividend = V::from_array(lanes);
+                let expected = lanes.map(|lane| lane.div_euclid(value));
+                assert_eq!(
+                    divisor.floor_div(dividend).to_array(),
+                    expected,
+                    "{lanes:?} / {value}"
+                );
+                let expected = lanes.map(|lane| lane.rem_euclid(value));
+                assert_eq!(
+                    divisor.floor_mod(dividend).to_array(),
+                    expected,
+                    "{lanes:?} % {value}"
+                );
+                let expected = lanes.map(|lane| lane % value);
+                assert_eq!(
+                    divisor.rem(dividend).to_array(),
+                    expected,
+                    "{lanes:?} % {value}"
+                );
+                let expected = lanes.map(|lane| lane / value);
+                assert_eq!(
+                    divisor.div(dividend).to_array(),
+                    expected,
+                    "{lanes:?} / {value}"
                 );
             }
         }

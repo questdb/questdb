@@ -41,7 +41,9 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
+import io.questdb.griffin.plan.logical.JoinOrderHints;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
@@ -69,6 +71,7 @@ final class OptimiserContext implements Mutable {
     private final CallBinder callBinder;
     private final CharacterStore characterStore;
     private final TableFunctionSources functionSources;
+    private final JoinOrderHints joinOrderHints;
     private final BoundExpressionRewriter rewriter;
     private final PlanNodePools planNodes;
     private final UniqueColumnNames inputAliases = new UniqueColumnNames();
@@ -87,6 +90,7 @@ final class OptimiserContext implements Mutable {
             TableFunctionSources functionSources,
             PlanNodePools planNodes,
             PlanTables planTables,
+            JoinOrderHints joinOrderHints,
             CharacterStore characterStore
     ) {
         this.characterStore = characterStore;
@@ -95,6 +99,7 @@ final class OptimiserContext implements Mutable {
         this.rewriter = rewriter;
         this.callBinder = callBinder;
         this.functionSources = functionSources;
+        this.joinOrderHints = joinOrderHints;
     }
 
     /**
@@ -203,6 +208,13 @@ final class OptimiserContext implements Mutable {
 
     TableFunctionSources getFunctionSources() {
         return functionSources;
+    }
+
+    /**
+     * Where the optimiser records the join_order hints it ignores, for EXPLAIN.
+     */
+    JoinOrderHints getJoinOrderHints() {
+        return joinOrderHints;
     }
 
     BoundExpressionRewriter getRewriter() {
@@ -350,6 +362,16 @@ final class OptimiserContext implements Mutable {
     }
 
     /**
+     * A join of the plan alone, for the steps that join it.
+     */
+    JoinPlan joinOf(LogicalPlan input, int position) {
+        final JoinPlan join = planNodes.joins.next().of(position);
+        join.addInput(planNodes.joinInputs.next().of(input, JoinKind.CROSS, null, position));
+        join.getOutput().copyFrom(input.getOutput());
+        return join;
+    }
+
+    /**
      * The name of the column of a join's {@code output}, qualified by the input it comes from.
      */
     CharSequence joinedName(OutputSchema output, int columnId) {
@@ -359,13 +381,10 @@ final class OptimiserContext implements Mutable {
 
     /**
      * Records that the ON residual of the outer step decides its NULL extension, see
-     * {@link JoinNullExtension#BY_ON_RESIDUAL}: the keys of the step hold for every row the steps after it keep. An ON
-     * clause without a residual matches every pair of rows.
+     * {@link JoinNullExtension#BY_ON_RESIDUAL}: the keys of the step hold for every row the steps after it keep.
      */
     void nullExtendByOnResidual(JoinInput step) {
-        if (step.getOnResidual() == null) {
-            step.setOnResidual(planNodes.constants.next().ofBoolean(true, step.getPosition()));
-        }
+        requireOnResidual(step);
         step.setNullExtension(JoinNullExtension.BY_ON_RESIDUAL);
     }
 
@@ -399,6 +418,16 @@ final class OptimiserContext implements Mutable {
      */
     void recordSharedSource() {
         hasSharedSources = true;
+    }
+
+    /**
+     * Gives the step a constant-true ON residual when it has none: an ON clause without a residual matches every pair
+     * of rows.
+     */
+    void requireOnResidual(JoinInput step) {
+        if (step.getOnResidual() == null) {
+            step.setOnResidual(planNodes.constants.next().ofBoolean(true, step.getPosition()));
+        }
     }
 
     /**

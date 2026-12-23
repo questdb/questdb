@@ -205,6 +205,8 @@ final class BatchRows implements QuietCloseable {
 
     static final class FixedWidthState implements QuietCloseable {
         private final ObjList<DirectLongList> chunks = new ObjList<>();
+        // the chunks that hold no memory, for the next ones the rows need
+        private final ObjList<DirectLongList> freeChunks = new ObjList<>();
         private final long longsPerRow;
         private MemoryTracker tracker;
         private long size;
@@ -219,7 +221,8 @@ final class BatchRows implements QuietCloseable {
 
         long append() {
             if (size % CHUNK_ROW_COUNT == 0) {
-                final DirectLongList chunk = new DirectLongList(0, MemoryTag.NATIVE_DEFAULT, true);
+                final DirectLongList chunk = freeChunks.size() > 0 ? freeChunks.popLast()
+                        : new DirectLongList(0, MemoryTag.NATIVE_DEFAULT, true);
                 chunks.add(chunk);
                 chunk.setMemoryTracker(tracker);
             }
@@ -231,7 +234,12 @@ final class BatchRows implements QuietCloseable {
 
         @Override
         public void close() {
-            Misc.freeObjListAndClear(chunks);
+            for (int i = 0, n = chunks.size(); i < n; i++) {
+                if (chunks.getQuick(i) != null) {
+                    releaseChunk(i);
+                }
+            }
+            chunks.clear();
             tracker = null;
             size = 0;
         }
@@ -241,7 +249,10 @@ final class BatchRows implements QuietCloseable {
         }
 
         void releaseChunk(int chunkIndex) {
-            chunks.getQuick(chunkIndex).close();
+            final DirectLongList chunk = chunks.getQuick(chunkIndex);
+            chunks.setQuick(chunkIndex, null);
+            chunk.close();
+            freeChunks.add(chunk);
         }
     }
 }

@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.optimiser;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -41,6 +42,7 @@ import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.GuardedReadPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
@@ -69,7 +71,8 @@ import io.questdb.std.ObjectPool;
 
 /**
  * Removes the columns no consumer reads, starting from the root's output, with the window calls that
- * compute them, and lays out the outputs of scans, joins and windows over the surviving columns.
+ * compute them, and lays out the outputs of scans, joins and windows over the surviving columns. A projection under
+ * each sort and hash build leaves out the columns that only their input itself reads.
  */
 final class ColumnPruning implements OptimiserPass {
     private final AggregateInputOrder aggregateInputOrder;
@@ -77,6 +80,8 @@ final class ColumnPruning implements OptimiserPass {
     private final IntHashSet childInputIds = new IntHashSet();
     private final ColumnReads columnReads;
     private final OptimiserContext context;
+    // the columns that the sorts and hash builds around the pruned plan copy, those of the innermost last
+    private final IntList copiedColumnIds = new IntList();
     private final ObjectPool<ProjectPlan> narrowingProjects;
     private final ProjectionMerge projectionMerge;
     private final ObjList<LogicalPlan> pruneAncestors;
@@ -85,7 +90,6 @@ final class ColumnPruning implements OptimiserPass {
     private final IntList retainedColumnIndexes;
     private final BitSet retainedColumns = new BitSet();
     private final IntHashSet retainedProjectOutputIds = new IntHashSet();
-    private final IntList sortRequiredColumnIds = new IntList();
     private final ObjList<BoundExpression> tmpExpressions;
     private final OutputSchema tmpSchema;
     private LogicalPlan joinInputPlan;
@@ -159,12 +163,25 @@ final class ColumnPruning implements OptimiserPass {
         childInputIds.clear();
         retainedColumns.clear();
         retainedProjectOutputIds.clear();
-        sortRequiredColumnIds.clear();
+        copiedColumnIds.clear();
     }
 
     @Override
     public String getName() {
         return "column pruning";
+    }
+
+    /**
+     * Adds the output columns of the plan that a plan above it reads.
+     */
+    private void addCopiedColumns(LogicalPlan plan) {
+        final OutputSchema output = plan.getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            final int columnId = output.getColumnId(i);
+            if (requiredColumnIds.contains(columnId)) {
+                copiedColumnIds.add(columnId);
+            }
+        }
     }
 
     private void alignScanColumns(ProjectPlan project) {
@@ -294,6 +311,17 @@ final class ColumnPruning implements OptimiserPass {
         return false;
     }
 
+    /**
+     * Whether the step hashes a copy of its input's rows, unless it builds the inputs before it instead. Only the batch
+     * engine copies them: the page frame engine reads them in place where it can. A SEMI or ANTI step keeps the keys
+     * alone, and a step without keys copies whole frames of the table it scans.
+     */
+    private boolean isBuilt(JoinInput step) {
+        final JoinKind type = step.getJoinType();
+        return step.isKeyed() && !type.isTemporal() && !type.isFiltering()
+                && context.getExecutionContext().getQueryEngine() == QueryEngine.BATCH;
+    }
+
     // A filter or join reads a non-projectable table function's full record; narrowing it would only add a mapping.
     private boolean isUnnarrowedFunctionSource(FunctionSourcePlan source) {
         if (source.isProjectable()) {
@@ -301,6 +329,27 @@ final class ColumnPruning implements OptimiserPass {
         }
         final int depth = pruneAncestors.size();
         return source == joinInputPlan || depth > 1 && pruneAncestors.getQuick(depth - 2) instanceof FilterPlan;
+    }
+
+    /**
+     * Selects the copied columns from {@code mark} on when the pruned plan outputs others too, which only the plan
+     * itself reads, as a filter does; returns the plan otherwise.
+     */
+    private LogicalPlan narrowToCopied(LogicalPlan plan, int mark, int position) {
+        final OutputSchema output = plan.getOutput();
+        final int count = copiedColumnIds.size();
+        if (count - mark == output.getColumnCount()) {
+            return plan;
+        }
+        final ProjectPlan projection = narrowingProjects.next().of(plan, position);
+        for (int i = mark; i < count; i++) {
+            final int index = output.getColumnIndexById(copiedColumnIds.getQuick(i));
+            assert index >= 0;
+            projection.getExpressions().add(context.columnAt(output, index, position));
+            projection.getOutput().addColumnFrom(output, index);
+        }
+        projection.getOutput().setTimestampColumnId(output.getTimestampColumnId());
+        return projection;
     }
 
     private void permuteColumnsBelow(ProjectPlan project) {
@@ -341,7 +390,7 @@ final class ColumnPruning implements OptimiserPass {
 
     private LogicalPlan prune(LogicalPlan root) throws SqlException {
         pruneAncestors.clear();
-        sortRequiredColumnIds.clear();
+        copiedColumnIds.clear();
         prunedRoot = root;
         columnReads.of(root, requiredColumnIds);
         try {
@@ -350,6 +399,20 @@ final class ColumnPruning implements OptimiserPass {
         } finally {
             prunedRoot = null;
             columnReads.clear();
+        }
+    }
+
+    /**
+     * Prunes the input of a step whose hash table copies it, down to the columns something above the input reads.
+     */
+    private void pruneBuildInput(JoinInput step) throws SqlException {
+        final int mark = copiedColumnIds.size();
+        try {
+            addCopiedColumns(step.getInput());
+            pruneColumns(step.getInput());
+            step.setInput(narrowToCopied(step.getInput(), mark, step.getPosition()));
+        } finally {
+            copiedColumnIds.setPos(mark);
         }
     }
 
@@ -457,7 +520,11 @@ final class ColumnPruning implements OptimiserPass {
                         final JoinInput step = ordered.getQuick(i);
                         if (step.getInput() != null) {
                             joinInputPlan = step.getInput();
-                            pruneColumns(step.getInput());
+                            if (i > 0 && isBuilt(step)) {
+                                pruneBuildInput(step);
+                            } else {
+                                pruneColumns(step.getInput());
+                            }
                         }
                     }
                 } finally {
@@ -552,35 +619,19 @@ final class ColumnPruning implements OptimiserPass {
                 columnReads.collectInputReads(sort);
                 if (sort.getChild() instanceof LatestByPlan || sort.getChild() instanceof FilterPlan) {
                     final LogicalPlan input = sort.getChild();
-                    final OutputSchema output = input.getOutput();
-                    final int mark = sortRequiredColumnIds.size();
+                    final int mark = copiedColumnIds.size();
                     try {
-                        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
-                            final int columnId = output.getColumnId(i);
-                            if (requiredColumnIds.contains(columnId)) {
-                                sortRequiredColumnIds.add(columnId);
-                            }
-                        }
-                        final int keptCount = sortRequiredColumnIds.size() - mark;
+                        addCopiedColumns(input);
                         pruneColumns(input);
-                        final OutputSchema prunedOutput = input.getOutput();
-                        if (keptCount < prunedOutput.getColumnCount()) {
-                            final ProjectPlan projection = narrowingProjects.next().of(input, plan.getPosition());
-                            // Predicate and partition keys need not occupy the sorted record.
-                            for (int i = 0; i < keptCount; i++) {
-                                final int columnId = sortRequiredColumnIds.getQuick(mark + i);
-                                final int index = prunedOutput.getColumnIndexById(columnId);
-                                assert index >= 0;
-                                projection.getExpressions().add(context.columnAt(prunedOutput, index, plan.getPosition()));
-                                projection.getOutput().addColumnFrom(prunedOutput, index);
-                            }
-                            projection.getOutput().setTimestampColumnId(prunedOutput.getTimestampColumnId());
-                            sort.replaceInput(0, projection);
+                        // Predicate and partition keys need not occupy the sorted record.
+                        final LogicalPlan narrowed = narrowToCopied(input, mark, plan.getPosition());
+                        if (narrowed != input) {
+                            sort.replaceInput(0, narrowed);
                         } else {
                             sort.deriveOutput();
                         }
                     } finally {
-                        sortRequiredColumnIds.setPos(mark);
+                        copiedColumnIds.setPos(mark);
                     }
                     return;
                 }

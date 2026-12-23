@@ -45,6 +45,9 @@
 //! - STRING, BINARY and ARRAY have no such layout, so their values are copied
 //!   once.
 //!
+//! An output of one value that every row of an execution shares stays in its
+//! [`Values`] from batch to batch, and its root evaluates once for each of them.
+//!
 //! A batch that evaluates in pieces, see [`crate::kernel::expr::pieces`], adds
 //! the values of each piece to its outputs, and copies fixed-width ones too.
 
@@ -52,7 +55,7 @@ use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::{self, Arena};
 use crate::kernel::expr::array;
-use crate::kernel::expr::errors::Failures;
+use crate::kernel::expr::errors::{CellError, CellErrors, Failures};
 use crate::kernel::expr::input::{layout, VARCHAR_ASCII, VARCHAR_MAX_SIZE, VARCHAR_NULL};
 use crate::kernel::expr::pieces::Piece;
 use crate::kernel::expr::program::Program;
@@ -63,6 +66,7 @@ use crate::kernel::expr::vector::Vector;
 use crate::kernel::expr::view::{copy_bytes, View};
 use std::mem::size_of;
 use std::slice;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// One output column, which Java publishes as a `ColumnView` of `layout`
@@ -80,6 +84,9 @@ pub struct OutputDesc {
     pub aux_size: u64,
     /// The address of the [`SymbolsDesc`] of a SYMBOL's dictionary, or 0.
     pub symbols: u64,
+    /// The address of the [`CellError`]s of the column, by row.
+    pub errors: u64,
+    pub error_count: u64,
 }
 
 /// The size Java reads for each [`OutputDesc`].
@@ -95,6 +102,13 @@ pub struct ValuesDesc {
     pub written: u64,
     /// The bytes the values allocated.
     pub capacity: u64,
+    /// The address of the [`CellError`]s of every output, by root, and within a
+    /// root by row.
+    pub errors: u64,
+    pub error_count: u64,
+    /// The address of the first error that [ends the batch](CellError::ends_batch),
+    /// or 0.
+    pub failure: u64,
 }
 
 /// The size Java reads for a [`ValuesDesc`].
@@ -110,17 +124,36 @@ pub enum Lifetime {
     Values,
 }
 
+/// An execution of a state, which no other one of any state equals.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Execution(u64);
+
+impl Execution {
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// The outputs of an evaluation with the memory they point at. A driver whose
 /// reader keeps a batch keeps its values and evaluates the next batch into
 /// others; the values of any program take those of any other.
+#[repr(C)]
 pub struct Values {
+    /// Java reads it at the address of the values.
     desc: ValuesDesc,
     outputs: AcVec<OutputDesc>,
     /// The memory of each output. Outputs past those of the program keep theirs
     /// for a program with more.
     buffers: AcVec<OutputBuffer>,
+    /// The cells that failed. No output that lasts has any.
+    errors: CellErrors,
     /// The program of the outputs, whose constants they may point at.
     program: Option<Arc<Program, QdbAllocator>>,
+    /// The execution of the outputs.
+    execution: Option<Execution>,
+    /// Whether every output lasts for the execution, see [`Values::is_lasting`].
+    is_complete: bool,
 }
 
 impl Values {
@@ -129,7 +162,10 @@ impl Values {
             desc: ValuesDesc::default(),
             outputs: AcVec::new_in(allocator.clone()),
             buffers: AcVec::new_in(allocator.clone()),
+            errors: CellErrors::new(allocator.clone()),
             program: None,
+            execution: None,
+            is_complete: false,
         }
     }
 
@@ -145,28 +181,107 @@ impl Values {
         &self.desc
     }
 
-    /// Starts an evaluation of `program`, which ends the outputs of the last.
-    pub fn begin(&mut self, program: &Arc<Program, QdbAllocator>) -> KernelResult<()> {
-        let count = program.roots().len();
-        self.desc.written = 0;
-        self.outputs.clear();
-        self.outputs.resize_with(count, OutputDesc::default)?;
-        if self.buffers.len() < count {
-            let allocator = self.outputs.allocator().clone();
-            self.buffers
-                .resize_with(count, || OutputBuffer::new(allocator.clone()))?;
-        }
-        for buffer in self.buffers.iter_mut() {
-            buffer.arena.clear();
-        }
-        if !self
-            .program
-            .as_ref()
-            .is_some_and(|known| Arc::ptr_eq(known, program))
-        {
-            self.program = Some(Arc::clone(program));
+    /// The cells that failed, by root, and within a root by row.
+    pub fn errors(&self) -> &[CellError] {
+        self.errors.records()
+    }
+
+    /// The rows of a batch of `rows` rows before the first that
+    /// [ends it](CellError::ends_batch).
+    pub fn completed_rows(&self, rows: usize) -> usize {
+        self.failure().map_or(rows, |error| error.row as usize)
+    }
+
+    /// Forgets the errors of the last evaluation.
+    pub fn clear_errors(&mut self) {
+        self.errors.clear();
+        self.describe_errors();
+    }
+
+    /// Adds the errors of `failures`, whose rows count from the row `first` of the
+    /// batch on.
+    pub fn add_errors(&mut self, failures: &Failures, first: usize) -> KernelResult<()> {
+        for error in failures.records() {
+            let row = error.row + first as u32;
+            // SAFETY: the data of a record lies in memory that the evaluation, which
+            // goes on, reads or keeps.
+            unsafe { self.errors.push(CellError { row, ..*error }) }?;
         }
         Ok(())
+    }
+
+    /// Tells the reader of the outputs which of their cells failed.
+    pub fn describe_errors(&mut self) {
+        self.errors.sort();
+        let mut records = self.errors.records();
+        self.desc.errors = records.as_ptr() as u64;
+        self.desc.error_count = records.len() as u64;
+        self.desc.failure = self.failure().map_or(0, |error| &raw const *error as u64);
+        if records.is_empty() {
+            return;
+        }
+        for (root, output) in self.outputs.iter_mut().enumerate() {
+            let count = records.partition_point(|record| record.root as usize <= root);
+            let (own, others) = records.split_at(count);
+            output.errors = own.as_ptr() as u64;
+            output.error_count = count as u64;
+            records = others;
+        }
+    }
+
+    fn failure(&self) -> Option<&CellError> {
+        let failures = self.errors().iter().filter(|error| error.ends_batch());
+        failures.min_by_key(|error| error.row)
+    }
+
+    /// Starts an evaluation of `program` in the execution `execution`, which ends
+    /// the outputs of the last, but for those that last for this execution.
+    pub fn begin(
+        &mut self,
+        program: &Arc<Program, QdbAllocator>,
+        execution: Execution,
+    ) -> KernelResult<()> {
+        self.desc.written = 0;
+        self.clear_errors();
+        if self.execution != Some(execution) {
+            self.execution = None;
+            self.is_complete = false;
+            for buffer in self.buffers.iter_mut() {
+                buffer.is_lasting = false;
+                buffer.arena.clear();
+            }
+            let count = program.roots().len();
+            self.outputs.clear();
+            self.outputs.resize_with(count, OutputDesc::default)?;
+            if self.buffers.len() < count {
+                let allocator = self.outputs.allocator().clone();
+                self.buffers
+                    .resize_with(count, || OutputBuffer::new(allocator.clone()))?;
+            }
+            self.program = Some(Arc::clone(program));
+            self.execution = Some(execution);
+        }
+        for (output, buffer) in self.outputs.iter_mut().zip(self.buffers.iter_mut()) {
+            if !buffer.is_lasting {
+                *output = OutputDesc::default();
+                buffer.arena.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the output of the root `index` holds the value that every row of
+    /// the execution shares.
+    pub fn is_lasting(&self, index: usize) -> bool {
+        self.buffers
+            .get(index)
+            .is_some_and(|buffer| buffer.is_lasting)
+    }
+
+    /// Whether the outputs hold what every batch of `execution` has in common, so
+    /// that a batch has nothing to evaluate into them.
+    pub fn is_complete(&self, execution: Execution) -> bool {
+        self.is_complete && self.execution == Some(execution)
     }
 
     /// Tells the arenas what the `rows` rows of a batch take when a row takes what
@@ -204,7 +319,6 @@ impl Values {
         failures: &mut Failures,
         lifetime: Lifetime,
     ) -> KernelResult<()> {
-        let pool = self.program.as_ref().map(|program| program.pool());
         let (Some(buffer), Some(output)) =
             (self.buffers.get_mut(index), self.outputs.get_mut(index))
         else {
@@ -224,6 +338,8 @@ impl Values {
         } else if output.rows == 1 {
             return Ok(());
         }
+        // the vector of a root with a failed row is dense
+        let is_lasting = root.is_shared && vector.is_scalar() && piece.first == 0 && piece.rows > 0;
         if output.rows != 1 && vector.is_scalar() {
             vector.materialize(piece.rows)?;
         }
@@ -234,16 +350,19 @@ impl Values {
                 Texts::State => true,
             };
             let (views, arena) = vector.texts()?;
+            let pool = self.program.as_ref().map(|program| program.pool());
             let copies = is_copied.then_some(pool.unwrap_or_default());
             buffer.slices(views, copies.map(|pool| (&mut *arena, pool)), piece, output)?;
             arena.expect(piece.expect(0, arena.taken()));
-            return Ok(());
+        } else {
+            let is_kept = root.is_column && lifetime == Lifetime::Batch;
+            if !root.ty.is_variable() && piece.is_whole() && !is_kept {
+                vector.own()?;
+            }
+            buffer.add(vector, root.ty, piece, output)?;
         }
-        let is_kept = root.is_column && lifetime == Lifetime::Batch;
-        if !root.ty.is_variable() && piece.is_whole() && !is_kept {
-            vector.own()?;
-        }
-        buffer.add(vector, root.ty, piece, output)
+        buffer.is_lasting = is_lasting;
+        Ok(())
     }
 
     /// The bytes that the values of varying sizes take, of the outputs of
@@ -261,21 +380,36 @@ impl Values {
     /// Ends an evaluation of `rows` rows, whose memory [`Values::exchange`] took
     /// back.
     pub fn finish(&mut self, roots: &mut [Root], rows: usize) {
-        for (root, buffer) in roots.iter_mut().zip(self.buffers.iter()) {
-            root.text_bytes = buffer.arena.taken().div_ceil(rows.max(1));
+        self.is_complete = self
+            .buffers
+            .iter()
+            .take(roots.len())
+            .all(|buffer| buffer.is_lasting);
+        self.describe_errors();
+        let (mut written, mut capacity) = (0, self.errors.allocated());
+        let mut outputs = roots.iter_mut().zip(self.outputs.iter());
+        for buffer in self.buffers.iter() {
+            capacity += buffer.allocated();
+            if let Some((root, output)) = outputs.next() {
+                written += buffer.written(output);
+                if root.ty == SqlType::VARCHAR {
+                    root.text_bytes = buffer.arena.taken().div_ceil(rows.max(1));
+                }
+            }
         }
-        let outputs = self.outputs.iter().zip(self.buffers.iter());
         self.desc = ValuesDesc {
             outputs: self.outputs.as_ptr() as u64,
-            written: outputs
-                .map(|(output, buffer)| buffer.written(output) as u64)
-                .sum(),
-            capacity: self
-                .buffers
-                .iter()
-                .map(|buffer| buffer.allocated() as u64)
-                .sum(),
+            written: written as u64,
+            capacity: capacity as u64,
+            ..self.desc
         };
+    }
+}
+
+impl Root {
+    /// Forgets what the output of the last execution took.
+    pub fn renew(&mut self) {
+        self.text_bytes = 0;
     }
 }
 
@@ -396,6 +530,8 @@ pub struct OutputBuffer {
     arena: Arena,
     /// The dictionary of a SYMBOL.
     symbols: SymbolsDesc,
+    /// Whether the output is the value that every row of the execution shares.
+    is_lasting: bool,
 }
 
 impl OutputBuffer {
@@ -405,6 +541,7 @@ impl OutputBuffer {
             aux: AcVec::new_in(allocator.clone()),
             arena: Arena::new(allocator),
             symbols: SymbolsDesc::default(),
+            is_lasting: false,
         }
     }
 
@@ -489,6 +626,7 @@ impl OutputBuffer {
     /// Adds VARCHAR values as slices of the memory their views point at. With
     /// `copies`, an arena and the constants of the program, a text that lies in
     /// neither is copied into the arena.
+    #[inline(never)]
     fn slices(
         &mut self,
         views: &[View],
@@ -540,6 +678,7 @@ impl OutputBuffer {
     /// Adds STRING or BINARY values: each its length in `LEN` bytes, -1 for
     /// NULL, and then its bytes, with an entry for the offset of each value and
     /// one for the end of the last.
+    #[inline(never)]
     fn prefixed<const LEN: usize>(
         &mut self,
         vector: &Vector,
@@ -593,6 +732,7 @@ impl OutputBuffer {
     /// Adds ARRAY values: an entry of the offset, the size and the type of each
     /// data entry. An array that reads the elements of another one becomes an
     /// entry here, see [`array`].
+    #[inline(never)]
     fn arrays(
         &mut self,
         vector: &Vector,

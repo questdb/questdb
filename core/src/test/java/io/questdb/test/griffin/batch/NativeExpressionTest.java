@@ -91,7 +91,6 @@ public class NativeExpressionTest extends AbstractCairoTest {
         Assert.assertEquals(NativeExpressions.COLUMN_DESC_SIZE, NativeExpressions.columnDescSize());
         Assert.assertEquals(NativeExpressions.OUTPUT_DESC_SIZE, NativeExpressions.outputDescSize());
         Assert.assertEquals(NativeExpressions.CELL_ERROR_SIZE, NativeExpressions.cellErrorSize());
-        Assert.assertEquals(NativeExpressions.HOST_CALL_SIZE, NativeExpressions.hostCallSize());
         Assert.assertEquals(NativeExpressions.SYMBOLS_DESC_SIZE, NativeExpressions.symbolsDescSize());
         Assert.assertEquals(NativeExpressions.VALUES_DESC_SIZE, NativeExpressions.valuesDescSize());
     }
@@ -445,7 +444,7 @@ public class NativeExpressionTest extends AbstractCairoTest {
         final int arity = types.length;
         long state = 0;
         try {
-            state = NativeExpressions.createState(program, Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT), null);
+            state = NativeExpressions.createState(program, Unsafe.getNativeAllocator(MemoryTag.NATIVE_DEFAULT));
             final int[] fixed = new int[arity];
             Arrays.fill(fixed, -1);
             evaluate(state, types, values, fixed, false, scalar, label, counts);

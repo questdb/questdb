@@ -154,7 +154,7 @@ fn interval(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
         is_shared(args)?,
         out,
         #[inline(always)]
-        |row| {
+        |row, _| {
             let upper = upper.map_or(i64::MAX as u64, |upper| bound(upper.at(row)));
             Ok([bound(lower.at(row)), upper])
         },
@@ -319,7 +319,7 @@ fn element(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
                 is_shared(args)?,
                 out,
                 #[inline(always)]
-                |row| {
+                |row, _| {
                     let Some(array) = arrays.at(row)? else {
                         return Ok(NULL);
                     };
@@ -335,7 +335,7 @@ fn element(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
             is_shared(args)?,
             out,
             #[inline(always)]
-            |row| {
+            |row, _| {
                 let Some(array) = arrays.at(row)? else {
                     return Ok(NULL);
                 };

@@ -53,10 +53,10 @@
 use crate::allocator::QdbAllocator;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::arena::Arena;
-use crate::kernel::expr::errors::Fault;
+use crate::kernel::expr::errors::{Fault, RowError};
 use crate::kernel::expr::eval::{Batch, Evaluator, Memory};
-use crate::kernel::expr::host::Services;
 use crate::kernel::expr::registry::{Args, Cx, Scope};
+use crate::kernel::expr::services::Services;
 use crate::kernel::expr::types::SqlType;
 use crate::kernel::expr::vector::Vector;
 use std::any::Any;
@@ -238,16 +238,16 @@ pub struct SetupCx<'a> {
     pub imms: &'a [i64],
     /// Allocates what the kernel keeps.
     pub allocator: &'a QdbAllocator,
-    /// The texts of the errors.
-    pub texts: RefCell<&'a mut Arena>,
+    /// The data of the errors.
+    pub data: RefCell<&'a mut Arena>,
+    pub services: Services<'a>,
 }
 
 impl SetupCx<'_> {
-    /// Keeps `text`, UTF-16, for an error of the preparation, and returns its
-    /// address.
-    pub fn keep(&self, text: &[u8]) -> KernelResult<i64> {
-        let mut texts = self.texts.borrow_mut();
-        Ok(texts.store(text, align_of::<u16>())?.as_ptr() as i64)
+    /// `error` with a copy of `data`, which the preparation does not keep.
+    pub fn with_copy(&self, error: RowError, data: &[u8]) -> KernelResult<RowError> {
+        let mut kept = self.data.borrow_mut();
+        Ok(error.with_data(kept.store(data, 1)?))
     }
 
     /// Immediate `index` of the instruction.
@@ -380,7 +380,7 @@ pub fn prepare(
         )));
     };
     let args = batch.program.args(instr);
-    memory.failures.begin_root(0, batch.rows)?;
+    memory.failures.begin_root(0)?;
     for (index, &arg) in args.iter().enumerate() {
         if !preparer.setup.contains(index) {
             continue;
@@ -396,7 +396,8 @@ pub fn prepare(
         flags: instr.flags,
         imms: batch.program.imms(instr),
         allocator,
-        texts: RefCell::new(memory.failures.texts()),
+        data: RefCell::new(memory.failures.data()),
+        services: batch.services,
     };
     let args = Args::of(batch.program, instr, &memory.vectors);
     match (preparer.prepare)(&cx, &args) {

@@ -44,6 +44,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.DirectUtf8String;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8SplitString;
 import org.jetbrains.annotations.Nullable;
@@ -1106,6 +1107,9 @@ final class AggregateSequenceKernels {
      */
     private static final class Sparkline extends OrderedKernel {
         private static final char[] CHARS = SparklineGroupByFunction.SPARK_CHARS;
+        // why no group with values has a result, null when each has one
+        private final @Nullable String failure;
+        private final int failurePosition;
         private final boolean hasWidth;
         private final double max;
         private final int maxValues;
@@ -1114,7 +1118,6 @@ final class AggregateSequenceKernels {
         private final Scratch scratch;
         private final DirectUtf8String text = new DirectUtf8String();
         private final int width;
-        private final int widthPosition;
 
         Sparkline(double min, double max, boolean hasWidth, int width, int position, int widthPosition, int maxValues, StateHeap heap) {
             super(ColumnType.DOUBLE, ColumnType.VARCHAR, VALUE_STRIDE, heap);
@@ -1123,9 +1126,15 @@ final class AggregateSequenceKernels {
             this.hasWidth = hasWidth;
             this.width = width;
             this.position = position;
-            this.widthPosition = widthPosition;
             this.maxValues = maxValues;
             this.scratch = new Scratch(allocator);
+            if (min > max) {
+                failure = new StringSink().put("sparkline() min must not exceed max [min=").put(min).put(", max=").put(max).put(']').toString();
+                failurePosition = position;
+            } else {
+                failure = hasWidth && width < 1 ? "width must be a positive integer" : null;
+                failurePosition = widthPosition;
+            }
         }
 
         @Override
@@ -1136,10 +1145,10 @@ final class AggregateSequenceKernels {
                     output.appendVarchar(null);
                     continue;
                 }
-                try {
+                if (failure != null) {
+                    output.appendFailedValue(i, failurePosition, failure);
+                } else {
                     output.appendVarchar(render(sorted(ptr), (int) count(ptr)));
-                } catch (CairoException e) {
-                    output.appendFailedValue(i, e);
                 }
             }
         }
@@ -1225,9 +1234,6 @@ final class AggregateSequenceKernels {
         }
 
         private Utf8Sequence render(long entries, int size) {
-            if (!Double.isNaN(min) && !Double.isNaN(max) && min > max) {
-                throw CairoException.nonCritical().position(position).put("sparkline() min must not exceed max [min=").put(min).put(", max=").put(max).put(']');
-            }
             double lo = min;
             double hi = max;
             if (Double.isNaN(min) || Double.isNaN(max)) {
@@ -1245,15 +1251,7 @@ final class AggregateSequenceKernels {
                 lo = Double.isNaN(min) ? valueMin : min;
                 hi = Double.isNaN(max) ? valueMax : max;
             }
-            final int effectiveWidth;
-            if (hasWidth) {
-                if (width < 1) {
-                    throw CairoException.nonCritical().position(widthPosition).put("width must be a positive integer");
-                }
-                effectiveWidth = width;
-            } else {
-                effectiveWidth = size;
-            }
+            final int effectiveWidth = hasWidth ? width : size;
             final int outChars = Math.min(effectiveWidth, size);
             // the groups grow to the size limit at most
             assert outChars <= maxValues;

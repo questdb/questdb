@@ -267,11 +267,9 @@ fn from_base64_fails_on_what_is_no_base64() {
                             assert_eq!(error.a, *value);
                             continue;
                         }
-                        assert_eq!(error.b, *value);
-                        // SAFETY: the error points at the text of the row.
-                        let text = unsafe {
-                            std::slice::from_raw_parts(error.a as *const u8, 2 * *value as usize)
-                        };
+                        // SAFETY: the data lasts until the next evaluation.
+                        let text = unsafe { error.data() };
+                        assert_eq!(text.len(), 2 * *value as usize);
                         assert_eq!(text, utf16(texts[row]));
                     }
                 }

@@ -38,7 +38,6 @@
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
-use crate::kernel::expr::host::Services;
 use crate::kernel::expr::ops::kernels::{boolean, map1, splat, LANES, V};
 use crate::kernel::expr::ops::text::convert::to_utf8;
 use crate::kernel::expr::ops::text::kernels::{compute, heads, is_null, keys, map2, Views};
@@ -47,6 +46,7 @@ use crate::kernel::expr::ops::{self, convert_arg, membership, Family};
 use crate::kernel::expr::prepared::{Prepared, PreparedKernel, Preparer, SetupArgs, SetupCx};
 use crate::kernel::expr::program::{flags, Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Mode, Op};
+use crate::kernel::expr::services::Services;
 use crate::kernel::expr::symbols::{Interner, Symbols};
 use crate::kernel::expr::types::{nulls, tag, SqlType};
 use crate::kernel::expr::vector::{PerRow, Vector};

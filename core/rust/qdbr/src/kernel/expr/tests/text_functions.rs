@@ -1001,3 +1001,74 @@ fn a_concatenation_of_a_type_it_cannot_print_is_no_program() {
     w.root(root);
     assert!(parse_error(&w, &tas).contains("CONCAT"));
 }
+
+/// `strpos(v, 'a')`: Java searches the STRING of a VARCHAR for a STRING or a
+/// CHAR, so it counts units of UTF-16 and reads what is no UTF-8 as NULL.
+#[test]
+fn a_varchar_is_searched_as_the_string_it_reads_as() {
+    use SqlType as T;
+    let tas = TestAllocatorState::new();
+    let mut values = texts(T::VARCHAR, &TEXTS).values;
+    values.extend(
+        [
+            &b"\xFF\xFF"[..],
+            b"ab\xE9",
+            b"\x80ab",
+            b"ab,a longer text\xC3,ab",
+        ]
+        .map(|bytes| Some(bytes.to_vec())),
+    );
+    let units = |bytes: &Bytes| {
+        let text = std::str::from_utf8(bytes.as_ref()?).ok()?;
+        Some(text.encode_utf16().collect::<Vec<u16>>())
+    };
+    let mut terms: Vec<(SqlType, Vec<u16>)> = TERMS
+        .iter()
+        .flatten()
+        .chain(&["\u{1f600}ab", "\u{6587}"])
+        .map(|term| (T::STRING, term.encode_utf16().collect()))
+        .collect();
+    // halves of a pair are in the STRING of a text, and in no VARCHAR
+    terms.extend([
+        (T::STRING, vec![0xD83D]),
+        (T::STRING, vec![0xDE00, 0x61]),
+        (T::CHAR, vec![0x61]),
+        (T::CHAR, vec![0xE9]),
+        (T::CHAR, vec![0xD83D]),
+    ]);
+    for (ty, term) in terms {
+        let constant: Vec<u8> = term.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+        for (name, result) in [
+            ("STRPOS", T::INT),
+            ("POSITION", T::INT),
+            ("STARTS_WITH", T::BOOLEAN),
+        ] {
+            let mut w = Writer::default();
+            let args = [w.column(0, T::VARCHAR), w.constant(ty, &constant)];
+            let declared = [T::STRING.code() as i64, ty.code() as i64];
+            let root = w.instr(name, 0, result, &args, &declared);
+            w.root(root);
+            let expected: Vec<Bytes> = values
+                .iter()
+                .map(|value| {
+                    let text = units(value);
+                    if result == T::BOOLEAN {
+                        return Some(vec![text.is_some_and(|text| text.starts_with(&term)) as u8]);
+                    }
+                    let position = text.map_or(INT_NULL, |text| {
+                        let at = (0..=text.len()).find(|&at| text[at..].starts_with(&term));
+                        at.map_or(0, |at| at as i32 + 1)
+                    });
+                    Some(position.to_le_bytes().to_vec())
+                })
+                .collect();
+            for tier in tiers() {
+                let program = shared(parse(&w, &tas).unwrap(), &tas);
+                let mut s = State::new(program, tier, tas.allocator()).unwrap();
+                let (actual, failures) = run(&mut s, &[(T::VARCHAR, &values)], values.len());
+                assert!(failures.is_empty());
+                assert_eq!(actual, expected, "{name} {term:x?} on {tier:?}");
+            }
+        }
+    }
+}

@@ -287,6 +287,7 @@ public final class TableFunctionSources implements Closeable, Mutable {
         copy.getSourceColumnIndexes().addAll(plan.getSourceColumnIndexes());
         copy.setExternalDataSource(plan.hasExternalDataSource());
         copy.setDeterministic(plan.isDeterministic());
+        copy.setStableAcrossRewinds(plan.isStableAcrossRewinds());
         copy.setProjectable(plan.isProjectable());
         copy.copyPhysicalProperties(plan);
         copy.setRecordName(plan.getRecordName());
@@ -345,6 +346,7 @@ public final class TableFunctionSources implements Closeable, Mutable {
     private static void describeSource(FunctionSourcePlan plan, RecordCursorFactory factory) {
         plan.setExternalDataSource(factory.usesExternalDataSource());
         plan.setDeterministic(!factory.isNonDeterministic());
+        plan.setStableAcrossRewinds(factory.isStableAcrossRewinds());
         plan.setEmpty(factory.isEmpty());
         plan.setRandomAccess(factory.recordCursorSupportsRandomAccess());
         plan.setPageFrameSupported(factory.supportsPageFrameCursor());

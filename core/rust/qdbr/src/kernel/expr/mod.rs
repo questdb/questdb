@@ -89,7 +89,6 @@ pub mod arena;
 pub mod array;
 pub mod errors;
 pub mod eval;
-pub mod host;
 pub mod input;
 pub mod keyed;
 mod ops;
@@ -101,6 +100,7 @@ pub mod program;
 pub mod random;
 pub mod registry;
 pub mod rows;
+pub mod services;
 pub mod slots;
 pub mod state;
 pub mod symbols;
@@ -109,7 +109,7 @@ pub mod vector;
 pub mod view;
 
 #[cfg(feature = "jni-exports")]
-mod jni;
+mod ffi;
 
 #[cfg(test)]
 mod tests;

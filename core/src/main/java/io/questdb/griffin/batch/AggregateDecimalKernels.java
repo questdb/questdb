@@ -32,6 +32,7 @@ import io.questdb.std.Decimal64;
 import io.questdb.std.Decimals;
 import io.questdb.std.NumericException;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.StringSink;
 
 /**
  * The kernels of sum(), avg(), min() and max() over DECIMAL, one per width of the argument and of the state that legacy's
@@ -193,12 +194,13 @@ final class AggregateDecimalKernels {
     /**
      * avg() over a DECIMAL: the state of its width and how its result divides, into a scratch decimal of its own, and
      * leaves the quotient there for {@link #finish}, which writes it at the result's width as legacy's getter of that
-     * width reads it.
+     * width reads it. A group that cannot divide leaves the reason in {@link #failure}, the error of its cell.
      */
     private abstract static class Avg implements AggregateKernel {
         final int argumentScale;
         final int argumentType;
         final Decimal256 decimal256 = new Decimal256();
+        final StringSink failure = new StringSink();
         final int position;
         final int resultScale;
         final int resultType;
@@ -231,18 +233,14 @@ final class AggregateDecimalKernels {
         @Override
         public void finish(long states, long offset, int count, ColumnBuffer output) {
             for (int i = 0; i < count; i++) {
-                final boolean hasRows;
-                try {
-                    hasRows = divide(stateOf(states, i, offset));
-                } catch (CairoException e) {
-                    output.appendFailedValue(i, e);
-                    continue;
-                }
-                final long address = output.appendFixedRows(1);
-                if (hasRows) {
-                    store(address);
+                failure.clear();
+                final boolean hasRows = divide(stateOf(states, i, offset));
+                if (!failure.isEmpty()) {
+                    output.appendFailedValue(i, position, failure);
+                } else if (hasRows) {
+                    store(output.appendFixedRows(1));
                 } else {
-                    storeNull(address);
+                    storeNull(output.appendFixedRows(1));
                 }
             }
         }
@@ -258,8 +256,8 @@ final class AggregateDecimalKernels {
         }
 
         /**
-         * Divides the sum of the group at {@code state} by its count into {@link #decimal256} and returns true, or
-         * returns false for a group that no value reached.
+         * Divides the sum of the group at {@code state} by its count into {@link #decimal256}, or tells the
+         * {@link #failure}, and returns true, or returns false for a group that no value reached.
          */
         abstract boolean divide(long state);
 
@@ -270,8 +268,12 @@ final class AggregateDecimalKernels {
             try {
                 DecimalLimbs.average256(decimal256, argumentScale, count, resultScale);
             } catch (NumericException e) {
-                throw failure(position, "avg", e.getFlyweightMessage());
+                fail(e.getFlyweightMessage());
             }
+        }
+
+        void fail(CharSequence reason) {
+            failure.put("avg aggregation failed: ").put(reason);
         }
 
         private void store(long address) {
@@ -513,9 +515,10 @@ final class AggregateDecimalKernels {
             }
             decimal256.ofRawAddress(state);
             if (decimal256.hasOverflowed()) {
-                throw failure(position, "avg", "an overflow occurred");
+                fail("an overflow occurred");
+            } else {
+                divide256(count);
             }
-            divide256(count);
             return true;
         }
 
@@ -1229,7 +1232,7 @@ final class AggregateDecimalKernels {
                 final long state = stateOf(states, i, offset);
                 decimal256.ofRawAddress(state);
                 if (!decimal256.isNull() && decimal256.hasOverflowed()) {
-                    output.appendFailedValue(i, failure(position, "sum", "an overflow occurred"));
+                    output.appendFailedValue(i, position, "sum aggregation failed: an overflow occurred");
                 } else {
                     ColumnBuffer.copyValue(state, output.appendFixedRows(1), 5);
                 }

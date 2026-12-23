@@ -351,11 +351,11 @@ fn a_state_computes_once_per_key_when_the_rows_outnumber_the_keys() {
 fn an_ordered_call_takes_no_part_in_a_table() {
     let tas = TestAllocatorState::new();
     let mut w = Writer::default();
-    let host = w.instr("HOST", 0, SqlType::BOOLEAN, &[], &[1]);
+    let drawn = w.call("RND_BOOLEAN", SqlType::BOOLEAN, &[]);
     let a = w.column(0, SqlType::SYMBOL);
     let text = w.constant(SqlType::STRING, &utf16("a"));
     let equal = w.call("EQ_SYMBOL_STR", SqlType::BOOLEAN, &[a, text]);
-    let root = w.call("AND", SqlType::BOOLEAN, &[host, equal]);
+    let root = w.call("AND", SqlType::BOOLEAN, &[drawn, equal]);
     w.root(root);
     let program = parse(&w, &tas).unwrap_or_else(|e| panic!("{e}"));
     let sites = program.sites();
@@ -412,9 +412,13 @@ fn a_key_that_fails_shows_its_own_text() {
             .map(|error| {
                 assert_eq!(error.kind, ErrorKind::InconvertibleText as u16);
                 // SAFETY: the text lasts until the next evaluation.
-                let units =
-                    unsafe { std::slice::from_raw_parts(error.a as *const u16, error.b as usize) };
-                (error.row as usize, String::from_utf16(units).unwrap())
+                let units: Vec<u16> = unsafe { error.data() }
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&unit| u16::from_le_bytes(unit))
+                    .collect();
+                (error.row as usize, String::from_utf16(&units).unwrap())
             })
             .collect();
         let expected: Vec<(usize, String)> = (0..count as usize)
@@ -433,7 +437,7 @@ fn an_error_of_a_cell_and_a_constant_column_read_no_table() {
     s.open().unwrap();
     let dictionary = Dictionary::new(&distinct(3), 1);
     let keys = [1, 2, 0, 1];
-    let failing = [2i32];
+    let failing = cell_errors(&[2]);
     let failed = ColumnDesc {
         errors: failing.as_ptr() as u64,
         error_count: 1,
@@ -442,7 +446,7 @@ fn an_error_of_a_cell_and_a_constant_column_read_no_table() {
     let out = evaluate::<i32>(&mut s, &[failed], 4);
     assert_eq!(out, [[1_001, 1_001, INT_NULL, 1_001]]);
     let errors: Vec<(u32, u16)> = s.errors().iter().map(|e| (e.row, e.kind)).collect();
-    assert_eq!(errors, [(2, ErrorKind::Input as u16)]);
+    assert_eq!(errors, [(2, ErrorKind::NegativeLimit as u16)]);
     // the table of all 4 keys, read by one key
     let shared = ColumnDesc {
         identity_start: 2,
@@ -670,7 +674,7 @@ fn a_symbol_converts_through_its_text() {
             errors
                 .map(|error| {
                     if error.kind == ErrorKind::InconvertibleText as u16 {
-                        assert_eq!(error.d as i32, source.code(), "{target}");
+                        assert_eq!(error.b as i32, source.code(), "{target}");
                     }
                     error.row
                 })

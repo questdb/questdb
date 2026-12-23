@@ -39,7 +39,6 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::Failures;
-use crate::kernel::expr::host::Services;
 use crate::kernel::expr::input::{self, ColumnDesc};
 use crate::kernel::expr::keyed::KeyTables;
 use crate::kernel::expr::ops::blend;
@@ -48,6 +47,7 @@ use crate::kernel::expr::prepared::DriverKernel;
 use crate::kernel::expr::program::{Instr, Program, HEAVY};
 use crate::kernel::expr::registry::{Args, Cx, Op};
 use crate::kernel::expr::rows;
+use crate::kernel::expr::services::Services;
 use crate::kernel::expr::slots::Slots;
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::{Sel, Vector};
@@ -64,12 +64,22 @@ pub struct Batch<'a> {
     /// batch: an operation whose other operand decides some rows then leaves
     /// those out.
     pub fallible: &'a [bool],
+    /// Whether a column holds errors.
+    pub has_input_errors: bool,
     /// The values that depend on a symbol alone, by key, unless the batch is
     /// that of the keys.
     pub keyed: Option<&'a KeyTables>,
     pub services: Services<'a>,
     /// Whether the calls of the program's order ran, see [`Evaluator::draw`].
     pub is_drawn: bool,
+}
+
+impl Batch<'_> {
+    /// Whether every instruction in the tree of `instr` evaluates on the rows of
+    /// `instr`, see [`Instr::levels`].
+    fn is_straight(&self, instr: &Instr) -> bool {
+        instr.levels > 0 && (instr.levels == 1 || !self.has_input_errors)
+    }
 }
 
 /// What an evaluation writes, and its driver keeps from batch to batch.
@@ -81,10 +91,11 @@ pub struct Memory {
     pub failures: Failures,
 }
 
-/// A vector for each instruction of `program`, none of which holds a value.
-pub fn vectors(program: &Program, allocator: &QdbAllocator) -> KernelResult<AcVec<Vector>> {
+/// A vector for each instruction of `program`, none of which holds a value,
+/// that takes the memory of its values from `allocator`.
+fn vectors(program: &Program, allocator: &QdbAllocator) -> KernelResult<AcVec<Vector>> {
     let instrs = program.instrs();
-    let mut vectors = AcVec::with_capacity_in(instrs.len(), allocator.clone())?;
+    let mut vectors = AcVec::with_capacity_in(instrs.len(), program.allocator().clone())?;
     for instr in instrs {
         let width = instr
             .ty
@@ -96,14 +107,25 @@ pub fn vectors(program: &Program, allocator: &QdbAllocator) -> KernelResult<AcVe
 }
 
 impl Memory {
+    /// The memory of the evaluations of `program`, which takes that of their
+    /// values from `allocator`.
     pub fn new(program: &Program, allocator: &QdbAllocator) -> KernelResult<Self> {
-        let mut kernels = AcVec::new_in(allocator.clone());
+        let mut kernels = AcVec::new_in(program.allocator().clone());
         kernels.resize_with(program.preparations().len(), DriverKernel::default)?;
         Ok(Self {
             vectors: vectors(program, allocator)?,
             kernels,
             failures: Failures::new(allocator.clone()),
         })
+    }
+
+    /// Frees the values, and takes the memory of the next ones from `allocator`.
+    pub fn renew(&mut self, allocator: &QdbAllocator) {
+        for vector in self.vectors.iter_mut() {
+            *vector = Vector::new(vector.width(), allocator.clone());
+        }
+        self.kernels.fill_with(DriverKernel::default);
+        self.failures = Failures::new(allocator.clone());
     }
 
     /// Starts an evaluation, which ends every value and every error of the
@@ -128,14 +150,24 @@ const NARROWED: u16 = 2;
 /// The last stage of an operation that evaluated its later operands on its
 /// own selection.
 const WHOLE: u16 = 3;
-/// The last stage of a CASE or COALESCE that evaluated all its operands on its
-/// own selection.
+/// The last stage of a CASE, a CHOOSE or a COALESCE that evaluated all its
+/// operands on its own selection.
 const BLENDED: u16 = u16::MAX - 1;
-/// How many light kernels compute the operands that a CASE or a COALESCE
-/// evaluates at the rows of other arms too, and the right operand of an AND or
+/// How many light kernels compute the operands that a CASE, a CHOOSE or a
+/// COALESCE evaluates at the rows of other arms too, and the right operand of an AND or
 /// an OR at rows its left one decides, for less than it costs to leave those
 /// rows out.
 const BLENDED_WORK: u16 = 8;
+/// The work of finding the rows of the arms among `args`: a CHOOSE compares its
+/// first argument with the number of each, and the conditions of a CASE are
+/// arguments themselves.
+fn arms_to_find(op: &Op, args: &[u16]) -> u16 {
+    match op {
+        Op::Choose { .. } => args.len() as u16,
+        _ => 0,
+    }
+}
+
 /// The last stage of an instruction whose value a table holds by key.
 const KEYED: u16 = u16::MAX;
 
@@ -343,6 +375,13 @@ impl Evaluator {
         batch: &Batch,
         memory: &mut Memory,
     ) -> KernelResult<()> {
+        let instr = batch.program.instr(root as usize)?;
+        if batch.is_straight(instr) {
+            let Memory { vectors, failures, .. } = memory;
+            let sel = Sel::All(batch.rows);
+            // SAFETY: forwarded to the caller.
+            return unsafe { straight(self.tier, root, instr, sel, batch, vectors, failures) };
+        }
         self.selections.truncate(0);
         // SAFETY: forwarded to the caller.
         unsafe { self.walk(root, SelId::All, batch, memory) }
@@ -382,7 +421,7 @@ impl Evaluator {
         let program = batch.program;
         for row in 0..batch.rows as u32 {
             for root in program.order().roots() {
-                memory.failures.begin_root(root, batch.rows)?;
+                memory.failures.begin_root(root)?;
                 let instr = arg_at(program.roots(), root as usize)?;
                 // SAFETY: forwarded to the caller.
                 unsafe { self.evaluate_row(instr, row, batch, memory) }?;
@@ -402,7 +441,7 @@ impl Evaluator {
             for call in program.order().calls() {
                 if root != Some(call.root) {
                     root = Some(call.root);
-                    failures.begin_root(call.root, batch.rows)?;
+                    failures.begin_root(call.root)?;
                 }
                 let instr = program.instr(call.instr as usize)?;
                 self.run_prepared(
@@ -428,14 +467,7 @@ impl Evaluator {
         memory: &mut Memory,
     ) -> KernelResult<()> {
         let &Batch {
-            program,
-            slots,
-            columns,
-            rows,
-            fallible,
-            keyed,
-            services,
-            is_drawn,
+            program, rows, fallible, keyed, services, is_drawn, ..
         } = batch;
         let Memory { vectors, kernels, failures } = memory;
         let is_fallible = |instr: u16| fallible.get(instr as usize).copied().unwrap_or(true);
@@ -450,6 +482,12 @@ impl Evaluator {
         while let Some(&frame) = self.stack.as_slice().last() {
             self.stack.truncate(self.stack.len() - 1);
             let instr = program.instr(frame.instr as usize)?;
+            if batch.is_straight(instr) {
+                let sel = self.sel(frame.sel, rows)?;
+                // SAFETY: forwarded to the caller.
+                unsafe { straight(self.tier, frame.instr, instr, sel, batch, vectors, failures) }?;
+                continue;
+            }
             let args = program.args(instr);
             if let (Some(site), Some(keyed)) = (instr.site, keyed) {
                 if let Some(table) = keyed.ready(site) {
@@ -477,43 +515,6 @@ impl Evaluator {
                 }
             }
             match instr.op {
-                Op::Column { index } => {
-                    let desc = columns.get(index as usize).ok_or_else(|| {
-                        KernelError::invalid(format!("the batch has no column {index}"))
-                    })?;
-                    self.run(frame, instr, batch, vectors, failures, |cx, _, out| {
-                        // SAFETY: forwarded to the caller.
-                        unsafe { input::load(desc, index, cx, out) }
-                    })?;
-                }
-                Op::Constant { offset } => {
-                    let width = out_width(vectors, frame.instr)?;
-                    let start = offset as usize;
-                    let value = program
-                        .pool()
-                        .get(start..start + width)
-                        .ok_or_else(|| KernelError::invalid("constant out of the pool"))?;
-                    vector_mut(vectors, frame.instr)?.set_scalar_bytes(value)?;
-                }
-                Op::ConstantList { offset, length, count } => {
-                    let start = offset as usize;
-                    let values = program
-                        .pool()
-                        .get(start..start + length as usize)
-                        .ok_or_else(|| KernelError::invalid("constants out of the pool"))?;
-                    let out = vector_mut(vectors, frame.instr)?;
-                    input::load_constants(instr.ty, values, count as usize, out)?;
-                }
-                Op::Bind { slot } | Op::BindList { slot } => {
-                    let value = slots.get(slot)?;
-                    let out = vector_mut(vectors, frame.instr)?;
-                    // SAFETY: the slots stay unchanged for the evaluation, and
-                    // the program declared the slot with the type of the
-                    // instruction.
-                    unsafe {
-                        out.borrow(value.bytes().as_ptr(), value.rows(), value.is_scalar());
-                    }
-                }
                 Op::Kernel(kernel) => {
                     if frame.stage == 0 {
                         self.then(frame, 1)?;
@@ -556,10 +557,6 @@ impl Evaluator {
                             failures,
                         )?;
                     }
-                }
-                Op::Fixed { value } => {
-                    let width = out_width(vectors, frame.instr)?;
-                    vector_mut(vectors, frame.instr)?.set_scalar_bytes(&value[..width])?;
                 }
                 Op::Guarded { kernel, first, guard } => {
                     let first_arg = arg_at(args, first as usize)?;
@@ -682,7 +679,9 @@ impl Evaluator {
                         }
                     }
                 }
-                Op::Case { .. } | Op::Coalesce { .. } if frame.stage == BLENDED => {
+                Op::Case { .. } | Op::Choose { .. } | Op::Coalesce { .. }
+                    if frame.stage == BLENDED =>
+                {
                     self.run(
                         frame,
                         instr,
@@ -693,17 +692,22 @@ impl Evaluator {
                             Op::Case { has_else, null } => {
                                 blend::case(cx, args, out, has_else, &null)
                             }
+                            Op::Choose { has_else, null } => {
+                                blend::choose(cx, args, out, has_else, &null)
+                            }
                             Op::Coalesce { null } => blend::coalesce(cx, args, out, &null),
                             _ => Err(KernelError::invalid("no values to choose from")),
                         },
                     )?;
                 }
-                Op::Case { .. } | Op::Coalesce { .. }
+                Op::Case { .. } | Op::Choose { .. } | Op::Coalesce { .. }
                     if frame.stage == 0
                         && args
                             .iter()
                             .skip(1)
-                            .fold(0u16, |work, &arg| work.saturating_add(work_of(arg)))
+                            .fold(arms_to_find(&instr.op, args), |work, &arg| {
+                                work.saturating_add(work_of(arg))
+                            })
                             <= BLENDED_WORK
                         && !args.iter().skip(1).any(|&arg| is_fallible(arg))
                         && sparse(self.sel(frame.sel, rows)?, rows).is_none() =>
@@ -733,10 +737,18 @@ impl Evaluator {
                     }
                     _ => alias(vectors, frame.instr, arg_at(args, 1)?)?,
                 },
-                Op::Ref => alias(vectors, frame.instr, arg_at(args, 0)?)?,
-                Op::Forward | Op::Through(_) => {
+                // the builder resolves the last two, and leaves are straight
+                Op::Column { .. }
+                | Op::Constant { .. }
+                | Op::ConstantList { .. }
+                | Op::Bind { .. }
+                | Op::BindList { .. }
+                | Op::Fixed { .. }
+                | Op::Ref
+                | Op::Forward
+                | Op::Through(_) => {
                     return Err(KernelError::invalid(format!(
-                        "instruction {} is one the builder resolves",
+                        "instruction {} evaluates no operand",
                         frame.instr
                     )));
                 }
@@ -1024,22 +1036,8 @@ impl Evaluator {
         compute: impl FnOnce(&mut Cx, &Args, &mut Vector) -> KernelResult<()>,
     ) -> KernelResult<()> {
         let sel = self.sel(frame.sel, batch.rows)?;
-        let (before, after) = vectors.split_at_mut(frame.instr as usize);
-        let out = after.first_mut().ok_or_else(|| {
-            KernelError::invalid(format!("no vector for instruction {}", frame.instr))
-        })?;
-        failures.locate(instr.position);
-        let mut cx = Cx {
-            tier: self.tier,
-            rows: batch.rows,
-            sel,
-            failures,
-            ty: instr.ty,
-            imms: batch.program.imms(instr),
-            services: batch.services,
-        };
-        let args = Args::of(batch.program, instr, before);
-        compute(&mut cx, &args, out)
+        let mut cx = context(self.tier, sel, batch, failures);
+        run_in(&mut cx, frame.instr, instr, batch, vectors, compute)
     }
 
     /// Computes the rows `sel` of the vector of instruction `at`, `instr`, with
@@ -1077,6 +1075,165 @@ impl Evaluator {
             &self.allocator,
             vector_mut(after, 0)?,
         )
+    }
+}
+
+/// What the kernels of a tree receive that evaluates the rows `sel` of `batch`,
+/// but for what [`run_in`] sets for each.
+fn context<'a>(tier: Tier, sel: Sel<'a>, batch: &Batch<'a>, failures: &'a mut Failures) -> Cx<'a> {
+    Cx {
+        tier,
+        rows: batch.rows,
+        sel,
+        failures,
+        ty: SqlType::NULL,
+        imms: &[],
+        services: batch.services,
+    }
+}
+
+/// Computes the vector of instruction `at`, `instr`, with `compute`, its kernel.
+fn run_in<'a>(
+    cx: &mut Cx<'a>,
+    at: u16,
+    instr: &Instr,
+    batch: &Batch<'a>,
+    vectors: &mut [Vector],
+    compute: impl FnOnce(&mut Cx, &Args, &mut Vector) -> KernelResult<()>,
+) -> KernelResult<()> {
+    let program = batch.program;
+    let (before, after) = vectors.split_at_mut(at as usize);
+    let out = after
+        .first_mut()
+        .ok_or_else(|| KernelError::invalid(format!("no vector for instruction {at}")))?;
+    cx.failures.locate(instr.position);
+    cx.ty = instr.ty;
+    cx.imms = program.imms(instr);
+    compute(cx, &Args::of(program, instr, before), out)
+}
+
+/// Evaluates the tree of instruction `at`, `instr`, which is straight, see
+/// [`Instr::levels`], for the rows `sel`.
+///
+/// # Safety
+/// As for [`Evaluator::evaluate`].
+unsafe fn straight(
+    tier: Tier,
+    at: u16,
+    instr: &Instr,
+    sel: Sel,
+    batch: &Batch,
+    vectors: &mut [Vector],
+    failures: &mut Failures,
+) -> KernelResult<()> {
+    let mut cx = context(tier, sel, batch, failures);
+    // SAFETY: forwarded to the caller.
+    unsafe { straight_in(&mut cx, at, instr, batch, vectors) }
+}
+
+/// The tree of an instruction in [`straight`]. The levels of a straight tree
+/// bound the recursion. What a batch asks of most instructions, a column to lend
+/// or a constant that is there already, takes no call.
+///
+/// # Safety
+/// As for [`Evaluator::evaluate`].
+#[inline(always)]
+unsafe fn straight_in<'a>(
+    cx: &mut Cx<'a>,
+    at: u16,
+    instr: &Instr,
+    batch: &Batch<'a>,
+    vectors: &mut [Vector],
+) -> KernelResult<()> {
+    let out = vector_mut(vectors, at)?;
+    if instr.is_lasting && out.holds_scalar() {
+        return Ok(());
+    }
+    if let Op::Column { index } = instr.op {
+        let desc = batch
+            .columns
+            .get(index as usize)
+            .ok_or_else(|| KernelError::invalid(format!("the batch has no column {index}")))?;
+        cx.failures.locate(instr.position);
+        cx.ty = instr.ty;
+        // SAFETY: forwarded to the caller.
+        return unsafe { input::load(desc, index, cx, out) };
+    }
+    // SAFETY: forwarded to the caller.
+    unsafe { compute_in(cx, at, instr, batch, vectors) }
+}
+
+/// Computes an instruction in [`straight_in`] that is no column.
+///
+/// # Safety
+/// As for [`Evaluator::evaluate`].
+unsafe fn compute_in<'a>(
+    cx: &mut Cx<'a>,
+    at: u16,
+    instr: &Instr,
+    batch: &Batch<'a>,
+    vectors: &mut [Vector],
+) -> KernelResult<()> {
+    let program = batch.program;
+    let args = program.args(instr);
+    let mut operand = |arg: u16| {
+        let instr = program.instr(arg as usize)?;
+        // SAFETY: forwarded to the caller.
+        unsafe { straight_in(cx, arg, instr, batch, vectors) }
+    };
+    match instr.op {
+        Op::Kernel(kernel) | Op::Guarded { kernel, .. } => {
+            args.iter().try_for_each(|&arg| operand(arg))?;
+            run_in(cx, at, instr, batch, vectors, kernel.run)
+        }
+        Op::Reversed(kernel) => {
+            args.iter().rev().try_for_each(|&arg| operand(arg))?;
+            run_in(cx, at, instr, batch, vectors, kernel.run)
+        }
+        _ => set_leaf(at, instr, batch, vectors),
+    }
+}
+
+/// Sets the vector of instruction `at`, `instr`, which is straight and neither a
+/// kernel nor a column.
+#[inline(never)]
+fn set_leaf(at: u16, instr: &Instr, batch: &Batch, vectors: &mut [Vector]) -> KernelResult<()> {
+    let program = batch.program;
+    let args = program.args(instr);
+    match instr.op {
+        Op::Constant { offset } => {
+            let out = vector_mut(vectors, at)?;
+            let start = offset as usize;
+            let value = program
+                .pool()
+                .get(start..start + out.width())
+                .ok_or_else(|| KernelError::invalid("constant out of the pool"))?;
+            out.set_scalar_bytes(value)
+        }
+        Op::Fixed { value } => {
+            let out = vector_mut(vectors, at)?;
+            out.set_scalar_bytes(&value[..out.width()])
+        }
+        Op::ConstantList { offset, length, count } => {
+            let start = offset as usize;
+            let values = program
+                .pool()
+                .get(start..start + length as usize)
+                .ok_or_else(|| KernelError::invalid("constants out of the pool"))?;
+            input::load_constants(instr.ty, values, count as usize, vector_mut(vectors, at)?)
+        }
+        Op::Bind { slot } | Op::BindList { slot } => {
+            let value = batch.slots.get(slot)?;
+            let out = vector_mut(vectors, at)?;
+            // SAFETY: the slots stay unchanged for the evaluation, and the
+            // program declared the slot with the type of the instruction.
+            unsafe { out.borrow(value.bytes().as_ptr(), value.rows(), value.is_scalar()) };
+            Ok(())
+        }
+        Op::Ref => alias(vectors, at, arg_at(args, 0)?),
+        _ => Err(KernelError::invalid(format!(
+            "instruction {at} is not straight"
+        ))),
     }
 }
 

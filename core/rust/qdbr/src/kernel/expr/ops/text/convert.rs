@@ -31,7 +31,9 @@
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::ops::text::kernels::compute;
-use crate::kernel::expr::ops::text::utf::{decode, encode, narrow, widen, UTF8_BYTES_PER_UNIT};
+use crate::kernel::expr::ops::text::utf::{
+    decode, encode, narrow, widen, DECODE_SPARE, UTF8_BYTES_PER_UNIT,
+};
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Op};
 use crate::kernel::expr::types::{tag, SqlType};
@@ -81,9 +83,10 @@ pub(in crate::kernel::expr::ops) fn to_utf16(
     is_ascii: bool,
     arena: &mut Arena,
 ) -> KernelResult<Option<View>> {
-    let target = arena.reserve(bytes.len() * 2, 1)?.as_chunks_mut::<2>().0;
+    let size = (bytes.len() + DECODE_SPARE) * 2;
+    let target = arena.reserve(size, 1)?.as_chunks_mut::<2>().0;
     let len = if is_ascii {
-        widen(bytes, target);
+        widen(bytes, &mut target[..bytes.len()]);
         bytes.len()
     } else {
         match decode(bytes, target) {
@@ -120,6 +123,7 @@ fn string_to_varchar(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult
     )
 }
 
+#[inline(always)]
 pub(in crate::kernel::expr::ops) fn to_utf8(
     units: &[[u8; 2]],
     is_ascii: bool,

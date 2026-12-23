@@ -113,6 +113,10 @@ simd_task!(
     }
 );
 
+simd_task!(ShuffleTask, u8x16, |simd, table: u8x16, indexes: u8x16| {
+    simd.shuffle(table, indexes)
+});
+
 /// Random words with the structure real keys have: small, negative,
 /// sentinel, extreme and sign-extended narrow values.
 fn random_words(rng: &mut StdRng, sentinel: i64) -> Words {
@@ -521,6 +525,29 @@ fn compress_matches_the_oracle_at_buffer_edges() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn shuffle_takes_the_bytes_the_lanes_name() {
+    let mut rng = StdRng::seed_from_u64(test_seed());
+    for tier in tiers() {
+        for _ in 0..1_000 {
+            let table: [u8; 16] = rng.random();
+            let indexes =
+                rng.random::<[u8; 16]>()
+                    .map(|index| if index < 128 { index % 16 } else { index });
+            let shuffled = dispatch(
+                tier,
+                ShuffleTask {
+                    table: table.into(),
+                    indexes: indexes.into(),
+                    _life: Default::default(),
+                },
+            );
+            let expected = indexes.map(|index| *table.get(index as usize).unwrap_or(&0));
+            assert_eq!(shuffled.to_array(), expected, "{}", tier.isa().name());
         }
     }
 }

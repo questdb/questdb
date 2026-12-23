@@ -32,7 +32,8 @@ use crate::kernel::expr::ops::blocks::{self, equal, is_null, Cell, Lanes64, Word
 use crate::kernel::expr::ops::kernels::{boolean, splat, LANES, V};
 use crate::kernel::expr::ops::text::number::inconvertible_text;
 use crate::kernel::expr::ops::text::text_arg;
-use crate::kernel::expr::ops::wide::text::{long256_words, read, units, uuid_words, Ascii};
+use crate::kernel::expr::ops::text::units::Units;
+use crate::kernel::expr::ops::wide::text::{long256_words, read, units, uuid_words};
 use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::prepared::{Prepared, PreparedKernel, Preparer, SetupArgs, SetupCx};
 use crate::kernel::expr::program::{flags, Context, RawInstr};
@@ -213,7 +214,7 @@ where
 /// equals none, not even NULL. A NULL text is the NULL UUID, and so is a
 /// VARCHAR that is no UTF-8, which Java reads as a NULL text.
 #[inline(always)]
-fn uuid_of<E: Ascii>(text: Option<&[E::Unit]>) -> Option<[u64; 2]> {
+fn uuid_of<E: Units>(text: Option<&[E::Unit]>) -> Option<[u64; 2]> {
     let Some(text) = text else {
         return Some(NULL_UUID);
     };
@@ -228,7 +229,7 @@ fn is_utf8(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok()
 }
 
-fn eq_uuid<E: Ascii, const NEGATED: bool>(
+fn eq_uuid<E: Units, const NEGATED: bool>(
     cx: &mut Cx,
     args: &Args,
     out: &mut Vector,

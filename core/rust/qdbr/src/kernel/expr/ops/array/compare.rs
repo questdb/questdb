@@ -84,7 +84,7 @@ fn equals<const IS_NEGATED: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) ->
         is_shared(args)?,
         out,
         #[inline(always)]
-        |row| {
+        |row, _| {
             let is_equal = match (left.at(row)?, right.at(row)?) {
                 (Some(a), Some(b)) => is_same(&a, &b)?,
                 (None, None) => true,

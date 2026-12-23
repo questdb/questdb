@@ -87,7 +87,7 @@ returns how much of the order of a serial execution the rows have, an
 - `PARTIAL`: only the rows that match one probe row have an order among
   themselves, as those of a table that a join matches to each group of a GROUP
   BY.
-- `NONE`: the groups of an aggregate whose layout nobody reads.
+- `NONE`: the groups of a GROUP BY, or of a SAMPLE BY whose layout nobody reads.
 
 A plan delivers in the order its consumer requires only when the consumer can
 tell the order its rows have from none: any consumer that reads an order can
@@ -107,6 +107,42 @@ errors in serial order"). The drivers raise their own errors in that order
 whatever the delivery (`DriverSegment#failMorsel`), except into an aggregate
 that takes the first error to arrive, as the legacy engine's parallel GROUP BY
 does (`BatchDelivery#isArrivalFailure`).
+
+### Groups
+
+A GROUP BY promises no order of its groups, to a client or a LIMIT either, as
+the legacy engine's parallel one promises none; only an ORDER BY gives one. The
+exception is a GROUP BY that streams by a key (`AggregatePlan#getStreamKeyIndex`),
+whose groups keep the order of that key, as the plan above may rely on it. So
+the drivers keep partial groups and the final Group By merges them as they
+come ("merges partial groups"), with no gather and no table of first
+occurrences.
+
+A keyed GROUP BY also does not promise the last digits of its floating-point
+results. A sum, an average or a statistic of a DOUBLE or a FLOAT rounds
+differently as its partial states merge in another order
+(`MergeRule.ROUNDING`), and the drivers do not fix that order
+(`BatchAggregatePlanner#roundsInAnyOrder`). Keeping it would take a table that
+one driver fills in scan order, or an ordered gather in front of partitions of
+the groups.
+
+These promise more, and pay for it:
+
+- A SAMPLE BY keeps the order of its buckets, and of the keys in a bucket where
+  a fill or another consumer reads it, and returns the same digits whatever the
+  number of drivers.
+- An aggregate without keys returns the same digits as well: it merges the
+  states of its morsels in scan order (`mergesByMorsel`).
+- An aggregate that needs the order of the rows for more than rounding keeps it,
+  with or without keys: `string_agg()` and `mode()` read all their rows on one
+  driver, and the sum of a DECIMAL of up to 4 digits, or of one so wide that the
+  sum may overflow, adds the rows of each group up in order
+  (`MergeRule.PER_GROUP_ORDER`). `first()` and `last()` compare the tokens of
+  their rows instead.
+
+"Partitioned Group By" serves what is left: a keyed aggregate that needs the
+rows of each group in order, a GROUP BY that streams by a key over a join, and
+rows that reach the aggregate as one stream.
 
 ## Status
 

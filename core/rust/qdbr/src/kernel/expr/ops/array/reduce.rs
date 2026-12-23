@@ -69,23 +69,29 @@ fn resolve(
     cx: &Context,
     conversions: &mut AcVec<Option<Conversion>>,
 ) -> KernelResult<Option<Op>> {
+    // a closure, which compiles for the tier, see `ops::kernels`
+    macro_rules! reducing {
+        ($null:expr, |$array:ident| $value:expr) => {
+            |cx, args, out| {
+                reduce(
+                    cx,
+                    args,
+                    out,
+                    $null,
+                    #[inline(always)]
+                    |$array| $value,
+                )
+            }
+        };
+    }
     let run: KernelFn = match raw.name {
-        "ARRAY_AVG" => |cx, args, out| reduce(cx, args, out, NULL, average),
-        "ARRAY_COUNT" => |cx, args, out| {
-            reduce(
-                cx,
-                args,
-                out,
-                0,
-                #[inline(always)]
-                |array| Ok(count_finite(array)? as i32),
-            )
-        },
-        "ARRAY_MAX" => |cx, args, out| reduce(cx, args, out, NULL, extreme::<true>),
-        "ARRAY_MIN" => |cx, args, out| reduce(cx, args, out, NULL, extreme::<false>),
-        "ARRAY_STDDEV_POP" => |cx, args, out| reduce(cx, args, out, NULL, deviation::<false>),
-        "ARRAY_STDDEV_SAMP" => |cx, args, out| reduce(cx, args, out, NULL, deviation::<true>),
-        "ARRAY_SUM" => |cx, args, out| reduce(cx, args, out, NULL, sum),
+        "ARRAY_AVG" => reducing!(NULL, |array| average(array)),
+        "ARRAY_COUNT" => reducing!(0, |array| Ok(count_finite(array)? as i32)),
+        "ARRAY_MAX" => reducing!(NULL, |array| extreme::<true>(array)),
+        "ARRAY_MIN" => reducing!(NULL, |array| extreme::<false>(array)),
+        "ARRAY_STDDEV_POP" => reducing!(NULL, |array| deviation::<false>(array)),
+        "ARRAY_STDDEV_SAMP" => reducing!(NULL, |array| deviation::<true>(array)),
+        "ARRAY_SUM" => reducing!(NULL, |array| sum(array)),
         "ARRAY_DOT_PRODUCT" => {
             check_call(raw, 2, 1)?;
             let is_array =
@@ -137,7 +143,7 @@ fn reduce<T: Value>(
         is_shared(args)?,
         out,
         #[inline(always)]
-        |row| match arrays.at(row)? {
+        |row, _| match arrays.at(row)? {
             Some(array) => Ok(f(&array)?),
             None => Ok(null),
         },
@@ -423,12 +429,13 @@ fn dot_product(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
         is_shared(args)?,
         out,
         #[inline(always)]
-        |row| {
+        |row, arena| {
             let (Some(a), Some(b)) = (left.at(row)?, right.at(row)?) else {
                 return Ok(0.0);
             };
             if a.shape() != b.shape() {
-                return Err(shapes_error(ErrorKind::ArrayShapesDiffer, position, &a, &b));
+                let kind = ErrorKind::ArrayShapesDiffer;
+                return Err(shapes_error(kind, position, &a, &b, arena));
             }
             let mut sum = 0.0;
             if let (Some(xs), Some(ys)) = (a.contiguous(), b.contiguous()) {
@@ -483,7 +490,7 @@ fn scalar_dot_product(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResul
         is_shared(args)?,
         out,
         #[inline(always)]
-        |row| {
+        |row, _| {
             let Some(array) = arrays.at(row)? else {
                 return Ok(NULL);
             };
@@ -531,7 +538,7 @@ fn l2_price(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
         is_shared(args)?,
         out,
         #[inline(always)]
-        |row| {
+        |row, _| {
             let (Some(sizes), Some(prices)) = (all_sizes.at(row)?, all_prices.at(row)?) else {
                 return Ok(NULL);
             };

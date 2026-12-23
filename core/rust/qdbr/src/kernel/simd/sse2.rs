@@ -32,10 +32,12 @@
 //! as large as the access, as each block states.
 
 use super::{
-    copy_tail, dst8, KeyRange, RowMask, Simd, Words, CHUNK, COMPRESS8, COUNT8, TUPLE_PADDING,
+    copy_tail, dst8, shuffle_each, KeyRange, RowMask, Simd, Words, CHUNK, COMPRESS8, COUNT8,
+    TUPLE_PADDING,
 };
 use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3, WORD_S0, WORD_S1};
 use std::arch::x86_64::*;
+use std::simd::u8x16;
 
 #[derive(Clone, Copy)]
 pub struct Sse2;
@@ -120,6 +122,12 @@ impl Simd for Sse2 {
             )))
         };
         (hits | 1 << 4).trailing_zeros() as usize
+    }
+
+    /// SSE2 has no such instruction.
+    #[inline(always)]
+    fn shuffle(self, table: u8x16, indexes: u8x16) -> u8x16 {
+        shuffle_each(table, indexes)
     }
 
     #[inline(always)]

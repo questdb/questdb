@@ -1,0 +1,170 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.optimiser;
+
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.plan.logical.Fallibility;
+import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinKind;
+import io.questdb.griffin.plan.logical.JoinNullExtension;
+import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.PlanRewriter;
+import io.questdb.griffin.plan.logical.PlanVisitor;
+import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SourceReadPlan;
+import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.std.ObjList;
+
+/**
+ * Joins the SEMI and ANTI steps, those of EXISTS and IN with a sub-query, early in a join that follows a join_order
+ * hint. Join ordering leaves them behind every input of FROM. Such a step only drops rows of the inputs it reads, so it
+ * may join right after the last of them, and into the input itself when it reads only one: the steps after it then
+ * join, and hash, only the rows it keeps.
+ * <p>
+ * A step moves ahead of another one only where nothing in the plan says that the other one drops rows, see
+ * {@link #isRowKeeping}: behind a filtered input it probes fewer rows. An INNER join can also drop rows that no filter
+ * shows, and nothing but statistics tells then which of the two should join first, so without a hint the order stays
+ * as it is.
+ */
+final class SemiJoinPlacement implements OptimiserPass {
+    private static final PlanVisitor SOURCE_READS = plan -> plan instanceof SourceReadPlan ? TreeWalk.STOP : TreeWalk.CONTINUE;
+    private final OptimiserContext context;
+    private final PlanRewriter placements = this::placeSteps;
+    private final JoinStepReads reads = new JoinStepReads();
+
+    SemiJoinPlacement(OptimiserContext context) {
+        this.context = context;
+    }
+
+    @Override
+    public LogicalPlan apply(LogicalPlan plan) throws SqlException {
+        return plan.rewriteBottomUp(placements);
+    }
+
+    @Override
+    public String getName() {
+        return "semi-join placement";
+    }
+
+    /**
+     * Whether the step may decide more rows, or the same ones earlier: a SEMI or ANTI step whose conditions are stable
+     * and fail on no column value, and whose input reads the rows of no other input, see {@link SourceReadPlan}.
+     */
+    private static boolean isMovable(JoinInput step) {
+        return step.getJoinType().isFiltering() && !step.isDependent() && LogicalPlans.hasStableConditions(step)
+                && (step.getOnResidual() == null || !Fallibility.mayFailOnColumnValue(step.getOnResidual()))
+                && (step.getPostJoinFilter() == null || !Fallibility.mayFailOnColumnValue(step.getPostJoinFilter()))
+                && step.getInput().walkTopDown(SOURCE_READS);
+    }
+
+    /**
+     * Whether nothing in the plan says that the step at {@code position} drops rows of the inputs before it: a LEFT
+     * step, which keeps them all, or an INNER or CROSS step over an unfiltered input, without a condition besides its
+     * keys. The first step drops none of its rows when its input is unfiltered.
+     */
+    private static boolean isRowKeeping(ObjList<JoinInput> steps, int position) {
+        final JoinInput step = steps.getQuick(position);
+        if (step.getPostJoinFilter() != null) {
+            return false;
+        }
+        if (position == 0) {
+            return isUnfiltered(step.getInput());
+        }
+        return switch (step.getJoinType()) {
+            case LEFT_OUTER -> step.getNullExtension() == JoinNullExtension.BY_KEYS;
+            case INNER, CROSS -> step.getOnResidual() == null && isUnfiltered(step.getInput());
+            default -> false;
+        };
+    }
+
+    /**
+     * Whether the plan returns every row of a table or a table function.
+     */
+    private static boolean isUnfiltered(LogicalPlan plan) {
+        final LogicalPlan source = LogicalPlans.skipProjects(plan);
+        return source instanceof ScanPlan || source instanceof FunctionSourcePlan;
+    }
+
+    /**
+     * Whether the INNER or CROSS step at {@code position} may join only the rows of its input that a SEMI or ANTI step
+     * over them keeps: nothing says that the steps before it leave out rows of the input.
+     */
+    private static boolean isFilterable(ObjList<JoinInput> steps, int position) {
+        if (steps.getQuick(position).getJoinType().isBarrier()) {
+            return false;
+        }
+        for (int i = 0; i < position; i++) {
+            if (!isRowKeeping(steps, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Joins the step at {@code position} as early as it can, if it is a SEMI or ANTI step; returns whether it left the
+     * join for the input it reads.
+     */
+    private boolean placeStep(JoinPlan join, int position) {
+        final ObjList<JoinInput> steps = join.getOrderedInputs();
+        final JoinInput step = steps.getQuick(position);
+        if (!isMovable(step)) {
+            return false;
+        }
+        reads.of(join, position);
+        final int lastRead = reads.getMaxPosition();
+        int target = position;
+        while (target > Math.max(lastRead, 0) + 1 && isRowKeeping(steps, target - 1)) {
+            target--;
+        }
+        if (lastRead > 0 && target == lastRead + 1 && reads.getMinPosition() == lastRead && isFilterable(steps, lastRead)) {
+            final JoinInput source = steps.getQuick(lastRead);
+            final JoinPlan filtered = context.joinOf(source.getInput(), step.getPosition());
+            join.moveStep(position, filtered);
+            filtered.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(filtered, 2));
+            source.setInput(filtered);
+            return true;
+        }
+        if (target < position) {
+            steps.remove(position);
+            steps.insert(target, 1, step);
+        }
+        return false;
+    }
+
+    private LogicalPlan placeSteps(LogicalPlan plan) {
+        if (plan instanceof JoinPlan join && join.isOrderHinted()) {
+            for (int i = 1; i < join.getOrderedInputs().size(); ) {
+                if (!placeStep(join, i)) {
+                    i++;
+                }
+            }
+        }
+        return plan;
+    }
+}

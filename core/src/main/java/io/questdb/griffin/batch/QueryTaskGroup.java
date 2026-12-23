@@ -321,12 +321,16 @@ abstract class QueryTaskGroup {
             }
         }
 
+        final boolean hasEnded() {
+            return state.get() == DONE;
+        }
+
         final boolean isRunning() {
             return isOwnedByRun(state.get());
         }
 
         /**
-         * No fiber holds the task, so no run of an earlier use can reach the next one.
+         * No fiber holds the task, so no run of an earlier execution can reach the next one.
          */
         final boolean isReusable() {
             final int scheduleState = getScheduleState();
@@ -348,11 +352,25 @@ abstract class QueryTaskGroup {
         }
 
         /**
-         * Makes the task ready for its owner to launch or run.
+         * Makes the task ready for its owner to launch or run. A task that an earlier launch still leaves waiting for a
+         * fiber slot stays stalled, see {@link #runStalled()}, as the runtime drops a further launch of it.
          */
         final void makeReady() {
-            isStalled = false;
             state.set(READY);
+        }
+
+        /**
+         * Makes the task launchable again in the execution that launched it before, for its next use, and returns whether
+         * it is: a fiber that still holds the task finds the next use ready and runs it, or leaves it to its runner, so
+         * only a task that a stop cancelled while a fiber parked it launches no more. The earlier use has ended.
+         */
+        final boolean renew() {
+            assert state.get() == DONE;
+            return switch (getScheduleState()) {
+                case STATE_ARMING_CANCELLED, STATE_ARMING_DISCONNECTED -> false;
+                case STATE_CANCELLED, STATE_DONE -> tryReopen();
+                default -> true;
+            };
         }
 
         /**
@@ -494,6 +512,8 @@ abstract class QueryTaskGroup {
 
         @Override
         protected final boolean runStep() {
+            // a fiber holds the task from here on
+            isStalled = false;
             tryRun(false);
             return false;
         }

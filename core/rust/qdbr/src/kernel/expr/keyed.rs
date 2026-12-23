@@ -136,8 +136,7 @@ pub fn sites(program: &Program, allocator: &QdbAllocator) -> KernelResult<AcVec<
             Op::Column { index: column } if is_symbol => {
                 (Reads::Symbol { column, keys: index as u16 }, Scope::Program)
             }
-            // an ordered call shows which rows it computed, and the host may
-            // read the row
+            // an ordered call shows which rows it computed
             Op::Column { .. } | Op::Ordered(_) => (Reads::Anything, Scope::Row),
             Op::Bind { .. } | Op::BindList { .. } => (Reads::Nothing, Scope::Execution),
             Op::Ref => reads[args[0] as usize],
@@ -198,13 +197,16 @@ pub struct KeyTables {
 }
 
 impl KeyTables {
+    /// The tables of `program`, which take the memory of their values from
+    /// `allocator`.
     pub fn new(program: &Program, allocator: &QdbAllocator) -> KernelResult<Self> {
+        let kept = program.allocator();
         let sites = program.sites();
-        let mut tables = AcVec::with_capacity_in(sites.len(), allocator.clone())?;
+        let mut tables = AcVec::with_capacity_in(sites.len(), kept.clone())?;
         for site in sites {
             tables.push(KeyTable::new(
                 program.instr(site.instr as usize)?.ty,
-                Pieces::new(program, &[], allocator)?,
+                Pieces::new(program, &[], kept)?,
                 allocator,
             )?)?;
         }
@@ -213,6 +215,15 @@ impl KeyTables {
             columns: AcVec::new_in(allocator.clone()),
             keys: AcVec::new_in(allocator.clone()),
         })
+    }
+
+    /// Frees the values, and takes the memory of the next ones from `allocator`.
+    pub fn renew(&mut self, allocator: &QdbAllocator) {
+        self.tables
+            .iter_mut()
+            .for_each(|table| table.renew(allocator));
+        self.columns = AcVec::new_in(allocator.clone());
+        self.keys = AcVec::new_in(allocator.clone());
     }
 
     /// The table of the site `site`, when it holds every key of the current
@@ -284,7 +295,7 @@ impl KeyTables {
                     ..ColumnDesc::default()
                 };
                 memory.begin();
-                memory.failures.begin_root(0, keys.len())?;
+                memory.failures.begin_root(0)?;
                 let batch = Batch {
                     columns,
                     rows: keys.len(),
@@ -352,12 +363,17 @@ impl KeyTable {
             count: 0,
             values: Vector::new(width, allocator.clone()),
             is_borrowing: false,
-            bits: Bits {
-                words: AcVec::new_in(allocator.clone()),
-                ones: 0,
-                odd: 0,
-            },
+            bits: Bits::new(allocator),
         })
+    }
+
+    fn renew(&mut self, allocator: &QdbAllocator) {
+        self.reset();
+        self.symbols = None;
+        self.is_ready = false;
+        self.pieces.renew();
+        self.values = Vector::new(self.values.width(), allocator.clone());
+        self.bits = Bits::new(allocator);
     }
 
     /// Follows the dictionary of a batch of `rows` rows, and tells whether the
@@ -552,6 +568,14 @@ struct Bits {
 }
 
 impl Bits {
+    fn new(allocator: &QdbAllocator) -> Self {
+        Self {
+            words: AcVec::new_in(allocator.clone()),
+            ones: 0,
+            odd: 0,
+        }
+    }
+
     /// Appends the values of the slots `from` to `from + rows`, of which
     /// `holds` tells the value of each.
     fn append(

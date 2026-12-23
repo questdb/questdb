@@ -37,8 +37,9 @@ use crate::kernel::expr::ops::cast::{
 };
 use crate::kernel::expr::ops::kernels::{splat, Lane, LANES, V};
 use crate::kernel::expr::ops::text::kernels::compute;
+use crate::kernel::expr::ops::text::units::{store_ascii, Units};
 use crate::kernel::expr::ops::wide::text::{
-    long256_text, long256_words, read, uuid_text, uuid_words, Ascii,
+    long256_text, long256_words, read, uuid_text, uuid_words,
 };
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Mode, Op};
@@ -300,7 +301,7 @@ fn to_float(words: [u64; 4]) -> f32 {
 }
 
 /// A UUID from text, each half on its own: NULL where the text spells none.
-fn text_to_uuid<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+fn text_to_uuid<E: Units>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     read::<E, [u64; 2]>(
         cx,
         args,
@@ -308,7 +309,10 @@ fn text_to_uuid<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelR
         out,
         #[inline(always)]
         |_, text| {
-            let [low, high] = text.map_or([None; 2], uuid_words::<E>);
+            let [low, high] = match text {
+                Some(text) => uuid_words::<E>(text),
+                None => [None; 2],
+            };
             Ok([low.unwrap_or(NULL), high.unwrap_or(NULL)])
         },
     )
@@ -316,7 +320,7 @@ fn text_to_uuid<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelR
 
 /// `Numbers.extractLong256`: `0x` and an even number of hexadecimal digits, at
 /// most 64; any other text is NULL.
-fn text_to_long256<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+fn text_to_long256<E: Units>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     read::<E, [u64; 4]>(
         cx,
         args,
@@ -326,8 +330,8 @@ fn text_to_long256<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Kern
         |_, text| {
             let words = match text {
                 Some([zero, x, digits @ ..])
-                    if E::byte(*zero) == b'0'
-                        && E::byte(*x) == b'x'
+                    if E::ascii(*zero) == b'0'
+                        && E::ascii(*x) == b'x'
                         && !digits.is_empty()
                         && digits.len().is_multiple_of(2) =>
                 {
@@ -340,7 +344,7 @@ fn text_to_long256<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Kern
     )
 }
 
-fn uuid_to_text<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+fn uuid_to_text<E: Units>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let a = args.get(0)?;
     let ids = a.per_row::<[u64; 2]>(cx.rows)?;
     compute(
@@ -351,13 +355,13 @@ fn uuid_to_text<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelR
         |row, arena| {
             Ok(match ids.at(row) {
                 [NULL, NULL] => View::NULL,
-                [low, high] => E::store(&uuid_text(low, high), arena)?,
+                [low, high] => store_ascii::<E>(&uuid_text(low, high), arena)?,
             })
         },
     )
 }
 
-fn long256_to_text<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
+fn long256_to_text<E: Units>(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     let a = args.get(0)?;
     let numbers = a.per_row::<[u64; 4]>(cx.rows)?;
     compute(
@@ -370,7 +374,7 @@ fn long256_to_text<E: Ascii>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Kern
                 [NULL, NULL, NULL, NULL] => View::NULL,
                 words => {
                     let (text, len) = long256_text(words);
-                    E::store(&text[..len], arena)?
+                    store_ascii::<E>(&text[..len], arena)?
                 }
             })
         },

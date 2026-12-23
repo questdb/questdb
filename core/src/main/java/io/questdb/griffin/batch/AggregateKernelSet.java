@@ -119,7 +119,6 @@ final class AggregateKernelSet implements QuietCloseable, MapValueMergeFunction 
     // inputs it lists again
     private int failedRow;
     private RuntimeException failure;
-    private boolean hasRowCount;
     private boolean updatesExisting;
     // the ordinal of the grouping set whose groups the store looks up, an INT, which a kernel that reads no argument reads
     private long groupingSet;
@@ -596,12 +595,6 @@ final class AggregateKernelSet implements QuietCloseable, MapValueMergeFunction 
         arguments.prepare(input, rowIdLo, rowCount);
     }
 
-    /** Column of a plain SUM(DOUBLE) whose complete state fits in the directory value. */
-    int singleSumColumn() {
-        return size() == 1 && getKernel(0) == AggregateKernels.SumDouble && filterOffsets == null && arguments != null
-                ? arguments.singleDoubleColumn() : -1;
-    }
-
     void bindSelectedColumns() {
         assert arguments != null;
         arguments.bindSelectedColumns();
@@ -611,7 +604,6 @@ final class AggregateKernelSet implements QuietCloseable, MapValueMergeFunction 
                     || kernel.hasDemandPass() || !isUpdatedByRows(i)) {
                 return;
             }
-            hasRowCount |= kernel == AggregateKernels.CountStar;
         }
         updatesExisting = true;
     }
@@ -626,13 +618,9 @@ final class AggregateKernelSet implements QuietCloseable, MapValueMergeFunction 
         return 2L * Integer.BYTES + Long.BYTES + arguments.selectedColumnBytes();
     }
 
-    boolean hasRowCount() {
-        return updatesExisting && hasRowCount;
-    }
-
     boolean prepareSelected(BatchView input, BatchMapping rows) {
         if (arguments != null && arguments.canSelect(input)) {
-            arguments.prepareSelected(input, rows.getAddress(), 0, (int) rows.size());
+            arguments.prepareSelected(input, rows.getAddress(), (int) rows.size());
             failure = null;
             failedRow = Integer.MAX_VALUE;
             return true;
@@ -759,28 +747,6 @@ final class AggregateKernelSet implements QuietCloseable, MapValueMergeFunction 
      */
     void selectGroupingSet(int set) {
         Unsafe.putInt(groupingSet, set);
-    }
-
-    /**
-     * Updates an existing input-order span with dense, error-free arguments. A repeated key vector has exactly the
-     * same COUNT(*) contributions in every copy. Apply them together on the final copy. Every other kernel reads
-     * every input batch in its original order.
-     */
-    void updateExisting(BatchView input, long indexes, int delta, long states, int count, int countCopies) {
-        arguments.prepareSelected(input, indexes, delta, count);
-        for (int i = 0, n = kernels.size(); i < n; i++) {
-            final AggregateKernel kernel = kernels.getQuick(i);
-            final int offset = offsets.getQuick(i);
-            if (kernel == AggregateKernels.CountStar && countCopies != 1) {
-                if (countCopies > 0) {
-                    for (int row = 0; row < count; row++) {
-                        kernel.addRows(Unsafe.getLong(states + ((long) row << 3)) + offset, countCopies);
-                    }
-                }
-            } else {
-                kernel.next(states, offset, values(i, 0), count);
-            }
-        }
     }
 
     /**

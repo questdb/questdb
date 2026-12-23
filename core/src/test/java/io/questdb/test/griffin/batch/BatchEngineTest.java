@@ -254,6 +254,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
@@ -299,6 +300,7 @@ import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -1508,6 +1510,71 @@ public class BatchEngineTest extends AbstractCairoTest {
             assertBatchMatchesLegacyUnordered("SELECT (s || '-' || v)::symbol k, count() c, sum(x) sx FROM t GROUP BY k");
             assertBatchMatchesLegacyUnordered("SELECT x % 3 m, (v || s)::symbol k, max(x) mx FROM t GROUP BY m, k");
             assertBatchMatchesLegacyUnordered("SELECT CASE WHEN x > 5_000 THEN s END::symbol k, count() c FROM t GROUP BY k");
+        });
+    }
+
+    @Test
+    public void testConsumerChecksOncePerBatchAndReadsNoClock() throws Exception {
+        // the consumer returns with each batch it drives: it checks the breaker before it produces one, and not again
+        // to publish it, and has no time slice to measure
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE clocked AS (SELECT x::DOUBLE d, timestamp_sequence(0, 1_000_000L) ts FROM long_sequence(100_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+            final Thread consumer = Thread.currentThread();
+            final long[] checks = {0};
+            final long[] reads = {0};
+            testMicrosClock = () -> {
+                if (Thread.currentThread() == consumer) {
+                    reads[0]++;
+                }
+                return defaultMicrosecondClock.getTicks();
+            };
+            ((SqlExecutionContextImpl) sqlExecutionContext).with(new AtomicBooleanCircuitBreaker(engine) {
+                @Override
+                public int getState(long millis, long fd) {
+                    if (Thread.currentThread() == consumer) {
+                        checks[0]++;
+                    }
+                    return super.getState(millis, fd);
+                }
+            });
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = select("SELECT d + 1 e FROM clocked"); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final ResultBatch batch = Objects.requireNonNull(ResultBatch.of(cursor));
+                Assert.assertTrue(batch.ensureRows());
+                Assert.assertTrue("the test sees the clock of the drivers", reads[0] > 0);
+                checks[0] = 0;
+                reads[0] = 0;
+                int batches = 1;
+                long rows = batch.remaining();
+                double sum = 0;
+                while (true) {
+                    while (batch.remaining() > 0) {
+                        sum += batch.nextRow().getDouble(0);
+                    }
+                    if (!batch.ensureRows()) {
+                        break;
+                    }
+                    batches++;
+                    rows += batch.remaining();
+                }
+                Assert.assertEquals(100_000, rows);
+                Assert.assertEquals(5_000_150_000d, sum, 0);
+                Assert.assertTrue("batches " + batches, batches > 40);
+                Assert.assertEquals(0, reads[0]);
+                // one for each batch after the first, and a few where the partitions end
+                Assert.assertTrue("checks " + checks[0], checks[0] >= batches - 1 && checks[0] < batches + 10);
+            }
+            // a consumer whose filter drops every batch measures its slice, as it would not return before the end
+            try (RecordCursorFactory factory = select("SELECT d + 1 e FROM clocked WHERE d + 1 < 0"); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                reads[0] = 0;
+                Assert.assertFalse(cursor.hasNext());
+                Assert.assertTrue("reads " + reads[0], reads[0] > 40);
+            } finally {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+                testMicrosClock = defaultMicrosecondClock;
+            }
         });
     }
 
@@ -2794,6 +2861,9 @@ public class BatchEngineTest extends AbstractCairoTest {
                     // operations: a decimal cast, decimal arithmetic, a decimal rescaled to its operand's scale, an array product
                     {"i::DECIMAL(2, 0)", "i::DECIMAL(2, 0) > 0m", "1\t2", "inconvertible value: 100 [INT -> DECIMAL(2,0)]"},
                     {"d + d", "d + d > 0m", "2\t2", "'+' operation failed: Overflow in addition: result exceeds maximum precision"},
+                    // a rounding that lets the exception of the decimal through, which is a flyweight
+                    {"round(d, CASE WHEN i = 100 THEN -76 ELSE 0 END)", "round(d, CASE WHEN i = 100 THEN -76 ELSE 0 END) > 0m", "1\t1",
+                            "Overflow in division: resulting scale would exceed maximum (76)"},
                     {"greatest(d, 0.5m)", "greatest(d, 0.5m) > 0m", "1.0\t1.0",
                             "inconvertible value: 9999999999999999999999999999999999999999999999999999999999999999999999999999 [DECIMAL(76,0) -> DECIMAL(76,1)]"},
                     {"dot_product(a, b)", "dot_product(a, b) > 0", "11.0\t11.0", "arrays have different shapes [leftShape=[1], rightShape=[2]]"},
@@ -7629,8 +7699,8 @@ public class BatchEngineTest extends AbstractCairoTest {
             // the 150 odd rows of l hold each k of 0..4 30 times; k = 4 has no r row, its NULL-extended b and s read 0
             final String join = "SELECT r.k, bit_and(r.b) ab, bit_and(r.s) sb, count() c FROM l LEFT JOIN r ON r.k = l.k"
                     + " WHERE NOT l.f GROUP BY r.k ORDER BY r.k";
-            // the result reads the groups in the order of their first rows, which the partitions keep
-            final String layout = "SELECT r.k, bit_and(r.b) ab, bit_and(r.s) sb, count() c FROM l LEFT JOIN r ON r.k = l.k"
+            // a sum of a DECIMAL(4, 0) merges in the order of the rows, which the partitions keep
+            final String layout = "SELECT r.k, bit_and(r.b) ab, bit_and(r.s) sb, count() c, sum(r.k::DECIMAL(4, 0)) FROM l LEFT JOIN r ON r.k = l.k"
                     + " WHERE NOT l.f GROUP BY r.k";
             context.setQueryEngine(QueryEngine.BATCH);
             try {
@@ -11192,6 +11262,79 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMemoryFloorHorizonKeyCacheKeepsTheKeyMemoryItsGrowthMayStillTake() throws Exception {
+        // the key memory of a cache on a SYMBOL key doubles as keys arrive, after the budget granted the growth that
+        // allows it. e's one row looks up the oldest of r's 20_000 keys. Once its cache may hold more than twice its
+        // share of an eighth of 2 MiB, another cache takes all the budget grants it, and the rest of the query an eighth
+        // of the limit, half of what the budget keeps for it. The key memory still doubles at the 8_833rd key of 32
+        // bytes, by 282_624 bytes, more than the 262_144 bytes left of what the budget keeps for the rest.
+        runParallel(4, (engine, compiler, context) -> {
+            for (String ddl : MEMORY_FLOOR_LOOKUP_TABLES) {
+                engine.execute(ddl, context);
+            }
+            engine.execute("CREATE TABLE e AS (SELECT 1L id, 'k1'::SYMBOL sk, '2024-01-01'::TIMESTAMP ts FROM long_sequence(1)) TIMESTAMP(ts) PARTITION BY DAY", context);
+            final long limit = 2L << 20;
+            final long restBytes = limit / 8;
+            // the share counts 69 bytes a key: its row and the reference to its value, twice over the load factor of 0.7
+            final long grownKeys = 2 * (limit / 8 / 69);
+            final AtomicReference<MemoryTracker> trackerRef = new AtomicReference<>();
+            final AtomicLong otherAddress = new AtomicLong();
+            final AtomicLong restAddress = new AtomicLong();
+            final QueryBudget.Handle otherCache = new QueryBudget.Handle(QueryBudget.Kind.KEY_CACHE, new QueryBudget.Reclaimable() {
+                @Override
+                public long getReclaimableBytes() {
+                    return 0;
+                }
+
+                @Override
+                public void reclaim() {
+                }
+            });
+            HorizonJoinTimeFrameHelper.setKeyGrowthObserver(keys -> {
+                final MemoryTracker tracker = trackerRef.get();
+                if (keys > grownKeys && tracker != null && trackerRef.compareAndSet(tracker, null)) {
+                    final QueryBudget budget = tracker.getBudget();
+                    budget.register(otherCache);
+                    final long granted = budget.tryGrowKeyCache(otherCache, 1, limit, 1, 0);
+                    if (granted > 0) {
+                        otherAddress.set(Unsafe.malloc(granted, MemoryTag.NATIVE_DEFAULT, tracker));
+                        budget.finishKeyCacheGrowth(otherCache, granted, true);
+                    }
+                    restAddress.set(Unsafe.malloc(restBytes, MemoryTag.NATIVE_DEFAULT, tracker));
+                }
+            });
+            try {
+                final String sql = "SELECT e.id, h.offset, r.id FROM e HORIZON JOIN (r WHERE id > 0) r ON (sk) LIST (0s) AS h";
+                final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                    final StringSink actual = new StringSink();
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit);
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        final MemoryTracker tracker = context.getMemoryTracker();
+                        trackerRef.set(tracker);
+                        try {
+                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                        } finally {
+                            if (otherCache.getBudget() != null) {
+                                Unsafe.free(otherAddress.get(), otherCache.getBytes(), MemoryTag.NATIVE_DEFAULT, tracker);
+                                Unsafe.free(restAddress.get(), restBytes, MemoryTag.NATIVE_DEFAULT, tracker);
+                                otherCache.getBudget().unregister(otherCache);
+                            }
+                        }
+                    }
+                    TestUtils.assertEquals(expected, actual);
+                    Assert.assertTrue(restAddress.get() != 0);
+                }
+            } finally {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                context.setQueryEngine(QueryEngine.LEGACY);
+                HorizonJoinTimeFrameHelper.setKeyGrowthObserver(null);
+            }
+        });
+    }
+
+    @Test
     public void testMemoryFloorHorizonKeyCacheOwnerGivesBackForItsOwnCharge() throws Exception {
         runParallel(4, (engine, compiler, context) -> {
             createKeyCacheReclaimTables(engine, context);
@@ -12245,19 +12388,27 @@ public class BatchEngineTest extends AbstractCairoTest {
                     assertMemoryFloor(compiler, context, sql);
                 }
             }
-            // the partial states of a keyed aggregate whose groups the drivers deliver in the order of their first rows
-            // emit the rows of each slice that created groups at their places in the batch
-            final String firstRows = "SELECT g, first(id) f, max(rpad(id::VARCHAR, 256, 'p')) m FROM t GROUP BY g";
-            if (context.getSharedQueryWorkerCount() > 1) {
-                TestUtils.assertContains(explainBatch(compiler, context, firstRows), "delivers first occurrences of group keys in scan order");
-            }
-            final String legacyRows = sortedRows(printRows(compiler, context, firstRows, QueryEngine.LEGACY));
-            // the partial state of each driver holds the values of the 300 groups, and its slices take a few dozen rows
-            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4 * MEMORY_FLOOR_MIN_LIMIT);
-            try {
-                TestUtils.assertEquals(firstRows, legacyRows, sortedRows(printRows(compiler, context, firstRows, QueryEngine.BATCH)));
-            } finally {
-                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            // the partial states of a keyed aggregate, and those of one with a stream key, whose groups the drivers deliver
+            // in the order of their first rows: they emit the rows of each slice that created groups at their places in
+            // the batch
+            final String[][] groups = {
+                    {"SELECT g, first(id) f, max(rpad(id::VARCHAR, 256, 'p')) m FROM t GROUP BY g", "merges partial groups"},
+                    {"SELECT timestamp_floor('1d', ts) d, g, first(id) f, count(rpad(id::VARCHAR, 256, 'p')) c FROM t GROUP BY d, g",
+                            "delivers first occurrences of group keys in scan order"}
+            };
+            for (String[] group : groups) {
+                final String sql = group[0];
+                if (context.getSharedQueryWorkerCount() > 1) {
+                    TestUtils.assertContains(explainBatch(compiler, context, sql), group[1]);
+                }
+                final String legacyRows = sortedRows(printRows(compiler, context, sql, QueryEngine.LEGACY));
+                // the partial state of each driver holds the values of the 300 groups, and its slices take a few dozen rows
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4 * MEMORY_FLOOR_MIN_LIMIT);
+                try {
+                    TestUtils.assertEquals(sql, legacyRows, sortedRows(printRows(compiler, context, sql, QueryEngine.BATCH)));
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                }
             }
             engine.execute("DROP TABLE t", context);
         };
@@ -15120,8 +15271,8 @@ public class BatchEngineTest extends AbstractCairoTest {
         // document 07, ordered gather, and document 21, section 2: two drivers fail in different morsels, the later
         // morsel first, see CompetingFailures, and the plan's error contract decides which error surfaces. Where
         // legacy raises a serial execution's error, the batch engine raises the earliest failing morsel's error after
-        // the rows before it, whether an ordered gather or local sinks deliver: the result, a keyed aggregate whose
-        // layout the result reads, a global aggregate and the lanes of a hash build; legacy without parallel filters
+        // the rows before it, whether an ordered gather or local sinks deliver: the result, a keyed aggregate that
+        // merges in the order of the rows, a global aggregate and the lanes of a hash build; legacy without parallel filters
         // and aggregates, failing at the same two rows, is the oracle. A keyed aggregate that reads no order takes the
         // first failure to arrive at once, the last row's, while an earlier morsel still holds its driver, as legacy's
         // parallel GROUP BY raises the first error to arrive; the factory then runs again and returns legacy's rows.
@@ -15133,7 +15284,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             // {query, the operation whose drivers fail}
             final String[][] serial = {
                     {"SELECT id, v FROM d" + filter, "Table Scan"},
-                    {"SELECT k, sum(v) s FROM d" + filter + " GROUP BY k", "Partial Group By"},
+                    {"SELECT k, sum((v % 10)::DECIMAL(4, 0)) s FROM d" + filter + " GROUP BY k", "Partitioned Group By"},
                     {"SELECT count(), sum(v) FROM d" + filter, "Partial Group By"},
                     {"SELECT u.v, d.id FROM u JOIN (SELECT * FROM d" + filter + ") d ON u.k = d.k", "Hash Build"}
             };
@@ -15155,38 +15306,40 @@ public class BatchEngineTest extends AbstractCairoTest {
                     TestUtils.assertContains(sql, actual, "error: fails at " + held + "\n");
                     TestUtils.assertEquals(sql, printSerialLegacyRows(compiler, context, sql, held, 800), actual);
                 }
-                final String arrival = "SELECT k, sum(v) s FROM d" + filter + " GROUP BY k ORDER BY k";
-                Assert.assertEquals(1, countPlanLines(explainBatch(compiler, context, arrival), "Partial Group By", 4));
-                // the last row, which fails once a worker holds an earlier row
-                final CompetingFailures unordered = new CompetingFailures(20_000, false);
-                try {
-                    context.setQueryEngine(QueryEngine.BATCH);
-                    try (RecordCursorFactory factory = compiler.compile(arrival, context).getRecordCursorFactory()) {
-                        try (RecordCursor cursor = factory.getCursor(context)) {
-                            try {
-                                // a result that reads every contribution has no row before the failure
-                                Assert.assertFalse(cursor.hasNext());
-                                Assert.fail(arrival);
-                            } catch (CairoException e) {
-                                TestUtils.assertContains(e.getFlyweightMessage(), "fails at 20000");
-                            }
-                            Assert.assertFalse(unordered.isGuardFired());
-                            Assert.assertTrue("no worker read an early row", unordered.heldId() > 0);
-                            unordered.stopFailing();
-                        }
-                        TestLatchedCounterFunctionFactory.reset(null);
-                        final String expected = printRows(compiler, context, arrival, QueryEngine.LEGACY);
+                for (String arrival : new String[]{"SELECT k, sum(v) s FROM d" + filter + " GROUP BY k ORDER BY k", "SELECT k, sum(v) s FROM d" + filter + " GROUP BY k"}) {
+                    Assert.assertEquals(1, countPlanLines(explainBatch(compiler, context, arrival), "Partial Group By", 4));
+                    // the last row, which fails once a worker holds an earlier row
+                    final CompetingFailures unordered = new CompetingFailures(20_000, false);
+                    try {
                         context.setQueryEngine(QueryEngine.BATCH);
-                        final StringSink actual = new StringSink();
-                        try (RecordCursor cursor = factory.getCursor(context)) {
-                            CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                        try (RecordCursorFactory factory = compiler.compile(arrival, context).getRecordCursorFactory()) {
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                try {
+                                    // a result that reads every contribution has no row before the failure
+                                    Assert.assertFalse(cursor.hasNext());
+                                    Assert.fail(arrival);
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "fails at 20000");
+                                }
+                                Assert.assertFalse(unordered.isGuardFired());
+                                Assert.assertTrue("no worker read an early row", unordered.heldId() > 0);
+                                unordered.stopFailing();
+                            }
+                            TestLatchedCounterFunctionFactory.reset(null);
+                            final String expected = printRows(compiler, context, arrival, QueryEngine.LEGACY);
+                            context.setQueryEngine(QueryEngine.BATCH);
+                            final StringSink actual = new StringSink();
+                            try (RecordCursor cursor = factory.getCursor(context)) {
+                                CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                            }
+                            final boolean isSorted = arrival.contains("ORDER BY");
+                            TestUtils.assertEquals(arrival, isSorted ? expected : sortedRows(expected), isSorted ? actual : sortedRows(actual));
                         }
-                        TestUtils.assertEquals(expected, actual);
+                    } finally {
+                        unordered.stopFailing();
+                        TestLatchedCounterFunctionFactory.reset(null);
+                        context.setQueryEngine(QueryEngine.LEGACY);
                     }
-                } finally {
-                    unordered.stopFailing();
-                    TestLatchedCounterFunctionFactory.reset(null);
-                    context.setQueryEngine(QueryEngine.LEGACY);
                 }
             } finally {
                 context.restoreToDefaultPageFrameSizes();
@@ -15226,7 +15379,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                     TestUtils.assertEquals(query[0], sortedRows(printRows(compiler, context, query[0], QueryEngine.LEGACY)),
                             sortedRows(printRows(compiler, context, query[0], QueryEngine.BATCH)));
                 }
-                final String ordered = "SELECT k, sum(v::DOUBLE) s FROM d GROUP BY k";
+                final String ordered = "SELECT k, sum((v % 10)::DECIMAL(4, 0)) s FROM d GROUP BY k";
                 TestUtils.assertContains(explainBatch(compiler, context, ordered), "Partitioned Group By");
                 TestUtils.assertEquals(sortedRows(printRows(compiler, context, ordered, QueryEngine.LEGACY)),
                         sortedRows(printRows(compiler, context, ordered, QueryEngine.BATCH)));
@@ -15240,7 +15393,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                 // whose kernel merges by the tokens of its rows
                 final String[][] distributed = {
                         {"SELECT k % 7 m, sum(v) s FROM d GROUP BY m", "merges partial groups"},
-                        {"SELECT k, first(v + 1) f FROM d GROUP BY k", "delivers first occurrences of group keys in scan order"}
+                        {"SELECT k, first(v + 1) f FROM d GROUP BY k", "merges partial groups"}
                 };
                 for (String[] query : distributed) {
                     final String plan = explainBatch(compiler, context, query[0]);
@@ -15356,35 +15509,31 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDeliveryKeyedGroupByKeepsTheLayoutItsResultReads() throws Exception {
-        // the groups reach the result as they are, also under LIMIT, a filter and UNION ALL: in the layout a serial
-        // execution gives, one driver inserting each key at its first row in scan order, with no partial and no gather,
-        // also when a later morsel finishes first
+    public void testDeliveryKeyedGroupByDeliversItsGroupsInAnyOrder() throws Exception {
+        // the groups reach the result in no order, also under a filter and UNION ALL, so the drivers keep partial groups
+        // that merge as they arrive, with no gather: the rows are those of a serial execution, also when a later morsel
+        // finishes first. A LIMIT without ORDER BY takes any of them
         runParallel(4, (engine, compiler, context) -> {
             createDeliveryTable(engine, context);
             context.changePageFrameSizes(64, 64);
             try (SqlExecutionContext serial = TestUtils.createSqlExecutionCtx(engine)) {
                 TestUtils.assertEquals(explicitReads("QUERY PLAN\n" + """
-                        -----------------------------------------------
-                        | Id | Operation            | Table | Workers |
-                        -----------------------------------------------
-                        |  0 | Group By             |       |       4 |
-                        |  1 | └─Ordered Gather     |       |       4 |
-                        |  2 |   └─Partial Group By |       |       4 |
-                        |  3 |     └─Table Scan     | d     |       4 |
-                        -----------------------------------------------
+                        ---------------------------------------------
+                        | Id | Operation          | Table | Workers |
+                        ---------------------------------------------
+                        |  0 | Group By           |       |       4 |
+                        |  1 | └─Partial Group By |       |       4 |
+                        |  2 |   └─Table Scan     | d     |       4 |
+                        ---------------------------------------------
 
                           0 - keys: [k]
                               values: [sum(v) AS s]
 
                         Note
                           - operation 0 merges partial groups
-                          - operation 1 delivers first occurrences of group keys in scan order for Group By
                         """), explainBatch(compiler, context, "SELECT k, sum(v) s FROM d GROUP BY k"));
                 final String[] queries = {
                         "SELECT k, sum(v) s FROM d WHERE test_latched_counter() AND id > 0 GROUP BY k",
-                        "SELECT k, sum(v) s FROM d WHERE test_latched_counter() AND id > 0 GROUP BY k LIMIT 5",
-                        "SELECT k, sum(v) s FROM d WHERE test_latched_counter() AND id > 0 GROUP BY k LIMIT -3",
                         "SELECT * FROM (SELECT k, sum(v) s FROM d WHERE test_latched_counter() AND id > 0 GROUP BY k) WHERE s > 0",
                         "SELECT k, first(v) fv FROM d WHERE test_latched_counter() AND id > 0 GROUP BY k",
                         "SELECT k, count() c FROM d WHERE test_latched_counter() AND id > 0 GROUP BY k UNION ALL SELECT k, count() FROM d WHERE keep GROUP BY k",
@@ -15393,7 +15542,21 @@ public class BatchEngineTest extends AbstractCairoTest {
                     final String expected = printRows(compiler, serial, sql, QueryEngine.BATCH);
                     final MorselHold hold = new MorselHold(0, 64, 300, Long.MAX_VALUE);
                     try {
-                        TestUtils.assertEquals(sql, expected, printRows(compiler, context, sql, QueryEngine.BATCH));
+                        TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printRows(compiler, context, sql, QueryEngine.BATCH)));
+                        Assert.assertFalse(sql, hold.isGuardFired());
+                    } finally {
+                        TestLatchedCounterFunctionFactory.reset(null);
+                    }
+                }
+                final Set<String> groups = new HashSet<>(printRows(compiler, serial, queries[0], QueryEngine.BATCH).lines().skip(1).toList());
+                for (int limit : new int[]{5, -3}) {
+                    final String sql = queries[0] + " LIMIT " + limit;
+                    final MorselHold hold = new MorselHold(0, 64, 300, Long.MAX_VALUE);
+                    try {
+                        final List<String> rows = printRows(compiler, context, sql, QueryEngine.BATCH).lines().skip(1).toList();
+                        Assert.assertEquals(sql, Math.abs(limit), new HashSet<>(rows).size());
+                        Assert.assertEquals(sql, Math.abs(limit), rows.size());
+                        Assert.assertTrue(sql, groups.containsAll(rows));
                         Assert.assertFalse(sql, hold.isGuardFired());
                     } finally {
                         TestLatchedCounterFunctionFactory.reset(null);
@@ -15711,7 +15874,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             // workers and those that run on one in the WAL application and note why
             final String[][] shapes = {
                     {"SELECT a.s FROM %1$s a JOIN %1$s b ON a.id = b.id WHERE a.k < 25", "s", "Hash Join", "Hash Join"},
-                    {"SELECT g FROM (SELECT a.g, sum(b.id) total FROM %1$s a JOIN %1$s b ON a.id = b.id GROUP BY a.g) WHERE total %% 3 = 0", "g",
+                    {"SELECT g FROM (SELECT a.g, sum(b.id) total, sum(b.k::DECIMAL(4, 0)) ks FROM %1$s a JOIN %1$s b ON a.id = b.id GROUP BY a.g) WHERE total %% 3 = 0 AND ks >= 0", "g",
                             "Partitioned Group By", "Group By,Hash Join"},
                     {"SELECT s FROM (SELECT s, row_number() OVER (PARTITION BY k ORDER BY id DESC) rn FROM %1$s) WHERE rn <= 3", "s",
                             "Cached Window", "Table Scan"},
@@ -16321,8 +16484,8 @@ public class BatchEngineTest extends AbstractCairoTest {
                         SELECT timestamp_sequence(0, 10_000_000) ts, x v, (x % 5)::INT ki, x % 7 k FROM long_sequence(2_000)
                     ) TIMESTAMP(ts) PARTITION BY HOUR""");
             final String value = waitingValue("v", 1_501);
-            // the result reads the groups in the order of their first rows, which the partitions keep
-            final String sql = "SELECT p.ki, count_distinct(" + value + "), sum(" + value + ") FROM p "
+            // the sum of a DECIMAL(4, 0) merges in the order of the rows, which the partitions keep
+            final String sql = "SELECT p.ki, count_distinct(" + value + "), sum(" + value + "), sum(p.k::DECIMAL(4, 0)) FROM p "
                     + "JOIN (SELECT x::INT ki FROM long_sequence(3)) d ON (ki) GROUP BY p.ki";
             TestLatchedCounterFunctionFactory.reset(null);
             final StringSink expected = new StringSink();
@@ -16572,11 +16735,11 @@ public class BatchEngineTest extends AbstractCairoTest {
             // other drivers' states and its own intact
             final String value = waitingValue("v", 1_501);
             final String[][] queries = {
-                    // the probe drivers aggregate in partial states where the sort reads no layout of the groups, and
-                    // in partitions where the result reads the order of their first rows
+                    // the probe drivers aggregate in partial states, and in partitions where a sum of a DECIMAL(4, 0)
+                    // merges in the order of the rows
                     {"SELECT p.ki, count_distinct(" + value + "), sum(" + value + ") FROM p JOIN (SELECT x::INT ki FROM long_sequence(3)) d ON (ki) "
                             + "GROUP BY p.ki ORDER BY p.ki", "Partial Group By"},
-                    {"SELECT p.ki, count_distinct(" + value + "), sum(" + value + ") FROM p JOIN (SELECT x::INT ki FROM long_sequence(3)) d ON (ki) "
+                    {"SELECT p.ki, count_distinct(" + value + "), sum(" + value + "), sum(p.k::DECIMAL(4, 0)) FROM p JOIN (SELECT x::INT ki FROM long_sequence(3)) d ON (ki) "
                             + "GROUP BY p.ki", "Partitioned Group By"},
                     {"SELECT k, count_distinct(" + value + "), max(" + value + "::VARCHAR) FROM p GROUP BY k ORDER BY k", "Partial Group By"},
                     {"SELECT count_distinct(" + value + "), sum(" + value + ") FROM p", "Partial Group By"}
@@ -21436,7 +21599,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             execute("INSERT INTO em_c VALUES (20, NULL), (21, 100)");
             // the later INNER join implies the key a.w = b.k of the outer step, whose ON condition decides the rows it
             // NULL-extends: the step checks that a.w, the key column the projection computes and waits for, is NULL
-            final String key = "SELECT id, x, CASE WHEN id <> 3 OR wait_wal_table('waiting') THEN w END w FROM em_a";
+            final String key = "SELECT id, x, CASE WHEN id <> 1 OR wait_wal_table('waiting') THEN w END w FROM em_a";
             final String header = "aid\tbx\tcid\n";
             final String[][] queries = {
                     {"SELECT a.id aid, b.x bx, c.id cid FROM (" + key + ") a %s JOIN em_b b ON a.x = 1 JOIN em_c c ON a.w = c.k AND b.k = c.k",
@@ -21730,7 +21893,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE r AS (SELECT x % 16 lk, (x * 37 % 101 - 50)::SHORT v, timestamp_sequence('2024-01-01', 1_800_000_000L) ts"
                     + " FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY", context);
             final String sql = "SELECT l.k, weighted_avg(r.v, abs(r.v)) a, weighted_stddev(r.v, abs(r.v)) s,"
-                    + " weighted_stddev_rel(r.v, abs(r.v)) sr, weighted_stddev_freq(r.v, abs(r.v)) sf FROM l %s JOIN r ON r.lk = l.lk ORDER BY l.k";
+                    + " weighted_stddev_rel(r.v, abs(r.v)) sr, weighted_stddev_freq(r.v, abs(r.v)) sf, sum((l.lk %% 10)::DECIMAL(4, 0)) n FROM l %s JOIN r ON r.lk = l.lk ORDER BY l.k";
             final StringSink plan = new StringSink();
             context.setQueryEngine(QueryEngine.BATCH);
             TestUtils.printSql(compiler, context, "EXPLAIN " + String.format(sql, ""), plan);
@@ -26690,7 +26853,8 @@ public class BatchEngineTest extends AbstractCairoTest {
     @Test
     public void testAggregateKernelParallelModesMatchLegacy() throws Exception {
         // partial states per driver merge in any order for the families whose merge is exact, by hash shard past the
-        // sharding threshold, and keyed families whose result depends on the order of the rows use ordered partitions
+        // sharding threshold, and so do keyed ones that round; a keyed sum of a narrow DECIMAL, which depends on the
+        // order of the rows, uses ordered partitions, where the sums beside it round as a serial execution's
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 100);
         runParallel(4, (engine, compiler, context) -> {
             engine.execute("""
@@ -26708,13 +26872,17 @@ public class BatchEngineTest extends AbstractCairoTest {
                 final String plan = explainBatch(compiler, context, sql);
                 TestUtils.assertNotContains(sql, plan, "runs on one driver");
             }
-            // a keyed aggregate whose groups reach the result as they are keeps the layout of its first rows
+            // the groups of a GROUP BY without ORDER BY reach the result in no order
             final String keyed = "SELECT h, " + exact + " FROM ak";
             TestUtils.assertEquals(keyed, sortedRows(printRows(compiler, context, keyed, QueryEngine.LEGACY)),
                     sortedRows(printRows(compiler, context, keyed, QueryEngine.BATCH)));
-            for (String sql : new String[]{"SELECT k, sum(d) FROM ak ORDER BY k", "SELECT k, avg(d), min(d) FROM ak ORDER BY k"}) {
+            for (String aggregates : new String[]{"sum(d)", "avg(d), min(d)"}) {
+                final String sql = "SELECT k, " + aggregates + ", sum((id % 10)::DECIMAL(4, 0)) FROM ak ORDER BY k";
                 assertParallelMatchesLegacy(compiler, context, sql);
                 TestUtils.assertContains(sql, explainBatch(compiler, context, sql), "Partitioned Group By");
+                final String rounding = "SELECT k, " + aggregates + " FROM ak ORDER BY k";
+                assertAggregateParWithinNumericRule(printRows(compiler, context, rounding, QueryEngine.LEGACY), printRows(compiler, context, rounding, QueryEngine.BATCH));
+                TestUtils.assertContains(rounding, explainBatch(compiler, context, rounding), "merges partial groups");
             }
         });
     }
@@ -26731,12 +26899,12 @@ public class BatchEngineTest extends AbstractCairoTest {
                                      WHEN x = 500001 THEN 1700000000 WHEN x = 500002 THEN NULL
                                      ELSE x * 7919 % 140002 END)::INT k,
                                CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN 1.0E16
-                                          WHEN 2 THEN -1.0E16 ELSE x * 0.125 END d,
+                                          WHEN 2 THEN -1.0E16 ELSE x * 0.125 END d, (x % 10)::DECIMAL(4, 0) n,
                                (x*100)::TIMESTAMP ts
                         FROM long_sequence(650123)
                     ) TIMESTAMP(ts) PARTITION BY HOUR
                     """, context);
-            final String sql = "SELECT k, sum(d), count(*) FROM compact_groups";
+            final String sql = "SELECT k, sum(d), count(*), sum(n) FROM compact_groups";
             assertPlanLine(compiler, context, sql, "Partitioned Group By", 4);
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 serial.setQueryEngine(QueryEngine.LEGACY);
@@ -26778,7 +26946,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             engine.execute("""
                     CREATE TABLE ordered_groups AS (
                         SELECT id, k, CASE WHEN k=13 THEN 4294967309L WHEN k=-13 THEN -4294967309L ELSE k::LONG END l,
-                               CASE WHEN id%19=0 THEN NULL WHEN id%11=0 THEN 1.0E16 WHEN id%13=0 THEN -1.0E16 ELSE id%17 END d,
+                               CASE WHEN id%19=0 THEN NULL WHEN id%11=0 THEN 1.0E16 WHEN id%13=0 THEN -1.0E16 ELSE id%17 END d, (id%10)::DECIMAL(4, 0) n,
                                (id*100)::TIMESTAMP ts
                         FROM (
                             SELECT id, CASE WHEN r=0 THEN -182960 WHEN r=1 THEN -139407 WHEN r=2 THEN NULL::INT
@@ -26793,12 +26961,12 @@ public class BatchEngineTest extends AbstractCairoTest {
                     """, context);
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 for (String key : new String[]{"k", "l"}) {
-                    final String full = "SELECT " + key + ", sum(d), count(*) FROM ordered_groups";
+                    final String full = "SELECT " + key + ", sum(d), count(*), sum(n) FROM ordered_groups";
                     assertPlanLine(compiler, context, full, "Partitioned Group By", 4);
                     final String expectedFull = printRows(compiler, serial, full, QueryEngine.LEGACY);
                     TestUtils.assertEquals(full, expectedFull, printRows(compiler, context, full, QueryEngine.BATCH));
                     for (String where : new String[]{"", " AND id%7<>2"}) {
-                        final String sql = "SELECT " + key + ", sum(d), count(*) FROM ordered_groups WHERE id>=:lo" + where;
+                        final String sql = "SELECT " + key + ", sum(d), count(*), sum(n) FROM ordered_groups WHERE id>=:lo" + where;
                         context.getBindVariableService().setLong("lo", 1);
                         assertPlanLine(compiler, context, sql, "Partitioned Group By", 4);
                         context.setQueryEngine(QueryEngine.BATCH);
@@ -26858,7 +27026,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                         serial.getBindVariableService().setLong("lo", lo);
                         serial.getBindVariableService().setLong("hi", hi);
                         final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
-                        TestUtils.assertEquals(sql, expected, printFactoryRows(groups, context));
+                        TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printFactoryRows(groups, context)));
                     }
                 } finally {
                     context.setQueryEngine(QueryEngine.LEGACY);
@@ -26886,7 +27054,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                 context.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     for (int open = 0; open < 2; open++) {
-                        TestUtils.assertEquals(sql, expected, printFactoryRows(factory, context));
+                        TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printFactoryRows(factory, context)));
                     }
                 } finally {
                     context.setQueryEngine(QueryEngine.LEGACY);
@@ -27009,7 +27177,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                         serial.getBindVariableService().setLong("hi", hi);
                         context.getBindVariableService().setLong("hi", hi);
                         final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
-                        TestUtils.assertEquals(sql, expected, printFactoryRows(results, context));
+                        TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printFactoryRows(results, context)));
                     }
                 } finally {
                     context.setQueryEngine(QueryEngine.LEGACY);
@@ -27019,7 +27187,7 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testShardedIntegerCountsPreserveOrderAcrossDenseAndSparseInput() throws Exception {
+    public void testShardedIntegerCountsAddUpAcrossDenseAndSparseInput() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 16);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 512);
         runParallel(4, (engine, compiler, context) -> {
@@ -27049,7 +27217,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                         context.getBindVariableService().setLong("hi", hi);
                         serial.getBindVariableService().setLong("hi", hi);
                         final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
-                        TestUtils.assertEquals(sql, expected, printFactoryRows(counts, context));
+                        TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printFactoryRows(counts, context)));
                     }
                 } finally {
                     context.setQueryEngine(QueryEngine.LEGACY);
@@ -27088,7 +27256,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                         serial.getBindVariableService().setLong("hi", hi);
                         context.getBindVariableService().setLong("hi", hi);
                         final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
-                        TestUtils.assertEquals(sql, expected, printFactoryRows(counts, context));
+                        TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printFactoryRows(counts, context)));
                     }
                 } finally {
                     context.setQueryEngine(QueryEngine.LEGACY);
@@ -27155,7 +27323,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                     serial.getBindVariableService().setInt("phase", 1);
                     final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
                     counting.set(true);
-                    TestUtils.assertEquals(sql, expected, printFactoryRows(counts, context));
+                    TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printFactoryRows(counts, context)));
                     Assert.assertEquals("closed shards cannot pay for a compact count array", 0, transfers.get());
                 } finally {
                     context.setQueryEngine(QueryEngine.LEGACY);
@@ -27165,7 +27333,7 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testShardedRowCountsKeepRegisteredKeyOrderAcrossReopens() throws Exception {
+    public void testShardedRowCountsKeepTheirGroupsAcrossReopens() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 16);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 512);
         runParallel(4, (engine, compiler, context) -> {
@@ -27191,7 +27359,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                             serial.getBindVariableService().setLong("lo", lo);
                             context.getBindVariableService().setLong("lo", lo);
                             final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
-                            TestUtils.assertEquals(sql, expected, printFactoryRows(counts, context));
+                            TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(printFactoryRows(counts, context)));
                         }
                     } finally {
                         context.setQueryEngine(QueryEngine.LEGACY);
@@ -30152,9 +30320,9 @@ public class BatchEngineTest extends AbstractCairoTest {
     @Test
     public void testAggregateParBufferedBatchesFitTheQueryBudget() throws Exception {
         runParallel(4, (engine, compiler, context) -> {
-            engine.execute("CREATE TABLE budget_keys AS (SELECT rnd_int(0, 15, 11) k, x::DOUBLE d,"
+            engine.execute("CREATE TABLE budget_keys AS (SELECT rnd_int(0, 15, 11) k, x::DOUBLE d, (x % 10)::DECIMAL(4, 0) n,"
                     + " timestamp_sequence(0, 1000) ts FROM long_sequence(256000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-            final String sql = "SELECT k, sum(d), count() FROM budget_keys";
+            final String sql = "SELECT k, sum(d), count(), sum(n) FROM budget_keys";
             final long twoBatchKeys = 2L * BatchRuntime.BATCH_ROW_COUNT * Long.BYTES;
             final AtomicInteger lookaheads = new AtomicInteger();
             final AtomicLong reclaimed = new AtomicLong(-1);
@@ -30208,8 +30376,8 @@ public class BatchEngineTest extends AbstractCairoTest {
                     + " WHEN x <= 81920 AND x % 2048 = 2047 THEN 4000L WHEN x <= 81920 THEN x % 16 * 1025L"
                     + " WHEN x % 17 = 0 THEN NULL WHEN x < 96000 THEN -(x % 379) ELSE x % 1900 END k,"
                     + " CASE x % 3 WHEN 0 THEN 1.0E16 WHEN 1 THEN -1.0E16 ELSE x::DOUBLE END d,"
-                    + " timestamp_sequence(0, 1000) ts FROM long_sequence(140000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-            final String sql = "SELECT k, sum(d) total, first(id), last(id), count() FROM buffered_keys";
+                    + " (x % 10)::DECIMAL(4, 0) n, timestamp_sequence(0, 1000) ts FROM long_sequence(140000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            final String sql = "SELECT k, sum(d) total, first(id), last(id), count(), sum(n) FROM buffered_keys";
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 final String expected = printRows(compiler, serial, sql, QueryEngine.BATCH);
                 TestUtils.assertContains(explainBatch(compiler, context, sql), "Partitioned Group By");
@@ -30234,10 +30402,10 @@ public class BatchEngineTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE selected_args AS (SELECT (x % 16)::INT k,"
                     + " CASE WHEN x % 31 = 0 THEN NULL ELSE (x * 7)::INT END i,"
                     + " CASE WHEN x % 23 = 0 THEN NULL ELSE x * -3L END j,"
-                    + " CASE x % 3 WHEN 1 THEN 1.0E16 WHEN 2 THEN -1.0E16 ELSE x::DOUBLE END d,"
+                    + " CASE x % 3 WHEN 1 THEN 1.0E16 WHEN 2 THEN -1.0E16 ELSE x::DOUBLE END d, (x % 10)::DECIMAL(4, 0) n,"
                     + " timestamp_sequence(0, 1000) ts FROM long_sequence(90000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-            final String sql = "SELECT k, min(i), max(i), min(j), max(j), sum(d), max(d), count() FROM ("
-                    + "SELECT k, i, j, d FROM selected_args UNION ALL SELECT k, i, j, d FROM selected_args WHERE i % 5 <> 0)";
+            final String sql = "SELECT k, min(i), max(i), min(j), max(j), sum(d), max(d), count(), sum(n) FROM ("
+                    + "SELECT k, i, j, d, n FROM selected_args UNION ALL SELECT k, i, j, d, n FROM selected_args WHERE i % 5 <> 0)";
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 final String expected = printRows(compiler, serial, sql, QueryEngine.BATCH);
                 TestUtils.assertContains(explainBatch(compiler, context, sql), "Partitioned Group By");
@@ -30362,7 +30530,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             final String insert = "INSERT INTO symbol_codes SELECT (x + 4096L)::DOUBLE, ((x + 4096L) * 1000000L)::TIMESTAMP, "
                     + "CASE x %% 5 WHEN 0 THEN NULL WHEN 1 THEN '%s' WHEN 2 THEN '%s' ELSE '%s' END FROM long_sequence(18000)";
             engine.execute(String.format(insert, "red", "blue", "green"), context);
-            final String sql = "SELECT s, sum(d), count() FROM symbol_codes GROUP BY s ORDER BY s";
+            final String sql = "SELECT s, sum(d), sum((d % 10)::DECIMAL(4, 0)), count() FROM symbol_codes GROUP BY s ORDER BY s";
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context);
                  SqlExecutionContextImpl one = aggregateParContext(engine, context, 1)) {
                 final String plan = explainBatch(compiler, context, sql);
@@ -30414,9 +30582,9 @@ public class BatchEngineTest extends AbstractCairoTest {
         runParallel(pool, directoryConfiguration, (engine, compiler, context) -> {
             engine.execute("CREATE TABLE growing_keys AS (SELECT (CASE WHEN x % 40009 = 0 THEN NULL WHEN x <= 4096 THEN x "
                     + "WHEN x BETWEEN 70000 AND 86000 OR x > 86000 AND x % 53 = 0 THEN x + 8192 WHEN x = 240101 THEN -17 ELSE x * 7919 % 4096 END)::INT k, "
-                    + "CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN 1.0E16 WHEN 2 THEN -1.0E16 ELSE x * 0.125 END d, "
+                    + "CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN 1.0E16 WHEN 2 THEN -1.0E16 ELSE x * 0.125 END d, (x % 10)::DECIMAL(4, 0) n, "
                     + "timestamp_sequence(0, 25000) ts FROM long_sequence(262144)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-            final String sql = "SELECT k, sum(d), count() FROM growing_keys";
+            final String sql = "SELECT k, sum(d), count(), sum(n) FROM growing_keys";
             for (int limit : new int[]{16, 32}) {
                 maxEntryBytes[0] = limit;
                 final LongList expected = new LongList();
@@ -30509,8 +30677,8 @@ public class BatchEngineTest extends AbstractCairoTest {
         runParallel(4, (engine, compiler, context) -> {
             engine.execute("CREATE TABLE bucket_text AS (SELECT ((x - 1) * 250L)::TIMESTAMP ts, "
                     + "(x % 16)::INT k, ('λ-' || (x % 509) || '-a variable-width value for this row')::VARCHAR t, "
-                    + "(x % 17) * 0.5 d FROM long_sequence(262144)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-            final String sql = "SELECT timestamp_floor('50T', ts) bucket, k, first(t), last(t), avg(d) "
+                    + "(x % 17) * 0.5 d, (x % 10)::DECIMAL(4, 0) n FROM long_sequence(262144)) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            final String sql = "SELECT timestamp_floor('50T', ts) bucket, k, first(t), last(t), avg(d), sum(n) "
                     + "FROM bucket_text GROUP BY bucket, k ORDER BY bucket, k";
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
@@ -30663,13 +30831,13 @@ public class BatchEngineTest extends AbstractCairoTest {
         runParallel(pool, bucketConfiguration, (engine, compiler, context) -> {
             engine.execute("CREATE TABLE bucket_cycles AS (SELECT ((x-1) * 250L)::TIMESTAMP ts, "
                     + "(CASE WHEN x < 16000 THEN x % 16 WHEN x % 31337 = 0 THEN NULL ELSE CASE x % 4 WHEN 1 THEN 0 WHEN 3 THEN 2 ELSE 1 END END)::INT k, "
-                    + "CASE x % 8 WHEN 2 THEN 1.0E16 WHEN 4 THEN 1.0 WHEN 6 THEN -1.0E16 WHEN 0 THEN 1.0 ELSE x * 0.125 END d "
+                    + "CASE x % 8 WHEN 2 THEN 1.0E16 WHEN 4 THEN 1.0 WHEN 6 THEN -1.0E16 WHEN 0 THEN 1.0 ELSE x * 0.125 END d, (x % 10)::DECIMAL(4, 0) n "
                     + "FROM long_sequence(262144)) TIMESTAMP(ts) PARTITION BY HOUR", context);
             // Fifty milliseconds emits several batches of groups and crosses the partitions' native result pages.
             for (String interval : new String[]{"1s", "50T"}) {
                 for (String sql : new String[]{
                         "SELECT ts,k,avg(d),count() FROM bucket_cycles SAMPLE BY " + interval + " ALIGN TO CALENDAR ORDER BY ts,k",
-                        "SELECT timestamp_floor('" + interval + "',ts) bucket,k,avg(d),count() FROM bucket_cycles GROUP BY bucket,k"
+                        "SELECT timestamp_floor('" + interval + "',ts) bucket,k,avg(d),count(),sum(n) FROM bucket_cycles GROUP BY bucket,k"
                 }) {
                     final LongList expected = new LongList();
                     try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
@@ -30733,7 +30901,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                     + " timestamp_sequence(0, 1000) ts FROM long_sequence(16384)) TIMESTAMP(ts) PARTITION BY HOUR", context);
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 for (String key : new String[]{"k", "l"}) {
-                    final String sql = "SELECT " + key + ", sum(d), count() FROM " + aggregateParUnion("slot_keys", 8192);
+                    final String sql = "SELECT " + key + ", sum(d), count() FROM " + aggregateParStream(aggregateParUnion("slot_keys", 8192));
                     final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
                     TestUtils.assertContains(explainBatch(compiler, context, sql), "Partitioned Group By");
                     context.setQueryEngine(QueryEngine.BATCH);
@@ -30787,9 +30955,9 @@ public class BatchEngineTest extends AbstractCairoTest {
                             + "(CASE WHEN x <= 163840 THEN CASE WHEN x % 16 = 0 THEN NULL ELSE x % 16 END "
                             + "WHEN x = 241111 THEN -7 ELSE x % 257 END)::INT k, "
                             + "CASE x % 5 WHEN 0 THEN NULL WHEN 1 THEN 1.0E16 WHEN 2 THEN -1.0E16 ELSE x * 0.125 END d, "
-                            + "CASE WHEN x % 31 = 0 THEN NULL ELSE x END n, timestamp_sequence(0, 25000) ts "
+                            + "CASE WHEN x % 31 = 0 THEN NULL ELSE x END n, (x % 10)::DECIMAL(4, 0) w, timestamp_sequence(0, 25000) ts "
                             + "FROM long_sequence(310000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
-            final String sql = "SELECT k, sum(d), count(), count(d), count(n), min(n), max(n) FROM counted_keys";
+            final String sql = "SELECT k, sum(d), count(), count(d), count(n), min(n), max(n), sum(w) FROM counted_keys";
             final LongList expected = new LongList();
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 serial.setQueryEngine(QueryEngine.BATCH);
@@ -30865,10 +31033,10 @@ public class BatchEngineTest extends AbstractCairoTest {
     public void testAggregateParRotatedKeyBatchesKeepChangedRowsAndRecoverAfterReclaim() throws Exception {
         runParallel(4, (engine, compiler, context) -> {
             // The HOUR boundary interrupts a key cycle. One changed interior row and then new groups invalidate it.
-            engine.execute("CREATE TABLE rotating_keys AS (SELECT id, k::INT ki, k::LONG kl, d, ts FROM ("
+            engine.execute("CREATE TABLE rotating_keys AS (SELECT id, k::INT ki, k::LONG kl, d, n, ts FROM ("
                     + "SELECT x id, CASE WHEN x = 145301 THEN -7 WHEN x BETWEEN 195001 AND 196500 THEN x + 100000 "
                     + "WHEN x % 257 = 0 THEN NULL ELSE x % 257 END k, "
-                    + "CASE x % 3 WHEN 0 THEN -1.0E16 WHEN 1 THEN 1.0E16 ELSE x::DOUBLE END d, "
+                    + "CASE x % 3 WHEN 0 THEN -1.0E16 WHEN 1 THEN 1.0E16 ELSE x::DOUBLE END d, (x % 10)::DECIMAL(4, 0) n, "
                     + "timestamp_sequence(0, 20000) ts FROM long_sequence(242321))) TIMESTAMP(ts) PARTITION BY HOUR", context);
             final long reclaimLimit = 64L << 20;
             final SqlExecutionCircuitBreaker previous = context.getCircuitBreaker();
@@ -30895,7 +31063,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             ((SqlExecutionContextImpl) context).with(breaker);
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 for (String key : new String[]{"ki", "kl"}) {
-                    final String sql = "SELECT " + key + ", sum(d), count(), min(id), max(id) FROM rotating_keys";
+                    final String sql = "SELECT " + key + ", sum(d), count(), min(id), max(id), sum(n) FROM rotating_keys";
                     final String expected = printRows(compiler, serial, sql, QueryEngine.BATCH);
                     TestUtils.assertContains(explainBatch(compiler, context, sql), "Partitioned Group By");
                     context.setQueryEngine(QueryEngine.BATCH);
@@ -30924,14 +31092,14 @@ public class BatchEngineTest extends AbstractCairoTest {
     public void testAggregateParRepeatedKeysKeepWholeBatchesWithBudgetedTextArguments() throws Exception {
         runParallel(4, (engine, compiler, context) -> {
             // Each hour supplies 1,800 rows of the same key. The variable argument forces multiple worker slices.
-            engine.execute("CREATE TABLE sliced_text AS (SELECT (x % 1)::INT k, x::DOUBLE d, x % 3 <> 0 keep,"
+            engine.execute("CREATE TABLE sliced_text AS (SELECT (x % 1)::INT k, x::DOUBLE d, x % 3 <> 0 keep, (x % 10)::DECIMAL(4, 0) n,"
                     + " timestamp_sequence(0,2000000) ts FROM long_sequence(9000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
             final String literal = "'" + "w".repeat(100_000) + "'::VARCHAR";
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
-                for (String sql : new String[]{"SELECT k,sum(d),count(" + literal + ") FROM sliced_text",
-                        "SELECT k,sum(d),count(d) FROM sliced_text WHERE keep",
-                        "SELECT k,sum(d) FILTER (WHERE keep),count(d) FROM sliced_text",
-                        "SELECT k,sum(d),count(" + literal + ") FILTER (WHERE keep) FROM sliced_text"}) {
+                for (String sql : new String[]{"SELECT k,sum(d),count(" + literal + "),sum(n) FROM sliced_text",
+                        "SELECT k,sum(d),count(d),sum(n) FROM sliced_text WHERE keep",
+                        "SELECT k,sum(d) FILTER (WHERE keep),count(d),sum(n) FROM sliced_text",
+                        "SELECT k,sum(d),count(" + literal + ") FILTER (WHERE keep),sum(n) FROM sliced_text"}) {
                     final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
                     Assert.assertEquals(0, aggregateParLegacyCalls(engine, compiler, context, sql));
                     TestUtils.assertContains(explainBatch(compiler, context, sql), "Partitioned Group By");
@@ -30944,6 +31112,37 @@ public class BatchEngineTest extends AbstractCairoTest {
                         }
                     } finally {
                         context.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAggregateParRepeatedKeysOfAStreamAddUp() throws Exception {
+        // batches whose keys repeat those of the batch before update the groups a worker holds with no lookup, in a
+        // stream of any order and in the ordered one that a key of ascending values needs behind a join: each row
+        // counts once. The DOUBLE values are whole numbers, whose sums are exact in any order of the rows
+        runParallel(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE rk AS (SELECT (x % 16)::INT k, x % 16 l, (x % 100)::INT r, "
+                    + "CASE WHEN x % 100 = 0 THEN NULL ELSE 's' || x % 100 END::SYMBOL s, (x % 1_000)::DOUBLE d, x v, timestamp_sequence(0, 25_000) ts "
+                    + "FROM long_sequence(310_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
+                for (String key : new String[]{"k", "l", "r", "s", "bucket"}) {
+                    final String source = key.equals("bucket")
+                            ? "(SELECT timestamp_floor('30m', ts)::LONG bucket, * FROM rk) JOIN (SELECT DISTINCT k kk FROM rk) ON k = kk" : aggregateParStream("rk");
+                    for (String calls : new String[]{"sum(d) s1, count() c, min(v) mi, max(v) ma", "sum(d) s1, avg(v) a"}) {
+                        final String sql = "SELECT " + key + ", " + calls + " FROM " + source;
+                        TestUtils.assertContains(sql, explainBatch(compiler, context, sql), "Partitioned Group By");
+                        final String expected = sortedRows(printRows(compiler, serial, sql, QueryEngine.LEGACY));
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                            for (int run = 0; run < 2; run++) {
+                                TestUtils.assertEquals(sql, expected, sortedRows(aggregateParRows(factory, context)));
+                            }
+                        } finally {
+                            context.setQueryEngine(QueryEngine.LEGACY);
+                        }
                     }
                 }
             }
@@ -30992,27 +31191,27 @@ public class BatchEngineTest extends AbstractCairoTest {
 
     @Test
     public void testAggregateParKeyedOrderedFamiliesPartitionTheirGroups() throws Exception {
-        // the families whose partial states merge only in each group's input order, and computed keys over them, run as
-        // an ordered partitioned aggregation over scans, UNION ALL and join probes: each group's rows
-        // reach one task in input order, so the rows equal legacy's serial rows bit for bit, and the groups come out as
+        // the families whose partial states merge in any order only with rounding, and computed keys over them, run as
+        // an ordered partitioned aggregation over scans, UNION ALL and join probes beside a sum of a narrow DECIMAL,
+        // which merges only in each group's input order: each group's rows reach one task in input order, so the rows equal legacy's serial rows bit for bit, and the groups come out as
         // the batch engine's serial plan lays them out
         runParallel(4, (engine, compiler, context) -> {
             engine.execute("CREATE TABLE ao AS (" + aggregateParTableQuery(60_000) + ") TIMESTAMP(ts) PARTITION BY HOUR", context);
             engine.execute(AGGREGATE_PAR_KEYS, context);
             final String ordered = "sum(d) s, avg(d) a, ksum(d) ks, nsum(d) ns, stddev(d) sd, var_samp(d) vs, skewness(d) sk, kurtosis(d) ku, "
                     + "corr(d, v) co, covar_pop(d, v) cp, regr_slope(d, v) rs, weighted_avg(d, w) wa, vwap(d, w) vw, geomean(w) g, sum(f) sf, "
-                    + "avg(v) av, sum(dec) sdec, avg(dec) adec, first(d) fd, last(d) ld, arg_max(d, v) am, count() c";
+                    + "avg(v) av, sum(dec) sdec, avg(dec) adec, first(d) fd, last(d) ld, arg_max(d, v) am, count() c, " + AGGREGATE_PAR_ORDERED_SUM;
             final String union = aggregateParUnion("ao", 30_000);
             final String[] queries = {
                     "SELECT h, " + ordered + " FROM ao",
                     "SELECT k, " + ordered + " FROM " + union,
                     "SELECT h, " + ordered + " FROM ao JOIN ak ON k = kk WHERE id % 3 <> 0",
                     "SELECT s, k, " + ordered + " FROM " + union,
-                    "SELECT k % 4 m, timestamp_floor('1h', ts) b, sum(d) s, avg(d) a, stddev(d) sd FROM ao JOIN ak ON k = kk GROUP BY m, b",
-                    "SELECT k, sum(d * 2) s, avg(v + 1) a, first(d - 1) fd FROM ao JOIN ak ON k = kk",
-                    "SELECT dec, sum(d) s, count() c FROM " + union,
+                    "SELECT k % 4 m, timestamp_floor('1h', ts) b, sum(d) s, avg(d) a, stddev(d) sd, " + AGGREGATE_PAR_ORDERED_SUM + " FROM ao JOIN ak ON k = kk GROUP BY m, b",
+                    "SELECT k, sum(d * 2) s, avg(v + 1) a, first(d - 1) fd, " + AGGREGATE_PAR_ORDERED_SUM + " FROM ao JOIN ak ON k = kk",
+                    "SELECT dec, sum(d) s, count() c, " + AGGREGATE_PAR_ORDERED_SUM + " FROM " + union,
                     // ties of the keys of arg_max() and arg_min() across the batches of a partition keep the earliest row
-                    "SELECT k, arg_max(id, v % 3) amx, arg_min(id, h % 5) amn, sum(d) s FROM ao JOIN ak ON k = kk"
+                    "SELECT k, arg_max(id, v % 3) amx, arg_min(id, h % 5) amn, sum(d) s, " + AGGREGATE_PAR_ORDERED_SUM + " FROM ao JOIN ak ON k = kk"
             };
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 serial.setQueryEngine(QueryEngine.BATCH);
@@ -31189,8 +31388,8 @@ public class BatchEngineTest extends AbstractCairoTest {
 
     @Test
     public void testAggregateParKeysOfEveryTypeRunPartitioned() throws Exception {
-        // a key of every type, alone or with another, and computed keys, partition the groups of sum(DOUBLE), whose merge
-        // depends on the order of the partial states, over a UNION ALL or a join: the owner hashes each key as the maps of
+        // a key of every type, alone or with another, and computed keys, partition the groups of the sum of a DECIMAL8,
+        // which merges in the order of the rows, over a UNION ALL or a join: the owner hashes each key as the maps of
         // the groups do, so the groups of the final aggregate find their partitions, and the rows equal legacy's serial
         // rows
         runParallel(4, (engine, compiler, context) -> {
@@ -31203,14 +31402,14 @@ public class BatchEngineTest extends AbstractCairoTest {
                     "a_int, a_string, a_long256", "a_decimal256, a_array, a_binary"};
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 for (String key : keys) {
-                    final String sql = "SELECT " + key + ", sum(a_double) s, avg(a_float) a, count() c FROM " + union;
+                    final String sql = "SELECT " + key + ", sum(a_double) s, avg(a_float) a, sum(a_decimal8) sd, count() c FROM " + union;
                     TestUtils.assertEquals(sql, sortedRows(printRows(compiler, serial, sql, QueryEngine.LEGACY)),
                             sortedRows(printRows(compiler, context, sql, QueryEngine.BATCH)));
                     TestUtils.assertContains(sql, explainBatch(compiler, context, sql), "Partitioned Group By");
                 }
                 // computed keys over the probes of a join, materialized before its rows are partitioned
                 for (String key : new String[]{"a_long::DOUBLE k", "a_int % 7 k", "concat(a_string, a_symbol) k", "timestamp_floor('1h', a_date) k", "ts::TIMESTAMP_NS k"}) {
-                    final String sql = "SELECT " + key + ", sum(a_double) s, avg(a_float) a, count() c FROM all_types JOIN ab ON a_boolean = bb GROUP BY k";
+                    final String sql = "SELECT " + key + ", sum(a_double) s, avg(a_float) a, sum(a_decimal8) sd, count() c FROM all_types JOIN ab ON a_boolean = bb GROUP BY k";
                     TestUtils.assertEquals(sql, sortedRows(printRows(compiler, serial, sql, QueryEngine.LEGACY)),
                             sortedRows(printRows(compiler, context, sql, QueryEngine.BATCH)));
                     TestUtils.assertContains(sql, explainBatch(compiler, context, sql), "Partitioned Group By");
@@ -31231,7 +31430,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             engine.execute(AGGREGATE_PAR_KEYS, context);
             try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
                 for (int first : new int[]{700, 1_301, 2_047, 9_000}) {
-                    final String sql = "SELECT k, sum(" + aggregateParFailing(first, 41) + ") s, stddev(d) sd FROM af JOIN ak ON k = kk";
+                    final String sql = "SELECT k, sum(" + aggregateParFailing(first, 41) + ") s, stddev(d) sd, " + AGGREGATE_PAR_ORDERED_SUM + " FROM af JOIN ak ON k = kk";
                     final String expected = fuzzFixRows(compiler, serial, sql, QueryEngine.LEGACY);
                     TestUtils.assertContains(sql, expected, "error: inconvertible value: " + first * 100_000L + " [LONG -> DECIMAL(5,0)]");
                     TestUtils.assertEquals(sql, expected, fuzzFixRows(compiler, context, sql, QueryEngine.BATCH));
@@ -31240,13 +31439,13 @@ public class BatchEngineTest extends AbstractCairoTest {
                 // {the first row whose key fails, the first row whose argument fails}
                 for (int[] rows : new int[][]{{700, 1_300}, {1_300, 700}, {3_000, 12_000}}) {
                     final String sql = "SELECT " + aggregateParFailing(rows[0], 37) + " b, sum(" + aggregateParFailing(rows[1], 41)
-                            + ") s FROM af JOIN ak ON k = kk GROUP BY b";
+                            + ") s, " + AGGREGATE_PAR_ORDERED_SUM + " FROM af JOIN ak ON k = kk GROUP BY b";
                     final String expected = fuzzFixRows(compiler, serial, sql, QueryEngine.LEGACY);
                     TestUtils.assertContains(sql, expected, "error: inconvertible value: " + Math.min(rows[0], rows[1]) * 100_000L + " [LONG -> DECIMAL(5,0)]");
                     TestUtils.assertEquals(sql, expected, fuzzFixRows(compiler, context, sql, QueryEngine.BATCH));
                     TestUtils.assertContains(sql, explainBatch(compiler, context, sql), "Partitioned Group By");
                 }
-                final String clean = "SELECT k, sum(d) s, stddev(d) sd FROM af JOIN ak ON k = kk";
+                final String clean = "SELECT k, sum(d) s, stddev(d) sd, " + AGGREGATE_PAR_ORDERED_SUM + " FROM af JOIN ak ON k = kk";
                 TestUtils.assertEquals(sortedRows(printRows(compiler, serial, clean, QueryEngine.LEGACY)),
                         sortedRows(printRows(compiler, context, clean, QueryEngine.BATCH)));
             }
@@ -31282,10 +31481,117 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAggregateParGroupsMergeInAnyOrder() throws Exception {
+        // the final aggregate merges the partial groups of the drivers as they come, for keys of every kind, for few
+        // groups and for many, which the partials split into shards above the threshold: the rows are those of a serial
+        // execution, up to the rounding of the floating-point sums, and an ORDER BY sorts them. A factory answers from
+        // the rows its table holds at each execution, none, a table full of them or one
+        runParallel(4, (engine, compiler, context) -> {
+            context.changePageFrameSizes(512, 512);
+            engine.execute("CREATE TABLE gm (id LONG, few SYMBOL, many SYMBOL CAPACITY 4_096, i INT, l LONG, vc VARCHAR, d DOUBLE, f FLOAT, w DOUBLE, y DOUBLE, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            final String[] keys = {"few", "many", "i", "l", "vc", "many, i", "few, l"};
+            final String calls = "sum(d) sd, avg(d) ad, ksum(d) kd, nsum(d) nd, sum(f) sf, avg(f) af, avg(v) av, stddev(w) dw, "
+                    + "geomean(w) gw, weighted_avg(d, w) wa, vwap(w, w) vw, sum(y) sy, avg(y) ay, sum(v) sv, count(d) cd, count() c, min(d) mi, max(v) ma";
+            final ObjList<RecordCursorFactory> factories = new ObjList<>();
+            // the tables the factories of a threshold read, each a list of the inserts between their executions
+            final String[][] tables = {{null, mergeOrderRows(1, 20_000), mergeOrderRows(20_001, 7_000)}, {mergeOrderRows(5, 1)}};
+            try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
+                for (int threshold : new int[]{1, 100_000}) {
+                    setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, threshold);
+                    for (String[] table : tables) {
+                        engine.execute("TRUNCATE TABLE gm", context);
+                        for (String key : keys) {
+                            final String sql = "SELECT " + key + ", " + calls + " FROM gm GROUP BY " + key;
+                            final String plan = explainBatch(compiler, context, sql);
+                            TestUtils.assertContains(sql, plan, "Partial Group By");
+                            TestUtils.assertContains(sql, plan, "merges partial groups");
+                            TestUtils.assertNotContains(sql, plan, "Gather");
+                            context.setQueryEngine(QueryEngine.BATCH);
+                            factories.add(compiler.compile(sql, context).getRecordCursorFactory());
+                            factories.add(compiler.compile(sql + " ORDER BY " + key, context).getRecordCursorFactory());
+                            context.setQueryEngine(QueryEngine.LEGACY);
+                        }
+                        for (String rows : table) {
+                            if (rows != null) {
+                                engine.execute("INSERT INTO gm " + rows, context);
+                            }
+                            for (int i = 0; i < keys.length; i++) {
+                                final String sql = "SELECT " + keys[i] + ", " + calls + " FROM gm GROUP BY " + keys[i] + " ORDER BY " + keys[i];
+                                final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
+                                context.setQueryEngine(QueryEngine.BATCH);
+                                for (int run = 0; run < 2; run++) {
+                                    // the text of the keys, each unique, orders the lines before any rounded value does
+                                    assertAggregateParWithinNumericRule(sortedRows(expected), sortedRows(aggregateParRows(factories.getQuick(2 * i), context)));
+                                    assertAggregateParWithinNumericRule(expected, aggregateParRows(factories.getQuick(2 * i + 1), context));
+                                }
+                                context.setQueryEngine(QueryEngine.LEGACY);
+                            }
+                        }
+                        Misc.freeObjListAndClear(factories);
+                    }
+                }
+            } finally {
+                Misc.freeObjList(factories);
+                context.setQueryEngine(QueryEngine.LEGACY);
+                context.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testAggregateParGroupsMergeInAnyOrderUnderEveryConsumer() throws Exception {
+        // whatever reads the groups of a GROUP BY reads the same set of them, of native and Parquet partitions and of a
+        // column added after the first rows, and gives its own rows the order it promises
+        runParallel(4, (engine, compiler, context) -> {
+            context.changePageFrameSizes(512, 512);
+            engine.execute("CREATE TABLE gm AS (" + mergeOrderRows(1, 9_000) + ") TIMESTAMP(ts) PARTITION BY HOUR", context);
+            engine.execute("ALTER TABLE gm ADD COLUMN late DOUBLE", context);
+            engine.execute("INSERT INTO gm SELECT *, id / 3.0 FROM (" + mergeOrderRows(9_001, 9_000) + ")", context);
+            engine.execute("ALTER TABLE gm CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-01T02'", context);
+            context.getBindVariableService().setLong(0, 700);
+            final String groups = "SELECT i, sum(d) s, avg(late) a, count() c FROM gm WHERE id > $1 GROUP BY i";
+            // {query, whether the query orders its rows}
+            final Object[][] queries = {
+                    {groups, false},
+                    {groups + " ORDER BY i", true},
+                    {groups + " ORDER BY i DESC LIMIT 7", true},
+                    {groups + " ORDER BY i LIMIT -7", true},
+                    {groups + " ORDER BY c DESC, i LIMIT 11", true},
+                    {"SELECT * FROM (" + groups + ") WHERE s > 100 OR a = NULL", false},
+                    {"SELECT i % 5 m, sum(s) s, max(a) a, sum(c) c FROM (" + groups + ") GROUP BY m", false},
+                    {"SELECT DISTINCT i, c FROM (" + groups + ")", false},
+                    {"WITH g AS (" + groups + ") SELECT p.i, p.s, q.a FROM g p JOIN g q ON p.i = q.i", false},
+                    {"WITH g AS (" + groups + ") SELECT p.i, p.s, q.a FROM g p LEFT JOIN (g WHERE i > 0) q ON p.i = q.i", false},
+                    {"SELECT gm.id, g.s FROM gm JOIN (" + groups + ") g ON gm.i = g.i WHERE gm.id % 97 = 0", false},
+                    {"SELECT i, c FROM (" + groups + ") UNION SELECT i, count() FROM gm GROUP BY i", false},
+                    {"SELECT i, c FROM (" + groups + ") EXCEPT SELECT i, count() FROM gm GROUP BY i", false},
+                    {"SELECT i, c FROM (" + groups + ") INTERSECT SELECT i, count() FROM gm GROUP BY i", false},
+                    {"SELECT i, s, row_number() OVER (ORDER BY i) r, sum(c) OVER (PARTITION BY i % 7 ORDER BY i) sc FROM (" + groups + ")", false},
+                    {"SELECT l, sum(d) s, avg(w) a FROM gm JOIN (SELECT DISTINCT few kf FROM gm) k ON few = kf GROUP BY l", false}
+            };
+            try (SqlExecutionContextImpl serial = aggregateParSerialContext(engine, context)) {
+                for (Object[] query : queries) {
+                    final String sql = (String) query[0];
+                    final boolean isOrdered = (boolean) query[1];
+                    final String plan = explainBatch(compiler, context, sql);
+                    TestUtils.assertContains(sql, plan, "Partial Group By");
+                    TestUtils.assertNotContains(sql, plan, "order for Group By");
+                    final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
+                    final String actual = printRows(compiler, context, sql, QueryEngine.BATCH);
+                    assertAggregateParWithinNumericRule(isOrdered ? expected : sortedRows(expected), isOrdered ? actual : sortedRows(actual));
+                }
+            } finally {
+                context.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
     public void testAggregateParPlansFollowTheMergeRules() throws Exception {
         // every merge rule plans as BatchAggregateCompiler.MergeRule states: exact merges keep partial states, a sum of
-        // a DECIMAL64 among them, merges by token too, compared by the scan's row ids; merges in each group's order partition the groups of a UNION ALL or
-        // a join or the output of a scan, or, without keys, keep a state per morsel for the floating-point sums
+        // a DECIMAL64 among them, merges by token too, compared by the scan's row ids, and merges that round where the
+        // aggregate has keys; merges in each group's order partition the groups of a UNION ALL or a join or the output of
+        // a scan, or, without keys, keep a state per morsel for the floating-point sums
         // and moments (D1); the families that need all the rows in input order, or keep a state no merge reaches, run on
         // one driver, as does a computed SYMBOL key
         runParallel(4, (engine, compiler, context) -> {
@@ -31299,12 +31605,15 @@ public class BatchEngineTest extends AbstractCairoTest {
             final String[][] queries = {
                     {"SELECT k, count() c, min(d) mi, max(v) ma, bit_xor(v) bx, sum(v) sv FROM ar", partial},
                     {"SELECT k, first(d) f, last(v) l, arg_min(d, v) am FROM ar", partial},
-                    {"SELECT k, sum(d) s, avg(d) a FROM ar", partitioned},
-                    {"SELECT k, sum(d) s, avg(d) a FROM " + aggregateParUnion("ar", 15_000), partitioned},
+                    {"SELECT k, sum(d) s, avg(d) a FROM ar", partial},
+                    {"SELECT k, sum(d) s, avg(d) a FROM " + aggregateParUnion("ar", 15_000), partial},
+                    {"SELECT k, sum(d) s, avg(d) a, " + AGGREGATE_PAR_ORDERED_SUM + " FROM ar", partitioned},
+                    {"SELECT k, sum(d) s, avg(d) a, " + AGGREGATE_PAR_ORDERED_SUM + " FROM " + aggregateParUnion("ar", 15_000), partitioned},
                     {"SELECT k, mode(v % 10) m FROM ar", "runs on one driver as it accumulates values in input order"},
                     {"SELECT k, string_agg(s, ',') sa FROM ar", "runs on one driver as it evaluates an aggregate that cannot run in parallel"},
                     {"SELECT " + aggregateParFailing(Integer.MAX_VALUE, 2) + " b, count() c FROM ar GROUP BY b", partial},
-                    {"SELECT " + aggregateParFailing(Integer.MAX_VALUE, 2) + " b, sum(d) s FROM ar JOIN ak ON k = kk GROUP BY b", partitioned},
+                    {"SELECT " + aggregateParFailing(Integer.MAX_VALUE, 2) + " b, sum(d) s FROM ar JOIN ak ON k = kk GROUP BY b", partial},
+                    {"SELECT " + aggregateParFailing(Integer.MAX_VALUE, 2) + " b, " + AGGREGATE_PAR_ORDERED_SUM + " FROM ar JOIN ak ON k = kk GROUP BY b", partitioned},
                     {"SELECT k::SYMBOL b, sum(d) s FROM ar GROUP BY b", "runs on one driver as it groups by a computed key"},
                     {"SELECT count() c, min(d) mi, sum(v) sv FROM ar", partial},
                     {"SELECT sum(d) s, avg(d) a, count() c FROM ar", morsels},
@@ -31319,7 +31628,9 @@ public class BatchEngineTest extends AbstractCairoTest {
                     final String sql = query[0];
                     final String expected = printRows(compiler, serial, sql, QueryEngine.LEGACY);
                     final String actual = printRows(compiler, context, sql, QueryEngine.BATCH);
-                    if (sql.contains(" k,") || sql.contains("GROUP BY")) {
+                    if (query[1].equals(partial) && sql.contains("sum(d)")) {
+                        assertAggregateParWithinNumericRule(sortedRows(expected), sortedRows(actual));
+                    } else if (sql.contains(" k,") || sql.contains("GROUP BY")) {
                         TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(actual));
                     } else {
                         assertAggregateParWithinNumericRule(expected, actual);
@@ -31934,9 +32245,10 @@ public class BatchEngineTest extends AbstractCairoTest {
 
     @Test
     public void testAggregateStatsParallelModesMatchLegacy() throws Exception {
-        // the statistical families merge partial states only in each group's input order, so a keyed aggregate runs on
-        // one driver, as does haversine_dist_deg(), which has no merge, and GROUPING() of grouping sets; their rows equal
-        // legacy's serial rows bit for bit whatever the drivers
+        // the statistical families round as their partial states merge, so beside a sum of a narrow DECIMAL, which merges
+        // in the order of the rows only, a keyed aggregate partitions its groups; haversine_dist_deg(), which has no
+        // merge, and GROUPING() of grouping sets run on one driver; their rows equal legacy's serial rows bit for bit
+        // whatever the drivers
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 100);
         runParallel(4, (engine, compiler, context) -> {
             engine.execute("CREATE TABLE st AS (" + aggregateStatsTableQuery(40_000) + ") TIMESTAMP(ts) PARTITION BY HOUR", context);
@@ -31946,10 +32258,11 @@ public class BatchEngineTest extends AbstractCairoTest {
                 context.getBindVariableService().clear();
                 context.getBindVariableService().setDouble(0, 0.25);
                 final String ordered = "Partitioned Group By";
+                final String orderedSum = ", sum((id % 10)::DECIMAL(4, 0)) os";
                 // {query, the note of its aggregate}
                 final ObjList<String[]> queries = new ObjList<>();
                 queries.add(new String[]{"SELECT " + aggregateStatsCalls() + " FROM st", null});
-                queries.add(new String[]{"SELECT h, stddev(y) sd, corr(y, z) c, vwap(y, w) vw FROM st WHERE id % 3 = 0 ORDER BY h", ordered});
+                queries.add(new String[]{"SELECT h, stddev(y) sd, corr(y, z) c, vwap(y, w) vw" + orderedSum + " FROM st WHERE id % 3 = 0 ORDER BY h", ordered});
                 queries.add(new String[]{"SELECT s, haversine_dist_deg(lat, lon, pt) d, count() n FROM st ORDER BY s",
                         "runs on one driver as it evaluates an aggregate that cannot run in parallel"});
                 queries.add(new String[]{"SELECT k, s, grouping_id(k, s) g, corr(y, z) c FROM st GROUP BY ROLLUP(k, s) ORDER BY k, s, g",
@@ -31959,7 +32272,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                         "skewness(y)", "skewness_pop(y)", "skewness_samp(y)", "kurtosis(y)", "kurtosis_pop(y)", "kurtosis_samp(y)", "covar_pop(y, z)",
                         "covar_samp(y, z)", "corr(y, z)", "regr_slope(y, z)", "regr_intercept(y, z)", "regr_r2(y, z)", "weighted_avg(y, w)",
                         "weighted_stddev(y, w)", "weighted_stddev_rel(y, w)", "weighted_stddev_freq(y, w)", "vwap(y, w)"}) {
-                    queries.add(new String[]{"SELECT k, " + call + " v FROM st ORDER BY k", ordered});
+                    queries.add(new String[]{"SELECT k, " + call + " v" + orderedSum + " FROM st ORDER BY k", ordered});
                 }
                 for (int i = 0, n = queries.size(); i < n; i++) {
                     final String[] query = queries.getQuick(i);
@@ -32006,6 +32319,12 @@ public class BatchEngineTest extends AbstractCairoTest {
      * such a table to once, keeping its rows and their order.
      */
     private static final String AGGREGATE_PAR_KEYS = "CREATE TABLE ak AS (SELECT (x - 1)::INT kk FROM long_sequence(13))";
+
+    /**
+     * An aggregate of a table of {@link #aggregateParTableQuery} whose partial states merge in the order of the rows
+     * only, see BatchAggregateCompiler.MergeRule: a GROUP BY that computes it partitions its groups.
+     */
+    private static final String AGGREGATE_PAR_ORDERED_SUM = "sum(dec::DECIMAL(4, 2)) os";
 
     /**
      * The raw DOUBLE and LONG values of a keyless aggregate's single result row.
@@ -32104,6 +32423,14 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     /**
+     * The rows of {@code table}, a table or a sub-query, and its first row again, in one stream: the drivers of a
+     * UNION ALL with a LIMIT keep no partial groups, so a GROUP BY over it partitions its groups, whatever it computes.
+     */
+    private static String aggregateParStream(String table) {
+        return "(SELECT * FROM " + table + " UNION ALL (SELECT * FROM " + table + " LIMIT 1))";
+    }
+
+    /**
      * The rows of {@code table}, a table of {@link #aggregateParTableQuery}, as a UNION ALL of the rows up to id
      * {@code split} and the rows after it, whose lanes deliver them in the table's order.
      */
@@ -32142,6 +32469,22 @@ public class BatchEngineTest extends AbstractCairoTest {
                 + "CASE WHEN x % 29 = 0 THEN NULL ELSE rnd_double() * rnd_double() * rnd_double() * 1_000 - 7.5 END d, "
                 + "CASE WHEN x % 31 = 0 THEN NULL ELSE rnd_long(-1_000_000, 1_000_000, 0) END v, rnd_double() * 5 + 0.5 w, rnd_float() * 100 f, "
                 + "(x % 29)::DECIMAL(12, 2) dec, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(" + rows + ")";
+    }
+
+    /**
+     * {@code count} rows from id {@code first} on for the tests of the merge of partial groups: keys of few and of many
+     * values with NULL, zero and the type's extreme values; positive values that hold NULL, those of {@code y} the
+     * infinities too, and nothing else in one group; FLOAT quarters, which a FLOAT sums up exactly; a timestamp a second
+     * apart.
+     */
+    private static String mergeOrderRows(int first, int count) {
+        return "SELECT id, CASE id % 5 WHEN 0 THEN NULL ELSE 'f' || id % 5 END::SYMBOL few, CASE id % 701 WHEN 0 THEN NULL ELSE 'm' || id % 701 END::SYMBOL many, "
+                + "(CASE id % 701 WHEN 0 THEN NULL WHEN 1 THEN 0 WHEN 2 THEN -2_147_483_647 WHEN 3 THEN 2_147_483_647 ELSE id % 701 - 350 END)::INT i, "
+                + "CASE id % 701 WHEN 0 THEN NULL WHEN 1 THEN 0 WHEN 2 THEN -9_223_372_036_854_775_807 WHEN 3 THEN 9_223_372_036_854_775_807 ELSE (id % 701 - 350) * 5_000_000_000 END l, "
+                + "CASE id % 701 WHEN 0 THEN NULL ELSE 'a longer text key ' || id % 701 END::VARCHAR vc, "
+                + "CASE WHEN id % 29 = 0 OR id % 701 = 7 THEN NULL ELSE id * 0.37 + 0.1 END d, CASE WHEN id % 31 = 0 THEN NULL ELSE id % 101 + 0.25 END::FLOAT f, "
+                + "(id * 7_919) % 1_000 / 7.0 + 0.5 w, CASE id % 701 WHEN 11 THEN 'Infinity'::DOUBLE WHEN 12 THEN '-Infinity'::DOUBLE WHEN 13 THEN NULL ELSE id / 7.0 END y, "
+                + "CASE WHEN id % 37 = 0 THEN NULL ELSE id * 3 END v, (id * 1_000_000)::TIMESTAMP ts FROM (SELECT x + " + (first - 1) + " id FROM long_sequence(" + count + "))";
     }
 
     private static String aggregateStatsCalls() {
@@ -37678,13 +38021,14 @@ public class BatchEngineTest extends AbstractCairoTest {
                     |  0 | Projection       |       |       1 |
                     |* 1 | └─Hash Left Join |       |       1 |
                     |* 2 |   ├─Table Scan   | t     |       1 |
-                    |  3 |   └─Table Scan   | u     |       1 |
+                    |* 3 |   └─Table Scan   | u     |       1 |
                     -------------------------------------------
 
                       0 - columns: [t.id, u.v]
                       1 - condition: t.k = u.k
-                          filter: u.v > 3
                       2 - filter: t.id > 1
+                          read after filter: k
+                      3 - filter: u.v > 3
                           read after filter: k
                     """);
             assertExplain("SELECT t.id, u.v FROM t CROSS JOIN u WHERE t.id + u.v > 5", """
@@ -45053,10 +45397,10 @@ public class BatchEngineTest extends AbstractCairoTest {
                 }
             }
             // a global aggregate over a projection that can fail raises the failure of a serial execution, so the drivers
-            // deliver the projected rows in order; a result that reads the order of the groups' first rows keeps them in
-            // partitions
+            // deliver the projected rows in order; a first value, which reads the order of the rows of its group, keeps
+            // the groups in partitions
             final String failing = "SELECT max(v) m, count() c FROM (SELECT l.w * l.w v" + join + ")";
-            final String layout = "SELECT t, sum(v) s FROM (SELECT p.type t, l.price * (1 - l.disc) v" + join + ")";
+            final String layout = "SELECT t, first(v) f, sum(v) s FROM (SELECT p.type t, l.price * (1 - l.disc) v" + join + ")";
             String plan = explainBatch(compiler, context, failing);
             TestUtils.assertNotContains(failing, plan, "merges partial aggregates");
             TestUtils.assertContains(failing, plan, "raises errors in serial order");
@@ -45066,7 +45410,8 @@ public class BatchEngineTest extends AbstractCairoTest {
             plan = explainBatch(compiler, context, layout);
             Assert.assertEquals(layout, 1, countPlanLines(plan, "Partitioned Group By", 4));
             TestUtils.assertNotContains(layout, plan, "merges partial aggregates");
-            assertParallelMatchesLegacy(compiler, context, layout);
+            TestUtils.assertEquals(layout, sortedRows(printRows(compiler, context, layout, QueryEngine.LEGACY)),
+                    sortedRows(printRows(compiler, context, layout, QueryEngine.BATCH)));
         });
     }
 
@@ -45115,7 +45460,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             engine.execute("INSERT INTO trades VALUES (10, 100, 2.0, 3), (10, 200, 4.0, 2), (20, 100, 5.0, 1), (99, 100, 7.0, 2), (10, 200, 9.0, -1)", context);
             engine.execute("INSERT INTO instruments VALUES (10, 'equity'), (20, 'bond')", context);
             engine.execute("INSERT INTO venues VALUES (100, 'GB'), (200, 'US')", context);
-            final String query = "SELECT i.asset_class, v.country, sum(t.price * t.quantity) traded_value FROM trades t "
+            final String query = "SELECT i.asset_class, v.country, sum(t.price * t.quantity) traded_value, sum(t.quantity::DECIMAL(4, 0)) lots FROM trades t "
                     + "JOIN instruments i ON t.instrument_id = i.id JOIN venues v ON t.venue_id = v.id "
                     + "WHERE t.quantity > 0 GROUP BY i.asset_class, v.country";
             context.setQueryEngine(QueryEngine.BATCH);
@@ -45127,13 +45472,13 @@ public class BatchEngineTest extends AbstractCairoTest {
             Assert.assertTrue(plan, plan.lines().anyMatch(line -> line.contains("| Group By ") && line.endsWith("4 |")));
             sink.clear();
             TestUtils.printSql(compiler, context, query + " ORDER BY i.asset_class, v.country", sink);
-            TestUtils.assertEquals("asset_class\tcountry\ttraded_value\nbond\tGB\t5.0\nequity\tGB\t6.0\nequity\tUS\t8.0\n", sink);
+            TestUtils.assertEquals("asset_class\tcountry\ttraded_value\tlots\nbond\tGB\t5.0\t1\nequity\tGB\t6.0\t3\nequity\tUS\t8.0\t2\n", sink);
             engine.execute("TRUNCATE TABLE trades", context);
             engine.execute("INSERT INTO trades SELECT 10, 100, CASE x % 3 WHEN 1 THEN 1e16 WHEN 2 THEN -1e16 ELSE 1.0 END, 1 "
                     + "FROM long_sequence(300_000)", context);
             sink.clear();
             TestUtils.printSql(compiler, context, query, sink);
-            TestUtils.assertEquals("asset_class\tcountry\ttraded_value\nequity\tGB\t1.0\n", sink);
+            TestUtils.assertEquals("asset_class\tcountry\ttraded_value\tlots\nequity\tGB\t1.0\t300000\n", sink);
             engine.execute("TRUNCATE TABLE trades", context);
             engine.execute("INSERT INTO trades VALUES (10, 100, 2.0, 1), (null, 100, 3.0, 1)", context);
             engine.execute("INSERT INTO instruments SELECT 10, 'bond' FROM long_sequence(2100)", context);
@@ -45148,7 +45493,7 @@ public class BatchEngineTest extends AbstractCairoTest {
         runParallel(4, (engine, compiler, context) -> {
             engine.execute("CREATE TABLE pk AS (SELECT x id, (x % 7)::INT k FROM long_sequence(8_192))", context);
             engine.execute("CREATE TABLE pv AS (SELECT x id, (x % 3)::SYMBOL s, (x % 251)::VARCHAR v FROM long_sequence(8_192))", context);
-            final String sql = "SELECT pk.k, pv.s, sum(pk.id * pv.id), count_distinct(pk.id % 251), max(pv.v) FROM pk JOIN pv ON (id) GROUP BY pk.k, pv.s";
+            final String sql = "SELECT pk.k, pv.s, sum(pk.id * pv.id), count_distinct(pk.id % 251), max(pv.v), sum((pk.id % 10)::DECIMAL(4, 0)) FROM pk JOIN pv ON (id) GROUP BY pk.k, pv.s";
             final StringSink expected = new StringSink();
             final StringSink actual = new StringSink();
             final boolean parallel = context.isParallelGroupByEnabled();
@@ -45192,7 +45537,7 @@ public class BatchEngineTest extends AbstractCairoTest {
             engine.execute("CREATE TABLE t AS (SELECT (x % 8192)::int a, (x % 4096)::int b, x::double price, 1L qty FROM long_sequence(131072))", context);
             engine.execute("CREATE TABLE a AS (SELECT (x - 1)::int id, ((x - 1) % 512)::int k FROM long_sequence(8192))", context);
             engine.execute("CREATE TABLE b AS (SELECT (x - 1)::int id, ((x - 1) / 128)::int k FROM long_sequence(4096))", context);
-            final String sql = "SELECT a.k, b.k, sum(t.price * t.qty) total FROM t JOIN a ON t.a = a.id "
+            final String sql = "SELECT a.k, b.k, sum(t.price * t.qty) total, sum(t.qty::DECIMAL(4, 0)) lots FROM t JOIN a ON t.a = a.id "
                     + "JOIN b ON t.b = b.id WHERE t.qty > 0 GROUP BY a.k, b.k ORDER BY a.k, b.k";
             assertParallelMatchesLegacy(compiler, context, sql);
             final long limit = configuration.getQueryMemoryLimitBytes();
@@ -46374,6 +46719,11 @@ public class BatchEngineTest extends AbstractCairoTest {
                 TestUtils.printSql(compiler, context, filtered, sink);
                 TestUtils.assertEquals("n\n1170\n", sink);
                 TestUtils.printSql(compiler, context, "EXPLAIN SELECT k, sum(x) FROM agg", sink);
+                TestUtils.assertContains(sink, "Partial Group By");
+                TestUtils.assertNotContains(sink, "Gather");
+                TestUtils.printSql(compiler, context, "SELECT k, sum(x) FROM agg", sink);
+                TestUtils.assertEquals("k\tsum\n0\t4795245\n1\t4796416\n2\t4797587\n3\t4790565\n4\t4791735\n5\t4792905\n6\t4794075\n", sortedRows(sink));
+                TestUtils.printSql(compiler, context, "EXPLAIN SELECT k, sum((x % 10)::DECIMAL(4, 0)) FROM agg", sink);
                 TestUtils.assertContains(sink, "Ordered Gather");
                 try (RecordCursorFactory factory = select(compiler, "SELECT min(x) FROM agg WHERE v <= x", context)) {
                     TestUtils.assertContains(assertCastFails(factory, context), "first");
@@ -46522,13 +46872,8 @@ public class BatchEngineTest extends AbstractCairoTest {
                         "SELECT k,sum(v) FROM (SELECT k,v::DOUBLE v FROM u0 UNION ALL SELECT k,v FROM u1 UNION ALL SELECT k,v FROM u2)"}) {
                     TestUtils.printSql(compiler, serial, sql, expected);
                     TestUtils.printSql(compiler, context, sql, actual);
-                    if (sql == nested) {
-                        // an aggregate reads the inner groups, whose layout no consumer reads: they arrive in no
-                        // order, so neither do the outer groups (document 21, section 1)
-                        TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(actual));
-                    } else {
-                        TestUtils.assertEquals(sql, expected, actual);
-                    }
+                    // the groups of a GROUP BY without ORDER BY have no order
+                    TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(actual));
                 }
             } finally {
                 context.setQueryEngine(QueryEngine.LEGACY);
@@ -46537,7 +46882,7 @@ public class BatchEngineTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testParallelPartialGroupsPreserveValuesAndGroupOrder() throws Exception {
+    public void testParallelPartialGroupsPreserveValues() throws Exception {
         runParallel(4, (engine, compiler, context) -> {
             engine.execute("""
                     CREATE TABLE g AS (
@@ -46560,6 +46905,7 @@ public class BatchEngineTest extends AbstractCairoTest {
                         "SELECT k, sum(v) FROM g",
                         "SELECT k, sum(k) FROM g",
                         "SELECT k, first(v), last(v) FROM g",
+                        "SELECT k, avg(v) FROM g",
                         "SELECT k, total FROM (SELECT k,sum(v) total FROM g) WHERE total>0",
                         "SELECT k, count(), count(v), min(v), max(v) FROM g WHERE k % 3 != 0",
                         "SELECT s, name, count(v), min(k), max(k) FROM g",
@@ -46572,11 +46918,11 @@ public class BatchEngineTest extends AbstractCairoTest {
                     TestUtils.assertContains(actual, "Partial Group By");
                     TestUtils.printSql(compiler, serial, sql, expected);
                     TestUtils.printSql(compiler, context, sql, actual);
-                    TestUtils.assertEquals(sql, expected, actual);
+                    TestUtils.assertEquals(sql, sortedRows(expected), sortedRows(actual));
                 }
                 for (String sql : new String[]{
                         "SELECT count() FROM g",
-                        "SELECT k, avg(v) FROM g",
+                        "SELECT k, sum((v % 10)::DECIMAL(4, 0)) FROM g",
                         "SELECT k, count(v) FROM g GROUP BY ROLLUP(k)"
                 }) {
                     TestUtils.printSql(compiler, context, "EXPLAIN " + sql, actual);
@@ -46616,8 +46962,8 @@ public class BatchEngineTest extends AbstractCairoTest {
                         "SELECT t, min(s), max(v) FROM g ORDER BY t",
                         "SELECT k, min(s), max(v) FROM g ORDER BY k",
                         "SELECT a.id, min(g.s), max(g.v) FROM g JOIN a ON g.k = a.id JOIN b ON g.t = b.id ORDER BY a.id",
-                        // the result reads the groups in the order of their first rows, which the partitions keep
-                        "SELECT a.id, min(g.s), max(g.v) FROM g JOIN a ON g.k = a.id JOIN b ON g.t = b.id"
+                        // the sum of a DECIMAL(4, 0) merges in the order of the rows, which the partitions keep
+                        "SELECT a.id, min(g.s), max(g.v), sum(g.t::DECIMAL(4, 0)) FROM g JOIN a ON g.k = a.id JOIN b ON g.t = b.id"
                 }) {
                     TestUtils.printSql(compiler, context, "EXPLAIN " + sql, actual);
                     TestUtils.assertContains(actual, sql.contains("JOIN") && !sql.contains("ORDER BY") ? "Partitioned Group By" : "Partial Group By");
@@ -46639,35 +46985,47 @@ public class BatchEngineTest extends AbstractCairoTest {
     public void testParallelKeyedGroupMergeCancelsAndReopens() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 32);
         runParallel(4, (engine, compiler, context) -> {
-            engine.execute("create table g as (select (x % 4001)::varchar k, x v from long_sequence(30_000))", context);
+            engine.execute("create table g as (select (x % 4001)::varchar k, x v, x::timestamp ts from long_sequence(30_000)) timestamp(ts)", context);
             final SqlExecutionCircuitBreaker previous = context.getCircuitBreaker();
             final AtomicBoolean interrupt = new AtomicBoolean(true);
-            final StackWalker walker = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+            final AtomicReference<String> stage = new AtomicReference<>();
             final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine) {
                 @Override
                 public void statefulThrowExceptionIfTrippedTimeThrottled() {
-                    if (interrupt.get() && walker.getCallerClass().getSimpleName().equals("BatchGroupMerge")) {
+                    if (interrupt.get() && isOnStack("io.questdb.griffin.batch.BatchGroupMerge", stage.get())) {
                         interrupt.set(false);
                         cancel();
                     }
                     super.statefulThrowExceptionIfTrippedTimeThrottled();
                 }
             };
-            final String sql = "select k, min(v), max(v), sum(v), count() from g";
-            context.setQueryEngine(QueryEngine.BATCH);
+            // {query, the merge it interrupts}: a stream key keeps the order of the groups, whose merged values are published
+            final String[][] queries = {
+                    {"select k, min(v), max(v), sum(v), count() from g", "mergeShard"},
+                    {"select timestamp_floor('1h', ts) h, k, min(v), max(v), sum(v), count() from g", "publish"}
+            };
             ((SqlExecutionContextImpl) context).with(breaker);
-            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                try (RecordCursor cursor = factory.getCursor(context)) {
-                    Assert.assertTrue(Assert.assertThrows(CairoException.class, cursor::hasNext).isInterruption());
-                    Assert.assertFalse(interrupt.get());
-                } finally {
-                    breaker.reset();
+            try {
+                for (String[] query : queries) {
+                    final String sql = query[0];
+                    stage.set(query[1]);
+                    interrupt.set(true);
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            Assert.assertTrue(Assert.assertThrows(CairoException.class, cursor::hasNext).isInterruption());
+                            Assert.assertFalse(interrupt.get());
+                        } finally {
+                            breaker.reset();
+                        }
+                        Assert.assertEquals(4001, count(factory, context));
+                        assertParallelMatchesLegacy(compiler, context, sql + " order by k");
+                    } finally {
+                        context.setQueryEngine(QueryEngine.LEGACY);
+                    }
                 }
-                Assert.assertEquals(4001, count(factory, context));
-                assertParallelMatchesLegacy(compiler, context, sql + " order by k");
             } finally {
                 ((SqlExecutionContextImpl) context).with(previous);
-                context.setQueryEngine(QueryEngine.LEGACY);
             }
         });
     }
@@ -47173,9 +47531,9 @@ public class BatchEngineTest extends AbstractCairoTest {
                     final String expected = printRows(compiler, context, sql, QueryEngine.LEGACY);
                     context.setQueryEngine(QueryEngine.BATCH);
                     final String first = printFactoryRows(factory, context);
-                    // Without ORDER BY the legacy vector aggregate can use a different bucket order.
+                    // Without ORDER BY the groups have no order, in either engine and from execution to execution.
                     Assert.assertEquals(expected.lines().sorted().toList(), first.lines().sorted().toList());
-                    TestUtils.assertEquals(first, printFactoryRows(factory, context));
+                    TestUtils.assertEquals(sortedRows(first), sortedRows(printFactoryRows(factory, context)));
                 }
             } finally {
                 context.setQueryEngine(QueryEngine.LEGACY);
@@ -48413,7 +48771,9 @@ public class BatchEngineTest extends AbstractCairoTest {
                         "SELECT x.g, first(d.v), last(d.v) FROM " + few + " JOIN " + rows + " ON d.k > x.g AND d.k < x.g + 3 GROUP BY x.g ORDER BY 1",
                         "SELECT x.g, first(d.v), last(d.v) FROM " + few + " LEFT JOIN " + rows + " ON d.k::LONG = x.g GROUP BY x.g ORDER BY 1",
                         "SELECT x.k, first(d.v), last(d.v) FROM " + rows + " CROSS JOIN " + groups + " WHERE x.k < 3 AND d.k > x.k GROUP BY x.k ORDER BY 1",
-                        "SELECT first(v), last(k) FROM (SELECT d.v, d.k FROM " + rows + " WHERE d.v > 5 UNION ALL SELECT -1, max(k) FROM " + rows + " GROUP BY d.v)",
+                        // the rows of the GROUP BY come between those of the table
+                        "SELECT first(v), last(k) FROM (SELECT d.v, d.k FROM " + rows + " WHERE d.v > 5 UNION ALL SELECT -1, max(k) FROM " + rows
+                                + " GROUP BY d.v UNION ALL SELECT d.v, d.k FROM " + rows + " WHERE d.v > 7)",
                         "SELECT d.id, d.ts, count() OVER (ROWS UNBOUNDED PRECEDING) n FROM " + rows + " JOIN " + groups + " ON d.k = x.k + 1 AND x.c > 0",
                         "SELECT d.id FROM " + rows + " CROSS JOIN " + groups + " WHERE x.k = 7 AND d.v > 5",
                         "SELECT d.id FROM " + rows + " CROSS JOIN " + groups + " WHERE x.k = 7 AND d.v > 5 LIMIT 700, 710",
@@ -48950,8 +49310,8 @@ public class BatchEngineTest extends AbstractCairoTest {
     public void testReadParquetJoinsBuildAndAggregateInTheScanDrivers() throws Exception {
         // the drivers of a read_parquet() scan collect the hash build that reads it, as a table scan's do, and the
         // drivers of a join whose first step leaves its build side to the execution aggregate the joined rows: a global
-        // aggregate in a partial state each, a keyed one too where its consumer reads no layout of its groups, and in
-        // partitions where the result reads the groups in the order of their first rows
+        // aggregate in a partial state each, a keyed one too, and in partitions where it reads the order of the rows of
+        // its groups
         runParallel(4, (engine, compiler, context) -> {
             engine.execute("CREATE TABLE li AS (SELECT (x % 700)::INT pk, (x % 300)::INT ok, rnd_decimal(15, 2, 5) price, "
                     + "rnd_decimal(3, 2, 5)::DECIMAL(15, 2) disc, (x % 5)::INT flag FROM long_sequence(6_000))", context);
@@ -48976,9 +49336,10 @@ public class BatchEngineTest extends AbstractCairoTest {
                 TestUtils.assertNotContains(sql, plan, "Gather");
                 TestUtils.assertContains(sql, plan, "builds the input that reports fewer rows when it executes, which its scan's drivers collect");
             }
-            // the result reads the groups in the order of their first rows, which the partitions keep
-            final String layout = "SELECT p.type, count(), sum(l.price)" + join;
-            assertParallelMatchesLegacy(compiler, context, layout);
+            // the sum of a DECIMAL(4, 0) merges in the order of the rows, which the partitions keep
+            final String layout = "SELECT p.type, count(), sum(l.price), sum(l.flag::DECIMAL(4, 0))" + join;
+            TestUtils.assertEquals(layout, sortedRows(printRows(compiler, context, layout, QueryEngine.LEGACY)),
+                    sortedRows(printRows(compiler, context, layout, QueryEngine.BATCH)));
             final String plan = explainBatch(compiler, context, layout);
             Assert.assertEquals(layout, 1, countPlanLines(plan, "Partitioned Group By", 4));
             TestUtils.assertNotContains(layout, plan, "merges partial aggregates");
@@ -49147,6 +49508,46 @@ public class BatchEngineTest extends AbstractCairoTest {
                 } finally {
                     engine.setReaderListener(null);
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testNativeTablePagePinKeepsItsSnapshotFromTheNextExecution() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE pinned (x LONG)");
+            execute("INSERT INTO pinned VALUES (1), (2), (3)");
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            QuietCloseable pin = null;
+            try (RecordCursorFactory factory = select("SELECT x FROM pinned")) {
+                final long address;
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor));
+                    Assert.assertTrue(result.ensureRows());
+                    address = result.contiguousAddress(0, 3);
+                    pin = Objects.requireNonNull(Objects.requireNonNull(result.denseColumn(0)).retainData());
+                }
+                // the plan opens another snapshot while the pin reads the first, and the same one once nothing reads it
+                final int pinnedReaders = isExplicitRead() ? 0 : 1;
+                for (int rows = 4; rows <= 6; rows++) {
+                    execute("INSERT INTO pinned VALUES (" + rows + ")");
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        for (int x = 1; x <= rows; x++) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(x, cursor.getRecord().getLong(0));
+                        }
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                    Assert.assertEquals(rows == 6 ? 0 : pinnedReaders, engine.getBusyReaderCount());
+                    if (rows == 5) {
+                        Assert.assertEquals(3, Unsafe.getLong(address + 16));
+                        pin = Misc.free(pin);
+                        Assert.assertEquals(0, engine.getBusyReaderCount());
+                    }
+                }
+            } finally {
+                Misc.free(pin);
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             }
         });
     }
@@ -64894,6 +65295,8 @@ public class BatchEngineTest extends AbstractCairoTest {
         } catch (SqlException e) {
             return "[" + e.getPosition() + "] " + e.getFlyweightMessage();
         } catch (CairoException | ImplicitCastException e) {
+            return e.getFlyweightMessage().toString();
+        } catch (NumericException e) {
             return e.getFlyweightMessage().toString();
         }
         throw new AssertionError("expected a failure: " + sql);

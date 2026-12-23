@@ -32,6 +32,7 @@
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{ErrorKind, RowError};
 use crate::kernel::expr::ops::blocks::{self, Lanes64, Words};
+use crate::kernel::expr::ops::cast::{d2l, l2d};
 use crate::kernel::expr::ops::kernels::{per_lane1, splat, ALL_LANES, V};
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op};
@@ -619,7 +620,8 @@ impl Formula<1> for OfDouble {
         let value = V::<f64>::from_bits(bits.cast::<u64>());
         let is_finite = value.is_finite();
         let (decimal, known) = shortest_of_doubles(value, self.power);
-        let mut decimal = decimal.cast::<i64>();
+        // the lanes past 2^53 are unknown
+        let mut decimal = d2l(decimal);
         let is_unknown = is_finite & !known;
         if is_unknown.any() {
             let slow = per_lane1(value, |value: f64| {
@@ -691,7 +693,7 @@ fn stored_below<S: Stored>(
     is_null: Lanes64,
 ) -> (S::Lanes, u64) {
     let fits = is_known & value.abs().simd_lt(splat(limit)) | is_null;
-    let values = is_null.select(splat(NULL), value.cast::<i64>());
+    let values = is_null.select(splat(NULL), d2l(value));
     (S::of_longs(values), fits.to_bitmask())
 }
 
@@ -826,7 +828,7 @@ impl Formula<1> for ToDouble {
         let is_null = a.simd_eq(splat(NULL));
         // the quotient of two exact doubles rounds once
         let is_exact = a.abs().simd_le(splat(EXACT_INTEGER as i64)) & !is_null;
-        let mut value = a.cast::<f64>() / splat(self.power);
+        let mut value = l2d(a) / splat(self.power);
         let is_unknown = !is_exact & !is_null;
         if is_unknown.any() {
             let slow = per_lane1(a, |a: i64| double_of(I256::of(a as i128), self.scale));

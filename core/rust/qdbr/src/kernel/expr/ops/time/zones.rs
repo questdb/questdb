@@ -81,9 +81,9 @@ pub(super) fn map_zone<U: ZoneUnit>(zone: ZoneRef<U>, function: ZoneFn, x: V<i64
 
 /// The error of `kind` over a STRING at `position`.
 fn text_error(kind: ErrorKind, text: View, position: i64) -> RowError {
-    let ty = SqlType::STRING.code() as i64;
-    let (address, length) = (text.address() as i64, text.len() as i64);
-    RowError::new(kind, [address, length, ty, 0, position])
+    // SAFETY: a row's view points at its text for as long as the evaluation.
+    let text = unsafe { text.bytes(SqlType::STRING) };
+    RowError::of_text(kind, text, SqlType::STRING, 0, position)
 }
 
 /// The units of a STRING.
@@ -233,7 +233,11 @@ fn by_zone<U: ZoneUnit>(
     let mut open = ALL_LANES;
     while open != 0 {
         let zone = zones[open.trailing_zeros() as usize % LANES];
-        let lanes = Mask::<i64, LANES>::from_array(zones.map(|other| other == zone));
+        let mut is_same = [false; LANES];
+        for (is_same, other) in is_same.iter_mut().zip(zones) {
+            *is_same = *other == zone;
+        }
+        let lanes = Mask::<i64, LANES>::from_array(is_same);
         if let Some(zone) = zone {
             out = lanes.select(f(zone), out);
         }
@@ -354,10 +358,11 @@ fn add_with_zone<U: ZoneUnit, const IS_CONSTANT: bool>(
             );
             let is_null = instant.simd_eq(splat(LONG_NULL));
             let mut has_unit = Mask::<i64, LANES>::splat(false);
-            for (lane, unit) in unit.as_array().iter().enumerate() {
+            let mut has_zone = has_unit;
+            for (lane, (unit, zone)) in unit.as_array().iter().zip(&zones).enumerate() {
                 has_unit.set(lane, u8::try_from(*unit).is_ok_and(is_add_unit));
+                has_zone.set(lane, zone.is_some());
             }
-            let has_zone = Mask::<i64, LANES>::from_array(zones.map(|zone| zone.is_some()));
             let has_count = count.simd_ne(splat(INT_NULL)).cast::<i64>();
             let ok = if IS_CONSTANT {
                 has_count

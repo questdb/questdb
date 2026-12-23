@@ -349,8 +349,7 @@ fn escape(pattern: &[Unit16], allocator: &QdbAllocator) -> Result<AcVec<Unit16>,
             }
             ESCAPE => units.next().ok_or_else(|| {
                 let last = pattern.len() as i64 - 1;
-                let address = pattern.as_ptr() as i64;
-                RowError::new(ErrorKind::LikeEscape, [last, address, pattern.len() as i64])
+                RowError::new(ErrorKind::LikeEscape, [last]).with_data(pattern.as_flattened())
             })?,
             unit => unit,
         };
@@ -752,6 +751,26 @@ struct FoldedMatch {
     segments: Segments<Utf16>,
 }
 
+impl FoldedMatch {
+    #[inline(always)]
+    fn fold(unit: Unit16) -> Unit16 {
+        lower_unit(u16::from_le_bytes(unit)).to_le_bytes()
+    }
+
+    /// Whether `text` holds the literal at `at`.
+    #[inline(always)]
+    fn is_at(&self, text: &[Unit16], is_ascii: bool, at: usize) -> bool {
+        let literal = self.segments.literal();
+        if is_ascii {
+            return literal.is_at(text, at);
+        }
+        let text = &text[at..at + literal.len()];
+        text.iter()
+            .zip(literal.units())
+            .all(|(&unit, &other)| Self::fold(unit) == other)
+    }
+}
+
 impl PreparedKernel for FoldedMatch {
     type Scratch = ();
 
@@ -769,16 +788,6 @@ impl PreparedKernel for FoldedMatch {
             prefix: 0,
             fold: 0,
             ..HeadTest::of(&self.segments)
-        };
-        let fold = |unit: Unit16| lower_unit(u16::from_le_bytes(unit)).to_le_bytes();
-        let is_at = move |text: &[Unit16], is_ascii: bool, at: usize| {
-            if is_ascii {
-                return literal.is_at(text, at);
-            }
-            let text = &text[at..at + len];
-            text.iter()
-                .zip(literal.units())
-                .all(|(&unit, &other)| fold(unit) == other)
         };
         let values = args.get(0)?;
         match self.segments.shape() {
@@ -798,7 +807,7 @@ impl PreparedKernel for FoldedMatch {
                 head,
                 false,
                 #[inline(always)]
-                |text, is_ascii| is_at(text, is_ascii, 0),
+                |text, is_ascii| self.is_at(text, is_ascii, 0),
             ),
             Shape::Suffix => test::<Utf16, false>(
                 cx,
@@ -807,7 +816,7 @@ impl PreparedKernel for FoldedMatch {
                 head,
                 false,
                 #[inline(always)]
-                |text, is_ascii| is_at(text, is_ascii, text.len() - len),
+                |text, is_ascii| self.is_at(text, is_ascii, text.len() - len),
             ),
             _ => test::<Utf16, false>(
                 cx,
@@ -820,7 +829,7 @@ impl PreparedKernel for FoldedMatch {
                     if is_ascii || Utf16::is_ascii(text) {
                         literal.find(text, 0).is_some()
                     } else {
-                        literal.is_in_folded(text, fold)
+                        literal.is_in_folded(text, Self::fold)
                     }
                 },
             ),

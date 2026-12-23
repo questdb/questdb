@@ -36,7 +36,7 @@ use crate::kernel::expr::ops::text::kernels::compute;
 use crate::kernel::expr::ops::text::text_arg;
 use crate::kernel::expr::ops::text::unicode::{is_letter_or_digit, CaseMap, TO_LOWER, TO_UPPER};
 use crate::kernel::expr::ops::text::units::{copy_units, store, Units};
-use crate::kernel::expr::ops::text::utf::decode;
+use crate::kernel::expr::ops::text::utf::{decode, DECODE_SPARE};
 use crate::kernel::expr::ops::Family;
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, KernelFn, Op};
@@ -98,15 +98,19 @@ const fn case_map<const UPPER: bool>() -> &'static CaseMap {
     }
 }
 
-/// Changes the case of `units`: of a chunk at once where the only letters with
-/// another case are those of ASCII.
+/// The units [`change_units`] changes at once.
+const UNITS: usize = 8;
+
+/// Changes the case of the first `len` units of `units`, and of those up to the
+/// end of their chunk of [`UNITS`]: of a chunk at once where the only letters
+/// with another case are those of ASCII.
 #[inline(never)]
-fn change_units<const UPPER: bool>(units: &mut [[u8; 2]]) {
-    const UNITS: usize = 8;
+fn change_units<const UPPER: bool>(units: &mut [[u8; 2]], len: usize) {
+    debug_assert!(units.len() >= len.next_multiple_of(UNITS));
     let map = case_map::<UPPER>();
     let change = |unit: [u8; 2]| map.map(u16::from_le_bytes(unit)).to_le_bytes();
-    let (chunks, rest) = units.as_chunks_mut::<UNITS>();
-    for chunk in chunks {
+    let (chunks, _) = units.as_chunks_mut::<UNITS>();
+    for chunk in chunks.iter_mut().take(len.div_ceil(UNITS)) {
         let units = Simd::from_array(chunk.map(u16::from_le_bytes));
         let is_within =
             |from: u16, to: u16| (units - Simd::splat(from)).simd_lt(Simd::splat(to - from));
@@ -120,9 +124,6 @@ fn change_units<const UPPER: bool>(units: &mut [[u8; 2]]) {
             *chunk = chunk.map(change);
         }
     }
-    for unit in rest {
-        *unit = change(*unit);
-    }
 }
 
 /// `Chars.toLowerCase`, or `Chars.toUpperCase`.
@@ -133,7 +134,8 @@ fn change_utf16<const UPPER: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -
         out,
         #[inline(always)]
         |text, units, arena| {
-            store::<Utf16>(arena, units.len(), |to| {
+            store::<Utf16>(arena, units.len() + UNITS, |room| {
+                let to = &mut room[..units.len()];
                 let is_ascii = text.is_ascii() || <Utf16 as Encoding>::is_ascii(units);
                 if is_ascii {
                     map_units(
@@ -144,7 +146,7 @@ fn change_utf16<const UPPER: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) -
                     );
                 } else {
                     copy_units::<Utf16>(units, to);
-                    change_units::<UPPER>(to);
+                    change_units::<UPPER>(room, units.len());
                 }
                 (units.len(), is_ascii)
             })
@@ -161,11 +163,11 @@ fn change_utf8<const UPPER: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) ->
         #[inline(always)]
         |text, bytes, arena| {
             let mut is_malformed = false;
-            let view = store::<Utf16>(arena, bytes.len(), |to| {
+            let view = store::<Utf16>(arena, bytes.len() + DECODE_SPARE, |to| {
                 if text.is_ascii() || bytes.is_ascii() {
                     map_units(
                         bytes,
-                        to,
+                        &mut to[..bytes.len()],
                         #[inline(always)]
                         |byte| [change_ascii::<UPPER>(byte), 0],
                     );
@@ -175,7 +177,7 @@ fn change_utf8<const UPPER: bool>(cx: &mut Cx, args: &Args, out: &mut Vector) ->
                     is_malformed = true;
                     return (0, false);
                 };
-                change_units::<UPPER>(&mut to[..len]);
+                change_units::<UPPER>(to, len);
                 (len, false)
             })?;
             Ok(if is_malformed { View::NULL } else { view })
@@ -280,21 +282,31 @@ impl Identifier for Utf8 {
     /// `QuoteIdentVarcharFunctionFactory`, to which a character of four bytes
     /// is no letter, nor is a malformed one.
     #[inline]
-    fn is_plain(text: &[u8]) -> bool {
-        let first = text.iter().position(|&byte| !is_plain_ascii(byte));
-        let Some(first) = first else {
-            return true;
-        };
-        if text[first].is_ascii() {
-            return false;
+    fn is_plain(mut text: &[u8]) -> bool {
+        let next = |byte: u8| (byte & 0xC0 == 0x80).then_some((byte & 0x3F) as u16);
+        while let Some((&first, rest)) = text.split_first() {
+            let (is_plain, after) = match (first, rest) {
+                (..0x80, _) => (is_plain_ascii(first), rest),
+                (0xC2..=0xDF, &[second, ref after @ ..]) => {
+                    let unit = next(second).map(|low| (first as u16 & 0x1F) << 6 | low);
+                    (unit.is_some_and(is_letter_or_digit), after)
+                }
+                (0xE0..=0xEF, &[second, third, ref after @ ..]) => {
+                    let unit = next(second)
+                        .zip(next(third))
+                        .map(|(middle, low)| (first as u16) << 12 | middle << 6 | low)
+                        // a shorter character in three bytes is malformed
+                        .filter(|&unit| unit >= 0x800);
+                    (unit.is_some_and(is_letter_or_digit), after)
+                }
+                _ => return false,
+            };
+            if !is_plain {
+                return false;
+            }
+            text = after;
         }
-        std::str::from_utf8(text).is_ok_and(|text| {
-            text.chars().all(|c| match u16::try_from(c as u32) {
-                Ok(unit) if unit < 0x80 => is_plain_ascii(unit as u8),
-                Ok(unit) => is_letter_or_digit(unit),
-                Err(_) => false,
-            })
-        })
+        true
     }
 }
 
@@ -342,6 +354,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plain_utf8_is_letters_and_digits_of_one_unit() {
+        // every text of up to three bytes, and every character
+        let is_plain = |text: &[u8]| {
+            std::str::from_utf8(text).is_ok_and(|text| {
+                text.chars().all(|c| match c {
+                    '_' | '$' => true,
+                    _ => u16::try_from(c as u32).is_ok_and(is_letter_or_digit),
+                })
+            })
+        };
+        for bytes in 0..1u32 << 24 {
+            let text = &bytes.to_le_bytes()[..3];
+            assert_eq!(Utf8::is_plain(text), is_plain(text), "{text:x?}");
+        }
+        for c in '\0'..=char::MAX {
+            let text = format!("a{c}9");
+            let text = text.as_bytes();
+            assert_eq!(Utf8::is_plain(text), is_plain(text), "{text:x?}");
+            let cut = &text[..text.len() - 2];
+            assert_eq!(Utf8::is_plain(cut), is_plain(cut), "{cut:x?}");
+        }
+    }
+
+    #[test]
     fn a_chunk_changes_as_its_units_do() {
         fn check<const UPPER: bool>() {
             let change = |unit: u16| case_map::<UPPER>().map(unit);
@@ -360,7 +396,8 @@ mod tests {
             let mixed: Vec<u16> = mixed.collect();
             for units in [units, mixed] {
                 let mut changed: Vec<[u8; 2]> = units.iter().map(|x| x.to_le_bytes()).collect();
-                change_units::<UPPER>(&mut changed);
+                let len = changed.len();
+                change_units::<UPPER>(&mut changed, len);
                 for (unit, changed) in units.into_iter().zip(changed) {
                     assert_eq!(u16::from_le_bytes(changed), change(unit), "{unit:#x}");
                 }

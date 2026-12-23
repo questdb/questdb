@@ -38,7 +38,7 @@ use std::simd::cmp::SimdPartialEq;
 use std::simd::{simd_swizzle, Mask, MaskElement, Select};
 
 use crate::kernel::error::{KernelError, KernelResult};
-use crate::kernel::expr::errors::{ErrorKind, Failures, RowError};
+use crate::kernel::expr::errors::{Failures, RowError};
 use crate::kernel::expr::ops::kernels::{gather, lanes, sparse, splat, Lane, ALL_LANES, LANES, V};
 use crate::kernel::expr::registry::Cx;
 use crate::kernel::expr::types::nulls;
@@ -332,7 +332,8 @@ pub fn map_operands<O: Source, R: Cell, const N: usize>(
         sel,
         #[inline(always)]
         |values| (f(values), ALL_LANES),
-        |_| Err(RowError::new(ErrorKind::Input, [])),
+        // no row: `f` computes every lane
+        |_| Ok(R::default()),
     )
 }
 

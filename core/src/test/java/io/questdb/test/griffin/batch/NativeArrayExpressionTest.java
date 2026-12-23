@@ -160,6 +160,21 @@ public class NativeArrayExpressionTest extends AbstractCairoTest {
         });
     }
 
+    /** The WHEN values of a CASE over an array are calls in the plan, and the first equal one picks the arm. */
+    @Test
+    public void testChoicesByKey() throws Exception {
+        assertArrays((rnd, t) -> {
+            for (String key : new String[]{"a1", "a1[1:1]", "a1[1:3]", "late", "a2", "a2[1]", "transpose(a2)", "a3", "a1 + b1[1:1]"}) {
+                t.compare("CASE " + key + " WHEN ARRAY[] THEN 'empty' WHEN ARRAY[1.0] THEN 'one' WHEN NULL THEN 'null' ELSE 'other' END",
+                        "CASE " + key + " WHEN ARRAY[1.0, 2.0] THEN n WHEN '{}'::DOUBLE[][] THEN m WHEN ARRAY[[1.0, 2.0], [3.0, 4.0]] THEN 3 END",
+                        "CASE " + key + " WHEN ARRAY[[1.0]] THEN 1 WHEN ARRAY[0.5 + 0.5] THEN 2 END",
+                        "CASE " + key + " WHEN NULL THEN 1 ELSE 2 END");
+            }
+            t.compare("CASE ARRAY[1.0] WHEN ARRAY[] THEN n WHEN ARRAY[1.0] THEN m END", "CASE NULL WHEN ARRAY[1.0] THEN 1 WHEN NULL THEN 2 ELSE 3 END",
+                    "CASE NULL WHEN ARRAY[] THEN 1 WHEN ARRAY[2.0] THEN 2 ELSE 3 END", "CASE from_base64(s) WHEN from_base64('AQAB') THEN 1 WHEN NULL THEN 2 ELSE 3 END");
+        });
+    }
+
     @Test
     public void testComparisons() throws Exception {
         assertArrays((rnd, t) -> {

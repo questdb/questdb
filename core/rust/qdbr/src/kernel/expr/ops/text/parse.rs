@@ -30,7 +30,7 @@
 //! a number.
 
 use crate::kernel::expr::ops::digits::{nearest, Float};
-use crate::kernel::expr::ops::text::units::Units;
+use crate::kernel::expr::ops::text::units::{first_eight, Units};
 
 /// A type whose numbers a text spells in the grammar of Java's `Float` or
 /// `Double`.
@@ -50,36 +50,56 @@ impl Parsed for f32 {
     const SUFFIX: u8 = b'f';
 }
 
-/// The number eight characters spell, the first of them in the lowest byte, or
-/// `None` when one is no digit.
+/// The powers of ten up to that of the digits a `u64` always holds.
+const POWERS: [u64; MAX_DIGITS + 1] = {
+    let mut out = [1; MAX_DIGITS + 1];
+    let mut at = 1;
+    while at < out.len() {
+        out[at] = out[at - 1] * 10;
+        at += 1;
+    }
+    out
+};
+
+const fn each(byte: u8) -> u64 {
+    u64::from_le_bytes([byte; 8])
+}
+
+/// The value of each of eight characters that is a digit, and more than 9 for
+/// any other.
 #[inline(always)]
-fn eight_digits(characters: u64) -> Option<u64> {
-    const fn each(byte: u8) -> u64 {
-        u64::from_le_bytes([byte; 8])
-    }
-    // the high half of each byte is 3, and stays 3 with 6 added
-    let carried = characters.wrapping_add(each(6));
-    if characters & each(0xF0) | (carried & each(0xF0)) >> 4 != each(0x33) {
-        return None;
-    }
+fn digit_values(characters: u64) -> u64 {
+    characters ^ each(b'0')
+}
+
+/// The high bit of each byte above 9; one may carry into those after it.
+#[inline(always)]
+fn above_nine(digits: u64) -> u64 {
+    (digits.wrapping_add(each(0x7F - 9)) | digits) & each(0x80)
+}
+
+/// The number eight digits spell, the first in the lowest byte.
+#[inline(always)]
+fn number_of(digits: u64) -> u64 {
     // pairs of digits, then of pairs, then of fours
-    let digits = characters - each(b'0');
     let pairs = digits.wrapping_mul(10).wrapping_add(digits >> 8);
     const LOW: u64 = 0x0000_00FF_0000_00FF;
     let first = (pairs & LOW).wrapping_mul(100 + (1_000_000 << 32));
     let last = (pairs >> 16 & LOW).wrapping_mul(1 + (10_000 << 32));
-    Some(first.wrapping_add(last) >> 32)
+    first.wrapping_add(last) >> 32
 }
 
-/// The number the first eight units spell.
+/// How many of eight characters are digits before the first that is none, and
+/// the number they spell. The first character is the lowest byte.
 #[inline(always)]
-fn first_eight<E: Units>(units: &[E::Unit]) -> Option<u64> {
-    let units = units.first_chunk::<8>()?;
-    let mut characters = [0; 8];
-    for (to, &unit) in characters.iter_mut().zip(units) {
-        *to = E::ascii(unit);
-    }
-    eight_digits(u64::from_le_bytes(characters))
+fn leading_digits(characters: u64) -> (usize, u64) {
+    let digits = digit_values(characters);
+    let count = above_nine(digits).trailing_zeros() / 8;
+    // zeros before the digits, which take the place of the other characters
+    (
+        count as usize,
+        number_of(digits.unbounded_shl(64 - 8 * count)),
+    )
 }
 
 #[inline(always)]
@@ -92,30 +112,24 @@ fn digit<E: Units>(unit: E::Unit) -> Option<u64> {
 /// `SEPARATED`: a `_` may stand between two digits.
 #[inline(always)]
 fn magnitude<E: Units, const SEPARATED: bool>(units: &[E::Unit], limit: u64) -> Option<u64> {
-    let mut value = 0;
+    let mut value = 0u64;
     let mut rest = units;
-    while let Some(digits) = first_eight::<E>(rest) {
-        if value > limit / 100_000_000 {
-            return None;
-        }
-        value = value * 100_000_000 + digits;
-        rest = &rest[8..];
-    }
-    let mut follows_digit = rest.len() < units.len();
-    for &unit in rest {
-        if let Some(digit) = digit::<E>(unit) {
-            if value > limit / 10 {
-                return None;
+    let mut follows_digit = false;
+    loop {
+        let (count, number) = leading_digits(first_eight::<E>(rest));
+        value = value.checked_mul(POWERS[count])?.checked_add(number)?;
+        follows_digit |= count > 0;
+        rest = &rest[count..];
+        match rest.split_first() {
+            None => return (follows_digit && value <= limit).then_some(value),
+            Some(_) if count == 8 => {}
+            Some((&unit, after)) if SEPARATED && follows_digit && E::ascii(unit) == b'_' => {
+                follows_digit = false;
+                rest = after;
             }
-            value = value * 10 + digit;
-            follows_digit = true;
-        } else if SEPARATED && E::ascii(unit) == b'_' && follows_digit {
-            follows_digit = false;
-        } else {
-            return None;
+            _ => return None,
         }
     }
-    (follows_digit && value <= limit).then_some(value)
 }
 
 /// The integer whose magnitude is `magnitude`, up to `2^63` for a negative
@@ -196,12 +210,27 @@ pub fn float<E: Units, F: Parsed>(text: &[E::Unit]) -> Option<F> {
     let is_space = |&unit: &E::Unit| E::ascii(unit) <= b' ';
     let start = text.iter().position(|unit| !is_space(unit))?;
     let end = text.iter().rposition(|unit| !is_space(unit))? + 1;
-    let (is_negative, mut number) = after_sign::<E>(text.get(start..end)?, b'-');
-    if !is_negative {
-        number = after_sign::<E>(number, b'+').1;
-    }
-    let first = E::ascii(*number.first()?);
-    let magnitude = match first {
+    let text = text.get(start..end)?;
+    let sign = E::ascii(*text.first()?);
+    let is_negative = sign == b'-';
+    let number = &text[(is_negative | (sign == b'+')) as usize..];
+    let magnitude = plain::<E>(number)
+        .and_then(|(digits, fraction)| nearest(digits, -(fraction as i32), false));
+    let magnitude: F = match magnitude {
+        Some(magnitude) => magnitude,
+        None => return any_spelling::<E, F>(number, is_negative),
+    };
+    Some(if is_negative {
+        magnitude.negated()
+    } else {
+        magnitude
+    })
+}
+
+/// [`float`] of a number in any spelling, after its sign.
+#[inline(never)]
+fn any_spelling<E: Units, F: Parsed>(number: &[E::Unit], is_negative: bool) -> Option<F> {
+    let magnitude = match E::ascii(*number.first()?) {
         b'0' if number.get(1).is_some_and(|&x| E::ascii(x) | 0x20 == b'x') => {
             hexadecimal::<E, F>(&number[2..])
         }
@@ -241,15 +270,70 @@ fn exponent<E: Units>(units: &[E::Unit]) -> Option<(i64, &[E::Unit])> {
 /// returns what follows them.
 #[inline(always)]
 fn digits<'a, E: Units>(mut units: &'a [E::Unit], value: &mut u64) -> &'a [E::Unit] {
-    while let Some(digits) = first_eight::<E>(units) {
-        *value = value.wrapping_mul(100_000_000).wrapping_add(digits);
-        units = &units[8..];
+    loop {
+        let (count, number) = leading_digits(first_eight::<E>(units));
+        *value = value.wrapping_mul(POWERS[count]).wrapping_add(number);
+        units = &units[count..];
+        if count < 8 {
+            return units;
+        }
     }
-    while let Some(digit) = units.first().and_then(|&unit| digit::<E>(unit)) {
-        *value = value.wrapping_mul(10).wrapping_add(digit);
-        units = &units[1..];
+}
+
+/// The digits of `number` as one number, and how many of them follow the point,
+/// of what most numbers are: up to eight digits, or up to [`MAX_DIGITS`] with a
+/// point among the first eight characters, and nothing else. `None` for any
+/// other. The length and the point tell where each block of digits lies, so the
+/// blocks read side by side, and no branch asks how many digits follow the
+/// eighth: numbers computed at random end at the 15th, the 16th or the 17th.
+#[inline(always)]
+fn plain<E: Units>(number: &[E::Unit]) -> Option<(u64, usize)> {
+    let len = number.len();
+    let first = first_eight::<E>(number);
+    let count = above_nine(digit_values(first)).trailing_zeros() as usize / 8;
+    let (digits, total) = if count == len {
+        (first, len)
+    } else if count < 8 && (first >> (8 * count)) as u8 == b'.' {
+        // the characters after the point take its place
+        let after = match number.get(1..).and_then(|number| number.first_chunk::<8>()) {
+            Some(after) => u64::from_le_bytes(E::ascii_each(after)),
+            None => first >> 8,
+        };
+        let before = (1 << (8 * count)) - 1;
+        (first & before | after & !before, len - 1)
+    } else {
+        return None;
+    };
+    let fraction = total - count;
+    let digits = digit_values(digits);
+    if total <= 8 {
+        let digits = digits.unbounded_shl(64 - 8 * total as u32);
+        let is_number = total > 0 && above_nine(digits) == 0;
+        return is_number.then_some((number_of(digits), fraction));
     }
-    units
+    if total > MAX_DIGITS {
+        return None;
+    }
+    // the digits after the first eight, up to eight of which are the last
+    let rest = total - 8;
+    let middle = last_digits::<E>(&number[..len - 8], rest.saturating_sub(8));
+    let end = last_digits::<E>(number, rest.min(8));
+    if above_nine(digits) | above_nine(middle) | above_nine(end) != 0 {
+        return None;
+    }
+    let value = number_of(digits) * POWERS[rest] + number_of(middle) * POWERS[8] + number_of(end);
+    Some((value, fraction))
+}
+
+/// The values of the last `count` characters of `units`, at most eight, behind
+/// zeros. A text of fewer than eight characters has none.
+#[inline(always)]
+fn last_digits<E: Units>(units: &[E::Unit], count: usize) -> u64 {
+    let characters = match units.last_chunk::<8>() {
+        Some(last) => u64::from_le_bytes(E::ascii_each(last)),
+        None => 0,
+    };
+    digit_values(characters) & u64::MAX.unbounded_shl(64 - 8 * count as u32)
 }
 
 /// The magnitude of a number of decimal digits.
@@ -469,16 +553,51 @@ mod tests {
     }
 
     #[test]
-    fn eight_digits_read_at_once() {
-        for number in [0, 1, 12_345_678, 87_654_321, 99_999_999, 10_000_000] {
-            let text = format!("{number:08}");
-            assert_eq!(first_eight::<Utf8>(text.as_bytes()), Some(number));
-            assert_eq!(first_eight::<Utf16>(&utf16(&text)), Some(number));
-            for at in 0..8 {
-                for byte in (0..=u8::MAX).filter(|byte| !byte.is_ascii_digit()) {
-                    let mut text = text.clone().into_bytes();
-                    text[at] = byte;
-                    assert_eq!(first_eight::<Utf8>(&text), None, "{text:?}");
+    fn digits_read_eight_at_a_time() {
+        let check = |text: &[u8]| {
+            let window = &text[..text.len().min(8)];
+            let count = window
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            let digits = std::str::from_utf8(&window[..count]).unwrap();
+            let expected = (count, digits.parse().unwrap_or(0));
+            let units: Vec<[u8; 2]> = text.iter().map(|&byte| [byte, 0]).collect();
+            assert_eq!(
+                leading_digits(first_eight::<Utf8>(text)),
+                expected,
+                "{text:?}"
+            );
+            assert_eq!(
+                leading_digits(first_eight::<Utf16>(&units)),
+                expected,
+                "{text:?}"
+            );
+            // a unit whose low byte alone is a digit is none
+            for at in 0..count {
+                let mut units = units.clone();
+                units[at][1] = 1;
+                let (found, _) = leading_digits(first_eight::<Utf16>(&units));
+                assert_eq!(found, at, "{units:?}");
+            }
+        };
+        let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+        for len in 0..=10 {
+            for number in [
+                0,
+                1,
+                9_999_999_999,
+                1_234_567_890,
+                rng.random_range(0..10_000_000_000u64),
+            ] {
+                let digits = format!("{number:010}").into_bytes();
+                check(&digits[10 - len..]);
+                for at in 0..len {
+                    for byte in 0..=u8::MAX {
+                        let mut text = digits[10 - len..].to_vec();
+                        text[at] = byte;
+                        check(&text);
+                    }
                 }
             }
         }
@@ -603,6 +722,43 @@ mod tests {
             |text| bits(float::<Utf8, f32>(text)),
             |text| bits(float::<Utf16, f32>(text)),
         );
+    }
+
+    /// Numbers of every length with a point at every place, and with any other
+    /// character at every place.
+    #[test]
+    fn digits_and_a_point_read_at_any_length() {
+        let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+        for len in 0..=24 {
+            for point in 0..=len {
+                let digit = |_| char::from(b'0' + rng.random_range(0..10u8));
+                let mut text: Vec<char> = (0..len).map(digit).collect();
+                if point < len {
+                    text[point] = '.';
+                }
+                let number: String = text.iter().collect();
+                let expected = number.parse::<f64>().ok();
+                double(&number, expected);
+                double(&format!("-{number}"), expected.map(|value| -value));
+                single(&number, number.parse().ok());
+                for at in 0..len {
+                    // the characters around the digits, and one whose low byte is
+                    // a digit
+                    for other in ['/', ':', '_', '-', '\u{7f}', '\u{131}'] {
+                        let mut text = text.clone();
+                        text[at] = other;
+                        let text: String = text.iter().collect();
+                        let is_sign = other == '-' && at == 0;
+                        double(&text, text.parse().ok().filter(|_| is_sign));
+                    }
+                    if at != point && point < len {
+                        let mut text = text.clone();
+                        text[at] = '.';
+                        double(&text.iter().collect::<String>(), None);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -67,6 +67,7 @@ import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKind;
+import io.questdb.griffin.plan.logical.JoinOrderHints;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
@@ -153,6 +154,7 @@ public final class SqlBinder implements Mutable {
             OutputSchema emptySchema,
             PostOrderTreeTraversalAlgo traversalAlgo,
             PlanReadIds planReadIds,
+            JoinOrderHints joinOrderHints,
             CompilerTemporaries temporaries
     ) {
         this.configuration = configuration;
@@ -161,7 +163,7 @@ public final class SqlBinder implements Mutable {
         this.hintScopes = new ObjectPool<>(LowerCaseCharSequenceObjHashMap::new, 4, configuration.getSqlModelPoolCapacity());
         this.tmpOutputColumns = temporaries.newIntList();
         this.ctx = new BindContext(subqueryCompiler, functionParser, scopes, sqlNodePool, characterStore, emptySchema, planNodePools, planTables,
-                functionSources, expressionRewriter, functionInstantiator, traversalAlgo, planReadIds, temporaries);
+                functionSources, expressionRewriter, functionInstantiator, traversalAlgo, planReadIds, joinOrderHints, temporaries);
         this.expiryReadBinder = new ExpiryReadBinder(ctx, this, expiryPolicyParser);
         this.expiryPolicyBinder = new ExpiryPolicyBinder(ctx, this, expiryReadBinder, expiryPolicyParser, statementExpressionBinder);
         this.windowBinder = new WindowBinder(ctx, temporaries);
@@ -1391,6 +1393,10 @@ public final class SqlBinder implements Mutable {
         final LowerCaseCharSequenceObjHashMap<CharSequence> own = model.getHints();
         if (own.size() == 0) {
             return inherited;
+        }
+        final int joinOrder = own.keyIndex(SqlHints.JOIN_ORDER_HINT);
+        if (joinOrder < 0) {
+            ctx.joinOrderHints.declare(own.valueAt(joinOrder), inherited != null ? inherited.get(SqlHints.JOIN_ORDER_HINT) : null);
         }
         final LowerCaseCharSequenceObjHashMap<CharSequence> merged = hintScopes.next();
         merged.putAll(own);

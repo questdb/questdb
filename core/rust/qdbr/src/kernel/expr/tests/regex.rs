@@ -107,15 +107,6 @@ fn column(texts: &[Option<&str>], ty: SqlType) -> Column {
     }
 }
 
-/// The units an error has an address of.
-fn text_at(address: i64, units: i64) -> String {
-    // SAFETY: the state holds the text of its errors.
-    let bytes = unsafe { std::slice::from_raw_parts(address as *const [u8; 2], units as usize) };
-    char::decode_utf16(bytes.iter().map(|&unit| u16::from_le_bytes(unit)))
-        .map(|c| c.unwrap_or('?'))
-        .collect()
-}
-
 /// A pattern, and what a text has when it matches.
 type Rule = (&'static str, fn(&str) -> bool);
 
@@ -251,8 +242,10 @@ fn a_malformed_pattern_fails_the_execution() {
             };
             assert_eq!(error.kind, ErrorKind::RegexSyntax as u16);
             assert_eq!((error.a, error.b), (PATTERN, 3));
-            assert_eq!(text_at(error.c, error.d), "Unclosed group");
-            assert_eq!(text_at(error.c + 2 * error.d, error.e), pattern);
+            assert_eq!(error.c, "Unclosed group".len() as i64);
+            let told = format!("Unclosed group{pattern}");
+            // SAFETY: the data lasts until the state opens again.
+            assert_eq!(unsafe { error.data() }, utf16(&told));
         }
     }
 }
@@ -372,7 +365,8 @@ fn a_malformed_replacement_fails_the_rows_that_match() {
         for error in s.errors() {
             assert_eq!(error.kind, ErrorKind::ReplaceFailed as u16);
             assert_eq!(error.a, CALL);
-            assert_eq!(text_at(error.b, error.c), message);
+            // SAFETY: the data lasts until the next evaluation.
+            assert_eq!(unsafe { error.data() }, utf16(message));
         }
         assert_eq!(read(&s.outputs()[0], 4)[0], Some(utf16("b")));
     }

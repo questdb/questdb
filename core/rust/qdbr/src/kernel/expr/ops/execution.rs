@@ -26,13 +26,12 @@
 //! and two functions the planner writes: a snap of a pivot's key to its IN
 //! values, and the limit of a lateral sub-query.
 //!
-//! A value the whole execution shares, such as `now()`, is no operation: the
-//! host sets it in a slot when the execution opens.
+//! A value the whole execution shares, such as `now()`, is no operation: Java
+//! sets it in a slot when the execution opens.
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
-use crate::kernel::expr::host::Services;
 use crate::kernel::expr::ops::kernels::{map1, map2, splat, V};
 use crate::kernel::expr::ops::sets::DoubleSet;
 use crate::kernel::expr::ops::{convert_arg, Family};
@@ -40,6 +39,7 @@ use crate::kernel::expr::prepared::{Prepared, PreparedKernel, Preparer, SetupArg
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op, Scope};
 use crate::kernel::expr::rows::keep_null_long;
+use crate::kernel::expr::services::Services;
 use crate::kernel::expr::types::{nulls, tag, SqlType};
 use crate::kernel::expr::vector::{PerRow, Vector};
 use std::simd::cmp::SimdPartialEq;
@@ -192,7 +192,7 @@ impl PreparedKernel for Sequence {
 }
 
 /// `PivotSnapFunctionFactory`: a key that equals an IN value of the pivot
-/// becomes that value, so that the keys of a group have one value. The host
+/// becomes that value, so that the keys of a group have one value. Java
 /// checked that no key equals two of them.
 struct Snap {
     values: DoubleSet,

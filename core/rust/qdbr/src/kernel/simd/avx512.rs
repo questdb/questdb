@@ -35,6 +35,7 @@
 use super::{KeyRange, RowMask, Simd, SimdTask, Words, CHUNK, TUPLE_PADDING};
 use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3, WORD_S0, WORD_S1};
 use std::arch::x86_64::*;
+use std::simd::u8x16;
 
 #[derive(Clone, Copy)]
 pub struct Avx512(());
@@ -134,6 +135,12 @@ impl Simd for Avx512 {
             _mm256_cmpeq_epi32_mask(v, _mm256_set1_epi32(key as i32))
         };
         (hits as u32 | 1 << 8).trailing_zeros() as usize
+    }
+
+    #[inline(always)]
+    fn shuffle(self, table: u8x16, indexes: u8x16) -> u8x16 {
+        // SAFETY: register-only arithmetic.
+        unsafe { _mm_shuffle_epi8(table.into(), indexes.into()) }.into()
     }
 
     #[inline(always)]

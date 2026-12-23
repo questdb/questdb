@@ -50,6 +50,7 @@ import io.questdb.griffin.PriorityMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.BufferOwner;
 import io.questdb.griffin.batch.ColumnView;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.batch.TableScan;
@@ -242,7 +243,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     private final ObjList<MemoryCARWImpl> pinnedAuxBuffers = new ObjList<>();
     private final ObjList<MemoryCARWImpl> pinnedDataBuffers = new ObjList<>();
     private final IntList batchGather = new IntList();
-    private final ObjList<QuietCloseable> batchPins = new ObjList<>();
+    private final ObjList<BufferOwner> batchPins = new ObjList<>();
     private final IntList batchStaged = new IntList();
     private final ObjList<RowGroupBuffers> pinnedDecodeBuffers = new ObjList<>();
     private RecordMetadata baseMetadata;
@@ -322,7 +323,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
                 }
             }
             for (int i = batchPins.size() - 1; i >= firstPin; i--) {
-                Misc.freeBestEffort(failure, batchPins.getQuick(i));
+                batchPins.getQuick(i).unpin(failure);
                 batchPins.remove(i);
             }
             throw failure;
@@ -381,8 +382,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     }
 
     public void releaseBatchFrames() {
-        Throwable failure = Misc.freeObjListBestEffort(null, batchPins);
-        batchPins.clear();
+        Throwable failure = releaseBatchPins();
         try {
             releasePinnedBuffers();
         } catch (Throwable th) {
@@ -399,11 +399,11 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
         }
         if (!absent && !(batchFrames != null && baseColumnMap.getQuick(i) >= 0 && column.isNativePage())) {
             batchPins.checkCapacity(batchPins.size() + 1);
-            final QuietCloseable pin = column.retainData();
-            if (pin == null) {
+            final BufferOwner pinned = column.tryPinData();
+            if (pinned == null) {
                 return false;
             }
-            batchPins.add(pin);
+            batchPins.add(pinned);
         }
         final long rowLo = (long) stagedRows.position() + column.getIdentityStart();
         data.add(absent ? count : 0);
@@ -511,8 +511,7 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
     @Override
     public void clear() {
         final ObjList<Function> initializedFunctions = functions;
-        Throwable failure = Misc.freeObjListBestEffort(null, batchPins);
-        batchPins.clear();
+        Throwable failure = releaseBatchPins();
         batch = null;
         failure = Misc.freeBestEffort(failure, stagedRows);
         stagedRows = null;
@@ -1004,6 +1003,15 @@ public class HybridColumnMaterializer implements Mutable, QuietCloseable {
             pinnedDecodeBuffers.add(decodeBuffers);
             decodeBuffers = null;
         }
+    }
+
+    private @Nullable Throwable releaseBatchPins() {
+        Throwable failure = null;
+        for (int i = 0, n = batchPins.size(); i < n; i++) {
+            failure = batchPins.getQuick(i).unpin(failure);
+        }
+        batchPins.clear();
+        return failure;
     }
 
     // Frees the native memory of a decoded row group that the writer no longer reads, and pools the

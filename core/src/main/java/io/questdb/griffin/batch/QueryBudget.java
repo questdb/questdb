@@ -302,8 +302,9 @@ public final class QueryBudget {
     public boolean finishKeyCacheGrowth(Handle cache, long granted, boolean isCommitted) {
         synchronized (lock) {
             assert cache.kind == Kind.KEY_CACHE && cache.budget == this;
-            assert pendingKeyCacheGrowth >= granted;
-            pendingKeyCacheGrowth -= granted;
+            assert cache.pendingBytes >= granted && pendingKeyCacheGrowth >= cache.pendingBytes;
+            pendingKeyCacheGrowth -= cache.pendingBytes;
+            cache.pendingBytes = 0;
             if (isCommitted) {
                 cache.bytes += granted;
                 keyCacheGrowth += granted;
@@ -368,6 +369,8 @@ public final class QueryBudget {
             assert cache.bytes >= grown && keyCacheGrowth >= grown;
             cache.bytes -= grown;
             keyCacheGrowth -= grown;
+            pendingKeyCacheGrowth -= cache.unallocatedBytes;
+            cache.unallocatedBytes = 0;
         }
     }
 
@@ -446,6 +449,19 @@ public final class QueryBudget {
     }
 
     /**
+     * Keeps {@code bytes} reserved for {@code cache}, in place of what it kept before: what its maps may still allocate
+     * within the growth it committed, as their key memory grows only when the keys arrive. Until then no other optional
+     * consumer takes that memory, so the maps never have to take it from the hard tier.
+     */
+    public void reserveKeyMemory(Handle cache, long bytes) {
+        synchronized (lock) {
+            assert cache.kind == Kind.KEY_CACHE && cache.budget == this && bytes >= 0;
+            pendingKeyCacheGrowth += bytes - cache.unallocatedBytes;
+            cache.unallocatedBytes = bytes;
+        }
+    }
+
+    /**
      * Resets the budget when its {@link MemoryTracker} returns to its pool, failing under {@code -ea} if any
      * consumer or waiter was leaked.
      */
@@ -459,6 +475,8 @@ public final class QueryBudget {
                 final Handle handle = handles.getQuick(i);
                 handle.budget = null;
                 handle.bytes = 0;
+                handle.pendingBytes = 0;
+                handle.unallocatedBytes = 0;
             }
             handles.clear();
             batchWriterCount = 0;
@@ -512,9 +530,11 @@ public final class QueryBudget {
     /**
      * Computes how many optional growth bytes (between {@code least} and {@code wanted}) {@code cache} may allocate
      * out of soft free memory while preserving fair room for other growing caches up to their even share of half the
-     * limit. Does not charge {@code keyCacheGrowth} until the caller commits via {@link #recordKeyCacheGrowth}.
+     * limit. {@code peak} is what the growth allocates before it frees what it replaces: soft free memory must hold it,
+     * and it stays reserved until {@link #finishKeyCacheGrowth}, so a growth under way never takes the memory kept for
+     * the hard tier. Charges {@code keyCacheGrowth} only once the caller commits.
      */
-    public long tryGrowKeyCache(Handle cache, long held, long wanted, long least) {
+    public long tryGrowKeyCache(Handle cache, long held, long wanted, long least, long peak) {
         synchronized (lock) {
             assert cache.kind == Kind.KEY_CACHE && cache.budget == this;
             if (!cache.hasAskedToGrow) {
@@ -528,15 +548,20 @@ public final class QueryBudget {
             if (limit == 0) {
                 return 0;
             }
-            final long evenShare = limit / 2 / keyCacheCount;
             final long free = softFreeBytes(limit);
+            if (free < peak) {
+                return 0;
+            }
+            final long evenShare = limit / 2 / keyCacheCount;
             final long othersHeld = (keyCacheGrowerCount - 1L) * keyCacheByteLimit + keyCacheGrowth - cache.bytes;
             final long reserved = Math.max(0, (keyCacheGrowerCount - 1L) * evenShare - othersHeld);
             final long granted = Math.min(wanted, Math.max(Math.min(evenShare - held, free), free - reserved));
             if (granted < least) {
                 return 0;
             }
-            pendingKeyCacheGrowth += granted;
+            assert cache.pendingBytes == 0;
+            cache.pendingBytes = Math.max(granted, peak);
+            pendingKeyCacheGrowth += cache.pendingBytes;
             return granted;
         }
     }
@@ -576,6 +601,8 @@ public final class QueryBudget {
                         keyCacheGrowth -= handle.bytes;
                         shouldWake = hasWaiters();
                     }
+                    pendingKeyCacheGrowth -= handle.unallocatedBytes;
+                    handle.unallocatedBytes = 0;
                     if (handle.hasAskedToGrow) {
                         keyCacheGrowerCount--;
                     }
@@ -585,6 +612,7 @@ public final class QueryBudget {
                 case SPARE -> {
                 }
             }
+            assert handle.pendingBytes == 0;
             handle.budget = null;
             handle.bytes = 0;
             return shouldWake;
@@ -830,6 +858,10 @@ public final class QueryBudget {
         private volatile long bytes;
         private boolean hasAskedToGrow;
         private boolean isWriting;
+        // what a growth under way keeps reserved, see tryGrowKeyCache()
+        private long pendingBytes;
+        // what the maps of a key cache may still allocate within its growth, see reserveKeyMemory()
+        private long unallocatedBytes;
         private int writers;
 
         public Handle(Kind kind) {

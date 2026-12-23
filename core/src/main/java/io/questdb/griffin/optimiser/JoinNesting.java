@@ -26,15 +26,12 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.ColumnExpression;
-import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
-import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.PlanVisitor;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
@@ -63,29 +60,7 @@ final class JoinNesting implements OptimiserPass {
         }
         return TreeWalk.CONTINUE;
     };
-    private int maxReadPosition;
-    private int minReadPosition;
-    private JoinPlan readJoin;
-    private int readStepPosition;
-    private final ExpressionVisitor expressionReads = expression -> {
-        if (expression instanceof ColumnExpression column) {
-            readColumn(column.getColumnId());
-        }
-        return TreeWalk.CONTINUE;
-    };
-    private final PlanExpressionVisitor stepReads = new PlanExpressionVisitor() {
-        @Override
-        public int visitColumnId(int columnId, int position) {
-            readColumn(columnId);
-            return columnId;
-        }
-
-        @Override
-        public BoundExpression visitExpression(BoundExpression expression) {
-            expression.walk(expressionReads);
-            return expression;
-        }
-    };
+    private final JoinStepReads stepReads = new JoinStepReads();
     private final PlanRewriter runs = this::nestRuns;
 
     JoinNesting(OptimiserContext context, ObjectPool<JoinPlan> joins, ObjectPool<JoinInput> joinInputs, ObjectPool<FilterPlan> filters) {
@@ -146,7 +121,6 @@ final class JoinNesting implements OptimiserPass {
 
     @Override
     public void clear() {
-        readJoin = null;
         sourceReadTargets.clear();
     }
 
@@ -179,14 +153,14 @@ final class JoinNesting implements OptimiserPass {
                 if (!isRunStep(ordered.getQuick(start))) {
                     continue;
                 }
-                readStep(join, start);
-                if (maxReadPosition >= 0) {
+                stepReads.of(join, start);
+                if (stepReads.getMaxPosition() >= 0) {
                     continue;
                 }
                 int end = start;
                 while (end + 1 < ordered.size() && isRunStep(ordered.getQuick(end + 1))) {
-                    readStep(join, end + 1);
-                    if (minReadPosition < start || maxReadPosition < start) {
+                    stepReads.of(join, end + 1);
+                    if (stepReads.getMinPosition() < start || stepReads.getMaxPosition() < start) {
                         break;
                     }
                     end++;
@@ -199,29 +173,5 @@ final class JoinNesting implements OptimiserPass {
             sourceReadTargets.clear();
         }
         return join;
-    }
-
-    private void readColumn(int columnId) {
-        final int source = LogicalPlans.findJoinColumnSource(readJoin, columnId);
-        if (source >= 0) {
-            final int position = readJoin.getOrderedInputs().indexOf(readJoin.getInputs().getQuick(source));
-            if (position < readStepPosition) {
-                minReadPosition = Math.min(minReadPosition, position);
-                maxReadPosition = Math.max(maxReadPosition, position);
-            }
-        }
-    }
-
-    /**
-     * Collects the lowest and the highest ordered position of the inputs before the step at {@code position} that the
-     * step reads, -1 for the highest when it reads none.
-     */
-    private void readStep(JoinPlan join, int position) {
-        readJoin = join;
-        readStepPosition = position;
-        minReadPosition = Integer.MAX_VALUE;
-        maxReadPosition = -1;
-        join.getOrderedInputs().getQuick(position).visitReads(stepReads);
-        readJoin = null;
     }
 }

@@ -108,7 +108,9 @@ public class NativeProjectionTest extends AbstractCairoTest {
     public void testBindVariables() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
-            final String sql = "SELECT l + $1 a, d * $2 b, substring(v, $3, 2) c, coalesce(v, $4) e, $5::VARCHAR f FROM t";
+            // the last four hold one value for every row, which the batches of an execution share
+            final String sql = "SELECT l + $1 a, d * $2 b, substring(v, $3, 2) c, coalesce(v, $4) e, l % $1 g, i / $3 h, "
+                    + "$5::VARCHAR f, $1 * 2 j, $2 + 1.5 k, from_base64('AQAB') m FROM t";
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             bind(5, 0.5, 1, "x", "text");
             try (RecordCursorFactory factory = select(sql)) {

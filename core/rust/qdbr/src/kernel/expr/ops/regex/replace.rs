@@ -539,8 +539,8 @@ impl<E> Replace<E> {
                 return Err(RowError::new(ErrorKind::ReplaceLength, args).into());
             }
             if let Some(error) = &template.error {
-                let args = [self.position, error.as_ptr() as i64, error.len() as i64];
-                return Err(RowError::new(ErrorKind::ReplaceFailed, args).into());
+                let failed = RowError::new(ErrorKind::ReplaceFailed, [self.position]);
+                return Err(failed.with_data(error.as_flattened()).into());
             }
             let (start, end) = matches.whole();
             is_last = matches.is_last(end, text.len());

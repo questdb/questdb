@@ -36,6 +36,7 @@ use super::{
 };
 use crate::kernel::hash::{WORD_M0, WORD_M1, WORD_M2, WORD_M3, WORD_S0, WORD_S1};
 use std::arch::x86_64::*;
+use std::simd::u8x16;
 
 #[derive(Clone, Copy)]
 pub struct Avx2(());
@@ -133,6 +134,12 @@ impl Simd for Avx2 {
             _mm256_movemask_ps(_mm256_castsi256_ps(equal))
         };
         (hits | 1 << 8).trailing_zeros() as usize
+    }
+
+    #[inline(always)]
+    fn shuffle(self, table: u8x16, indexes: u8x16) -> u8x16 {
+        // SAFETY: register-only arithmetic.
+        unsafe { _mm_shuffle_epi8(table.into(), indexes.into()) }.into()
     }
 
     #[inline(always)]

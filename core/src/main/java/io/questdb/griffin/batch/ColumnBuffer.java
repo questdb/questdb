@@ -45,12 +45,12 @@ import io.questdb.griffin.engine.join.JsonUnnestSource;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
-import io.questdb.std.IntObjHashMap;
 import io.questdb.std.Interval;
 import io.questdb.std.Long256;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.NumericException;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
@@ -78,10 +78,12 @@ public final class ColumnBuffer implements QuietCloseable {
     private final int type;
     // the bytes of a value in data
     private final int valueSize;
-    private IntObjHashMap<RuntimeException> errors;
+    private @Nullable CellErrors errors;
     // the dictionary of the keys an owned copy holds while they all come from it, which keptSymbolsPin retains
     private @Nullable SymbolTable keptSymbols;
     private @Nullable QuietCloseable keptSymbolsPin;
+    // the NULL of the type, once a row takes it: a decimal type and an array type of many dimensions create one per call
+    private @Nullable Function nullValue;
     private MemoryTracker memoryTracker;
     private CastStrToSymbolFunctionFactory.Func ownedSymbols;
     private BatchCopier recordCopier;
@@ -261,12 +263,18 @@ public final class ColumnBuffer implements QuietCloseable {
             appendColumn(source, lo, hi, ownSymbols);
             return;
         }
-        for (int i = lo; i < hi; i++, row++) {
-            final RuntimeException error = source.rowError(i);
-            if (error != null) {
-                appendError(row, error);
-            } else {
-                appendColumn(source, i, i + 1, ownSymbols);
+        for (int i = lo; i < hi; i++) {
+            final int from = i;
+            long error = 0;
+            while (i < hi && (error = source.errorAddress(i)) == 0) {
+                i++;
+            }
+            if (i > from) {
+                appendColumn(source, from, i, ownSymbols);
+            }
+            if (error != 0) {
+                getErrors().copy(row + i - lo, error);
+                appendNull();
             }
         }
     }
@@ -441,26 +449,40 @@ public final class ColumnBuffer implements QuietCloseable {
      * Appends row {@code row} as the error of its cell, which a reader of the cell raises.
      */
     void appendError(int row, RuntimeException error) {
-        if (errors == null) {
-            errors = new IntObjHashMap<>();
-        }
-        errors.put(row, error);
-        append(Constants.getNullConstant(type), null);
+        getErrors().add(row, error);
+        appendNull();
+    }
+
+    /**
+     * Appends row {@code row}, whose value cannot be computed because of {@code message}, at {@code position}, as the
+     * error of its cell. An operator that finds such rows itself needs no exception of each.
+     */
+    void appendFailedValue(int row, int position, CharSequence message) {
+        getErrors().add(row, position, message);
+        appendNull();
+    }
+
+    /**
+     * Appends row {@code row} as a cell whose computation failed other than with an error of its value, see
+     * {@link CellErrors#addServerFailure}.
+     */
+    void appendServerFailure(int row) {
+        getErrors().addServerFailure(row);
+        appendNull();
     }
 
     /**
      * Whether {@code failure} is an error of the value whose evaluation it interrupted, as legacy raises it where a
-     * consumer reads the value: it is then the error of a cell. The cell keeps the instance, so only the types that each failure builds anew are errors
-     * of a value: a function's {@link CairoException} or {@link ImplicitCastException}, and the oversized value of a
-     * JSON UNNEST. The subclasses of {@link CairoException} report the query's environment, a busy pool or a structure's
-     * limit, and some, such as {@code EntryLockedException} and {@code LimitOverflowException}, are flyweights that the
-     * next failure on their fiber rewrites. A failed wait ({@link CairoException#isWaitFailure()}), such as for the WAL
-     * of a suspended table, is not the value's either.
+     * consumer reads the value: it is then the error of a cell. These are a function's {@link CairoException} or
+     * {@link ImplicitCastException}, the {@link NumericException} of a decimal, and the oversized value of a JSON UNNEST.
+     * The subclasses of {@link CairoException} report the query's environment, a busy pool or a structure's limit. A
+     * failed wait ({@link CairoException#isWaitFailure()}), such as for the WAL of a suspended table, is not the value's
+     * either.
      */
     static boolean isValueError(RuntimeException failure) {
         final Class<?> type = failure.getClass();
         return type == CairoException.class && !((CairoException) failure).isWaitFailure() || type == ImplicitCastException.class
-                || type == JsonUnnestSource.ValueTooLargeException.class;
+                || type == JsonUnnestSource.ValueTooLargeException.class || type == NumericException.class;
     }
 
     /**
@@ -489,6 +511,13 @@ public final class ColumnBuffer implements QuietCloseable {
         }
     }
 
+    void appendNull() {
+        if (nullValue == null) {
+            nullValue = Constants.getNullConstant(type);
+        }
+        append(nullValue, null);
+    }
+
     void appendStr(@Nullable CharSequence value) {
         StringTypeDriver.appendValue(aux, data, value);
     }
@@ -515,7 +544,9 @@ public final class ColumnBuffer implements QuietCloseable {
     public void clear() {
         ownedSymbols = Misc.free(ownedSymbols);
         releaseKeptSymbols();
-        errors = null;
+        if (errors != null) {
+            errors.clear(0);
+        }
         data.jumpTo(0);
         if (recordFields != null) {
             recordCopier.clear(recordFields);
@@ -534,10 +565,7 @@ public final class ColumnBuffer implements QuietCloseable {
         releaseKeptSymbols();
         recordFields = Misc.free(recordFields);
         recordCopier = null;
-        if (errors != null) {
-            errors.clear();
-            errors = null;
-        }
+        Misc.free(errors);
         Misc.free(data);
         Misc.free(aux);
     }
@@ -579,6 +607,9 @@ public final class ColumnBuffer implements QuietCloseable {
     public void setMemoryTracker(@Nullable MemoryTracker tracker) {
         assert data.getAppendOffset() == 0 && (aux == null || aux.getAppendOffset() == 0);
         memoryTracker = tracker;
+        if (errors != null) {
+            errors.setMemoryTracker(tracker);
+        }
         data.setMemoryTracker(tracker);
         if (aux != null) {
             aux.setMemoryTracker(tracker);
@@ -621,6 +652,9 @@ public final class ColumnBuffer implements QuietCloseable {
     }
 
     void truncate(int rows) {
+        if (errors != null) {
+            errors.clear(rows);
+        }
         if (aux != null) {
             final ColumnTypeDriver driver = tag == ColumnType.ARRAY_STRING ? StringTypeDriver.INSTANCE : ColumnType.getDriver(type);
             data.jumpTo(rows == 0 ? 0 : driver.getDataVectorSizeAt(aux.getPageAddress(0), rows - 1));
@@ -683,5 +717,12 @@ public final class ColumnBuffer implements QuietCloseable {
             }
             return Math.min(newSize, Math.max(MIN_GROWN_SIZE, requiredSize + (requiredSize >> GROWTH_SHIFT)));
         }
+    }
+
+    private CellErrors getErrors() {
+        if (errors == null) {
+            errors = new CellErrors(memoryTracker);
+        }
+        return errors;
     }
 }

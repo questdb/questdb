@@ -43,6 +43,7 @@ public final class JoinPlan extends LogicalPlan {
     // the join crosses a source with the domain of the outer values a correlated filter of the source reads
     private boolean isDomainCrossed;
     private boolean isLeadingCrossJoinFixed;
+    private boolean isOrderHinted;
     // how many of the first occurrences inputOccurrenceAt() has seen to read a plan, which addresses them directly
     private int planOccurrenceCount;
 
@@ -96,6 +97,7 @@ public final class JoinPlan extends LogicalPlan {
         hasExplicitTimestamp = false;
         isDomainCrossed = false;
         isLeadingCrossJoinFixed = false;
+        isOrderHinted = false;
         planOccurrenceCount = 0;
     }
 
@@ -184,6 +186,30 @@ public final class JoinPlan extends LogicalPlan {
     }
 
     /**
+     * True when the join follows a join_order hint, see {@link JoinGraph#getOrderHint}. The optimiser then also joins its
+     * SEMI and ANTI steps right after the inputs they read, or into the only input they read, unless a filtered input
+     * comes before.
+     */
+    public boolean isOrderHinted() {
+        return isOrderHinted;
+    }
+
+    /**
+     * Moves the step at {@code orderedIndex}, a SEMI or ANTI step, to the end of {@code target}, a join of the only
+     * input whose columns the step reads.
+     */
+    public void moveStep(int orderedIndex, JoinPlan target) {
+        checkRewritable("JoinPlan.moveStep");
+        assert filterConjuncts.size() == 0 : "step moved before filter pushdown";
+        final JoinInput step = orderedInputs.getQuick(orderedIndex);
+        orderedInputs.remove(orderedIndex);
+        inputs.remove(inputs.indexOf(step));
+        planOccurrenceCount = 0;
+        target.addInput(step);
+        target.addMissingInputColumns();
+    }
+
+    /**
      * Replaces the steps from {@code start} to {@code end} of the execution order, {@code end} after {@code start},
      * with {@code step}, which takes occurrence {@code occurrence} among the inputs this join keeps. {@code nested}
      * holds the inputs of those steps in occurrence order and takes over the filter conjuncts their ON clauses state.
@@ -245,6 +271,10 @@ public final class JoinPlan extends LogicalPlan {
         this.isLeadingCrossJoinFixed = isLeadingCrossJoinFixed;
     }
 
+    public void setOrderHinted(boolean isOrderHinted) {
+        this.isOrderHinted = isOrderHinted;
+    }
+
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
@@ -260,6 +290,7 @@ public final class JoinPlan extends LogicalPlan {
         visitor.fact("hasExplicitTimestamp", hasExplicitTimestamp);
         visitor.fact("isDomainCrossed", isDomainCrossed);
         visitor.fact("isLeadingCrossJoinFixed", isLeadingCrossJoinFixed);
+        visitor.fact("isOrderHinted", isOrderHinted);
     }
 
     /**

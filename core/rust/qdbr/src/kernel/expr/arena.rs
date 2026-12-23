@@ -47,6 +47,7 @@
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
+use crate::kernel::expr::view::copy_bytes;
 use std::slice;
 
 /// The size of the first chunk.
@@ -177,8 +178,9 @@ impl Arena {
     }
 
     /// Stores a copy of `value` at a multiple of `align`.
+    #[inline]
     pub fn store(&mut self, value: &[u8], align: usize) -> KernelResult<&[u8]> {
-        self.reserve(value.len(), align)?.copy_from_slice(value);
+        copy_bytes(value, self.reserve(value.len(), align)?);
         self.commit(value.len())
     }
 

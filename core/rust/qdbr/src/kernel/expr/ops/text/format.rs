@@ -25,6 +25,10 @@
 //! Numbers as text, as `Numbers.append` prints them. Every number is ASCII
 //! and fits a buffer on the stack, whose size is the room its text takes at
 //! most.
+//!
+//! Integers and addresses take shape in registers, 16 characters in a `u128`.
+//! The digits of a DOUBLE go through a buffer instead, which takes less time than
+//! to shift all of them by the place of their point.
 
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::ops::digits::{shortest, Decimal, Float};
@@ -36,6 +40,9 @@ pub const NUMBER_ROOM: usize = 32;
 /// The text of a LONG, a FLOAT or a DOUBLE: up to 20 characters for an
 /// integer, 24 for a DOUBLE.
 pub type Number = Ascii<NUMBER_ROOM>;
+
+/// The text of an integer: up to 20 characters.
+pub type Integer = Ascii<24>;
 
 /// A reader of the texts of an operand, which computes a text from a row in a
 /// loop of its own for each type.
@@ -50,44 +57,65 @@ pub trait ReadTexts {
 /// The most digits of a `u64`.
 const MAX_DIGITS: usize = 20;
 
+/// Where the digits of a number end in their buffer, which has room for three
+/// times eight.
+const END: usize = 24;
+
 /// The room for the digits of a number, those skipped before a copy, and those
 /// a copy takes.
-const PADDED: usize = 48;
+const PADDED: usize = 56;
 
-/// The two digits of each number below 100.
-const PAIRS: [[u8; 2]; 100] = {
-    let mut out = [[0; 2]; 100];
-    let mut at = 0;
-    while at < 100 {
-        out[at] = [b'0' + (at / 10) as u8, b'0' + (at % 10) as u8];
-        at += 1;
-    }
-    out
-};
+const EIGHT: u64 = 100_000_000;
+
+/// The eight digits of `value`, which is less than 10^8, a byte each, the first
+/// in the lowest: halves of four digits, then pairs, then digits, each in bits
+/// of its own.
+#[inline(always)]
+fn eight_digits(value: u64) -> u64 {
+    let halves = (value / 10_000) | ((value % 10_000) << 32);
+    // the products are the quotients by 100 and by 10 of all such values
+    let hundreds = (halves * 10_486) >> 20 & 0x0000_007F_0000_007F;
+    let pairs = hundreds | (halves - hundreds * 100) << 16;
+    let tens = (pairs * 103) >> 10 & 0x000F_000F_000F_000F;
+    tens | (pairs - tens * 10) << 8
+}
+
+const ZEROS: u64 = u64::from_le_bytes([b'0'; 8]);
+
+/// The digits of `value`, which is less than 10^8, as text, the first in the
+/// lowest byte and 0 past the last, and their number.
+#[inline(always)]
+pub fn short_digits(value: u64) -> (u64, usize) {
+    let digits = eight_digits(value);
+    // zero has a digit too
+    let zeros = (digits | 1 << 56).trailing_zeros() / 8;
+    ((digits | ZEROS) >> (8 * zeros), 8 - zeros as usize)
+}
 
 /// The digits of `value` at the end of a buffer, and where they start.
 #[inline(always)]
-pub fn digits_of(value: u64) -> ([u8; MAX_DIGITS], usize) {
+pub fn digits_of(value: u64) -> ([u8; END], usize) {
     padded_digits_of(value)
 }
 
 /// [`digits_of`] with zeros behind the digits.
 #[inline(always)]
-fn padded_digits_of<const N: usize>(mut value: u64) -> ([u8; N], usize) {
+fn padded_digits_of<const N: usize>(value: u64) -> ([u8; N], usize) {
     let mut out = [b'0'; N];
-    let mut at = MAX_DIGITS;
-    while value >= 100 {
-        at = at.saturating_sub(2);
-        if let Some(pair) = out[at..].first_chunk_mut::<2>() {
-            *pair = PAIRS[(value % 100) as usize];
+    let (mut rest, mut at) = (value, END);
+    loop {
+        at -= 8;
+        let digits = eight_digits(rest % EIGHT);
+        if let Some(to) = out[at..].first_chunk_mut() {
+            *to = (digits | ZEROS).to_le_bytes();
         }
-        value /= 100;
+        rest /= EIGHT;
+        if rest == 0 || at == 0 {
+            // zero has a digit too
+            let zeros = (digits | 1 << 56).trailing_zeros() / 8;
+            return (out, at + zeros as usize);
+        }
     }
-    at = at.saturating_sub(2);
-    if let Some(pair) = out[at..].first_chunk_mut::<2>() {
-        *pair = PAIRS[value as usize % 100];
-    }
-    (out, at + (value < 10) as usize)
 }
 
 /// Copies [`MAX_DIGITS`] characters from `from` to `to`, as many as a number has
@@ -101,14 +129,47 @@ fn copy_digits(from: &[u8], to: &mut [u8]) {
 
 /// `Numbers.append` of an integer other than NULL.
 #[inline(always)]
-pub fn integer(value: i64) -> Number {
-    let (digits, from) = padded_digits_of::<PADDED>(value.unsigned_abs());
-    let mut out = Number::EMPTY;
-    let at = (value < 0) as usize;
-    out.bytes[0] = b'-';
-    copy_digits(&digits[from..], &mut out.bytes[at..]);
-    out.len = at + MAX_DIGITS - from;
+pub fn integer(value: i64) -> Integer {
+    let magnitude = value.unsigned_abs();
+    // the sign and the digits before the last eight, or all of them
+    let (first, last) = if magnitude < EIGHT {
+        (magnitude, None)
+    } else {
+        (magnitude / EIGHT, Some(magnitude % EIGHT))
+    };
+    let (text, len) = if first < EIGHT {
+        let (digits, count) = short_digits(first);
+        signed(digits as u128, count, value < 0)
+    } else {
+        let (start, count) = short_digits(first / EIGHT);
+        let rest = eight_digits(first % EIGHT) | ZEROS;
+        // of at most twelve digits, no more than four are in the start
+        let digits = start as u128 | (rest as u128) << (8 * count);
+        signed(digits, count + 8, value < 0)
+    };
+    let mut out = Integer::EMPTY;
+    let (low, high) = out.bytes.split_at_mut(16);
+    let Some(last) = last else {
+        low.copy_from_slice(&text.to_le_bytes());
+        out.len = len;
+        return out;
+    };
+    let last = eight_digits(last) | ZEROS;
+    low.copy_from_slice(&(text | (last as u128) << (8 * len)).to_le_bytes());
+    high.copy_from_slice(&last.unbounded_shr(8 * (16 - len) as u32).to_le_bytes());
+    out.len = len + 8;
     out
+}
+
+/// A text of `len` characters, less than 16, after a `-` when the number
+/// `is_negative`, and its length.
+#[inline(always)]
+pub fn signed(text: u128, len: usize, is_negative: bool) -> (u128, usize) {
+    if is_negative {
+        (text << 8 | b'-' as u128, len + 1)
+    } else {
+        (text, len)
+    }
 }
 
 /// `Numbers.append` of a DOUBLE, and of a FLOAT, which prints as
@@ -133,7 +194,7 @@ pub fn float<F: Float>(value: F, is_negative: bool) -> Number {
     }
     let Decimal { digits, exponent } = shortest(value);
     let (text, from) = padded_digits_of::<PADDED>(digits);
-    let (digits, count) = (&text[from..], MAX_DIGITS - from);
+    let (digits, count) = (&text[from..], END - from);
     // the digits before the point, or minus the zeros after it
     let point = count as i32 + exponent;
     // the rest of the buffer holds zeros
@@ -174,7 +235,7 @@ pub fn float<F: Float>(value: F, is_negative: bool) -> Number {
             for (to, &digit) in to[at..].iter_mut().zip(&text[from..]) {
                 *to = digit;
             }
-            at + MAX_DIGITS - from
+            at + END - from
         }
     };
     out.len = at + len;
@@ -184,28 +245,38 @@ pub fn float<F: Float>(value: F, is_negative: bool) -> Number {
 /// `Numbers.intToIPv4Sink`.
 #[inline(always)]
 pub fn ipv4(address: u32) -> Ascii<16> {
-    let mut out = Ascii::EMPTY;
-    let mut at = 0;
-    for (index, octet) in address.to_be_bytes().into_iter().enumerate() {
-        if index > 0 {
-            out.bytes[at] = b'.';
-            at += 1;
+    /// The text of each number of an address, and the point after it.
+    static NUMBERS: [u32; 256] = {
+        let mut out = [0; 256];
+        let mut value = 0;
+        while value < 256 {
+            let (mut text, mut rest) = (b'.' as u32, value as u32);
+            loop {
+                text = text << 8 | (b'0' as u32 + rest % 10);
+                rest /= 10;
+                if rest == 0 {
+                    break;
+                }
+            }
+            out[value] = text;
+            value += 1;
         }
-        let (digits, from) = digits_of(octet as u64);
-        for (to, &digit) in out.bytes[at..].iter_mut().zip(&digits[from..]) {
-            *to = digit;
-        }
-        at += digits.len() - from;
+        out
+    };
+    let (mut text, mut len) = (0, 0);
+    for number in address.to_be_bytes() {
+        let part = NUMBERS[number as usize];
+        text |= (part as u128) << (8 * len);
+        len += 4 - part.leading_zeros() as usize / 8;
     }
-    out.len = at;
-    out
+    Ascii { bytes: text.to_le_bytes(), len: len - 1 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn text(number: Number) -> String {
+    fn text<const N: usize>(number: Ascii<N>) -> String {
         String::from_utf8(number.as_bytes().to_vec()).unwrap()
     }
 
@@ -217,8 +288,33 @@ mod tests {
             power *= 10;
             values.extend([power - 1, power, power + 1, 1 - power, -power]);
         }
+        let mut seed = 42u64;
+        for shift in (0..64).cycle().take(10_000) {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            values.push(seed as i64 >> shift);
+        }
         for value in values {
             assert_eq!(text(integer(value)), value.to_string());
+        }
+    }
+
+    #[test]
+    fn digits_end_their_buffer() {
+        for value in [
+            0,
+            9,
+            10,
+            99_999_999,
+            100_000_000,
+            10u64.pow(16) - 1,
+            10u64.pow(16),
+            u64::MAX,
+        ] {
+            let (digits, from) = digits_of(value);
+            assert_eq!(digits[from..], *value.to_string().as_bytes());
+            assert!(digits[..from].iter().all(|&digit| digit == b'0'), "{value}");
         }
     }
 
@@ -226,7 +322,10 @@ mod tests {
     fn addresses_print_their_octets() {
         for (octets, expected) in [
             ([0, 0, 0, 0], "0.0.0.0"),
+            ([0, 0, 0, 1], "0.0.0.1"),
             ([1, 20, 100, 9], "1.20.100.9"),
+            ([10, 99, 100, 255], "10.99.100.255"),
+            ([200, 200, 0, 9], "200.200.0.9"),
             ([255, 255, 255, 255], "255.255.255.255"),
         ] {
             assert_eq!(

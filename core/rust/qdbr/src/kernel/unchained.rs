@@ -1015,7 +1015,7 @@ macro_rules! with_word_width {
 // The submodules use the macros above, so they come after them.
 mod dense;
 #[cfg(feature = "jni-exports")]
-mod jni;
+mod ffi;
 mod rows;
 mod summary;
 #[cfg(test)]

@@ -145,7 +145,7 @@ fn dim_length(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
         is_shared(args)?,
         out,
         #[inline(always)]
-        |row| {
+        |row, _| {
             let dim = dims.at(row);
             if dim == nulls::INT {
                 return Ok(nulls::INT);
@@ -250,7 +250,7 @@ fn position(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
         is_shared(args)?,
         out,
         #[inline(always)]
-        |row| {
+        |row, _| {
             let Some(array) = arrays.at(row)? else {
                 return Ok(nulls::INT);
             };
@@ -319,7 +319,7 @@ fn insertion_point(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<(
         is_shared(args)?,
         out,
         #[inline(always)]
-        |row| {
+        |row, _| {
             let Some(array) = arrays.at(row)? else {
                 return Ok(nulls::INT);
             };

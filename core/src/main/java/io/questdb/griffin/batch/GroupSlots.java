@@ -30,7 +30,6 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.map.OrderedMap;
 import io.questdb.cairo.map.Unordered4Map;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Hash;
 import io.questdb.std.MemoryTag;
@@ -39,6 +38,8 @@ import io.questdb.std.Numbers;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.Arrays;
 
 /**
  * Stable slots for an ordered partitioned aggregate. Each value in the serial key directory contains its partition
@@ -64,10 +65,10 @@ final class GroupSlots implements QuietCloseable {
     private final long stride;
     private @Nullable DirectLongList cachedSlots;
     private int groupsBeforeCacheFills;
-    // For a small SUM(DOUBLE) the directory value holds the sum itself in place of a slot id.
-    private int sumColumn = -1;
-    // An insertion-ordered map emits each partition's local slots in increasing order.
+    // An insertion-ordered map emits each partition's local slots in increasing order, so the pages it has read are freed
+    // while it emits: the pages of each partition that are read and those that are freed
     private @Nullable long[] completedPages;
+    private boolean isPageReleased;
     private @Nullable long[] releasedPages;
     private @Nullable MemoryTracker tracker;
 
@@ -100,55 +101,9 @@ final class GroupSlots implements QuietCloseable {
             partition.close();
             counts[p] = 0;
         }
-        sumColumn = -1;
-        completedPages = null;
-        releasedPages = null;
+        isPageReleased = false;
         cachedSlots = null;
         tracker = null;
-    }
-
-    boolean hasLongKey() {
-        return directKeyType == ColumnType.LONG;
-    }
-
-    boolean holdsSums() {
-        return sumColumn >= 0;
-    }
-
-    void useSums(int column) {
-        assert hasLongKey() && stride == Long.BYTES;
-        sumColumn = column;
-    }
-
-    /**
-     * Update each value before the next lookup can move it. Keeping the usual insertion and resize order also
-     * preserves the order of the groups. The sums are those of the SumDouble kernel.
-     */
-    void addSums(BatchView input) {
-        final long keys = numericKeyAddress(input);
-        final long values = input.getColumn(sumColumn).contiguousAddress(3);
-        assert keys != 0 && values != 0;
-        for (int row = 0, n = input.getRowCount(); row < n; row++) {
-            final long key = Unsafe.getLong(keys + ((long) row << 3));
-            final double value = Unsafe.getDouble(values + ((long) row << 3));
-            final MapValue group = directory.keyOf(key).createValue();
-            if (group.isNew()) {
-                group.putDouble(0, Double.isNaN(value) ? Double.NaN : value);
-            } else if (!Double.isNaN(value)) {
-                group.putDouble(0, GroupByUtils.sumDouble(group.getDouble(0), value));
-            }
-        }
-    }
-
-    /**
-     * Turns the {@code count} sums of {@link #addSums} at {@code sums} into results, as the kernel finishes them: a NULL
-     * is the plain NaN, whatever NaN the sum is.
-     */
-    static void finishSums(long sums, int count) {
-        for (long at = sums, hi = sums + ((long) count << 3); at < hi; at += Double.BYTES) {
-            final double sum = Unsafe.getDouble(at);
-            Unsafe.putDouble(at, Double.isNaN(sum) ? Double.NaN : sum);
-        }
     }
 
     long addressOf(long slot) {
@@ -157,12 +112,15 @@ final class GroupSlots implements QuietCloseable {
     }
 
     void open(MemoryTracker tracker, DirectLongList outputStates) {
-        if (holdsSums()) {
-            return;
-        }
-        if (tracker != null && tracker.hasLimit() && directory.orderedDirectory() != null) {
-            completedPages = new long[pages.length];
-            releasedPages = new long[pages.length];
+        isPageReleased = tracker != null && tracker.hasLimit() && directory.orderedDirectory() != null;
+        if (isPageReleased) {
+            if (completedPages == null) {
+                completedPages = new long[pages.length];
+                releasedPages = new long[pages.length];
+            } else {
+                Arrays.fill(completedPages, 0);
+                Arrays.fill(releasedPages, 0);
+            }
         }
         if (hasNumericKey()) {
             // No output row is emitted while partitions consume input. emit() clears this scratch before reading its groups.
@@ -215,7 +173,7 @@ final class GroupSlots implements QuietCloseable {
     }
 
     boolean canReleaseOutputPages() {
-        return completedPages != null;
+        return isPageReleased;
     }
 
     boolean canProbeNumericKeys() {

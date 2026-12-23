@@ -35,22 +35,13 @@ import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
 
 public final class TableReaderSnapshot implements QuietCloseable {
-    private final TableReader anchor;
-    private final CairoEngine detachedFrom;
     private final IntList opened = new IntList();
-    private final TableReader reader;
+    private TableReader anchor;
+    private CairoEngine detachedFrom;
     private ObjList<PartitionGeometry> geometries;
     private ObjList<PrivateReader> privateReaders;
-    private int references = 1;
-
-    TableReaderSnapshot(TableReader anchor, @Nullable CairoEngine detachedFrom, TableReader reader, IntList columns) {
-        this.anchor = anchor;
-        this.detachedFrom = detachedFrom;
-        this.reader = reader;
-        opened.setAll(reader.getPartitionCount(), 0);
-        reader.setActiveColumns(columns);
-        reader.sharedPartitions = this;
-    }
+    private TableReader reader;
+    private int references;
 
     @Override
     public synchronized void close() {
@@ -63,6 +54,10 @@ public final class TableReaderSnapshot implements QuietCloseable {
                     minted.privateSnapshot = null;
                     failure = Misc.freeBestEffort(failure, minted);
                 }
+                privateReaders.clear();
+            }
+            if (geometries != null) {
+                geometries.clear();
             }
             reader.sharedPartitions = null;
             failure = Misc.freeBestEffort(failure, reader);
@@ -73,7 +68,11 @@ public final class TableReaderSnapshot implements QuietCloseable {
                     failure = Misc.foldCleanupFailure(failure, th);
                 }
             }
-            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, anchor));
+            failure = Misc.freeBestEffort(failure, anchor);
+            anchor = null;
+            detachedFrom = null;
+            reader = null;
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 
@@ -130,6 +129,8 @@ public final class TableReaderSnapshot implements QuietCloseable {
     synchronized PartitionGeometry geometry(int partition) {
         if (geometries == null) {
             geometries = new ObjList<>(reader.getPartitionCount());
+        }
+        if (geometries.size() == 0) {
             geometries.setPos(reader.getPartitionCount());
         }
         PartitionGeometry geometry = geometries.getQuick(partition);
@@ -170,6 +171,24 @@ public final class TableReaderSnapshot implements QuietCloseable {
             }
         }
         close();
+    }
+
+    /**
+     * Opens the snapshot over {@code reader} for its first holder: false while a holder of the execution that opened it
+     * before still reads that one.
+     */
+    synchronized boolean tryOpen(TableReader anchor, @Nullable CairoEngine detachedFrom, TableReader reader, IntList columns) {
+        if (references > 0) {
+            return false;
+        }
+        opened.setAll(reader.getPartitionCount(), 0);
+        reader.setActiveColumns(columns);
+        this.anchor = anchor;
+        this.detachedFrom = detachedFrom;
+        this.reader = reader;
+        reader.sharedPartitions = this;
+        references = 1;
+        return true;
     }
 
     static final class PrivateReader {

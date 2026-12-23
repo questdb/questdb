@@ -315,7 +315,13 @@ impl<E: SearchEncoding> Needle<E> {
         } else if room >= 8 {
             self.scan::<8>(text, from, last)
         } else {
-            (from..=last).find(|&at| self.is_at(text, at))
+            // a loop, as a closure of an iterator compiles for the least CPU
+            for at in from..=last {
+                if self.is_at(text, at) {
+                    return Some(at);
+                }
+            }
+            None
         }
     }
 
@@ -387,6 +393,7 @@ impl<E: SearchEncoding> Needle<E> {
 
     /// Whether the units of `text` hold the literal once `fold` has mapped
     /// each.
+    #[inline(always)]
     pub fn is_in_folded(&self, text: &[E::Unit], fold: impl Fn(E::Unit) -> E::Unit) -> bool {
         const WINDOW: usize = 512;
         const { assert!(WINDOW > 2 * SHORT) };

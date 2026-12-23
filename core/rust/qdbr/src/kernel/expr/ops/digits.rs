@@ -373,16 +373,18 @@ fn without_zeros(decimal: Decimal) -> Decimal {
 /// The value closest to `digits * 10^exponent`, or `None` where the digits lie
 /// too close to the middle of two values for 128 bits of the power to tell.
 /// `is_truncated`: more digits follow the last one, not all of them zero.
-#[inline]
+#[inline(always)]
 pub fn nearest<F: Float>(digits: u64, exponent: i32, is_truncated: bool) -> Option<F> {
     if digits == 0 {
         return Some(F::of_bits(0));
     }
     if !is_truncated
         && exponent.unsigned_abs() <= F::EXACT_POWER as u32
-        && digits < 2 << F::FRACTION_BITS
+        && digits < (2 << F::FRACTION_BITS).min(1 << 32)
     {
-        // Clinger: two values without an error, rounded once
+        // Clinger: two values without an error, rounded once. That holds for more
+        // digits of a DOUBLE, but numbers computed at random lie on both sides of
+        // 2^53, and a branch between them costs more than it saves
         return Some(F::exact(digits, exponent));
     }
     let value = eisel_lemire::<F>(digits, exponent)?;

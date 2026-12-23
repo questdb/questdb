@@ -37,8 +37,8 @@
 //! took in the pieces before. The first piece of a state is one row, and no piece
 //! has many times the rows of those before, whose rows may have been short ones.
 //! Pieces are ranges of rows in the order of the batch, and no row
-//! evaluates twice, so the random sequence, the host and the kernels that count
-//! their rows see what they see in one piece.
+//! evaluates twice, so the random sequence and the kernels that count their rows
+//! see what they see in one piece.
 
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
@@ -142,6 +142,13 @@ impl Pieces {
             }
         }
         Ok(pieces)
+    }
+
+    /// Forgets what the pieces of the last execution took.
+    pub fn renew(&mut self) {
+        self.most_rows = 0;
+        self.arena_bytes = 0;
+        self.kept = 0;
     }
 
     /// The most rows that evaluate at once within `share` bytes of scratch, or

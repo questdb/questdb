@@ -38,9 +38,9 @@
 
 use std::simd::cmp::{SimdOrd, SimdPartialOrd};
 use std::simd::num::{SimdInt, SimdUint};
-use std::simd::{Select, Simd};
+use std::simd::{Mask, Select};
 
-use crate::kernel::expr::ops::kernels::{splat, ALL_LANES, LANES, V};
+use crate::kernel::expr::ops::kernels::{gather, splat, ALL_LANES, LANES, V};
 use crate::kernel::expr::ops::time::calendar::{Lanes, Micros, Nanos};
 use crate::kernel::expr::ops::time::scalar::{
     day_of_week, days_before_month, days_in_month, is_leap_year, Date, Millis, Scale,
@@ -607,17 +607,18 @@ impl Steps {
         let bucket = (inside.simd_max(splat(self.base)) - splat(self.base)).cast::<u64>()
             >> splat(self.shift as u64);
         let bucket = bucket.simd_min(splat(self.first.len() as u64 - 1));
-        let first = Simd::gather_or_default(&self.first, bucket.cast::<usize>());
+        let all = Mask::splat(true);
+        let first = gather(&self.first, bucket.cast(), all);
         let is_before = inside.simd_lt(splat(self.base));
         let mut piece = is_before.select(splat(0), first.cast::<i64>());
         for _ in 0..self.probes {
             let next = piece + splat(1);
-            let start = Simd::gather_or(&self.starts, next.cast::<usize>(), splat(i64::MAX));
+            let start = gather(&self.starts, next.cast(), all);
             piece = (inside.simd_ge(start) & !is_before).select(next, piece);
         }
         let piece = piece.cast::<usize>();
-        let keep = Simd::gather_or_default(&self.keep, piece);
-        let add = Simd::gather_or_default(&self.add, piece);
+        let keep = gather(&self.keep, piece, all);
+        let add = gather(&self.add, piece, all);
         ((x & keep) + add, is_covered)
     }
 }

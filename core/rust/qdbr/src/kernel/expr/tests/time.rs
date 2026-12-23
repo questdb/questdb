@@ -1289,10 +1289,11 @@ fn a_reader_of_an_instant_gets_the_nanoseconds_of_a_text() {
                     [instant, -5, LONG_NULL, LONG_NULL]
                 );
             }
-            let targets: Vec<_> = state.errors().iter().map(|e| (e.row, e.b)).collect();
-            assert_eq!(targets.len(), 2);
-            assert_eq!(targets[0], targets[1]);
-            assert_eq!(targets[0].0, 2);
+            // the types are those of the text and of the value
+            let failed: Vec<_> = state.errors().iter().map(|e| (e.row, e.b)).collect();
+            let expected = [SqlType::SYMBOL, SqlType::STRING]
+                .map(|ty| (2, ty.code() as i64 | (NANO.code() as i64) << 32));
+            assert_eq!(failed, expected);
         });
     }
 }
@@ -1360,7 +1361,7 @@ fn check_symbol_equality(
             .map(|error| {
                 assert_eq!(error.kind, ErrorKind::InconvertibleText as u16);
                 let types = SqlType::SYMBOL.code() as i64 | (ty.code() as i64) << 32;
-                assert_eq!((error.d, error.e), (types, 0));
+                assert_eq!((error.b, error.c), (types, 0));
                 error.row
             })
             .collect();
@@ -1433,7 +1434,7 @@ fn a_symbol_of_the_execution_reads_with_the_rows() {
         let errors = |s: &State| {
             s.errors()
                 .iter()
-                .map(|error| (error.kind, error.e))
+                .map(|error| (error.kind, error.c))
                 .collect::<Vec<_>>()
         };
         let failure = (ErrorKind::InconvertibleText as u16, 17);

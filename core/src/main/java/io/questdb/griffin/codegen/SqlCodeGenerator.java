@@ -315,18 +315,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     /**
-     * Consumes the generated query factory, or null for a statement without a query.
+     * Consumes the generated query factory, or null for a statement without a query. EXPLAIN shows {@code notes} after
+     * a batch plan.
      */
-    public RecordCursorFactory generateExplain(ExecutionModel model, @Nullable RecordCursorFactory factory, int format) {
+    public RecordCursorFactory generateExplain(ExecutionModel model, @Nullable RecordCursorFactory factory, int format, ObjList<String> notes) {
         RecordCursorFactory owned = factory;
         String statement = null;
         String table = null;
         try {
             if (model.getModelType() != ExecutionModel.QUERY) {
                 if (StaleViewCheckFactory.unwrap(factory) instanceof BatchRecordCursorFactory) {
-                    // a batch plan shows the statement that consumes its rows as an operation of its own
-                    statement = BatchExplain.statement(model.getModelType());
-                    table = Chars.toString(model.getTableName());
+                    // a batch plan shows the statement that consumes its rows as an operation of its own, which the
+                    // plan of an UPDATE holds already
+                    if (model.getModelType() != ExecutionModel.UPDATE) {
+                        statement = BatchExplain.statement(model.getModelType());
+                        table = Chars.toString(model.getTableName());
+                    }
                 } else {
                     owned = new RecordCursorFactoryStub(model, factory);
                 }
@@ -335,7 +339,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(factory, th);
             throw th;
         }
-        return new ExplainPlanFactory(owned, format, statement, table);
+        return new ExplainPlanFactory(owned, format, statement, table, notes);
     }
 
     /**

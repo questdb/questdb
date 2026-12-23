@@ -32,16 +32,15 @@ import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapRecordCursor;
-import io.questdb.cairo.map.Unordered4Map;
+import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.batch.kernel.AggregateKernels;
-import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.Hash;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
@@ -128,39 +127,50 @@ final class BatchPartialAggregate implements BatchOperator {
     }
 
     /**
-     * Merges the open partials into {@code target}. A keyed target that registered the first keys of the partials in
-     * first-occurrence order holds its groups with the empty value, which merge() would keep for an aggregate whose
-     * empty value is no neutral element: the later partials merge into the first, whose groups then give the
-     * registered groups their values.
+     * Merges the open partials into {@code target}, those of a keyed state into the partial of the most groups first. A
+     * target that registered the keys of the partials in first-occurrence order holds its groups with the empty value,
+     * which merge() would keep for an aggregate whose empty value is no neutral element: the partial gives them their
+     * values. Any other keyed target hands out the groups of the partial, which stays open until the release.
      */
     static void mergeInto(ObjList<BatchPartialAggregate> partials, AggregateState target, SqlExecutionCircuitBreaker circuitBreaker) {
         if (partials.size() > 0 && partials.getQuick(0).morselStates != null) {
             mergeMorsels(partials, target, circuitBreaker);
             return;
         }
-        BatchPartialAggregate first = null;
+        final BatchPartialAggregate largest = target.isGlobal() ? null : largestOf(partials);
+        final AggregateState merged = largest == null ? target : largest.state;
         for (int i = 0, n = partials.size(); i < n; i++) {
             final BatchPartialAggregate partial = partials.getQuick(i);
-            if (!partial.isStateOpen) {
+            if (!partial.isStateOpen || partial == largest) {
                 continue;
             }
             if (partial.rowCountSource != null) {
                 partial.state.aggregateRows(partial.rowCountSource.getAsLong());
             }
-            if (!partial.isEmittingKeys || target.isGlobal()) {
-                target.mergePartial(partial.state, circuitBreaker);
-                partial.releaseMergedMaps();
-            } else if (first == null) {
-                first = partial;
-            } else {
-                first.state.mergePartial(partial.state, circuitBreaker);
-                partial.releaseMergedMaps();
+            merged.mergePartial(partial.state, circuitBreaker);
+            partial.releaseMergedMaps();
+        }
+        if (largest == null) {
+            return;
+        }
+        if (largest.isEmittingKeys) {
+            target.publishGroups(merged, circuitBreaker);
+            largest.releaseMergedMaps();
+        } else {
+            target.useGroups(merged);
+        }
+    }
+
+    /** The keyed partial that holds the most groups, or null when no driver opened its partial. */
+    private static @Nullable BatchPartialAggregate largestOf(ObjList<BatchPartialAggregate> partials) {
+        BatchPartialAggregate largest = null;
+        for (int i = 0, n = partials.size(); i < n; i++) {
+            final BatchPartialAggregate partial = partials.getQuick(i);
+            if (partial.isStateOpen && (largest == null || partial.state.getGroupCount() > largest.state.getGroupCount())) {
+                largest = partial;
             }
         }
-        if (first != null) {
-            target.publishGroups(first.state, circuitBreaker);
-            first.releaseMergedMaps();
-        }
+        return largest;
     }
 
     /**
@@ -266,8 +276,8 @@ final class BatchPartialAggregate implements BatchOperator {
     }
 
     /** Counts a compact range by direct integer index once its existing hash groups justify the storage. */
-    boolean countDense(ColumnView keys, int rows, DirectIntList newKeys) {
-        if (!isEmittingKeys || rows < 64 || keyTypes.getColumnType(0) != ColumnType.INT
+    boolean countDense(ColumnView keys, int rows) {
+        if (isEmittingKeys || rows < 64 || keyTypes.getColumnType(0) != ColumnType.INT
                 || peakCount > 0xffff - rows || keys.hasRowErrors() || keys.getLayout() != ColumnView.LAYOUT_FIXED) {
             return false;
         }
@@ -327,12 +337,9 @@ final class BatchPartialAggregate implements BatchOperator {
         int peak = peakCount;
         for (int i = 0; i < rows; i++) {
             final long address = countAddress + (((long) intKey(data, indexes, i) - countBase) << 1);
-            final int count = Short.toUnsignedInt(Unsafe.getShort(address));
-            if (count == 0) {
-                newKeys.add(i);
-            }
-            Unsafe.putShort(address, (short) (count + 1));
-            peak = Math.max(peak, count + 1);
+            final int count = Short.toUnsignedInt(Unsafe.getShort(address)) + 1;
+            Unsafe.putShort(address, (short) count);
+            peak = Math.max(peak, count);
         }
         peakCount = peak;
         return true;
@@ -369,36 +376,57 @@ final class BatchPartialAggregate implements BatchOperator {
         return Unsafe.getInt(data + ((indexes == 0 ? row : (long) Unsafe.getInt(indexes + ((long) row << 2))) << 2));
     }
 
-    long denseCountBase() {
-        return countBase;
+    /**
+     * Adds the counts that the open {@code partials} keep by key, see {@link #countDense}, up into {@code target}: those
+     * of the blocks of keys of merge task {@code task}. A range starts at a multiple of the blocks of all the tasks, so
+     * a block lies in a range as a whole, and the first partial whose range holds it adds the counts of all.
+     */
+    static void mergeDenseCounts(ObjList<BatchPartialAggregate> partials, int task, Map target, SqlExecutionCircuitBreaker circuitBreaker) {
+        for (int i = 0, n = partials.size(); i < n; i++) {
+            final BatchPartialAggregate first = partials.getQuick(i);
+            for (long offset = (long) task * COUNT_BLOCK; offset < first.countSize; offset += COUNT_ALIGNMENT) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                final long block = first.countBase + offset;
+                boolean isMerged = false;
+                for (int k = 0; k < i && !isMerged; k++) {
+                    isMerged = partials.getQuick(k).hasDenseCount(block);
+                }
+                for (long value = block; !isMerged && value < block + COUNT_BLOCK; value++) {
+                    long count = 0;
+                    for (int k = i; k < n; k++) {
+                        count += partials.getQuick(k).denseCount(value);
+                    }
+                    if (count > 0) {
+                        final MapKey key = target.withKey();
+                        key.putInt((int) value);
+                        key.createValue().putLong(0, count);
+                    }
+                }
+            }
+        }
     }
 
-    long denseCountSize() {
-        return countSize;
+    private long denseCount(long key) {
+        return hasDenseCount(key) ? Short.toUnsignedInt(Unsafe.getShort(countAddress + ((key - countBase) << 1))) : 0;
     }
 
-    int denseCountAt(long index) {
-        return countAddress == 0 ? 0 : Short.toUnsignedInt(Unsafe.getShort(countAddress + (index << 1)));
+    private boolean hasDenseCount(long key) {
+        return key >= countBase && key - countBase < countSize;
     }
 
     boolean hasDenseCounts() {
         return countAddress != 0;
     }
 
-    void addDenseCounts(Unordered4Map target, int task, SqlExecutionCircuitBreaker breaker) {
-        for (long block = (long) task * COUNT_BLOCK; block < countSize; block += COUNT_ALIGNMENT) {
-            breaker.statefulThrowExceptionIfTrippedTimeThrottled();
-            for (long i = block, end = block + COUNT_BLOCK; i < end; i++) {
-                final int count = Short.toUnsignedInt(Unsafe.getShort(countAddress + (i << 1)));
-                if (count != 0) {
-                    final long address = target.findValueAddress((int) (countBase + i));
-                    if (address == 0) {
-                        throw CairoException.critical(0).put("partial row count key is missing from the aggregate directory");
-                    }
-                    AggregateKernels.CountStar.addRows(address, count);
-                }
+    /** Whether the partial keeps groups by hash, beside those it counts by key. */
+    boolean hasHashedGroups() {
+        for (int i = 0, n = shards.size(); i < n; i++) {
+            final Map shard = shards.getQuick(i);
+            if (shard != null && shard.isOpen() && shard.size() > 0) {
+                return true;
             }
         }
+        return !split && state.getGroupCount() > 0;
     }
 
     long unmergedGroupCount() {
@@ -477,9 +505,22 @@ final class BatchPartialAggregate implements BatchOperator {
         return openShard(BatchKeyPartitions.partitionOf(hash, shardCount));
     }
 
+    /**
+     * Moves the groups that the hash shards do not hold yet into them: those of the state's own map, or those the
+     * partial counts by key.
+     */
     void split(SqlExecutionCircuitBreaker breaker) {
-        if (split || !isStateOpen) {
+        if (!isStateOpen) {
             return;
+        }
+        if (split) {
+            hashDenseCounts(breaker);
+            return;
+        }
+        // room for as many groups again, which the rows or the partials to come bring, spares the shards their first growths
+        final long shardGroups = 2 * state.getGroupCount() / shardCount;
+        for (int i = 0; i < shardCount; i++) {
+            openShard(i).reserveCapacity(shardGroups);
         }
         final MapRecordCursor cursor = state.groupCursor();
         final MapRecord record = cursor.getRecord();
@@ -495,6 +536,24 @@ final class BatchPartialAggregate implements BatchOperator {
         }
         state.closePartialMap();
         split = true;
+    }
+
+    private void hashDenseCounts(SqlExecutionCircuitBreaker breaker) {
+        for (long i = 0; i < countSize; i++) {
+            if ((i & 255) == 0) {
+                breaker.statefulThrowExceptionIfTrippedTimeThrottled();
+            }
+            final int count = Short.toUnsignedInt(Unsafe.getShort(countAddress + (i << 1)));
+            if (count > 0) {
+                final int value = (int) (countBase + i);
+                final long hash = Hash.hashInt64(value);
+                final MapKey key = openShard(hash).withKey();
+                key.putInt(value);
+                final MapValue group = key.createValue(hash);
+                group.putLong(0, group.isNew() ? count : group.getLong(0) + count);
+            }
+        }
+        clearDenseCounts();
     }
 
     void setRowCountSource(LongSupplier source) {
@@ -545,7 +604,7 @@ final class BatchPartialAggregate implements BatchOperator {
         }
     }
 
-    private void clearDenseCounts() {
+    void clearDenseCounts() {
         if (countAddress != 0) {
             countAddress = Unsafe.free(countAddress, countSize * Short.BYTES, MemoryTag.NATIVE_GROUP_BY_FUNCTION, tracker);
         }

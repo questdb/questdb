@@ -57,10 +57,15 @@ public abstract class TaskWait implements QuietCloseable {
     }
 
     public static @Nullable Sink enter(@Nullable Sink sink) {
-        final Scope scope = Scope.LOCAL.get();
-        final Sink previous = scope.sink;
-        scope.sink = sink;
-        return previous;
+        return scope().enter(sink);
+    }
+
+    /**
+     * The scope of the running fiber or thread, for a caller that enters sinks one after another: it finds the scope
+     * once.
+     */
+    public static Scope scope() {
+        return Scope.LOCAL.get();
     }
 
     public abstract void arm(Runnable wake);
@@ -128,8 +133,20 @@ public abstract class TaskWait implements QuietCloseable {
         }
     }
 
-    private static final class Scope {
+    /**
+     * Holds the sink in scope of one fiber or thread.
+     */
+    public static final class Scope {
         private static final FiberLocal<Scope> LOCAL = new FiberLocal<>(Scope::new);
-        private Sink sink;
+        private @Nullable Sink sink;
+
+        private Scope() {
+        }
+
+        public @Nullable Sink enter(@Nullable Sink sink) {
+            final Sink previous = this.sink;
+            this.sink = sink;
+            return previous;
+        }
     }
 }

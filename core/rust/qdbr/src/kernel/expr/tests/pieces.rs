@@ -232,8 +232,9 @@ fn cells(w: &Writer, outputs: &[OutputDesc]) -> Cells {
         .collect()
 }
 
-fn failed(s: &State) -> Vec<(u16, u32, i64)> {
-    s.errors().iter().map(|e| (e.root, e.row, e.a)).collect()
+fn failed(values: &Values) -> Vec<(u16, u32, i64)> {
+    let errors = values.errors().iter();
+    errors.map(|e| (e.root, e.row, e.a)).collect()
 }
 
 /// Whatever the size of its pieces, a batch has the same outputs, errors and
@@ -254,7 +255,7 @@ fn the_pieces_of_a_batch_make_the_same_outputs() {
         for _ in 0..2 {
             s.set_random(Rnd::new(42, -7));
             let mut values = Values::new(&tas.allocator());
-            let options = Options { share, lifetime, host: None };
+            let options = Options { share, lifetime };
             // SAFETY: the columns outlive the evaluation and its outputs.
             unsafe { s.evaluate_into(&mut values, &columns, ROWS, options) }.unwrap();
             // the dictionary of a computed SYMBOL is that of the state
@@ -264,7 +265,7 @@ fn the_pieces_of_a_batch_make_the_same_outputs() {
                 .filter(|output| output.symbols != 0)
                 .map(|output| read_symbols(output, ROWS))
                 .collect();
-            all.push((values, symbols, failed(&s)));
+            all.push((values, symbols));
         }
         // SAFETY: the state lives.
         let random = unsafe { *s.random_ptr() };
@@ -277,9 +278,9 @@ fn the_pieces_of_a_batch_make_the_same_outputs() {
         }
         let all: Vec<_> = all
             .iter()
-            .map(|(values, symbols, failed)| {
+            .map(|(values, symbols)| {
                 let cells = cells(&w, values.outputs());
-                (cells, failed.clone(), symbols.clone())
+                (cells, failed(values), symbols.clone())
             })
             .collect();
         (all, random)
@@ -439,6 +440,224 @@ fn values_count_the_bytes_of_their_outputs() {
         .map(Vec::len)
         .sum();
     assert_eq!(count(Lifetime::Values, &texts), ROWS * 16 + size);
+}
+
+/// A value that every row of an execution shares evaluates once for the values
+/// that take it, and again for another execution, of the same state or not.
+#[test]
+fn outputs_that_the_execution_shares_follow_their_execution() {
+    use SqlType as T;
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let (bind, one) = (w.bind(0, T::LONG), w.long(1));
+    let sum = w.call("ADD_LONG", T::LONG, &[bind, one]);
+    w.root(sum);
+    let bind = w.bind(0, T::LONG);
+    let text = w.call("CAST", T::STRING, &[bind]);
+    w.root(text);
+    let mut other = Writer::default();
+    let minus = other.long(-5);
+    other.root(minus);
+    let mut s = state(&w, &tas);
+    let mut others = state(&other, &tas);
+    others.open().unwrap();
+    let mut values = Values::new(&tas.allocator());
+    let set = |s: &mut State, bind: i64| {
+        s.set_bind(0, Some(&bind.to_le_bytes())).unwrap();
+        s.open().unwrap();
+    };
+    let check = |s: &mut State, values: &mut Values, bind: i64, rows: usize| {
+        // SAFETY: the program reads no column.
+        unsafe { s.evaluate_into(values, &[], rows, Options::default()) }.unwrap();
+        assert!(s.errors().is_empty());
+        let cells = cells(&w, values.outputs());
+        let expected = [(bind + 1).to_le_bytes().to_vec(), utf16(&bind.to_string())];
+        for (root, expected) in expected.into_iter().enumerate() {
+            assert_eq!(values.outputs()[root].rows, 1, "root {root}");
+            assert_eq!(cells[root], vec![Some(expected); ROWS], "root {root}");
+        }
+        *values.desc()
+    };
+    set(&mut s, 10);
+    let first = check(&mut s, &mut values, 10, ROWS);
+    assert!(first.written > 0 && first.capacity >= first.written);
+    for rows in [ROWS, 1, 0, ROWS] {
+        let desc = check(&mut s, &mut values, 10, rows);
+        assert_eq!(desc.written, first.written);
+        assert_eq!(desc.capacity, first.capacity);
+    }
+    // another program takes the values, and gives them back
+    // SAFETY: the program reads no column.
+    unsafe { others.evaluate_into(&mut values, &[], ROWS, Options::default()) }.unwrap();
+    assert_eq!(
+        cells(&other, values.outputs())[0][0],
+        Some((-5i64).to_le_bytes().to_vec())
+    );
+    check(&mut s, &mut values, 10, ROWS);
+    // a new execution has values of its own
+    set(&mut s, -7);
+    check(&mut s, &mut values, -7, ROWS);
+    check(&mut s, &mut values, -7, ROWS);
+}
+
+#[test]
+fn a_value_the_execution_shares_evaluates_once() {
+    use SqlType as T;
+    let tas = TestAllocatorState::new();
+    let input = Input::new(10);
+    let columns = input.columns();
+    // a value of a fixed width, a text among the constants, texts and bytes the
+    // state computes, and last a value per row
+    let mut w = Writer::default();
+    let (bind, one) = (w.bind(0, T::LONG), w.long(1));
+    let sum = w.call("ADD_LONG", T::LONG, &[bind, one]);
+    w.root(sum);
+    let text = w.constant(T::VARCHAR, b"a constant");
+    w.root(text);
+    for ty in [T::VARCHAR, T::STRING] {
+        let bind = w.bind(0, T::LONG);
+        let text = w.call("CAST", ty, &[bind]);
+        w.root(text);
+    }
+    let digits = w.constant(T::STRING, &utf16("AQAB"));
+    let bytes = w.call("FROM_BASE64", T::BINARY, &[digits]);
+    w.root(bytes);
+    let (long, bind) = (w.column(0, T::LONG), w.bind(0, T::LONG));
+    let sum = w.call("ADD_LONG", T::LONG, &[long, bind]);
+    w.root(sum);
+    let shared = 5;
+    let mut other = Writer::default();
+    let minus = other.long(-5);
+    other.root(minus);
+
+    let mut states = [state(&w, &tas), state(&w, &tas), state(&other, &tas)];
+    let mut values = [Values::new(&tas.allocator()), Values::new(&tas.allocator())];
+    let set = |s: &mut State, bind: i64| {
+        s.set_bind(0, Some(&bind.to_le_bytes())).unwrap();
+        s.open().unwrap();
+    };
+    set(&mut states[0], 10);
+    set(&mut states[1], 20);
+    let check = |s: &mut State, values: &mut Values, bind: i64, share: usize| {
+        let options = Options { share, lifetime: Lifetime::Values };
+        // SAFETY: the columns outlive the evaluation.
+        unsafe { s.evaluate_into(values, &columns, ROWS, options) }.unwrap();
+        let cells = cells(&w, values.outputs());
+        let text = bind.to_string();
+        let expected = [
+            (bind + 1).to_le_bytes().to_vec(),
+            b"a constant".to_vec(),
+            text.as_bytes().to_vec(),
+            utf16(&text),
+            vec![1, 0, 1],
+        ];
+        for (root, expected) in expected.into_iter().enumerate() {
+            assert_eq!(values.outputs()[root].rows, 1, "root {root}");
+            assert_eq!(cells[root], vec![Some(expected); ROWS], "root {root}");
+        }
+        let sums = input.longs.iter().map(|&long| match long {
+            LONG_NULL => LONG_NULL,
+            long => long + bind,
+        });
+        let sums: Vec<Bytes> = sums.map(|sum| Some(sum.to_le_bytes().to_vec())).collect();
+        assert_eq!(cells[shared], sums);
+        let addresses = |output: &OutputDesc| (output.data, output.aux);
+        values.outputs()[..shared]
+            .iter()
+            .map(addresses)
+            .collect::<Vec<_>>()
+    };
+    for share in [0, 1, 700] {
+        let [a, b] = &mut values;
+        let first = check(&mut states[0], a, 10, share);
+        check(&mut states[0], b, 10, share);
+        // SAFETY: the output holds one LONG, which nothing else uses.
+        let sum = unsafe { &mut *(first[0].0 as *mut i64) };
+        let mut mark = |value: i64| std::mem::replace(sum, value);
+        // the evaluations of the execution leave the value alone, and count it
+        assert_eq!(mark(-1), 11);
+        let options = Options { share, lifetime: Lifetime::Values };
+        for _ in 0..3 {
+            // SAFETY: the columns outlive the evaluation.
+            unsafe { states[0].evaluate_into(a, &columns, ROWS, options) }.unwrap();
+            assert_eq!(super::values::<i64>(&a.outputs()[0], ROWS), [-1; ROWS]);
+        }
+        assert_eq!(mark(11), -1);
+        let written = a.desc().written;
+        assert_eq!(check(&mut states[0], a, 10, share), first);
+        assert_eq!(a.desc().written, written);
+        // another state, one of another program, and another value of the slot
+        check(&mut states[1], a, 20, share);
+        // SAFETY: the program reads no column.
+        unsafe { states[2].evaluate_into(a, &[], ROWS, options) }.unwrap();
+        assert_eq!(super::values::<i64>(&a.outputs()[0], ROWS), [-5; ROWS]);
+        check(&mut states[0], a, 10, share);
+        set(&mut states[0], 30);
+        check(&mut states[0], a, 30, share);
+        check(&mut states[0], b, 30, share);
+        set(&mut states[0], 10);
+    }
+}
+
+/// The constants of two programs stay apart in the memory they evaluate into in
+/// turns.
+#[test]
+fn a_constant_survives_the_values_of_another_program() {
+    let tas = TestAllocatorState::new();
+    let constant = |value: i64| {
+        let mut w = Writer::default();
+        let root = w.long(value);
+        w.root(root);
+        let int = w.int(value as i32);
+        let root = w.call("CAST", SqlType::LONG, &[int]);
+        w.root(root);
+        state(&w, &tas)
+    };
+    let mut states = [(constant(5), 5), (constant(-7), -7)];
+    let mut shared = Values::new(&tas.allocator());
+    for rows in [3, 1, 70] {
+        for (state, value) in &mut states {
+            // SAFETY: the programs read no column.
+            unsafe { state.evaluate_into(&mut shared, &[], rows, Options::default()) }.unwrap();
+            for output in shared.outputs() {
+                assert_eq!(super::values::<i64>(output, rows), vec![*value; rows]);
+            }
+        }
+    }
+}
+
+/// A shared value that fails, or that no row has read, evaluates in every batch.
+#[test]
+fn a_shared_value_that_fails_fails_every_batch() {
+    let tas = TestAllocatorState::new();
+    let mut w = Writer::default();
+    let text = w.bind(0, SqlType::CHAR);
+    let digit = w.call("CAST", SqlType::INT, &[text]);
+    w.root(digit);
+    let mut s = state(&w, &tas);
+    let mut run = |unit: Option<u8>, rows: usize| {
+        if let Some(unit) = unit {
+            s.set_bind(0, Some(&(unit as u16).to_le_bytes())).unwrap();
+            s.open().unwrap();
+        }
+        // SAFETY: the program reads no column.
+        unsafe { s.evaluate(&[], rows) }.unwrap();
+        let output = match rows {
+            0 => vec![],
+            _ => values::<i32>(&s.outputs()[0], rows),
+        };
+        let failed: Vec<_> = s.errors().iter().map(|e| (e.row, e.a)).collect();
+        (output, failed)
+    };
+    let every = |rows: u32| (0..rows).map(|row| (row, b'x' as i64)).collect::<Vec<_>>();
+    for (unit, rows) in [(Some(b'x'), 0), (None, 1), (None, 3), (None, 1), (None, 2)] {
+        let expected = (vec![INT_NULL; rows], every(rows as u32));
+        assert_eq!(run(unit, rows), expected, "{rows} rows");
+    }
+    for (unit, rows) in [(Some(b'7'), 0), (None, 2), (None, 0), (None, 70)] {
+        assert_eq!(run(unit, rows), (vec![7; rows], vec![]), "{rows} rows");
+    }
+    assert_eq!(run(Some(b'x'), 2), (vec![INT_NULL; 2], every(2)));
 }
 
 /// A table of the values of a dictionary that would take more than its share

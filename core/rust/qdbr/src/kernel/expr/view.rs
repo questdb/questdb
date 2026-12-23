@@ -148,7 +148,7 @@ impl Encoding for Utf8 {
         units
     }
 
-    #[inline]
+    #[inline(always)]
     fn is_ascii(units: &[u8]) -> bool {
         units.is_ascii()
     }
@@ -163,7 +163,7 @@ impl Encoding for Utf16 {
         units.as_flattened()
     }
 
-    #[inline]
+    #[inline(always)]
     fn is_ascii(units: &[[u8; 2]]) -> bool {
         /// The bits that the units have, in one vector where they fill it.
         #[inline(always)]
@@ -519,30 +519,36 @@ pub fn map_units<A: Copy, B: Copy>(from: &[A], to: &mut [B], f: impl Fn(A) -> B 
     }
 }
 
+/// Where four blocks of `N` bytes start that cover a text of `len` bytes, of `N`
+/// to `4 * N`: the inner two are the outer ones when those cover it alone. A
+/// loop or a branch over the length of a text costs more than the blocks, as the
+/// next text has another length.
+#[inline(always)]
+pub fn covering<const N: usize>(len: usize) -> [usize; 4] {
+    let inner = if len > 2 * N { N } else { 0 };
+    [0, inner, len - N - inner, len - N]
+}
+
 /// Copies `from` into `to`, which is as long, without a call for the short
 /// texts most columns hold.
 #[inline(always)]
 pub fn copy_bytes(from: &[u8], to: &mut [u8]) {
-    /// Copies the first and the last `N` bytes, which cover the text.
     #[inline(always)]
-    fn ends<const N: usize>(from: &[u8], to: &mut [u8]) {
-        if let (Some(first), Some(last)) = (from.first_chunk::<N>(), from.last_chunk::<N>()) {
-            if let Some(to) = to.first_chunk_mut::<N>() {
-                *to = *first;
-            }
-            if let Some(to) = to.last_chunk_mut::<N>() {
-                *to = *last;
+    fn copy<const N: usize>(from: &[u8], to: &mut [u8], starts: impl IntoIterator<Item = usize>) {
+        for at in starts {
+            let from = from.get(at..).and_then(|from| from.first_chunk::<N>());
+            let to = to.get_mut(at..).and_then(|to| to.first_chunk_mut::<N>());
+            if let (Some(from), Some(to)) = (from, to) {
+                *to = *from;
             }
         }
     }
-    match from.len() {
+    let len = from.len();
+    match len {
         0 => {}
-        1 => ends::<1>(from, to),
-        2..=4 => ends::<2>(from, to),
-        5..=8 => ends::<4>(from, to),
-        9..=16 => ends::<8>(from, to),
-        17..=32 => ends::<16>(from, to),
-        33..=64 => ends::<32>(from, to),
+        1..4 => copy::<1>(from, to, [0, len / 2, len - 1]),
+        4..=16 => copy::<4>(from, to, covering::<4>(len)),
+        17..=64 => copy::<16>(from, to, covering::<16>(len)),
         _ => to.copy_from_slice(from),
     }
 }

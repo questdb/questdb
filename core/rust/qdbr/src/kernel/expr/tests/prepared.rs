@@ -114,12 +114,9 @@ fn an_invalid_setup_is_an_error_of_the_open_state() {
         row: 0,
         root: 0,
         kind: ErrorKind::InconvertibleLong as u16,
-        position: 0,
-        a: 0,
         b: 1,
         c: 2,
-        d: 0,
-        e: 0,
+        ..CellError::default()
     };
     // of a constant too: parsing the program raises no error of the query
     let mut s = state(&probe(|w| w.int(0)), &tas);

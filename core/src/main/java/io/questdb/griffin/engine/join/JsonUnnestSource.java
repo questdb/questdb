@@ -123,6 +123,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
     private @Nullable MemoryTracker memoryTracker;
     // the documents that init() or count() handed to simdjson, see getNativeParseCount()
     private long nativeParseCount;
+    private @Nullable ValueTooLargeException overflowError;
 
     public JsonUnnestSource(
             Function function,
@@ -205,6 +206,8 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
     public void clear() {
         currentElementCount = 0;
         jsonSeq = null;
+        // the reader of the execution may still hold it
+        overflowError = null;
         Throwable failure = null;
         if (bulkResultsPtr != 0) {
             try {
@@ -694,8 +697,12 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
         }
     }
 
+    /** One exception serves the oversized values of an execution: a reader that goes on past one keeps its message. */
     private CairoException overflowError(int sourceCol, int elementIndex) {
-        return new ValueTooLargeException()
+        if (overflowError == null) {
+            overflowError = new ValueTooLargeException();
+        }
+        return overflowError.reset()
                 .put("JSON UNNEST: value exceeds maximum size of ")
                 .put(maxJsonValueSize)
                 .put(" bytes for column '")
@@ -717,6 +724,11 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
     public static final class ValueTooLargeException extends CairoException {
         private ValueTooLargeException() {
             errno = NON_CRITICAL;
+        }
+
+        private CairoException reset() {
+            message.clear();
+            return this;
         }
     }
 }

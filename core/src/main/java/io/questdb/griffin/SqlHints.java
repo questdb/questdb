@@ -40,7 +40,9 @@ public final class SqlHints {
     public static final char HINTS_PARAMS_DELIMITER = ' ';
     /**
      * Leads the order of a join with the inputs it names, in the order it names them, see
-     * {@link io.questdb.griffin.plan.logical.JoinGraph#getOrderHint}.
+     * {@link io.questdb.griffin.plan.logical.JoinGraph#getOrderHint}. The join then also joins the sub-queries of EXISTS
+     * and IN, which have no name, right after the inputs they read, or filters the only input they read with them; one
+     * stays behind an input that a filter of the query makes smaller. Without the hint they join after every input.
      */
     public static final String JOIN_ORDER_HINT = "join_order";
     public static final String MARKOUT_HORIZON_HINT = "markout_horizon";

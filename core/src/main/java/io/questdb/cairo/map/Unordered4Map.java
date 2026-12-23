@@ -33,7 +33,6 @@ import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
-import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
@@ -52,9 +51,6 @@ import io.questdb.std.Vect;
 import io.questdb.std.bytes.Bytes;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
-
-import java.util.function.IntToLongFunction;
-import java.util.function.ObjIntConsumer;
 
 import static io.questdb.std.Numbers.MAX_SAFE_INT_POW_2;
 
@@ -92,9 +88,7 @@ import static io.questdb.std.Numbers.MAX_SAFE_INT_POW_2;
  */
 public class Unordered4Map implements Map, Reopenable {
     static final long KEY_SIZE = Integer.BYTES;
-    private static final int COUNT_RESIZE_PARTS = 16;
     private static final int MIN_KEY_CAPACITY = 16;
-    private static final int MIN_PARALLEL_COUNT_CAPACITY = 1 << 16;
 
     private final Unordered4MapCursor cursor;
     private final long entrySize;
@@ -108,7 +102,6 @@ public class Unordered4Map implements Map, Reopenable {
     private final FlyweightPackedMapValue value3;
     private final long valueSize;
     private long batchEmptyValueStart;
-    private @Nullable CountResizeTasks countResizeTasks;
     private int free;
     private boolean hasZero;
     private int initialKeyCapacity;
@@ -238,7 +231,6 @@ public class Unordered4Map implements Map, Reopenable {
 
     @Override
     public void close() {
-        countResizeTasks = null;
         if (memStart != 0) {
             memLimit = memStart = Unsafe.free(memStart, memLimit - memStart + entrySize, memoryTag, memoryTracker);
             zeroMemStart = 0;
@@ -358,71 +350,6 @@ public class Unordered4Map implements Map, Reopenable {
         }
     }
 
-    /**
-     * Adds contributions to the first LONG in existing entries. Disjoint physical parts can be updated
-     * independently once the owner has finished registering keys.
-     */
-    public void addLongValues(int part, int parts, IntToLongFunction contributions, SqlExecutionCircuitBreaker breaker) {
-        assert valueSize == Long.BYTES && part >= 0 && part < parts;
-        final long start = (long) keyCapacity * part / parts;
-        final long end = (long) keyCapacity * (part + 1) / parts;
-        for (long slot = start, address = getStartAddress(start); slot < end; slot++, address += entrySize) {
-            if ((slot & 255) == 0) {
-                breaker.statefulThrowExceptionIfTrippedTimeThrottled();
-            }
-            final int key = Unsafe.getInt(address);
-            if (key != 0) {
-                final long count = contributions.applyAsLong(key);
-                Unsafe.putLong(address + KEY_SIZE, Unsafe.getLong(address + KEY_SIZE) + count);
-            }
-        }
-        if (part + 1 == parts && hasZero) {
-            Unsafe.putLong(zeroMemStart + KEY_SIZE, Unsafe.getLong(zeroMemStart + KEY_SIZE) + contributions.applyAsLong(0));
-        }
-    }
-
-    /**
-     * Registers raw keys in scan order in a directory with a single LONG count per key. The gather initializes new
-     * counts to zero. Earlier counts retain their full value across growth.
-     */
-    public boolean tryRegisterIntCountKeys(long data, long indexes, int rows) {
-        if (valueSize != Long.BYTES || batchEmptyValueStart != 0) {
-            return false;
-        }
-        int row = 0;
-        if (free > rows && rows >= 64) {
-            row = rows & ~1;
-            registerCountPairs(data, indexes, row);
-        }
-        for (; row < rows; row++) {
-            final long physical = indexes == 0 ? row : Unsafe.getInt(indexes + (long) row * Integer.BYTES);
-            final int key = Unsafe.getInt(data + physical * Integer.BYTES);
-            if (key == 0) {
-                hasZero = true;
-                continue;
-            }
-            long addr = getStartAddress(Hash.hashInt64(key) & mask);
-            int existing;
-            while ((existing = Unsafe.getInt(addr)) != 0 && existing != key) {
-                addr = getNextAddress(addr);
-            }
-            if (existing == 0) {
-                Unsafe.putInt(addr, key);
-                if (--free == 0) {
-                    try {
-                        rehash((long) keyCapacity << 1, true);
-                    } catch (Throwable e) {
-                        Unsafe.putInt(addr, 0);
-                        free = 1;
-                        throw e;
-                    }
-                }
-                size++;
-            }
-        }
-        return true;
-    }
-
     /** Reads the first value address, or zero if absent. The map must stay unchanged while the caller reads it. */
     public long findValueAddress(int rawKey) {
         if (rawKey == 0) {
@@ -454,10 +381,6 @@ public class Unordered4Map implements Map, Reopenable {
     /** Probes only when the current table can accept the entire batch without changing its layout. */
     public long tryProbeIntBatch(long columnAddress, long rowIndexes, int rowCount, long output) {
         return free > rowCount ? probeBatchUnsafe(columnAddress, 0, rowCount, output, rowIndexes, false) : 0;
-    }
-
-    public void setCountResizeTasks(@Nullable CountResizeTasks tasks) {
-        countResizeTasks = tasks;
     }
 
     @Override
@@ -873,136 +796,11 @@ public class Unordered4Map implements Map, Reopenable {
         return memStart;
     }
 
-    private void rehashEntries(int lo, int hi, long newMemStart, int newMask, boolean registeringCounts) {
-        final long newMemLimit = newMemStart + ((long) newMask + 1) * entrySize;
-        for (long addr = memStart + lo * entrySize, end = memStart + hi * entrySize; addr < end; addr += entrySize) {
-            int key = Unsafe.getInt(addr);
-            if (key == 0) {
-                continue;
-            }
-
-            long newAddr = getStartAddress(newMemStart, Hash.hashInt64(key) & newMask);
-            while (Unsafe.getInt(newAddr) != 0) {
-                newAddr += entrySize;
-                if (newAddr >= newMemLimit) {
-                    newAddr = newMemStart;
-                }
-            }
-            if (registeringCounts) {
-                Unsafe.putInt(newAddr, key);
-                // The allocation already holds zero, which is the usual state during the gather.
-                final long count = Unsafe.getLong(addr + KEY_SIZE);
-                if (count != 0) {
-                    Unsafe.putLong(newAddr + KEY_SIZE, count);
-                }
-            } else {
-                Unsafe.copyMemory(addr, newAddr, entrySize);
-            }
-        }
-    }
-
-    private void registerCountPairs(long data, long indexes, int rows) {
-        int added = 0;
-        final long start = memStart;
-        final long stride = KEY_SIZE + Long.BYTES;
-        final long limit = memLimit;
-        for (int row = 0; row < rows; row += 2) {
-            final int p = indexes == 0 ? row : Unsafe.getInt(indexes + (long) row * Integer.BYTES);
-            final int q = indexes == 0 ? row + 1 : Unsafe.getInt(indexes + (row + 1L) * Integer.BYTES);
-            final int first = Unsafe.getInt(data + (long) p * Integer.BYTES);
-            final int second = Unsafe.getInt(data + (long) q * Integer.BYTES);
-            long left = first == 0 ? zeroMemStart : start + (Hash.hashInt64(first) & mask) * stride;
-            long right = second == 0 ? zeroMemStart : start + (Hash.hashInt64(second) & mask) * stride;
-            int leftKey = Unsafe.getInt(left);
-            int rightKey = Unsafe.getInt(right);
-            while ((leftKey != 0 && leftKey != first) || (rightKey != 0 && rightKey != second)) {
-                if (leftKey != 0 && leftKey != first) {
-                    left = left + stride == limit ? start : left + stride;
-                    leftKey = Unsafe.getInt(left);
-                }
-                if (rightKey != 0 && rightKey != second) {
-                    right = right + stride == limit ? start : right + stride;
-                    rightKey = Unsafe.getInt(right);
-                }
-            }
-            if (first == 0) {
-                hasZero = true;
-            } else if (leftKey == 0) {
-                Unsafe.putInt(left, first);
-                added++;
-                // Only this write could have changed the slot the second probe found.
-                if (left == right) {
-                    rightKey = first;
-                    while (rightKey != 0 && rightKey != second) {
-                        right = right + stride == limit ? start : right + stride;
-                        rightKey = Unsafe.getInt(right);
-                    }
-                }
-            }
-            if (second == 0) {
-                hasZero = true;
-            } else if (rightKey == 0) {
-                Unsafe.putInt(right, second);
-                added++;
-            }
-        }
-        size += added;
-        free -= added;
-    }
-
-    private void rehashCountRange(int lo, int hi, long destination, int newMask, SqlExecutionCircuitBreaker breaker) {
-        for (int start = lo; start < hi;) {
-            breaker.statefulThrowExceptionIfTrippedTimeThrottled();
-            final int end = start + Math.min(4096, hi - start);
-            rehashEntries(start, end, destination, newMask, true);
-            start = end;
-        }
-    }
-
-    private void clearCountRange(long destination, int lo, int hi) {
-        if (lo < hi) {
-            final long bytes = (hi - lo) * entrySize;
-            Vect.memset(destination + lo * entrySize, bytes, 0);
-            Vect.memset(destination + ((long) keyCapacity + lo) * entrySize, bytes, 0);
-        }
-    }
-
-    private void doubleCountCapacity(long destination, int newMask) {
-        final int[] cuts = new int[COUNT_RESIZE_PARTS];
-        int cut = 0;
-        // An old empty bucket separates linear-probe clusters in both halves of the doubled table.
-        for (int i = 0; i < COUNT_RESIZE_PARTS; i++) {
-            cut = Math.max(cut, (int) ((2L * i + 1) * keyCapacity / (2 * COUNT_RESIZE_PARTS)));
-            while (cut < keyCapacity && Unsafe.getInt(memStart + cut * entrySize) != 0) {
-                cut++;
-            }
-            cuts[i] = cut;
-        }
-        countResizeTasks.resize(COUNT_RESIZE_PARTS, (breaker, part) -> {
-            final int lo = part == 0 ? 0 : cuts[part - 1];
-            final int hi = cuts[part];
-            clearCountRange(destination, lo, hi);
-            if (part == 0) {
-                // One task owns both ends. Either end can receive a key from the other.
-                clearCountRange(destination, cuts[COUNT_RESIZE_PARTS - 1], keyCapacity);
-            }
-            rehashCountRange(lo, hi, destination, newMask, breaker);
-            if (part == 0) {
-                // Keep the serial scan's prefix-before-suffix order in the wrapped cluster.
-                rehashCountRange(cuts[COUNT_RESIZE_PARTS - 1], keyCapacity, destination, newMask, breaker);
-            }
-        });
-    }
-
     private void rehash() {
         rehash((long) keyCapacity << 1);
     }
 
     private void rehash(long newKeyCapacity) {
-        rehash(newKeyCapacity, false);
-    }
-
-    private void rehash(long newKeyCapacity, boolean registeringCounts) {
         if (nResizes == maxResizes) {
             throw LimitOverflowException.instance().put("limit of ").put(maxResizes).put(" resizes exceeded in unordered map");
         }
@@ -1018,20 +816,23 @@ public class Unordered4Map implements Map, Reopenable {
         validateBatchAddressable(newSizeBytes);
         final long newMemStart = Unsafe.malloc(newSizeBytes, memoryTag, memoryTracker);
         final long newMemLimit = newMemStart + entrySize * newKeyCapacity;
+        Vect.memset(newMemStart, newSizeBytes, 0);
         final int newMask = (int) newKeyCapacity - 1;
 
-        if (registeringCounts && countResizeTasks != null && keyCapacity >= MIN_PARALLEL_COUNT_CAPACITY
-                && newKeyCapacity == (long) keyCapacity * 2) {
-            try {
-                doubleCountCapacity(newMemStart, newMask);
-                Vect.memset(newMemLimit, entrySize, 0);
-            } catch (Throwable t) {
-                Unsafe.free(newMemStart, newSizeBytes, memoryTag, memoryTracker);
-                throw t;
+        for (long addr = memStart; addr < memLimit; addr += entrySize) {
+            int key = Unsafe.getInt(addr);
+            if (key == 0) {
+                continue;
             }
-        } else {
-            Vect.memset(newMemStart, newSizeBytes, 0);
-            rehashEntries(0, keyCapacity, newMemStart, newMask, registeringCounts);
+
+            long newAddr = getStartAddress(newMemStart, Hash.hashInt64(key) & newMask);
+            while (Unsafe.getInt(newAddr) != 0) {
+                newAddr += entrySize;
+                if (newAddr >= newMemLimit) {
+                    newAddr = newMemStart;
+                }
+            }
+            Unsafe.copyMemory(addr, newAddr, entrySize);
         }
 
         // Copy the zero key entry to the new end-of-buffer slot.
@@ -1060,12 +861,6 @@ public class Unordered4Map implements Map, Reopenable {
 
     boolean isZeroKey(long startAddress) {
         return Unsafe.getInt(startAddress) == 0;
-    }
-
-    /** Runs every partition once and waits for all started copies before returning or throwing. */
-    @FunctionalInterface
-    public interface CountResizeTasks {
-        void resize(int parts, ObjIntConsumer<SqlExecutionCircuitBreaker> copy);
     }
 
     class Key implements MapKey {

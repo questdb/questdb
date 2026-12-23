@@ -266,7 +266,8 @@ public final class JoinGraph implements Mutable {
      * in the order it names them. The list is empty when the query has no such hint or the hint does not apply to this
      * join: a name spells no input of the join, or two names spell the same input. Binding resolves the names and
      * makes no ordering decision: the optimiser leads the order with these inputs, unless the join semantics forbid
-     * that order, and then it ignores the hint.
+     * that order, and then it ignores the hint. The steps of EXISTS and IN with a sub-query have no name to hint; a join
+     * that follows the hint joins them early, see {@link JoinPlan#isOrderHinted}.
      */
     public IntList getOrderHint() {
         return orderHint;

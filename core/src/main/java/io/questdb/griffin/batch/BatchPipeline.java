@@ -29,7 +29,6 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -286,7 +285,6 @@ public final class BatchPipeline extends StageChain implements BatchSource {
     }
 
     private boolean driveStages(Consumer<BatchView> sink, boolean stopAfterBatch, int stageCount) {
-        final TaskWait.Sink waitSink = TaskWait.current();
         while (true) {
             final int stage;
             BatchView input;
@@ -303,7 +301,7 @@ public final class BatchPipeline extends StageChain implements BatchSource {
             } else {
                 stage = 0;
                 source.demand(tellDemand(0, stageCount));
-                ProgressWait.injectPending(pendingInjection, this, waitSink, -1);
+                injectPending(-1);
                 input = source.next();
                 if (input == null) {
                     finishStage = 0;
@@ -311,10 +309,10 @@ public final class BatchPipeline extends StageChain implements BatchSource {
                 }
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
             }
-            input = runStages(stage, input, outputs, stageCount, waitSink);
+            input = runStages(stage, input, outputs, stageCount);
             if (input != null) {
                 try {
-                    ProgressWait.injectPending(pendingInjection, this, waitSink, stageCount);
+                    injectPending(stageCount);
                     sink.accept(input);
                 } catch (QueryPendingException pending) {
                     resumableStages.push(stageCount);

@@ -1041,7 +1041,17 @@ public final class LogicalPlans {
      * than {@link #isResultStable}, which also compares two cursors that may see two snapshots.
      */
     public static boolean isRewindStable(LogicalPlan plan) {
-        return plan.walkTopDown(new UnstableReads());
+        return plan.walkTopDown(new UnstableReads(false));
+    }
+
+    /**
+     * Whether every pass over one open cursor of the plan yields the same rows. It asks less than
+     * {@link #isRewindStable}, which takes a function source for unstable when a second cursor of it may yield other
+     * rows, see {@link FunctionSourcePlan#isStableAcrossRewinds()}. A join opens one cursor over each of its inputs
+     * and rewinds it at most, so such an input joins with the same rows wherever the join order places it.
+     */
+    public static boolean isStableAcrossRewinds(LogicalPlan plan) {
+        return plan.walkTopDown(new UnstableReads(true));
     }
 
     /**
@@ -2410,14 +2420,21 @@ public final class LogicalPlans {
     }
 
     /**
-     * Stops the walk of a plan at a node whose second evaluation may yield other rows, see {@link #isRewindStable}.
+     * Stops the walk of a plan at a node whose second evaluation may yield other rows, see {@link #isRewindStable}
+     * and, over one open cursor, {@link #isStableAcrossRewinds}.
      */
     private static final class UnstableReads implements PlanExpressionVisitor, PlanVisitor {
+        private final boolean isOneCursor;
         private boolean isUnstable;
+
+        private UnstableReads(boolean isOneCursor) {
+            this.isOneCursor = isOneCursor;
+        }
 
         @Override
         public TreeWalk visit(LogicalPlan plan) {
-            isUnstable = plan instanceof FunctionSourcePlan source && !source.isDeterministic();
+            isUnstable = plan instanceof FunctionSourcePlan source
+                    && !(isOneCursor ? source.isStableAcrossRewinds() : source.isDeterministic());
             plan.visitReads(this);
             return isUnstable ? TreeWalk.STOP : TreeWalk.CONTINUE;
         }

@@ -77,7 +77,7 @@ final class FilterDescriptor extends OperatorDescriptor<BatchFilter> {
             final NativeExpression program = scope.planProgram(planData, NativePredicate.expressions(predicate), null, input);
             // a BOOLEAN column writes matching indexes directly; the compiled filter would copy them through a long
             // scratch buffer. The value of a sub-query and the calls of functions only the program reads
-            if (isJitAllowed && !(predicate instanceof ColumnExpression) && !program.getBindings().hasHostCalls()
+            if (isJitAllowed && !(predicate instanceof ColumnExpression) && !program.getBindings().hasServerColumns()
                     && !PlanRules.readsSubquery(predicate)) {
                 jit = scope.compileFilter(predicate, input, metadata);
             }

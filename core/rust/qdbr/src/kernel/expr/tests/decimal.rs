@@ -755,12 +755,13 @@ fn check(cases: &[Case], columns: &[Column], constants: &[usize], failures: &mut
                             row: row as u32,
                             root: (selection * cases.len() + index) as u16,
                             kind: kind as u16,
-                            position: POSITION as i64,
+                            position: POSITION,
                             a,
                             b,
                             c,
                             d,
                             e,
+                            ..CellError::default()
                         });
                     }
                 }

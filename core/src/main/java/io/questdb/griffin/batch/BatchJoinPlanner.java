@@ -96,12 +96,11 @@ final class BatchJoinPlanner {
      * The aggregate at {@code position} in the chain above the join that the drivers of its last segment can compute
      * when that segment ends with a hash probe, see {@link ProbeSegmentPlanner#isAggregating}, after the projections
      * between them, see {@link #drivenAggregatePosition}: a global aggregate in a partial state per driver that the
-     * owner merges, a keyed one in partial states as well where it reads its input in any order, as a consumer that
-     * reads no layout of its groups lets it, see {@link DeliveryPlanning}, and in partitions otherwise, behind no
-     * projection, and over a RIGHT or FULL last step only a global {@code count()} directly above the join, which adds
-     * the build rows nothing matched once. The drivers evaluate the projections in no serial order, so a global
-     * aggregate follows only projections that compute nothing that can fail, whose errors a serial execution raises in
-     * its order.
+     * owner merges, a keyed one in partial states as well where it reads its input in any order, see
+     * {@link DeliveryPlanning}, and in partitions otherwise, behind no projection, and over a RIGHT or FULL last step
+     * only a global {@code count()} directly above the join, which adds the build rows nothing matched once. The
+     * drivers evaluate the projections in no serial order, so a global aggregate follows only projections that compute
+     * nothing that can fail, whose errors a serial execution raises in its order.
      */
     private @Nullable Fusion drivenAggregate(JoinPlan join, int position) {
         final AggregatePlan plan = (AggregatePlan) state.chain.getQuick(position);

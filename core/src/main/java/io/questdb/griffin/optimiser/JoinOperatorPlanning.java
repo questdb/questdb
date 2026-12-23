@@ -25,6 +25,7 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.griffin.QueryEngine;
@@ -545,6 +546,20 @@ final class JoinOperatorPlanning implements Mutable {
     }
 
     /**
+     * See {@link PlanToFactoryRules#isSelfJoin}. The batch engine also reads the symbol keys of a table through a
+     * projection of its columns, as {@link ColumnPruning} puts over the input of a hash build.
+     */
+    private boolean isSelfJoin(JoinPlan join, int inputIndex) {
+        if (PlanToFactoryRules.isSelfJoin(join, inputIndex)) {
+            return true;
+        }
+        final TableToken master = context.getExecutionContext().getQueryEngine() == QueryEngine.BATCH
+                ? PhysicalProperties.masterTableToken(join, inputIndex) : null;
+        return master != null && master.equals(PhysicalProperties.tableToken(
+                LogicalPlans.unwrapColumnProjections(join.getOrderedInputs().getQuick(inputIndex).getInput())));
+    }
+
+    /**
      * Whether an INNER light hash join step evaluates the conjunct of the filter over the rows it joins itself, see
      * {@link JoinInput#getSlaveFilter}. No conjunct behind one that fails this joins it there, as the first may guard
      * the second. A conjunct qualifies when it takes the same value for a row on every evaluation and reads no columns
@@ -811,7 +826,7 @@ final class JoinOperatorPlanning implements Mutable {
         final OutputSchema master = join.getOrderedInputs().getQuick(inputIndex - 1).getOutput();
         final LogicalPlan slave = step.getInput();
         final OutputSchema slaveOutput = slave.getOutput();
-        final boolean isSymbolTableShareable = PlanToFactoryRules.isSelfJoin(join, inputIndex)
+        final boolean isSymbolTableShareable = isSelfJoin(join, inputIndex)
                 && step.getAlgorithm() != JoinInput.Algorithm.FULL_FAT_TEMPORAL;
         final boolean isSlaveSymbolKeyMapped = step.isSlaveSymbolKeyMapped();
         for (int k = 0, n = keys.size(); k < n; k++) {

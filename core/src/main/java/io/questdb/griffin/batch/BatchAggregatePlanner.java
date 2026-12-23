@@ -262,16 +262,27 @@ final class BatchAggregatePlanner {
     }
 
     /**
-     * A scan can already merge an exact or token-ordered aggregate in its drivers. A group whose value
-     * depends on its accumulation order needs an ordered gather followed by work partitioned by key.
+     * Whether an aggregation whose partial states cannot merge in the drivers of a scan is worth an ordered gather
+     * followed by work partitioned by key: a value of a group follows the order in which its rows accumulate.
      */
     private static boolean requiresOrderedPartitions(AggregatePlan plan) {
         for (int i = 0, n = plan.getAggregates().size(); i < n; i++) {
-            if (BatchAggregateCompiler.mergeRule(plan.getAggregates().getQuick(i), plan.getChild()) == BatchAggregateCompiler.MergeRule.PER_GROUP_ORDER) {
+            final BatchAggregateCompiler.MergeRule rule = BatchAggregateCompiler.mergeRule(plan.getAggregates().getQuick(i), plan.getChild());
+            if (rule == BatchAggregateCompiler.MergeRule.PER_GROUP_ORDER || rule == BatchAggregateCompiler.MergeRule.ROUNDING) {
                 return canPartitionAggregate(plan);
             }
         }
         return false;
+    }
+
+    /**
+     * Whether the results of {@code plan} may differ in their last digits from execution to execution, as the partial
+     * states of its groups merge in the order in which its drivers arrive at them: those of a GROUP BY with keys may, as
+     * those of legacy's parallel GROUP BY do. A SAMPLE BY and an aggregation without keys return the same digits whatever
+     * the number of drivers, see {@link #mergesByMorsel}.
+     */
+    static boolean roundsInAnyOrder(GroupingPlan plan) {
+        return plan.getGroupingExpressions().size() > 0 && !plan.isSampleBy();
     }
 
     /**
@@ -291,7 +302,7 @@ final class BatchAggregatePlanner {
             if (isSerial(call) || !BatchAggregateCompiler.mergesByMorsel(call)) {
                 return false;
             }
-            isOrdered |= BatchAggregateCompiler.mergeRule(call, plan.getChild()) == BatchAggregateCompiler.MergeRule.PER_GROUP_ORDER;
+            isOrdered |= BatchAggregateCompiler.mergeRule(call, plan.getChild()) == BatchAggregateCompiler.MergeRule.ROUNDING;
         }
         return isOrdered;
     }
@@ -304,13 +315,14 @@ final class BatchAggregatePlanner {
      * Why the drivers of the input of {@code plan} cannot keep partial states for its final aggregate to merge, or null
      * when they can: it computes grouping sets or no aggregate, groups by a computed key that a merge cannot compute
      * again, see {@link #isMergeableKey}, or has an aggregate that runs in no parallel stage, that accumulates its
-     * values in input order, whose merge depends on the order of the partial states, that takes a computed value by its
-     * place in the table, or that reads a value only for some rows and reads one that can fail, or it reads no value of
-     * its input. The partial state of each driver of an aggregate such as first() or bool_and() reads its argument at
-     * rows of its own that a serial execution does not read, where a value that can fail may fail. With
-     * {@code stableGroups}, the partitions of the groups that {@link BatchPartitionAggregate} keeps, the rows of each
-     * group reach one state in input order, which no merge combines: only the reasons that do not depend on the order
-     * of the partial states or on the rows a partial state reads remain.
+     * values in input order, whose merge depends on the order of the partial states by more than the rounding the
+     * aggregation allows, see {@link #roundsInAnyOrder}, that takes a computed value by its place in the table, or
+     * that reads a value only for some rows and reads one that can fail, or it reads no value of its input. The
+     * partial state of each driver of an aggregate such as first() or bool_and() reads its argument at rows of its own
+     * that a serial execution does not read, where a value that can fail may fail. With {@code stableGroups}, the
+     * partitions of the groups that {@link BatchPartitionAggregate} keeps, the rows of each group reach one state in
+     * input order, which no merge combines: only the reasons that do not depend on the order of the partial states or
+     * on the rows a partial state reads remain.
      */
     private static @Nullable String mergeReason(GroupingPlan plan, boolean stableGroups) {
         final ObjList<FunctionExpression> aggregates = plan.getAggregates();
@@ -357,7 +369,8 @@ final class BatchAggregatePlanner {
                         || !runsKernels && (aggregate.getFunctionFlags() & BoundExpression.ORDER_SENSITIVE_ACCUMULATION) != 0) {
                     return "accumulates values in input order";
                 }
-                if (!stableGroups && rule == BatchAggregateCompiler.MergeRule.PER_GROUP_ORDER) {
+                if (!stableGroups && (rule == BatchAggregateCompiler.MergeRule.PER_GROUP_ORDER
+                        || rule == BatchAggregateCompiler.MergeRule.ROUNDING && !roundsInAnyOrder(plan))) {
                     return "merges partial values whose result depends on their order";
                 }
             }

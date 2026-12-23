@@ -54,6 +54,7 @@ import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.HorizonJoinPlan;
+import io.questdb.griffin.plan.logical.JoinOrderHints;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
@@ -119,6 +120,7 @@ final class BindContext implements Mutable {
     final FunctionInstantiator functionInstantiator;
     final TableFunctionSources functionSources;
     final PlanNodePools planNodes;
+    final JoinOrderHints joinOrderHints;
     final PlanReadIds planReadIds;
     final PlanTables planTables;
     final ObjectPool<ExpressionNode> syntheticNodes;
@@ -179,6 +181,7 @@ final class BindContext implements Mutable {
             FunctionInstantiator functionInstantiator,
             PostOrderTreeTraversalAlgo traverseAlgo,
             PlanReadIds planReadIds,
+            JoinOrderHints joinOrderHints,
             CompilerTemporaries temporaries
     ) {
         this.scopes = scopes;
@@ -195,6 +198,7 @@ final class BindContext implements Mutable {
         this.tmpScope = temporaries.scope;
         this.tmpOuterColumns = temporaries.newIntList();
         this.planReadIds = planReadIds;
+        this.joinOrderHints = joinOrderHints;
         this.functionFactoryCache = functionParser.getFunctionFactoryCache();
         this.functionBinder = new FunctionBinder(this, functionParser.getFunctionResolver(), subqueryCompiler, traverseAlgo, temporaries);
         this.selectOverrideMapRoom = new RetainedRoom(selectOverrides.capacity());

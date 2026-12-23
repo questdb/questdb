@@ -36,7 +36,6 @@
 use crate::kernel::expr::ops::regex::set::{is_in, Set};
 use crate::kernel::expr::ops::regex::unicode::{self, Named};
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 pub type NodeId = u32;
 
@@ -195,16 +194,20 @@ pub struct SyntaxError {
     pub index: i64,
 }
 
-type Parsed<T> = Result<T, SyntaxError>;
-
-/// `Character.codePointOf`: the character with a name. The names are a table of
-/// the JVM, which gives this function when it links the engine.
-static NAMED_CHARACTER: OnceLock<fn(&str) -> Option<u32>> = OnceLock::new();
-
-pub fn link_character_names(named: fn(&str) -> Option<u32>) {
-    // one JVM links the engine, more than once with the same function
-    _ = NAMED_CHARACTER.set(named);
+/// Why a pattern has no tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParseError {
+    Syntax(SyntaxError),
+    /// It names a character that [`Names`] lacks.
+    Name(Vec<u32>),
 }
+
+/// The characters with the names that patterns use, as
+/// `Character.codePointOf` finds them, `None` for a name of none. The names are
+/// a table of the JVM, so Java adds those a pattern asks for.
+pub type Names = HashMap<Vec<u32>, Option<u32>>;
+
+type Parsed<T> = Result<T, ParseError>;
 
 mod flag {
     pub const UNIX_LINES: u32 = 1;
@@ -389,8 +392,8 @@ impl OpenClass {
     }
 }
 
-pub fn parse(pattern: &[u32]) -> Parsed<Tree> {
-    let mut parser = Parser::new(pattern);
+pub fn parse(pattern: &[u32], names: &Names) -> Parsed<Tree> {
+    let mut parser = Parser::new(pattern, names);
     let root = parser.pattern()?;
     let has_memo = !parser.tree.has_reference;
     for &id in &parser.loops {
@@ -402,7 +405,8 @@ pub fn parse(pattern: &[u32]) -> Parsed<Tree> {
     Ok(parser.tree)
 }
 
-struct Parser {
+struct Parser<'a> {
+    names: &'a Names,
     /// The pattern without its quotes, and two zeros.
     chars: Vec<u32>,
     /// The characters of the pattern in `chars`.
@@ -418,8 +422,8 @@ struct Parser {
     loops: Vec<NodeId>,
 }
 
-impl Parser {
-    fn new(pattern: &[u32]) -> Self {
+impl<'a> Parser<'a> {
+    fn new(pattern: &[u32], names: &'a Names) -> Self {
         let mut chars = pattern.to_vec();
         chars.extend([0, 0]);
         let mut len = pattern.len();
@@ -429,6 +433,7 @@ impl Parser {
             chars.extend([0, 0]);
         }
         Self {
+            names,
             chars,
             len,
             at: 0,
@@ -448,10 +453,10 @@ impl Parser {
     }
 
     fn error<T>(&self, description: impl Into<String>) -> Parsed<T> {
-        Err(SyntaxError {
+        Err(ParseError::Syntax(SyntaxError {
             description: description.into(),
             index: self.at as i64 - 1,
-        })
+        }))
     }
 
     // The primitives below move as those of Java do, which decides the index
@@ -1287,10 +1292,11 @@ impl Parser {
                 return self.error("Unclosed character name escape sequence");
             }
         }
-        let name = text(self.chars.get(start..self.at - 1).unwrap_or_default());
-        match NAMED_CHARACTER.get().and_then(|named| named(&name)) {
-            Some(ch) => Ok(Escape::Char(ch)),
-            None => self.error(format!("Unknown character name [{name}]")),
+        let name = self.chars.get(start..self.at - 1).unwrap_or_default();
+        match self.names.get(name) {
+            Some(&Some(ch)) => Ok(Escape::Char(ch)),
+            Some(None) => self.error(format!("Unknown character name [{}]", text(name))),
+            None => Err(ParseError::Name(name.to_vec())),
         }
     }
 

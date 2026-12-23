@@ -80,6 +80,7 @@ compile_error!("the compute kernels support x86-64 and AArch64 only");
 compile_error!("the compute kernels support little-endian targets only");
 
 use crate::kernel::error::{KernelError, KernelResult};
+use std::simd::u8x16;
 
 /// Rows per stage of the staged kernels. Big enough to keep many cache
 /// misses in flight, small enough that the stage arrays stay in L1 and on
@@ -257,6 +258,10 @@ pub trait Simd: Copy {
         find_tuple!(self.first_u32(key), 4, Self::U32_WINDOW, tuples[begin..end])
     }
 
+    /// The bytes of `table` that the lanes of `indexes` name: each lane below 16
+    /// names one, and a lane of 128 or more becomes 0.
+    fn shuffle(self, table: u8x16, indexes: u8x16) -> u8x16;
+
     /// Writes `base + i` for every set bit `i` of `mask`, in ascending order,
     /// to `out` from index `written` on, and returns `written` plus the
     /// number of indexes it wrote. Entries of `out` after the returned index
@@ -432,6 +437,21 @@ pub fn dispatch<T: SimdTask>(tier: Tier, task: T) -> T::Output {
         #[cfg(test)]
         Isa::Scalar => task.run(scalar::Scalar),
     }
+}
+
+/// [`Simd::shuffle`] a lane at a time.
+#[cfg(any(test, target_arch = "x86_64"))]
+#[inline(always)]
+fn shuffle_each(table: u8x16, indexes: u8x16) -> u8x16 {
+    let table = table.to_array();
+    let byte = |index: u8| {
+        if index < 128 {
+            table[index as usize % 16]
+        } else {
+            0
+        }
+    };
+    u8x16::from_array(indexes.to_array().map(byte))
 }
 
 /// Positions of the set bits of each byte value, ascending, then zeros:

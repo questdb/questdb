@@ -24,12 +24,22 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.StringJoiner;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The join_order hint, {@code join_order(a b c)} in the hint comment of a SELECT, leads the order of a join with the
@@ -70,6 +80,8 @@ public class JoinOrderHintTest extends AbstractCairoTest {
             4	14	21	32
             4	14	24	33
             """;
+    private static final String FORBIDDEN = "the joins do not allow this order";
+    private static final String NOT_MATCHED = "no join has a different input for each name";
     private static final String SCAN_JA = scan("ja");
     private static final String SCAN_JB = scan("jb");
     private static final String SCAN_JC = scan("jc");
@@ -113,6 +125,48 @@ public class JoinOrderHintTest extends AbstractCairoTest {
                     """;
             assertRows("SELECT" + select + " ORDER BY v", rows);
             assertRows("SELECT /*+ join_order(t k2 k1) asof_linear(t q) */" + select + " ORDER BY v", rows);
+        });
+    }
+
+    @Test
+    public void testExplainShowsIgnoredHints() throws Exception {
+        assertMemoryLeak(() -> {
+            createChainTables();
+            // a statement that ignores a hint runs, and the notes of the batch engine say why
+            assertBatchPlan(hinted("x y") + " a.id aid, b.id bid FROM ja a JOIN jb b ON a.k = b.k", """
+                    -----------------------------------------
+                    | Id | Operation      | Table | Workers |
+                    -----------------------------------------
+                    |  0 | Projection     |       |       1 |
+                    |* 1 | └─Hash Join    |       |       1 |
+                    |  2 |   ├─Table Scan | ja    |       1 |
+                    |  3 |   └─Table Scan | jb    |       1 |
+                    -----------------------------------------
+
+                      0 - columns: [a.id AS aid, b.id AS bid]
+                      1 - condition: a.k = b.k
+
+                    Note
+                      - join_order(x y) ignored: no join has a different input for each name
+                    """);
+            // a SELECT that joins nothing has no order to lead
+            assertNotes(hinted("a") + " id FROM ja a", ignoredNote("a", NOT_MATCHED));
+            // the hint of the containing SELECT replaces that of the nested one, and orders the nested join
+            assertNotes(
+                    hinted("c b") + " * FROM (" + hinted("b c") + " b.id bid, c.id cid FROM jb b JOIN jc c ON b.m = c.m)",
+                    ignoredNote("b c", "a SELECT around it has a join_order hint")
+            );
+            // each hint of the statement has its own line, once also where the statement reads its SELECT twice
+            assertNotes(
+                    "WITH s AS (" + hinted("x") + " a.id aid, b.id bid FROM ja a JOIN jb b ON a.k = b.k)"
+                            + hinted("s2 y") + " s1.aid, s2.bid FROM s s1 JOIN s s2 ON s1.aid = s2.aid",
+                    ignoredNote("s2 y", NOT_MATCHED) + ignoredNote("x", NOT_MATCHED)
+            );
+            // an UPDATE shows the hints of the SELECT it reads
+            assertNotes(
+                    "UPDATE ja SET m = s.m FROM (" + hinted("x") + " b.k, c.m FROM jb b JOIN jc c ON b.m = c.m) s WHERE ja.k = s.k",
+                    ignoredNote("x", NOT_MATCHED)
+            );
         });
     }
 
@@ -175,19 +229,23 @@ public class JoinOrderHintTest extends AbstractCairoTest {
     public void testHintIgnoredWhenAnyNameMissesTheJoin() throws Exception {
         assertMemoryLeak(() -> {
             createChainTables();
-            for (String hint : new String[]{
-                    "join_order(c x a)", // no input is x
-                    "join_order(c b c)", // c twice
-                    "join_order(c jb a)", // jb is the table of b, not its alias
-                    "join_order(\"\" c b a)", // an empty name
-                    "join_order()", // no names
-                    "join_order", // no parameter list
-                    "join_order c b a", // four hints without parameters
-                    "join_order(c b a", // an unterminated list
-                    "join_order((c b a))", // a nested list
-            }) {
-                assertPlanOf("SELECT /*+ " + hint + " */" + CHAIN3, "SELECT" + CHAIN3);
-                assertRows("SELECT /*+ " + hint + " */" + CHAIN3 + " ORDER BY aid, bid, cid", CHAIN3_ROWS);
+            final String[][] hints = {
+                    {"join_order(c x a)", "c x a"}, // no input is x
+                    {"join_order(c b c)", "c b c"}, // c twice
+                    {"join_order(c jb a)", "c jb a"}, // jb is the table of b, not its alias
+                    {"join_order(\"\" c b a)", " c b a"}, // an empty name
+                    {"join_order()", ""}, // no names
+                    {"join_order", ""}, // no parameter list
+                    {"join_order c b a", ""}, // four hints without parameters
+            };
+            for (String[] hint : hints) {
+                assertHintIgnored("SELECT /*+ " + hint[0] + " */" + CHAIN3, "SELECT" + CHAIN3, hint[1], NOT_MATCHED);
+                assertRows("SELECT /*+ " + hint[0] + " */" + CHAIN3 + " ORDER BY aid, bid, cid", CHAIN3_ROWS);
+            }
+            // the parser finds no hint in an unterminated list and in a nested list, so EXPLAIN has none to show
+            for (String text : new String[]{"join_order(c b a", "join_order((c b a))"}) {
+                assertPlanOf("SELECT /*+ " + text + " */" + CHAIN3, "SELECT" + CHAIN3);
+                assertRows("SELECT /*+ " + text + " */" + CHAIN3 + " ORDER BY aid, bid, cid", CHAIN3_ROWS);
             }
         });
     }
@@ -213,11 +271,15 @@ public class JoinOrderHintTest extends AbstractCairoTest {
                     """ + indent(SCAN_JC, 24);
             assertPlan("SELECT" + select, plan);
             assertPlan("SELECT /*+ join_order(c s) */" + select, plan);
+            assertNotes("SELECT /*+ join_order(c s) */" + select, ignoredNote("c s", NOT_MATCHED));
             assertSizedRows("SELECT /*+ join_order(c s) */" + select + " ORDER BY aid, bid, cid", CHAIN3_ROWS);
-            // the inputs of a later comma group with a RIGHT join join as one unnamed input of the outer join, so the
-            // outer join ignores a hint that names them
+            // the inputs of a later comma group with a RIGHT join join as one unnamed input of the outer join, so that
+            // group takes a hint that names them, which here gives their written order, and no join takes one that
+            // names an input of each
             final String group = " count(), sum(a.id), sum(c.id), sum(d.id) FROM ja a, jc c RIGHT JOIN jd d ON c.n = d.n";
-            assertPlanOf("SELECT /*+ join_order(c d) */" + group, "SELECT" + group);
+            assertPlanOf(hinted("c d") + group, "SELECT" + group);
+            assertHintIgnored(hinted("d c") + group, "SELECT" + group, "d c", FORBIDDEN);
+            assertHintIgnored(hinted("a d") + group, "SELECT" + group, "a d", NOT_MATCHED);
             // c RIGHT JOIN d: (21, 31), (21, 32), (23, 31), (23, 32), (24, 33), (null, 34), (null, 35), each with the
             // four rows of a
             final String groupRows = """
@@ -235,9 +297,9 @@ public class JoinOrderHintTest extends AbstractCairoTest {
             createTemporalTables();
             // an ASOF step reads the timestamp of the first input
             final String asof = " t.v, q.p, k1.x FROM tt t ASOF JOIN tq q ON (k) JOIN tk1 k1 ON t.k = k1.k";
-            for (String hint : new String[]{"join_order(k1 t q)", "join_order(q t k1)", "join_order(k1)"}) {
-                assertPlanOf("SELECT /*+ " + hint + " */" + asof, "SELECT" + asof);
-                assertRows("SELECT /*+ " + hint + " */" + asof + " ORDER BY v", """
+            for (String names : new String[]{"k1 t q", "q t k1", "k1"}) {
+                assertHintIgnored(hinted(names) + asof, "SELECT" + asof, names, "an ASOF, LT, SPLICE or UNNEST join keeps the first input first");
+                assertRows(hinted(names) + asof + " ORDER BY v", """
                         v	p	x
                         1	100	1000
                         2	200	2000
@@ -247,7 +309,7 @@ public class JoinOrderHintTest extends AbstractCairoTest {
             // twap() reads the rows in the order of the designated timestamp, which the first input gives the join:
             // (1 * 1h + 2 * 1h) / 2h
             final String twap = " twap(t.v, t.ts), sum(k1.x) FROM tt t JOIN tk1 k1 ON t.k = k1.k";
-            assertPlanOf("SELECT /*+ join_order(k1 t) */" + twap, "SELECT" + twap);
+            assertHintIgnored(hinted("k1 t") + twap, "SELECT" + twap, "k1 t", "the query needs the designated timestamp of the first input");
             assertQuery("SELECT /*+ join_order(k1 t) */" + twap)
                     .noLeakCheck()
                     .noRandomAccess()
@@ -261,14 +323,35 @@ public class JoinOrderHintTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHintIgnoredWhereInputIsVolatile() throws Exception {
+        assertMemoryLeak(() -> {
+            createChainTables();
+            final String volatileReason = "an input or a condition may give other values when the join reads it again";
+            // a nested loop reads its inner input once per outer row, so the order decides how often rnd_int() runs
+            final String input = " a.id aid, b.id bid, c.id cid FROM ja a"
+                    + " JOIN (SELECT id, k, m, rnd_int(0, 9, 0) r FROM jb) b ON a.k = b.k JOIN jc c ON b.m = c.m WHERE b.r >= 0";
+            assertHintIgnored(hinted("c b a") + input, "SELECT" + input, "c b a", volatileReason);
+            assertRows(hinted("c b a") + input + " ORDER BY aid, bid, cid", CHAIN3_ROWS);
+            final String condition = CHAIN3 + " WHERE a.id + c.id > rnd_int(-9, 0, 0)";
+            assertHintIgnored(hinted("c b a") + condition, "SELECT" + condition, "c b a", volatileReason);
+            assertRows(hinted("c b a") + condition + " ORDER BY aid, bid, cid", CHAIN3_ROWS);
+            // the hint may name the first input first
+            assertNoneIgnored(hinted("a c b") + input);
+            // no step runs rnd_int() for a column the query does not read
+            assertNoneIgnored(hinted("c b a") + " a.id aid, b.id bid, c.id cid FROM ja a"
+                    + " JOIN (SELECT id, k, m, rnd_int(0, 9, 0) r FROM jb) b ON a.k = b.k JOIN jc c ON b.m = c.m");
+        });
+    }
+
+    @Test
     public void testHintIgnoredWhereJoinSemanticsForbidTheOrder() throws Exception {
         assertMemoryLeak(() -> {
             createChainTables();
             // a LEFT step joins after the input its key reads, whether the hint names that input after it or not at all
             final String left = " a.id aid, b.id bid, c.id cid FROM ja a LEFT JOIN jb b ON a.k = b.k JOIN jc c ON a.m = c.m";
-            for (String hint : new String[]{"join_order(b a c)", "join_order(c b)"}) {
-                assertPlanOf("SELECT /*+ " + hint + " */" + left, "SELECT" + left);
-                assertRows("SELECT /*+ " + hint + " */" + left + " ORDER BY aid, bid, cid", """
+            for (String names : new String[]{"b a c", "c b"}) {
+                assertHintIgnored(hinted(names) + left, "SELECT" + left, names, FORBIDDEN);
+                assertRows(hinted(names) + left + " ORDER BY aid, bid, cid", """
                         aid	bid	cid
                         1	11	21
                         1	11	24
@@ -278,13 +361,13 @@ public class JoinOrderHintTest extends AbstractCairoTest {
             }
             // an INNER step keyed on a column of a LEFT input joins after that input
             final String leftKey = " a.id aid, b.id bid, c.id cid FROM ja a LEFT JOIN jb b ON a.k = b.k JOIN jc c ON b.m = c.m";
-            assertPlanOf("SELECT /*+ join_order(a c b) */" + leftKey, "SELECT" + leftKey);
+            assertHintIgnored(hinted("a c b") + leftKey, "SELECT" + leftKey, "a c b", FORBIDDEN);
             assertRows("SELECT /*+ join_order(a c b) */" + leftKey + " ORDER BY aid, bid, cid", CHAIN3_ROWS);
             // a RIGHT step joins after every input before it, the one its key reads or another
             final String right = " a.id aid, b.id bid, c.id cid FROM ja a JOIN jb b ON a.k = b.k RIGHT JOIN jc c ON c.m = b.m";
-            for (String hint : new String[]{"join_order(c a b)", "join_order(b c a)"}) {
-                assertPlanOf("SELECT /*+ " + hint + " */" + right, "SELECT" + right);
-                assertRows("SELECT /*+ " + hint + " */" + right + " ORDER BY cid, aid, bid", """
+            for (String names : new String[]{"c a b", "b c a"}) {
+                assertHintIgnored(hinted(names) + right, "SELECT" + right, names, FORBIDDEN);
+                assertRows(hinted(names) + right + " ORDER BY cid, aid, bid", """
                         aid	bid	cid
                         1	11	21
                         4	14	21
@@ -294,19 +377,17 @@ public class JoinOrderHintTest extends AbstractCairoTest {
                         4	14	24
                         """);
             }
-            // a LATERAL input joins after the input it reads, and the first input stays first
+            // a LATERAL input joins after the input it reads
             final String lateral = " a.id aid, b.id bid, l.id cid FROM ja a JOIN jb b ON a.k = b.k CROSS JOIN LATERAL (SELECT id FROM jc WHERE jc.m = b.m) l";
-            for (String hint : new String[]{"join_order(a l b)", "join_order(b a l)"}) {
-                assertPlanOf("SELECT /*+ " + hint + " */" + lateral, "SELECT" + lateral);
-                assertRows("SELECT /*+ " + hint + " */" + lateral + " ORDER BY aid, bid, cid", CHAIN3_ROWS);
-            }
+            assertHintIgnored(hinted("a l b") + lateral, "SELECT" + lateral, "a l b", FORBIDDEN);
+            assertRows(hinted("a l b") + lateral + " ORDER BY aid, bid, cid", CHAIN3_ROWS);
             // UNNEST joins after the input whose array it reads
             execute("CREATE TABLE ua (id INT, k INT)");
             execute("INSERT INTO ua VALUES (1, 10), (2, 20)");
             execute("CREATE TABLE ub (id INT, k INT, arr DOUBLE[])");
             execute("INSERT INTO ub VALUES (11, 10, ARRAY[1.0, 2.0]), (12, 30, ARRAY[3.0])");
             final String unnest = " a.id aid, b.id bid, u.value FROM ua a JOIN ub b ON a.k = b.k, UNNEST(b.arr) u";
-            assertPlanOf("SELECT /*+ join_order(a u b) */" + unnest, "SELECT" + unnest);
+            assertHintIgnored(hinted("a u b") + unnest, "SELECT" + unnest, "a u b", FORBIDDEN);
             assertRows("SELECT /*+ join_order(a u b) */" + unnest + " ORDER BY aid, bid, value", """
                     aid	bid	value
                     1	11	1.0
@@ -315,7 +396,7 @@ public class JoinOrderHintTest extends AbstractCairoTest {
             // an INNER step keyed on a column of an ASOF input joins after that input
             createTemporalTables();
             final String asof = " t.v, q.p, k1.x FROM tt t ASOF JOIN tq q ON (k) JOIN tk1 k1 ON q.k = k1.k";
-            assertPlanOf("SELECT /*+ join_order(t k1 q) */" + asof, "SELECT" + asof);
+            assertHintIgnored(hinted("t k1 q") + asof, "SELECT" + asof, "t k1 q", FORBIDDEN);
             assertRows("SELECT /*+ join_order(t k1 q) */" + asof + " ORDER BY v", """
                     v	p	x
                     1	100	1000
@@ -421,6 +502,255 @@ public class JoinOrderHintTest extends AbstractCairoTest {
                     """;
             assertQuery("SELECT" + count).noLeakCheck().noRandomAccess().expectSize().onBothEngines().returns(rows);
             assertQuery("SELECT /*+ join_order(d a b) */" + count).noLeakCheck().noRandomAccess().expectSize().onBothEngines().returns(rows);
+        });
+    }
+
+    @Test
+    public void testHintMovesFirstInputOfParquetFiles() throws Exception {
+        final AtomicInteger openCount = new AtomicInteger();
+        final FilesFacade countingFf = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (Utf8s.endsWithAscii(name, ".parquet")) {
+                    openCount.incrementAndGet();
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(countingFf, () -> {
+            createChainTables();
+            for (String table : new String[]{"ja", "jb", "jc"}) {
+                encodeTable(table, table + ".parquet");
+            }
+            inputRoot = root;
+            final String select = """
+                     a.id aid, b.id bid, c.id cid
+                    FROM read_parquet('ja.parquet') a JOIN read_parquet('jb.parquet') b ON a.k = b.k JOIN read_parquet('jc.parquet') c ON b.m = c.m
+                    """;
+            assertPlan(hinted("c b a") + select, """
+                    SelectedRecord
+                        Hash Join Light
+                          condition: a.k=b.k
+                            Hash Join Light
+                              condition: b.m=c.m
+                                parquet page frame scan
+                                  columns: id,m
+                                Hash
+                                    parquet page frame scan
+                                      columns: id,k,m
+                            Hash
+                                parquet page frame scan
+                                  columns: id,k
+                    """);
+            for (String names : new String[]{"", "a b c", "a c b", "b a c", "b c a", "c a b", "c b a", "c"}) {
+                final String sql = (names.isEmpty() ? "SELECT" : hinted(names)) + select;
+                assertRows(sql + " ORDER BY aid, bid, cid", CHAIN3_ROWS);
+                for (QueryEngine queryEngine : QueryEngine.values()) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    try {
+                        assertNoneIgnored(sql);
+                        // a join opens one cursor over each input wherever the order places it, so that a file which
+                        // changes between two opens gives the join the same rows
+                        try (RecordCursorFactory factory = select(sql)) {
+                            openCount.set(0);
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                int rowCount = 0;
+                                while (cursor.hasNext()) {
+                                    rowCount++;
+                                }
+                                Assert.assertEquals(5, rowCount);
+                            }
+                            Assert.assertEquals(sql, 3, openCount.get());
+                        }
+                    } finally {
+                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testHintMovesFirstInputUnderSubqueryPredicates() throws Exception {
+        assertMemoryLeak(() -> {
+            createChainTables();
+            final String[][] predicates = {
+                    // jd holds the values 1000 and 3000 of c.n, not 2000
+                    {"c.n IN (SELECT n FROM jd)", "1	11	21\n1	11	24\n4	14	21\n4	14	24\n"},
+                    {"c.n NOT IN (SELECT n FROM jd)", "2	12	22\n"},
+                    // each a counts the rows of jb it matches: 1 for id 1, 2 for id 2, 1 for id 4
+                    {"a.id <= (SELECT count() FROM jb b2 WHERE b2.k = a.k)", "1	11	21\n1	11	24\n2	12	22\n"},
+                    // the least id of jd is 31 for c 21 and 33 for c 24; c 22 matches none
+                    {"c.id > (SELECT min(d.id) - 10 FROM jd d WHERE d.n = c.n)", "1	11	24\n4	14	24\n"},
+                    // c 21 finds the ids 31 and 32 of jd, c 24 the id 33
+                    {"EXISTS (SELECT 1 FROM jd d WHERE d.n = c.n AND d.id > a.id + 30)", "1	11	21\n1	11	24\n"},
+                    {"NOT EXISTS (SELECT 1 FROM jd d WHERE d.n = c.n AND d.id > a.id + 30)", "2	12	22\n4	14	21\n4	14	24\n"},
+            };
+            for (String[] predicate : predicates) {
+                // the page frame engine runs the scalar sub-queries alone
+                final boolean isBatchOnly = predicate[0].contains("IN (") || predicate[0].contains("EXISTS (");
+                final String rows = "aid	bid	cid\n" + predicate[1];
+                for (String names : new String[]{"", "a b c", "a c b", "b a c", "b c a", "c a b", "c b a", "c", "b"}) {
+                    final String sql = (names.isEmpty() ? "SELECT" : hinted(names)) + CHAIN3 + " WHERE " + predicate[0];
+                    for (QueryEngine queryEngine : QueryEngine.values()) {
+                        if (isBatchOnly && queryEngine != QueryEngine.BATCH) {
+                            continue;
+                        }
+                        sqlExecutionContext.setQueryEngine(queryEngine);
+                        try {
+                            assertNoneIgnored(sql);
+                            final StringSink actual = new StringSink();
+                            printSql(sql + " ORDER BY aid, bid, cid", actual);
+                            TestUtils.assertEquals(queryEngine + " " + sql, rows, actual);
+                        } finally {
+                            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testHintJoinsSubqueryStepsEarly() throws Exception {
+        // The hint does not name the sub-queries of EXISTS and IN. A join that follows it filters the only input such a
+        // sub-query reads, or joins the sub-query right after the last input it reads, but not ahead of an input that
+        // the query filters: behind it the sub-query probes fewer rows. Without a hint it joins last.
+        assertMemoryLeak(() -> {
+            createChainTables();
+            execute("CREATE TABLE f (m INT, x INT)");
+            execute("INSERT INTO f VALUES (100, 1), (500, 2)");
+            // b.m is 100 in the rows 11 and 14 of jb
+            final String in = CHAIN3 + " WHERE b.m IN (SELECT m FROM f)";
+            final String inRows = "1\t11\t21\n1\t11\t24\n4\t14\t21\n4\t14\t24\n";
+            assertOperators("SELECT" + in, "Hash Semi Join, Hash Join, Hash Join, ja, jb, jc, f", inRows);
+            assertOperators(hinted("x y") + in, "Hash Semi Join, Hash Join, Hash Join, ja, jb, jc, f", inRows);
+            assertOperators(hinted("a b c") + in, "Hash Join, Hash Join, ja, Hash Semi Join, jb, f, jc", inRows);
+            assertOperators(hinted("c b a") + in, "Hash Join, Hash Join, jc, Hash Semi Join, jb, f, ja", inRows);
+            assertBatchPlan(hinted("a b c") + in, """
+                    -------------------------------------------------
+                    | Id | Operation              | Table | Workers |
+                    -------------------------------------------------
+                    |  0 | Projection             |       |       1 |
+                    |* 1 | └─Hash Join            |       |       1 |
+                    |* 2 |   ├─Hash Join          |       |       1 |
+                    |  3 |   │ ├─Table Scan       | ja    |       1 |
+                    |  4 |   │ └─Projection       |       |       1 |
+                    |* 5 |   │   └─Hash Semi Join |       |       1 |
+                    |  6 |   │     ├─Table Scan   | jb    |       1 |
+                    |  7 |   │     └─Table Scan   | f     |       1 |
+                    |  8 |   └─Table Scan         | jc    |       1 |
+                    -------------------------------------------------
+
+                      0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                      1 - condition: b.m = c.m
+                      2 - condition: a.k = b.k
+                      4 - columns: [b.id, b.k, b.m]
+                      5 - condition: b.m = _xQdbA0.m
+                    """);
+            // the first input, whose rows the join streams
+            assertOperators(hinted("b a c") + in, "Hash Join, Hash Join, Hash Semi Join, jb, f, ja, jc", inRows);
+            assertOperators(
+                    hinted("c b a") + CHAIN3 + " WHERE b.m NOT IN (SELECT m FROM f)",
+                    "Hash Join, Hash Join, jc, Hash Anti Join, jb, f, ja",
+                    "2\t12\t22\n"
+            );
+            // both predicates filter jb: the second drops its row 11
+            assertOperators(
+                    hinted("a b c") + in + " AND b.id NOT IN (SELECT id - 20 FROM jd WHERE id < 33)",
+                    "Hash Join, Hash Join, ja, Hash Anti Join, Hash Semi Join, jb, f, jd, jc",
+                    "4\t14\t21\n4\t14\t24\n"
+            );
+            // a condition over two inputs: after both, before the third
+            assertOperators(
+                    hinted("a b c") + CHAIN3 + " WHERE EXISTS (SELECT * FROM f WHERE f.m = b.m AND f.x <> a.id)",
+                    "Hash Join, Hash Semi Join, Hash Join, ja, jb, f, jc",
+                    "4\t14\t21\n4\t14\t24\n"
+            );
+            // substring() fails for a negative length, so the condition decides only the rows the joins find
+            assertOperators(
+                    hinted("a b c") + CHAIN3 + " WHERE EXISTS (SELECT * FROM f WHERE f.m = b.m AND f.x <> length(substring('abc', 1, b.id)))",
+                    "Hash Semi Join, Hash Join, Hash Join, ja, jb, jc, f",
+                    inRows
+            );
+            // the filter of jc keeps the sub-query behind it, before or after jb
+            final String filtered = in + " AND c.id < 24";
+            final String filteredRows = "1\t11\t21\n4\t14\t21\n";
+            assertOperators(hinted("a b c") + filtered, "Hash Semi Join, Hash Join, Hash Join, ja, jb, jc, f", filteredRows);
+            assertOperators(hinted("c b a") + filtered, "Hash Join, Hash Semi Join, Hash Join, jc, jb, f, ja", filteredRows);
+            // a LEFT JOIN keeps the rows of a, so a predicate over a filters it before; one over b reads the rows the
+            // join NULL-extends, as that of a 3, and stays after it
+            final String left = " a.id aid, b.id bid, b.m cid FROM ja a LEFT JOIN jb b ON a.k = b.k WHERE ";
+            assertOperators(
+                    hinted("a b") + left + "a.m NOT IN (SELECT m FROM f)",
+                    "Hash Left Join, Hash Anti Join, ja, f, jb",
+                    "2\t12\t200\n2\t13\t300\n3\tnull\tnull\n4\t14\t100\n"
+            );
+            assertOperators(
+                    hinted("a b") + left + "b.m NOT IN (SELECT m FROM f)",
+                    "Hash Anti Join, Hash Left Join, ja, jb, f",
+                    "2\t12\t200\n2\t13\t300\n3\tnull\tnull\n"
+            );
+            // a RIGHT JOIN NULL-extends b for the c rows it finds no b for: the predicate reads those rows too
+            assertOperators(
+                    hinted("a b c") + " a.id aid, b.id bid, c.id cid FROM ja a JOIN jb b ON a.k = b.k RIGHT JOIN jc c ON b.m = c.m"
+                            + " WHERE b.m NOT IN (SELECT m FROM f)",
+                    "Hash Anti Join, Hash Right Join, Hash Join, ja, jb, jc, f",
+                    "null\tnull\t23\n2\t12\t22\n"
+            );
+        });
+    }
+
+    @Test
+    public void testHintMovesFirstInputUnderLateral() throws Exception {
+        assertMemoryLeak(() -> {
+            createChainTables();
+            final String joined = " a.id aid, b.id bid, l.x FROM ja a JOIN jb b ON a.k = b.k ";
+            assertPlan(hinted("b a l") + " a.id aid, b.id bid, l.id cid FROM ja a JOIN jb b ON a.k = b.k CROSS JOIN LATERAL (SELECT id FROM jc WHERE jc.m = b.m) l", """
+                    SelectedRecord
+                        Hash Join Light
+                          condition: l.__qdb_outer_ref__0_m1=b.m
+                            Hash Join Light
+                              condition: a.k=b.k
+                    """ + indent(SCAN_JB, 12) + """
+                                Hash
+                    """ + indent(SCAN_JA, 16) + """
+                            Hash
+                                SelectedRecord
+                    """ + indent(SCAN_JC, 16));
+            // a-b: (1, 11), (2, 12), (2, 13), (4, 14); b.m holds 100, 200, 300, 100 and jc.m matches 21 and 24, 22,
+            // none, 21 and 24
+            final String[][] laterals = {
+                    {"CROSS JOIN LATERAL (SELECT id x FROM jc WHERE jc.m = b.m) l",
+                            "1	11	21\n1	11	24\n2	12	22\n4	14	21\n4	14	24\n"},
+                    {"LEFT JOIN LATERAL (SELECT id x FROM jc WHERE jc.m = b.m) l ON true",
+                            "1	11	21\n1	11	24\n2	12	22\n2	13	null\n4	14	21\n4	14	24\n"},
+                    {"CROSS JOIN LATERAL (SELECT id x FROM jc WHERE jc.m = b.m ORDER BY id DESC LIMIT 1) l",
+                            "1	11	24\n2	12	22\n4	14	24\n"},
+                    {"LEFT JOIN LATERAL (SELECT sum(id) x FROM jc WHERE jc.m = b.m) l ON true",
+                            "1	11	45\n2	12	22\n2	13	null\n4	14	45\n"},
+                    {"CROSS JOIN LATERAL (SELECT count() x FROM jc WHERE jc.m = b.m) l",
+                            "1	11	2\n2	12	1\n2	13	0\n4	14	2\n"},
+                    // reads both inputs: the ids of jc above 20 + a.id
+                    {"CROSS JOIN LATERAL (SELECT count() x FROM jc WHERE jc.m = b.m AND jc.id > 20 + a.id) l",
+                            "1	11	1\n2	12	0\n2	13	0\n4	14	0\n"},
+            };
+            for (String[] lateral : laterals) {
+                for (String names : new String[]{"", "a b l", "b a l", "b a", "b"}) {
+                    final String sql = (names.isEmpty() ? "SELECT" : hinted(names)) + joined + lateral[0];
+                    for (QueryEngine queryEngine : QueryEngine.values()) {
+                        sqlExecutionContext.setQueryEngine(queryEngine);
+                        try {
+                            assertNoneIgnored(sql);
+                            final StringSink actual = new StringSink();
+                            printSql(sql + " ORDER BY aid, bid, x", actual);
+                            TestUtils.assertEquals(queryEngine + " " + sql, "aid	bid	x\n" + lateral[1], actual);
+                        } finally {
+                            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                        }
+                    }
+                }
+            }
         });
     }
 
@@ -688,10 +1018,40 @@ public class JoinOrderHintTest extends AbstractCairoTest {
                     Note
                       - operation 2 decides the filter from a value of _xQdbA0.id per key and whether another differs
                     """);
+            // the hint moves the first input too: the steps follow the inputs their conditions read, whichever leads
+            assertBatchPlan("SELECT /*+ join_order(c b a) */" + select, """
+                    ------------------------------------------------
+                    |  Id | Operation            | Table | Workers |
+                    ------------------------------------------------
+                    |   0 | Projection           |       |       1 |
+                    |*  1 | └─Hash Anti Join     |       |       1 |
+                    |*  2 |   ├─Hash Semi Join   |       |       1 |
+                    |*  3 |   │ ├─Hash Join      |       |       1 |
+                    |*  4 |   │ │ ├─Hash Join    |       |       1 |
+                    |   5 |   │ │ │ ├─Table Scan | jc    |       1 |
+                    |   6 |   │ │ │ └─Table Scan | jb    |       1 |
+                    |   7 |   │ │ └─Table Scan   | ja    |       1 |
+                    |   8 |   │ └─Projection     |       |       1 |
+                    |   9 |   │   └─Table Scan   | jd    |       1 |
+                    |  10 |   └─Projection       |       |       1 |
+                    |* 11 |     └─Table Scan     | jd    |       1 |
+                    ------------------------------------------------
+
+                       0 - columns: [a.id AS aid, b.id AS bid, c.id AS cid]
+                       1 - condition: c.n = _xQdbA1.__qdb_outer_ref__1_n
+                       2 - condition: c.n = _xQdbA0.__qdb_outer_ref__0_n
+                           filter: _xQdbA0.id != a.id
+                       3 - condition: b.k = a.k
+                       4 - condition: c.m = b.m
+                       8 - columns: [id, n AS __qdb_outer_ref__0_n]
+                      10 - columns: [n AS __qdb_outer_ref__1_n]
+                      11 - filter: id = 33
+
+                    Note
+                      - operation 2 decides the filter from a value of _xQdbA0.id per key and whether another differs
+                    """);
             sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
             try {
-                // the correlated sub-queries keep the first input first
-                assertPlanOf("SELECT /*+ join_order(c b a) */" + select, "SELECT" + select);
                 final String rows = """
                         aid	bid	cid
                         1	11	21
@@ -707,7 +1067,20 @@ public class JoinOrderHintTest extends AbstractCairoTest {
     }
 
     /**
-     * Asserts that the hinted query compiles to the plan of the query without the hint: the join ignores the hint.
+     * Asserts that the hinted query compiles to the plan of the query without the hint, and that EXPLAIN of the batch
+     * engine says why the join ignores the hint.
+     */
+    private void assertHintIgnored(String hintedSql, String sql, String names, String reason) throws Exception {
+        assertPlanOf(hintedSql, sql);
+        assertNotes(hintedSql, ignoredNote(names, reason));
+    }
+
+    private void assertNoneIgnored(String sql) throws Exception {
+        assertNotes(sql, "");
+    }
+
+    /**
+     * Asserts that the two queries compile to the same plan.
      */
     private static void assertPlanOf(String hintedSql, String sql) throws Exception {
         final StringSink expected = new StringSink();
@@ -765,6 +1138,14 @@ public class JoinOrderHintTest extends AbstractCairoTest {
         execute("INSERT INTO tk2 VALUES (1, 10000), (2, 20000)");
     }
 
+    private static String hinted(String names) {
+        return "SELECT /*+ join_order(" + names + ") */";
+    }
+
+    private static String ignoredNote(String names, String reason) {
+        return "  - join_order(" + names + ") ignored: " + reason + "\n";
+    }
+
     private static String indent(String text, int spaces) {
         final String pad = " ".repeat(spaces);
         final StringBuilder sb = new StringBuilder();
@@ -800,6 +1181,47 @@ public class JoinOrderHintTest extends AbstractCairoTest {
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try {
             assertPlan(sql, expectedPlan);
+        } finally {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        }
+    }
+
+    /**
+     * Asserts the lines about ignored hints of the batch engine's plan of the statement, none when empty.
+     */
+    private void assertNotes(String sql, String expectedNotes) throws Exception {
+        final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        try {
+            final StringSink plan = new StringSink();
+            printSql("EXPLAIN " + sql, plan);
+            final StringBuilder notes = new StringBuilder();
+            plan.toString().lines().filter(line -> line.contains(" ignored: ")).forEach(line -> notes.append(line).append('\n'));
+            Assert.assertEquals(plan.toString(), expectedNotes, notes.toString());
+        } finally {
+            sqlExecutionContext.setQueryEngine(previous);
+        }
+    }
+
+    /**
+     * Asserts the joins and scanned tables of the query's batch plan from its top, each join before its left and its
+     * right input, and the rows ordered by aid, bid and cid.
+     */
+    private void assertOperators(String sql, String expectedOperators, String expectedRows) throws Exception {
+        sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        try {
+            final StringSink plan = new StringSink();
+            printSql("EXPLAIN " + sql, plan);
+            final StringJoiner operators = new StringJoiner(", ");
+            for (String line : plan.toString().split("\n")) {
+                final String[] cells = line.split("\\|");
+                final String operator = cells.length == 5 ? cells[2].replaceAll("[└├─│]", "").strip() : "";
+                if (operator.endsWith("Join") || operator.endsWith("Scan")) {
+                    operators.add(operator.endsWith("Scan") ? cells[3].strip() : operator);
+                }
+            }
+            Assert.assertEquals(plan.toString(), expectedOperators, operators.toString());
+            assertQuery(sql + " ORDER BY aid, bid, cid").noLeakCheck().noRandomAccess().returns("aid\tbid\tcid\n" + expectedRows);
         } finally {
             sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         }

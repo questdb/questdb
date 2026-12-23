@@ -25,10 +25,7 @@
 package io.questdb.griffin.batch;
 
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.ImplicitCastException;
-import io.questdb.cairo.IndexType;
-import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
@@ -214,11 +211,15 @@ final class NativeSetLowering {
         if (ColumnType.isNull(keyType)) {
             final ObjList<Function> values = new ObjList<>(count);
             final IntList positions = new IntList(count);
-            for (int i = 0; i < count; i++) {
-                values.add(FunctionInstantiator.constantFunction((ConstantExpression) call.argumentAt(2 * i + 1)));
-                positions.add(call.argumentAt(2 * i + 1).getPosition());
+            try {
+                for (int i = 0; i < count; i++) {
+                    values.add(whenValue(call.argumentAt(2 * i + 1), scope, context));
+                    positions.add(call.argumentAt(2 * i + 1).getPosition());
+                }
+                scope.argument(ColumnType.INT, SwitchFunctionFactory.nullOperandBranch(values, positions, context));
+            } finally {
+                Misc.freeObjList(values);
             }
-            scope.argument(ColumnType.INT, SwitchFunctionFactory.nullOperandBranch(values, positions, context));
             for (int i = 0; i < count; i++) {
                 scope.argument(call.argumentAt(2 * i + 2), call.getDataType());
             }
@@ -236,19 +237,31 @@ final class NativeSetLowering {
         }
         final ColumnExpression local = scope.bindings().local(operand, keyType, key.getPosition());
         for (int i = 0; i < count; i++) {
-            final ConstantExpression when = (ConstantExpression) call.argumentAt(2 * i + 1);
+            final BoundExpression when = call.argumentAt(2 * i + 1);
             Function constant = null;
             FunctionExpression equality = null;
+            final Function value = whenValue(when, scope, context);
             try {
-                final Function value = FunctionInstantiator.constantFunction(when);
-                constant = switch (ColumnType.tagOf(keyType)) {
+                switch (ColumnType.tagOf(keyType)) {
+                    case ColumnType.ARRAY -> {
+                        final Function array = SwitchFunctionFactory.toOperandKey(value, when.getPosition(), keyType, context);
+                        if (array != null) {
+                            // = reads NULL and the literal ARRAY[] as arrays of a type
+                            equality = equality(local, ColumnType.isNull(array.getType()) ? scope.requireInstantiator(when).bindCast(when, keyType, when.getPosition(), context)
+                                    : typed(when, array.getType()), context);
+                        }
+                    }
                     case ColumnType.LONG128, ColumnType.LONG256, ColumnType.UUID ->
-                            SwitchFunctionFactory.toOperandKey(value, when.getPosition(), keyType, context);
-                    default -> SwitchFunctionFactory.getKey(keyType, value, when.getPosition(), key.getPosition(),
+                            constant = SwitchFunctionFactory.toOperandKey(value, when.getPosition(), keyType, context);
+                    default -> constant = SwitchFunctionFactory.getKey(keyType, value, when.getPosition(), key.getPosition(),
                             context.getCairoEngine().getConfiguration(), context);
-                };
+                }
             } catch (SqlException | ImplicitCastException e) {
                 equality = equality(local, when, context);
+            } finally {
+                if (constant == null) {
+                    Misc.free(value);
+                }
             }
             keys.add(constant);
             equalities.add(equality);
@@ -307,12 +320,11 @@ final class NativeSetLowering {
     }
 
     /** The overload of {@code =} that compares {@code key} with {@code when}, whose errors name the WHEN value. */
-    private static FunctionExpression equality(ColumnExpression key, ConstantExpression when, SqlExecutionContext context) throws SqlException {
-        final GenericRecordMetadata metadata = new GenericRecordMetadata()
-                .add(new TableColumnMetadata("key", key.getDataType(), IndexType.NONE, 0, false, null));
+    private static FunctionExpression equality(ColumnExpression key, BoundExpression when, SqlExecutionContext context) throws SqlException {
         final ObjList<Function> probes = new ObjList<>(2);
-        probes.add(FunctionResolver.createColumn(key.getPosition(), 0, metadata));
-        probes.add(FunctionInstantiator.constantFunction(when));
+        probes.add(FunctionResolver.createColumn(key.getPosition(), 0, key.getDataType(), false));
+        probes.add(when instanceof ConstantExpression constant ? FunctionInstantiator.constantFunction(constant)
+                : FunctionResolver.createColumn(when.getPosition(), 1, when.getDataType(), false));
         final IntList positions = new IntList(2);
         positions.add(key.getPosition());
         positions.add(when.getPosition());
@@ -563,6 +575,23 @@ final class NativeSetLowering {
             }
             return args.size() - 1;
         }, scope);
+    }
+
+    /** The constant {@code array} as an array of {@code type}, which the literal {@code ARRAY[]} takes where it is read. */
+    private static BoundExpression typed(BoundExpression array, int type) {
+        return array.getDataType() == type || !(array instanceof FunctionExpression call) ? array
+                : new FunctionExpression().of(call.getOverload(), call.getArguments(), call.getArgumentPositions(), type, call.getFunctionFlags(), call.getPosition());
+    }
+
+    /**
+     * The value of the constant {@code when}, for the caller to free: a plan holds a constant of some types, such as an
+     * array, as a call.
+     */
+    private static Function whenValue(BoundExpression when, NativeLoweringScope scope, SqlExecutionContext context) throws SqlException {
+        if (when instanceof ConstantExpression constant) {
+            return FunctionInstantiator.constantFunction(constant);
+        }
+        return scope.requireInstantiator(when).instantiate(when, scope.input(), context);
     }
 
     /** Reads the elements of a list from the functions of its arguments. */

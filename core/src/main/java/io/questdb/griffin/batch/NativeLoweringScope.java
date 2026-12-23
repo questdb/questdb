@@ -115,4 +115,12 @@ public record NativeLoweringScope(OutputSchema input, NativeProgramWriter writer
         }
         return context;
     }
+
+    /** The compiler of functions, which {@code expression} needs. */
+    FunctionInstantiator requireInstantiator(BoundExpression expression) throws SqlException {
+        if (instantiator == null) {
+            throw NativeExpressionLowering.unsupported(expression);
+        }
+        return instantiator;
+    }
 }

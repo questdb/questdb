@@ -43,13 +43,12 @@ import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * What the {@link NativeBindings} of a program are in one execution: the values of its slots, the server functions it
- * calls and the random sequence it draws from.
+ * What the {@link NativeBindings} of a program are in one execution: the values of its slots, the columns that Java
+ * computes and the random sequence it draws from.
  * <p>
  * {@link #open} computes the values of the slots, see {@link NativeSlotValues}, and {@link #openState} copies them into a
- * state of the program, so the states of an execution may evaluate on any thread; only a program with
- * {@link #isOrdered ordered} effects, a draw of the random sequence or a call of the server, evaluates on one thread, in
- * the order of its rows.
+ * state of the program, so the states of an execution may evaluate on any thread; only a program that draws
+ * from the random sequence or calls the server evaluates on one thread, in the order of its rows.
  */
 public final class NativeExecutionValues implements QuietCloseable {
     // the values between the columns and the outputs of a program may take this part of what a batch may take under a
@@ -58,7 +57,7 @@ public final class NativeExecutionValues implements QuietCloseable {
     private final NativeBindings bindings;
     private final ColumnView field = new ColumnView();
     private final ObjList<ColumnBuffer> fields = new ObjList<>();
-    private final NativeHost host;
+    private final ServerColumns serverColumns;
     private final NativeSlotValues slots;
     private @Nullable SqlExecutionContext context;
     private boolean isOpen;
@@ -69,43 +68,28 @@ public final class NativeExecutionValues implements QuietCloseable {
      */
     public NativeExecutionValues(NativeBindings bindings, FunctionInstantiator instantiator, OutputSchema input, SqlExecutionContext context) throws SqlException {
         this.bindings = bindings;
-        host = new NativeHost(bindings.getHostCalls(), instantiator, input, context);
+        serverColumns = new ServerColumns(bindings.getServerExpressions(), instantiator, input, context);
         try {
             final ExpressionPlanData.ScalarResults results = instantiator.getBatchScalarResults();
             slots = results != null ? results.share(bindings, instantiator, input, context)
                     : new NativeSlotValues(bindings.getSlots(), instantiator, input, context);
             slots.retain();
         } catch (Throwable th) {
-            Misc.free(host, th);
+            Misc.free(serverColumns, th);
             throw th;
         }
     }
 
-    /**
-     * The exception of the cell error at {@code address}, as {@link NativeExpressions#cellError} makes it, or the one a
-     * function of the server threw.
-     */
-    public RuntimeException cellError(long address) {
-        if ((Unsafe.getShort(address + NativeExpressions.CELL_ERROR_KIND_OFFSET) & 0xFFFF) != NativeExpressions.ERROR_HOST) {
-            return NativeExpressions.cellError(address);
-        }
-        final Throwable error = host.getError(Unsafe.getLong(address + NativeExpressions.CELL_ERROR_A_OFFSET));
-        if (error instanceof Error fatal) {
-            throw fatal;
-        }
-        return error instanceof RuntimeException exception ? exception : CairoException.critical(0).put(error.getMessage());
-    }
-
     @Override
     public void close() {
-        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(release(null), slots), host));
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(release(null), slots), serverColumns));
     }
 
     /**
      * Writes the descriptor of the field of number {@code index} that the program reads of a RECORD column, see
      * {@link NativeBindings#getFieldColumn}, for the {@code rowCount} rows of {@code records}, that column of the
      * batch: the INT each record holds, NULL where the row has none. The descriptors of the fields follow those of the
-     * columns of the input.
+     * server columns.
      */
     public void describeField(int index, ColumnView records, int rowCount, long descriptor) {
         ColumnBuffer values = fields.getQuiet(index);
@@ -128,38 +112,32 @@ public final class NativeExecutionValues implements QuietCloseable {
     }
 
     /**
-     * Evaluates the program for the {@code rowCount} rows of the columns at {@code columns}, those of {@code input}, into
-     * the values of {@code state}, see {@link NativeExpressions#outputs}, and returns the number of errors.
+     * Evaluates the program for the {@code rowCount} rows of the columns that {@code columns} describes, into the values of
+     * {@code state}, see {@link NativeExpressions#values}, and returns the rows that completed.
      */
-    public int evaluate(long state, BatchView input, long columns, int columnCount, int rowCount) {
-        return evaluate(state, input, columns, columnCount, rowCount, null);
+    public int evaluate(long state, long columns, int columnCount, int rowCount) {
+        return evaluate(state, columns, columnCount, rowCount, null);
     }
 
     /**
-     * As {@link #evaluate(long, BatchView, long, int, int)}, into {@code outputs}, if any. Those of a view that publishes
+     * As {@link #evaluate(long, long, int, int)}, into {@code outputs}, if any. Those of a view that publishes
      * may outlive the input.
      */
-    int evaluate(long state, BatchView input, long columns, int columnCount, int rowCount, @Nullable NativeOutputs outputs) {
+    int evaluate(long state, long columns, int columnCount, int rowCount, @Nullable NativeOutputs outputs) {
         final MemoryTracker limited = context != null ? context.getMemoryTracker() : null;
         final boolean isLimited = limited != null && limited.hasLimit();
         final long share = isLimited ? Math.max(limited.getBudget().getBatchShare() / SCRATCH_PART, 1) : 0;
         final long random = lendRandom(state);
         try {
-            NativeHost called = null;
-            if (!host.isEmpty()) {
-                host.of(input);
-                called = host;
-            }
             return NativeExpressions.evaluate(state, outputs != null ? outputs.getAddress() : 0, columns, columnCount, rowCount,
-                    outputs != null && outputs.allocation != null, share, called, isLimited ? limited : null);
+                    outputs != null && outputs.allocation != null, share);
         } finally {
             returnRandom(random);
         }
     }
 
-    /** Whether evaluating a row has an effect that shows, so that one state evaluates every row, in their order. */
-    public boolean isOrdered() {
-        return bindings.isRandom() || !host.isEmpty();
+    ServerColumns getServerColumns() {
+        return serverColumns;
     }
 
     /**
@@ -173,7 +151,7 @@ public final class NativeExecutionValues implements QuietCloseable {
                 isOpen = true;
                 this.context = context;
                 slots.start();
-                host.open(source, context);
+                serverColumns.open(source, context);
             }
             slots.open(source, context);
         } catch (QueryPendingException suspended) {
@@ -189,11 +167,12 @@ public final class NativeExecutionValues implements QuietCloseable {
      * kernel that cannot be prepared from its values, such as a malformed pattern.
      */
     public void openState(long state) throws SqlException {
-        final MemoryTracker tracker = context.getMemoryTracker();
-        slots.copyTo(state, tracker);
+        slots.copyTo(state);
         final long random = lendRandom(state);
         try {
-            NativeExpressions.open(state, tracker);
+            do {
+                NativeExpressions.open(state);
+            } while (NativeExpressions.nameCharacter(state));
         } finally {
             returnRandom(random);
         }
@@ -203,7 +182,7 @@ public final class NativeExecutionValues implements QuietCloseable {
             if (error != null) {
                 throw error;
             }
-            final RuntimeException valueError = cellError(address);
+            final RuntimeException valueError = NativeExpressions.cellError(address);
             if (valueError instanceof CairoException e && !e.isCritical()) {
                 // no row holds the value, so it is the query that is wrong at the position of the value
                 throw SqlException.$(e.getPosition(), e.getFlyweightMessage());
@@ -218,17 +197,17 @@ public final class NativeExecutionValues implements QuietCloseable {
             return failure;
         }
         isOpen = false;
-        failure = host.release(slots.release(failure));
+        failure = serverColumns.release(slots.release(failure));
         failure = Misc.freeObjListBestEffort(failure, fields);
         fields.clear();
         context = null;
         return failure;
     }
 
-    /** Rewinds {@code state} and the server's functions for another pass over the rows. */
+    /** Rewinds {@code state} and the functions of the server columns for another pass over the rows. */
     public void toTop(long state) {
         NativeExpressions.toTop(state);
-        host.toTop();
+        serverColumns.toTop();
     }
 
     /** Writes the descriptor of {@code column}, whose values are of {@code type}, except for its dictionary. */

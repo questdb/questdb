@@ -354,6 +354,11 @@ public class Unordered8Map implements Map, Reopenable {
         }
     }
 
+    /** Probes only when the current table can accept the entire batch without changing its layout. */
+    public long tryProbeLongBatch(long columnAddress, int rowCount, long output) {
+        return free > rowCount ? probeBatchUnsafe(columnAddress, 0, rowCount, output) : 0;
+    }
+
     @Override
     public MapRecordCursor newCursor() {
         Unordered8MapCursor c = new Unordered8MapCursor(record.clone(), this);

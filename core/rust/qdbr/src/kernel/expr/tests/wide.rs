@@ -372,22 +372,17 @@ fn failure_of(error: &CellError) -> Failure {
         .into_iter()
         .find(|&kind| kind as u16 == error.kind)
         .unwrap_or_else(|| panic!("{error:?}"));
-    let &CellError { a, b, c, d, e, .. } = error;
+    let args = [error.a, error.b, error.c, error.d, error.e];
     let has_text = matches!(
         kind,
         ErrorKind::InvalidIpv4 | ErrorKind::InconvertibleText | ErrorKind::InvalidNetwork
     );
     if !has_text {
-        return Failure { kind, args: [a, b, c, d, e], text: None };
+        return Failure { kind, args, text: None };
     }
-    let unit = if c as i32 == T::VARCHAR.code() { 1 } else { 2 };
-    // SAFETY: the text of a record lasts until the next evaluation; an empty
-    // one is not read.
-    let text = match b {
-        0 => vec![],
-        _ => unsafe { std::slice::from_raw_parts(a as *const u8, b as usize * unit) }.to_vec(),
-    };
-    Failure { kind, args: [0, b, c, d, e], text: Some(text) }
+    // SAFETY: the text of a record lasts until the next evaluation.
+    let text = unsafe { error.data() }.to_vec();
+    Failure { kind, args, text: Some(text) }
 }
 
 fn array<const N: usize>(cell: &Bytes) -> [u8; N] {
@@ -904,11 +899,10 @@ fn a_long256_reads_from_text_and_shows_as_text() {
             // whatever the first two characters are
             let digits: String = text.chars().skip(2).collect();
             if digits.chars().count() > 64 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
-                let units = text.encode_utf16().count() as i64;
                 let (string, long256) = (T::STRING.code() as i64, T::LONG256.code() as i64);
                 return fails(
                     ErrorKind::InconvertibleText,
-                    &[0, units, string, string | long256 << 32],
+                    &[string, string | long256 << 32],
                     Some(row[1]),
                 );
             }
@@ -1423,12 +1417,7 @@ fn an_ipv4_reads_from_text_and_shows_as_text() {
         let read = |cell: &Bytes| match text(ty, cell) {
             None => Ok(0),
             Some(text) => parsed(&text).ok_or_else(|| {
-                let units = if ty == T::VARCHAR {
-                    text.len()
-                } else {
-                    text.encode_utf16().count()
-                };
-                let args = [0, units as i64, ty.code() as i64];
+                let args = [ty.code() as i64];
                 fails(ErrorKind::InvalidIpv4, &args, Some(cell)).unwrap_err()
             }),
         };
@@ -1627,13 +1616,8 @@ fn a_network_holds_the_addresses_under_its_mask() {
             call.fixed = &fixed;
             call.imms = vec![17, 18];
             check(&call, |row| {
-                if let (Some(cell), None) = (row[at], network(row)) {
-                    let units = if ty == T::VARCHAR {
-                        cell.len()
-                    } else {
-                        cell.len() / 2
-                    };
-                    let args = [0, units as i64, ty.code() as i64, 17 + at as i64];
+                if let (Some(_), None) = (row[at], network(row)) {
+                    let args = [ty.code() as i64, 0, 17 + at as i64];
                     return fails(ErrorKind::InvalidNetwork, &args, Some(row[at]));
                 }
                 is(holds(row))

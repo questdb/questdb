@@ -233,7 +233,7 @@ fn a_column_error_leaves_null_in_a_text_output() {
     let tas = TestAllocatorState::new();
     let values = samples();
     let column = Column::varchar(&values);
-    let errors = [0i32, 8];
+    let errors = cell_errors(&[0, 8]);
     let desc = ColumnDesc {
         errors: errors.as_ptr() as u64,
         error_count: 2,
@@ -244,8 +244,12 @@ fn a_column_error_leaves_null_in_a_text_output() {
     expected[0] = None;
     expected[8] = None;
     assert_eq!(run(&mut state, &[desc], values.len()), [expected]);
-    assert_eq!(state.errors().len(), 2);
-    assert_eq!(state.errors()[1].b, 8);
+    // the cells of the output have the errors of the column's
+    let actual = state
+        .errors()
+        .iter()
+        .map(|error| CellError { data: 0, ..*error });
+    assert!(actual.eq(errors));
 }
 
 #[test]

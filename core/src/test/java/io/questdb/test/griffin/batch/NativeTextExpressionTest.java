@@ -552,7 +552,7 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
                 sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
                 try (RecordCursorFactory factory = select("SELECT v FROM t");
                      RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    state = NativeExpressions.createState(program, allocator, null);
+                    state = NativeExpressions.createState(program, allocator);
                     final ResultBatch batch = ResultBatch.of(cursor);
                     Assert.assertNotNull(batch);
                     Assert.assertTrue(batch.ensureRows());
@@ -568,8 +568,8 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
                             final ColumnView view = batch.denseColumn(0);
                             Assert.assertNotNull(view);
                             NativeExpressionComparison.describe(desc, view, ColumnType.VARCHAR);
-                            NativeExpressions.setBindList(state, 0, desc, count, null);
-                            NativeExpressions.open(state, null);
+                            NativeExpressions.setBindList(state, 0, desc, count);
+                            NativeExpressions.open(state);
                             NativeExpressions.evaluate(state, desc, 1, rows);
                             final long data = Unsafe.getLong(NativeExpressions.outputs(state) + NativeExpressions.OUTPUT_DESC_DATA_OFFSET);
                             for (int row = 0; row < rows; row++) {
@@ -605,12 +605,12 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
                     final long program = NativeExpressions.createProgram(allocator, writer.program(), writer.size());
                     long state = 0;
                     try (DirectByteSink field = new DirectByteSink(8, MemoryTag.NATIVE_DEFAULT)) {
-                        state = NativeExpressions.createState(program, allocator, null);
+                        state = NativeExpressions.createState(program, allocator);
                         for (int value : new int[]{0, 1}) {
                             field.clear();
                             field.putInt(value);
-                            NativeExpressions.setBind(state, 0, field.ptr(), field.size(), null);
-                            NativeExpressions.open(state, null);
+                            NativeExpressions.setBind(state, 0, field.ptr(), field.size());
+                            NativeExpressions.open(state);
                             Assert.assertEquals(value == 0 ? 1 : 0, NativeExpressions.errorCount(state));
                             if (value == 0) {
                                 final CairoException e = (CairoException) NativeExpressions.cellError(NativeExpressions.errors(state));
@@ -805,7 +805,7 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
         long state = 0;
         sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
         try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-            state = NativeExpressions.createState(program, allocator, null);
+            state = NativeExpressions.createState(program, allocator);
             final ResultBatch batch = ResultBatch.of(cursor);
             Assert.assertNotNull(batch);
             Assert.assertTrue(batch.ensureRows());
@@ -818,7 +818,7 @@ public class NativeTextExpressionTest extends AbstractCairoTest {
                     Assert.assertNotNull(view);
                     NativeExpressionComparison.describe(descs + (long) i * NativeExpressions.COLUMN_DESC_SIZE, view, factory.getMetadata().getColumnType(i));
                 }
-                NativeExpressions.open(state, null);
+                NativeExpressions.open(state);
                 NativeExpressions.evaluate(state, descs, columnCount, rows);
                 evaluated.check(state, rows);
             } finally {

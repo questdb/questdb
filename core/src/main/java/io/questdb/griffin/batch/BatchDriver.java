@@ -38,6 +38,7 @@ import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
@@ -924,7 +925,9 @@ final class BatchDriver implements QueryBudget.CapacityWaiter, QueryBudget.Recla
     private RunEnd step(boolean isConsumer) {
         final SegmentDelivery delivery = segment.getDelivery();
         final MorselScheduler scheduler = segment.scheduler();
-        final long runStart = segment.getTicks();
+        final TaskWait.Scope waits = TaskWait.scope();
+        // a consumer returns with the first batch it takes, so it reads the clock once a step yields none
+        long runStart = isConsumer && delivery.getBatchWriterCount() > 0 ? Numbers.LONG_NULL : segment.getTicks();
         while (true) {
             if (segment.isStopped()) {
                 return RunEnd.DONE;
@@ -932,11 +935,14 @@ final class BatchDriver implements QueryBudget.CapacityWaiter, QueryBudget.Recla
             if (segment.isDeliveryPaused()) {
                 return RunEnd.YIELDED;
             }
-            // only the consumer, which holds the connection, probes the socket
-            final int breakerState = circuitBreaker.getState(segment.getStartTime(), -1);
-            if (breakerState != SqlExecutionCircuitBreaker.STATE_OK) {
-                failDriver(task.generation, interruption(breakerState));
-                return RunEnd.DONE;
+            // a consumer returns once it published its batch, and checks before it produces the next one
+            if (!isConsumer || pending == null) {
+                // only the consumer, which holds the connection, probes the socket
+                final int breakerState = circuitBreaker.getState(segment.getStartTime(), -1);
+                if (breakerState != SqlExecutionCircuitBreaker.STATE_OK) {
+                    failDriver(task.generation, interruption(breakerState));
+                    return RunEnd.DONE;
+                }
             }
             if (pending != null) {
                 // a delivery that parks the driver does it under its lock, after which the run touches no state of it
@@ -998,11 +1004,11 @@ final class BatchDriver implements QueryBudget.CapacityWaiter, QueryBudget.Recla
             final DriverPipeline.Step progress;
             try {
                 openMorsel();
-                final TaskWait.Sink previous = TaskWait.enter(task);
+                final TaskWait.Sink previous = waits.enter(task);
                 try {
                     progress = delivery.produce(this);
                 } finally {
-                    TaskWait.enter(previous);
+                    waits.enter(previous);
                 }
             } catch (QueryPendingException e) {
                 if (task.wait != null) {
@@ -1032,7 +1038,9 @@ final class BatchDriver implements QueryBudget.CapacityWaiter, QueryBudget.Recla
                 continue;
             }
             if (progress == DriverPipeline.Step.NO_OUTPUT) {
-                if (segment.isYieldDue(runStart)) {
+                if (runStart == Numbers.LONG_NULL) {
+                    runStart = segment.getTicks();
+                } else if (segment.isYieldDue(runStart)) {
                     return RunEnd.YIELDED;
                 }
                 continue;
@@ -1125,9 +1133,10 @@ final class BatchDriver implements QueryBudget.CapacityWaiter, QueryBudget.Recla
         @Override
         void run(boolean isConsumer) {
             final RunEnd end;
-            final FiberCancellationSignal previousStop = SuspensionScope.getSupplementalCancellationSignal();
-            final long previousStopGeneration = SuspensionScope.getSupplementalCancellationSignalGeneration();
-            segment.enterStopSignal();
+            final SuspensionScope.CarrierScope scope = SuspensionScope.scope();
+            final FiberCancellationSignal previousStop = SuspensionScope.getSupplementalCancellationSignal(scope);
+            final long previousStopGeneration = SuspensionScope.getSupplementalCancellationSignalGeneration(scope);
+            segment.enterStopSignal(scope);
             try {
                 if (wait != null) {
                     final int reason = wait.getReason();
@@ -1155,6 +1164,7 @@ final class BatchDriver implements QueryBudget.CapacityWaiter, QueryBudget.Recla
                 }
                 return;
             } finally {
+                // the run may have moved to another carrier
                 SuspensionScope.enterSupplementalCancellationSignal(previousStop, previousStopGeneration);
             }
             switch (end) {

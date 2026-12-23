@@ -356,8 +356,9 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      * Fail-safe: a factory that does not override this reports {@code !isNonDeterministic()}, so an unknown shape
      * never enables an optimization that rewinds it.
      * <p>
-     * Only the legacy planner asks a factory, and this goes with the io.questdb.legacy package; the new planner
-     * derives the fact from the bound plan.
+     * The new planner asks only the factory of a table function, see
+     * {@link io.questdb.griffin.plan.logical.FunctionSourcePlan#isStableAcrossRewinds()}, and derives the fact of
+     * every other operator from the bound plan; the legacy planner asks every factory.
      */
     default boolean isStableAcrossRewinds() {
         return !isNonDeterministic();

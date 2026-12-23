@@ -52,13 +52,42 @@ public abstract class BufferOwner {
      * also keeps the memory tracker the storage is charged to. Null when that tracker has already been returned.
      */
     public final @Nullable QuietCloseable pin() {
+        return tryPin() ? new Pin(this) : null;
+    }
+
+    /**
+     * Pins the storage as {@link #pin()} does, for a reader that pins the storage of every batch and so allocates nothing
+     * for a pin: false when the tracker has already been returned. The reader ends each pin with one {@link #unpin}.
+     */
+    public final boolean tryPin() {
         retain();
         final MemoryTracker tracker = getMemoryTracker();
         if (tracker != null && !tracker.tryRetain()) {
             CairoException.rethrowCleanupFailure(release(null));
-            return null;
+            return false;
         }
-        return new Pin(this, tracker);
+        return true;
+    }
+
+    /**
+     * Ends one pin, from any thread, and returns {@code failure} with the failures of the release folded into it.
+     */
+    public final @Nullable Throwable unpin(@Nullable Throwable failure) {
+        // the storage keeps its tracker while a reader holds it, and may take another once released
+        final MemoryTracker tracker = getMemoryTracker();
+        try {
+            failure = release(failure);
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        if (tracker != null) {
+            try {
+                tracker.releaseRetained();
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        return failure;
     }
 
     /**
@@ -113,12 +142,10 @@ public abstract class BufferOwner {
     }
 
     private static final class Pin implements QuietCloseable {
-        private final @Nullable MemoryTracker tracker;
         private BufferOwner owner;
 
-        private Pin(BufferOwner owner, @Nullable MemoryTracker tracker) {
+        private Pin(BufferOwner owner) {
             this.owner = owner;
-            this.tracker = tracker;
         }
 
         @Override
@@ -126,20 +153,7 @@ public abstract class BufferOwner {
             if (owner != null) {
                 final BufferOwner released = owner;
                 owner = null;
-                Throwable failure = null;
-                try {
-                    failure = released.release(null);
-                } catch (Throwable th) {
-                    failure = th;
-                }
-                if (tracker != null) {
-                    try {
-                        tracker.releaseRetained();
-                    } catch (Throwable th) {
-                        failure = Misc.foldCleanupFailure(failure, th);
-                    }
-                }
-                CairoException.rethrowCleanupFailure(failure);
+                CairoException.rethrowCleanupFailure(released.unpin(null));
             }
         }
     }

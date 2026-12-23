@@ -367,9 +367,7 @@ final class SemiJoinReduction implements OptimiserPass {
             final JoinInput keySource = join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, keyColumnId));
             stepOrder = join.getOrderedInputs().indexOf(keySource) + 1;
         } else {
-            join = planNodes.joins.next().of(position);
-            join.addInput(planNodes.joinInputs.next().of(input, JoinKind.CROSS, null, position));
-            join.getOutput().copyFrom(input.getOutput());
+            join = context.joinOf(input, position);
             grouping.replaceInput(0, join);
             stepOrder = 1;
         }

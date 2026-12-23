@@ -28,10 +28,10 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::KernelResult;
 use crate::kernel::expr::errors::{ErrorKind, RowError};
-use crate::kernel::expr::ops::text::format::{digits_of, Number};
+use crate::kernel::expr::ops::text::format::{short_digits, signed};
 use crate::kernel::expr::ops::text::kernels::compute;
 use crate::kernel::expr::ops::text::limit_of;
-use crate::kernel::expr::ops::text::units::{store, Units};
+use crate::kernel::expr::ops::text::units::{store, Ascii, Units};
 use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op};
@@ -109,32 +109,23 @@ fn size_pretty(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     )
 }
 
-fn size_text(size: i64) -> Number {
+/// `SizePrettyFunctionFactory.toSizePretty`: the size in the largest unit it has
+/// one of, with a digit after the point.
+#[inline(always)]
+fn size_text(size: i64) -> Ascii<16> {
     // a negative number has the largest unit
     let unit = (size as u64).checked_ilog2().unwrap_or(0) as usize / 10;
     let value = size as f32 / (1u64 << (10 * unit)) as f32;
     // `Numbers.append` with one digit after the point
-    let tenths = ((value.abs() * 10.0) as f64 + 0.5) as i32;
-    let mut out = Number::EMPTY;
-    let mut push = |bytes: &[u8]| {
-        for &byte in bytes {
-            if let Some(to) = out.bytes.get_mut(out.len) {
-                *to = byte;
-                out.len += 1;
-            }
-        }
-    };
-    if value < 0.0 {
-        push(b"-");
-    }
-    let (digits, from) = digits_of(tenths as u64 / 10);
-    push(&digits[from..]);
-    push(&[b'.', b'0' + (tenths % 10) as u8, b' ']);
-    push(&b"BKMGTPE"[unit..=unit]);
-    if unit > 0 {
-        push(b"iB");
-    }
-    out
+    let tenths = ((value.abs() * 10.0) as f64 + 0.5) as u32;
+    // four digits at most
+    let (digits, count) = short_digits(tenths as u64 / 10);
+    let tenth = b'0' + (tenths % 10) as u8;
+    let end = [b'.', tenth, b' ', b"BKMGTPE"[unit], b'i', b'B', 0, 0];
+    let text = digits as u128 | (u64::from_le_bytes(end) as u128) << (8 * count);
+    let len = count + if unit > 0 { 6 } else { 4 };
+    let (text, len) = signed(text, len, value < 0.0);
+    Ascii { bytes: text.to_le_bytes(), len }
 }
 
 /// The bytes of a block character.

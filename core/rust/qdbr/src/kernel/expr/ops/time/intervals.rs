@@ -47,6 +47,7 @@ use std::simd::{Mask, Select};
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
+use crate::kernel::expr::ops::division::Divisor;
 use crate::kernel::expr::ops::kernels::{
     boolean, gather, is_true, lanes, map1, map2, scatter, splat, try_map1, Operand, ALL_LANES,
     LANES, V,
@@ -122,7 +123,7 @@ impl<'a> Span<'a> {
             }
             Self::Nanos(instants) => {
                 let instant = instants.gather(rows, enable);
-                let quotient = instant / splat(MICRO);
+                let quotient = const { Divisor::of(MICRO) }.div(instant);
                 let rest = instant - quotient * splat(MICRO);
                 let is_null = instant.simd_eq(splat(LONG_NULL));
                 // the lanes of a mask are -1 where it is set

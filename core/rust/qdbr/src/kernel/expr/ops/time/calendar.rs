@@ -36,7 +36,8 @@
 //! of a number below 2^51 multiplies by the reciprocal in floating point,
 //! which is exact, see [`quotient`]; one of any 64-bit number by a divisor
 //! that a query chooses multiplies by a prepared fixed-point reciprocal, see
-//! [`Divisor`].
+//! [`Divisor`](crate::kernel::expr::ops::division::Divisor), and so does one of
+//! a 32-bit number by a constant, see [`IntDivisor`].
 //!
 //! Every function holds for every 64-bit instant, those before 1970
 //! included: divisions round down. The smallest LONG is NULL, which the
@@ -46,6 +47,7 @@ use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
 use std::simd::{Mask, Select};
 
+use crate::kernel::expr::ops::division::{div_small, IntDivisor};
 use crate::kernel::expr::ops::kernels::{splat, LANES, V};
 use crate::kernel::expr::types::{nulls, SqlType};
 
@@ -181,23 +183,34 @@ impl Civil {
         // years from March 1, so that the leap day ends its year
         let n = (day + splat(DAYS_TO_EPOCH + ERAS * ERA_DAYS)).cast::<u32>();
         let n1 = splat(4) * n + splat(3);
-        let century = n1 / splat(146_097);
+        let century = const { IntDivisor::of(ERA_DAYS as u32) }.quotient(n1);
         let day_of_century = (n1 - century * splat(146_097)) >> splat(2);
         let n2 = splat(4) * day_of_century + splat(3);
+        // n2 / 1461 above the point, whose fraction times 1461 is n2 % 1461
         let p2 = n2.cast::<u64>() * splat(2_939_745);
-        let year_of_century = (p2 >> splat(32)).cast::<u32>();
-        let day_of_year = (p2.cast::<u32>() / splat(2_939_745)) >> splat(2);
-        let n3 = splat(2_141) * day_of_year + splat(197_913);
-        let month = (n3 >> splat(16)).cast::<i32>();
-        let day_of_month = ((n3 & splat(0xFFFF)) / splat(2_141)).cast::<i32>();
+        let year_of_century = (p2 >> splat(32)).cast::<i32>();
+        let fraction = p2 & splat(0xFFFF_FFFF);
+        let day_of_year = ((fraction * splat(1_461)) >> splat(34)).cast::<u32>();
+        // The paper multiplies by 2141 and splits the sum at 16 bits. Half of
+        // that leaves the day to a product of two numbers of 15 bits, for which
+        // x86 has a faster instruction, and which divides by 1071.
+        let n3 = splat(1_071) * day_of_year + splat(98_850);
+        let month = (n3 >> splat(15)).cast::<i32>();
+        let day_of_month = (((n3 & splat(0x7FFF)) * splat(61)) >> splat(16)).cast::<i32>();
         let day_of_year = day_of_year.cast::<i32>();
-        // January and February end the year that began in March before them
-        let is_next = day_of_year.simd_ge(splat(306));
+        // January and February end the year that began in March before them.
+        // The fraction tells them from the day 306 on without the day, which
+        // the year alone does not need.
+        let is_next = p2
+            .cast::<u32>()
+            .simd_ge(splat(306 * 4 * 2_939_745))
+            .cast::<i32>();
         let one = splat(1);
         let zero = splat(0);
-        let year = (splat(100) * century + year_of_century).cast::<i32>() - splat(YEARS)
+        let year = (splat(100) * century).cast::<i32>() + year_of_century - splat(YEARS)
             + is_next.select(one, zero);
-        let is_leap = is_leap_year(year);
+        let is_century = year_of_century.simd_eq(is_next.select(splat(99), zero));
+        let is_leap = is_leap_where(year, is_century);
         Self {
             year,
             month: is_next.select(month - splat(12), month),
@@ -220,8 +233,23 @@ impl Civil {
 /// `CommonUtils.isLeapYear`, for any 32-bit year.
 #[inline(always)]
 pub fn is_leap_year(year: V<i32>) -> Mask<i32, LANES> {
+    // The product with the inverse of 25 modulo 2^32 is a permutation of the
+    // INTs that takes the multiples of 25 to their quotients, and so the other
+    // numbers beyond these.
+    const INVERSE: i32 = -1_030_792_151;
+    const LAST: i32 = i32::MAX / 25;
+    let quotient = year * splat(INVERSE);
+    let is_multiple = (quotient + splat(LAST))
+        .cast::<u32>()
+        .simd_le(splat(2 * LAST as u32));
+    is_leap_where(year, is_multiple)
+}
+
+/// [`is_leap_year`], given which of the multiples of 4 are multiples of 25,
+/// and thus of 100.
+#[inline(always)]
+fn is_leap_where(year: V<i32>, is_century: Mask<i32, LANES>) -> Mask<i32, LANES> {
     // a multiple of 100 is one of 400 when it is one of 16
-    let is_century = (year % splat(100)).simd_eq(splat(0));
     (year & is_century.select(splat(15), splat(3))).simd_eq(splat(0))
 }
 
@@ -238,11 +266,13 @@ pub fn days_in_month(month: V<i32>, is_leap: Mask<i32, LANES>) -> V<i32> {
 #[inline(always)]
 pub fn days_before_month(month: V<i32>, is_leap: Mask<i32, LANES>) -> V<i32> {
     let february = is_leap.select(splat(1), splat(2));
-    ((splat(367) * month - splat(362)) / splat(12))
+    // (367 * month - 362) / 12
+    ((splat(489) * month - splat(480)) >> splat(4))
         - month.simd_gt(splat(2)).select(february, splat(0))
 }
 
-/// The eras that make every year [`day_of`] takes positive.
+/// The eras that make every year [`day_of`] takes positive, and less than
+/// 2^22 for [`div_small`].
 const DAY_OF_ERAS: i32 = 3500;
 
 /// The day number of the date of each lane, whose year is one of an instant or
@@ -251,13 +281,11 @@ const DAY_OF_ERAS: i32 = 3500;
 pub fn day_of(year: V<i32>, month: V<i32>, day: V<i32>) -> V<i32> {
     let is_leap = is_leap_year(year);
     // the years before this one, which are positive
-    let before = (year + splat(400 * DAY_OF_ERAS - 1)).cast::<u32>();
-    let century = before / splat(100);
+    let before = year + splat(400 * DAY_OF_ERAS - 1);
+    let century = div_small(before, 100);
     let days = splat(365) * before + (before >> splat(2)) - century + (century >> splat(2));
     // January 1 of the year 1 is the day -719162
-    days.cast::<i32>() - splat(719_162 + DAY_OF_ERAS * ERA_DAYS)
-        + days_before_month(month, is_leap)
-        + day
+    days - splat(719_162 + DAY_OF_ERAS * ERA_DAYS) + days_before_month(month, is_leap) + day
         - splat(1)
 }
 
@@ -265,7 +293,7 @@ pub fn day_of(year: V<i32>, month: V<i32>, day: V<i32>) -> V<i32> {
 /// whose leap days Java counts in wrapping 32-bit arithmetic.
 #[inline(always)]
 fn year_days(year: V<i32>, is_leap: Mask<i32, LANES>) -> V<i64> {
-    let century = year / splat(100);
+    let century = const { IntDivisor::of(100) }.div(year);
     let (one, two, three) = (splat(1), splat(2), splat(3));
     let before = ((year + three) >> two) - century + ((century + three) >> two) - one;
     let after = (year >> two) - century + (century >> two) - is_leap.select(one, splat(0));
@@ -334,88 +362,72 @@ pub fn shift_within_range(value: V<i64>, shift: V<i64>) -> V<i64> {
     is_beyond.select(bound, sum)
 }
 
-/// A divisor from 1 to 2^63 - 1 that a query chooses.
-#[derive(Copy, Clone, Debug)]
-pub struct Divisor {
-    pub value: i64,
-    /// `2^(63 + bits) / value`, rounded up, where `2^bits` is the smallest
-    /// power of two not below `value`. It exceeds the quotient by less than
-    /// 1, and so errs by less than `1 / value` on a dividend of 63 bits.
-    multiplier: u64,
-    /// `bits - 1`.
-    shift: u32,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::expr::ops::time::scalar::{self, Date, Millis, Scale};
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
 
-impl Divisor {
-    /// The divisor `value`, or `None` when it is not positive.
-    pub const fn new(value: i64) -> Option<Self> {
-        if value <= 0 {
-            return None;
-        }
-        if value == 1 {
-            // the high half of the product with 2^64 - 1 is the dividend
-            // less 1, or 0, so `floor_mod` asks for no quotient by 1
-            return Some(Self { value, multiplier: 0, shift: 0 });
-        }
-        let bits = 64 - (value as u64 - 1).leading_zeros();
-        let multiplier = (1u128 << (63 + bits)) / value as u128 + 1;
-        Some(Self {
-            value,
-            multiplier: multiplier as u64,
-            shift: bits - 1,
-        })
-    }
-
-    /// The constant divisor `value`, which is positive.
-    pub const fn of(value: i64) -> Self {
-        match Self::new(value) {
-            Some(divisor) => divisor,
-            None => panic!("a divisor is positive"),
+    #[test]
+    fn dates_match_the_scalar_calendar() {
+        const LAST: i32 = (i64::MAX / <Micros as Unit>::DAY) as i32;
+        // every day of 800 years, and days of every other era
+        let days: Vec<i32> = (-ERA_DAYS..ERA_DAYS)
+            .chain((Micros::MIN_DAY..=LAST).step_by(1_009))
+            .chain(LAST - LANES as i32..=LAST)
+            .collect();
+        for days in days.as_chunks::<LANES>().0 {
+            let civil = Civil::of(V::from_array(*days));
+            let lengths = civil.days_in_month();
+            // the eras of a million years, the most that `day_of` takes
+            let moved = [-2_500, 0, 2_500].map(|eras| {
+                let day = day_of(civil.year + splat(400 * eras), civil.month, civil.day);
+                day - splat(eras * ERA_DAYS)
+            });
+            for (lane, &day) in days.iter().enumerate() {
+                let date = Date::of::<Millis>(day as i64 * Millis::DAY);
+                let is_leap = scalar::is_leap_year(date.year);
+                assert_eq!(civil.year[lane], date.year, "{day}");
+                assert_eq!(civil.month[lane], date.month, "{day}");
+                assert_eq!(civil.day[lane], date.day, "{day}");
+                assert_eq!(civil.day_of_year[lane], date.day_of_year, "{day}");
+                assert_eq!(civil.is_leap.test(lane), is_leap, "{day}");
+                let length = scalar::days_in_month(date.month, is_leap);
+                assert_eq!(lengths[lane], length, "{day}");
+                assert_eq!(moved.map(|moved| moved[lane]), [day; 3], "{day}");
+            }
         }
     }
 
-    /// The quotient of each lane, rounded down.
-    #[inline(always)]
-    pub fn floor_div(self, dividend: V<i64>) -> V<i64> {
-        if self.value == 1 {
-            return dividend;
+    #[test]
+    fn years_of_any_int_match_the_scalar_calendar() {
+        let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+        for round in 0..100_000 {
+            let mut years = [0; LANES];
+            for (lane, year) in years.iter_mut().enumerate() {
+                // around the multiples of 25, the first and the last included
+                let multiple = match round {
+                    0 => i32::MIN / 25,
+                    1 => i32::MAX / 25,
+                    2..1_000 => round - 500,
+                    _ => rng.random_range(i32::MIN / 25..=i32::MAX / 25),
+                };
+                *year = (25 * multiple).saturating_add(lane as i32 - 4);
+            }
+            if round == 0 {
+                years[0] = i32::MIN;
+                years[1] = i32::MAX;
+            }
+            let year = V::from_array(years);
+            let is_leap = is_leap_year(year);
+            let micros = bounded_year_start::<Micros>(year, is_leap);
+            let nanos = bounded_year_start::<Nanos>(year, is_leap);
+            for (lane, year) in years.into_iter().enumerate() {
+                assert_eq!(is_leap.test(lane), scalar::is_leap_year(year), "{year}");
+                assert_eq!(micros[lane], Micros::bounded_year_start(year), "{year}");
+                assert_eq!(nanos[lane], Nanos::bounded_year_start(year), "{year}");
+            }
         }
-        let sign = dividend >> splat(63);
-        let magnitude = (dividend ^ sign).cast::<u64>();
-        let quotient = multiply_high(magnitude, self.multiplier) >> splat(self.shift as u64);
-        quotient.cast::<i64>() ^ sign
     }
-
-    /// The quotient of each lane, rounded towards 0, as Java's `/`.
-    #[inline(always)]
-    pub fn div(self, dividend: V<i64>) -> V<i64> {
-        if self.value == 1 {
-            return dividend;
-        }
-        let sign = dividend >> splat(63);
-        // 2^63 for the smallest LONG, whose quotient is exact as well when
-        // the divisor is even: its remainder is even, so not the largest
-        let magnitude = ((dividend ^ sign) - sign).cast::<u64>();
-        let quotient = multiply_high(magnitude, self.multiplier) >> splat(self.shift as u64);
-        (quotient.cast::<i64>() ^ sign) - sign
-    }
-
-    /// `Math.floorMod` of each lane, from 0 to the divisor less 1.
-    #[inline(always)]
-    pub fn floor_mod(self, dividend: V<i64>) -> V<i64> {
-        dividend - self.floor_div(dividend) * splat(self.value)
-    }
-}
-
-/// The high 64 bits of each product, from products of 32-bit halves: no
-/// instruction set multiplies vectors of 64-bit numbers to 128 bits.
-#[inline(always)]
-fn multiply_high(a: V<u64>, b: u64) -> V<u64> {
-    let low = splat(0xFFFF_FFFFu64);
-    let half = splat(32);
-    let (a_low, a_high) = (a & low, a >> half);
-    let (b_low, b_high) = (splat(b & 0xFFFF_FFFF), splat(b >> 32));
-    let middle = a_high * b_low + ((a_low * b_low) >> half);
-    let carry = a_low * b_high + (middle & low);
-    a_high * b_high + (middle >> half) + (carry >> half)
 }

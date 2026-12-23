@@ -22,8 +22,8 @@
  *
  ******************************************************************************/
 
-//! CASE and COALESCE over operands that all hold a value at every row: each
-//! arm, from the last to the first, replaces the values at the rows it takes,
+//! CASE, CHOOSE and COALESCE over operands that all hold a value at every row:
+//! each arm, from the last to the first, replaces the values at the rows it takes,
 //! by mask. Where the operands compute with light kernels alone, that costs
 //! less than to list the rows of each arm, to compute its operands there and
 //! to write them back row by row, which the evaluator does otherwise.
@@ -86,6 +86,57 @@ fn case_of<A: Cell>(
             rest.take(),
             #[inline(always)]
             |block| (is_true(condition.block(block)), value.block(block)),
+        )?;
+    }
+    Ok(())
+}
+
+/// The arm whose number the first argument holds, else the last argument when
+/// `has_else`, else `null`.
+pub fn choose(
+    cx: &mut Cx,
+    args: &Args,
+    out: &mut Vector,
+    has_else: bool,
+    null: &[u8; MAX_WIDTH],
+) -> KernelResult<()> {
+    match out.width() {
+        1 => choose_of::<u8>(cx, args, out, has_else, null),
+        2 => choose_of::<u16>(cx, args, out, has_else, null),
+        4 => choose_of::<u32>(cx, args, out, has_else, null),
+        8 => choose_of::<u64>(cx, args, out, has_else, null),
+        16 => choose_of::<[u64; 2]>(cx, args, out, has_else, null),
+        32 => choose_of::<[u64; 4]>(cx, args, out, has_else, null),
+        width => Err(KernelError::invalid(format!(
+            "no value is {width} bytes wide"
+        ))),
+    }
+}
+
+fn choose_of<A: Cell>(
+    cx: &mut Cx,
+    args: &Args,
+    out: &mut Vector,
+    has_else: bool,
+    null: &[u8; MAX_WIDTH],
+) -> KernelResult<()> {
+    let arms = args.len() - 1 - has_else as usize;
+    let index = Operand::<i32>::of(args.get(0)?, cx.rows)?;
+    let mut rest = Some(if has_else {
+        Operand::of(args.get(arms + 1)?, cx.rows)?
+    } else {
+        Operand::shared(null_value::<A>(null))
+    });
+    let values = out.dense::<A>(cx.rows)?;
+    for arm in 0..arms {
+        let value = Operand::<A>::of(args.get(arm + 1)?, cx.rows)?;
+        let number = splat(arm as i32);
+        replace(
+            cx.tier,
+            values,
+            rest.take(),
+            #[inline(always)]
+            |block| (index.block(block).simd_eq(number), value.block(block)),
         )?;
     }
     Ok(())

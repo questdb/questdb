@@ -36,17 +36,17 @@
 use crate::allocator::AcVec;
 use crate::kernel::error::{KernelError, KernelResult};
 use crate::kernel::expr::errors::{ErrorKind, RowError};
-use crate::kernel::expr::ops::kernels::{
-    boolean, is_true, map1, per_lane1, splat, try_map1, Lane, V,
-};
+use crate::kernel::expr::ops::division::{is_small, to_double, to_long, Divisor};
+use crate::kernel::expr::ops::kernels::{boolean, is_true, map1, splat, try_map1, Lane, V};
 use crate::kernel::expr::ops::{self, convert_arg, Family};
 use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op};
 use crate::kernel::expr::types::{null_bytes, nulls, tag, SqlType};
 use crate::kernel::expr::vector::Vector;
-use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+use crate::kernel::simd::Tier;
+use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdFloat, SimdInt, SimdUint};
-use std::simd::Select;
+use std::simd::{Select, StdFloat};
 
 const INT_NULL: i32 = nulls::INT;
 const LONG_NULL: i64 = nulls::LONG;
@@ -57,6 +57,20 @@ const MILLI_NANOS: i64 = 1_000_000;
 /// `NanosTimestampDriver.MAX_NANOS_DATE`: the largest DATE a nanosecond
 /// timestamp holds.
 const MAX_NANOS_DATE: i64 = i64::MAX / MILLI_NANOS;
+
+/// [`map1`] of a formula that the loop inlines whatever its size, see
+/// [`crate::kernel::expr::ops::kernels`].
+macro_rules! lanes {
+    ($cx:expr, $a:expr, $out:expr, |$v:ident $(: $t:ty)?| $body:expr) => {
+        map1(
+            $cx,
+            $a,
+            $out,
+            #[inline(always)]
+            move |$v $(: $t)?| $body,
+        )
+    };
+}
 
 /// A conversion whose rows cannot fail.
 const CONVERT: Kernel = Kernel::new("CONVERT", convert, false).light();
@@ -242,12 +256,12 @@ fn convert(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
     match mode {
         Mode::Cast => {
             if to == tag::IPV4 {
-                return map1(cx, a, out, |v: V<i32>| {
+                return lanes!(cx, a, out, |v: V<i32>| {
                     v.simd_eq(splat(INT_NULL)).select(splat(IPV4_NULL), v)
                 });
             }
             if from == tag::IPV4 && to == tag::INT {
-                return map1(cx, a, out, |v: V<i32>| {
+                return lanes!(cx, a, out, |v: V<i32>| {
                     v.simd_eq(splat(IPV4_NULL)).select(splat(INT_NULL), v)
                 });
             }
@@ -255,7 +269,7 @@ fn convert(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
         }
         Mode::Implicit | Mode::Compare => match to {
             tag::INT if from == tag::IPV4 => same::<i32>(cx, a, out),
-            tag::LONG if from == tag::IPV4 => map1(cx, a, out, |v: V<i32>| v.cast::<i64>()),
+            tag::LONG if from == tag::IPV4 => lanes!(cx, a, out, |v: V<i32>| v.cast::<i64>()),
             tag::DATE if source.is_timestamp() => primitive(cx, a, out, source, target),
             tag::DATE => number(cx, a, out, source),
             tag::TIMESTAMP if from == tag::DATE => primitive(
@@ -286,7 +300,7 @@ fn convert(cx: &mut Cx, args: &Args, out: &mut Vector) -> KernelResult<()> {
 
 /// The values of `a`, unchanged.
 fn same<T: Lane>(cx: &mut Cx, a: &Vector, out: &mut Vector) -> KernelResult<()> {
-    map1(cx, a, out, |v: V<T>| v)
+    lanes!(cx, a, out, |v: V<T>| v)
 }
 
 /// A number read as the LONG it holds.
@@ -355,19 +369,115 @@ pub(super) fn long_to_int(v: V<i64>) -> V<i32> {
         .select(splat(INT_NULL), v.cast::<i32>())
 }
 
+/// Whether one instruction converts a vector of longs to doubles or back,
+/// which x86-64 has since AVX-512 only.
+#[inline(always)]
+fn has_long_conversions(tier: Tier) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::kernel::simd::Isa;
+        matches!(tier.isa(), Isa::Avx512)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        true
+    }
+}
+
+/// Java's `(double) long` of each lane.
+#[inline(always)]
+pub(super) fn l2d(value: V<i64>) -> V<f64> {
+    if cfg!(target_arch = "aarch64") {
+        return value.cast();
+    }
+    // Each half of a long is the low half of the bits of a double, 2^52 plus
+    // the low half and 2^84 + 2^63 plus the high one times 2^32. Only the sum
+    // of the two rounds.
+    const LOW: f64 = (1u64 << 52) as f64;
+    const HIGH: f64 = ((1u128 << 84) + (1 << 63)) as f64;
+    let bits = value.cast::<u64>();
+    let low = V::<f64>::from_bits(bits & splat(0xFFFF_FFFF) | splat(LOW.to_bits()));
+    let high = V::<f64>::from_bits(bits >> splat(32) ^ splat(HIGH.to_bits()));
+    (high - splat(HIGH + LOW)) + low
+}
+
+/// Java's `(long) double` of each lane of a magnitude below 2^63. That of 2^63
+/// wraps to the smallest long, and the others hold garbage.
+#[inline(always)]
+pub(super) fn d2l(value: V<f64>) -> V<i64> {
+    if cfg!(target_arch = "aarch64") {
+        return value.cast();
+    }
+    // The unit of a double of this magnitude is 2^32: the low bits of the sum
+    // count the units nearest to the value, whose rest has at most 32 bits.
+    const HIGH: f64 = 1.5 * (1u128 << 84) as f64;
+    let whole = value.trunc();
+    let high = whole + splat(HIGH);
+    let rest = whole - (high - splat(HIGH));
+    (high.to_bits().cast::<i64>() << splat(32)) + to_long(rest)
+}
+
+/// [`l2d`] of each lane, of a magnitude of at most 2^51.
+#[inline(always)]
+pub(super) fn small_l2d(value: V<i64>) -> V<f64> {
+    if cfg!(target_arch = "aarch64") {
+        value.cast()
+    } else {
+        to_double(value)
+    }
+}
+
+/// Java's `(long) double` of each lane of a magnitude of at most 2^51 or a
+/// NaN; the others hold garbage.
+#[inline(always)]
+pub(super) fn small_d2l(value: V<f64>) -> V<i64> {
+    if cfg!(target_arch = "aarch64") {
+        value.cast()
+    } else {
+        value.is_nan().select(splat(0), to_long(value.trunc()))
+    }
+}
+
 /// `Numbers.longToFloat` of each lane.
 #[inline(always)]
-fn long_to_float(v: V<i64>) -> V<f32> {
-    v.simd_eq(splat(LONG_NULL))
-        .cast::<i32>()
-        .select(splat(f32::NAN), v.cast::<f32>())
+fn long_to_float<const IS_NATIVE: bool>(v: V<i64>) -> V<f32> {
+    let is_null = v.simd_eq(splat(LONG_NULL));
+    let value = if !IS_NATIVE && (is_small(v) | is_null).all() {
+        // the double is exact, so only its conversion rounds
+        to_double(v).cast::<f32>()
+    } else {
+        v.cast::<f32>()
+    };
+    is_null.cast::<i32>().select(splat(f32::NAN), value)
 }
 
 /// `Numbers.longToDouble` of each lane.
 #[inline(always)]
-fn long_to_double(v: V<i64>) -> V<f64> {
-    v.simd_eq(splat(LONG_NULL))
-        .select(splat(f64::NAN), v.cast::<f64>())
+fn long_to_double<const IS_NATIVE: bool>(v: V<i64>) -> V<f64> {
+    let value = if IS_NATIVE { v.cast() } else { l2d(v) };
+    v.simd_eq(splat(LONG_NULL)).select(splat(f64::NAN), value)
+}
+
+/// `Numbers.doubleToLong` of each lane: NULL for a NaN and past the range of a
+/// LONG, whose end 2^63 reads as the largest.
+#[inline(always)]
+fn double_to_long<const IS_NATIVE: bool>(value: V<f64>) -> V<i64> {
+    let end = splat(i64::MAX as f64);
+    if cfg!(target_arch = "aarch64") {
+        // the cast saturates
+        return in_range(value, i64::MIN as f64, i64::MAX as f64, LONG_NULL as f64).cast();
+    }
+    // 2^63 wraps to the smallest long, one past the largest
+    let is_end = value.simd_eq(end).to_simd();
+    if IS_NATIVE {
+        // the smallest long is NULL
+        let value = value.abs().simd_lt(end).select(value, -end);
+        // SAFETY: every lane is in [-2^63, 2^63).
+        return unsafe { value.to_int_unchecked::<i64>() } + is_end;
+    }
+    let is_long = value.abs().simd_le(end);
+    is_long.select(d2l(value) + is_end, splat(LONG_NULL))
 }
 
 /// Each lane of `value` in `[min, max]`, and `otherwise` in the others.
@@ -379,15 +489,38 @@ fn in_range(value: V<f64>, min: f64, max: f64, otherwise: f64) -> V<f64> {
 /// Java's `(int) double` of each lane, which the saturating cast matches,
 /// NaN to 0.
 #[inline(always)]
-fn d2i(value: V<f64>) -> V<i32> {
-    value.cast::<i32>()
+pub(super) fn d2i(value: V<f64>) -> V<i32> {
+    if cfg!(target_arch = "aarch64") {
+        // NEON converts vectors of doubles to longs only
+        let (min, max) = (splat(i32::MIN as i64), splat(i32::MAX as i64));
+        value.cast::<i64>().simd_clamp(min, max).cast::<i32>()
+    } else {
+        // x86-64 saturates lane by lane
+        let (min, max) = (splat(i32::MIN as f64), splat(i32::MAX as f64));
+        let value = value.is_nan().select(splat(0.0), value);
+        // SAFETY: every lane is in the range of an INT.
+        unsafe { value.simd_clamp(min, max).to_int_unchecked::<i32>() }
+    }
 }
 
-/// Each lane of a LONG divided by `unit`, NULL staying NULL: no instruction
-/// set divides vectors of LONG.
+/// Java's `(int) double` of the lanes in `[min, max]`, and `otherwise` in the
+/// others.
 #[inline(always)]
-fn long_div(v: V<i64>, unit: i64) -> V<i64> {
-    per_lane1(v, |v| if v == LONG_NULL { LONG_NULL } else { v / unit })
+fn d2i_in(value: V<f64>, min: i32, max: i32, otherwise: i32) -> V<i32> {
+    let value = in_range(value, min as f64, max as f64, otherwise as f64);
+    if cfg!(target_arch = "aarch64") {
+        value.cast::<i64>().cast::<i32>()
+    } else {
+        // SAFETY: every lane is in the range of an INT.
+        unsafe { value.to_int_unchecked::<i32>() }
+    }
+}
+
+/// Each lane of a LONG divided by `unit`, NULL staying NULL.
+#[inline(always)]
+fn long_div(v: V<i64>, unit: Divisor) -> V<i64> {
+    v.simd_eq(splat(LONG_NULL))
+        .select(splat(LONG_NULL), unit.div(v))
 }
 
 /// Converts a primitive `source` to a
@@ -403,12 +536,12 @@ fn primitive(
     let (from, to) = (source.tag(), target.tag());
     if from == TIMESTAMP {
         if to == DATE {
-            let unit = if source.is_timestamp_nano() {
+            let unit = Divisor::of(if source.is_timestamp_nano() {
                 MILLI_NANOS
             } else {
                 MILLI_MICROS
-            };
-            return map1(cx, a, out, move |v: V<i64>| long_div(v, unit));
+            });
+            return lanes!(cx, a, out, |v: V<i64>| long_div(v, unit));
         }
         if to == TIMESTAMP {
             if target.is_timestamp_nano() && source.is_timestamp_micro() {
@@ -418,6 +551,7 @@ fn primitive(
                     cx,
                     a,
                     out,
+                    #[inline(always)]
                     |v: V<i64>| {
                         let is_null = v.simd_eq(splat(LONG_NULL));
                         let fits = v.simd_ge(splat(i64::MIN / MICRO_NANOS))
@@ -430,7 +564,10 @@ fn primitive(
             }
             if target.is_timestamp_micro() && source.is_timestamp_nano() {
                 // CommonUtils.nanosToMicros
-                return map1(cx, a, out, |v: V<i64>| long_div(v, MICRO_NANOS));
+                return lanes!(cx, a, out, |v: V<i64>| long_div(
+                    v,
+                    const { Divisor::of(MICRO_NANOS) }
+                ));
             }
             return same::<i64>(cx, a, out);
         }
@@ -441,6 +578,7 @@ fn primitive(
                 cx,
                 a,
                 out,
+                #[inline(always)]
                 |v: V<i64>| {
                     let is_null = v.simd_eq(splat(LONG_NULL));
                     let fits = v.simd_ge(splat(-MAX_NANOS_DATE)) & v.simd_le(splat(MAX_NANOS_DATE));
@@ -451,7 +589,7 @@ fn primitive(
             );
         }
         // MicrosTimestampDriver.fromDate; vector multiplication wraps
-        return map1(cx, a, out, |v: V<i64>| {
+        return lanes!(cx, a, out, |v: V<i64>| {
             v.simd_eq(splat(LONG_NULL))
                 .select(v, v * splat(MILLI_MICROS))
         });
@@ -461,28 +599,40 @@ fn primitive(
             (BYTE, BYTE) | (BOOLEAN, BOOLEAN) => same::<u8>(cx, a, out),
             (SHORT, SHORT) | (CHAR, CHAR) => same::<u16>(cx, a, out),
             (INT, INT) | (FLOAT, FLOAT) => same::<u32>(cx, a, out),
-            (BYTE, SHORT) => map1(cx, a, out, |v: V<i8>| v.cast::<i16>()),
-            (BYTE, INT) => map1(cx, a, out, |v: V<i8>| v.cast::<i32>()),
-            (SHORT, INT) => map1(cx, a, out, |v: V<i16>| v.cast::<i32>()),
-            (BYTE, LONG) => map1(cx, a, out, |v: V<i8>| v.cast::<i64>()),
-            (SHORT, LONG) => map1(cx, a, out, |v: V<i16>| v.cast::<i64>()),
+            (BYTE, SHORT) => lanes!(cx, a, out, |v: V<i8>| v.cast::<i16>()),
+            (BYTE, INT) => lanes!(cx, a, out, |v: V<i8>| v.cast::<i32>()),
+            (SHORT, INT) => lanes!(cx, a, out, |v: V<i16>| v.cast::<i32>()),
+            (BYTE, LONG) => lanes!(cx, a, out, |v: V<i8>| v.cast::<i64>()),
+            (SHORT, LONG) => lanes!(cx, a, out, |v: V<i16>| v.cast::<i64>()),
             _ => same::<i64>(cx, a, out),
         };
     }
     // the conversions of `is_direct`; a BYTE or a SHORT is never the INT
     // NULL
     match (from, to) {
-        (SHORT, CHAR) => return map1(cx, a, out, |v: V<i16>| v.cast::<u16>()),
-        (INT, LONG) => return map1(cx, a, out, int_to_long),
-        (BYTE, FLOAT) => return map1(cx, a, out, |v: V<i8>| v.cast::<f32>()),
-        (SHORT, FLOAT) => return map1(cx, a, out, |v: V<i16>| v.cast::<f32>()),
-        (INT, FLOAT) => return map1(cx, a, out, int_to_float),
-        (LONG | DATE | TIMESTAMP, FLOAT) => return map1(cx, a, out, long_to_float),
-        (BYTE, DOUBLE) => return map1(cx, a, out, |v: V<i8>| v.cast::<f64>()),
-        (SHORT, DOUBLE) => return map1(cx, a, out, |v: V<i16>| v.cast::<f64>()),
-        (INT, DOUBLE) => return map1(cx, a, out, int_to_double),
-        (LONG | DATE | TIMESTAMP, DOUBLE) => return map1(cx, a, out, long_to_double),
-        (FLOAT, DOUBLE) => return map1(cx, a, out, |v: V<f32>| v.cast::<f64>()),
+        (SHORT, CHAR) => return lanes!(cx, a, out, |v: V<i16>| v.cast::<u16>()),
+        (INT, LONG) => return lanes!(cx, a, out, |v| int_to_long(v)),
+        (BYTE, FLOAT) => return lanes!(cx, a, out, |v: V<i8>| v.cast::<f32>()),
+        (SHORT, FLOAT) => return lanes!(cx, a, out, |v: V<i16>| v.cast::<f32>()),
+        (INT, FLOAT) => return lanes!(cx, a, out, |v| int_to_float(v)),
+        (LONG | DATE | TIMESTAMP, FLOAT) => {
+            return if has_long_conversions(cx.tier) {
+                lanes!(cx, a, out, |v| long_to_float::<true>(v))
+            } else {
+                lanes!(cx, a, out, |v| long_to_float::<false>(v))
+            }
+        }
+        (BYTE, DOUBLE) => return lanes!(cx, a, out, |v: V<i8>| v.cast::<f64>()),
+        (SHORT, DOUBLE) => return lanes!(cx, a, out, |v: V<i16>| v.cast::<f64>()),
+        (INT, DOUBLE) => return lanes!(cx, a, out, |v| int_to_double(v)),
+        (LONG | DATE | TIMESTAMP, DOUBLE) => {
+            return if has_long_conversions(cx.tier) {
+                lanes!(cx, a, out, |v| long_to_double::<true>(v))
+            } else {
+                lanes!(cx, a, out, |v| long_to_double::<false>(v))
+            }
+        }
+        (FLOAT, DOUBLE) => return lanes!(cx, a, out, |v: V<f32>| v.cast::<f64>()),
         _ => {}
     }
     if from == FLOAT {
@@ -492,7 +642,7 @@ fn primitive(
         return from_floating(cx, a, out, false, to, |v: V<f64>| v);
     }
     if from == BOOLEAN && to == CHAR {
-        return map1(cx, a, out, |v: V<u8>| {
+        return lanes!(cx, a, out, |v: V<u8>| {
             is_true(v)
                 .cast::<i16>()
                 .select(splat(b'T' as u16), splat(b'F' as u16))
@@ -504,6 +654,7 @@ fn primitive(
                 cx,
                 a,
                 out,
+                #[inline(always)]
                 |c: V<u16>| {
                     let lower = c | splat(0x20);
                     // '1', 'T' and 't' are true, '0', 'F' and 'f' false
@@ -547,13 +698,14 @@ fn narrow<T: Lane>(
 ) -> KernelResult<()> {
     use tag::*;
     match to {
-        BOOLEAN => map1(cx, a, out, move |v: V<T>| long_to_boolean(read(v))),
-        BYTE => map1(cx, a, out, move |v: V<T>| read(v).cast::<i8>()),
-        SHORT => map1(cx, a, out, move |v: V<T>| read(v).cast::<i16>()),
-        CHAR => map1(cx, a, out, move |v: V<T>| read(v).cast::<u16>()),
-        INT => map1(cx, a, out, move |v: V<T>| long_to_int(read(v))),
-        FLOAT => map1(cx, a, out, move |v: V<T>| long_to_float(read(v))),
-        DOUBLE => map1(cx, a, out, move |v: V<T>| long_to_double(read(v))),
+        BOOLEAN => lanes!(cx, a, out, |v: V<T>| long_to_boolean(read(v))),
+        BYTE => lanes!(cx, a, out, |v: V<T>| read(v).cast::<i8>()),
+        SHORT => lanes!(cx, a, out, |v: V<T>| read(v).cast::<i16>()),
+        CHAR => lanes!(cx, a, out, |v: V<T>| read(v).cast::<u16>()),
+        INT => lanes!(cx, a, out, |v: V<T>| long_to_int(read(v))),
+        // only a BOOLEAN reaches these
+        FLOAT => lanes!(cx, a, out, |v: V<T>| long_to_float::<false>(read(v))),
+        DOUBLE => lanes!(cx, a, out, |v: V<T>| long_to_double::<false>(read(v))),
         LONG | DATE | TIMESTAMP => map1(cx, a, out, read),
         _ => Err(KernelError::invalid(format!(
             "no conversion of a number to tag {to}"
@@ -573,6 +725,7 @@ fn from_char<R: Lane>(
         cx,
         a,
         out,
+        #[inline(always)]
         |c: V<u16>| {
             // a CHAR below '0' wraps above 9
             let digit = c - splat(b'0' as u16);
@@ -594,36 +747,192 @@ fn from_floating<T: Lane>(
 ) -> KernelResult<()> {
     use tag::*;
     match to {
-        BOOLEAN => map1(cx, a, out, move |v: V<T>| {
+        BOOLEAN => lanes!(cx, a, out, |v: V<T>| {
             let d = read(v);
             boolean(d.is_finite() & d.simd_ne(splat(0.0)))
         }),
-        BYTE => map1(cx, a, out, move |v: V<T>| {
-            d2i(in_range(read(v), i8::MIN as f64, i8::MAX as f64, 0.0)).cast::<i8>()
+        BYTE => lanes!(cx, a, out, |v: V<T>| d2i_in(
+            read(v),
+            i8::MIN as i32,
+            i8::MAX as i32,
+            0
+        )
+        .cast::<i8>()),
+        SHORT => lanes!(cx, a, out, |v: V<T>| d2i_in(
+            read(v),
+            i16::MIN as i32,
+            i16::MAX as i32,
+            0
+        )
+        .cast::<i16>()),
+        CHAR => lanes!(cx, a, out, |v: V<T>| d2i(read(v)).cast::<u16>()),
+        // the end of the range of a FLOAT is 2^31, which reads as the largest
+        // INT
+        INT if is_float => lanes!(cx, a, out, |v: V<T>| {
+            let end = i32::MAX as f32 as f64;
+            d2i(in_range(read(v), i32::MIN as f64, end, INT_NULL as f64))
         }),
-        SHORT => map1(cx, a, out, move |v: V<T>| {
-            d2i(in_range(read(v), i16::MIN as f64, i16::MAX as f64, 0.0)).cast::<i16>()
-        }),
-        CHAR => map1(cx, a, out, move |v: V<T>| d2i(read(v)).cast::<u16>()),
-        INT => {
-            let max = if is_float {
-                i32::MAX as f32 as f64
-            } else {
-                i32::MAX as f64
-            };
-            map1(cx, a, out, move |v: V<T>| {
-                d2i(in_range(read(v), i32::MIN as f64, max, INT_NULL as f64))
-            })
-        }
-        FLOAT => map1(cx, a, out, move |v: V<T>| {
+        INT => lanes!(cx, a, out, |v: V<T>| d2i_in(
+            read(v),
+            i32::MIN,
+            i32::MAX,
+            INT_NULL
+        )),
+        FLOAT => lanes!(cx, a, out, |v: V<T>| {
             in_range(read(v), -(f32::MAX as f64), f32::MAX as f64, f64::NAN).cast::<f32>()
         }),
         DOUBLE => map1(cx, a, out, read),
-        LONG | DATE | TIMESTAMP => map1(cx, a, out, move |v: V<T>| {
-            in_range(read(v), i64::MIN as f64, i64::MAX as f64, LONG_NULL as f64).cast::<i64>()
-        }),
+        LONG | DATE | TIMESTAMP if has_long_conversions(cx.tier) => {
+            lanes!(cx, a, out, |v: V<T>| double_to_long::<true>(read(v)))
+        }
+        LONG | DATE | TIMESTAMP => lanes!(cx, a, out, |v: V<T>| double_to_long::<false>(read(v))),
         _ => Err(KernelError::invalid(format!(
             "no conversion of a floating value to tag {to}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::expr::ops::kernels::LANES;
+    use rand::rngs::StdRng;
+    use rand::{Rng, RngExt, SeedableRng};
+
+    const ROUNDS: usize = 20_000;
+    const SMALL: i64 = 1 << 51;
+
+    /// Longs of every magnitude, among them the ends of every range and the
+    /// values halfway between two doubles.
+    fn longs() -> Vec<i64> {
+        let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+        let mut values = vec![0, i64::MIN, i64::MAX];
+        for bits in 0..63 {
+            let power = 1i64 << bits;
+            let half = power >> 53;
+            values.extend([-1, 0, 1, half, half - 1, half + 1].map(|near| power + near));
+            values.extend([-power, -power - 1, 1 - power, 3 * half - power]);
+        }
+        values.extend((0..ROUNDS).map(|_| rng.next_u64() as i64 >> rng.random_range(0..64)));
+        values
+    }
+
+    /// Doubles with and without a fraction, of every sign and magnitude.
+    fn doubles() -> Vec<f64> {
+        let mut rng = StdRng::seed_from_u64(crate::kernel::test_seed());
+        let mut values = vec![f64::NAN, f64::from_bits(0xFFF8_0000_0000_0F0F)];
+        for long in longs() {
+            let value = long as f64;
+            values.extend([value, value.next_up(), value.next_down(), value + 0.5]);
+            values.push(value * rng.random::<f64>());
+        }
+        for value in [
+            f64::INFINITY,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            5e-324,
+            0.0,
+            1e300,
+        ] {
+            values.extend([value, -value]);
+        }
+        values
+    }
+
+    /// Calls `check` with each vector of `values`.
+    fn for_vectors<T: Lane>(mut values: Vec<T>, check: impl Fn([T; LANES])) {
+        values.resize(values.len().next_multiple_of(LANES), T::default());
+        values.as_chunks::<LANES>().0.iter().for_each(|x| check(*x));
+    }
+
+    #[test]
+    fn doubles_convert_to_ints_as_scalars() {
+        for_vectors(doubles(), |x| {
+            assert_eq!(
+                d2i(V::from_array(x)).to_array(),
+                x.map(|x| x as i32),
+                "{x:?}"
+            );
+            for (min, max) in [(-128, 127), (-32_768, 32_767), (i32::MIN, i32::MAX)] {
+                let expected = x.map(|x| {
+                    let is_in = x >= min as f64 && x <= max as f64;
+                    if is_in {
+                        x as i32
+                    } else {
+                        77
+                    }
+                });
+                let ints = d2i_in(V::from_array(x), min, max, 77);
+                assert_eq!(ints.to_array(), expected, "{x:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn doubles_convert_to_longs_as_scalars() {
+        for_vectors(doubles(), |x| {
+            let vector = V::from_array(x);
+            let expected = x.map(|x| {
+                if x.abs() <= i64::MAX as f64 {
+                    x as i64
+                } else {
+                    LONG_NULL
+                }
+            });
+            assert_eq!(
+                double_to_long::<false>(vector).to_array(),
+                expected,
+                "{x:?}"
+            );
+            assert_eq!(double_to_long::<true>(vector).to_array(), expected, "{x:?}");
+            let (longs, small) = (d2l(vector), small_d2l(vector));
+            for (lane, x) in x.into_iter().enumerate() {
+                if x.abs() < i64::MAX as f64 {
+                    assert_eq!(longs[lane], x as i64, "{x}");
+                }
+                if x.abs() <= SMALL as f64 || x.is_nan() {
+                    assert_eq!(small[lane], x as i64, "{x}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn longs_convert_to_floating_as_scalars() {
+        for_vectors(longs(), |x| {
+            let vector = V::from_array(x);
+            let doubles = x.map(|x| (x as f64).to_bits());
+            assert_eq!(l2d(vector).to_bits().to_array(), doubles, "{x:?}");
+            let small = small_l2d(vector).to_bits();
+            for (lane, x) in x.into_iter().enumerate() {
+                if x.unsigned_abs() <= SMALL as u64 {
+                    assert_eq!(small[lane], doubles[lane], "{x}");
+                }
+            }
+            for converted in [
+                long_to_double::<false>(vector),
+                long_to_double::<true>(vector),
+            ] {
+                for (lane, x) in x.into_iter().enumerate() {
+                    assert_eq!(converted[lane].is_nan(), x == LONG_NULL, "{x}");
+                    assert!(x == LONG_NULL || converted[lane] == x as f64, "{x}");
+                }
+            }
+        });
+        // vectors of small values alone take a path of their own
+        let small = longs()
+            .into_iter()
+            .filter(|x| x.unsigned_abs() <= SMALL as u64);
+        for_vectors(longs().into_iter().chain(small).collect(), |x| {
+            for converted in [
+                long_to_float::<false>(V::from_array(x)),
+                long_to_float::<true>(V::from_array(x)),
+            ] {
+                for (lane, x) in x.into_iter().enumerate() {
+                    assert_eq!(converted[lane].is_nan(), x == LONG_NULL, "{x}");
+                    assert!(x == LONG_NULL || converted[lane] == x as f32, "{x}");
+                }
+            }
+        });
     }
 }

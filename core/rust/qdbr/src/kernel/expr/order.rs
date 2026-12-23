@@ -23,7 +23,7 @@
  ******************************************************************************/
 
 //! The order in which rows evaluate the calls that act on something they
-//! share: the random sequence of the execution, and the host.
+//! share: the random sequence of the execution.
 //!
 //! Java evaluates a projection with such a call row by row, and the columns of
 //! a row from left to right, so the first random call of row 1 draws after the

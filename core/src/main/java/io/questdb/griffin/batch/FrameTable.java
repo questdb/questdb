@@ -49,15 +49,17 @@ import org.jetbrains.annotations.Nullable;
  */
 final class FrameTable implements QuietCloseable {
     private final SharedOpen<SqlExecutionContext> opens = new SharedOpen<>(this::open, this::release);
+    // the frames, which each execution that asks for them builds again, see #frames
+    private final ConcurrentTimeFrameState state = new ConcurrentTimeFrameState();
     private SqlExecutionContext context;
     // the decompressed pages the decode of the largest Parquet frame holds in this execution, or -1 before it is measured
     private long decodePageBytes = -1;
     // the most native bytes the decoded frames of one frame lookup took at once in this execution, 0 before measured
     private long frameBytes;
+    private boolean hasFrames;
     private int maxRows;
     private int minRows;
     private TableScan scan;
-    private ConcurrentTimeFrameState state;
     private MemoryTracker tracker;
     private int workerCount;
 
@@ -78,17 +80,16 @@ final class FrameTable implements QuietCloseable {
     }
 
     synchronized ConcurrentTimeFrameState frames() {
-        if (state == null) {
-            final ConcurrentTimeFrameState frames = new ConcurrentTimeFrameState();
+        if (!hasFrames) {
             try {
                 final TablePageFrameCursor cursor = (TablePageFrameCursor) scan.getPageFrameCursor();
-                frames.setMetadataMemoryTracker(tracker);
-                frames.of(cursor, scan.getMetadata(), cursor.getColumnMapping(),
+                state.setMetadataMemoryTracker(tracker);
+                state.of(cursor, scan.getMetadata(), cursor.getColumnMapping(),
                         minRows, maxRows, workerCount, tracker);
-                frames.setWaitContext(context);
-                state = frames;
+                state.setWaitContext(context);
+                hasFrames = true;
             } catch (Throwable th) {
-                Misc.free(frames, th);
+                Misc.free(state, th);
                 throw th;
             }
         }
@@ -164,7 +165,9 @@ final class FrameTable implements QuietCloseable {
     private @Nullable Throwable release(@Nullable Throwable failure) {
         decodePageBytes = -1;
         frameBytes = 0;
-        state = Misc.free(state);
+        hasFrames = false;
+        state.close();
+        state.setMetadataMemoryTracker(null);
         try {
             scan.release();
         } catch (Throwable th) {

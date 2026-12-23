@@ -54,7 +54,7 @@ public record BatchDelivery(Mode mode, String consumer, String reason, boolean i
      */
     static final BatchDelivery LOCAL_SINKS = new BatchDelivery(Mode.UNORDERED, "the local sinks", "which keep the consumer's state in each driver", false, true, false);
     /**
-     * The result of a statement, which a client reads in the order legacy returns.
+     * The result of a statement, which a client reads in the order of the rows where they have one.
      */
     static final BatchDelivery RESULT = new BatchDelivery(Mode.ORDERED, "the result", "", false, false, true);
 

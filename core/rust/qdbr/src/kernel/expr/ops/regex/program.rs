@@ -419,7 +419,7 @@ pub struct Program {
     /// Whether a match can start only at the start of the text.
     pub is_anchored: bool,
     pub starts_at_chars: bool,
-    /// The run that is all the pattern has, such as that of `([0-9]+)`.
+    /// The run that is all the pattern has, such as that of `([0-9]+)` or `a`.
     pub only_run: Option<OnlyRun>,
 }
 
@@ -429,18 +429,20 @@ pub struct Program {
 pub struct OnlyRun {
     ascii_ranges: Ranges,
     has_other: bool,
+    /// Whether the run is one character, not all there are.
+    pub is_one: bool,
     pub group: Option<u32>,
 }
 
 impl OnlyRun {
-    fn new(set: &CharSet, group: Option<u32>) -> Option<Self> {
+    fn new(set: &CharSet, is_one: bool, group: Option<u32>) -> Option<Self> {
         let has_other = match set.ranges[..] {
             [] => false,
             [(..=0x80, 0x10_FFFF)] => true,
             _ => return None,
         };
         let ascii_ranges = set.ascii_ranges?;
-        Some(Self { ascii_ranges, has_other, group })
+        Some(Self { ascii_ranges, has_other, is_one, group })
     }
 
     /// A bit for each of the 64 units of `text` from `at` on, or of those it has,
@@ -487,7 +489,12 @@ impl Program {
         builder.build();
         let (start, text) = builder.link();
         let is_anchored = builder.is_anchored();
-        let only_run = builder.only_run(start);
+        let only_run = if is_anchored {
+            // the run may start anywhere, the match only at the start
+            None
+        } else {
+            builder.only_run(start)
+        };
         let first = first_of(tree);
         let Builder { sets, insts, targets, settled, slots, memos, .. } = builder;
         Self {
@@ -736,11 +743,19 @@ impl Builder<'_> {
     /// The run at `start` when nothing follows it.
     fn only_run(&self, start: u32) -> Option<OnlyRun> {
         let Inst { op, next } = self.insts[start as usize];
-        match (op, self.insts[next as usize].op) {
-            (
-                Op::Run { set, min: 1, max: UNBOUNDED, mode, group, .. },
-                Op::Accept { from, to, is_behind: false },
-            ) if mode != Mode::Lazy && from == to => OnlyRun::new(&self.sets[set as usize], group),
+        match self.insts[next as usize].op {
+            Op::Accept { from, to, is_behind: false } if from == to => {}
+            _ => return None,
+        }
+        match op {
+            Op::Char(code) => OnlyRun::new(&CharSet::new(&[(code, code)]), true, None),
+            Op::Set(set) => OnlyRun::new(&self.sets[set as usize], true, None),
+            Op::Run { set, min: 1, max: 1, group, .. } => {
+                OnlyRun::new(&self.sets[set as usize], true, group)
+            }
+            Op::Run { set, min: 1, max: UNBOUNDED, mode, group, .. } if mode != Mode::Lazy => {
+                OnlyRun::new(&self.sets[set as usize], false, group)
+            }
             _ => None,
         }
     }

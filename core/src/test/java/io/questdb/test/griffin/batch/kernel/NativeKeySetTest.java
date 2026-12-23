@@ -43,7 +43,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * The JNI contract of the key-set kernel that the batch engine's SEMI and ANTI joins use: its descriptor layout, the
+ * The contract of the calls of the key-set kernel that the batch engine's SEMI and ANTI joins use: its descriptor layout, the
  * lookups of each key kind and width, NULL keys, row mappings, the errors of misuse, and a build that lanes collect and
  * partitions finalize on several threads at once, for each content: keys, rows and summaries. Expected rows come from
  * a hash set of the keys, a map of the build rows of each key, and comparisons of {@link Numbers#lessThan}.
@@ -54,12 +54,12 @@ public class NativeKeySetTest extends AbstractCairoTest {
     @Test
     public void testByteKeysOfVariableWidth() throws Exception {
         assertMemoryLeak(() -> {
-            final long set = NativeKeySet.create(ALLOCATOR, 0, NativeKeySet.KEY_KIND_BYTES, 3, 1, null);
+            final long set = NativeKeySet.create(ALLOCATOR, 0, NativeKeySet.KEY_KIND_BYTES, 3, 1);
             try {
-                final long lane = NativeKeySet.createLane(set, null);
+                final long lane = NativeKeySet.createLane(set);
                 // the empty key is a key like any other
                 try (KeyBatch build = KeyBatch.ofStrings("a", "", "bc", "a", "\u00e9\u20ac")) {
-                    NativeKeySet.collect(lane, build.address, null);
+                    NativeKeySet.collect(lane, build.address);
                     finalizeAll(set, lane);
                 } finally {
                     NativeKeySet.destroyLane(lane);
@@ -90,7 +90,7 @@ public class NativeKeySetTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             assertCreateFails(8, 5, "invalid key kind [kind=5]");
             assertCreateFails(3, NativeKeySet.KEY_KIND_INTEGER, "integer keys must be 1, 2, 4 or 8 bytes wide [width=3]");
-            final long set = NativeKeySet.create(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, 2, 1, null);
+            final long set = NativeKeySet.create(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, 2, 1);
             try (KeyBatch keys = KeyBatch.ofLongs(1, 2)) {
                 final long out = Unsafe.malloc(2 * Integer.BYTES, MemoryTag.NATIVE_DEFAULT);
                 try {
@@ -118,23 +118,23 @@ public class NativeKeySetTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             assertSummaryCreateFails(5, 8, "invalid comparison operator [op=5]");
             assertSummaryCreateFails(NativeKeySet.OP_LT, 3, "summary values must be 1, 2, 4 or 8 bytes wide [width=3]");
-            final long keys = NativeKeySet.create(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, 2, 1, null);
-            final long rows = NativeKeySet.createRows(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, 2, 1, null);
-            final long summary = NativeKeySet.createSummary(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, 2, 1, NativeKeySet.OP_NE, 8, true, null);
-            final long keysLane = NativeKeySet.createLane(keys, null);
-            final long rowsLane = NativeKeySet.createLane(rows, null);
+            final long keys = NativeKeySet.create(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, 2, 1);
+            final long rows = NativeKeySet.createRows(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, 2, 1);
+            final long summary = NativeKeySet.createSummary(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, 2, 1, NativeKeySet.OP_NE, 8, true);
+            final long keysLane = NativeKeySet.createLane(keys);
+            final long rowsLane = NativeKeySet.createLane(rows);
             final long references = Unsafe.calloc(2 * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
             final long out = Unsafe.calloc(2 * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
             final long cursor = Unsafe.calloc(NativeKeySet.ROW_CURSOR_SIZE, MemoryTag.NATIVE_DEFAULT);
             try (KeyBatch batch = KeyBatch.ofLongs(1, 2); KeyBatch payload = KeyBatch.ofLongs(0, 0); KeyBatch ints = KeyBatch.ofInts(0, 0)) {
                 // each call reads the content it needs, whatever content the set holds
-                assertFails(() -> NativeKeySet.collect(rowsLane, batch.address, null), "a key set with row references or summaries collects keys with their payload");
-                assertFails(() -> NativeKeySet.collectPayload(keysLane, batch.address, payload.address, null), "a key set of keys alone collects no payload");
-                NativeKeySet.collect(keysLane, batch.address, null);
-                assertFails(() -> NativeKeySet.collectPayload(rowsLane, batch.address, 0, null), "payload batch pointer is null");
-                assertFails(() -> NativeKeySet.collectPayload(rowsLane, batch.address, ints.address, null),
+                assertFails(() -> NativeKeySet.collect(rowsLane, batch.address), "a key set with row references or summaries collects keys with their payload");
+                assertFails(() -> NativeKeySet.collectPayload(keysLane, batch.address, payload.address), "a key set of keys alone collects no payload");
+                NativeKeySet.collect(keysLane, batch.address);
+                assertFails(() -> NativeKeySet.collectPayload(rowsLane, batch.address, 0), "payload batch pointer is null");
+                assertFails(() -> NativeKeySet.collectPayload(rowsLane, batch.address, ints.address),
                         "payload column does not match the key set and batch [width=4, expectedWidth=8, rows=2, batchRows=2]");
-                NativeKeySet.collectPayload(rowsLane, batch.address, payload.address, null);
+                NativeKeySet.collectPayload(rowsLane, batch.address, payload.address);
                 finalizeAll(keys, keysLane);
                 finalizeAll(rows, rowsLane);
                 finalizeAll(summary, 0);
@@ -233,7 +233,7 @@ public class NativeKeySetTest extends AbstractCairoTest {
             final Rnd rnd = TestUtils.generateRandom(LOG);
             final int laneCount = 4;
             final int rowsPerLane = 100_000;
-            final long set = NativeKeySet.create(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, (long) laneCount * rowsPerLane, laneCount, null);
+            final long set = NativeKeySet.create(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, (long) laneCount * rowsPerLane, laneCount);
             final long lanes = Unsafe.malloc((long) laneCount * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
             final HashSet<Long> expected = new HashSet<>();
             final KeyBatch[] batches = new KeyBatch[laneCount];
@@ -246,15 +246,15 @@ public class NativeKeySetTest extends AbstractCairoTest {
                         expected.add(keys[k]);
                     }
                     batches[i] = KeyBatch.ofLongs(keys);
-                    Unsafe.putLong(lanes + (long) i * Long.BYTES, NativeKeySet.createLane(set, null));
+                    Unsafe.putLong(lanes + (long) i * Long.BYTES, NativeKeySet.createLane(set));
                 }
                 final int partitionCount = NativeKeySet.partitionCount(set);
                 Assert.assertTrue(partitionCount >= 2 * laneCount);
                 // each lane collects on a thread of its own, then each thread finalizes every laneCount-th partition
-                runOnThreads(laneCount, lane -> NativeKeySet.collect(Unsafe.getLong(lanes + (long) lane * Long.BYTES), batches[lane].address, null));
+                runOnThreads(laneCount, lane -> NativeKeySet.collect(Unsafe.getLong(lanes + (long) lane * Long.BYTES), batches[lane].address));
                 runOnThreads(laneCount, thread -> {
                     for (int p = thread; p < partitionCount; p += laneCount) {
-                        NativeKeySet.finalizePartition(set, p, lanes, laneCount, null);
+                        NativeKeySet.finalizePartition(set, p, lanes, laneCount);
                     }
                 });
                 Assert.assertEquals(NativeKeySet.REPRESENTATION_UNCHAINED, NativeKeySet.representation(set));
@@ -301,11 +301,11 @@ public class NativeKeySetTest extends AbstractCairoTest {
     @Test
     public void testRowMapping() throws Exception {
         assertMemoryLeak(() -> {
-            final long set = NativeKeySet.create(ALLOCATOR, 4, NativeKeySet.KEY_KIND_INTEGER, 2, 1, null);
+            final long set = NativeKeySet.create(ALLOCATOR, 4, NativeKeySet.KEY_KIND_INTEGER, 2, 1);
             try {
-                final long lane = NativeKeySet.createLane(set, null);
+                final long lane = NativeKeySet.createLane(set);
                 try (KeyBatch build = KeyBatch.ofInts(10, 20)) {
-                    NativeKeySet.collect(lane, build.address, null);
+                    NativeKeySet.collect(lane, build.address);
                     finalizeAll(set, lane);
                 } finally {
                     NativeKeySet.destroyLane(lane);
@@ -338,7 +338,7 @@ public class NativeKeySetTest extends AbstractCairoTest {
      * all of them unless the row was decided, and the decided rows are those whose key has a row of an odd reference.
      */
     private static void assertRows(long[] buildKeys, int representation) {
-        final long set = NativeKeySet.createRows(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, buildKeys.length, 1, null);
+        final long set = NativeKeySet.createRows(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, buildKeys.length, 1);
         final long[] references = new long[buildKeys.length];
         try {
             final HashMap<Long, List<Long>> rowsOfKey = new HashMap<>();
@@ -346,9 +346,9 @@ public class NativeKeySetTest extends AbstractCairoTest {
                 references[i] = 1000 + i;
                 rowsOfKey.computeIfAbsent(buildKeys[i], k -> new ArrayList<>()).add(1000L + i);
             }
-            final long lane = NativeKeySet.createLane(set, null);
+            final long lane = NativeKeySet.createLane(set);
             try (KeyBatch build = KeyBatch.ofLongs(buildKeys); KeyBatch payload = KeyBatch.ofLongs(references)) {
-                NativeKeySet.collectPayload(lane, build.address, payload.address, null);
+                NativeKeySet.collectPayload(lane, build.address, payload.address);
                 finalizeAll(set, lane);
             } finally {
                 NativeKeySet.destroyLane(lane);
@@ -458,7 +458,7 @@ public class NativeKeySetTest extends AbstractCairoTest {
                 valuesOfKey.computeIfAbsent(key, x -> new ArrayList<>()).add(value);
             }
         }
-        final long set = NativeKeySet.createSummary(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, buildKeys.size(), 1, op, width, hasNull, null);
+        final long set = NativeKeySet.createSummary(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, buildKeys.size(), 1, op, width, hasNull);
         try {
             final long[] keys = new long[buildKeys.size()];
             final long[] values = new long[keys.length];
@@ -466,9 +466,9 @@ public class NativeKeySetTest extends AbstractCairoTest {
                 keys[i] = buildKeys.get(i);
                 values[i] = buildValues.get(i);
             }
-            final long lane = NativeKeySet.createLane(set, null);
+            final long lane = NativeKeySet.createLane(set);
             try (KeyBatch build = KeyBatch.ofLongs(keys); KeyBatch payload = KeyBatch.ofReversedValues(width, values)) {
-                NativeKeySet.collectPayload(lane, build.address, payload.address, null);
+                NativeKeySet.collectPayload(lane, build.address, payload.address);
                 finalizeAll(set, lane);
             } finally {
                 NativeKeySet.destroyLane(lane);
@@ -515,7 +515,7 @@ public class NativeKeySetTest extends AbstractCairoTest {
 
     private static void assertSummaryCreateFails(int op, int width, String message) {
         try {
-            NativeKeySet.createSummary(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, 1, 1, op, width, true, null);
+            NativeKeySet.createSummary(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, 1, 1, op, width, true);
             Assert.fail();
         } catch (CairoException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), message);
@@ -571,7 +571,7 @@ public class NativeKeySetTest extends AbstractCairoTest {
 
     private static void assertCreateFails(int width, int kind, String message) {
         try {
-            NativeKeySet.create(ALLOCATOR, width, kind, 1, 1, null);
+            NativeKeySet.create(ALLOCATOR, width, kind, 1, 1);
             Assert.fail();
         } catch (CairoException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), message);
@@ -587,20 +587,20 @@ public class NativeKeySetTest extends AbstractCairoTest {
         final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
         final int kind = NativeKeySet.KEY_KIND_INTEGER;
         final long set = switch (content) {
-            case NativeKeySet.CONTENT_KEYS -> NativeKeySet.create(ALLOCATOR, Long.BYTES, kind, keys.length, 1, null);
-            case NativeKeySet.CONTENT_ROWS -> NativeKeySet.createRows(ALLOCATOR, Long.BYTES, kind, keys.length, 1, null);
-            default -> NativeKeySet.createSummary(ALLOCATOR, Long.BYTES, kind, keys.length, 1, NativeKeySet.OP_NE, Long.BYTES, true, null);
+            case NativeKeySet.CONTENT_KEYS -> NativeKeySet.create(ALLOCATOR, Long.BYTES, kind, keys.length, 1);
+            case NativeKeySet.CONTENT_ROWS -> NativeKeySet.createRows(ALLOCATOR, Long.BYTES, kind, keys.length, 1);
+            default -> NativeKeySet.createSummary(ALLOCATOR, Long.BYTES, kind, keys.length, 1, NativeKeySet.OP_NE, Long.BYTES, true);
         };
         try {
-            final long empty = NativeKeySet.createLane(set, null);
+            final long empty = NativeKeySet.createLane(set);
             final long emptyLaneBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP) - before - NativeKeySet.memoryUsed(set);
             NativeKeySet.destroyLane(empty);
-            final long lane = NativeKeySet.createLane(set, null);
+            final long lane = NativeKeySet.createLane(set);
             try (KeyBatch build = KeyBatch.ofLongs(keys)) {
                 if (content == NativeKeySet.CONTENT_KEYS) {
-                    NativeKeySet.collect(lane, build.address, null);
+                    NativeKeySet.collect(lane, build.address);
                 } else {
-                    NativeKeySet.collectPayload(lane, build.address, build.address, null);
+                    NativeKeySet.collectPayload(lane, build.address, build.address);
                 }
                 final long collected = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP) - before;
                 Assert.assertTrue("collected=" + collected + ", bound=" + bound, collected <= bound);
@@ -618,11 +618,11 @@ public class NativeKeySetTest extends AbstractCairoTest {
     }
 
     private static void assertIntegerKeys(long[] buildKeys, int representation) {
-        final long set = NativeKeySet.create(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, buildKeys.length, 1, null);
+        final long set = NativeKeySet.create(ALLOCATOR, 8, NativeKeySet.KEY_KIND_INTEGER, buildKeys.length, 1);
         try {
-            final long lane = NativeKeySet.createLane(set, null);
+            final long lane = NativeKeySet.createLane(set);
             try (KeyBatch build = KeyBatch.ofLongs(buildKeys)) {
-                NativeKeySet.collect(lane, build.address, null);
+                NativeKeySet.collect(lane, build.address);
                 finalizeAll(set, lane);
             } finally {
                 NativeKeySet.destroyLane(lane);
@@ -678,7 +678,7 @@ public class NativeKeySetTest extends AbstractCairoTest {
         try {
             Unsafe.putLong(lanes, lane);
             for (int p = 0, n = NativeKeySet.partitionCount(set); p < n; p++) {
-                NativeKeySet.finalizePartition(set, p, lanes, lane != 0 ? 1 : 0, null);
+                NativeKeySet.finalizePartition(set, p, lanes, lane != 0 ? 1 : 0);
             }
         } finally {
             Unsafe.free(lanes, Long.BYTES, MemoryTag.NATIVE_DEFAULT);

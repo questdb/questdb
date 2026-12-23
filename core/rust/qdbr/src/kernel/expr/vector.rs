@@ -126,6 +126,12 @@ impl Vector {
         self.ptr == self.owned.as_ptr() as *const u8
     }
 
+    /// Whether the vector's own storage holds a scalar, which it does until its
+    /// instruction evaluates again: nothing else writes the vector.
+    pub fn holds_scalar(&self) -> bool {
+        self.is_scalar && self.is_owned()
+    }
+
     /// The values, as a slice of `T`.
     pub fn values<T: Value>(&self) -> KernelResult<&[T]> {
         self.check::<T>()?;

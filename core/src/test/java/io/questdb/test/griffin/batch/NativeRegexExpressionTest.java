@@ -111,6 +111,32 @@ public class NativeRegexExpressionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNamedCharacters() throws Exception {
+        // Rust compiles no pattern with a name before Java told it the character
+        assertMemoryLeak(() -> {
+            createTable(TestUtils.generateRandom(LOG), 100);
+            final String[] patterns = {
+                    "\\N{LATIN SMALL LETTER A}", "[\\N{LATIN SMALL LETTER A}\\N{LATIN SMALL LETTER B}]+", "\\N{GRINNING FACE}|\\N{euro sign}",
+                    "(?i)\\N{LATIN SMALL LETTER A}\\N{LATIN SMALL LETTER A}?"
+            };
+            for (String pattern : patterns) {
+                bindVariableService.clear();
+                bindVariableService.setStr(0, pattern);
+                final String split = quote(pattern.substring(0, 5)) + " || " + quote(pattern.substring(5));
+                for (String argument : new String[]{quote(pattern), split, "$1"}) {
+                    compare("v ~ " + argument + ", s !~ " + argument + ", regexp_replace(s, " + argument + ", '<$0>')");
+                }
+            }
+            for (String pattern : new String[]{"a\\N{NO SUCH NAME}", "\\N{LATIN SMALL LETTER A}\\N{}", "\\N{LATIN SMALL LETTER A", "\\N{\u00e9}"}) {
+                bindVariableService.clear();
+                bindVariableService.setStr(0, pattern);
+                compareFailure("s ~ " + quote(pattern));
+                compareFailure("v ~ $1");
+            }
+        });
+    }
+
+    @Test
     public void testMalformedPatterns() throws Exception {
         assertMemoryLeak(() -> {
             final Rnd rnd = TestUtils.generateRandom(LOG);
@@ -263,6 +289,8 @@ public class NativeRegexExpressionTest extends AbstractCairoTest {
                     "(?<=a|bc)b", "(?<!a)b", "(?<=(a))b\\1", "(?!ab)a", "a(?=b(?=c))", "(?<=^a)b", "(?<=a{1,2})b", "(?<=\\b)a",
                     // the end of the text, and of a line
                     "a$", "(?m)^a", "(?m)a$", "(?d)a$", "(?md)^b$", "a\\Z", "a\\z", "$", "^", "(?s)a.b", "a.b", "(?d)a.",
+                    // one run at the start of the text
+                    "^a", "(?d)^a", "^[ab]+", "^(a+)", "\\Aa", "^.",
                     // matches after the last one, and between graphemes
                     "\\Ga", "\\X", "\\b{g}", "a\\b{g}", "\\R", "\\R{2}", "\\r\\R", "\\b", "\\B", "(?U)\\b",
                     // classes

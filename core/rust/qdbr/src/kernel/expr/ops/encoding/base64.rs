@@ -35,6 +35,7 @@ use crate::kernel::expr::arena::Arena;
 use crate::kernel::expr::errors::{ErrorKind, Fault, RowError};
 use crate::kernel::expr::ops::text::kernels::compute;
 use crate::kernel::expr::ops::text::text_arg;
+use crate::kernel::expr::ops::text::units::Units;
 use crate::kernel::expr::ops::text::utf::{decode as decode_utf8, widen};
 use crate::kernel::expr::ops::{convert_arg, Family};
 use crate::kernel::expr::prepared::{Prepared, PreparedKernel, Preparer, SetupArgs, SetupCx};
@@ -42,9 +43,8 @@ use crate::kernel::expr::program::{Context, RawInstr};
 use crate::kernel::expr::registry::{Args, Conversion, Cx, Kernel, Mode, Op, Scope};
 use crate::kernel::expr::types::{tag, SqlType};
 use crate::kernel::expr::vector::Vector;
-use crate::kernel::expr::view::{Encoding, Utf16, Utf8, View};
-use std::simd::cmp::{SimdOrd, SimdPartialOrd};
-use std::simd::num::SimdUint;
+use crate::kernel::expr::view::{copy_bytes, Encoding, Utf16, Utf8, View};
+use std::simd::cmp::SimdPartialOrd;
 use std::simd::{simd_swizzle, Mask, Select, Simd, ToBytes};
 
 type Unit16 = <Utf16 as Encoding>::Unit;
@@ -140,8 +140,8 @@ impl PreparedKernel for Encoder {
                 let bytes = unsafe { view.bytes(SqlType::BINARY) };
                 let bytes = bytes.get(..limit).unwrap_or(bytes);
                 let size = bytes.len().div_ceil(3) * 4 * size_of::<Unit16>();
-                let (units, _) = arena.reserve(size, 1)?.as_chunks_mut::<2>();
-                encode(bytes, units);
+                let room = size + CHARS * size_of::<Unit16>();
+                encode(bytes, arena.reserve(room, 1)?.as_chunks_mut::<2>().0);
                 let (units, _) = arena.commit(size)?.as_chunks::<2>();
                 Ok(View::text::<Utf16>(units, true)?)
             },
@@ -149,21 +149,24 @@ impl PreparedKernel for Encoder {
     }
 }
 
-/// Writes `bytes` as base64 into `out`, which is as long as that is.
+/// Writes `bytes` as base64 into `out`, which has [`CHARS`] units more than that
+/// takes: they then hold anything.
 #[inline(always)]
 fn encode(bytes: &[u8], out: &mut [Unit16]) {
     let (chunks, rest) = bytes.as_chunks::<BYTES>();
-    let (outs, out_rest) = out.split_at_mut(chunks.len() * CHARS);
-    for (chunk, out) in chunks.iter().zip(outs.as_chunks_mut::<CHARS>().0) {
+    let mut outs = out.as_chunks_mut::<CHARS>().0.iter_mut();
+    for (chunk, out) in chunks.iter().zip(&mut outs) {
         widen(&encode_block(chunk).to_array(), out);
     }
     let mut chunk = [0; BYTES];
-    chunk[..rest.len()].copy_from_slice(rest);
-    let mut chars = encode_block(&chunk).to_array();
+    copy_bytes(rest, &mut chunk[..rest.len()]);
     // a byte that is not there leaves a character without bits
-    chars[(rest.len() * 4).div_ceil(3)..].fill(b'=');
-    if let Some(chars) = chars.get(..out_rest.len()) {
-        widen(chars, out_rest);
+    let count = (rest.len() * 4).div_ceil(3);
+    let is_char =
+        Simd::from_array(std::array::from_fn(|at| at as u8)).simd_lt(Simd::splat(count as u8));
+    let chars = is_char.select(encode_block(&chunk), Simd::splat(b'='));
+    if let Some(out) = outs.next() {
+        widen(&chars.to_array(), out);
     }
 }
 
@@ -195,14 +198,7 @@ fn encode_block(bytes: &[u8; BYTES]) -> Block {
 }
 
 /// A text of base64, in either encoding.
-trait Encoded: Encoding {
-    /// `units` as bytes, where one that is not ASCII is no character of the
-    /// alphabet.
-    fn load(units: &[Self::Unit; CHARS]) -> Block;
-
-    /// `unit` as a byte, likewise.
-    fn byte(unit: Self::Unit) -> u8;
-
+trait Encoded: Units {
     /// The UTF-16 of `text`, written into `arena` unless it is, or `None` when
     /// it has none.
     fn units<'a>(
@@ -212,16 +208,6 @@ trait Encoded: Encoding {
 }
 
 impl Encoded for Utf8 {
-    #[inline(always)]
-    fn load(units: &[u8; CHARS]) -> Block {
-        Simd::from_array(*units)
-    }
-
-    #[inline(always)]
-    fn byte(unit: u8) -> u8 {
-        unit
-    }
-
     fn units<'a>(text: &'a [u8], arena: &'a mut Arena) -> KernelResult<Option<&'a [Unit16]>> {
         let (units, _) = arena.reserve(text.len() * 2, 1)?.as_chunks_mut::<2>();
         let Some(len) = decode_utf8(text, units) else {
@@ -232,23 +218,6 @@ impl Encoded for Utf8 {
 }
 
 impl Encoded for Utf16 {
-    #[inline(always)]
-    fn load(units: &[Unit16; CHARS]) -> Block {
-        let units: [u16; CHARS] = units.map(u16::from_le_bytes);
-        Simd::from_array(units)
-            .simd_min(Simd::splat(u8::MAX as u16))
-            .cast()
-    }
-
-    #[inline(always)]
-    fn byte([low, high]: Unit16) -> u8 {
-        if high == 0 {
-            low
-        } else {
-            u8::MAX
-        }
-    }
-
     fn units<'a>(text: &'a [Unit16], _arena: &'a mut Arena) -> KernelResult<Option<&'a [Unit16]>> {
         Ok(Some(text))
     }
@@ -271,7 +240,10 @@ fn decode_texts<E: Encoded>(cx: &mut Cx, args: &Args, out: &mut Vector) -> Kerne
             // text in this encoding.
             let text = unsafe { view.units::<E>() };
             // the padding means nothing
-            let padding = text.iter().rev().take_while(|&&unit| E::byte(unit) == b'=');
+            let padding = text
+                .iter()
+                .rev()
+                .take_while(|&&unit| E::ascii(unit) == b'=');
             let digits = &text[..text.len() - padding.count()];
             let size = digits.len() * 3 / 4;
             // a digit without another one encodes no byte
@@ -301,12 +273,12 @@ fn decode<E: Encoded>(digits: &[E::Unit], out: &mut [u8]) -> bool {
         at += BYTES;
     };
     for chunk in chunks {
-        put(E::load(chunk));
+        put(Simd::from_array(E::ascii_each(chunk)));
     }
     if !rest.is_empty() {
         let mut chars = [b'A'; CHARS];
         for (char, &unit) in chars.iter_mut().zip(rest) {
-            *char = E::byte(unit);
+            *char = E::ascii(unit);
         }
         put(Simd::from_array(chars));
     }
@@ -358,16 +330,13 @@ fn fail<E: Encoded>(text: &[E::Unit], digits: usize, arena: &mut Arena) -> Resul
     let digits = units.len() - (text.len() - digits);
     // Java looks at a digit without another one last, and not at what it is
     let read = digits - (digits % 4 == 1) as usize;
-    let is_digit = |unit: &Unit16| ALPHABET.contains(&Utf16::byte(*unit));
+    let is_digit = |unit: &Unit16| ALPHABET.contains(&Utf16::ascii(*unit));
     Err(match units[..read].iter().find(|unit| !is_digit(unit)) {
         Some(&unit) => {
             let unit = u16::from_le_bytes(unit) as i64;
             RowError::new(ErrorKind::Base64Character, [unit])
         }
-        None => RowError::new(
-            ErrorKind::Base64Length,
-            [units.as_ptr() as i64, units.len() as i64],
-        ),
+        None => RowError::new(ErrorKind::Base64Length, []).with_data(units.as_flattened()),
     }
     .into())
 }
@@ -404,8 +373,9 @@ mod tests {
         for len in 0..200usize {
             let bytes: Vec<u8> = (0..len).map(|at| (at * 151 + len * 7) as u8).collect();
             let expected = model(&bytes);
-            let mut units = vec![[0; 2]; expected.len()];
+            let mut units = vec![[0; 2]; expected.len() + CHARS];
             encode(&bytes, &mut units);
+            units.truncate(expected.len());
             let text: Vec<u8> = units.iter().map(|unit| unit[0]).collect();
             assert_eq!(text, expected.as_bytes(), "{len}");
             let digits = expected.trim_end_matches('=');

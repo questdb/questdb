@@ -456,7 +456,8 @@ public class BatchValueFactoryTest extends AbstractCairoTest {
                         }
                     });
                     TestUtils.assertContains(error.getFlyweightMessage(), "branch init 2");
-                    Assert.assertEquals(List.of("open1", "open2", "end1", "end2"), probe.events);
+                    // the CASE is one function, which ends all of its arguments, those it has yet to open included
+                    Assert.assertEquals(List.of("open1", "open2", "end1", "end2", "end9"), probe.events);
                     probe.events.clear();
                 }
                 Assert.assertEquals(List.of("close1", "close2", "close9"), probe.events);

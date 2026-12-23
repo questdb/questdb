@@ -126,20 +126,20 @@ fn failed(kind: ErrorKind, position: i64, args: &[i64], shapes: &[&[i32]]) -> Ce
 }
 
 fn error(record: &CellError) -> Cell {
-    let shape_at = |address: i64, len: i64| -> Vec<i32> {
-        // SAFETY: the address is that of `len` lengths until the next
-        // evaluation.
-        unsafe { std::slice::from_raw_parts(address as *const i32, len as usize) }.to_vec()
-    };
+    // SAFETY: the data lasts until the next evaluation.
+    let lengths: Vec<i32> = unsafe { record.data() }
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|length| i32::from_le_bytes(*length))
+        .collect();
     let (args, shapes) = match record.kind {
-        k if k == ErrorKind::ArrayTooLarge as u16 => {
-            (vec![record.d], vec![shape_at(record.b, record.c)])
-        }
+        k if k == ErrorKind::ArrayTooLarge as u16 => (vec![record.b], vec![lengths]),
         k if k == ErrorKind::ArrayShapesIncompatible as u16
             || k == ErrorKind::ArrayShapesDiffer as u16 =>
         {
-            let shapes = [(record.b, record.c), (record.d, record.e)];
-            (vec![], shapes.map(|(at, len)| shape_at(at, len)).to_vec())
+            let (left, right) = lengths.split_at(record.b as usize);
+            (vec![], vec![left.to_vec(), right.to_vec()])
         }
         _ => (vec![record.b, record.c], vec![]),
     };

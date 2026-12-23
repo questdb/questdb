@@ -235,10 +235,9 @@ fn a_pattern_that_ends_with_its_escape_is_an_error() {
             panic!("{:?}", s.errors())
         };
         assert_eq!(error.kind, ErrorKind::LikeEscape as u16);
-        assert_eq!((error.a, error.c), (4, 5));
-        // SAFETY: the error points at the pattern the state holds.
-        let text = unsafe { std::slice::from_raw_parts(error.b as *const u8, 10) };
-        assert_eq!(text, utf16(pattern));
+        assert_eq!(error.a, 4);
+        // SAFETY: the data lasts until the state opens again.
+        assert_eq!(unsafe { error.data() }, utf16(pattern));
     }
 }
 

@@ -257,14 +257,23 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
     }
 
     /**
-     * Runs the stages from {@code stage} up to {@code stageCount} over {@code input}, or finishes the stage when it is
-     * null, each over the output of the one before, under task-wait sink {@code waitSink}: the output of the last
-     * stage, or null once a stage produced no row. A stage with more output for its input, or that meets a wait, resumes
-     * first in the next run, see {@link #resumableStages}. An operator that ends early leaves the stages after it to
-     * finish and stops the source, see {@link BatchTraits#hasEarlyEnd()}.
+     * Runs the pending injection of the engine's test hooks, if any, at {@code stage}, see
+     * {@link ProgressWait#injectPending}.
      */
-    final @Nullable BatchView runStages(int stage, @Nullable BatchView input, ObjList<BatchView> stageOutputs, int stageCount,
-                                        @Nullable TaskWait.Sink waitSink) {
+    final void injectPending(int stage) {
+        if (pendingInjection != null) {
+            ProgressWait.injectPending(pendingInjection, this, TaskWait.current(), stage);
+        }
+    }
+
+    /**
+     * Runs the stages from {@code stage} up to {@code stageCount} over {@code input}, or finishes the stage when it is
+     * null, each over the output of the one before: the output of the last stage, or null once a stage produced no row. A
+     * stage with more output for its input, or that meets a wait, resumes first in the next run, see
+     * {@link #resumableStages}. An operator that ends early leaves the stages after it to finish and stops the source,
+     * see {@link BatchTraits#hasEarlyEnd()}.
+     */
+    final @Nullable BatchView runStages(int stage, @Nullable BatchView input, ObjList<BatchView> stageOutputs, int stageCount) {
         // an operator's demand follows from the operators after it, which change it only as they run themselves
         tellDemand(stage, stageCount);
         while (stage < stageCount) {
@@ -272,7 +281,7 @@ public abstract sealed class StageChain implements SymbolTableSource, QuietClose
             final BatchView output = stageOutputs.getQuick(stage);
             final BatchOperator.Progress progress;
             try {
-                ProgressWait.injectPending(pendingInjection, this, waitSink, stage);
+                injectPending(stage);
                 progress = input != null ? operator.execute(input, output) : operator.finish(output);
             } catch (QueryPendingException pending) {
                 if (input != null) {
