@@ -752,7 +752,7 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
         // A stream that reads its windows itself waits for each read, so it reads the rows of
         // the first batch only, and asks the OS for nothing, so the metric counts nothing.
         // Credit for one batch parks the stream after the batch, so the counts the client sees
-        // in its first batch are all the stream asked for, and read, before it.
+        // when a batch arrives are all the stream asked for, and read, up to that batch.
         for (boolean isWillNeed : new boolean[]{true, false}) {
             TestUtils.assertMemoryLeak(() -> {
                 final ReadAheadFilesFacade ff = new ReadAheadFilesFacade(isWillNeed, true);
@@ -764,21 +764,29 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                         final long before = metrics.readAheadBytesCount();
                         final long touchedBefore = ff.touchedBytes();
                         // the bytes read ahead, the bytes asked of the OS, and the bytes the stream
-                        // read itself, when the first batch arrives
+                        // read itself, when the first batch arrives, and when the second does
                         final long[] atFirstBatch = {-1, -1, -1};
+                        final long[] atSecondBatch = {-1, -1, -1};
+                        final int[] batchCount = {0};
                         final List<String> firstBatch = new ArrayList<>();
                         final byte[] status = {0};
                         client.execute("SELECT x, d FROM t ORDER BY ts DESC", new QwpColumnBatchHandler() {
                             @Override
                             public void onBatch(QwpColumnBatch batch) {
-                                if (firstBatch.isEmpty()) {
-                                    atFirstBatch[0] = metrics.readAheadBytesCount() - before;
-                                    atFirstBatch[1] = ff.advisedBytes();
-                                    atFirstBatch[2] = ff.touchedBytes() - touchedBefore;
-                                    for (int r = 0; r < batch.getRowCount(); r++) {
-                                        firstBatch.add(Long.toString(batch.getLongValue(0, r)));
-                                    }
+                                final int index = batchCount[0]++;
+                                if (index > 1) {
+                                    return;
+                                }
+                                final long[] counts = index == 0 ? atFirstBatch : atSecondBatch;
+                                counts[0] = metrics.readAheadBytesCount() - before;
+                                counts[1] = ff.advisedBytes();
+                                counts[2] = ff.touchedBytes() - touchedBefore;
+                                if (index == 1) {
                                     client.cancel();
+                                    return;
+                                }
+                                for (int r = 0; r < batch.getRowCount(); r++) {
+                                    firstBatch.add(Long.toString(batch.getLongValue(0, r)));
                                 }
                             }
 
@@ -804,19 +812,16 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                                 isWillNeed ? 0 : QwpBackwardReadAhead.INITIAL_WINDOW_ROWS * 16,
                                 atFirstBatch[2]
                         );
-                        // The client grants credit for the first batch before the server reads its
-                        // cancel, so the stream sends a second batch, whose first slice moves into
-                        // the second window and asks for the third, 65,536 rows, or reads the
-                        // second, 32,768 rows.
-                        final long readAhead = metrics.readAheadBytesCount() - before;
+                        // The first slice of the second batch moves into the second window and asks
+                        // for the third, 65,536 rows, or reads the second, 32,768 rows.
                         Assert.assertEquals(
                                 isWillNeed ? 7 * QwpBackwardReadAhead.INITIAL_WINDOW_ROWS * 16 : 0,
-                                readAhead
+                                atSecondBatch[0]
                         );
-                        Assert.assertEquals(readAhead, ff.advisedBytes());
+                        Assert.assertEquals(atSecondBatch[0], atSecondBatch[1]);
                         Assert.assertEquals(
                                 isWillNeed ? 0 : 3 * QwpBackwardReadAhead.INITIAL_WINDOW_ROWS * 16,
-                                ff.touchedBytes() - touchedBefore
+                                atSecondBatch[2]
                         );
                         // the connection then streams the query whole, every row read ahead once
                         assertReadAhead(ff, metrics, isWillNeed, READ_AHEAD_FRAME_ROWS * 16, () -> Assert.assertEquals(

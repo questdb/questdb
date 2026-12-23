@@ -79,9 +79,6 @@ public final class QwpColumnTypeMapper {
                     ? QwpConstants.TYPE_TIMESTAMP_NANOS
                     : QwpConstants.TYPE_TIMESTAMP;
         }
-        // Arrays go first: an array type keeps its dimension count in bits that
-        // include the flag isGeoHash() reads, so an array of 5 to 8 dimensions,
-        // among others, looks like a GEOHASH to it.
         if (ColumnType.isArray(questdbColumnType)) {
             short elementTag = ColumnType.decodeArrayElementType(questdbColumnType);
             return switch (elementTag) {

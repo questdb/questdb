@@ -75,7 +75,8 @@ public class QwpEgressTypeDetailsTest {
     public void testArraysOfEveryDimensionCount() {
         // An array type keeps its dimension count in bits that include the
         // GEOHASH flag, which 5 to 8, 13 to 16, 21 to 24 and 29 to 32
-        // dimensions set: every count still maps to an array wire type.
+        // dimensions set. ColumnType.isGeoHash() tells the two apart, so every
+        // count maps to an array wire type.
         QwpEgressColumnDef def = new QwpEgressColumnDef();
         for (int dimensions = 1; dimensions <= ColumnType.ARRAY_NDIMS_LIMIT; dimensions++) {
             final int doubles = ColumnType.encodeArrayType(ColumnType.DOUBLE, dimensions);

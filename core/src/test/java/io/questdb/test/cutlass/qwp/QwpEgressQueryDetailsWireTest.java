@@ -226,7 +226,7 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
         // timestamp is dropped. The recompiled query reports where the
         // designated timestamp sits now.
         TestUtils.assertMemoryLeak(() -> {
-            try (TestServerMain serverMain = startFragmented();
+            try (TestServerMain serverMain = startWithSelectCache();
                  WireConnection conn = new WireConnection("")) {
                 serverMain.execute("CREATE TABLE qd_alter (a LONG, b LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                 serverMain.execute("INSERT INTO qd_alter VALUES (1, 2, 3::TIMESTAMP)");
@@ -234,8 +234,10 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                 final String sql = "SELECT * FROM qd_alter";
                 long requestId = 1;
                 Assert.assertEquals(2, designatedTimestamp(conn, requestId++, sql));
-                // from the select cache
-                Assert.assertEquals(2, designatedTimestamp(conn, requestId++, sql));
+                final ResultEnd cached = conn.query(requestId++, sql, DESIGNATED_TIMESTAMP | QwpEgressMsgKind.QUERY_FLAG_STATS, 0, 0).resultEnd();
+                assertFromSelectCache(sql, cached.readStats());
+                Assert.assertEquals(2, cached.readDesignatedTimestamp());
+                cached.assertEnd();
 
                 serverMain.execute("ALTER TABLE qd_alter DROP COLUMN a");
                 serverMain.awaitTable("qd_alter");
@@ -301,7 +303,7 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
     @Test
     public void testDesignatedTimestampMatchesExec() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (TestServerMain serverMain = startFragmented();
+            try (TestServerMain serverMain = startWithSelectCache();
                  WireConnection conn = new WireConnection(maxBatchRows(4))) {
                 createWindowTable(serverMain, 10);
                 // the designated timestamp between other columns, at nanosecond precision
@@ -367,7 +369,10 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
                             final ResultEnd end = conn.query(requestId++, sql, flags, 1, 5).resultEnd();
                             if ((flags & QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS) != 0) {
                                 Assert.assertEquals(sql, execCount(sql), end.readRowCount());
-                                end.readStats();
+                                final Stats stats = end.readStats();
+                                if (run == 1 && !sql.startsWith("EXPLAIN")) {
+                                    assertFromSelectCache(sql, stats);
+                                }
                             }
                             Assert.assertEquals(sql + " [flags=" + flags + ']', expected, end.readDesignatedTimestamp());
                             end.assertEnd();
@@ -1196,21 +1201,16 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
 
     @Test
     public void testStatsReportZeroCompileOnCacheHit() throws Exception {
-        // One HTTP worker, so the second run finds the factory the first run
-        // put back into the worker's select cache, as /exec reports compiler: 0.
-        // The bootstrap configuration turns the cache off.
+        // The second run finds the factory the first run put back into the
+        // select cache, as /exec reports compiler: 0.
         TestUtils.assertMemoryLeak(() -> {
-            try (TestServerMain serverMain = startFragmented(
-                    PropertyKey.HTTP_WORKER_COUNT.getEnvVarName(), "1",
-                    PropertyKey.HTTP_QUERY_CACHE_ENABLED.getEnvVarName(), "true",
-                    PropertyKey.HTTP_FROZEN_CLOCK.getEnvVarName(), "false"
-            );
+            try (TestServerMain serverMain = startWithSelectCache();
                  WireConnection conn = new WireConnection("")) {
                 createWindowTable(serverMain, 10);
                 Stats first = conn.query(1, "SELECT x FROM qd_window", QwpEgressMsgKind.QUERY_FLAG_STATS, 0, 0).resultEnd().readStats();
                 Assert.assertTrue(first.toString(), first.compileNanos > 0);
                 Stats second = conn.query(2, "SELECT x FROM qd_window", QwpEgressMsgKind.QUERY_FLAG_STATS, 0, 0).resultEnd().readStats();
-                Assert.assertEquals(second.toString(), 0, second.compileNanos);
+                assertFromSelectCache("SELECT x FROM qd_window", second);
                 Assert.assertTrue(second.toString(), second.executeNanos > 0);
             }
         });
@@ -1667,6 +1667,17 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
         });
     }
 
+    // One HTTP worker and its select cache, which the bootstrap configuration turns off: a query that runs
+    // again finds the factory its first run put back. The clock runs, so only a query that compiled reports
+    // compile time, see assertFromSelectCache().
+    private TestServerMain startWithSelectCache() {
+        return startFragmented(
+                PropertyKey.HTTP_WORKER_COUNT.getEnvVarName(), "1",
+                PropertyKey.HTTP_QUERY_CACHE_ENABLED.getEnvVarName(), "true",
+                PropertyKey.HTTP_FROZEN_CLOCK.getEnvVarName(), "false"
+        );
+    }
+
     /**
      * Asserts the rows of {@link #BINARY_SQL} over {@code qd_bin}, a query
      * without trailers: the ids and VARCHAR values as inserted, and the BINARY
@@ -1735,6 +1746,11 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
      * of the query details, and with the service account too, and asserts that
      * every one ends with that RESULT_END.
      */
+    // The factory of the query came from the select cache, see startWithSelectCache(): nothing was compiled.
+    private static void assertFromSelectCache(String sql, Stats stats) {
+        Assert.assertEquals(sql + ' ' + stats, 0, stats.compileNanos);
+    }
+
     private static void assertResultEndFollowsABatchThatFillsTheSendBuffer(int sendBufferSize) throws Exception {
         try (WireConnection conn = new WireConnection("")) {
             // the bytes of the batch besides the value: headers, prelude, schema,

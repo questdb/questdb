@@ -116,6 +116,7 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
             new DateGenerator(),
             new Ipv4Generator(),
             new UuidGenerator(),
+            new Long128Generator(),
             new Long256Generator(),
             // Existence-only generators: exercise decode path but don't assert
             // bit-level equality (encoding not re-implemented in Java).
@@ -933,6 +934,23 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         return col == colCount ? KEY_COLUMN : "c" + col;
     }
 
+    /**
+     * The query to ask /exec for the designated timestamp of {@code sql}: the
+     * same query, with a literal in place of each column that /exec cannot send,
+     * which leaves the other columns where they are.
+     */
+    private static String execSql(String sql, ColumnGenerator[] cols, int colCount) {
+        final int from = sql.indexOf(" FROM ");
+        String projection = sql.substring(0, from);
+        for (int i = 0; i < colCount; i++) {
+            if (!cols[i].isSentByExec()) {
+                final String name = columnName(i, colCount);
+                projection = projection.replaceAll("\\b" + name + "\\b", "0 " + name);
+            }
+        }
+        return projection + sql.substring(from);
+    }
+
     private static long hashAsciiString(String s) {
         long h = 1125899906842597L; // large prime seed
         int len = s.length();
@@ -1171,7 +1189,7 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
                 boolean isNull = nullable[c] && random.nextInt(5) == 0;
                 if (isNull) {
                     expectedNull[r][c] = true;
-                    literals[r][c] = "CAST(NULL AS " + cols[c].sqlType() + ')';
+                    literals[r][c] = cols[c].nullLiteral();
                 } else {
                     cols[c].randomValue(random, buf);
                     expected[r][c] = buf.hash;
@@ -1209,7 +1227,7 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         final QwpQueryOptions options = randomQueryOptions(plan.rows.length);
         final long timeoutMs = randomTimeoutMs();
         final int designatedTimestampIndex = options.isDesignatedTimestampRequested()
-                ? TestUtils.unchecked(() -> AbstractQwpQueryDetailsTest.execDesignatedTimestamp(plan.sql))
+                ? TestUtils.unchecked(() -> AbstractQwpQueryDetailsTest.execDesignatedTimestamp(execSql(plan.sql, cols, colCount)))
                 : QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP;
         AssertionState state = new AssertionState(plan, cols, expected, expectedNull, options, designatedTimestampIndex);
         CoveringIndexRecordCursorFactory.setMaxRowsPerFrameForTesting(random.nextBoolean() ? -1 : 1 + random.nextInt(16));
@@ -1275,9 +1293,19 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
      *       {@link #observedHash} when the QWP round-trip preserves the value.</li>
      *   <li>{@link #supportsNull} returns {@code false} for types that QuestDB
      *       coerces NULL into a zero-value (BOOLEAN / BYTE / SHORT / CHAR).</li>
+     *   <li>{@link #isSentByExec} returns {@code false} for types that /exec,
+     *       the reference for the designated timestamp, cannot send.</li>
      * </ul>
      */
     private interface ColumnGenerator {
+        default boolean isSentByExec() {
+            return true;
+        }
+
+        default String nullLiteral() {
+            return "CAST(NULL AS " + sqlType() + ')';
+        }
+
         long observedHash(QwpColumnBatch batch, int col, int row);
 
         /**
@@ -1748,6 +1776,55 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         @Override
         public String sqlType() {
             return "IPv4";
+        }
+    }
+
+    private static final class Long128Generator implements ColumnGenerator {
+        @Override
+        public boolean isSentByExec() {
+            return false;
+        }
+
+        @Override
+        public String nullLiteral() {
+            // SQL does not cast NULL to LONG128
+            return "to_long128(NULL, NULL)";
+        }
+
+        @Override
+        public long observedHash(QwpColumnBatch batch, int col, int row) {
+            return hash(batch.getLong128Lo(col, row), batch.getLong128Hi(col, row));
+        }
+
+        @Override
+        public void randomValue(Rnd rnd, RandomValue out) {
+            long lo = rnd.nextLong();
+            long hi = rnd.nextLong();
+            // Only two NULL halves make a NULL: one alone, which the wire carries as
+            // Long.MIN_VALUE, is a value.
+            switch (rnd.nextInt(8)) {
+                case 0 -> lo = Long.MIN_VALUE;
+                case 1 -> hi = Long.MIN_VALUE;
+            }
+            if (lo == Long.MIN_VALUE && hi == Long.MIN_VALUE) {
+                hi = 0;
+            }
+            out.hash = hash(lo, hi);
+            out.literal = "to_long128(" + half(lo) + ", " + half(hi) + ')';
+        }
+
+        @Override
+        public String sqlType() {
+            return "LONG128";
+        }
+
+        private static String half(long value) {
+            return value == Long.MIN_VALUE ? "NULL" : Long.toString(value);
+        }
+
+        // tells the halves apart, so swapping them changes it
+        private static long hash(long lo, long hi) {
+            return 31 * lo + hi;
         }
     }
 
