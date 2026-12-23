@@ -7813,7 +7813,7 @@ public class WalWriterTest extends AbstractCairoTest {
             // No WAL directory, busy writer, or sequencer transaction may be minted on the view.
             Assert.assertEquals(0, engine.getBusyWalWriterCount());
             Assert.assertEquals(seqTxnBefore, engine.getTableSequencerAPI().lastTxn(viewToken));
-            Assert.assertFalse(new File(root, viewToken.getDirName() + File.separator + "wal1").exists());
+            assertWalExistence(false, viewToken, 1);
 
             // The view remains queryable and alterable via ViewWalWriter afterwards.
             assertQuery("SELECT a FROM v_probe").noLeakCheck().expectSize().returns("a\n1\n");
