@@ -350,6 +350,15 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     @NotNull
     SecurityContext getSecurityContext();
 
+    /**
+     * Returns the Resource Group this session switched to, or null to run in the group assigned
+     * to the login user. Binding another security context clears it. The context reuses the
+     * sequence, so a caller that keeps the name copies it.
+     */
+    default @Nullable CharSequence getSessionResourceGroup() {
+        return null;
+    }
+
     int getSharedQueryWorkerCount();
 
     @NotNull
@@ -559,6 +568,14 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
      * longer match the current table format; the ordinary row filter still preserves SQL semantics.
      */
     default boolean isPartitionFormatChangeTolerated() {
+        return false;
+    }
+
+    /**
+     * Returns whether this context serves one client session across statements, so a statement
+     * can change state that later statements of the session see.
+     */
+    default boolean isSessionScoped() {
         return false;
     }
 
@@ -820,6 +837,14 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
      * not track reader leaks.
      */
     default void setReaderPoolSupervisor(@Nullable ResourcePoolSupervisor<TableReader> supervisor) {
+    }
+
+    /**
+     * Switches the session to a Resource Group, or back to the login user's group with null, see
+     * {@link #getSessionResourceGroup()}. The context keeps a copy of the name.
+     */
+    default void setSessionResourceGroup(@Nullable CharSequence resourceGroup) {
+        throw new UnsupportedOperationException("this execution context has no session");
     }
 
     /**

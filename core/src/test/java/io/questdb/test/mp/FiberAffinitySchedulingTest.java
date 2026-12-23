@@ -31,6 +31,11 @@ import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.Fiber;
+import io.questdb.mp.continuation.FiberDispatchController;
+import io.questdb.mp.continuation.FiberDispatchRequest;
+import io.questdb.mp.continuation.FiberDispatchRoute;
+import io.questdb.mp.continuation.FiberDispatchSession;
+import io.questdb.mp.continuation.FiberDispatchTicket;
 import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.FiberRuntimeQuiesceListener;
 import io.questdb.mp.continuation.FiberRuntimeState;
@@ -305,6 +310,28 @@ public class FiberAffinitySchedulingTest {
                     }
                 }));
                 Assert.assertTrue(ran.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+            } finally {
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
+    public void testNapAdviceParksWorkerUntilGrantWakesIt() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final NapAdvisingSession session = new NapAdvisingSession();
+            // This pool's idle spin never reaches its nap or sleep phase, so only the advice can park the Worker.
+            final WorkerPool pool = new WorkerPool(napAdviceConfiguration(runtime -> session));
+            final FiberRuntime runtime = pool.getFiberRuntime();
+            final DispatchYieldTask task = new DispatchYieldTask();
+            pool.start();
+            try {
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(task));
+                awaitWorkerParked(pool, 0);
+                Assert.assertFalse(task.isResumed);
+                Assert.assertTrue(session.grantHeld());
+                awaitOutstanding(runtime, 0);
+                Assert.assertTrue(task.isResumed);
             } finally {
                 pool.halt();
             }
@@ -1693,6 +1720,88 @@ public class FiberAffinitySchedulingTest {
         }
     }
 
+    private static final class DispatchYieldTask extends FiberTask {
+        private volatile boolean isResumed;
+
+        @Override
+        protected boolean runStep() {
+            Assert.assertTrue(Fiber.yieldForDispatch());
+            isResumed = true;
+            return true;
+        }
+    }
+
+    // Grants each dispatch at once but holds a dispatch yield's redispatch until the test grants it, and advises
+    // the carrier to nap meanwhile, as a CPU limit's session does while the Fiber waits for its budget.
+    private static final class NapAdvisingSession implements FiberDispatchSession, FiberDispatchTicket {
+        private long heldEpoch;
+        private FiberDispatchRequest heldRequest;
+        private boolean isQuiescing;
+
+        @Override
+        public synchronized void beginQuiesce() {
+            isQuiescing = true;
+            grantHeld();
+        }
+
+        @Override
+        public void completeDispatch(
+                FiberDispatchRequest request,
+                FiberDispatchTicket ticket,
+                long completedEpoch,
+                boolean wasMounted,
+                boolean isRedispatch
+        ) {
+            if (isRedispatch) {
+                SuspensionScope.adviseCarrierNap();
+            }
+            FiberDispatchSession.super.completeDispatch(request, ticket, completedEpoch, wasMounted, isRedispatch);
+        }
+
+        @Override
+        public synchronized boolean isQuiesced() {
+            return heldRequest == null;
+        }
+
+        @Override
+        public void onMount(FiberDispatchRequest request) {
+        }
+
+        @Override
+        public void onUnmount(FiberDispatchRequest request, boolean wasMounted) {
+        }
+
+        @Override
+        public synchronized void progressQuiesce() {
+            grantHeld();
+        }
+
+        @Override
+        public synchronized void requestDispatch(FiberDispatchRequest request) {
+            if (request.getRoute() == FiberDispatchRoute.DISPATCH_YIELD && !isQuiescing) {
+                heldRequest = request;
+                heldEpoch = request.getDispatchEpoch();
+            } else {
+                Assert.assertTrue(request.grant(request.getDispatchEpoch(), this));
+            }
+        }
+
+        @Override
+        public FiberDispatchTicket tryDispatchDirect(FiberDispatchRequest request) {
+            return null;
+        }
+
+        private synchronized boolean grantHeld() {
+            final FiberDispatchRequest request = heldRequest;
+            if (request == null) {
+                return false;
+            }
+            heldRequest = null;
+            Assert.assertTrue(request.grant(heldEpoch, this));
+            return true;
+        }
+    }
+
     private static final class OneShotTask extends FiberTask {
         @Override
         protected boolean runStep() {
@@ -1972,6 +2081,55 @@ public class FiberAffinitySchedulingTest {
         if (th != null) {
             throw new AssertionError(th);
         }
+    }
+
+    private static WorkerPoolConfiguration napAdviceConfiguration(FiberDispatchController controller) {
+        return new WorkerPoolConfiguration() {
+            @Override
+            public FiberDispatchController getFiberDispatchController() {
+                return controller;
+            }
+
+            @Override
+            public Metrics getMetrics() {
+                return Metrics.DISABLED;
+            }
+
+            @Override
+            public long getNapThreshold() {
+                return Long.MAX_VALUE / 2;
+            }
+
+            @Override
+            public String getPoolName() {
+                return "fiber-nap-advice";
+            }
+
+            @Override
+            public long getSleepThreshold() {
+                return Long.MAX_VALUE;
+            }
+
+            @Override
+            public int getWorkerCount() {
+                return 1;
+            }
+
+            @Override
+            public WorkerPoolMode getWorkerPoolMode() {
+                return WorkerPoolMode.FIBER_HOST;
+            }
+
+            @Override
+            public long getYieldThreshold() {
+                return 1;
+            }
+
+            @Override
+            public boolean isDaemonPool() {
+                return true;
+            }
+        };
     }
 
     private static WorkerPoolConfiguration legacyConfiguration(String poolName) {
