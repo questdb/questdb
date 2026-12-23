@@ -183,7 +183,8 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                     throw CairoException.nonCritical().put("SQL batch frame exceeds row limit [rows=").put(frameRows).put(']');
                 }
                 for (int lo = 0, hi = (int) frameRows; lo < hi; ) {
-                    context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+                    // A throttled check would count a chunk of up to a whole batch as one row.
+                    context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
                     int count = (int) Math.min(hi - lo, target - pending);
                     while (true) {
                         try {

@@ -1548,6 +1548,19 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     // Accepted, a smaller capacity would suspend the table when the WAL applies it. A WAL written by an older version
     // can hold such a statement, so its replay skips it. There is no upper check: ALTER has always stored capacities
     // above CREATE TABLE's maximum.
+    /**
+     * The circuit breaker tests only one in many calls, by default 2,000,000, so a smaller copy could not be cancelled.
+     * A Delta copy tests every 1024 rows.
+     */
+    private static void checkCopyCancelled(SqlExecutionContext context, TableWriterAPI writer, long rowCount) {
+        final SqlExecutionCircuitBreaker circuitBreaker = context.getCircuitBreaker();
+        if ((rowCount & 1023) == 0 && writer.getTableToken().isDelta()) {
+            circuitBreaker.statefulThrowExceptionIfTrippedNoThrottleOrYield();
+        } else {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+        }
+    }
+
     private static void checkMinIndexCapacity(int position, int capacity) throws SqlException {
         if (capacity < TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE) {
             throw SqlException.walRecoverable(position).put("min index block capacity is ").put(TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE);
@@ -1590,7 +1603,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         CommonUtils.TimestampUnitConverter converter = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType()).getTimestampUnitConverter(fromTimestampType);
         if (converter == null) {
             while (cursor.hasNext()) {
-                context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+                checkCopyCancelled(context, writer, rowCount);
                 final long timestamp = record.getTimestamp(cursorTimestampIndex);
                 if (copyRow(context, writer, copier, record, timestamp, isAdaptive, o3MaxLag, onIntermediateCommit)) {
                     commitTarget = rowCount + batchSize;
@@ -1605,7 +1618,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             }
         } else {
             while (cursor.hasNext()) {
-                context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+                checkCopyCancelled(context, writer, rowCount);
                 final long timestamp = converter.convert(record.getTimestamp(cursorTimestampIndex));
                 if (copyRow(context, writer, copier, record, timestamp, isAdaptive, o3MaxLag, onIntermediateCommit)) {
                     commitTarget = rowCount + batchSize;
@@ -1655,7 +1668,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType());
         reporter.onProgress(CopyDataProgressReporter.Stage.Start, cursor.size());
         while (cursor.hasNext()) {
-            context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+            checkCopyCancelled(context, writer, rowCount);
             // It's allowed to insert ISO formatted string to timestamp column
             final long timestamp = timestampDriver.implicitCast(record.getStrA(cursorTimestampIndex));
             if (copyRow(context, writer, copier, record, timestamp, isAdaptive, o3MaxLag, onIntermediateCommit)) {
@@ -1693,7 +1706,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         final Record record = cursor.getRecord();
         reporter.onProgress(CopyDataProgressReporter.Stage.Start, cursor.size());
         while (cursor.hasNext()) {
-            context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+            checkCopyCancelled(context, writer, rowCount);
             // It's allowed to insert ISO formatted string to timestamp column
             final long timestamp = timestampDriver.implicitCastVarchar(record.getVarcharA(cursorTimestampIndex));
             if (copyRow(context, writer, copier, record, timestamp, isAdaptive, o3MaxLag, onIntermediateCommit)) {
