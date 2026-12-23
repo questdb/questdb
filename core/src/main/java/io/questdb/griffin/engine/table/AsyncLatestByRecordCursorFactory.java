@@ -73,6 +73,10 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
     // Cap per-query map fragments so high-core hosts (16-64 cores) do not replicate recurring keys
     // across dozens of 256-shard maps or bloat shard merge fan-in.
     public static final int MAX_WORKERS = 8;
+    // Defer eager sharding on a filtered worker when a cached factory carries a stale shardedHint
+    // until the worker accumulates at least this many matching rows, avoiding 256-shard allocation
+    // on selective filtered runs.
+    private static final long EAGER_SHARD_ROW_THRESHOLD = 1024;
     private static final UnorderedPageFrameReducer FILTER_AND_LATEST_BY = AsyncLatestByRecordCursorFactory::filterAndLatestBy;
     private static final UnorderedPageFrameReducer LATEST_BY = AsyncLatestByRecordCursorFactory::latestBy;
     // Check whether sharding should engage mid-frame so workers shard in parallel instead of
@@ -246,7 +250,10 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
 
             final GroupByMapFragment fragment = atom.getFragment(slotId);
             final RecordSink mapSink = atom.getMapSink(slotId);
-            if (atom.isSharded()) {
+            final long eagerShardThreshold = Math.min(EAGER_SHARD_ROW_THRESHOLD, atom.getShardingThreshold());
+            if (atom.isSharded()
+                    && fragment.isNotSharded()
+                    && rows.size() + fragment.getMap().size() >= eagerShardThreshold) {
                 fragment.shard();
             }
             final long baseRowId = Rows.toRowID(frameIndex, 0);
@@ -255,7 +262,9 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             } else {
                 updateFilteredSharded(record, rows, 0, baseRowId, fragment, mapSink);
             }
-            if (atom.maybeEnableSharding(fragment) && fragment.isNotSharded()) {
+            if (atom.maybeEnableSharding(fragment)
+                    && fragment.isNotSharded()
+                    && fragment.getMap().size() >= eagerShardThreshold) {
                 fragment.shard();
             }
         } catch (Throwable th) {
@@ -264,7 +273,7 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
         } finally {
             // Release the slot even if buffer cleanup throws; a stranded slot never returns.
             try {
-                frameMemoryPool.releaseDecodedFrameBuffers();
+                releaseWorkerFrameMemory(frameMemoryPool);
             } finally {
                 atom.release(slotId);
             }
@@ -316,11 +325,30 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
         } finally {
             // Release the slot even if buffer cleanup throws; a stranded slot never returns.
             try {
-                frameMemoryPool.releaseDecodedFrameBuffers();
+                releaseWorkerFrameMemory(frameMemoryPool);
             } finally {
                 atom.release(slotId);
             }
         }
+    }
+
+    private static void releaseWorkerFrameMemory(PageFrameMemoryPool frameMemoryPool) {
+        Throwable cleanupFailure = null;
+        try {
+            frameMemoryPool.releaseDecodedFrameBuffers();
+        } catch (Throwable th) {
+            cleanupFailure = th;
+        }
+        try {
+            frameMemoryPool.releasePartitionFrameWindow();
+        } catch (Throwable th) {
+            if (cleanupFailure != null) {
+                cleanupFailure.addSuppressed(th);
+            } else {
+                cleanupFailure = th;
+            }
+        }
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     private static void update(MapValue value, PageFrameMemoryRecord record, long rowId) {

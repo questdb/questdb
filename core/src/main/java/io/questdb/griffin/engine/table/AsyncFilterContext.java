@@ -270,6 +270,10 @@ public class AsyncFilterContext extends AsyncFilter implements Mutable {
         }
     }
 
+    public void releasePerWorkerMemoryPools() {
+        Misc.freeObjListAndKeepObjects(perWorkerMemoryPools);
+    }
+
     private static void resetCapacity(@Nullable DirectLongList list) {
         // Skip closed lists: resetCapacity() on a capacity-0 list would re-malloc
         // (resurrect) it. clear() can run after close() on the horizon-join error path.

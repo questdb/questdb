@@ -233,6 +233,10 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
         return shardingCtx;
     }
 
+    public int getShardingThreshold() {
+        return shardingCtx.getShardingThreshold();
+    }
+
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         memoryTracker = executionContext.getMemoryTracker();

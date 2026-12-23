@@ -2359,7 +2359,7 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                 try (SqlExecutionContextImpl executionContext = new SqlExecutionContextImpl(engine, 4)
                         .with(AllowAllSecurityContext.INSTANCE)) {
                     engine.execute(
-                            "CREATE TABLE t_lb (ts TIMESTAMP, k VARCHAR, v LONG) TIMESTAMP(ts) PARTITION BY DAY",
+                            "CREATE TABLE t_lb (ts TIMESTAMP, k VARCHAR, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
                             executionContext
                     );
                     engine.execute(
@@ -2428,6 +2428,77 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                             );
                         }
                     }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSqlParallelLatestByReloadOnFiberHostWithOnlyTopKEnabled() throws Exception {
+        // D4 regression: booting on a FIBER_HOST query pool with filter=false, groupby=false,
+        // latest.by=false, and topk=true must still register reduce/merge jobs so dynamically
+        // enabling cairo.sql.parallel.latest.by.enabled=true executes sharded LATEST ON without hanging.
+        assertMemoryLeak(() -> {
+            final String baseConf = "shared.query.worker.count=2\n"
+                    + "shared.query.worker.fiber.enabled=true\n"
+                    + "cairo.sql.parallel.filter.enabled=false\n"
+                    + "cairo.sql.parallel.groupby.enabled=false\n"
+                    + "cairo.sql.parallel.topk.enabled=true\n"
+                    + "cairo.sql.parallel.groupby.sharding.threshold=100\n";
+            try (FileWriter w = new FileWriter(serverConf)) {
+                w.write(baseConf);
+                w.write("cairo.sql.parallel.latest.by.enabled=false\n");
+            }
+            try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                serverMain.start();
+
+                final CairoEngine engine = serverMain.getEngine();
+                Assert.assertFalse(serverMain.getConfiguration().getCairoConfiguration().isSqlParallelLatestByEnabled());
+
+                try (SqlExecutionContextImpl executionContext = new SqlExecutionContextImpl(engine, 2)
+                        .with(AllowAllSecurityContext.INSTANCE)) {
+                    engine.execute(
+                            "CREATE TABLE t_lb_d4 (ts TIMESTAMP, k VARCHAR, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                            executionContext
+                    );
+                    for (int day = 1; day <= 4; day++) {
+                        engine.execute(
+                                "INSERT INTO t_lb_d4 SELECT timestamp_sequence('2024-01-0" + day + "', 1_000_000L),"
+                                        + " ('k' || (x % 300))::VARCHAR, x FROM long_sequence(500)",
+                                executionContext
+                        );
+                    }
+
+                    // Dynamically enable parallel LATEST ON without restarting.
+                    try (FileWriter w = new FileWriter(serverConf)) {
+                        w.write(baseConf);
+                        w.write("cairo.sql.parallel.latest.by.enabled=true\n");
+                    }
+                    assertReloadConfigEventually();
+                    Assert.assertTrue(serverMain.getConfiguration().getCairoConfiguration().isSqlParallelLatestByEnabled());
+                    Assert.assertTrue(executionContext.isParallelLatestByEnabled());
+
+                    final String sql = "SELECT * FROM t_lb_d4 LATEST ON ts PARTITION BY k";
+                    final Sequence reducePubSeq = engine.getMessageBus().getUnorderedPageFrameReducePubSeq();
+                    final Sequence mergePubSeq = engine.getMessageBus().getGroupByMergeShardPubSeq();
+                    final long reduceBefore = reducePubSeq.current();
+                    final long mergeBefore = mergePubSeq.current();
+                    try (
+                            RecordCursorFactory factory = engine.select(sql, executionContext);
+                            RecordCursor cursor = factory.getCursor(executionContext)
+                    ) {
+                        Assert.assertNotNull(
+                                "expected parallel factory after reload=true",
+                                findFactory(factory, AsyncLatestByRecordCursorFactory.class)
+                        );
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(300L, count);
+                    }
+                    Assert.assertTrue("expected reduce tasks dispatched", reducePubSeq.current() > reduceBefore);
+                    Assert.assertTrue("expected shard merge tasks dispatched", mergePubSeq.current() > mergeBefore);
                 }
             }
         });

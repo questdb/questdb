@@ -276,4 +276,67 @@ public class GroupByMapFragmentTest extends AbstractCairoTest {
             }
         });
     }
+
+    @Test
+    public void testWarmOrderedMapDoesNotResizeOnReopen() throws Exception {
+        // B1 regression: presizing OrderedMap from exact getUsedHeapSize() caused every warm run
+        // to trigger a doubling resize (U -> 2*U) on probeBatchFixedSize() pre-reservation and
+        // var-size key lookup staging. Verify both unsharded fixed-size batched OrderedMap and
+        // unsharded STRING OrderedMap keep stable, non-doubling heap sizes on Run 2 and Run 3.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_PRESIZE_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 100_000);
+        setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 32 * 1024);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_warm (k1 LONG, k2 LONG, s STRING, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tab_warm SELECT x % 4_000, (x % 4_000) * 3, 'key_' || (x % 4_000) || '_payload', x,"
+                    + " timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(8_000)");
+            execute("INSERT INTO tab_warm SELECT x % 4_000, (x % 4_000) * 3, 'key_' || (x % 4_000) || '_payload', x,"
+                    + " timestamp_sequence('2024-01-02', 1_000_000L) FROM long_sequence(8_000)");
+
+            final TestWorkerPool pool = new TestWorkerPool(2, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.setupWorkerPool(pool, engine);
+            pool.start(LOG);
+            try (SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, 2)) {
+                for (String query : new String[]{
+                        "SELECT k1, k2, sum(v) FROM tab_warm GROUP BY k1, k2",
+                        "SELECT s, sum(v) FROM tab_warm GROUP BY s"
+                }) {
+                    try (RecordCursorFactory factory = select(query, ctx)) {
+                        final AsyncGroupByAtom atom = (AsyncGroupByAtom) TestUtils.findAtom(factory, query);
+                        long run2Heap = -1;
+                        long run2Used = -1;
+                        long run3Heap = -1;
+                        for (int run = 1; run <= 3; run++) {
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                long count = 0;
+                                while (cursor.hasNext()) {
+                                    count++;
+                                }
+                                Assert.assertEquals(4_000L, count);
+                                Assert.assertFalse("query must stay unsharded: " + query, atom.isSharded());
+                                final Map ownerMap = atom.getFragment(-1).getMap();
+                                final long heap = ownerMap.getHeapSize();
+                                final long used = ownerMap.getUsedHeapSize();
+                                Assert.assertTrue(used > 0);
+                                if (run == 2) {
+                                    run2Heap = heap;
+                                    run2Used = used;
+                                } else if (run == 3) {
+                                    run3Heap = heap;
+                                }
+                            }
+                        }
+                        Assert.assertEquals("warm Run 2 and Run 3 heap sizes must be identical for " + query, run2Heap, run3Heap);
+                        Assert.assertTrue(
+                                "warm OrderedMap should not double heap [query=" + query
+                                        + ", heap=" + run2Heap + ", used=" + run2Used + "]",
+                                run2Heap < run2Used * 2L
+                        );
+                    }
+                }
+            } finally {
+                pool.halt();
+            }
+        });
+    }
 }

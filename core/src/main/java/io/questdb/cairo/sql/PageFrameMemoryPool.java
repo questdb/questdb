@@ -1226,7 +1226,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         countScratchCache = Misc.free(countScratchCache);
         hasFullProjectionMap = false;
         recordAtSlices.clear();
-        Misc.clear(recordAtRows);
+        recordAtRows = Misc.free(recordAtRows);
         isKnownDecodedBytesRecordingEnabled = false;
         lastDecodedFrameBytes = null;
     }
@@ -1330,6 +1330,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         activeDecoder = null;
         countRowGroupBuffers = Misc.free(countRowGroupBuffers);
         countScratchCache = Misc.free(countScratchCache);
+        recordAtRows = Misc.free(recordAtRows);
+        recordAtSlices.clear();
         addressCache = null;
         sortedTieGroup.setMemoryTracker(null);
         memoryTracker = null;
@@ -1342,8 +1344,6 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         queryToSlot.clear();
         sourceColumnTypes.clear();
         declaredFrameRowCounts.clear();
-        recordAtSlices.clear();
-        Misc.clear(recordAtRows);
         isKnownDecodedBytesRecordingEnabled = false;
         lastDecodedFrameBytes = null;
     }
@@ -1370,6 +1370,10 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             if (countRowGroupBuffers != null) {
                 countRowGroupBuffers.close();
                 countRowGroupBuffers.setMemoryTracker(memoryTracker);
+            }
+            if (recordAtRows != null) {
+                recordAtRows = Misc.free(recordAtRows);
+                recordAtSlices.clear();
             }
         }
     }
@@ -2058,15 +2062,17 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
     private void installRecordAtRows(@Nullable RecordCursor.RowIdSource source) {
         recordAtSlices.clear();
-        if (recordAtRows != null) {
-            recordAtRows.clear();
-        }
         if (source == null || !addressCache.hasDecodedFrames()) {
+            recordAtRows = Misc.free(recordAtRows);
             return;
         }
         if (recordAtRows == null) {
-            recordAtRows = new DirectLongList(256, MemoryTag.NATIVE_DEFAULT);
+            recordAtRows = new DirectLongList(256, MemoryTag.NATIVE_DEFAULT, true);
+        } else {
+            recordAtRows.clear();
         }
+        recordAtRows.setMemoryTracker(memoryTracker);
+        recordAtRows.reopen();
         source.copyParquetRowIdsTo(recordAtRows, addressCache);
         final long kept = recordAtRows.size();
         if (kept == 0 || kept > Integer.MAX_VALUE) {

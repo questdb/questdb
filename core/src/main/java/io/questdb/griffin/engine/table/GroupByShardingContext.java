@@ -429,7 +429,9 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             final long presizeHeap = configuration.getGroupByPresizeMaxHeapSize();
             initKeyCapacity = Math.max(shardKeyCapacity, (int) Math.min(minKeys, presizeCap));
             if (minUsedHeap > 0) {
-                initHeapSize = Math.max(shardPageSize, Math.min(minUsedHeap, presizeHeap));
+                final long slack = Math.max(shardPageSize, minUsedHeap >>> 3);
+                final long withSlack = minUsedHeap <= presizeHeap - slack ? minUsedHeap + slack : presizeHeap;
+                initHeapSize = Math.max(shardPageSize, withSlack);
             }
         }
         if (destMap == null) {
@@ -499,6 +501,11 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
         // Keep each shard's own used-heap bound from mergeShard() rather than broadcasting the
         // single largest shard across all 256 shards, which amplifies outlier heap sizes by W * 256.
         updateShardedHint();
+        if (shardedHint) {
+            // Clear unsharded owner stats while shardedHint is active so a subsequent selective
+            // filtered run that stays unsharded in a worker starts with small default maps.
+            lastOwnerStats.update(0, 0, 0, 0);
+        }
     }
 
     ObjList<Map> getDestShards() {
@@ -512,13 +519,20 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
         return perWorkerFunctionUpdaters.getQuick(slotId);
     }
 
-    boolean hasNonEmptyFragments() {
-        if (!ownerFragment.isNotSharded() || ownerFragment.getMap().size() > 0) {
+    int getShardingThreshold() {
+        return configuration.getGroupByShardingThreshold();
+    }
+
+    boolean hasOwnerPresizeStats() {
+        return lastOwnerStats.mergedSize > 0 || lastOwnerStats.mergedHeapSize > 0;
+    }
+
+    boolean hasShardedFragments() {
+        if (!ownerFragment.isNotSharded()) {
             return true;
         }
         for (int i = 0, n = perWorkerFragments.size(); i < n; i++) {
-            final GroupByMapFragment fragment = perWorkerFragments.getQuick(i);
-            if (!fragment.isNotSharded() || fragment.getMap().size() > 0) {
+            if (!perWorkerFragments.getQuick(i).isNotSharded()) {
                 return true;
             }
         }

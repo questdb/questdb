@@ -30,12 +30,16 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.table.AsyncLatestByAtom;
 import io.questdb.griffin.engine.table.AsyncLatestByRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllIndexedRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllSymbolsFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByRecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -303,6 +307,70 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testParquetRecordAtRowsChargedToMemoryTracker() throws Exception {
+        // D6 regression: PageFrameMemoryPool.recordAtRows must be charged to the active
+        // MemoryTracker on Parquet LATEST ON and released symmetrically on cursor close.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10_000);
+        // Disable provider-managed wrapper so ctx.setMemoryTracker(generous) directly observes
+        // every allocation made by AsyncLatestByRecordCursor and PageFrameMemoryPool.
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_pq_mt (ts TIMESTAMP, k LONG, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int day = 1; day <= 4; day++) {
+                execute("INSERT INTO tab_pq_mt SELECT timestamp_sequence('2024-01-0" + day + "', 1_000_000L),"
+                        + " x % 2_000, x FROM long_sequence(10_000)");
+            }
+            drainWalQueue();
+            execute("ALTER TABLE tab_pq_mt CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            drainWalQueue();
+
+            final String query = "SELECT * FROM tab_pq_mt LATEST ON ts PARTITION BY k";
+            try (SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, 1)) {
+                ctx.setParallelLatestByEnabled(true);
+                try (SqlCompiler compiler = engine.getSqlCompiler();
+                     RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                    assertInTree(factory, AsyncLatestByRecordCursorFactory.class);
+                    final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+                    final RecordCursorFactory inner = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
+
+                    // Measure live tracker usage with recordAtRows installed (2,000 winning rows
+                    // out of 40,000 -> sparse enough to keep recordAtRows = 16 KiB alongside rows = 16 KiB).
+                    final long usedWithRecordAtRows;
+                    try (LimitedMemoryTracker generous = new LimitedMemoryTracker(64 * 1024 * 1024L)) {
+                        ctx.setMemoryTracker(generous);
+                        try (RecordCursor cursor = inner.getCursor(ctx)) {
+                            Assert.assertEquals(2_000L, cursor.size() >= 0 ? cursor.size() : countCursor(cursor));
+                            // Calling setRecordAtRows(null) frees recordAtRows immediately; the
+                            // tracker drop proves recordAtRows was charged to generous.
+                            final long usedBeforeClear = generous.getUsed();
+                            cursor.setRecordAtRows(null);
+                            final long usedAfterClear = generous.getUsed();
+                            usedWithRecordAtRows = usedBeforeClear - usedAfterClear;
+                            Assert.assertTrue(
+                                    "expected recordAtRows bytes to be charged to MemoryTracker [before="
+                                            + usedBeforeClear + ", after=" + usedAfterClear + "]",
+                                    usedWithRecordAtRows >= 2_000L * Long.BYTES
+                            );
+                            Assert.assertNotNull(atom);
+                        } finally {
+                            ctx.setMemoryTracker(null);
+                        }
+                        Assert.assertEquals(0L, generous.getUsed());
+                    }
+                }
+            }
+        });
+    }
+
+    private static long countCursor(RecordCursor cursor) {
+        long n = 0;
+        while (cursor.hasNext()) {
+            n++;
+        }
+        return n;
     }
 
     private static void assertBreach(String sql, Class<?> expectedFactory) throws Exception {

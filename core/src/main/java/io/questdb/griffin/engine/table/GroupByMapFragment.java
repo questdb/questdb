@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
@@ -37,6 +38,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.bytes.Bytes;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -66,6 +68,8 @@ public class GroupByMapFragment implements QuietCloseable {
     private final long shardPageSize;
     private final ObjList<GroupByMapStats> shardStats;
     private final ObjList<Map> shards; // this.map split into shards
+    // Extra heap headroom for batched fixed-size OrderedMap.probeBatchFixedSize() pre-reservations.
+    private final long unshardedBatchHeadroom;
     private final ColumnTypes valueTypes;
     private final int workerCount;
     boolean sharded;
@@ -94,6 +98,7 @@ public class GroupByMapFragment implements QuietCloseable {
         this.slotId = slotId;
         this.shardKeyCapacity = shardKeyCapacity;
         this.shardPageSize = shardPageSize;
+        this.unshardedBatchHeadroom = computeUnshardedBatchHeadroom(configuration, keyTypes, valueTypes);
         // Lazy variant: the map's native backing is allocated by the first reopenMap()
         // call, after the owning atom binds a per-query MemoryTracker, so malloc and free
         // are charged symmetrically on the per-query counter. reopenMap() runs
@@ -163,10 +168,38 @@ public class GroupByMapFragment implements QuietCloseable {
     }
 
     public Map reopenMap() {
+        return reopenMap(-1L);
+    }
+
+    public Map reopenMap(long maxKeyCount) {
         if (!map.isOpen()) {
             final boolean owner = slotId == -1;
             int keyCapacity = targetKeyCapacity(configuration, workerCount, ownerStats, owner);
-            long heapSize = targetHeapSize(configuration, workerCount, ownerStats, owner);
+            long heapSize = targetHeapSize(
+                    configuration,
+                    workerCount,
+                    ownerStats,
+                    owner,
+                    configuration.getSqlSmallMapPageSize(),
+                    unshardedBatchHeadroom
+            );
+            if (maxKeyCount >= 0 && owner && ownerStats != null && ownerStats.mergedSize > maxKeyCount) {
+                final int minCap = configuration.getSqlSmallMapKeyCapacity();
+                final long minPageSize = configuration.getSqlSmallMapPageSize();
+                final int cappedCap = (int) Math.min(maxKeyCount, Integer.MAX_VALUE);
+                keyCapacity = Math.min(keyCapacity, Math.max(minCap, cappedCap));
+                if (maxKeyCount <= minCap || ownerStats.mergedHeapSize <= 0) {
+                    heapSize = minPageSize;
+                } else {
+                    final long avgEntryBytes = Math.max(1L, (ownerStats.mergedHeapSize + ownerStats.mergedSize - 1) / ownerStats.mergedSize);
+                    final long scaledHeap = maxKeyCount <= Long.MAX_VALUE / avgEntryBytes
+                            ? maxKeyCount * avgEntryBytes
+                            : heapSize;
+                    final long slack = Math.max(minPageSize, scaledHeap >>> 3);
+                    final long cappedHeap = scaledHeap <= Long.MAX_VALUE - slack ? scaledHeap + slack : heapSize;
+                    heapSize = Math.min(heapSize, Math.max(minPageSize, cappedHeap));
+                }
+            }
             map.setMemoryTracker(memoryTracker);
             map.reopen(keyCapacity, heapSize);
             try {
@@ -222,7 +255,9 @@ public class GroupByMapFragment implements QuietCloseable {
             final long usedHeap = map.getUsedHeapSize();
             if (usedHeap > 0) {
                 final long heapLimit = configuration.getGroupByPresizeMaxHeapSize() / divisor;
-                final long estHeap = Math.min(heapLimit, usedHeap / NUM_SHARDS);
+                final long rawEstHeap = usedHeap / NUM_SHARDS;
+                final long slack = Math.max(shardPageSize, rawEstHeap >>> 3);
+                final long estHeap = rawEstHeap <= heapLimit - slack ? rawEstHeap + slack : heapLimit;
                 initPageSize = Math.max(initPageSize, estHeap);
             }
         }
@@ -292,14 +327,32 @@ public class GroupByMapFragment implements QuietCloseable {
      * @return heap size to pre-size the map
      */
     static long targetHeapSize(CairoConfiguration configuration, int workerCount, GroupByMapStats stats, boolean dest, long minHeapSize) {
+        return targetHeapSize(configuration, workerCount, stats, dest, minHeapSize, 0L);
+    }
+
+    /**
+     * Calculates pre-sized map's heap size based on the given stats, with staging and batch
+     * headroom above {@code getUsedHeapSize()} so warm runs do not trigger a doubling resize on
+     * lookup staging, shard skew, or {@code OrderedMap.probeBatchFixedSize()} pre-reservation.
+     */
+    static long targetHeapSize(
+            CairoConfiguration configuration,
+            int workerCount,
+            GroupByMapStats stats,
+            boolean dest,
+            long minHeapSize,
+            long extraHeadroom
+    ) {
         final long statHeapSize = dest ? stats.mergedHeapSize : stats.maxHeapSize;
         // Per-worker limit is smaller than the owner one.
         final long statLimit = dest
                 ? configuration.getGroupByPresizeMaxHeapSize()
                 : configuration.getGroupByPresizeMaxHeapSize() / workerCount;
         long heapSize = minHeapSize;
-        if (statHeapSize <= statLimit) {
-            heapSize = Math.max(statHeapSize, heapSize);
+        if (statHeapSize > 0 && statHeapSize <= statLimit) {
+            final long headroom = Math.max(extraHeadroom, Math.max(minHeapSize, statHeapSize >>> 3));
+            final long withHeadroom = statHeapSize <= statLimit - headroom ? statHeapSize + headroom : statLimit;
+            heapSize = Math.max(withHeadroom, heapSize);
         }
         return heapSize;
     }
@@ -340,6 +393,38 @@ public class GroupByMapFragment implements QuietCloseable {
             keyCapacity = Math.max((int) statKeyCapacity, keyCapacity);
         }
         return keyCapacity;
+    }
+
+    private static long computeUnshardedBatchHeadroom(
+            CairoConfiguration configuration,
+            ColumnTypes keyTypes,
+            @Nullable ColumnTypes valueTypes
+    ) {
+        long entrySize = 0;
+        for (int i = 0, n = keyTypes.getColumnCount(); i < n; i++) {
+            final int colType = keyTypes.getColumnType(i);
+            final int size = ColumnType.sizeOf(colType);
+            if (size > 0 || colType == ColumnType.NULL) {
+                entrySize += size;
+            } else {
+                return 0L;
+            }
+        }
+        if (valueTypes != null) {
+            for (int i = 0, n = valueTypes.getColumnCount(); i < n; i++) {
+                final int colType = valueTypes.getColumnType(i);
+                final int size = ColumnType.sizeOf(colType);
+                if (size > 0 || colType == ColumnType.NULL) {
+                    entrySize += size;
+                } else {
+                    return 0L;
+                }
+            }
+        }
+        if (entrySize == 0) {
+            return 0L;
+        }
+        return (long) configuration.getGroupByBatchSize() * Bytes.align8b(entrySize);
     }
 
     @TestOnly
