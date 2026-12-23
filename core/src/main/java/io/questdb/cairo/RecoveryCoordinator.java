@@ -281,7 +281,9 @@ public class RecoveryCoordinator {
         }
     }
 
-    /** The metadata version in a {@code _meta} file, or {@code -1} when the file is missing or too short to hold one. */
+    /**
+     * The metadata version in a {@code _meta} file, or {@code -1} when the file is missing or too short to hold one.
+     */
     private long readMetadataVersion(Path path) {
         final long fd = ff.openRO(path.$());
         if (fd == -1) {

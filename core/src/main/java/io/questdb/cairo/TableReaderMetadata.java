@@ -706,7 +706,9 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
         }
     }
 
-    /** Presents a copied _meta as mapped memory, which is what metadata validation takes. */
+    /**
+     * Presents a copied _meta as mapped memory, which is what metadata validation takes.
+     */
     private static final class CopiedMetaMemory extends MemoryCMRImpl {
         CopiedMetaMemory(MemoryCARW copy) {
             pageAddress = copy.addressOf(0);

@@ -836,7 +836,9 @@ public class DeltaTableModeTest extends AbstractCairoTest {
         }
     }
 
-    /** A reader opens on the metadata that {@code _txn} names before any table writer does, and a change goes on from it. */
+    /**
+     * A reader opens on the metadata that {@code _txn} names before any table writer does, and a change goes on from it.
+     */
     private static void assertRepairedAtStart(TableToken token, int columnCount) {
         engine.releaseAllReaders();
         engine.releaseAllWriters();

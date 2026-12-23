@@ -383,13 +383,17 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         return extraInfo.size() > 2 ? (int) extraInfo.get(2) : 0;
     }
 
-    /** The index type of an ADD INDEX. */
+    /**
+     * The index type of an ADD INDEX.
+     */
     public byte getIndexType() {
         assert command == ADD_INDEX;
         return extraInfo.size() > 1 ? (byte) extraInfo.get(1) : IndexType.BITMAP;
     }
 
-    /** The index value block size of an ADD INDEX. */
+    /**
+     * The index value block size of an ADD INDEX.
+     */
     public int getIndexValueBlockSize() {
         assert command == ADD_INDEX;
         return (int) extraInfo.get(0);
