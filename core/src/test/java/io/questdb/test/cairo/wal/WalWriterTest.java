@@ -7790,9 +7790,11 @@ public class WalWriterTest extends AbstractCairoTest {
             execute("INSERT INTO base_lv VALUES (1, '2024-01-01T00:00:00.000000Z')");
             drainWalQueue();
 
-            execute("CREATE LIVE VIEW lv_probe FLUSH EVERY 1s START FROM NOW AS "
-                    + "SELECT ts, a, row_number() OVER w AS rn FROM base_lv "
-                    + "WINDOW w AS (PARTITION BY a ORDER BY ts ANCHOR DAILY '00:00')");
+            execute("""
+                    CREATE LIVE VIEW lv_probe FLUSH EVERY 1s START FROM NOW AS
+                    SELECT ts, a, row_number() OVER w AS rn FROM base_lv
+                    WINDOW w AS (PARTITION BY a ORDER BY ts ANCHOR DAILY '00:00')
+                    """);
             final TableToken lvToken = engine.verifyTableName("lv_probe");
             Assert.assertTrue(lvToken.isLiveView());
             Assert.assertFalse(lvToken.isView());
@@ -7811,7 +7813,7 @@ public class WalWriterTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "false");
             assertLiveViewTableWriterApiRejected(lvToken, "lv_probe");
 
-            // No WAL directory, busy writer, or sequencer transaction may be minted on the live view.
+            // Rejected getTableWriterAPI calls mint no WAL directory, busy writer, or sequencer transaction.
             Assert.assertEquals(0, engine.getBusyWalWriterCount());
             Assert.assertEquals(0, engine.getBusyWriterCount());
             Assert.assertEquals(seqTxnBefore, engine.getTableSequencerAPI().lastTxn(lvToken));
@@ -7885,9 +7887,9 @@ public class WalWriterTest extends AbstractCairoTest {
             Assert.assertTrue(viewToken.isWal());
             final long seqTxnBefore = engine.getTableSequencerAPI().lastTxn(viewToken);
 
-            // Regular SQL views must be rejected by getWalWriter, getWalWriterUnsafe, and both
-            // getTableWriterAPI overloads with write-denied enabled, disabled, and even when the
-            // view dirName is listed in cairo.wal.apply.suspended.tables.
+            // Regular SQL views must fail on getWalWriter, getWalWriterUnsafe, both getTableWriterAPI
+            // overloads, getWriter, and both getWriterOrPublishCommand overloads with write-denied
+            // enabled, disabled, and even when the view dirName is listed in cairo.wal.apply.suspended.tables.
             assertViewWriteRejected(viewToken, "v_probe");
             setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, viewToken.getDirName());
             try {
@@ -7904,15 +7906,19 @@ public class WalWriterTest extends AbstractCairoTest {
             Assert.assertEquals(seqTxnBefore, engine.getTableSequencerAPI().lastTxn(viewToken));
             assertWalExistence(false, viewToken, 1);
 
-            // getWriterUnsafe must stay open for ApplyWal2TableJob; while it is held, both
-            // getWriterOrPublishCommand overloads must still reject the view before enqueueing.
+            // getWriterUnsafe stays open for ApplyWal2TableJob; while it holds the writer, both
+            // getWriterOrPublishCommand overloads reject a non-structural command (which would
+            // otherwise enqueue onto the WAL-backed writer) without mutating the view on tick().
             final AlterOperation viewCmd = new AlterOperationBuilder()
-                    .ofDropColumn(0, viewToken, viewToken.getTableId())
+                    .ofSetParamUncommittedRows(0, viewToken, viewToken.getTableId(), 12_345)
                     .build();
             try (TableWriter held = engine.getWriterUnsafe(viewToken, "apply")) {
                 Assert.assertNotNull(held);
                 Assert.assertEquals(1, engine.getBusyWriterCount());
+                final int maxUncommittedBefore = held.getMetadata().getMaxUncommittedRows();
                 assertViewWriteRejectedOnPublishCommand(viewToken, "v_probe", viewCmd);
+                held.tick(true);
+                Assert.assertEquals(maxUncommittedBefore, held.getMetadata().getMaxUncommittedRows());
             }
             Assert.assertEquals(0, engine.getBusyWriterCount());
 
@@ -8036,13 +8042,7 @@ public class WalWriterTest extends AbstractCairoTest {
             try (WalWriter ignored = i == 0 ? engine.getWalWriter(tableToken) : engine.getWalWriterUnsafe(tableToken)) {
                 Assert.fail("expected non-WAL rejection for " + expectedTableName);
             } catch (CairoException e) {
-                Assert.assertFalse("expected non-critical error: " + e.getFlyweightMessage(), e.isCritical());
-                Assert.assertEquals(CairoException.NON_CRITICAL, e.getErrno());
-                Assert.assertFalse("unexpected file-cannot-read error: " + e.getFlyweightMessage(), e.isFileCannotRead());
-                Assert.assertFalse("unexpected table-suspended error: " + e.getFlyweightMessage(), e.isTableSuspended());
-                Assert.assertFalse("unexpected table-dropped error: " + e.getFlyweightMessage(), e.isTableDropped());
-                Assert.assertFalse("unexpected table-does-not-exist error: " + e.getFlyweightMessage(), e.isTableDoesNotExist());
-                TestUtils.assertEquals(expectedMessage, e.getFlyweightMessage());
+                assertNonCriticalRejection(e, expectedMessage);
             }
         }
     }

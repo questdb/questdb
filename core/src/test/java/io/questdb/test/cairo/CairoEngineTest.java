@@ -181,18 +181,36 @@ public class CairoEngineTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t_wal (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
             execute("CREATE TABLE t_nonwal (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            execute("CREATE TABLE t_held (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            execute("CREATE TABLE t_dropped (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE TABLE t_stale (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
             execute("CREATE VIEW v_dur AS (SELECT a, ts FROM t_wal)");
             drainViewQueue();
-            execute("CREATE LIVE VIEW lv_dur FLUSH EVERY 1s START FROM NOW AS "
-                    + "SELECT ts, a, row_number() OVER w AS rn FROM t_wal "
-                    + "WINDOW w AS (PARTITION BY a ORDER BY ts ANCHOR DAILY '00:00')");
+            execute("""
+                    CREATE LIVE VIEW lv_dur FLUSH EVERY 1s START FROM NOW AS
+                    SELECT ts, a, row_number() OVER w AS rn FROM t_wal
+                    WINDOW w AS (PARTITION BY a ORDER BY ts ANCHOR DAILY '00:00')
+                    """);
 
             final TableToken walToken = engine.verifyTableName("t_wal");
             final TableToken nonWalToken = engine.verifyTableName("t_nonwal");
+            final TableToken heldToken = engine.verifyTableName("t_held");
+            final TableToken droppedToken = engine.verifyTableName("t_dropped");
+            final TableToken staleToken = engine.verifyTableName("t_stale");
             final TableToken viewToken = engine.verifyTableName("v_dur");
             final TableToken lvToken = engine.verifyTableName("lv_dur");
-            final AlterOperation nonWalCmd = new AlterOperationBuilder()
-                    .ofDropColumn(0, nonWalToken, nonWalToken.getTableId())
+            execute("DROP TABLE t_dropped");
+            execute("DROP TABLE t_stale");
+            execute("CREATE TABLE t_stale (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+
+            final AlterOperation heldCmd = new AlterOperationBuilder()
+                    .ofDropColumn(0, heldToken, heldToken.getTableId())
+                    .build();
+            final AlterOperation droppedCmd = new AlterOperationBuilder()
+                    .ofDropColumn(0, droppedToken, droppedToken.getTableId())
+                    .build();
+            final AlterOperation staleCmd = new AlterOperationBuilder()
+                    .ofDropColumn(0, staleToken, staleToken.getTableId())
                     .build();
             final AlterOperation viewCmd = new AlterOperationBuilder()
                     .ofDropColumn(0, viewToken, viewToken.getTableId())
@@ -201,14 +219,14 @@ public class CairoEngineTest extends AbstractCairoTest {
 
             // Positive control before poisoning: 3-arg getWriterOrPublishCommand returns a live writer
             // without invoking the publish sink.
-            try (TableWriter writer = engine.getWriterOrPublishCommand(nonWalToken, nonWalCmd, id -> sinkCalls.incrementAndGet())) {
+            try (TableWriter writer = engine.getWriterOrPublishCommand(heldToken, heldCmd, id -> sinkCalls.incrementAndGet())) {
                 Assert.assertNotNull(writer);
             }
             Assert.assertEquals(0, sinkCalls.get());
 
-            // Hold a writer acquired before poisoning so we also verify the publish-to-held-writer
-            // path is refused before enqueueing once poisoned.
-            try (TableWriter heldBeforePoison = engine.getWriter(nonWalToken, "pre-poison-hold")) {
+            // Hold t_held's writer before poisoning so getWriterOrPublishCommand exercises the
+            // publish-to-held-writer path, while t_nonwal stays uncontended for getTableWriterAPI.
+            try (TableWriter heldBeforePoison = engine.getWriter(heldToken, "pre-poison-hold")) {
                 Assert.assertNotNull(heldBeforePoison);
                 final CairoError poisoned = engine.poisonOnDataSyncFailure(
                         CairoException.dataSyncFailureCarry(5, "fsync").put("injected EIO")
@@ -220,18 +238,31 @@ public class CairoEngineTest extends AbstractCairoTest {
                     assertDurabilityPoisoned(() -> engine.getTableWriterAPI("t_wal", "test"));
                     assertDurabilityPoisoned(() -> engine.getTableWriterAPI(nonWalToken, "test"));
                     assertDurabilityPoisoned(() -> engine.getTableWriterAPI("t_nonwal", "test"));
-                    // Precedence: durability poisoning beats view/live-view and missing-table checks.
+                    // Precedence: durability poisoning beats view, live-view, dropped, stale, and missing-table checks.
                     assertDurabilityPoisoned(() -> engine.getTableWriterAPI(viewToken, "test"));
                     assertDurabilityPoisoned(() -> engine.getTableWriterAPI("v_dur", "test"));
                     assertDurabilityPoisoned(() -> engine.getTableWriterAPI(lvToken, "test"));
                     assertDurabilityPoisoned(() -> engine.getTableWriterAPI("lv_dur", "test"));
+                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI(droppedToken, "test"));
+                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI(staleToken, "test"));
                     assertDurabilityPoisoned(() -> engine.getTableWriterAPI("does_not_exist", "test"));
 
-                    // Both getWriterOrPublishCommand overloads refuse even when a writer is held.
-                    assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(nonWalToken, nonWalCmd));
+                    // Both getWriterOrPublishCommand overloads refuse even when a writer is held,
+                    // and 3-arg precedence beats verifyTableToken (dropped/stale) and rejectViewWrite.
+                    assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(heldToken, heldCmd));
                     assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
-                            nonWalToken,
-                            nonWalCmd,
+                            heldToken,
+                            heldCmd,
+                            id -> sinkCalls.incrementAndGet()
+                    ));
+                    assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
+                            droppedToken,
+                            droppedCmd,
+                            id -> sinkCalls.incrementAndGet()
+                    ));
+                    assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
+                            staleToken,
+                            staleCmd,
                             id -> sinkCalls.incrementAndGet()
                     ));
                     assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
@@ -941,7 +972,6 @@ public class CairoEngineTest extends AbstractCairoTest {
         });
     }
 
-    // A failed flush of a file under root, by its descriptor and by its mapping, stops owner and not bystander
     private static void assertDurabilityPoisoned(Supplier<TableWriterAPI> acquire) {
         try (TableWriterAPI ignored = acquire.get()) {
             Assert.fail("expected CairoError on durability-poisoned engine");
@@ -950,6 +980,7 @@ public class CairoEngineTest extends AbstractCairoTest {
         }
     }
 
+    // A failed flush of a file under root, by its descriptor and by its mapping, stops owner and not bystander
     private static void assertFailedFlushOfFileStopsOnly(FilesFacade ff, File root, CairoEngine owner, CairoEngine bystander) {
         final long size = Files.PAGE_SIZE;
         try (Path path = new Path().of(root.getAbsolutePath()).concat("a.d")) {
