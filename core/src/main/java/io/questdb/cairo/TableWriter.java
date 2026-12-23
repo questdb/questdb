@@ -2262,15 +2262,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
-     * Runs the column checks of {@link #addIndex} without changing the table. A Delta table runs them before it
-     * sequences the command: every node's replay would skip a command that fails them.
+     * Runs the column checks of {@link #addIndex} without changing the table, and returns the writer indexes of the
+     * INCLUDE columns, or null without any. A Delta table runs them before it sequences the command: every node's
+     * replay would skip a command that fails them.
      */
-    public void checkAddIndex(@NotNull CharSequence columnName, @Nullable ObjList<CharSequence> coveringColumnNames) {
+    public @Nullable IntList checkAddIndex(@NotNull CharSequence columnName, @Nullable ObjList<CharSequence> coveringColumnNames) {
         final int columnIndex = metadata.getColumnIndexQuiet(columnName);
         if (columnIndex == -1) {
             throw CairoException.invalidMetadataRecoverable("column does not exist", columnName);
         }
-        resolveIndexCovers(columnName, columnIndex, coveringColumnNames);
+        return resolveIndexCovers(columnName, columnIndex, coveringColumnNames);
     }
 
     public boolean checkScoreboardHasReadersBeforeLastCommittedTxn() {
