@@ -204,16 +204,17 @@ public final class QwpEgressMsgKind {
      * the fields of the lower flag bits: after {@code max_rows} when
      * {@link #QUERY_FLAG_MAX_ROWS} is set too. A name assumes that account, as
      * {@code ASSUME SERVICE ACCOUNT} does, checking again that the principal
-     * may assume it; when it may not, the query fails with a
-     * {@code QUERY_ERROR}, and the connection runs as its principal. /exec
-     * applies the {@code qdbServiceAccount} cookie of every request the same
-     * way. An empty name runs the query as the account the connection opened
-     * as: the principal the connection authenticated, leaving any service
-     * account it assumed since, or the service account that the
-     * {@code qdbServiceAccount} cookie of a browser's upgrade assumed, checked
-     * again as a name is. A WebSocket cannot clear that cookie, as an /exec
-     * response does, so on such a connection {@code EXIT SERVICE ACCOUNT} lasts
-     * until the next query that names no account.
+     * may assume it; when it may not, or the server cannot run the query as the
+     * account, the query fails with a {@code QUERY_ERROR}, and the connection
+     * runs as its principal. /exec applies the {@code qdbServiceAccount} cookie
+     * of every request the same way. An empty name runs the query as the
+     * account the connection opened as: the principal the connection
+     * authenticated, leaving any service account it assumed since, or the
+     * service account that the {@code qdbServiceAccount} cookie of a browser's
+     * upgrade assumed, checked again as a name is. A WebSocket cannot clear
+     * that cookie, as an /exec response does, so on such a connection
+     * {@code EXIT SERVICE ACCOUNT} lasts until the next query that names no
+     * account.
      * <p>
      * {@code RESULT_END}, {@code EXEC_DONE} and {@code QUERY_ERROR} then end
      * with {@code service_account:varint_len+utf8}, after the trailers of the

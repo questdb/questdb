@@ -1767,11 +1767,14 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                             // EXEC_DONE carrying the op type + rows affected. Non-SELECTs are never
                             // cached: they mutate state and can't be reused as plans.
                             if (!isStreamingType(type, cq)) {
-                                // ASSUME and EXIT SERVICE ACCOUNT switch the account as they compile. Record the
-                                // account the statement left now, before it executes: a security context that
-                                // drops the account by itself meanwhile, as Enterprise's does on a role switch,
-                                // does not change the account the request ran as.
-                                state.recordQueryServiceAccount();
+                                // ASSUME and EXIT SERVICE ACCOUNT switch the account as they compile, and compile
+                                // to SET: record the account they left. Every other statement keeps the account
+                                // recorded when the request started. A security context that drops the account by
+                                // itself meanwhile, as Enterprise's does on a role switch, does not change it, also
+                                // when the statement does its work while it compiles, as REINDEX does.
+                                if (type == CompiledQuery.SET) {
+                                    state.recordQueryServiceAccount();
+                                }
                                 try {
                                     // Keep the request's owner across stale-plan retries, as on the streaming path.
                                     if (!state.isSqlExecutionOwnerStarted()) {
@@ -2079,12 +2082,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * none runs as the account the connection opened as: the one the cookie of
      * its upgrade assumed, or else its principal. Every request checks the
      * account again, see {@link SecurityContext#assumeServiceAccount}: when the
-     * principal may no longer assume it, or it no longer exists or is disabled,
-     * the request fails with a {@code QUERY_ERROR}, and the connection runs as
-     * its principal, which the error's trailer reports. The error points nowhere
-     * in the SQL text: the account comes from the request or the upgrade. Either
-     * way, the request records the account it runs as, which its trailer reports,
-     * see {@link QwpEgressProcessorState#recordQueryServiceAccount()}.
+     * principal may no longer assume it, it no longer exists or is disabled, or
+     * the security context ignores it, the request fails with a
+     * {@code QUERY_ERROR}, and the connection runs as its principal, which the
+     * error's trailer reports. The error points nowhere in the SQL text: the
+     * account comes from the request or the upgrade. Either way, the request
+     * records the account it runs as, which its trailer reports, see
+     * {@link QwpEgressProcessorState#recordQueryServiceAccount()}.
      *
      * @return false when the request failed, and its {@code QUERY_ERROR} went out
      */
@@ -2101,6 +2105,14 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         try {
             if (serviceAccount.length() > 0) {
                 securityContext.assumeServiceAccount(serviceAccount);
+                if (securityContext.getAssumedServiceAccount() == null) {
+                    // The context ignored the account, so the query would run with the principal's rights,
+                    // which can be wider than those of the account it names.
+                    throw CairoException.authorization().put("Cannot run as service account [user=")
+                            .put(securityContext.getSessionPrincipal())
+                            .put(", service account=").put(serviceAccount)
+                            .put(']');
+                }
             } else {
                 exitAssumedServiceAccount(securityContext);
             }

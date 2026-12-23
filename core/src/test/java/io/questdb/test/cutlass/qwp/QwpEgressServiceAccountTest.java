@@ -31,6 +31,7 @@ import io.questdb.PropServerConfiguration;
 import io.questdb.ServerConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.PrincipalContext;
 import io.questdb.cairo.security.SecurityContextFactory;
@@ -88,6 +89,10 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
     // assumed, as Enterprise's does
     private static final AtomicInteger ROLE_SWITCHES = new AtomicInteger();
     private static final String WHO = "SELECT current_user() u, session_user() s FROM long_sequence(1)";
+    // whether the security contexts ignore the account they are to assume, and keep running as the principal
+    private static volatile boolean isAssumeIgnored;
+    // whether TRUNCATE TABLE, which authorizes and runs while it compiles, switches the role of the node
+    private static volatile boolean isRoleSwitchedByTruncate;
     // the service account each HTTP connection opens as, as the qdbServiceAccount cookie of a browser's
     // upgrade makes it in Enterprise; null opens it as the principal
     private static volatile String openingServiceAccount;
@@ -101,12 +106,16 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
         ASSUMABLE.clear();
         ASSUMABLE.add("sa");
         ASSUMABLE.add("s\u00e9rvice \u20ac\uD834\uDD1E");
+        isAssumeIgnored = false;
+        isRoleSwitchedByTruncate = false;
         openingServiceAccount = null;
     }
 
     @After
     public void tearDownServiceAccounts() {
         ASSUMABLE.clear();
+        isAssumeIgnored = false;
+        isRoleSwitchedByTruncate = false;
         openingServiceAccount = null;
         QwpEgressUpgradeProcessor.DEBUG_FORCE_TRANSPORT_FAILURE_AFTER_BATCHES = 0;
     }
@@ -159,6 +168,64 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
                 Assert.assertEquals(Arrays.asList("sa", "sa", "sa"), rows.values);
                 Assert.assertEquals("sa", rows.accountAtEnd);
                 Assert.assertEquals("sa", client.getServiceAccount());
+                Assert.assertEquals(Arrays.asList("sa", PRINCIPAL), who(client));
+            }
+        });
+    }
+
+    @Test
+    public void testAccountHoldsWhenTheContextDropsItWhileAStatementCompiles() throws Exception {
+        // As above, but the node switches role while a statement other than ASSUME
+        // or EXIT compiles, as a long REINDEX does. The statement keeps the account
+        // it started with, whether it succeeds or fails.
+        assertMemoryLeak(() -> {
+            try (TestServerMain serverMain = startWithServiceAccounts();
+                 QwpQueryClient client = newClient()) {
+                serverMain.execute("CREATE TABLE sa_truncated (x INT)");
+                client.connect();
+                client.setServiceAccount("sa");
+                final int roleSwitches = ROLE_SWITCHES.get();
+                isRoleSwitchedByTruncate = true;
+                final Rows truncated = new Rows(client);
+                client.execute("TRUNCATE TABLE sa_truncated", truncated);
+                Assert.assertNull(truncated.error, truncated.error);
+                Assert.assertEquals(1, truncated.execDoneCount);
+                Assert.assertEquals(roleSwitches + 1, ROLE_SWITCHES.get());
+                Assert.assertEquals("sa", truncated.accountAtEnd);
+                Assert.assertEquals(Arrays.asList("sa", PRINCIPAL), who(client));
+
+                final Rows failed = new Rows(client);
+                client.execute("TRUNCATE TABLE sa_truncated, sa_missing", failed);
+                Assert.assertNotNull(failed.error);
+                Assert.assertEquals("sa", failed.accountAtEnd);
+                Assert.assertEquals(Arrays.asList("sa", PRINCIPAL), who(client));
+            }
+        });
+    }
+
+    @Test
+    public void testAccountTheContextIgnoresFailsTheQuery() throws Exception {
+        // A context that ignores the account goes on with the principal's rights.
+        // The query fails instead of running with more rights than it asked for,
+        // and the client runs as the principal afterwards.
+        assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startWithServiceAccounts();
+                 QwpQueryClient client = newClient()) {
+                client.connect();
+                isAssumeIgnored = true;
+                client.setServiceAccount("sa");
+                final Rows refused = new Rows(client);
+                client.execute(WHO, refused, new QwpQueryOptions().errorPosition(true));
+                Assert.assertEquals(refused.error, QwpConstants.STATUS_SECURITY_ERROR, refused.errorStatus);
+                Assert.assertEquals("Cannot run as service account [user=admin, service account=sa]", refused.error);
+                Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, refused.errorPosition);
+                Assert.assertTrue(refused.values.isEmpty());
+                Assert.assertNull(refused.accountAtEnd);
+                Assert.assertNull(client.getServiceAccount());
+                Assert.assertEquals(Arrays.asList(PRINCIPAL, PRINCIPAL), who(client));
+
+                isAssumeIgnored = false;
+                client.setServiceAccount("sa");
                 Assert.assertEquals(Arrays.asList("sa", PRINCIPAL), who(client));
             }
         });
@@ -223,6 +290,13 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
                 Assert.assertNull(ddl.error, ddl.error);
                 Assert.assertEquals(1, ddl.execDoneCount);
                 Assert.assertEquals("sa", ddl.accountAtEnd);
+
+                // the server reads the account again after SET, which ASSUME and EXIT compile to
+                final Rows set = new Rows(client);
+                client.execute("SET TIMEZONE TO 'UTC'", set);
+                Assert.assertNull(set.error, set.error);
+                Assert.assertEquals(1, set.execDoneCount);
+                Assert.assertEquals("sa", set.accountAtEnd);
 
                 final Rows failed = new Rows(client);
                 client.execute("SELECT x FROM sa_missing", failed, new QwpQueryOptions().errorPosition(true));
@@ -557,8 +631,18 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
                 throw CairoException.authorization().put("User cannot assume service account [user=").put(principal)
                         .put(", service account=").put(serviceAccountName).put(']');
             }
+            if (isAssumeIgnored) {
+                return;
+            }
             roleSwitches = ROLE_SWITCHES.get();
             assumed = Chars.toString(serviceAccountName);
+        }
+
+        @Override
+        public void authorizeTableTruncate(TableToken tableToken) {
+            if (isRoleSwitchedByTruncate) {
+                ROLE_SWITCHES.incrementAndGet();
+            }
         }
 
         @Override
