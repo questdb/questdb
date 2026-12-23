@@ -217,4 +217,47 @@ public class Utf8SequenceIntHashMapTest {
             Assert.assertEquals(i, mapB.get(sink));
         }
     }
+
+    @Test
+    public void testTruncate() {
+        final Rnd rnd = new Rnd();
+        for (int round = 0; round < 50; round++) {
+            final Utf8SequenceIntHashMap map = new Utf8SequenceIntHashMap();
+            final HashMap<String, Integer> expected = new HashMap<>();
+            final ArrayList<String> keys = new ArrayList<>();
+            // Few distinct keys make truncated keys come back, many make the probe chains long.
+            final int distinctKeys = 1 + rnd.nextInt(2_000);
+            for (int step = 0; step < 100; step++) {
+                for (int i = 0, n = rnd.nextInt(100); i < n; i++) {
+                    final String key = "k" + rnd.nextInt(distinctKeys);
+                    final boolean isNew = !expected.containsKey(key);
+                    Assert.assertEquals(isNew, map.put(new Utf8String(key), isNew ? keys.size() : expected.get(key)));
+                    if (isNew) {
+                        expected.put(key, keys.size());
+                        keys.add(key);
+                    }
+                }
+                final int size = switch (rnd.nextInt(8)) {
+                    case 0 -> 0;
+                    case 1 -> keys.size();
+                    case 2 -> keys.size() + 1;
+                    default -> keys.size() - rnd.nextInt(keys.size() + 1);
+                };
+                map.truncate(size);
+                while (keys.size() > size) {
+                    expected.remove(keys.removeLast());
+                }
+
+                Assert.assertEquals(keys.size(), map.size());
+                Assert.assertEquals(keys.size(), map.keys().size());
+                for (int i = 0, n = keys.size(); i < n; i++) {
+                    Assert.assertEquals(keys.get(i), map.keys().getQuick(i).toString());
+                    Assert.assertEquals(i, map.valueQuick(i));
+                }
+                for (int i = 0; i < distinctKeys; i++) {
+                    Assert.assertEquals(expected.getOrDefault("k" + i, -1).intValue(), map.get(new Utf8String("k" + i)));
+                }
+            }
+        }
+    }
 }
