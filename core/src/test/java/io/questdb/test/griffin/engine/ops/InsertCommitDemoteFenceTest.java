@@ -258,7 +258,7 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                 TableToken token = new TableToken("ias_flip", "ias_flip~1", null, 1, false, false, false);
                 TableWriterAPI writer = fakeWriter(token, commitCalled, rollbackCalled);
                 InsertAsSelectOperationImpl op = new InsertAsSelectOperationImpl(
-                        flipEngine, token, fakeFactory(), null, new io.questdb.std.IntList(), 7L, -1, 0, 0
+                        flipEngine, token, fakeFactory(), null, new io.questdb.std.IntList(), 7L, -1, true, false, 0, 0
                 );
                 try {
                     SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(flipEngine);
@@ -292,7 +292,7 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                 TableToken token = new TableToken("ias_ok", "ias_ok~1", null, 1, false, false, false);
                 TableWriterAPI writer = fakeWriter(token, commitCalled, rollbackCalled);
                 InsertAsSelectOperationImpl op = new InsertAsSelectOperationImpl(
-                        primaryEngine, token, fakeFactory(), null, new io.questdb.std.IntList(), 7L, -1, 0, 0
+                        primaryEngine, token, fakeFactory(), null, new io.questdb.std.IntList(), 7L, -1, true, false, 0, 0
                 );
                 try {
                     SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(primaryEngine);
