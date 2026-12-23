@@ -2906,7 +2906,6 @@ public class FuzzRunner {
         // so that the seeded draws after the drain replay from the printed seeds
         final Rnd drainRnd = new Rnd(applyRnd.getSeed0(), applyRnd.getSeed1());
         try (ApplyWal2TableJob walApplyJob = new ApplyWal2TableJob(engine, 0);
-             CheckWalTransactionsJob checkWalTransactionsJob = new CheckWalTransactionsJob(engine);
              O3PartitionPurgeJob purgeJob = new O3PartitionPurgeJob(engine, 1);
              ColumnPurgeJob columnPurgeJob = openColumnPurgeJob();
              PartitionCompactionScanJob compactionJob = new PartitionCompactionScanJob(engine);
@@ -2922,7 +2921,7 @@ public class FuzzRunner {
                 if (parquetConversionRequestProb > 0 && drainRnd.nextDouble() < parquetConversionRequestProb) {
                     requestParquetConversionDuringApply(drainRnd, tableName, walApplyJob, compactionJob, rdr1, rdr2);
                 }
-                if (!walApplyJob.run() && !runCheckWalTransactionsOnDrain(checkWalTransactionsJob, drainState, tableTokenBucket)) {
+                if (!walApplyJob.run() && !runCheckWalTransactionsOnDrain(drainState, tableTokenBucket)) {
                     break;
                 }
                 assertPooledWriterColumnVersionsOnDisk(tableName);
@@ -3438,8 +3437,10 @@ public class FuzzRunner {
                     Unsafe.loadFence();
                     while (true) {
                         if (!job.run()) {
+                            // Even an unthrottled checker can keep republishing a locked table forever.
+                            // Switch to the bounded drain as soon as the producers finish.
                             final long unpublishedCount = engine.getUnpublishedWalTxnCount();
-                            if (!checkJob.run()) {
+                            if (done.get() != 0 || !errors.isEmpty() || !checkJob.run()) {
                                 break;
                             }
                             drainState.lastScannedUnpublishedCount = unpublishedCount;
@@ -3450,7 +3451,7 @@ public class FuzzRunner {
                     checkNoSuspendedTables(tableTokenBucket);
                     i++;
                 }
-                while (job.run() || runCheckWalTransactionsOnDrain(checkJob, drainState, tableTokenBucket)) {
+                while (job.run() || runCheckWalTransactionsOnDrain(drainState, tableTokenBucket)) {
                     committedAtRelease = forceReleaseTableWriter(applyRnd, tableTokenBucket, committedAtRelease);
                 }
                 i++;
@@ -3465,39 +3466,43 @@ public class FuzzRunner {
         }
     }
 
-    private boolean runCheckWalTransactionsOnDrain(
-            CheckWalTransactionsJob checkJob,
-            WalDrainState state,
-            ObjHashSet<TableToken> tableTokenBucket
-    ) {
-        final long preCheckCount = engine.getUnpublishedWalTxnCount();
-        if (checkJob.run()) {
-            state.lastScannedUnpublishedCount = preCheckCount;
-            return true;
-        }
-        final long postCheckCount = engine.getUnpublishedWalTxnCount();
-        if (postCheckCount != preCheckCount) {
-            // checkJob.run() overflowed the notification queue (queuing tasks before returning
-            // false) or a concurrent republish arrived; return true so the caller drains queued
-            // tasks before deciding whether the drain needs an unthrottled rescan.
-            return true;
-        }
-        if (postCheckCount == state.lastScannedUnpublishedCount) {
+    private boolean runCheckWalTransactionsOnDrain(WalDrainState state, ObjHashSet<TableToken> tableTokenBucket) {
+        final long unpublishedCount = engine.getUnpublishedWalTxnCount();
+        if (unpublishedCount == state.lastScannedUnpublishedCount) {
             return false;
         }
-        // CheckWalTransactionsJob paces rescans to sequencerCheckMinInterval and defers a
-        // republish requested after an earlier scan. Run a fresh check job only while WAL apply
-        // makes forward progress, so Delta Run pressure or an unsolicited lock cannot livelock.
-        final long progress = walApplyProgress(tableTokenBucket);
-        if (state.lastFallbackProgress != -1 && progress <= state.lastFallbackProgress) {
-            return false;
+        final long progress = state.lastScannedUnpublishedCount == 0 ? -1 : walApplyProgress(tableTokenBucket);
+        final boolean isStalled = state.lastProgress >= 0 && progress <= state.lastProgress;
+        state.lastProgress = Math.max(progress, state.lastProgress);
+        // Remember the counter before the scan. Even if queue overflow makes run() return false,
+        // the scan may have queued work and requested another pass.
+        state.lastScannedUnpublishedCount = unpublishedCount;
+        // A fresh job scans immediately. Apply the same progress guard whether or not the
+        // normal checker would throttle this rescan.
+        try (var checkJob = new CheckWalTransactionsJob(engine) {
+            private boolean hasCheckedTable;
+
+            @Override
+            protected void checkNotifyOutstandingTxnInWal(@NotNull TableToken token, long seqTxn) {
+                if (isStalled) {
+                    // Delta pressure preserves writerTxn. An unsolicited lock resets it, and
+                    // releasing that lock cannot advance it until a scan reloads the tracker.
+                    // Retry only reset tables whose writer has become available.
+                    if (seqTxn <= 0 || engine.getTableSequencerAPI().isTxnTrackerInitialised(token)) {
+                        return;
+                    }
+                    final WriterPool.Entry entry = engine.getWriterPoolEntries().get(token.getDirName());
+                    if (entry != null && entry.getOwnerThread() >= 0) {
+                        return;
+                    }
+                }
+                hasCheckedTable = true;
+                super.checkNotifyOutstandingTxnInWal(token, seqTxn);
+            }
+        }) {
+            checkJob.run();
+            return checkJob.hasCheckedTable || engine.getUnpublishedWalTxnCount() != unpublishedCount;
         }
-        state.lastFallbackProgress = progress;
-        try (CheckWalTransactionsJob drainCheckJob = new CheckWalTransactionsJob(engine)) {
-            drainCheckJob.run();
-        }
-        state.lastScannedUnpublishedCount = postCheckCount;
-        return true;
     }
 
     /**
@@ -4128,8 +4133,8 @@ public class FuzzRunner {
     }
 
     private static final class WalDrainState {
-        long lastFallbackProgress = -1;
-        long lastScannedUnpublishedCount = 0;
+        long lastProgress = -1;
+        long lastScannedUnpublishedCount;
     }
 
     /**

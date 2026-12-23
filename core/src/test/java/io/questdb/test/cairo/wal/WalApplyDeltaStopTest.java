@@ -35,12 +35,15 @@ import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.CheckWalTransactionsJob;
 import io.questdb.cairo.wal.TableWriterPressureControl;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
+import io.questdb.std.ObjList;
 import io.questdb.std.ReadOnlyObjList;
+import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.MicrosecondClockImpl;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.CairoTestConfiguration;
+import io.questdb.test.cairo.fuzz.FuzzRunner;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -185,6 +188,31 @@ public class WalApplyDeltaStopTest extends AbstractCairoTest {
                 assertEquals(gaugeBefore + 3, TestUtils.getMetricValue(engine, TAG_WRITER_TXN));
                 assertEquals(pendingRowsBefore, walPendingRowCount(token));
             }
+        });
+    }
+
+    @Test
+    public void testFuzzDrainStopsOnDeltaPressureWithoutScanThrottle() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_SEQUENCER_CHECK_MIN_INTERVAL, 0);
+        assertMemoryLeak(() -> {
+            final TableToken token = createTableWithDeltaActiveDay("stop_drain");
+            final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(token);
+            final FuzzRunner runner = new FuzzRunner();
+            runner.withDb(engine, sqlExecutionContext);
+
+            // Block the initial notification, the startup scan and the first rescan.
+            // A drain that ignores the lack of progress would take the fourth attempt.
+            denials.set(3);
+            gateCalls.set(0);
+            execute("INSERT INTO stop_drain VALUES (3, '2020-01-01T01:00:00')");
+            runner.applyWal(new ObjList<>(), "stop_drain", 1, new Rnd(11, 99));
+            assertEquals(3, gateCalls.get());
+            assertEquals(1, tracker.getWriterTxn());
+            assertEquals(2, tracker.getSeqTxn());
+
+            drainWalQueue();
+            assertEquals(4, gateCalls.get());
+            assertEquals(2, tracker.getWriterTxn());
         });
     }
 
