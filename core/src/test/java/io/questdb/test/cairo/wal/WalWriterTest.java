@@ -7833,6 +7833,9 @@ public class WalWriterTest extends AbstractCairoTest {
             try (TableWriterAPI ignored = engine.getTableWriterAPI(mvToken, "test")) {
                 Assert.assertEquals(1, engine.getBusyWalWriterCount());
             }
+            try (TableWriterAPI ignored = engine.getTableWriterAPI("mv_probe", "test")) {
+                Assert.assertEquals(1, engine.getBusyWalWriterCount());
+            }
             Assert.assertEquals(0, engine.getBusyWalWriterCount());
 
             // Precedence: dropped view token throws tableDoesNotExist, and recreating as a WAL
