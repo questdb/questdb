@@ -242,25 +242,26 @@ public class TableUpdateDetails implements Closeable {
     }
 
     public void commit(boolean withLag) throws CommitFailedException {
-        commit(withLag, true);
+        commit(withLag, true, false);
     }
 
     /**
      * Commits the rows that wait in a Delta writer, as a new column would be filled for each of them, and that could
      * take them over a byte limit. Only an entry that commits on close does so: a request over ILP/HTTP or QWP stores
-     * all of its rows or none.
+     * all of its rows or none. A dropped table refuses the new column.
      */
     void commitBeforeNewColumn() throws CommitFailedException {
-        if (commitOnClose && tableToken.isDelta() && writerAPI.getUncommittedRowCount() > 0 && !tryCommitBeforeLine()) {
+        if (commitOnClose && tableToken.isDelta() && writerAPI.getUncommittedRowCount() > 0
+                && !engine.isTableDropped(tableToken) && !tryCommitBeforeLine()) {
             throw EntryUnavailableException.instance("Delta publication");
         }
     }
 
     boolean tryCommit(boolean withLag) throws CommitFailedException {
-        return commit(withLag, false);
+        return commit(withLag, false, false);
     }
 
-    private boolean commit(boolean withLag, boolean waitOnContention) throws CommitFailedException {
+    private boolean commit(boolean withLag, boolean waitOnContention, boolean isRenameFollowed) throws CommitFailedException {
         if (writerAPI.getUncommittedRowCount() > 0) {
             if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();
@@ -282,6 +283,11 @@ public class TableUpdateDetails implements Closeable {
                 }
                 throw CommitFailedException.instance(ex, ex.isTableDropped());
             } catch (Throwable ex) {
+                if (isRenameFollowed && ex instanceof TableReferenceOutOfDateException) {
+                    // Renamed after the caller followed the last rename. The next attempt uses the new name.
+                    followRename();
+                    return false;
+                }
                 handleCommitException(ex);
                 throw CommitFailedException.instance(ex, false);
             }
@@ -299,7 +305,8 @@ public class TableUpdateDetails implements Closeable {
         if (writerAPI.isCommitContended(engine)) {
             return false;
         }
-        if (!tryCommit(false)) {
+        followRename();
+        if (!commit(false, false, true)) {
             // The connection's next commit by time finds out when the table is free.
             nextCommitTime = millisecondClock.getTicks() + LineTcpMeasurementScheduler.DEFERRED_CLOSE_RETRY_DELAY_MS;
             return false;
@@ -323,12 +330,7 @@ public class TableUpdateDetails implements Closeable {
                 throw CairoException.readOnlyAccess();
             }
             if (tableToken.isDelta()) {
-                // As on WAL tables, the rows of a closed connection belong to the table, whatever its name is now.
-                final TableToken currentToken = engine.getUpdatedTableTokenIfSameTable(tableToken);
-                if (currentToken != null) {
-                    writerAPI.followRename(currentToken);
-                    tableToken = currentToken;
-                }
+                followRename();
             }
             authorizeCommit();
             return writerAPI.tryCommitWithRoleFence(engine, false);
@@ -510,7 +512,9 @@ public class TableUpdateDetails implements Closeable {
     public boolean isTableRenamed() {
         var currentTableToken = writerAPI.getTableToken();
         var newTableToken = engine.getUpdatedTableToken(currentTableToken);
-        return newTableToken != currentTableToken;
+        // After a Delta writer followed a rename, only the sender still uses the old name.
+        return newTableToken != currentTableToken
+                || (commitOnClose && tableToken.isDelta() && engine.getTableTokenIfExists(Utf8s.toString(tableNameUtf8)) != currentTableToken);
     }
 
     public boolean isWal() {
@@ -597,6 +601,15 @@ public class TableUpdateDetails implements Closeable {
             return record.$safe(((CairoException) ex).getFlyweightMessage());
         }
         return record.$(ex);
+    }
+
+    /** As on WAL tables, the rows that wait in a Delta writer belong to the table, whatever its name is now. */
+    private void followRename() {
+        final TableToken currentToken = engine.getUpdatedTableTokenIfSameTable(tableToken);
+        if (currentToken != null) {
+            writerAPI.followRename(currentToken);
+            tableToken = currentToken;
+        }
     }
 
     private void handleCommitException(Throwable ex) {
