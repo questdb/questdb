@@ -1349,16 +1349,6 @@ public class MatViewState implements QuietCloseable {
         return recordToRowCopier;
     }
 
-    public MatViewSymbolTranslationCache getSymbolTranslationCache() {
-        assert latch.get();
-        return symbolTranslationCache;
-    }
-
-    @TestOnly
-    public MatViewSymbolTranslationCache getSymbolTranslationCacheForTesting() {
-        return symbolTranslationCache;
-    }
-
     /**
      * Returns the bucket sampler of the definition's grid, see {@link MatViewBackfillValidator#createBucketSampler},
      * that the refresh rounds its frozen-zone floors with. The first call under a definition builds it, and later
@@ -1407,6 +1397,16 @@ public class MatViewState implements QuietCloseable {
 
     public int getRegisteredTimerCount() {
         return registeredTimerCount;
+    }
+
+    public MatViewSymbolTranslationCache getSymbolTranslationCache() {
+        assert latch.get();
+        return symbolTranslationCache;
+    }
+
+    @TestOnly
+    public MatViewSymbolTranslationCache getSymbolTranslationCacheForTesting() {
+        return symbolTranslationCache;
     }
 
     // The view definition may change at any time as a result of ALTER MATERIALIZED VIEW SET REFRESH.

@@ -319,6 +319,7 @@ public final class MatViewAlter {
                         backlogLostReason
                 );
                 viewState.markAsInvalid(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
+                viewState.getSymbolTranslationCache().close();
                 if (hasRefreshed) {
                     viewState.markBacklogLost(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
                 }

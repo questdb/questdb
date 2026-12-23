@@ -361,7 +361,7 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
     @Test
     public void testCacheOomResilienceOnOpenAndPut() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL CAPACITY 16384, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL CAPACITY 16_384, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             // 8,500 symbols exceed initial page-table capacity (32 pages * 256 = 8,192 keys).
             execute("""
                     INSERT INTO base
@@ -521,7 +521,7 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                 }
 
                 // 4) OOM during page-table Unsafe.realloc when growing past 32 pages (key >= 8,192),
-                // then verify existing page-0 entries still serve hits cleanly.
+                // then verify existing page-0 entries still serve hits cleanly while isOomStopped is true.
                 cache.close();
                 try (
                         RecordCursorFactory growOomFactory = compiler.compile(
@@ -557,6 +557,16 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                             row.cancel();
                             rows++;
                         } while (cursor.hasNext());
+
+                        // Re-read key 0 (v=1) while isOomStopped is still true: must serve a cache hit with 0 misses.
+                        cache.resetStats();
+                        cursor.toTop();
+                        Assert.assertTrue(cursor.hasNext());
+                        final TableWriter.Row hitRow = walWriter.newRow(cursor.getRecord().getTimestamp(0));
+                        growCopier.copy(sqlExecutionContext, cursor.getRecord(), hitRow);
+                        hitRow.cancel();
+                        Assert.assertEquals(1, cache.getHitCount());
+                        Assert.assertEquals(0, cache.getMissCount());
                     } finally {
                         Unsafe.setRssMemLimit(savedLimit);
                         MatViewColumnMapping.resetSymbolTranslation(growCopier);
@@ -736,7 +746,7 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 100);
 
-            execute("CREATE TABLE base (ts TIMESTAMP, id LONG, sym SYMBOL CAPACITY 16384, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE base (ts TIMESTAMP, id LONG, sym SYMBOL CAPACITY 16_384, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             // 8,500 distinct symbols crossing 34 pages (exceeding initial page-table capacity of 32 pages).
             execute("""
                     INSERT INTO base
@@ -996,7 +1006,7 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
             execute("REFRESH MATERIALIZED VIEW mv FULL");
             drainWalAndMatViewQueues();
 
-            Assert.assertTrue("expected cache hits across retried multi-batch FULL refresh", cache.getHitCount() >= 16);
+            Assert.assertTrue("expected rollback-and-retry cache hits (> 16) across multi-batch FULL refresh", cache.getHitCount() > 16);
             Assert.assertEquals(0, cache.getMissCount());
             Assert.assertEquals(0, cache.getResetCount());
 
@@ -1624,7 +1634,7 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
             Assert.assertEquals(2, mixedCache.getCachedSymbolCount(1));
             Assert.assertEquals(0, mixedCache.getCachedSymbolCount(2)); // sym_as_str is STRING, not translated!
 
-            // Switch mv_mixed's base table from base1 to base2 (same column name 'sym', different table dir!).
+            // Switch mv_mixed's base table from base1 to base2: invalidating on base change closes the cache immediately.
             execute("""
                     ALTER MATERIALIZED VIEW mv_mixed WITH BASE base2 AS (
                         SELECT ts, sym, sym AS sym_as_str, NULL AS null_col, sum(v) AS total
@@ -1632,15 +1642,21 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                         SAMPLE BY 1h
                     )
                     """);
+            Assert.assertTrue(getViewState("mv_mixed").isInvalid());
+            Assert.assertEquals(0, mixedCache.getCachedSymbolCount(1));
             drainWalAndMatViewQueues();
             execute("REFRESH MATERIALIZED VIEW mv_mixed FULL");
             drainWalAndMatViewQueues();
+            engine.releaseInactive();
 
-            Assert.assertTrue("switching base table dir must reset cache", mixedCache.getResetCount() >= 1);
+            // Next refresh warms the cache with base2's committed symbols (B2_X, B2_Y).
+            execute("INSERT INTO base2 VALUES ('2024-01-01T00:30:00.000000Z', 'B2_X', 5)");
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(2, mixedCache.getCachedSymbolCount(1));
             assertQuery("SELECT ts, sym, sym_as_str, null_col, total FROM mv_mixed ORDER BY sym")
                     .expectSize().noLeakCheck().returns("""
                     ts\tsym\tsym_as_str\tnull_col\ttotal
-                    2024-01-01T00:00:00.000000Z\tB2_X\tB2_X\tnull\t10
+                    2024-01-01T00:00:00.000000Z\tB2_X\tB2_X\tnull\t15
                     2024-01-01T00:00:00.000000Z\tB2_Y\tB2_Y\tnull\t20
                     """);
             assertQuery("SELECT ts, sym, null_col, total FROM mv_id_null ORDER BY sym")
@@ -1729,10 +1745,22 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                 Assert.assertEquals(0, directCache.getHitCount());
                 Assert.assertEquals(0, directCache.getMissCount());
 
-                // Unexpected exception during prepareSymbolTranslation must reset fast-path state before rethrowing.
-                try (RecordCursor realCursor = f.getCursor(sqlExecutionContext)) {
+                // Unexpected exception during prepareSymbolTranslation on column 2 AFTER column 1 enabled fast path
+                // must reset fast-path state (including column 1) before rethrowing.
+                execute("CREATE TABLE dst2 (ts TIMESTAMP, s1 SYMBOL, s2 SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO dst2 VALUES ('2024-01-01T00:00:00.000000Z', 'B1_A', 'B1_A', 0), ('2024-01-01T00:00:00.000000Z', 'B1_B', 'B1_B', 0)");
+                drainWalQueue();
+                engine.releaseInactive();
+                try (
+                        WalWriter w2 = engine.getWalWriter(engine.verifyTableName("dst2"));
+                        RecordCursorFactory f2 = compiler.compile("SELECT ts, sym AS s1, sym AS s2, v FROM base1", sqlExecutionContext).getRecordCursorFactory();
+                        RecordCursor realCursor = f2.getCursor(sqlExecutionContext)
+                ) {
+                    final RecordToRowCopier copier2 = MatViewColumnMapping.newRecordToRowCopier(
+                            compiler.getAsm(), f2.getMetadata(), w2.getMetadata(), true, configuration
+                    );
                     Assert.assertTrue(realCursor.hasNext());
-                    final TableWriter.Row row = w.newRow(realCursor.getRecord().getTimestamp(0));
+                    final TableWriter.Row row = w2.newRow(realCursor.getRecord().getTimestamp(0));
                     final RecordCursor throwingCursor = new RecordCursor() {
                         @Override
                         public void close() {
@@ -1750,7 +1778,11 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
 
                         @Override
                         public SymbolTable getSymbolTable(int columnIndex) {
-                            throw new IllegalStateException("injected prepare failure");
+                            if (columnIndex == 1) {
+                                // Succeeds on the first symbol column so isFastPath[0] is set to true.
+                                return realCursor.getSymbolTable(columnIndex);
+                            }
+                            throw new IllegalStateException("injected prepare failure on second column");
                         }
 
                         @Override
@@ -1778,15 +1810,19 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                             realCursor.toTop();
                         }
                     };
+                    directCache.resetStats();
                     try {
-                        MatViewColumnMapping.prepareSymbolTranslation(copier, throwingCursor, w, directCache);
+                        MatViewColumnMapping.prepareSymbolTranslation(copier2, throwingCursor, w2, directCache);
                         Assert.fail("expected IllegalStateException");
                     } catch (IllegalStateException expected) {
-                        TestUtils.assertContains(expected.getMessage(), "injected prepare failure");
+                        TestUtils.assertContains(expected.getMessage(), "injected prepare failure on second column");
                     }
-                    // Copier must remain usable via fallback text copy without NPE.
-                    copier.copy(sqlExecutionContext, realCursor.getRecord(), row);
+                    // Reset must have cleared isFastPath[0] too: copying now must use fallback text copy (0 hits/misses).
+                    copier2.copy(sqlExecutionContext, realCursor.getRecord(), row);
                     row.cancel();
+                    Assert.assertEquals(0, directCache.getHitCount());
+                    Assert.assertEquals(0, directCache.getMissCount());
+                    w2.rollback();
                 }
                 w.rollback();
             } finally {
@@ -1967,6 +2003,7 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
 
             // 1) Insert enough distinct symbols in hour 1 to trigger automatic view symbol capacity growth
             // once (16 -> 32, which rebuilds mv's symbol table under a new symbolTableNameTxn!).
+            // Do NOT release the pooled WalWriter so refreshSymbolWatermarks() handles the rebuild live.
             execute("""
                     INSERT INTO base
                     SELECT
@@ -1976,9 +2013,8 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                     FROM long_sequence(20)
                     """);
             drainWalAndMatViewQueues();
-            engine.releaseInactive();
 
-            // Refresh hour 0: WalWriter sees the new view symbolTableNameTxn and resets cache once.
+            // Refresh hour 0: live WalWriter rolls segment, detects symbolTableNameTxn change, and resets cache once.
             execute("INSERT INTO base VALUES ('2024-01-01T00:40:00.000000Z', 'B', 20)");
             drainWalAndMatViewQueues();
             Assert.assertEquals(1, cache.getResetCount());
@@ -1990,6 +2026,50 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
             Assert.assertEquals(0, cache.getResetCount());
             Assert.assertEquals(2, cache.getHitCount());
             Assert.assertEquals(0, cache.getMissCount());
+
+            // Verify directly on a live WalWriter that refreshSymbolWatermarks() reopens SymbolMapReaderImpl
+            // once when symbolTableNameTxn changes, and reuses the exact same reader instance on subsequent rolls.
+            execute("CREATE TABLE cap_wal (ts TIMESTAMP, sym SYMBOL CAPACITY 16, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO cap_wal VALUES ('2024-01-01T00:00:00.000000Z', 'c0', 1), ('2024-01-01T00:01:00.000000Z', 'c1', 2)");
+            drainWalQueue();
+            engine.releaseInactive();
+
+            final TableToken capToken = engine.verifyTableName("cap_wal");
+            try (WalWriter w = engine.getWalWriter(capToken)) {
+                final Object readerBeforeGrow = w.getSymbolMapReader(1);
+                Assert.assertEquals(TableUtils.COLUMN_NAME_TXN_NONE, w.getSymbolTableNameTxn(1));
+
+                // Grow symbol capacity through another writer so _cv assigns a new symbolTableNameTxn.
+                execute("""
+                        INSERT INTO cap_wal
+                        SELECT timestamp_sequence('2024-01-01T01:00:00.000000Z', 1_000_000), 'g_' || x, x::INT
+                        FROM long_sequence(20)
+                        """);
+                drainWalQueue();
+
+                // Roll segment #1: writer must reopen reader once for the new symbolTableNameTxn.
+                w.rollSegment();
+                final TableWriter.Row r1 = w.newRow(1_704_074_400_000_000L);
+                r1.putSym(1, "c0");
+                r1.putInt(2, 100);
+                r1.append();
+                w.commit();
+                final Object readerAfterGrow = w.getSymbolMapReader(1);
+                final long newTxn = w.getSymbolTableNameTxn(1);
+                Assert.assertNotSame("must reopen SymbolMapReaderImpl when symbolTableNameTxn changes", readerBeforeGrow, readerAfterGrow);
+                Assert.assertTrue("expected non-default symbolTableNameTxn after capacity grow", newTxn >= 0);
+
+                // Roll segment #2 with unchanged symbolTableNameTxn: must NOT reopen reader again!
+                w.rollSegment();
+                final TableWriter.Row r2 = w.newRow(1_704_074_401_000_000L);
+                r2.putSym(1, "c1");
+                r2.putInt(2, 101);
+                r2.append();
+                w.commit();
+                Assert.assertSame("must reuse SymbolMapReaderImpl when symbolTableNameTxn is unchanged", readerAfterGrow, w.getSymbolMapReader(1));
+                Assert.assertEquals(newTxn, w.getSymbolTableNameTxn(1));
+            }
+            drainWalQueue();
 
             // 2) Drop and re-add sym on the view so it gets a new column slot and new symbolTableNameTxn.
             execute("ALTER MATERIALIZED VIEW mv DROP COLUMN sym");
