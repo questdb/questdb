@@ -114,6 +114,31 @@ public class StagedTableWriterBatchTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFailureAfterAcceptanceStillMarksBatchAccepted() {
+        add(1, Fail.AFTER_ACCEPT);
+        add(2, Fail.NONE);
+        final boolean[] sawAcceptedAny = new boolean[1];
+        final boolean[] sawFirstAccepted = new boolean[1];
+        final CairoException ex = Assert.assertThrows(CairoException.class, () -> batch.execute(engine, true, dropped, false, new StagedTableWriterBatch.CommitCallback<>() {
+            @Override
+            public @Nullable Throwable afterFinish(StagedTableWriterBatch<String> completed, @Nullable Throwable primaryFailure) {
+                sawAcceptedAny[0] = completed.hasAcceptedAny();
+                sawFirstAccepted[0] = completed.isAccepted(0);
+                return null;
+            }
+
+            @Override
+            public void commitNonStagedUnderFence() {
+                log.append("wal;");
+            }
+        }));
+        Assert.assertTrue(ex.isCritical());
+        Assert.assertTrue(sawAcceptedAny[0]);
+        Assert.assertFalse("failing entry must stay non-accepted so finishAll passes primaryFailure", sawFirstAccepted[0]);
+        Assert.assertEquals("acquire1;acquire2;stage1;stage2;wal;accept1;finish2(failed);finish1(failed);", log.toString());
+    }
+
+    @Test
     public void testTwoWritersOfOneTableAreRefused() {
         add(2, Fail.NONE);
         add(1, Fail.NONE);
@@ -137,12 +162,13 @@ public class StagedTableWriterBatchTest extends AbstractCairoTest {
     }
 
     private enum Fail {
-        ACCEPT, ACQUIRE, BUSY_ONCE, NONE, STAGE, WAIT
+        ACCEPT, ACQUIRE, AFTER_ACCEPT, BUSY_ONCE, NONE, STAGE, WAIT
     }
 
     private class Writer implements StagedTableWriter {
         private final Fail fail;
         private final int id;
+        private boolean accepted;
         private boolean isBusy;
 
         private Writer(int id, Fail fail) {
@@ -153,6 +179,12 @@ public class StagedTableWriterBatchTest extends AbstractCairoTest {
 
         @Override
         public void acceptAndPublishStagedCommit() {
+            if (fail == Fail.AFTER_ACCEPT) {
+                Assert.assertTrue(SuspensionScope.hasAnyRoleSwitchLock());
+                log.append("accept").append(id).append(';');
+                accepted = true;
+                throw CairoException.critical(0).put("injected post-accept failure");
+            }
             step("accept", Fail.ACCEPT);
         }
 
@@ -165,6 +197,11 @@ public class StagedTableWriterBatchTest extends AbstractCairoTest {
         @Override
         public void finishStagedCommit(@Nullable Throwable failure) {
             log.append("finish").append(id).append(failure != null ? "(failed);" : ";");
+        }
+
+        @Override
+        public boolean hasAcceptedStagedCommit() {
+            return accepted;
         }
 
         @Override

@@ -53,6 +53,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Pool;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -61,6 +62,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 public class LineHttpTudCache implements QuietCloseable {
     // Clients give up after a few seconds and send the request again, so the server has to answer before that.
@@ -113,7 +115,7 @@ public class LineHttpTudCache implements QuietCloseable {
     private final TableWriterAPI.WaitLimit waitLimit = new TableWriterAPI.WaitLimit() {
         @Override
         public long getDeadlineNanos(long writerDeadlineNanos) {
-            final long deadline = System.nanoTime() + MAX_WAIT_NANOS - waitedNanos;
+            final long deadline = nanosecondClock.getTicks() + MAX_WAIT_NANOS - waitedNanos;
             return deadline - writerDeadlineNanos < 0 ? deadline : writerDeadlineNanos;
         }
 
@@ -127,6 +129,7 @@ public class LineHttpTudCache implements QuietCloseable {
     private boolean distressed = false;
     // The connection of the current request, or -1.
     private long fd = -1;
+    private NanosecondClock nanosecondClock = System::nanoTime;
     private boolean stagedBatchHasWalWriter = false;
     // How long the current request has waited for busy tables.
     private long waitedNanos;
@@ -277,6 +280,11 @@ public class LineHttpTudCache implements QuietCloseable {
 
     public void setDistressed() {
         this.distressed = true;
+    }
+
+    @TestOnly
+    public void setNanosecondClock(NanosecondClock nanosecondClock) {
+        this.nanosecondClock = nanosecondClock;
     }
 
     // A client that gave up sends its rows again: committing them now would store them twice. A client that only shut

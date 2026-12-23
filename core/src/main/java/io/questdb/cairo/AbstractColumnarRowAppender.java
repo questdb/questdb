@@ -62,6 +62,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8SplitString;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.TestOnly;
 
 import java.util.Arrays;
 
@@ -129,6 +130,11 @@ public abstract class AbstractColumnarRowAppender implements ColumnarRowAppender
 
         inColumnarWrite = false;
         pendingRowCount = 0;
+    }
+
+    @TestOnly
+    public int getSourceSymbolKeysCapacity() {
+        return sourceSymbolKeys.capacity();
     }
 
     public boolean isInColumnarWrite() {

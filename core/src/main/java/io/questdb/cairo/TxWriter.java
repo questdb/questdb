@@ -428,6 +428,13 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         prevPartitionTableVersion = partitionTableVersion;
     }
 
+    // Maps commitFullRecord's area before acceptance; uses attachedPartitions.size() directly because
+    // newly attached partitions on an empty/truncated table still have maxTimestamp == Long.MIN_VALUE.
+    public void ensureFullRecordWriteCapacity(int symbolCount) {
+        final int areaSize = calculateTxRecordSize(symbolCount * Long.BYTES, attachedPartitions.size() * Long.BYTES);
+        mapWriteArea(calculateWriteOffset(areaSize), areaSize);
+    }
+
     /**
      * Makes the {@code _txn} file durable whatever the commit mode: msync(MS_SYNC) of the mapping, then an
      * fsync of the fd. A save point ({@link TableWriter#fsyncMaterializedState()}) calls it after the column

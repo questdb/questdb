@@ -164,13 +164,13 @@ public final class DurableEpochManifest {
         return removed;
     }
 
-    public static void publishInitial(
+    public static long publishInitial(
             CairoConfiguration configuration,
             TableToken tableToken,
             int timestampType,
             int partitionBy
     ) {
-        publishBaseline(configuration, tableToken, null, timestampType, partitionBy);
+        return publishBaseline(configuration, tableToken, null, timestampType, partitionBy);
     }
 
     /**

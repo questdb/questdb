@@ -2376,6 +2376,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         commitTxWriter();
     }
 
+    /** Pre-grows {@code _txn} for a staged Delta publication before sequencer acceptance. */
+    public void prepareDeltaTxnCommit() {
+        txWriter.ensureFullRecordWriteCapacity(denseSymbolMapWriters.size());
+    }
+
     /**
      * Delta's counterpart of the purge at writer open, which a Delta table skips. Call only after accepted Delta
      * descriptors have been recovered and attached.
@@ -14292,8 +14297,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // taken by advanceDurableEpoch for what it publishes and by RecoveryCoordinator.pinRecoveredEpoch for what
     // recovery selects and what a conversion or a REBASE publishes, and released by releaseEpochPin and
     // RecoveryCoordinator.unpinEpoch only once the save point is removed. A CREATE's baseline
-    // (DurableEpochManifest.publishInitial) is not pinned until the table's first save point, so without a pin the
-    // disk answers.
+    // (DurableEpochManifest.publishInitial) is pinned immediately for Delta tables and unpinned until the first
+    // save point for WAL tables, so without a pin the disk answers.
     private boolean mayHaveSavePoint() {
         if (engine.getLocalDurabilityPolicy().isLocalDurabilityEnabled()) {
             return true;

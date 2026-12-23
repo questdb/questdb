@@ -80,50 +80,6 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
         Misc.free(txReader);
     }
 
-    private void checkMissingWalTransactions() {
-        threadLocalPath = Path.PATH.get().of(dbRoot);
-        engine.getTableSequencerAPI().forAllWalTables(tableTokenBucket, true, checkNotifyOutstandingTxnInWalRef);
-    }
-
-    protected void checkNotifyOutstandingTxnInWal(@NotNull TableToken tableToken, long seqTxn) {
-        if (notificationQueueIsFull) {
-            return;
-        }
-
-        if (
-                seqTxn < 0 && TableUtils.exists(
-                        ff,
-                        threadLocalPath,
-                        dbRoot,
-                        tableToken.getDirName()
-                ) == TableUtils.TABLE_EXISTS
-        ) {
-            // Dropped table
-            notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
-        } else {
-            if (engine.getTableSequencerAPI().isTxnTrackerInitialised(tableToken)) {
-                if (engine.getTableSequencerAPI().notifyOnCheck(tableToken, seqTxn)) {
-                    notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
-                }
-            } else {
-                LPSZ txnPath = threadLocalPath.trimTo(dbRoot.length()).concat(tableToken).concat(TableUtils.TXN_FILE_NAME).$();
-                if (ff.exists(txnPath)) {
-                    // only seqTxn is read, so _meta is not needed: it may be missing until the writer repairs it
-                    try (TxReader txReader = this.txReader.ofRO(txnPath, ColumnType.TIMESTAMP, PartitionBy.NONE)) {
-                        TableUtils.safeReadTxn(this.txReader, millisecondClock, spinLockTimeout);
-                        if (engine.getTableSequencerAPI().initTxnTracker(tableToken, txReader.getSeqTxn(), seqTxn)) {
-                            notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
-                        }
-                    } catch (CairoException e) {
-                        if (!e.isFileCannotRead()) {
-                            throw e;
-                        } // race, table is dropped, ApplyWal2TableJob is already deleting the files
-                    }
-                } // else table is dropped, ApplyWal2TableJob already is deleting the files
-            }
-        }
-    }
-
     @Override
     public boolean runSerially() {
         long unpublishedWalTxnCount = engine.getUnpublishedWalTxnCount();
@@ -149,6 +105,65 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
         return !notificationQueueIsFull;
     }
 
+    protected void checkNotifyOutstandingTxnInWal(@NotNull TableToken tableToken, long seqTxn) {
+        if (notificationQueueIsFull) {
+            return;
+        }
+
+        if (
+                seqTxn < 0 && TableUtils.exists(
+                        ff,
+                        threadLocalPath,
+                        dbRoot,
+                        tableToken.getDirName()
+                ) == TableUtils.TABLE_EXISTS
+        ) {
+            // Dropped table
+            notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
+        } else {
+            if (engine.getTableSequencerAPI().isTxnTrackerInitialised(tableToken)) {
+                if (engine.getTableSequencerAPI().notifyOnCheck(tableToken, seqTxn)
+                        || hasPendingDeltaSavePoint(tableToken)) {
+                    notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
+                }
+            } else {
+                LPSZ txnPath = threadLocalPath.trimTo(dbRoot.length()).concat(tableToken).concat(TableUtils.TXN_FILE_NAME).$();
+                if (ff.exists(txnPath)) {
+                    // only seqTxn is read, so _meta is not needed: it may be missing until the writer repairs it
+                    try (TxReader txReader = this.txReader.ofRO(txnPath, ColumnType.TIMESTAMP, PartitionBy.NONE)) {
+                        TableUtils.safeReadTxn(this.txReader, millisecondClock, spinLockTimeout);
+                        if (engine.getTableSequencerAPI().initTxnTracker(tableToken, txReader.getSeqTxn(), seqTxn)) {
+                            notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
+                        }
+                    } catch (CairoException e) {
+                        if (!e.isFileCannotRead()) {
+                            throw e;
+                        } // race, table is dropped, ApplyWal2TableJob is already deleting the files
+                    }
+                } // else table is dropped, ApplyWal2TableJob already is deleting the files
+            }
+        }
+    }
+
+    private static boolean hasPendingSavePoint(SeqTxnTracker tracker) {
+        return tracker.isIdleEpochRequested()
+                || tracker.isDurableEpochOwed()
+                || tracker.isDurableEpochCompletionRequired();
+    }
+
+    private void checkMissingWalTransactions() {
+        threadLocalPath = Path.PATH.get().of(dbRoot);
+        engine.getTableSequencerAPI().forAllWalTables(tableTokenBucket, true, checkNotifyOutstandingTxnInWalRef);
+    }
+
+    private boolean hasPendingDeltaSavePoint(TableToken tableToken) {
+        if (!tableToken.isDelta() || engine.isWalApplySuspended(tableToken)) {
+            return false;
+        }
+        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken);
+        return tracker != null && !tracker.isSuspended() && hasPendingSavePoint(tracker);
+    }
+
     private boolean republishNotificationsFromTrackers() {
         engine.getTableTokens(tableTokenBucket, false);
         for (int i = 0, n = tableTokenBucket.size(); i < n; i++) {
@@ -157,7 +172,8 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
                 continue;
             }
             SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
-            if (!tracker.isSuspended() && tracker.getWriterTxn() < tracker.getSeqTxn()) {
+            if (!tracker.isSuspended() && (tracker.getWriterTxn() < tracker.getSeqTxn()
+                    || (tableToken.isDelta() && hasPendingSavePoint(tracker)))) {
                 if (!engine.notifyWalTxnCommitted(tableToken)) {
                     return false;
                 }

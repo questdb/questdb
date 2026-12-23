@@ -74,6 +74,11 @@ public interface StagedTableWriter {
      */
     void acceptAndPublishStagedCommit();
 
+    /** Returns whether the current staged commit crossed sequencer acceptance before any throw. */
+    default boolean hasAcceptedStagedCommit() {
+        return false;
+    }
+
     /**
      * Finalizes a staged commit outside the role-switch read lock: clears committed buffers and
      * refreshes metadata on success, or rolls back staged payloads, symbol tails, and sequencer

@@ -8791,16 +8791,14 @@ public class WalColumnarRowAppenderTest extends AbstractCairoTest {
                 Assert.assertEquals("dense cache must resolve each of 5,000 symbols once", distinctCount, staticValueOfCalls.get());
 
                 // Grow sourceSymbolKeys via non-static dictionary, then verify a 1-row write trims it back.
-                final java.lang.reflect.Field mapField = AbstractColumnarRowAppender.class.getDeclaredField("sourceSymbolKeys");
-                mapField.setAccessible(true);
-                final IntIntHashMap map = (IntIntHashMap) mapField.get(appender);
+                final AbstractColumnarRowAppender columnarAppender = (AbstractColumnarRowAppender) appender;
 
                 appender.beginColumnarWrite(4_096);
                 appender.putNativeSymbolColumn(0, keysAddr, 4_096, dynamicDict);
                 putTimestampColumn(appender, w, timestamps, 4_096);
                 appender.endColumnarWrite(timestamps[0], timestamps[4_095], false);
                 w.commit();
-                final int grownCapacity = map.capacity();
+                final int grownCapacity = columnarAppender.getSourceSymbolKeysCapacity();
                 Assert.assertTrue("expected grown sourceSymbolKeys capacity, got " + grownCapacity, grownCapacity > 64);
 
                 appender.beginColumnarWrite(1);
@@ -8809,8 +8807,8 @@ public class WalColumnarRowAppenderTest extends AbstractCairoTest {
                 appender.endColumnarWrite(timestamps[0], timestamps[0], false);
                 w.commit();
                 Assert.assertTrue(
-                        "small block must trim grown sourceSymbolKeys [before=" + grownCapacity + ", after=" + map.capacity() + ']',
-                        map.capacity() <= 64
+                        "small block must trim grown sourceSymbolKeys [before=" + grownCapacity + ", after=" + columnarAppender.getSourceSymbolKeysCapacity() + ']',
+                        columnarAppender.getSourceSymbolKeysCapacity() <= 64
                 );
             } finally {
                 Unsafe.free(keysAddr, (long) rowCount * Integer.BYTES, MemoryTag.NATIVE_DEFAULT);

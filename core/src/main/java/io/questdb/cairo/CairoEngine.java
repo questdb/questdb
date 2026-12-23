@@ -5379,6 +5379,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 Os.pause();
             }
             boolean filesystemCreated = false;
+            boolean pinnedBaseline = false;
             // Tracks whether the deferred caller now owns the name lock and the
             // per-token create lock. Stays false on every error path so the
             // outer finally unwinds the locks the same way as a non-deferred
@@ -5401,13 +5402,14 @@ public class CairoEngine implements Closeable, WriterSource {
                             TableUtils.fsyncDirDurable(configuration.getFilesFacade(), path.of(configuration.getDbRoot()).$());
                         }
 
+                        long baselineTxn = -1;
                         if (struct.isWalEnabled() && !struct.isView()) {
                             // A replica keeps no save point: it would go stale behind WAL its purge does not keep.
                             if (configuration.getCommitMode() == CommitMode.ADAPTIVE && localDurabilityPolicy.isLocalDurabilityEnabled()) {
                                 try {
                                     final int timestampIndex = struct.getTimestampIndex();
                                     final int timestampType = timestampIndex < 0 ? ColumnType.TIMESTAMP : struct.getColumnType(timestampIndex);
-                                    DurableEpochManifest.publishInitial(
+                                    baselineTxn = DurableEpochManifest.publishInitial(
                                             configuration,
                                             tableToken,
                                             timestampType,
@@ -5422,6 +5424,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
                         if (struct.isWalEnabled()) {
                             tableSequencerAPI.registerTable(tableToken.getTableId(), struct, tableToken);
+                            if (tableToken.isDelta() && baselineTxn > -1) {
+                                RecoveryCoordinator.pinPublishedBaseline(this, tableToken, baselineTxn);
+                                pinnedBaseline = true;
+                            }
                         }
 
                         if (!keepLock) {
@@ -5459,6 +5465,17 @@ public class CairoEngine implements Closeable, WriterSource {
                         // A failed flush of the log stops the engine; its error carries the create's own.
                         cleanupEx.addSuppressed(th);
                         throw cleanupEx;
+                    } finally {
+                        if (pinnedBaseline) {
+                            try {
+                                RecoveryCoordinator.unpinEpoch(this, tableToken);
+                                tableSequencerAPI.purgeTxnTracker(tableToken.getDirName());
+                                scoreboardPool.remove(tableToken);
+                            } catch (Throwable cleanupEx) {
+                                LOG.error().$("could not unpin adaptive baseline after failed create [table=").$(tableToken)
+                                        .$(", err=").$(cleanupEx).I$();
+                            }
+                        }
                     }
                 } else if (filesystemCreated) {
                     final FilesFacade ff = configuration.getFilesFacade();

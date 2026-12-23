@@ -338,7 +338,10 @@ public class TableUpdateDetails implements Closeable {
             authorizeCommit();
             return writerAPI.tryCommitWithRoleFence(engine, false);
         } catch (EntryUnavailableException retryable) {
-            return false;
+            if (!writerAPI.isDistressed() && writerAPI.getUncommittedRowCount() > 0) {
+                return false;
+            }
+            putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), retryable).I$();
         } catch (CairoException ex) {
             if (tableToken.isDelta() && isRenameInProgress(ex)) {
                 return false;

@@ -33,20 +33,15 @@ import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cutlass.pgwire.PGMessageProcessingException;
 import io.questdb.cutlass.pgwire.PGPipelineEntry;
 import io.questdb.griffin.CompiledQueryImpl;
-import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.ops.UpdateOperation;
-import io.questdb.mp.SCSequence;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
-import io.questdb.std.WeakSelfReturningObjectPool;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
-import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -365,28 +360,9 @@ public class PGCommitDemoteFenceTest extends AbstractCairoTest {
         };
         final CompiledQueryImpl cq = new CompiledQueryImpl(targetEngine, false);
         cq.ofUpdate(updateOp);
-        final Field compiledQueryField = PGPipelineEntry.class.getDeclaredField("compiledQuery");
-        compiledQueryField.setAccessible(true);
-        compiledQueryField.set(entry, cq);
         final ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters = new ObjObjHashMap<>();
         pendingWriters.put(token, writer);
-        final Method m = PGPipelineEntry.class.getDeclaredMethod(
-                "msgExecuteUpdate",
-                SqlExecutionContext.class,
-                int.class,
-                ObjObjHashMap.class,
-                SCSequence.class,
-                WeakSelfReturningObjectPool.class
-        );
-        m.setAccessible(true);
-        try {
-            m.invoke(entry, TestUtils.createSqlExecutionCtx(targetEngine), 1, pendingWriters, null, null);
-        } catch (java.lang.reflect.InvocationTargetException e) {
-            if (e.getCause() instanceof Exception ex) {
-                throw ex;
-            }
-            throw new RuntimeException(e.getCause());
-        }
+        entry.testExecuteParkedUpdate(cq, TestUtils.createSqlExecutionCtx(targetEngine), pendingWriters);
     }
 
     private static void assertReadOnlyRefusal(PGMessageProcessingException e) {

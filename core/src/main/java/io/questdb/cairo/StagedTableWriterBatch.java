@@ -181,13 +181,17 @@ public final class StagedTableWriterBatch<T> {
                 entry.state = EntryState.ACCEPTED;
                 acceptedAny = true;
             } catch (CairoException ex) {
-                if (ignoreDropped && ex.isTableDropped()) {
+                if (!entry.writer.hasAcceptedStagedCommit() && ignoreDropped && ex.isTableDropped()) {
                     entry.state = EntryState.DROPPED;
                     if (droppedSink != null) {
                         droppedSink.add(entry.tag);
                     }
                 } else {
                     throw ex;
+                }
+            } finally {
+                if (entry.state == EntryState.PENDING && entry.writer.hasAcceptedStagedCommit()) {
+                    acceptedAny = true;
                 }
             }
         }

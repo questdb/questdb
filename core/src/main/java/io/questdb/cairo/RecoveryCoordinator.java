@@ -1155,9 +1155,9 @@ public class RecoveryCoordinator {
         path.trimTo(tableRootLen);
     }
 
-    // Pins the generation-zero save point a conversion to WAL or a REBASE WAL clone publishes outside a writer: it
-    // names the table's partitions, and a writer pins only the save points it publishes itself.
-    static void pinPublishedBaseline(CairoEngine engine, TableToken token, long baselineTxn) {
+    // Pins the generation-zero save point published outside a writer (conversion to WAL, REBASE WAL clone,
+    // or Delta table creation/materialisation): a writer pins only the save points it publishes itself.
+    public static void pinPublishedBaseline(CairoEngine engine, TableToken token, long baselineTxn) {
         new RecoveryCoordinator(engine).pinRecoveredEpoch(token, baselineTxn, 0, -1, 0);
     }
 

@@ -2895,6 +2895,20 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     private void rejectCommitError(Throwable th) {
+        if (tudCache.hasCommittedAnyInLastBatch()) {
+            // Earlier table(s) in this multi-table commit crossed acceptance; answer terminally to prevent replay duplication.
+            if (th instanceof CairoException e) {
+                reject(Status.SCHEMA_MISMATCH, e.getFlyweightMessage(), fd);
+            } else {
+                rejectMsg.clear();
+                rejectMsg.put("partial commit error: ");
+                if (th != null && th.getMessage() != null) {
+                    rejectMsg.put(th.getMessage(), 0, Math.min(th.getMessage().length(), maxResponseErrorMessageLength));
+                }
+                reject(Status.SCHEMA_MISMATCH, rejectMsg, fd);
+            }
+            return;
+        }
         if (th instanceof CairoException e) {
             rejectCairoError(e);
             return;

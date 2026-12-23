@@ -107,6 +107,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     private final StagedTableWriterBatch.CommitCallback<WalTableUpdateDetails> stagedCommitCallback = new StagedTableWriterBatch.CommitCallback<>() {
         @Override
         public @Nullable Throwable afterFinish(StagedTableWriterBatch<WalTableUpdateDetails> batch, @Nullable Throwable primaryFailure) {
+            if (batch.hasAcceptedAny()) {
+                hasCommittedAnyInLastBatch = true;
+            }
             Throwable reportFailure = null;
             for (int i = 0, n = batch.size(); i < n; i++) {
                 final WalTableUpdateDetails tud = batch.getTag(i);
@@ -172,6 +175,8 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     private CommittedTxnConsumer committedTxnConsumer;
     private MemoryMARW ddlMem;
     private LowerCaseCharSequenceObjHashMap<String> failedSchemaFeedback;
+    // Latched once any table in a staged multi-table commit crosses acceptance; prevents replay duplication.
+    private boolean hasCommittedAnyInLastBatch = false;
     // Latched when any materialized view commits rows on this connection until
     // QwpIngressProcessorState advances the cumulative ack watermark over them (or
     // clears/resets the cache). A managed-zone refusal while committed view rows stay
@@ -286,6 +291,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         }
         stagedBatch.clear();
         droppedTuds.clear();
+        hasCommittedAnyInLastBatch = false;
         hasCommittedMatViewRows = false;
     }
 
@@ -335,6 +341,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * object-store upload.
      */
     public void commitAll(CommittedTxnConsumer consumer) throws Throwable {
+        hasCommittedAnyInLastBatch = false;
         if (hasMultiTableStagedWriters()) {
             commitAllWithStagedWriters(consumer);
             return;
@@ -365,6 +372,10 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         }
         advanceStructureCheckGate(tud);
         reportCommittedTxn(tud, consumer);
+    }
+
+    public boolean hasCommittedAnyInLastBatch() {
+        return hasCommittedAnyInLastBatch;
     }
 
     /**
@@ -464,6 +475,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * @return whether any surviving table holds uncommitted rows after this pass
      */
     public boolean commitIfMaxUncommittedRowsReached(CommittedTxnConsumer consumer) throws Throwable {
+        hasCommittedAnyInLastBatch = false;
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         Utf8Sequence discardedTableName = null;
         boolean hasUncommittedRows = false;
@@ -476,6 +488,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             // rows back, so we must remember whether rows are about to be
             // discarded.
             final boolean hadBufferedRows = !tud.isFirstRow();
+            boolean stagedCommitted = false;
             try {
                 if (!tud.isDropped()) {
                     // The guard belongs to the commit (an empty writer has nothing to
@@ -483,17 +496,19 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     // may have left work that is committed but unreported.
                     if (hadBufferedRows) {
                         tud.commitIfMaxUncommittedRowsCountReached();
+                        stagedCommitted = tud.getWriter() instanceof StagedTableWriter;
                         advanceStructureCheckGate(tud);
                     }
                     reportCommittedTxn(tud, consumer);
                 }
             } catch (CommitFailedException e) {
-                if (!e.isTableDropped()) {
+                if (recordStagedAcceptanceIfAny(tud, stagedCommitted) || !e.isTableDropped()) {
                     recordFailedSchemaFeedback(tud);
                     throw e.getReason();
                 }
                 tud.setIsDropped();
             } catch (Throwable th) {
+                recordStagedAcceptanceIfAny(tud, stagedCommitted);
                 recordFailedSchemaFeedback(tud);
                 throw th;
             }
@@ -850,6 +865,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         releasedTableCount = 0;
         stagedBatch.clear();
         droppedTuds.clear();
+        hasCommittedAnyInLastBatch = false;
         hasCommittedMatViewRows = false;
     }
 
@@ -1120,19 +1136,22 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             // buffered rows back, so we must remember whether rows are about to
             // be discarded.
             final boolean hadBufferedRows = !tud.isFirstRow();
+            boolean stagedCommitted = false;
             try {
                 if (!tud.isDropped()) {
                     tud.commit(false);
+                    stagedCommitted = hadBufferedRows && tud.getWriter() instanceof StagedTableWriter;
                     advanceStructureCheckGate(tud);
                     reportCommittedTxn(tud, consumer);
                 }
             } catch (CommitFailedException e) {
-                if (!e.isTableDropped()) {
+                if (recordStagedAcceptanceIfAny(tud, stagedCommitted) || !e.isTableDropped()) {
                     recordFailedSchemaFeedback(tud);
                     throw e.getReason();
                 }
                 tud.setIsDropped();
             } catch (Throwable th) {
+                recordStagedAcceptanceIfAny(tud, stagedCommitted);
                 recordFailedSchemaFeedback(tud);
                 throw th;
             }
@@ -1188,6 +1207,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             // Reconcile any zero-buffered-row tables whose seqTxn advanced earlier (e.g. via
             // QwpWalAppender's max-uncommitted-rows threshold commit) and clean up pre-dropped entries.
             commitAllSinglePass(consumer);
+            hasCommittedAnyInLastBatch = false;
         } finally {
             activeCommitConsumer = null;
             activeDiscardedTableName = null;
@@ -1207,6 +1227,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             }
             try {
                 tud.commitUnderRoleSwitchFence();
+                hasCommittedAnyInLastBatch = true;
                 advanceStructureCheckGate(tud);
                 if (tud.isWal() && tud.getTableToken() != engine.getTableTokenIfExists(tud.getTableToken().getTableName())) {
                     tud.setWriterInError();
@@ -1480,6 +1501,14 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             String name = tud.getTableToken().getTableName();
             failedSchemaFeedback.put(name, name);
         }
+    }
+
+    private boolean recordStagedAcceptanceIfAny(WalTableUpdateDetails tud, boolean stagedCommitted) {
+        if (stagedCommitted || (tud.getWriter() instanceof StagedTableWriter staged && staged.hasAcceptedStagedCommit())) {
+            hasCommittedAnyInLastBatch = true;
+            return true;
+        }
+        return false;
     }
 
     // Answers a lookup of an entry whose writer a replayed RENAME rebound to the renamed table, see

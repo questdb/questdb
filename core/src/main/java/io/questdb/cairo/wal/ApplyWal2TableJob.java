@@ -2079,14 +2079,18 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 engine.notifyWalTxnRepublisher(tableToken);
                             }
                         }
-                    } else if (queueDriven && !WAL_2_TABLE_WRITE_REASON.equals(tableBusy.getReason())) {
+                    } else if (queueDriven
+                            && !WAL_2_TABLE_WRITE_REASON.equals(tableBusy.getReason())
+                            && !(isDeltaReady && TableUtils.DELTA_PUBLICATION_WRITE_REASON.equals(tableBusy.getReason()))) {
                         // A partition swap or a storage policy command: it lands one writer operation and
                         // gives the writer straight back, so put the notification back on the queue rather
                         // than marking the table for CheckWalTransactionsJob, which walks every table off disk
                         // and paces itself - the table would sit un-applied for a whole scan interval.
                         //
                         // Another WAL apply needs neither: it re-notifies on its own way out, below, also for a
-                        // save point request made after its check for one.
+                        // save point request made after its check for one. A Delta commit/command holding
+                        // DELTA_PUBLICATION_WRITE_REASON likewise re-notifies on release when a save point is
+                        // requested or owed, so re-queueing here would spin a worker until it releases.
                         engine.notifyWalTxnCommitted(tableToken);
                     }
                     // Do not suspend table. Perhaps writer will be unlocked with no transaction applied.

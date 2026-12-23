@@ -1256,6 +1256,16 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         syncCommitObserver = observer;
     }
 
+    @TestOnly
+    public void testExecuteParkedUpdate(
+            CompiledQueryImpl compiledQuery,
+            SqlExecutionContext sqlExecutionContext,
+            ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters
+    ) throws SqlException, PGMessageProcessingException {
+        this.compiledQuery = compiledQuery;
+        msgExecuteUpdate(sqlExecutionContext, 1, pendingWriters, null, null);
+    }
+
     private static void fireParkedUpdateMintObserver() {
         final Runnable observer = parkedUpdateMintObserver;
         if (observer != null) {
