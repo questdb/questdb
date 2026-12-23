@@ -56,6 +56,15 @@ public class PreferencesMap {
         hasDroppedEntries = false;
     }
 
+    void copyFrom(PreferencesMap other) {
+        clear();
+        putAll(other.map);
+    }
+
+    /**
+     * Tells whether the stored preferences have entries that this map does not, because they did not
+     * fit within the limits when it loaded them.
+     */
     boolean hasDroppedEntries() {
         return hasDroppedEntries;
     }
@@ -92,7 +101,7 @@ public class PreferencesMap {
         keyValueSize += (long) Utf8s.utf8Bytes(key) + Utf8s.utf8Bytes(value);
     }
 
-    void putAll(CharSequenceObjHashMap<CharSequence> map) {
+    void putAll(CharSequenceObjHashMap<? extends CharSequence> map) {
         final ReadOnlyObjList<CharSequence> keys = map.keys();
         for (int i = 0, n = keys.size(); i < n; i++) {
             final CharSequence key = keys.getQuick(i);

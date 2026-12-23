@@ -37,11 +37,12 @@ public class SettingsStore implements Closeable {
     private final int maxSize;
     private final CharSequenceObjHashMap<CharSequence> parserMap;
     private final Path path = new Path();
-    private final PreferencesMap preferencesMap;
     private final PreferencesParser preferencesParser;
     private final int rootLen;
-    private boolean hasDroppedEntries;
     private PreferencesUpdateListener listener;
+    private PreferencesMap preferencesMap;
+    // a save builds the new preferences here, and swaps the maps once they are on disk
+    private PreferencesMap stagedPreferencesMap;
     private long version = 0L;
 
     public SettingsStore(CairoConfiguration configuration) {
@@ -50,6 +51,7 @@ public class SettingsStore implements Closeable {
         maxSize = configuration.getPreferencesMaxSize();
 
         preferencesMap = new PreferencesMap(configuration);
+        stagedPreferencesMap = new PreferencesMap(configuration);
         parserMap = new CharSequenceObjHashMap<>();
         preferencesParser = new PreferencesParser(configuration, parserMap);
 
@@ -102,7 +104,7 @@ public class SettingsStore implements Closeable {
      * For testing purposes only.
      */
     @TestOnly
-    public void observe(@NotNull PreferencesUpdateListener listener) {
+    public synchronized void observe(@NotNull PreferencesUpdateListener listener) {
         listener.update(preferencesMap);
     }
 
@@ -113,7 +115,7 @@ public class SettingsStore implements Closeable {
      * yet, copies the untouched on-disk file so checkpoints do not lose them before a save.
      */
     public synchronized void persistTo(LPSZ destinationPath, FilesFacade ff, int commitMode) {
-        if (hasDroppedEntries) {
+        if (preferencesMap.hasDroppedEntries()) {
             final LPSZ sourcePath = preferencesFilePath();
             if (ff.copy(sourcePath, destinationPath) < 0) {
                 throw CairoException.critical(ff.errno())
@@ -131,7 +133,7 @@ public class SettingsStore implements Closeable {
         }
     }
 
-    public void registerListener(@NotNull PreferencesUpdateListener listener) {
+    public synchronized void registerListener(@NotNull PreferencesUpdateListener listener) {
         this.listener = listener;
 
         // call the listener with current state,
@@ -155,16 +157,20 @@ public class SettingsStore implements Closeable {
         }
 
         checkLimits(mode);
-        switch (mode) {
-            case OVERWRITE:
-                overwrite();
-                break;
-            case MERGE:
-                merge();
-                break;
-            default:
-                throw CairoException.nonCritical().put("Invalid mode [mode=").put(mode.name()).put(']');
+        if (mode == Mode.MERGE) {
+            stagedPreferencesMap.copyFrom(preferencesMap);
+        } else {
+            stagedPreferencesMap.clear();
         }
+        stagedPreferencesMap.putAll(parserMap);
+        // when this fails, the preferences and their version stay as they were, and the next save
+        // replaces whatever reached the file
+        persist(stagedPreferencesMap, version + 1);
+
+        final PreferencesMap savedPreferencesMap = stagedPreferencesMap;
+        stagedPreferencesMap = preferencesMap;
+        preferencesMap = savedPreferencesMap;
+        version++;
 
         if (listener != null) {
             listener.update(preferencesMap);
@@ -212,27 +218,15 @@ public class SettingsStore implements Closeable {
             reader.of(preferencesPath);
             version = map.readFromBlock(reader.getCursor(), maxEntries, maxSize);
         }
-        hasDroppedEntries = map.hasDroppedEntries();
     }
 
-    private void merge() {
-        preferencesMap.putAll(parserMap);
-        persist(preferencesMap);
-    }
-
-    private void overwrite() {
-        preferencesMap.clear();
-        merge();
-    }
-
-    private void persist(PreferencesMap map) {
+    private void persist(PreferencesMap map, long newVersion) {
         try (BlockFileWriter writer = blockFileWriter) {
             writer.of(preferencesFilePath());
             final AppendableBlock block = writer.append();
-            map.writeToBlock(block, ++version);
+            map.writeToBlock(block, newVersion);
             writer.commit();
         }
-        hasDroppedEntries = false;
     }
 
     private LPSZ preferencesFilePath() {

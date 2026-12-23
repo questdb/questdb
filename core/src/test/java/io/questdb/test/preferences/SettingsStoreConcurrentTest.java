@@ -30,17 +30,70 @@ import io.questdb.preferences.SettingsStore;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.test.tools.TestUtils.assertEquals;
 import static io.questdb.test.tools.TestUtils.await;
 import static org.junit.Assert.fail;
 
 public class SettingsStoreConcurrentTest extends AbstractCairoTest {
+
+    @Test
+    public void testConcurrentSavesAndListenerRegistration() throws Exception {
+        // a listener that registers while saves run sees the preferences of one save, not of two
+        final int saveCount = 2_000;
+        assertMemoryLeak(() -> {
+            try (SettingsStore store = new SettingsStore(engine.getConfiguration())) {
+                store.init();
+                final AtomicBoolean isWriterDone = new AtomicBoolean();
+                final AtomicReference<Throwable> error = new AtomicReference<>();
+                final CyclicBarrier start = new CyclicBarrier(2);
+                final Thread writer = new Thread(() -> {
+                    try (DirectUtf8Sink sink = new DirectUtf8Sink(64)) {
+                        await(start);
+                        for (int i = 0; i < saveCount && error.get() == null; i++) {
+                            sink.clear();
+                            sink.put("{\"key1\":\"").put(i).put("\",\"key2\":\"").put(i).put("\"}");
+                            store.save(sink, SettingsStore.Mode.OVERWRITE, i);
+                        }
+                    } catch (Throwable th) {
+                        error.compareAndSet(null, th);
+                    } finally {
+                        isWriterDone.set(true);
+                    }
+                });
+                writer.start();
+
+                int registrationCount = 0;
+                try {
+                    await(start);
+                    while (!isWriterDone.get()) {
+                        // both are null before the first save
+                        store.registerListener(preferences -> Assert.assertEquals(
+                                String.valueOf(preferences.get("key1")),
+                                String.valueOf(preferences.get("key2"))
+                        ));
+                        registrationCount++;
+                    }
+                } catch (Throwable th) {
+                    error.compareAndSet(null, th);
+                }
+                writer.join();
+                if (error.get() != null) {
+                    throw new AssertionError("failed after " + registrationCount + " registrations", error.get());
+                }
+                Assert.assertTrue(registrationCount > 0);
+                Assert.assertEquals(saveCount, store.getVersion());
+            }
+        });
+    }
 
     @Test
     public void testConcurrentWriteRead() throws Exception {

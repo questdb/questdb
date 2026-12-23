@@ -38,24 +38,26 @@ import io.questdb.mp.SOCountDownLatch;
 import io.questdb.preferences.PreferencesMap;
 import io.questdb.preferences.PreferencesUpdateListener;
 import io.questdb.preferences.SettingsStore;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.CharSink;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.TestServerMain;
+import io.questdb.test.cutlass.qwp.QwpWireTestFixtures;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
@@ -65,6 +67,8 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static io.questdb.PropServerConfiguration.JsonPropertyValueFormatter.*;
 import static io.questdb.PropertyKey.DEBUG_FORCE_RECV_FRAGMENTATION_CHUNK_SIZE;
@@ -204,44 +208,14 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
         return preferences.append('}').toString();
     }
 
-    private static String readHttpResponse(InputStream in, int firstByte) throws IOException {
-        final ByteArrayOutputStream headerBytes = new ByteArrayOutputStream();
-        if (firstByte >= 0) {
-            headerBytes.write(firstByte);
-        }
-        int matched = 0;
-        while (matched < 4) {
-            final int b = in.read();
-            if (b < 0) {
-                Assert.fail("unexpected EOF while reading HTTP headers: " + headerBytes.toString(StandardCharsets.UTF_8));
-            }
-            headerBytes.write(b);
-            if ((matched == 0 || matched == 2) && b == '\r') {
-                matched++;
-            } else if ((matched == 1 || matched == 3) && b == '\n') {
-                matched++;
-            } else {
-                matched = b == '\r' ? 1 : 0;
-            }
-        }
-        final String headers = headerBytes.toString(StandardCharsets.US_ASCII);
-        int contentLength = -1;
-        for (String line : headers.split("\r\n")) {
-            if (line.regionMatches(true, 0, "Content-Length:", 0, "Content-Length:".length())) {
-                contentLength = Integer.parseInt(line.substring("Content-Length:".length()).trim());
-                break;
-            }
-        }
-        Assert.assertTrue("missing Content-Length header: " + headers, contentLength >= 0);
-        final byte[] body = new byte[contentLength];
-        int offset = 0;
-        while (offset < contentLength) {
-            final int n = in.read(body, offset, contentLength - offset);
-            if (n < 0) {
-                Assert.fail("unexpected EOF while reading HTTP body (" + offset + "/" + contentLength + "): " + headers);
-            }
-            offset += n;
-        }
+    // firstByte is the first byte of the response when the caller has read it already, -1 otherwise
+    private static String readHttpResponse(InputStream in, int firstByte) throws Exception {
+        final String headers = (firstByte < 0 ? "" : Character.toString(firstByte)) + QwpWireTestFixtures.readHttpHeaders(in);
+        final Matcher contentLength = Pattern.compile("Content-Length: (\\d+)").matcher(headers);
+        Assert.assertTrue("no Content-Length in: " + headers, contentLength.find());
+        final int length = Integer.parseInt(contentLength.group(1));
+        final byte[] body = in.readNBytes(length);
+        Assert.assertEquals("truncated response: " + headers, length, body.length);
         return headers + new String(body, StandardCharsets.UTF_8);
     }
 
@@ -723,20 +697,13 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                                 try (HttpClient.ResponseHeaders headers = req.send()) {
                                     headers.await();
                                     final int status = Integer.parseInt(headers.getStatusCode().toString());
-                                    final StringSink body = new StringSink();
-                                    final Response response = headers.getResponse();
-                                    Fragment fragment;
-                                    while ((fragment = response.recv()) != null) {
-                                        Utf8s.utf8ToUtf16(fragment.lo(), fragment.hi(), body);
-                                    }
                                     if (status == HTTP_OK) {
-                                        assertEquals("{\"status\":\"OK\"}\r\n", body);
+                                        ClientHttpUtils.assertChunkedBody(headers, "{\"status\":\"OK\"}\r\n");
                                         okCount.incrementAndGet();
-                                    } else if (status == HTTP_CONFLICT) {
-                                        TestUtils.assertContains(body, "preferences view is out of date");
-                                        conflictCount.incrementAndGet();
                                     } else {
-                                        Assert.fail("unexpected status " + status + ", body=" + body);
+                                        Assert.assertEquals(HTTP_CONFLICT, status);
+                                        ClientHttpUtils.assertChunkedBodyContains(headers, "preferences view is out of date");
+                                        conflictCount.incrementAndGet();
                                     }
                                 }
                             } catch (Throwable th) {
@@ -1106,6 +1073,42 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                     assertPreferencesRequest(httpClient, "{\"instance_name\":\"instance1\"}", OVERWRITE, 0L,
                             HTTP_UNAUTHORIZED, "{\"error\":\"The /settings endpoint is read-only\"}\r\n");
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testPreferencesSaveFailsToWrite() throws Exception {
+        // the client gets an error, and the failed update takes no effect: GET /settings does not return it, and the
+        // limits do not count it. Either update fits in the default 64 KiB, but both together do not.
+        final String failed = "{\"notes\":\"" + "x".repeat(40 * 1024) + "\"}";
+        final String layout = "\"layout\":\"" + "y".repeat(30 * 1024) + "\"";
+        final AtomicBoolean isFailing = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                return isFailing.get() && Utf8s.endsWithAscii(name, SettingsStore.PREFERENCES_FILE_NAME) ? -1 : super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(() -> {
+            try (
+                    final TestServerMain ignore = startWithEnvVariables(ff);
+                    HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())
+            ) {
+                savePreferences(httpClient, "{\"instance_name\":\"instance1\"}", MERGE, 0L);
+
+                isFailing.set(true);
+                final HttpClient.Request request = httpClient.newRequest("localhost", HTTP_PORT).POST();
+                request.url("/settings?version=1").withContent().putAscii(failed);
+                try (HttpClient.ResponseHeaders headers = request.send()) {
+                    ClientHttpUtils.awaitStatusCode(headers, "400");
+                    ClientHttpUtils.assertChunkedBodyContains(headers, "{\"error\":\"could not open read-write [file=");
+                }
+                isFailing.set(false);
+                assertSettingsRequest(httpClient, ossSettings(1, "{\"instance_name\":\"instance1\"}"));
+
+                savePreferences(httpClient, '{' + layout + '}', MERGE, 1L);
+                assertSettingsRequest(httpClient, ossSettings(2, "{\"instance_name\":\"instance1\"," + layout + '}'));
             }
         });
     }

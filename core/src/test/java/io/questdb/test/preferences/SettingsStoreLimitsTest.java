@@ -30,15 +30,18 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.preferences.SettingsStore;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -113,6 +116,95 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
                     savedCount += isSaved ? 1 : 0;
                 }
                 Assert.assertEquals(maxEntries, savedCount);
+            }
+        });
+    }
+
+    @Test
+    public void testFailedFirstSaveChangesNothing() throws Exception {
+        for (WriteFault fault : WriteFault.values()) {
+            assertMemoryLeak(() -> {
+                final FaultyFilesFacade ff = new FaultyFilesFacade();
+                final CairoConfiguration conf = newConfiguration(temp.newFolder().getAbsolutePath(), ff, CommitMode.SYNC, 2, UNLIMITED);
+                try (SettingsStore store = new SettingsStore(conf)) {
+                    store.init();
+                    ff.fault = fault;
+                    TestUtils.assertContains(assertSaveFails(store, "{\"a\":\"1\",\"b\":\"2\"}", MERGE, 0), fault.message);
+                    assertPreferences(store, 0, "{}");
+
+                    ff.fault = null;
+                    save(store, "{\"c\":\"3\",\"d\":\"4\"}", MERGE, 0);
+                    assertPreferences(store, 1, "{\"c\":\"3\",\"d\":\"4\"}");
+                }
+                try (SettingsStore store = new SettingsStore(conf)) {
+                    store.init();
+                    assertPreferences(store, 1, "{\"c\":\"3\",\"d\":\"4\"}");
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testFailedSaveChangesNothing() throws Exception {
+        // the large value does not fit in the page the file has, so writing it has to grow the file
+        final String failed = "{\"b\":\"" + "x".repeat((int) Files.PAGE_SIZE) + "\",\"c\":\"3\"}";
+        for (WriteFault fault : WriteFault.values()) {
+            for (SettingsStore.Mode mode : SettingsStore.Mode.values()) {
+                assertMemoryLeak(() -> {
+                    final FaultyFilesFacade ff = new FaultyFilesFacade();
+                    final CairoConfiguration conf = newConfiguration(temp.newFolder().getAbsolutePath(), ff, CommitMode.SYNC, 3, UNLIMITED);
+                    final int[] listenerCalls = {0};
+                    try (SettingsStore store = new SettingsStore(conf)) {
+                        store.init();
+                        save(store, "{\"a\":\"1\"}", OVERWRITE, 0);
+                        store.registerListener(preferences -> listenerCalls[0]++);
+
+                        ff.fault = fault;
+                        TestUtils.assertContains(assertSaveFails(store, failed, mode, 1), fault.message);
+                        assertPreferences(store, 1, "{\"a\":\"1\"}");
+                        Assert.assertEquals(1, listenerCalls[0]);
+
+                        // the limits do not count the entries of the failed save: 3 entries fit, 5 would not
+                        ff.fault = null;
+                        save(store, "{\"d\":\"4\",\"e\":\"5\"}", MERGE, 1);
+                        assertPreferences(store, 2, "{\"a\":\"1\",\"d\":\"4\",\"e\":\"5\"}");
+                        Assert.assertEquals(2, listenerCalls[0]);
+                    }
+                    // nor does the later save store them
+                    try (SettingsStore store = new SettingsStore(conf)) {
+                        store.init();
+                        assertPreferences(store, 2, "{\"a\":\"1\",\"d\":\"4\",\"e\":\"5\"}");
+                    }
+                });
+            }
+        }
+    }
+
+    @Test
+    public void testFailedSaveKeepsDroppedEntries() throws Exception {
+        // startup dropped entries, and the save that would delete them from disk fails: a checkpoint still has them
+        final String all = "{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\"}";
+        assertMemoryLeak(() -> {
+            try (SettingsStore store = newStore(UNLIMITED, UNLIMITED)) {
+                store.init();
+                save(store, all, OVERWRITE, 0);
+            }
+
+            final FaultyFilesFacade ff = new FaultyFilesFacade();
+            final String checkpointRoot = temp.newFolder("checkpoint_after_failed_save").getAbsolutePath();
+            try (
+                    SettingsStore store = new SettingsStore(newConfiguration(root, ff, CommitMode.NOSYNC, 2, UNLIMITED));
+                    Path dstPath = new Path()
+            ) {
+                store.init();
+                ff.fault = WriteFault.OPEN;
+                TestUtils.assertContains(assertSaveFails(store, "{\"a\":\"11\"}", MERGE, 1), WriteFault.OPEN.message);
+                ff.fault = null;
+                store.persistTo(dstPath.of(checkpointRoot).concat(SettingsStore.PREFERENCES_FILE_NAME).$(), ff, CommitMode.NOSYNC);
+            }
+            try (SettingsStore restored = new SettingsStore(newConfiguration(checkpointRoot, UNLIMITED, UNLIMITED))) {
+                restored.init();
+                assertPreferences(restored, 1, all);
             }
         });
     }
@@ -377,6 +469,9 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
                 save(store, "{\"a\":\"11\"}", MERGE, 1);
                 dstPath.of(afterSaveRoot).concat(SettingsStore.PREFERENCES_FILE_NAME).$();
                 store.persistTo(dstPath.$(), failingCopyFf, CommitMode.NOSYNC);
+                // nor after further saves
+                save(store, "{\"b\":\"22\"}", MERGE, 2);
+                store.persistTo(dstPath.$(), failingCopyFf, CommitMode.NOSYNC);
             }
 
             try (SettingsStore restored = new SettingsStore(newConfiguration(checkpointRoot, UNLIMITED, UNLIMITED))) {
@@ -385,7 +480,7 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
             }
             try (SettingsStore restored = new SettingsStore(newConfiguration(afterSaveRoot, UNLIMITED, UNLIMITED))) {
                 restored.init();
-                assertPreferences(restored, 2, "{\"a\":\"11\",\"b\":\"2\"}");
+                assertPreferences(restored, 3, "{\"a\":\"11\",\"b\":\"22\"}");
             }
         });
     }
@@ -513,31 +608,47 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
     }
 
     private static void assertRejected(SettingsStore store, String preferences, SettingsStore.Mode mode, long version, String expectedMessage) {
+        Assert.assertEquals(expectedMessage, assertSaveFails(store, preferences, mode, version));
+    }
+
+    // asserts that the save fails and changes neither the preferences nor their version; returns the error message
+    private static String assertSaveFails(SettingsStore store, String preferences, SettingsStore.Mode mode, long version) {
         final Utf8StringSink before = new Utf8StringSink();
         store.exportPreferences(before);
+        String message = null;
         try (DirectUtf8Sink sink = new DirectUtf8Sink(preferences.length() * 4L)) {
             sink.put(preferences);
             store.save(sink, mode, version);
-            Assert.fail("expected the save to be rejected: " + preferences);
         } catch (CairoException e) {
-            TestUtils.assertEquals(expectedMessage, e.getFlyweightMessage());
+            message = e.getFlyweightMessage().toString();
         }
-        // a rejected save leaves the preferences and their version as they were
+        Assert.assertNotNull("expected the save to fail: " + preferences, message);
         Assert.assertEquals(version, store.getVersion());
         final Utf8StringSink after = new Utf8StringSink();
         store.exportPreferences(after);
         TestUtils.assertEquals(before, after);
-    }
-
-    private static CairoConfiguration newConfiguration(int maxEntries, int maxSize) {
-        return newConfiguration(null, maxEntries, maxSize);
+        return message;
     }
 
     private static CairoConfiguration newConfiguration(String dbRoot, int maxEntries, int maxSize) {
+        return newConfiguration(dbRoot, configuration.getFilesFacade(), configuration.getCommitMode(), maxEntries, maxSize);
+    }
+
+    private static CairoConfiguration newConfiguration(String dbRoot, FilesFacade ff, int commitMode, int maxEntries, int maxSize) {
         return new CairoConfigurationWrapper(configuration) {
             @Override
+            public int getCommitMode() {
+                return commitMode;
+            }
+
+            @Override
             public String getDbRoot() {
-                return dbRoot != null ? dbRoot : super.getDbRoot();
+                return dbRoot;
+            }
+
+            @Override
+            public @NotNull FilesFacade getFilesFacade() {
+                return ff;
             }
 
             @Override
@@ -553,7 +664,7 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
     }
 
     private static SettingsStore newStore(int maxEntries, int maxSize) {
-        return new SettingsStore(newConfiguration(maxEntries, maxSize));
+        return new SettingsStore(newConfiguration(root, maxEntries, maxSize));
     }
 
     private static void save(SettingsStore store, String preferences, SettingsStore.Mode mode, long version) {
@@ -566,5 +677,49 @@ public class SettingsStoreLimitsTest extends AbstractCairoTest {
     // the size of the preferences, the independent oracle for the size the store computes
     private static int utf8Length(String preferences) {
         return preferences.getBytes(StandardCharsets.UTF_8).length;
+    }
+
+    // the ways writing the preferences file fails; in SYNC commit mode, the store flushes the file before and after it
+    // publishes the new content in it
+    private enum WriteFault {
+        OPEN("could not open read-write"),
+        NO_SPACE("No space left"),
+        FIRST_SYNC("could not sync 1"),
+        SECOND_SYNC("could not sync 2");
+
+        private final String message;
+
+        WriteFault(String message) {
+            this.message = message;
+        }
+    }
+
+    private static class FaultyFilesFacade extends TestFilesFacadeImpl {
+        private WriteFault fault;
+        private long preferencesFd = -1;
+        private int syncCount;
+
+        @Override
+        public boolean allocate(long fd, long size) {
+            return (fault != WriteFault.NO_SPACE || fd != preferencesFd) && super.allocate(fd, size);
+        }
+
+        @Override
+        public void msync(long addr, long len, boolean async) {
+            syncCount++;
+            if ((fault == WriteFault.FIRST_SYNC && syncCount == 1) || (fault == WriteFault.SECOND_SYNC && syncCount == 2)) {
+                throw CairoException.critical(0).put("could not sync ").put(syncCount);
+            }
+            super.msync(addr, len, async);
+        }
+
+        @Override
+        public long openRW(LPSZ name, int opts) {
+            if (Utf8s.endsWithAscii(name, SettingsStore.PREFERENCES_FILE_NAME)) {
+                syncCount = 0;
+                return preferencesFd = fault == WriteFault.OPEN ? -1 : super.openRW(name, opts);
+            }
+            return super.openRW(name, opts);
+        }
     }
 }
