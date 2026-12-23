@@ -126,7 +126,11 @@ import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.RenameTableModel;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BottomUpPlanVisitor;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.log.Log;
@@ -381,6 +385,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     /**
      * An adaptive batch of a Delta table also ends when the next row would exceed the table's transaction byte limit.
+     * The copy then reads that row a second time, see {@link #isRowRepeatable}.
      */
     public static long copyOrderedBatched(
             SqlExecutionContext context,
@@ -1853,6 +1858,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 || executionContext.isWalApplication()
                 || engine.isReadOnlyMode()
                 || engine.getConfiguration().isAllPartitionOperationsAllowed();
+    }
+
+    /**
+     * Whether every expression of the plan yields the same value again when a copy reads a row a second time.
+     * Functions such as timestamp_sequence() and rnd_*() move on with each read. The rows of a table function do not.
+     */
+    private static boolean isRowRepeatable(@Nullable LogicalPlan plan) {
+        return plan != null && plan.walkBottomUp(new RepeatableReads());
     }
 
     private static void logExplicitColumnNamesFailure(TableToken viewToken, CharSequence error) {
@@ -5897,7 +5910,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 destinationWriterIndexes.add(writerMetadata.getColumnMetadata(index).getOriginalWriterIndex());
             }
             return new InsertAsSelectOperationImpl(engine, tableToken, factory, copier, destinationWriterIndexes,
-                    metadataVersion, timestampIndexFound, !model.isBatchExplicit(), model.getBatchSize(), model.getO3MaxLag());
+                    metadataVersion, timestampIndexFound, !model.isBatchExplicit(),
+                    tableToken.isDelta() && isRowRepeatable(planner.getRoot()), model.getBatchSize(), model.getO3MaxLag());
         } catch (Throwable e) {
             Misc.free(factory);
             throw e;
@@ -6989,7 +7003,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                     entityColumnFilter,
                                     configuration
                             ),
-                            isAdaptive,
+                            isAdaptive && tableToken.isDelta() && isRowRepeatable(planner.getRoot()),
                             batchSize,
                             o3MaxLag,
                             reporter,
@@ -9640,6 +9654,27 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         public RecordCursorFactory generateSelectOneShot(QueryModel queryModel, Subquery subquery, SqlExecutionContext executionContext)
                 throws SqlException {
             return SqlCompilerImpl.this.generateSelectOneShot(queryModel, subquery, executionContext, false);
+        }
+    }
+
+    private static class RepeatableReads implements BottomUpPlanVisitor, PlanExpressionVisitor {
+        private boolean isRepeatable = true;
+
+        @Override
+        public boolean visit(LogicalPlan plan) {
+            plan.visitReads(this);
+            return isRepeatable;
+        }
+
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            isRepeatable &= !LogicalPlans.isUnstableWithinExecution(expression);
+            return expression;
         }
     }
 

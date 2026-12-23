@@ -71,6 +71,8 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
     private final RecordCursorFactory factory;
     private final InsertSelectMethodImpl insertMethod = new InsertSelectMethodImpl();
     private final boolean isAdaptive;
+    // Whether the copy may read a row of the source a second time
+    private final boolean isRowRepeatable;
     private final long metadataVersion;
     private final long o3MaxLag;
     private final TableToken tableToken;
@@ -86,10 +88,12 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             long metadataVersion,
             int timestampIndex,
             boolean isAdaptive,
+            boolean isRowRepeatable,
             long batchSize,
             long o3MaxLag
     ) {
         this.isAdaptive = isAdaptive;
+        this.isRowRepeatable = isRowRepeatable;
         this.batchSize = batchSize;
         this.copier = copier;
         this.destinationWriterIndexes = destinationWriterIndexes;
@@ -99,6 +103,21 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
         this.metadataVersion = metadataVersion;
         this.factory = cursorFactory;
         this.timestampIndex = timestampIndex;
+    }
+
+    public InsertAsSelectOperationImpl(
+            CairoEngine engine,
+            TableToken tableToken,
+            RecordCursorFactory cursorFactory,
+            RecordToRowCopier copier,
+            IntList destinationWriterIndexes,
+            long metadataVersion,
+            int timestampIndex,
+            boolean isAdaptive,
+            long batchSize,
+            long o3MaxLag
+    ) {
+        this(engine, tableToken, cursorFactory, copier, destinationWriterIndexes, metadataVersion, timestampIndex, isAdaptive, false, batchSize, o3MaxLag);
     }
 
     public InsertAsSelectOperationImpl(
@@ -378,7 +397,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                     cursor,
                                     copier,
                                     timestampIndex,
-                                    isSoleWriterOwner && isAdaptive && batchSize > 0,
+                                    isSoleWriterOwner && isAdaptive && isRowRepeatable && batchSize > 0,
                                     batchSize > 0 ? batchSize : Long.MAX_VALUE,
                                     o3MaxLag,
                                     markIntermediateCommit
