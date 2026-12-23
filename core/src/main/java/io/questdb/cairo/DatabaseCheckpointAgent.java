@@ -43,6 +43,7 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
+import io.questdb.cairo.wal.WalSkips;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriterMetadata;
 import io.questdb.griffin.SqlException;
@@ -707,6 +708,10 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                 circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
                                                 continue;
                                             }
+
+                                            // After the reader has the data's transaction: the table can skip more
+                                            // meanwhile, and a restore drops what is past that transaction.
+                                            WalSkips.copyFile(configuration, srcPath, srcPath.size(), path, rootLen);
 
                                             // Copy _meta file.
                                             path.trimTo(rootLen).concat(TableUtils.META_FILE_NAME);

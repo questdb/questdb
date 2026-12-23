@@ -42,6 +42,7 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.vm.api.MemoryMARW;
+import io.questdb.cairo.wal.WalSkips;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.cairo.wal.seq.TableTransactionLogV2;
@@ -181,7 +182,7 @@ public class TableSnapshotRestore implements QuietCloseable {
     /**
      * Copies all metadata files for a table from source to destination.
      * Includes: _meta, _name (optional), _txn, _cv, mat view state (optional), mat view definition (optional),
-     * live view definition (optional), live view state (optional)
+     * live view definition (optional), live view state (optional), skipped WAL transactions (optional)
      *
      * @param srcPath            source path (will be modified)
      * @param dstPath            destination path (will be modified)
@@ -208,6 +209,7 @@ public class TableSnapshotRestore implements QuietCloseable {
                 clearLiveViewCheckpointDir(dstPath.trimTo(dstPathLen));
             }
             restoreDefinitionFiles(srcPath, srcPathLen, dstPath, dstPathLen, recoveredMetaFiles);
+            restoreFileOrAbsence(srcPath, srcPathLen, dstPath, dstPathLen, WalSkips.FILE_NAME, recoveredMetaFiles);
         } finally {
             srcPath.trimTo(srcPathLen);
             dstPath.trimTo(dstPathLen);
@@ -2236,21 +2238,32 @@ public class TableSnapshotRestore implements QuietCloseable {
     // Leaves the destination with exactly the source's definition files of the extension: a restore over a
     // later copy of the table can find one there that the source lacks, which would outlive the restore.
     private void restoreDefinitionFiles(Path srcPath, int srcLen, Path dstPath, int dstLen, AtomicInteger counter) {
+        for (int i = 0, n = definitionFileNames.size(); i < n; i++) {
+            restoreFileOrAbsence(srcPath, srcLen, dstPath, dstLen, definitionFileNames.getQuick(i), counter);
+        }
+    }
+
+    // Makes the destination's file the source's, also when the source has none.
+    private void restoreFileOrAbsence(
+            Path srcPath,
+            int srcLen,
+            Path dstPath,
+            int dstLen,
+            CharSequence fileName,
+            AtomicInteger counter
+    ) {
         try {
-            for (int i = 0, n = definitionFileNames.size(); i < n; i++) {
-                final String fileName = definitionFileNames.getQuick(i);
-                srcPath.trimTo(srcLen).concat(fileName);
-                dstPath.trimTo(dstLen).concat(fileName);
-                ff.removeQuiet(dstPath.$());
-                if (ff.exists(srcPath.$())) {
-                    if (ff.copy(srcPath.$(), dstPath.$()) < 0) {
-                        throw CairoException.critical(ff.errno())
-                                .put("Recovery failed. Could not copy ").put(fileName)
-                                .put(" file [src=").put(srcPath).put(", dst=").put(dstPath).put(']');
-                    }
-                    counter.incrementAndGet();
-                    LOG.info().$("recovered ").$(fileName).$(" file [src=").$(srcPath).$(", dst=").$(dstPath).I$();
+            srcPath.trimTo(srcLen).concat(fileName);
+            dstPath.trimTo(dstLen).concat(fileName);
+            ff.removeQuiet(dstPath.$());
+            if (ff.exists(srcPath.$())) {
+                if (ff.copy(srcPath.$(), dstPath.$()) < 0) {
+                    throw CairoException.critical(ff.errno())
+                            .put("Recovery failed. Could not copy ").put(fileName)
+                            .put(" file [src=").put(srcPath).put(", dst=").put(dstPath).put(']');
                 }
+                counter.incrementAndGet();
+                LOG.info().$("recovered ").$(fileName).$(" file [src=").$(srcPath).$(", dst=").$(dstPath).I$();
             }
         } finally {
             srcPath.trimTo(srcLen);

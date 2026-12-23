@@ -190,6 +190,9 @@ public class SeqTxnTracker {
     // apply is not blocked from draining committed local transactions, and REBASE WAL does not
     // treat it as an operator SUSPEND WAL. Cleared by setUnsuspended() or setSuspended().
     private volatile boolean stickySuspended;
+    // The last log record checked for a SKIP record of the transaction that WAL apply failed on. Long.MAX_VALUE when
+    // the table is not suspended for a failed apply, so that no SKIP record lifts the suspension.
+    private volatile long skipScanSeqTxn = Long.MAX_VALUE;
     // Published by TableSequencerImpl under its lock, after the txn log entry and
     // before its own notifyOnCommit(); CheckWalTransactionsJob can advance seqTxn
     // ahead of it. See getStructureVersion().
@@ -372,6 +375,10 @@ public class SeqTxnTracker {
 
     public long getSeqTxn() {
         return seqTxn;
+    }
+
+    public long getSkipScanSeqTxn() {
+        return skipScanSeqTxn;
     }
 
     /**
@@ -595,6 +602,14 @@ public class SeqTxnTracker {
         this.hardSuspended = hardSuspended;
     }
 
+    /**
+     * Called after {@link #setSuspended} by the WAL apply job that failed, see
+     * {@link TableSequencerAPI#resumeTableIfSkipRecorded}.
+     */
+    public void setSkipScanSeqTxn(long skipScanSeqTxn) {
+        this.skipScanSeqTxn = skipScanSeqTxn;
+    }
+
     public void setStructureVersion(long structureVersion) {
         this.structureVersion = structureVersion;
     }
@@ -604,6 +619,7 @@ public class SeqTxnTracker {
             this.errorTag = errorTag;
             this.errorMessage = errorMessage;
             this.stickySuspended = false;
+            this.skipScanSeqTxn = Long.MAX_VALUE;
 
             // should be the last one to be set
             // to make sure error details are available for read when the table is suspended

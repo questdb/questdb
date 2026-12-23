@@ -1014,7 +1014,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
         //   (1) a record written by a binary that predates the per-record CRC. Its body is valid.
         //   (2) an absent record: an all-zero slot the cursor reached because the header's MAX_TXN became
         //       durable ahead of the record body. No real record carries walId 0 (writers use walId >= 1,
-        //       STRUCTURAL_CHANGE_WAL_ID = -1, DROP_TABLE_WAL_ID = -2), and ApplyWal2TableJob rejects walId 0,
+        //       STRUCTURAL_CHANGE_WAL_ID = -1, DROP_TABLE_WAL_ID = -2, SKIP_WAL_ID = -3), and ApplyWal2TableJob rejects walId 0,
         //       so nothing is applied from it.
         //   (3) a torn write that zeroed only this slot. The checksum cannot catch it.
         // A non-zero stored CRC that does not match the body means a torn or partially written record.

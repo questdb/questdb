@@ -76,6 +76,7 @@ import io.questdb.cairo.wal.SymbolMapDiffCursor;
 import io.questdb.cairo.wal.SymbolMapDiffEntry;
 import io.questdb.cairo.wal.TableWriterPressureControl;
 import io.questdb.cairo.wal.WalBlockBudget;
+import io.questdb.cairo.wal.WalSkips;
 import io.questdb.cairo.wal.WalTxnDetails;
 import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.cairo.wal.WalUtils;
@@ -513,6 +514,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private final Utf8StringSink utf8Sink = new Utf8StringSink();
     private final Uuid uuid = new Uuid();
     private final LowerCaseCharSequenceIntHashMap validationMap = new LowerCaseCharSequenceIntHashMap();
+    private final WalSkips walSkips;
     private final WalBlockBudgetImpl walBlockBudget = new WalBlockBudgetImpl();
     // Each row's transaction as its offset from the block's first, indexed relative to the block's O3 rowLo;
     // recorded only while a block that may write a delta-active partition applies.
@@ -779,6 +781,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             this.other = new Path();
             other.of(root).concat(tableToken);
             this.pathSize = path.size();
+            this.walSkips = new WalSkips(configuration);
             if (lock) {
                 lock();
             } else {
@@ -1550,6 +1553,30 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 }
             }
         }
+    }
+
+    /**
+     * Applies the SKIP record at {@code seqTxn}, which skips {@code [from, to]}. Fails when this table applied one of
+     * those transactions before the record reached the node: its data has rows that the other nodes do not have, or
+     * misses a change that depends on them, and nothing in the log can take them out.
+     */
+    public void applyWalSkip(long seqTxn, long from, long to) {
+        if (!walSkips.hasSkipped(from, to)) {
+            throw CairoException.critical(0)
+                    .put("table has applied transactions that were skipped on the primary with RESUME WAL FROM TXN, its data differs, rebuild the table on this node [table=")
+                    .put(tableToken.getTableName())
+                    .put(", skipFrom=").put(from)
+                    .put(", skipTo=").put(to)
+                    .put(", seqTxn=").put(seqTxn)
+                    .put(']');
+        }
+        final int walSkipsCommitMode = resolveWalSkipsCommitMode();
+        if (walSkips.isSkipRecorded(seqTxn)) {
+            // A later record skips a range that has this record in it, and checks that the table skipped all of it.
+            walSkips.recordSkipped(path, pathSize, seqTxn, seqTxn, walSkipsCommitMode);
+        }
+        commitSeqTxn(seqTxn);
+        releaseWalSkips(walSkipsCommitMode);
     }
 
     @Override
@@ -4648,6 +4675,29 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return walBlockCopyRatioRewrite;
     }
 
+    /**
+     * Returns the end of the run of transactions, from {@code seqTxn} on, that the SKIP records in the log skip, or
+     * {@code seqTxn - 1} when they do not skip {@code seqTxn}.
+     */
+    public long getWalSkipEnd(long seqTxn) {
+        return walSkips.getSkipEnd(seqTxn);
+    }
+
+    /**
+     * Returns the last log record this writer has checked for being a SKIP record.
+     */
+    public long getWalSkipScannedTxn() {
+        return walSkips.getScannedTxn();
+    }
+
+    /**
+     * Returns where a skip of {@code [seqTxn, skipEnd]} has to stop for WAL apply to check a SKIP record in that range,
+     * see {@link WalSkips#getSkipStop}.
+     */
+    public long getWalSkipStop(long seqTxn, long skipEnd) {
+        return walSkips.getSkipStop(seqTxn, skipEnd);
+    }
+
     public long getWriterId() {
         return writerId;
     }
@@ -5338,14 +5388,37 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         publishDeferredPostingSealPurges(txWriter.getTxn(), true);
     }
 
+    /**
+     * Looks for SKIP records in the part of the log that this writer has not read yet, see {@link WalSkips}. Costs a
+     * compare when there is none.
+     *
+     * @return true when the call moved the cursor
+     */
+    public boolean readWalSkips(TransactionLogCursor transactionLogCursor) {
+        if (transactionLogCursor.getMaxTxn() <= walSkips.getScannedTxn()) {
+            return false;
+        }
+        final int commitMode = resolveWalSkipsCommitMode();
+        final boolean isLoaded = walSkips.load(path, pathSize, txWriter.getCommittedSeqTxn(), commitMode);
+        if (walSkips.scan(transactionLogCursor, getAppliedSeqTxn()) && walTxnDetails != null) {
+            // The lookahead may hold a transaction that turned out to be skipped.
+            walTxnDetails.forget();
+        }
+        if (isLoaded) {
+            releaseWalSkips(commitMode);
+        }
+        return true;
+    }
+
     public void readWalTxnDetails(TransactionLogCursor transactionLogCursor) {
         readWalTxnDetails(transactionLogCursor, Long.MAX_VALUE);
     }
 
     public void readWalTxnDetails(TransactionLogCursor transactionLogCursor, long deadlineMicros) {
+        readWalSkips(transactionLogCursor);
         if (walTxnDetails == null) {
             // Lazy creation
-            walTxnDetails = new WalTxnDetails(configuration, getWalMaxLagRows());
+            walTxnDetails = new WalTxnDetails(configuration, getWalMaxLagRows(), walSkips);
         }
         if (configuration.getWalApplyBlockSize() > 0) {
             walTxnDetails.setBlockLookaheadRows(getWalMaxBlockRows());
@@ -6410,23 +6483,37 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return txWriter.getRowCount() + getO3RowCount();
     }
 
+    /**
+     * Skips the transactions past the applied one, up to {@code seqTxn}. The table must have no WAL lag.
+     */
     public void skipWalTransactions(long seqTxn) {
-        for (int i = 0, n = getPartitionCount(); i < n; i++) {
-            if (isPartitionDeltaActive(i)) {
-                final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
-                if (deltaWriter != null && deltaWriter.rollback(this, i, getSeqTxn()) && !txWriter.getPartitionHasDelta(i)) {
-                    txWriter.setPartitionHasDelta(i, true);
-                    txWriter.bumpPartitionTableVersion();
+        assert txWriter.getLagRowCount() == 0 && txWriter.getLagTxnCount() == 0;
+        final int walSkipsCommitMode = resolveWalSkipsCommitMode();
+        walSkips.load(path, pathSize, txWriter.getCommittedSeqTxn(), walSkipsCommitMode);
+        try {
+            walSkips.recordSkipped(path, pathSize, getAppliedSeqTxn() + 1, seqTxn, walSkipsCommitMode);
+            for (int i = 0, n = getPartitionCount(); i < n; i++) {
+                if (isPartitionDeltaActive(i)) {
+                    final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
+                    if (deltaWriter != null && deltaWriter.rollback(this, i, getSeqTxn()) && !txWriter.getPartitionHasDelta(i)) {
+                        txWriter.setPartitionHasDelta(i, true);
+                        txWriter.bumpPartitionTableVersion();
+                    }
                 }
             }
+            engine.getTableDefinitionExtension().onBeforeSkipWalTransactions(
+                    tableToken,
+                    txWriter.getCommittedSeqTxn(),
+                    seqTxn,
+                    resolvePreTxnCommitMode(effectiveCommitMode)
+            );
+            commitSeqTxn(seqTxn);
+        } catch (Throwable th) {
+            // The file can name transactions that the table did not skip, and may apply later. The next writer
+            // takes them out when it loads the file.
+            distressed = true;
+            throw th;
         }
-        engine.getTableDefinitionExtension().onBeforeSkipWalTransactions(
-                tableToken,
-                txWriter.getCommittedSeqTxn(),
-                seqTxn,
-                resolvePreTxnCommitMode(effectiveCommitMode)
-        );
-        commitSeqTxn(seqTxn);
         if (tableToken.isMatView()) {
             // RESUME WAL FROM TXN skipped the view's WAL past seqTxn, definition events included: the refreshes that
             // deferred on one run with the definition the view keeps, and RESUME WAL wakes them once it lifted the
@@ -8718,12 +8805,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 }
             }
         }
-        if (blockSize > 1) {
-            // A transaction that WAL apply has to skip starts the next block, where ApplyWal2TableJob skips it.
-            final long nextSkippedSeqTxn = engine.getWalTxnTypeHandler().getNextSkippedSeqTxn(tableToken, seqTxn);
-            assert nextSkippedSeqTxn > seqTxn;
-            blockSize = (int) Math.min(blockSize, nextSkippedSeqTxn - seqTxn);
-        }
         if (blockSize < formedBlockSize) {
             walTxnDetails.clearLastBlockCutByRowLimit();
             // Pressure control sizes the block after an out-of-memory failure by the one this apply takes
@@ -9363,12 +9444,30 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return true;
     }
 
+    private void releaseWalSkips(int commitMode) {
+        // During a checkpoint the reader it copies the data with can be behind the SKIP record that is settled here,
+        // and the copy needs the ranges to check that record after a restore.
+        if (!engine.getCheckpointStatus().isInProgress()) {
+            // An adaptive table can restart from its save point.
+            final long settledSeqTxn = enrolledAdaptive
+                    ? engine.getTableSequencerAPI().getTxnTracker(tableToken).getDurableEpochSeqTxn()
+                    : txWriter.getCommittedSeqTxn();
+            walSkips.release(path, pathSize, settledSeqTxn, commitMode);
+        }
+    }
+
     private int resolvePreTxnCommitMode(int commitMode) {
         final int resolved = LocalDurabilityPolicy.resolveCommitMode(commitMode, engine.getLocalDurabilityPolicy());
         if (resolved == CommitMode.ADAPTIVE) {
             return enrolledAdaptive && adaptiveV4CoverageConfirmed ? CommitMode.NOSYNC : CommitMode.SYNC;
         }
         return resolved;
+    }
+
+    // Unlike resolvePreTxnCommitMode(): no save point carries the file, so a commit that a later save point makes durable
+    // needs it on the disk by then.
+    private int resolveWalSkipsCommitMode() {
+        return LocalDurabilityPolicy.resolveCommitMode(effectiveCommitMode, engine.getLocalDurabilityPolicy());
     }
 
     private void truncateTxWriter(long columnVersion, ObjList<? extends SymbolCountProvider> symbolCounts) {
@@ -11402,6 +11501,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         txWriter.setLagMaxTimestamp(Long.MIN_VALUE);
         // the lookahead has counted the lag's transactions as applied; the next apply pass loads them again
         walTxnDetails = Misc.free(walTxnDetails);
+        walSkips.rescan();
         return true;
     }
 

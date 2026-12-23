@@ -1980,7 +1980,8 @@ public class WalTableFailureTest extends AbstractCairoTest {
             engine.releaseInactive();
             drainWalQueue();
             assertParkedApplyRows("1\n2\n4\n");
-            assertSuspensionReport("t\tfalse\t4\t4\t\t\n");
+            // The SKIP record is txn 5.
+            assertSuspensionReport("t\tfalse\t5\t5\t\t\n");
         });
     }
 

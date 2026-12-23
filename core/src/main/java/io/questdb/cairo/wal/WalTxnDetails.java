@@ -84,6 +84,7 @@ public class WalTxnDetails implements QuietCloseable {
     private final SymbolMapDiffCursorImpl symbolMapDiffCursor = new SymbolMapDiffCursorImpl();
     private final LongList transactionMeta = new LongList();
     private final WalEventReader walEventReader;
+    private final @Nullable WalSkips walSkips;
     WalTxnDetailsSlice txnSlice = new WalTxnDetailsSlice();
     // Row count of one WAL apply block when cairo.wal.apply.block.size is positive, 0 otherwise.
     // The look-ahead loads at least this many rows - past the deadline only from the txns visible
@@ -120,6 +121,15 @@ public class WalTxnDetails implements QuietCloseable {
     private DirectLongList txnOrder = new DirectLongList(10 * 4L, MemoryTag.NATIVE_TABLE_WRITER);
 
     public WalTxnDetails(CairoConfiguration configuration, long maxLookaheadRows) {
+        this(configuration, maxLookaheadRows, null);
+    }
+
+    /**
+     * @param walSkips the skipped transactions of the table: they load as {@link WalUtils#SKIP_WAL_ID} records, so
+     *                 a block ends before them and their WAL files, which may be the reason for the skip, stay closed
+     */
+    public WalTxnDetails(CairoConfiguration configuration, long maxLookaheadRows, @Nullable WalSkips walSkips) {
+        this.walSkips = walSkips;
         walEventReader = new WalEventReader(configuration);
         this.config = configuration;
         this.clock = configuration.getMicrosecondClock();
@@ -540,6 +550,14 @@ public class WalTxnDetails implements QuietCloseable {
     }
 
     /**
+     * Drops the loaded transactions, so that the next read loads them again.
+     */
+    public void forget() {
+        transactionMeta.clear();
+        startSeqTxn = 0;
+    }
+
+    /**
      * Calculate a heuristic timestamp to make the data visible to the readers. The purpose is to avoid future
      * O3 commits and partition rewrites.
      *
@@ -955,6 +973,12 @@ public class WalTxnDetails implements QuietCloseable {
 
                     long seqTxn = Numbers.decodeHighInt(long2) + loadFromSeqTxn;
                     int walId = Numbers.decodeHighInt(long1) + MIN_WAL_ID;
+                    if (walId > 0 && walSkips != null && walSkips.isSkipRecorded(seqTxn)) {
+                        walId = WalUtils.SKIP_WAL_ID;
+                        // The next transaction of the segment opens the event file at its own offset, without
+                        // reading through the skipped event.
+                        lastWalId = -1;
+                    }
                     int segmentId = Numbers.decodeLowInt(long1);
                     int segmentTxn = Numbers.decodeLowInt(long2);
                     int txnMetaOffset = (int) ((seqTxn - startSeqTxn) * TXN_METADATA_LONGS_SIZE);

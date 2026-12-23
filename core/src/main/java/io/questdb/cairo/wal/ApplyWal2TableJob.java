@@ -133,6 +133,8 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     // Read once by applyOutstandingWalTransactions right after processWalCommit returns.
     private boolean lastCommitDiverged;
     private long lastAttemptSeqTxn;
+    // The last log record that the current run checked for being a SKIP record, Long.MAX_VALUE before it checked any.
+    private long lastSkipScanSeqTxn;
     private long lastCommittedRows;
     // The union of the base ranges, inclusive, that the ATTACH PARTITION and UPDATE operations of the current apply
     // batch changed, and the seqTxn of the newest of them; LONG_NULL while the batch has none. The WAL interval scan
@@ -191,12 +193,12 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     private static long calculateSkipTransactionCount(
             TableToken tableToken,
             long initialSeqTxn,
-            WalTxnDetails walTxnDetails,
-            long nextSkippedSeqTxn
+            WalTxnDetails walTxnDetails
     ) {
         // Check all future transactions to see if any fully replace this transaction's range or table is truncated.
-        // A transaction that is itself skipped never applies, so it replaces and truncates nothing.
-        final long lastSeqTxn = Math.min(walTxnDetails.getLastSeqTxn(), nextSkippedSeqTxn - 1);
+        // A transaction that RESUME WAL FROM TXN skipped never applies, so it replaces and truncates nothing: it
+        // loads as a non-data record, see WalTxnDetails.
+        final long lastSeqTxn = walTxnDetails.getLastSeqTxn();
         // Loop-invariant for the whole scan; hoisted out of the inner loop below.
         final boolean isMatView = tableToken.isMatView();
 
@@ -579,11 +581,15 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         if (writer.isAdaptiveFormatUpgradeNeeded()) {
                             writer.completeAdaptiveFormatUpgrade();
                         }
+                        final long seqTxn = transactionLogCursor.getTxn();
+                        if (writer.readWalSkips(transactionLogCursor)) {
+                            transactionLogCursor.setPosition(seqTxn - 1);
+                            transactionLogCursor.hasNext();
+                        }
                         final int walId = transactionLogCursor.getWalId();
                         final int segmentId = transactionLogCursor.getSegmentId();
                         final long segmentTxn = transactionLogCursor.getSegmentTxn();
                         final long commitTimestamp = transactionLogCursor.getCommitTimestamp();
-                        final long seqTxn = transactionLogCursor.getTxn();
 
                         lastAttemptSeqTxn = seqTxn;
                         pressureControl.onApplyStart();
@@ -591,6 +597,28 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                             throw CairoException.critical(0)
                                     .put("unexpected sequencer transaction, expected ").put(writer.getAppliedSeqTxn() + 1)
                                     .put(" but was ").put(seqTxn);
+                        }
+
+                        final long skipEnd = walId == SKIP_WAL_ID
+                                ? seqTxn - 1
+                                : writer.getWalSkipStop(seqTxn, writer.getWalSkipEnd(seqTxn));
+                        if (skipEnd >= seqTxn) {
+                            // Whatever the transactions are, data, SQL or structural changes, as the primary did
+                            // when it recorded the skip.
+                            if (writer.hasWalLag()) {
+                                writer.commitWalLag(pressureControl);
+                            }
+                            seqTxnTracker.recordWalSkip(skipEnd);
+                            writer.skipWalTransactions(skipEnd);
+                            transactionLogCursor.setPosition(skipEnd);
+                            seqTxnTracker.recordApplied(seqTxn, skipEnd, true);
+                            iTransaction += (int) (skipEnd - seqTxn + 1);
+                            LOG.info().$("skipped transactions of RESUME WAL FROM TXN [table=").$(writer.getTableToken())
+                                    .$(", from=").$(seqTxn)
+                                    .$(", to=").$(skipEnd)
+                                    .I$();
+                            isTerminating = runStatus.isTerminating();
+                            continue;
                         }
 
                         switch (walId) {
@@ -693,6 +721,19 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 purgeTableFiles(tableToken, writer, engine, tempPath);
                                 return;
 
+                            case SKIP_WAL_ID:
+                                if (writer.hasWalLag()) {
+                                    writer.commitWalLag(pressureControl);
+                                }
+                                writer.applyWalSkip(
+                                        seqTxn,
+                                        WalSkips.getSkipFrom(transactionLogCursor),
+                                        WalSkips.getSkipTo(transactionLogCursor)
+                                );
+                                seqTxnTracker.recordApplied(seqTxn, seqTxn, false);
+                                iTransaction++;
+                                break;
+
                             case 0:
                                 throw CairoException.critical(0)
                                         .put("broken table transaction record in sequencer log, walId cannot be 0 [table=")
@@ -721,31 +762,14 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                     transactionLogCursor.setPosition(seqTxn);
                                 }
 
+                                if (writer.getWalSkipEnd(seqTxn) >= seqTxn) {
+                                    // The read above found the SKIP record of this transaction.
+                                    transactionLogCursor.setPosition(seqTxn - 1);
+                                    continue WHILE_TRANSACTION_CURSOR;
+                                }
+
                                 assert walId == writer.getWalTnxDetails().getWalId(seqTxn);
                                 assert segmentId == writer.getWalTnxDetails().getSegmentId(seqTxn);
-
-                                final long skipUpTo = engine.getWalTxnTypeHandler().getSkipUpToSeqTxn(tableToken, seqTxn);
-                                if (skipUpTo >= seqTxn) {
-                                    long targetSkipEnd = Math.min(skipUpTo, Math.min(transactionLogCursor.getMaxTxn(), writer.getWalTnxDetails().getLastSeqTxn()));
-                                    for (long s = seqTxn; s <= targetSkipEnd; s++) {
-                                        if (writer.getWalTnxDetails().getWalId(s) <= 0) {
-                                            targetSkipEnd = s - 1;
-                                            break;
-                                        }
-                                    }
-                                    if (targetSkipEnd >= seqTxn) {
-                                        if (writer.hasWalLag()) {
-                                            writer.commitWalLag(pressureControl);
-                                        }
-                                        writer.skipWalTransactions(targetSkipEnd);
-                                        if (targetSkipEnd > seqTxn) {
-                                            transactionLogCursor.setPosition(targetSkipEnd);
-                                        }
-                                        seqTxnTracker.recordApplied(seqTxn, targetSkipEnd, true);
-                                        iTransaction += (int) (targetSkipEnd - seqTxn + 1);
-                                        continue WHILE_TRANSACTION_CURSOR;
-                                    }
-                                }
 
                                 final byte walTxnType = writer.getWalTnxDetails().getWalTxnType(seqTxn);
                                 if ((walTxnType == DATA || walTxnType == MAT_VIEW_DATA || walTxnType == REMOTE_DATA)
@@ -1055,6 +1079,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             logRecord.$(", error=").$(throwable).I$();
             engine.getTableSequencerAPI().suspendTable(tableToken, errorTag, errorMessage);
             engine.getWalListener().tableSuspendedOnApplyFailure(tableToken, errorTag, errorMessage);
+            if (lastSkipScanSeqTxn != Long.MAX_VALUE) {
+                engine.getTableSequencerAPI().getTxnTracker(tableToken).setSkipScanSeqTxn(lastSkipScanSeqTxn);
+                // A SKIP record of the failed transaction can have arrived since the run looked for one.
+                engine.getTableSequencerAPI().resumeTableIfSkipRecorded(tableToken);
+            }
         } catch (CairoException e) {
             LOG.critical().$("could not suspend table [table=").$(tableToken)
                     .$(", error=").$safe(e.getFlyweightMessage())
@@ -1141,12 +1170,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     long skipTxnCount = 0;
                     // A transaction into a Delta-active partition is never skipped, so the O(pending) scan would be wasted.
                     if (!writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn)) {
-                        skipTxnCount = calculateSkipTransactionCount(
-                                tableToken,
-                                seqTxn,
-                                txnDetails,
-                                engine.getWalTxnTypeHandler().getNextSkippedSeqTxn(tableToken, seqTxn)
-                        );
+                        skipTxnCount = calculateSkipTransactionCount(tableToken, seqTxn, txnDetails);
                         if (skipTxnCount > 0 && writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn + skipTxnCount)) {
                             skipTxnCount = 0;
                         }
@@ -2073,6 +2097,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         boolean isOomCounted = false;
         this.isLastApplyStoppedByDeltaPressure = false;
         this.lastAttemptSeqTxn = -1;
+        this.lastSkipScanSeqTxn = Long.MAX_VALUE;
         try {
             // security context is checked on writing to the WAL and can be ignored here
             final TableToken updatedToken = engine.getUpdatedTableToken(tableToken);
@@ -2160,6 +2185,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     // There is some unexpected error and table will likely to be suspended.
                     // It is safer to create new TableWriter after exceptions.
                     if (writer != null) {
+                        if (writer.getWalSkipScannedTxn() > -1) {
+                            lastSkipScanSeqTxn = writer.getWalSkipScannedTxn();
+                        }
                         writer.markDistressed();
                         final CairoException cairoException = findCairoException(th);
                         if (cairoException != null && cairoException.isOutOfMemory()) {

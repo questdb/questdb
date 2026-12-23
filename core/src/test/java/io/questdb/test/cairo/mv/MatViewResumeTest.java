@@ -1801,7 +1801,8 @@ public class MatViewResumeTest extends AbstractCairoTest {
             execute("ALTER TABLE base RESUME WAL FROM TXN 3");
             drainWalAndMatViewQueues();
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(baseToken));
-            Assert.assertEquals(2, appliedTxn(baseToken));
+            // the SKIP record of the resume is txn 3
+            Assert.assertEquals(3, appliedTxn(baseToken));
             assertViewStatus("invalid", "test invalidation");
             assertSwitchRefused(PLAIN_RESUME_SQL, "count", "test invalidation", COUNT_COLUMN_VIEW_ROWS);
 

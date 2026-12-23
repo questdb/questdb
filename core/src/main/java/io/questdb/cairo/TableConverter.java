@@ -29,6 +29,7 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.WalSkips;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
@@ -175,6 +176,11 @@ public class TableConverter {
                                     // _convert runs the conversion again on the next boot.
                                     path.trimTo(rootLen).concat(dirNameSink);
                                     RecoveryCoordinator.removeAdaptiveEpochArtifacts(ff, path, path.size());
+                                    // So do the skipped transactions, numbered in that lineage.
+                                    if (ff.exists(path.concat(WalSkips.FILE_NAME).$()) && !ff.removeQuiet(path.$())) {
+                                        throw CairoException.critical(ff.errno()).put("could not remove file [path=").put(path).put(']');
+                                    }
+                                    path.trimTo(rootLen).concat(dirNameSink);
 
                                     int convertedTimestampType = ColumnType.TIMESTAMP;
                                     int convertedPartitionBy = PartitionBy.NONE;

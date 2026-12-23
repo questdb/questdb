@@ -72,7 +72,10 @@ public class WalUtils {
     public static final String EVENT_INDEX_FILE_NAME = "_event.i";
     public static final CharSequence INITIAL_META_FILE_NAME = "_meta.0";
     public static final int METADATA_WALID = -1;
-    public static final int MIN_WAL_ID = DROP_TABLE_WAL_ID;
+    // The sequencer record of ALTER TABLE ... RESUME WAL FROM TXN. At seqTxn N it skips the transactions [from, to],
+    // to < N: the segment id holds N - from and the segment txn N - to, so neither is ever 0. See WalSkips.
+    public static final int SKIP_WAL_ID = -3;
+    public static final int MIN_WAL_ID = SKIP_WAL_ID;
     // Per-table marker file written on the freshly-created table of an ALTER TABLE ... REBASE WAL. Lives
     // in the table dir and is permanent (survives restart, never removed). When the uploader first records
     // the table in the replication index it stats this marker and, if present, skips the empty seed txn and
@@ -757,6 +760,7 @@ public class WalUtils {
                 || Chars.equals(name, CONVERT_FILE_NAME)
                 || Chars.equals(name, REBASE_NEW_FILE_NAME)
                 || Chars.equals(name, REBASE_SOURCE_FILE_NAME)
+                || Chars.equals(name, WalSkips.FILE_NAME)
                 || Chars.equals(name, TableUtils.TXN_SCOREBOARD_FILE_NAME)
                 || Chars.startsWith(name, DurableEpochManifest.FILE_NAME)) {
             return false;
