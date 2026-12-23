@@ -26,6 +26,7 @@ package io.questdb.test.cairo.view;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.view.ViewGraph;
@@ -191,6 +192,27 @@ public class ViewTokenRenameTest extends AbstractViewTest {
             assertViewState("v");
             assertViewState("nv");
             assertViewColumns("nv", "ts:TIMESTAMP, x:INT, y:INT");
+        });
+    }
+
+    @Test
+    public void testDefinitionAppliedAfterDropChangesNothing() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            final TableToken baseToken = engine.verifyTableName("t");
+            final TableToken viewToken = createPendingView();
+            engine.getViewGraph().removeView(viewToken);
+            final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = new LowerCaseCharSequenceObjHashMap<>();
+            dependencies.put("t", new LowerCaseCharSequenceHashSet());
+            try (
+                    BlockFileWriter writer = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode());
+                    Path path = new Path()
+            ) {
+                engine.updateViewDefinition(viewToken, "SELECT x FROM t", dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION, 100, writer, path);
+            }
+            assertNull(engine.getViewGraph().getViewDefinition(viewToken));
+            assertEquals(0, viewsOver(baseToken).size());
+            assertViewDefinitionFile("temp_v", VIEW_SQL);
         });
     }
 
