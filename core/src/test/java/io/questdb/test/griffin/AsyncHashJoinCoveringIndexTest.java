@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
+import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -65,6 +66,11 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
  * column leaves the covering scan under a parallel filter: the planner moves the symbol's equality below the window
  * function, where it reads the index, keeps every other conjunct over it, and then drops the window. A left input needs
  * no filter, and a sort that the scan delivers, a WINDOW JOIN that pads its rows and a guarded read hide the scan too.
+ * <p>
+ * An INNER join of a whole left table with a filtered right input keeps the ordinary plan whatever it scans, since that
+ * plan may switch the input it hashes, see {@link JoinInput#isTrialBuildPossible()}, unless a consumer of the join
+ * reads its rows in the left table's order. Where none does, a query filters the left table too, by a condition that
+ * every row passes, so that the covering index alone keeps the join on the ordinary plan.
  * <p>
  * The expected rows are worked out by hand from the inserted ones. {@link #assertSerial(String)} checks that a query reads
  * the covering index, so that no change of the planner leaves a test without its subject, and that it keeps the plan it
@@ -133,7 +139,7 @@ public class AsyncHashJoinCoveringIndexTest extends AbstractCairoTest {
             createTables();
             // One factory over two intervals of the view: the first 10 seconds hold trade 1 of BTC, and the rest hold
             // its two trades of id 2, the second of which has no price.
-            final String sql = "SELECT o.qty, v.price FROM orders o JOIN v ON o.id = v.id WHERE v.sym = 'BTC' AND v.ts >= :lo AND v.ts < :hi ORDER BY o.ts, v.ts";
+            final String sql = "SELECT o.qty, v.price FROM orders o JOIN v ON o.id = v.id WHERE v.sym = 'BTC' AND v.ts >= :lo AND v.ts < :hi AND o.qty > 0 ORDER BY o.ts, v.ts";
             final long start = parseFloorPartialTimestamp("2024-01-01T00:00:00.000000Z");
             final long split = parseFloorPartialTimestamp("2024-01-01T00:00:10.000000Z");
             final long end = parseFloorPartialTimestamp("2024-01-03T00:00:00.000000Z");
@@ -202,11 +208,11 @@ public class AsyncHashJoinCoveringIndexTest extends AbstractCairoTest {
             db.execute("INSERT INTO c SELECT ('s' || (x % 2))::SYMBOL, x::INT, x, timestamp_sequence('2024-01-01', 1_000) FROM long_sequence(400_000)", context);
             context.setParallelHashJoinEnabled(true);
             // Rows 1 and 3 of c, of symbol s1, hold two of t's keys 0 to 4, those of its rows 1 and 3. The writer's rows
-            // hold larger keys and values.
+            // hold larger keys and values, and every row of t passes its filter.
             final String sql = """
                     SELECT count(*), sum(t.v) FROM t JOIN (
                         SELECT * FROM (SELECT ts, s, k, v, lag(v) OVER (PARTITION BY s ORDER BY ts) prev FROM c) WHERE s = 's1' AND v < 390_000
-                    ) x ON t.k = x.k""";
+                    ) x ON t.k = x.k WHERE t.v > 0""";
             final AtomicLong commits = new AtomicLong();
             final AtomicBoolean isDone = new AtomicBoolean();
             final AtomicReference<Throwable> writerError = new AtomicReference<>();
@@ -290,7 +296,7 @@ public class AsyncHashJoinCoveringIndexTest extends AbstractCairoTest {
                     1\t150\t100.5
                     """);
             // A stored NULL next to a value.
-            assertSerial("SELECT o.id, o.qty, v.price FROM orders o JOIN v ON o.id = v.id WHERE v.sym = 'BTC' AND v.id > 1 ORDER BY o.ts, v.ts").returns("""
+            assertSerial("SELECT o.id, o.qty, v.price FROM orders o JOIN v ON o.id = v.id WHERE v.sym = 'BTC' AND v.id > 1 AND o.qty > 0 ORDER BY o.ts, v.ts").returns("""
                     id\tqty\tprice
                     2\t20\t200.5
                     2\t20\tnull
@@ -304,12 +310,12 @@ public class AsyncHashJoinCoveringIndexTest extends AbstractCairoTest {
                     """);
             // A covered DOUBLE key, and a composite key of a covered column and the designated timestamp, which order 1
             // of the first day and trade 1 share.
-            assertSerial("SELECT f.name, v.id FROM f JOIN v ON f.price = v.price WHERE " + VIEW_FILTER + " ORDER BY f.name").returns("""
+            assertSerial("SELECT f.name, v.id FROM f JOIN v ON f.price = v.price WHERE " + VIEW_FILTER + " AND f.name IS NOT NULL ORDER BY f.name").returns("""
                     name\tid
                     x\t1
                     y\t2
                     """);
-            assertSerial("SELECT o.qty, v.price FROM orders o JOIN v ON o.id = v.id AND o.ts = v.ts WHERE " + VIEW_FILTER).noRandomAccess().returns("""
+            assertSerial("SELECT o.qty, v.price FROM orders o JOIN v ON o.id = v.id AND o.ts = v.ts WHERE " + VIEW_FILTER + " AND o.qty > 0").noRandomAccess().returns("""
                     qty\tprice
                     10\t100.5
                     """);
@@ -352,13 +358,14 @@ public class AsyncHashJoinCoveringIndexTest extends AbstractCairoTest {
     public void testLateralJoinOverHashedInput() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // The LATERAL join reads the rows of the join before it again, through a copy of that join. Each trade's price
-            // exceeds the one z that e holds for its id.
+            // The LATERAL join reads the rows of the join before it again, through a copy of that join, whose rows no
+            // consumer reads in the order of orders. Each trade's price exceeds the one z that e holds for its id.
             assertSerial("""
                     SELECT o.qty, x.price, l.z
                     FROM orders o
                     JOIN %s x ON x.id = o.id
                     JOIN LATERAL (SELECT e.z FROM e WHERE e.id = o.id AND e.z < x.price LIMIT 1) l ON true
+                    WHERE o.qty > 0
                     ORDER BY o.ts""".formatted(FILTERED_VIEW)).noRandomAccess().expectSize().returns("""
                     qty\tprice\tz
                     10\t100.5\t5
@@ -478,15 +485,17 @@ public class AsyncHashJoinCoveringIndexTest extends AbstractCairoTest {
             // The plan of the join before the operator existed.
             assertQuery("""
                     WITH t AS (SELECT ts, sym, id, price, lag(price) OVER (PARTITION BY sym ORDER BY ts) prev FROM trades)
-                    SELECT o.id, t.price FROM orders o JOIN t ON o.id = t.id WHERE t.sym = 'BTC' AND t.ts IN '2024-01-01'""")
+                    SELECT o.id, t.price FROM orders o JOIN t ON o.id = t.id WHERE t.sym = 'BTC' AND t.ts IN '2024-01-01' AND o.qty > 0""")
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
                                 Hash Join Light
                                   condition: t.id=o.id
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: orders
+                                    Async JIT Filter workers: 1
+                                      filter: 0<qty
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: orders
                                     Hash
                                         SelectedRecord
                                             Async JIT Filter workers: 1
@@ -558,6 +567,8 @@ public class AsyncHashJoinCoveringIndexTest extends AbstractCairoTest {
             execute("INSERT INTO quotes VALUES ('2024-01-01T00:00:30.000000Z', 1.5), ('2024-01-01T12:00:00.000000Z', 2.5)");
             // The rows of orders o that meet the view: 1 at 100.5, 2 at 200.5, and 1 of the second day at 100.5.
             final String join = " FROM orders o JOIN v ON o.id = v.id WHERE " + VIEW_FILTER;
+            // The same rows, from a join that only the covering index keeps on the ordinary plan.
+            final String filteredJoin = join + " AND o.qty > 0";
             final String firstDay = "SELECT o.id, v.price" + join + " AND o.qty < 100";
             final String[][] contexts = {
                     // A CTE and a sub-query in place of the view, with their window columns unread.
@@ -576,7 +587,9 @@ public class AsyncHashJoinCoveringIndexTest extends AbstractCairoTest {
                     },
                     // Aggregates.
                     {"SELECT sum(v.price) s" + join, "s\n401.5\n"},
+                    {"SELECT sum(v.price) s" + filteredJoin, "s\n401.5\n"},
                     {"SELECT o.id, avg(v.price) a" + join + " GROUP BY o.id ORDER BY o.id", "id\ta\n1\t100.5\n2\t200.5\n"},
+                    {"SELECT o.id, avg(v.price) a" + filteredJoin + " GROUP BY o.id ORDER BY o.id", "id\ta\n1\t100.5\n2\t200.5\n"},
                     {
                             "SELECT o.ts, sum(v.price) s" + join + " SAMPLE BY 1d",
                             "ts\ts\n2024-01-01T00:00:00.000000Z\t301.0\n2024-01-02T00:00:00.000000Z\t100.5\n"
@@ -590,6 +603,7 @@ public class AsyncHashJoinCoveringIndexTest extends AbstractCairoTest {
                     {firstDay + " INTERSECT SELECT id, price FROM trades WHERE id = 1", "id\tprice\n1\t100.5\n"},
                     // Orders and LIMITs.
                     {"SELECT o.qty, v.price" + join + " ORDER BY v.price DESC LIMIT 1", "qty\tprice\n20\t200.5\n"},
+                    {"SELECT o.qty, v.price" + filteredJoin + " ORDER BY v.price DESC LIMIT 1", "qty\tprice\n20\t200.5\n"},
                     {"SELECT o.qty, v.price" + join + " ORDER BY o.ts LIMIT -1", "qty\tprice\n150\t100.5\n"},
                     // A window function, LATEST ON and an ASOF join over the join.
                     {"SELECT o.qty, sum(v.price) OVER (ORDER BY o.ts) s" + join, "qty\ts\n10\t100.5\n20\t301.0\n150\t401.5\n"},
@@ -606,7 +620,7 @@ public class AsyncHashJoinCoveringIndexTest extends AbstractCairoTest {
                 assertSerial(context[0]).inferTimestamp().inferRandomAccess().sizeMayVary().returns(context[1]);
             }
 
-            execute("CREATE TABLE res AS (SELECT o.id, o.qty, v.price" + join + ")");
+            execute("CREATE TABLE res AS (SELECT o.id, o.qty, v.price" + filteredJoin + ")");
             assertQuery("SELECT * FROM res ORDER BY qty").noLeakCheck().expectSize().returns("""
                     id\tqty\tprice
                     1\t10\t100.5

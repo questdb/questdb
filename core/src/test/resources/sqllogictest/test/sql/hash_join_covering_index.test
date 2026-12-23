@@ -6,7 +6,11 @@
 # prices view on its symbol, which reads the trades table through the covering index, and read no
 # window column, which QuestDB then drops: a filter over a covering index scan is left to join. The
 # parallel hash join does not read such a scan, so these joins keep the ordinary plan, but for the
-# first join of the star. AsyncHashJoinCoveringIndexTest checks the plans.
+# first join of the star. AsyncHashJoinCoveringIndexTest checks the plans. An INNER join of a whole
+# table with a filtered one keeps that plan whatever it scans, as the serial join may switch the input
+# it hashes, unless the query reads its rows in the left table's order: the GROUP BY comes twice, the
+# second time with a condition on the left table that every row passes, so that the covering scan
+# alone keeps the ordinary plan.
 #
 # The file follows DuckDB and PostgreSQL semantics, and QuestDB differs from them nowhere in it. DuckDB
 # returns its rows once the QuestDB-specific parts of the CREATE TABLE statements go, which change no
@@ -101,6 +105,17 @@ SELECT o.id, count(*), sum(p.price)
 FROM orders o
 JOIN prices p ON o.id = p.id
 WHERE p.sym = 'BTC' AND p.ts < '2024-01-02'
+GROUP BY o.id
+ORDER BY o.id
+----
+1 2 201.000000
+2 1 200.500000
+
+query IIR nosort
+SELECT o.id, count(*), sum(p.price)
+FROM orders o
+JOIN prices p ON o.id = p.id
+WHERE p.sym = 'BTC' AND p.ts < '2024-01-02' AND o.qty > 0
 GROUP BY o.id
 ORDER BY o.id
 ----

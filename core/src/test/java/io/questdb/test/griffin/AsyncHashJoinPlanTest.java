@@ -293,9 +293,11 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
             // A build that reads through a covering index.
             assertOrdinaryPlan("SELECT t.k, c.v FROM t LEFT JOIN (SELECT k, v FROM c WHERE s = 's1') c ON t.k = c.k", sqlExecutionContext);
             // One that does so under the parallel filter the planner leaves over the scan: it moves the symbol's
-            // equality below a window function, and drops the window, whose column the query does not read.
-            for (String joinType : new String[]{"JOIN", "LEFT JOIN"}) {
-                assertOrdinaryPlan("SELECT t.k, c2.v FROM t " + joinType + " (SELECT * FROM (SELECT ts, s, k, v, lag(v) OVER (PARTITION BY s ORDER BY ts) prev FROM c) WHERE s = 's1' AND ts IN '2024-01-01') c2 ON t.k = c2.k", sqlExecutionContext);
+            // equality below a window function, and drops the window, whose column the query does not read. An INNER
+            // join of the whole t keeps the ordinary plan over any filtered build, see AsyncHashJoinTrialBuildTest;
+            // the index alone keeps the LEFT join, and the INNER join of a filtered t.
+            for (String join : new String[]{"t JOIN", "t LEFT JOIN", "(SELECT * FROM t WHERE v > 0) t JOIN"}) {
+                assertOrdinaryPlan("SELECT t.k, c2.v FROM " + join + " (SELECT * FROM (SELECT ts, s, k, v, lag(v) OVER (PARTITION BY s ORDER BY ts) prev FROM c) WHERE s = 's1' AND ts IN '2024-01-01') c2 ON t.k = c2.k", sqlExecutionContext);
             }
         });
     }
