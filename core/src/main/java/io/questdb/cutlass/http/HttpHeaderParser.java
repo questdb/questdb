@@ -27,7 +27,6 @@ package io.questdb.cutlass.http;
 import io.questdb.cairo.Reopenable;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
-import io.questdb.std.DirectUtf8KeyObjHashMap;
 import io.questdb.std.LowerCaseUtf8SequenceObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Mutable;
@@ -37,6 +36,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Utf8SequenceObjHashMap;
 import io.questdb.std.Vect;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.DirectUtf8Sequence;
@@ -61,14 +61,13 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
     private final BoundaryAugmenter boundaryAugmenter;
     private final ObjList<HttpCookie> cookieList = new ObjList<>();
     private final ObjectPool<HttpCookie> cookiePool;
-    // keys are pooled DirectUtf8String instances that live until clear(), so the map does not copy them
-    private final DirectUtf8KeyObjHashMap<HttpCookie> cookies = new DirectUtf8KeyObjHashMap<>();
+    private final Utf8SequenceObjHashMap<HttpCookie> cookies = new Utf8SequenceObjHashMap<>();
     private final ObjectPool<DirectUtf8String> csPool;
     private final LowerCaseUtf8SequenceObjHashMap<DirectUtf8String> headers = new LowerCaseUtf8SequenceObjHashMap<>();
     private final HttpHeaderParameterValue parameterValue = new HttpHeaderParameterValue();
     private final DirectUtf8Sink sink; // see boundaryAugmenter
     private final DirectUtf8String temp = new DirectUtf8String();
-    private final DirectUtf8KeyObjHashMap<DirectUtf8String> urlParams = new DirectUtf8KeyObjHashMap<>();
+    private final Utf8SequenceObjHashMap<DirectUtf8String> urlParams = new Utf8SequenceObjHashMap<>();
     protected boolean incomplete;
     protected DirectUtf8String url;
     private long _lo;
@@ -339,6 +338,10 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
     }
 
     public long parse(long ptr, long hi, boolean _method, boolean _protocol) {
+        return parse(ptr, hi, _method, _protocol, true);
+    }
+
+    public long parse(long ptr, long hi, boolean _method, boolean _protocol, boolean isCookieParsingEnabled) {
         long p;
         if (_method && needMethod) {
             int l = parseMethod(ptr, hi);
@@ -377,7 +380,9 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
                         return p;
                     }
                     if (HttpKeywords.isHeaderSetCookie(headerName)) {
-                        cookieParse(_lo, _wptr - 1);
+                        if (isCookieParsingEnabled) {
+                            cookieParse(_lo, _wptr - 1);
+                        }
                     } else {
                         headers.putImmutable(headerName, csPool.next().of(_lo, _wptr - 1));
                     }
@@ -658,14 +663,8 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
     }
 
     private void cookieSortAndMap() {
-        final int n = cookieList.size();
-        if (n == 0) {
-            return;
-        }
-        if (n > 1) {
-            cookieList.sort(COOKIE_COMPARATOR);
-        }
-        for (int i = 0; i < n; i++) {
+        cookieList.sort(COOKIE_COMPARATOR);
+        for (int i = 0, n = cookieList.size(); i < n; i++) {
             HttpCookie cookie = cookieList.getQuick(i);
             int index = cookies.keyIndex(cookie.cookieName);
             if (index > -1) {
@@ -1006,7 +1005,7 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
         }
     }
 
-    private int urlDecode(long lo, long hi, DirectUtf8KeyObjHashMap<DirectUtf8String> map) {
+    private int urlDecode(long lo, long hi, Utf8SequenceObjHashMap<DirectUtf8String> map) {
         long _lo = lo;
         long rp = lo;
         long wp = lo;

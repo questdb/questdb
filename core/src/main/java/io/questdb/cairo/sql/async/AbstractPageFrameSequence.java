@@ -26,6 +26,8 @@ package io.questdb.cairo.sql.async;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberCancellationSignal;
@@ -40,7 +42,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
-abstract class AbstractPageFrameSequence {
+public abstract class AbstractPageFrameSequence {
     private static final int CANCEL_REASON_REDUCER_ERROR = -2;
     private static final int CANCEL_REASON_UNSET = -1;
     private final AtomicInteger cancelReason = new AtomicInteger(CANCEL_REASON_UNSET);
@@ -49,6 +51,9 @@ abstract class AbstractPageFrameSequence {
     private final FiberEventWaitQueue progressWaitQueue =
             new FiberEventWaitQueue(FiberWaitCoordinator.REASON_PROGRESS);
     private FiberDispatchContext dispatchContext;
+    private SqlExecutionResources registeredResources;
+
+    public abstract void await();
 
     public CairoException buildInterruptionException() {
         final int reason = getCancelReason();
@@ -63,6 +68,12 @@ abstract class AbstractPageFrameSequence {
 
     public void cancel(int reason) {
         cancelIfChanged(reason);
+    }
+
+    public final void clearRegisteredResources(SqlExecutionResources expected) {
+        if (registeredResources == expected) {
+            registeredResources = null;
+        }
     }
 
     public int getCancelReason() {
@@ -92,6 +103,9 @@ abstract class AbstractPageFrameSequence {
 
     public abstract boolean isUninterruptible();
 
+    public void onExecutionResourcesDrain() {
+    }
+
     private static boolean isCancelReasonTransitionAllowed(int current, int next) {
         return current == CANCEL_REASON_UNSET
                 || current == SqlExecutionCircuitBreaker.STATE_OK
@@ -109,6 +123,25 @@ abstract class AbstractPageFrameSequence {
     // costs a carrier-identity lookup.
     protected static boolean isFiberSuspendable() {
         return SuspensionScope.isFiberMode() && Fiber.isMounted();
+    }
+
+    // An owner under a CPU limit may wait for its group's budget at any poll, and a stolen frame must not
+    // wait with it: its query would stall on a budget that is not its own. Such an owner does not steal (see
+    // isStealingAllowed()), so this covers a frame that an owner claims as a limit appears.
+    static boolean isReducerSuspendable(
+            AbstractPageFrameSequence frameSequence,
+            @Nullable AbstractPageFrameSequence stealingFrameSequence
+    ) {
+        return isFiberSuspendable()
+                && (stealingFrameSequence == null || stealingFrameSequence == frameSequence || !Fiber.isDispatchLimited());
+    }
+
+    // An owner under a CPU limit takes nothing from the shared reduce queue. The queue holds every query's frames in
+    // turn, so a steal would reduce other queries' frames on its group's grant. It reduces the frames it did not publish
+    // itself and waits for helpers to reduce the frames it did. Hoist out of loops, as isFiberSuspendable(), and read
+    // again after each task the owner steals: a limit may appear mid-query, and the steal costs far more than the read.
+    protected static boolean isStealingAllowed() {
+        return !Fiber.isDispatchLimited();
     }
 
     // A suspended reducer may hold the frame this owner waits for and need its carrier to resume.
@@ -219,6 +252,12 @@ abstract class AbstractPageFrameSequence {
                 : interruptionReason);
     }
 
+    protected final void detachContextIfOwnerCannotPark() {
+        if (dispatchContext != null && !isFiberSuspendable()) {
+            dispatchContext = null;
+        }
+    }
+
     // The circuit breaker belongs to the owner's thread, so only the owner records it as the scope's cancellation
     // source, and not for an uninterruptible sequence, as the owner's progress wait does. A drain records it too,
     // although its progress wait does not check it: a read that parks in a drained task then ends early once the
@@ -269,10 +308,34 @@ abstract class AbstractPageFrameSequence {
                 || !(th instanceof CairoException e && e.isInterruption());
     }
 
+    protected final void registerExecutionResources(SqlExecutionContext executionContext) {
+        final SqlExecutionResources resources = executionContext.getExecutionResources();
+        if (resources != null) {
+            if (registeredResources == resources) {
+                return;
+            }
+            assert registeredResources == null;
+            if (registeredResources != null) {
+                registeredResources.unregisterPageFrameSequence(this);
+                registeredResources = null;
+            }
+            resources.registerPageFrameSequence(this);
+            registeredResources = resources;
+        }
+    }
+
     protected final void resetCancellation() {
         dispatchContext = Fiber.captureParallelDispatchContext();
         cancellationSignal.reopen();
         cancelReason.set(CANCEL_REASON_UNSET);
+    }
+
+    protected final void unregisterExecutionResources() {
+        final SqlExecutionResources resources = registeredResources;
+        if (resources != null) {
+            registeredResources = null;
+            resources.unregisterPageFrameSequence(this);
+        }
     }
 
     void signalProgress() {

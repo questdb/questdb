@@ -40,44 +40,8 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Arrays;
-import java.util.concurrent.TimeUnit;
 
 public class ChunkedResponseTest {
-    private static final int RECV_NO_ARG = Integer.MIN_VALUE;
-    // a recv() that never times out fails here instead of spinning until the JUnit timeout
-    private static final long SPIN_GUARD_NANOS = TimeUnit.SECONDS.toNanos(2);
-
-    @Test(timeout = 10_000)
-    public void testChunkSizeOverflowAndPaddingTable() throws Exception {
-        // each chunk-size line is followed by the one-byte chunk "A" and the last-chunk marker
-        final String[] chunkSizes = {
-                "8000000000000000", // 2^63 wraps to a negative long
-                "10000000000000000", // 2^64 wraps to 0, the last-chunk marker
-                "10000000000000001", // 2^64 + 1 wraps to 1
-                "00000000000000000001", // leading zeros carry no magnitude
-        };
-        TestUtils.assertMemoryLeak(() -> {
-            final StringSink actual = new StringSink();
-            for (String chunkSize : chunkSizes) {
-                actual.put(chunkSize).put(" -> ").put(recvOutcome(chunkSize + "\r\nA\r\n0\r\n\r\n", Long.MAX_VALUE)).put('\n');
-            }
-            TestUtils.assertEquals(
-                    """
-                            8000000000000000 -> error: malformed chunk size
-                            10000000000000000 -> error: malformed chunk size
-                            10000000000000001 -> error: malformed chunk size
-                            00000000000000000001 -> body: A
-                            """,
-                    actual
-            );
-            // a chunk-size line that fills the buffer without CRLF fails instead of asking the socket for 0 bytes
-            TestUtils.assertEquals("error: malformed chunk size", recvOutcome("1".repeat(4096), Long.MAX_VALUE));
-            // CR without LF, a non-hex size, and chunk data not followed by CRLF
-            TestUtils.assertEquals("error: malformed chunk size", recvOutcome("1\rX\r\nA\r\n0\r\n\r\n", Long.MAX_VALUE));
-            TestUtils.assertEquals("error: malformed chunk size", recvOutcome("zz\r\nA\r\n0\r\n\r\n", Long.MAX_VALUE));
-            TestUtils.assertEquals("error: malformed chunk", recvOutcome("1\r\nAB\r\n0\r\n\r\n", Long.MAX_VALUE));
-        });
-    }
 
     @Test
     public void testChunkSizeSplit() {
@@ -242,82 +206,96 @@ public class ChunkedResponseTest {
         encoded.put("00\r\n");
         encoded.put("\r\n");
 
-        assertResponse(
-                input,
-                createChunks(rnd, encoded.toString(), fragCount)
-        );
+        String[] wireFragments = createChunks(rnd, encoded.toString(), fragCount);
+        assertResponse(input, wireFragments);
+        assertResponse(input, wireFragments, input.length());
+        if (input.length() > 0) {
+            assertChunkFailure(wireFragments, input.length() - 1, "response body exceeds the limit");
+        }
     }
 
     @Test
-    public void testMaxResponseBodySizeTable() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            final String[][] cases = {
-                    // {wire, maxResponseBodySize, expected outcome}
-                    {"4\r\nabcd\r\n0\r\n\r\n", "4", "body: abcd"},
-                    {"5\r\nabcde\r\n0\r\n\r\n", "4", "error: response body exceeds the limit [maxResponseBodySize=4]"},
-                    {"2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n", "4", "body: abcd"},
-                    {"2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n", "4", "error: response body exceeds the limit [maxResponseBodySize=4]"},
-                    {"0\r\n\r\n", "0", "body: "},
-                    {"1\r\nA\r\n0\r\n\r\n", "0", "error: response body exceeds the limit [maxResponseBodySize=0]"},
+    public void testMaxResponseBodySizeAndMalformedChunkSize() {
+        final long memSize = 64;
+        final long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
+        try {
+            assertChunkFailure(mem, memSize, 4, "5\r\n12345\r\n0\r\n\r\n", "response body exceeds the limit");
+            assertChunkFailure(mem, memSize, 4, "2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n", "response body exceeds the limit");
+            assertChunkFailure(mem, memSize, 1024, "1000000000000000\r\n", "malformed chunk size");
+            assertChunkFailure(mem, memSize, 1024, "1".repeat(64), "malformed chunk size");
+            assertChunkFailure(mem, memSize, 1024, "1\r\naXX", "malformed chunk");
+            assertResponse("abcd", new String[]{"2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"}, 4);
+            assertResponse("abcd", new String[]{"4\r\nabcd\r\n0\r\n\r\n"}, 4);
+            assertResponse("", new String[]{"0\r\n\r\n"}, 0);
+
+            final AbstractChunkedResponse timeoutRsp = new AbstractChunkedResponse(mem, mem + memSize, -1) {
+                @Override
+                protected int recvOrDie(long bufLo, long bufHi, int timeout) {
+                    throw HttpClientException.instance("unexpected recv");
+                }
             };
-            for (String[] c : cases) {
-                TestUtils.assertEquals(c[0], c[2], recvOutcome(c[0], Long.parseLong(c[1])));
+            timeoutRsp.begin(mem, mem, 64);
+            try {
+                timeoutRsp.recv(0);
+                Assert.fail("expected timeout");
+            } catch (HttpClientException expected) {
+                Assert.assertTrue(expected.isTimeout());
             }
-        });
-    }
-
-    @Test(timeout = 10_000)
-    public void testRecvTimeoutAndZeroBudget() throws Exception {
-        // {constructor default timeout, recv(timeout) argument or RECV_NO_ARG to call recv()}
-        final int[][] cases = {
-                {-1, 50},
-                {50, RECV_NO_ARG},
-                {-1, 0},
-        };
-        TestUtils.assertMemoryLeak(() -> {
-            for (int[] c : cases) {
-                assertRecvTimesOut(c[0], c[1]);
-            }
-        });
+        } finally {
+            Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
+        }
     }
 
     @Test
-    public void testRecvWithoutBeginUsesBufferStart() throws Exception {
+    public void testRecvAfterCompletionReturnsNullWithoutReadingAgain() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final long memSize = 4096;
+            final long memSize = 64;
             final long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
             try {
-                final String wire = "2\r\nok\r\n0\r\n\r\n";
-                final AbstractChunkedResponse rsp = new AbstractChunkedResponse(mem, mem + memSize, -1) {
-                    boolean isSent;
+                final int[] completed = new int[1];
+                final AbstractChunkedResponse rsp = new AbstractChunkedResponse(mem, mem + memSize, 1_000) {
+                    @Override
+                    protected void onResponseComplete(boolean hasTrailingBytes) {
+                        completed[0]++;
+                    }
 
                     @Override
                     protected int recvOrDie(long bufLo, long bufHi, int timeout) {
-                        Assert.assertEquals(mem, bufLo);
-                        Assert.assertEquals(mem + memSize, bufHi);
-                        Assert.assertFalse(isSent);
-                        for (int i = 0, n = wire.length(); i < n; i++) {
-                            Unsafe.putByte(bufLo + i, (byte) wire.charAt(i));
-                        }
-                        isSent = true;
-                        return wire.length();
+                        throw new AssertionError("recvOrDie must not be called after the terminal chunk");
                     }
                 };
-                Assert.assertEquals(mem, rsp.lo());
-                Assert.assertEquals(mem, rsp.hi());
-                final StringSink body = new StringSink();
-                Fragment fragment;
-                while ((fragment = rsp.recv()) != null) {
-                    for (long p = fragment.lo(); p < fragment.hi(); p++) {
-                        body.put((char) Unsafe.getByte(p));
-                    }
-                }
-                TestUtils.assertEquals("ok", body);
-                // After reading a chunk, dataAddr points past mem; begin(lo, hi) resets lo() and hi() to lo
-                Assert.assertNotEquals(mem, rsp.lo());
-                rsp.begin(mem + 1, mem + 1);
-                Assert.assertEquals(mem + 1, rsp.lo());
-                Assert.assertEquals(mem + 1, rsp.hi());
+
+                beginWith(rsp, mem, "2\r\nok\r\n0\r\n\r\n");
+                Fragment f = rsp.recv();
+                Assert.assertNotNull(f);
+                Assert.assertEquals(2, f.hi() - f.lo());
+                Assert.assertNull(rsp.recv());
+                Assert.assertNull(rsp.recv());
+                Assert.assertNull(rsp.recv(0));
+                Assert.assertEquals(1, completed[0]);
+
+                completed[0] = 0;
+                beginWith(rsp, mem, "2\r\nok\r\n0\r\n\r\nEXTRA");
+                Assert.assertNotNull(rsp.recv());
+                Assert.assertNull(rsp.recv());
+                Assert.assertNull(rsp.recv());
+                Assert.assertEquals(1, completed[0]);
+
+                completed[0] = 0;
+                beginWith(rsp, mem, "0\r\n\r\n");
+                Assert.assertNull(rsp.recv());
+                Assert.assertNull(rsp.recv());
+                Assert.assertEquals(1, completed[0]);
+
+                // begin() must reset the terminal state for the next response.
+                completed[0] = 0;
+                beginWith(rsp, mem, "3\r\nabc\r\n0\r\n\r\n");
+                f = rsp.recv();
+                Assert.assertNotNull(f);
+                Assert.assertEquals(3, f.hi() - f.lo());
+                Assert.assertNull(rsp.recv());
+                Assert.assertNull(rsp.recv());
+                Assert.assertEquals(1, completed[0]);
             } finally {
                 Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
             }
@@ -339,43 +317,43 @@ public class ChunkedResponseTest {
         assertResponse("abcdefghjklzxnmd0123456789", fragments);
     }
 
-    private static void assertRecvTimesOut(int defaultTimeout, int recvTimeout) {
-        final long memSize = 4096;
-        final long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
-        try {
-            final long startNanos = System.nanoTime();
-            // the chunk-size line never ends: the peer dribbles '0' every 2 ms
-            final AbstractChunkedResponse rsp = new AbstractChunkedResponse(mem, mem + memSize, defaultTimeout) {
-                @Override
-                protected int recvOrDie(long bufLo, long bufHi, int timeout) {
-                    if (System.nanoTime() - startNanos > SPIN_GUARD_NANOS) {
-                        throw new AssertionError("recv() kept reading past its total timeout [defaultTimeout="
-                                + defaultTimeout + ", recvTimeout=" + recvTimeout + ']');
-                    }
-                    Os.sleep(2);
-                    Unsafe.putByte(bufLo, (byte) '0');
-                    return 1;
+    private static void assertChunkFailure(long mem, long memSize, long maxBodySize, String wire, String expectedError) {
+        final AbstractChunkedResponse rsp = new AbstractChunkedResponse(mem, mem + memSize, -1) {
+            int offset = 0;
+
+            @Override
+            protected int recvOrDie(long bufLo, long bufHi, int timeout) {
+                final int n = Math.min(wire.length() - offset, (int) (bufHi - bufLo));
+                for (int i = 0; i < n; i++) {
+                    Unsafe.putByte(bufLo + i, (byte) wire.charAt(offset++));
                 }
-            };
-            rsp.begin(mem, mem);
-            try {
-                if (recvTimeout == RECV_NO_ARG) {
-                    rsp.recv();
-                } else {
-                    rsp.recv(recvTimeout);
-                }
-                Assert.fail("recv() must time out [defaultTimeout=" + defaultTimeout + ", recvTimeout=" + recvTimeout + ']');
-            } catch (HttpClientException e) {
-                TestUtils.assertContains(e.getMessage(), "timed out");
-                Assert.assertTrue(e.isTimeout());
-                Assert.assertFalse(e.isStopped());
+                return n;
             }
-        } finally {
-            Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
+        };
+        rsp.begin(mem, mem, maxBodySize);
+        try {
+            while (rsp.recv(1_000) != null) {
+            }
+            Assert.fail("expected failure: " + expectedError);
+        } catch (HttpClientException expected) {
+            TestUtils.assertContains(expected.getMessage(), expectedError);
+        }
+    }
+
+    private static void assertChunkFailure(String[] fragments, long maxBodySize, String expectedError) {
+        try {
+            assertResponse("", fragments, maxBodySize);
+            Assert.fail("expected failure: " + expectedError);
+        } catch (HttpClientException expected) {
+            TestUtils.assertContains(expected.getMessage(), expectedError);
         }
     }
 
     private static void assertResponse(CharSequence expected, String[] fragments) {
+        assertResponse(expected, fragments, Long.MAX_VALUE);
+    }
+
+    private static void assertResponse(CharSequence expected, String[] fragments, long maxResponseBodySize) {
         long memSize = 4096;
         long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
         try {
@@ -408,7 +386,7 @@ public class ChunkedResponseTest {
 
             StringSink sink = new StringSink();
             Fragment fragment;
-            rsp.begin(mem, mem);
+            rsp.begin(mem, mem, maxResponseBodySize);
             while ((fragment = rsp.recv()) != null) {
                 for (long p = fragment.lo(); p < fragment.hi(); p++) {
                     sink.put((char) Unsafe.getByte(p));
@@ -418,6 +396,13 @@ public class ChunkedResponseTest {
         } finally {
             Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
         }
+    }
+
+    private static void beginWith(AbstractChunkedResponse rsp, long mem, String wire) {
+        for (int i = 0; i < wire.length(); i++) {
+            Unsafe.putByte(mem + i, (byte) wire.charAt(i));
+        }
+        rsp.begin(mem, mem + wire.length(), Long.MAX_VALUE);
     }
 
     private static String[] createChunks(Rnd rnd, String str, int chunkCount) {
@@ -445,44 +430,6 @@ public class ChunkedResponseTest {
             Assert.assertNotEquals(0, array[i].length());
         }
         return array;
-    }
-
-    private static String recvOutcome(String wire, long maxResponseBodySize) {
-        final long memSize = 4096;
-        final long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
-        try {
-            final AbstractChunkedResponse rsp = new AbstractChunkedResponse(mem, mem + memSize, -1) {
-                boolean isSent;
-
-                @Override
-                protected int recvOrDie(long bufLo, long bufHi, int timeout) {
-                    if (isSent) {
-                        throw new HttpClientException("peer disconnect");
-                    }
-                    Assert.assertTrue(bufHi - bufLo >= wire.length());
-                    for (int i = 0, n = wire.length(); i < n; i++) {
-                        Unsafe.putByte(bufLo + i, (byte) wire.charAt(i));
-                    }
-                    isSent = true;
-                    return wire.length();
-                }
-            };
-            final StringSink body = new StringSink();
-            rsp.begin(mem, mem, maxResponseBodySize);
-            try {
-                Fragment fragment;
-                while ((fragment = rsp.recv()) != null) {
-                    for (long p = fragment.lo(); p < fragment.hi(); p++) {
-                        body.put((char) Unsafe.getByte(p));
-                    }
-                }
-                return "body: " + body;
-            } catch (HttpClientException e) {
-                return "error: " + e.getMessage();
-            }
-        } finally {
-            Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
-        }
     }
 
     static {

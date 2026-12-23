@@ -40,6 +40,9 @@ import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.client.cutlass.qwp.client.GlobalSymbolDictionary;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
+import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
+import io.questdb.client.cutlass.qwp.protocol.QwpSchemaProtocol;
+import io.questdb.client.cutlass.qwp.protocol.QwpSchemaResponse;
 import io.questdb.client.cutlass.qwp.protocol.QwpTableBuffer;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
 import io.questdb.cutlass.http.DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration;
@@ -116,6 +119,9 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     private static final int FUZZ_KINDS = 12;
     private static final int FUZZ_MALFORMED = 5;
     private static final int FUZZ_NEW_COLUMN_SECOND_BLOCK = 8;
+    // Seeds of testCommitBatchFuzzPinnedPendingLimitWriterFaultSeed: hasPinnedPendingLimitWriterFaultShape().
+    private static final long FUZZ_PINNED_PENDING_LIMIT_SEED0 = 761_724L;
+    private static final long FUZZ_PINNED_PENDING_LIMIT_SEED1 = 1_000_003L;
     // Seeds of testCommitBatchFuzzPinnedRewindSeed: four frames of fb, then a frame that
     // appends to fa and then cannot join on its second block, of fa.
     private static final long FUZZ_PINNED_SEED0 = 641_439L;
@@ -142,6 +148,7 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     // Seeds of testCommitBatchFuzzViewRefusalsFire*: the frames, then the view frames.
     private static final long FUZZ_VIEW_SEED0 = 31_676L;
     private static final long FUZZ_VIEW_SEED1 = 418_916L;
+    private static final String FUZZ_WRITER_FAULT_MESSAGE = "fuzz: writer acquisition fails";
     // The receive buffer of a connection that takes a frame of PAGED_ROWS rows.
     private static final int PAGED_RECV_BUFFER_SIZE;
     // Rows of a LONG column that fill its first page of pagedConfiguration() and start its second.
@@ -529,6 +536,25 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     }
 
     /**
+     * A fuzz seed whose first frame writes the view, while its REFRESH LIMIT waits in its WAL, after a block of the
+     * table whose every writer acquisition fails: the writer fault refuses the frame before its view block.
+     */
+    @Test
+    public void testCommitBatchFuzzPinnedPendingLimitWriterFaultSeed() throws Exception {
+        assertMemoryLeak(() -> {
+            final Rnd rnd = new Rnd(FUZZ_PINNED_PENDING_LIMIT_SEED0, FUZZ_PINNED_PENDING_LIMIT_SEED1);
+            final FuzzIteration it = generateCommitBatchFuzzIteration(rnd, 0);
+            addViewFrames(rnd, it);
+            markViewLimitPending(rnd, it);
+            Assert.assertTrue("test setup: the seed must generate the pinned shape [" + it + ']', it.hasPinnedPendingLimitWriterFaultShape());
+            final ObjList<FuzzIteration> iterations = new ObjList<>();
+            iterations.add(it);
+            runCommitBatchFuzz(iterations, CommitMode.fromString(Overrides.getTestCommitMode()), 50_000);
+            Assert.assertEquals("the writer fault refused the frame [" + it + ']', 1, it.viewPendingLimitWriterFaults);
+        });
+    }
+
+    /**
      * A fuzz seed whose first bad frame fails on its second block after the first appended: guards I2 and I4.
      */
     @Test
@@ -581,6 +607,44 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                     assertHookQuery(pinnedEngine, "SELECT v FROM " + b).expectSize().returns("v\n200\n");
                 }
             }
+        });
+    }
+
+    /**
+     * A batched frame holds its schema feedback until the batch commits, as a
+     * deferred frame holds it until its group commits. The ack that covers the
+     * batch carries it.
+     */
+    @Test
+    public void testCommitBatchCarriesSchemaFeedbackOfItsFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
+            execute("CREATE TABLE tab (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("tab");
+            final long txnBefore = engine.getTableSequencerAPI().lastTxn(token);
+            try (Connection connection = new Connection(
+                    engine,
+                    httpConfig,
+                    AllowAllSecurityContext.INSTANCE,
+                    false,
+                    createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(100L, 1_000_000L)),
+                    createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(200L, 2_000_000L))
+            )) {
+                connection.getState().setSchemaEnabled(true);
+                connection.deliverFrames(2);
+                final ObjList<byte[]> sent = connection.sentFrames();
+                Assert.assertEquals("both frames share one commit", 1, engine.getTableSequencerAPI().lastTxn(token) - txnBefore);
+                final ObjList<WebSocketResponse> responses = readResponses(sent);
+                Assert.assertEquals("one ack covers the batch", 1, responses.size());
+                final WebSocketResponse ack = responses.getQuick(0);
+                Assert.assertTrue(ack.isSuccess());
+                Assert.assertEquals(1, ack.getSequence());
+                Assert.assertFalse(ack.isSchemaInvalidation());
+                Assert.assertEquals(1, ack.getSchemaUpdateCount());
+                Assert.assertEquals("tab", ack.getSchemaUpdateTableName(0));
+            }
+            drainWalQueue();
+            assertQuery("SELECT v FROM tab").noLeakCheck().expectSize().returns("v\n100\n200\n");
         });
     }
 
@@ -2839,6 +2903,218 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     }
 
     /**
+     * The security context revokes a's insert permission while a's frames wait in the
+     * commit batch. The batch's commit fails, and its NACK carries the frames' schema
+     * feedback as an invalidation, because the client may no longer see a.
+     */
+    @Test
+    public void testRevokedBatchCommitNacksWithSchemaInvalidation() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables("a");
+            final AtomicReference<QwpIngressProcessorState> stateRef = new AtomicReference<>();
+            final AtomicBoolean isRevoked = new AtomicBoolean();
+            final SecurityContext revocableContext = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeInsert(TableToken tableToken) {
+                    if (isRevoked.get()) {
+                        throw CairoException.authorization().put("test: insert revoked");
+                    }
+                }
+            };
+            try (CairoEngine hookEngine = new CairoEngine(new DefaultTestCairoConfiguration(root)) {
+                @Override
+                public boolean isReadOnlyMode() {
+                    // Each frame's preparation checks the gate: revoke once a joined the batch.
+                    final QwpIngressProcessorState state = stateRef.get();
+                    if (state != null && state.getCommitBatchTableCount() == 1) {
+                        isRevoked.set(true);
+                    }
+                    return false;
+                }
+            }) {
+                final long aBefore = lastTxn(hookEngine, "a");
+                final ObjList<WebSocketResponse> responses;
+                try (Connection connection = new Connection(
+                        hookEngine,
+                        httpConfig,
+                        revocableContext,
+                        false,
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("a", 100L, 1_000_000L)),
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("a", 200L, 2_000_000L))
+                )) {
+                    stateRef.set(connection.getState());
+                    connection.getState().setSchemaEnabled(true);
+                    connection.deliverFrames(2);
+                    responses = readResponses(connection.sentFrames());
+                }
+                Assert.assertTrue("test setup: a's permission must have been revoked mid-batch", isRevoked.get());
+                Assert.assertEquals("a commits nothing", aBefore, lastTxn(hookEngine, "a"));
+                Assert.assertEquals("one NACK answers the whole batch", 1, responses.size());
+                final WebSocketResponse nack = responses.getQuick(0);
+                Assert.assertEquals(WebSocketResponse.STATUS_SECURITY_ERROR, nack.getStatus());
+                Assert.assertEquals("the NACK names the batch's first frame", 0, nack.getSequence());
+                TestUtils.assertContains(nack.getErrorMessage(), "test: insert revoked");
+                Assert.assertTrue(nack.isSchemaInvalidation());
+                Assert.assertEquals(0, nack.getSchemaUpdateCount());
+            }
+        });
+    }
+
+    @Test
+    public void testMidBatchFailuresAfterCommittedFrameReportSchemaFeedback() throws Exception {
+        for (String failure : new String[]{"drop", "rename", "revoke"}) {
+            assertMemoryLeak(() -> {
+                setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+                final String tableName = "mid_batch_" + failure;
+                execute("CREATE TABLE " + tableName + " (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final AtomicBoolean triggered = new AtomicBoolean();
+                final AtomicBoolean isRevoked = new AtomicBoolean();
+                final SecurityContext revocableContext = new AllowAllSecurityContext() {
+                    @Override
+                    public void authorizeInsert(TableToken tableToken) {
+                        if (isRevoked.get()) {
+                            throw CairoException.authorization().put("test: insert revoked");
+                        }
+                    }
+                };
+                final ObjList<WebSocketResponse> responses;
+                try (Connection connection = new Connection(
+                        engine,
+                        httpConfig,
+                        revocableContext,
+                        false,
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(tableName, 100L, 1_000_000L)),
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(tableName, 200L, 2_000_000L)),
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(tableName, 300L, 3_000_000L))
+                )) {
+                    connection.getState().setSchemaEnabled(true);
+                    connection.deliverFrames(1);
+                    final ObjList<WebSocketResponse> firstResponses = readResponses(connection.sentFrames());
+                    Assert.assertEquals(1, firstResponses.size());
+                    Assert.assertTrue(firstResponses.getQuick(0).isSuccess());
+                    Assert.assertEquals(1, firstResponses.getQuick(0).getSchemaUpdateCount());
+
+                    connection.getState().setAfterPreparePhaseHook(() -> {
+                        if (!triggered.get()) {
+                            triggered.set(true);
+                            try {
+                                switch (failure) {
+                                    case "drop" -> execute("DROP TABLE " + tableName);
+                                    case "rename" -> execute("RENAME TABLE " + tableName + " TO " + tableName + "_new");
+                                    case "revoke" -> isRevoked.set(true);
+                                    default -> Assert.fail("unexpected failure: " + failure);
+                                }
+                            } catch (Exception e) {
+                                throw new RuntimeException(e);
+                            }
+                        }
+                    });
+                    connection.deliverFrames(2);
+                    responses = readResponses(connection.sentFrames());
+                }
+                Assert.assertTrue("test setup: mid-batch hook must trigger", triggered.get());
+                Assert.assertEquals(2, responses.size());
+                final WebSocketResponse nack = responses.getQuick(1);
+                Assert.assertFalse(failure, nack.isSuccess());
+                if ("revoke".equals(failure)) {
+                    Assert.assertEquals(WebSocketResponse.STATUS_SECURITY_ERROR, nack.getStatus());
+                    Assert.assertTrue("mid-batch REVOKE must invalidate cache", nack.isSchemaInvalidation());
+                    Assert.assertEquals(0, nack.getSchemaUpdateCount());
+                } else {
+                    Assert.assertFalse(failure, nack.isSchemaInvalidation());
+                    Assert.assertEquals(failure, 1, nack.getSchemaUpdateCount());
+                    Assert.assertEquals(tableName, nack.getSchemaUpdateTableName(0));
+                    Assert.assertEquals(QwpSchemaProtocol.RESULT_MISSING, nack.getSchemaUpdate(0).getResult());
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testDeferredMaxUncommittedRowsRenameAfterCommittedFrameReportsMissing() throws Exception {
+        assertMemoryLeak(() -> {
+            final HttpFullFatServerConfiguration customConfig = httpConfigWithMaxUncommittedRows(2);
+            execute("CREATE TABLE cap_rename (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final ObjList<WebSocketResponse> responses;
+            try (Connection connection = new Connection(
+                    engine,
+                    customConfig,
+                    AllowAllSecurityContext.INSTANCE,
+                    false,
+                    createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage("cap_rename", 100L, 1_000_000L)),
+                    createMaskedFrame(WebSocketOpcode.BINARY, deferred(oneRowMessage("cap_rename", 200L, 2_000_000L))),
+                    createMaskedFrame(WebSocketOpcode.BINARY, deferred(oneRowMessage("cap_rename", 300L, 3_000_000L)))
+            )) {
+                connection.getState().setSchemaEnabled(true);
+                connection.deliverFrames(1);
+                final ObjList<WebSocketResponse> first = readResponses(connection.sentFrames());
+                Assert.assertEquals(1, first.size());
+                Assert.assertTrue(first.getQuick(0).isSuccess());
+                Assert.assertEquals(1, first.getQuick(0).getSchemaUpdateCount());
+
+                // Pure RENAME keeps the cached TUD non-stale so frame 2 hits maxUncommittedRows=2.
+                connection.deliverFrames(1);
+                execute("RENAME TABLE cap_rename TO cap_rename_new");
+                connection.deliverFrames(1);
+                responses = readResponses(connection.sentFrames());
+            }
+            Assert.assertEquals(2, responses.size());
+            final WebSocketResponse nack = responses.getQuick(1);
+            Assert.assertFalse(nack.isSuccess());
+            Assert.assertFalse(nack.isSchemaInvalidation());
+            Assert.assertEquals(1, nack.getSchemaUpdateCount());
+            Assert.assertEquals("cap_rename", nack.getSchemaUpdateTableName(0));
+            Assert.assertEquals(QwpSchemaProtocol.RESULT_MISSING, nack.getSchemaUpdate(0).getResult());
+            drainWalQueue();
+            assertQuery("SELECT v FROM cap_rename_new").noLeakCheck().expectSize().returns("v\n100\n");
+        });
+    }
+
+    @Test
+    public void testMaxTablesNackSkipsInvalidAndMalformedTableNameFeedback() throws Exception {
+        for (String kind : new String[]{"invalid_chars", "dot_dot", "malformed_utf8"}) {
+            assertMemoryLeak(() -> {
+                final HttpFullFatServerConfiguration customConfig = httpConfigWithMaxTables(1);
+                final String validTable = "valid_" + kind;
+                execute("CREATE TABLE " + validTable + " (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final byte[] secondMessage = switch (kind) {
+                    case "invalid_chars" -> oneRowMessage("bad/name", 200L, 2_000_000L);
+                    case "dot_dot" -> oneRowMessage("..", 200L, 2_000_000L);
+                    case "malformed_utf8" -> {
+                        byte[] msg = oneRowMessage("bad_utf8", 200L, 2_000_000L);
+                        // Header (12 bytes) + 1-byte varint name length -> table name starts at byte 13.
+                        Assert.assertEquals('b', msg[13]);
+                        msg[13] = (byte) 0xff;
+                        yield msg;
+                    }
+                    default -> throw new AssertionError("unexpected kind: " + kind);
+                };
+                final ObjList<WebSocketResponse> responses;
+                try (Connection connection = new Connection(
+                        engine,
+                        customConfig,
+                        AllowAllSecurityContext.INSTANCE,
+                        false,
+                        createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(validTable, 100L, 1_000_000L)),
+                        createMaskedFrame(WebSocketOpcode.BINARY, secondMessage)
+                )) {
+                    connection.getState().setSchemaEnabled(true);
+                    connection.deliverFrames(1);
+                    connection.deliverFrames(1);
+                    responses = readResponses(connection.sentFrames());
+                }
+                Assert.assertEquals(kind, 2, responses.size());
+                final WebSocketResponse nack = responses.getQuick(1);
+                Assert.assertFalse(kind, nack.isSuccess());
+                Assert.assertEquals(kind, WebSocketResponse.STATUS_WRITE_ERROR, nack.getStatus());
+                TestUtils.assertContains(nack.getErrorMessage(), "too many distinct tables");
+                Assert.assertFalse(kind, nack.isSchemaInvalidation());
+                Assert.assertEquals(kind, 0, nack.getSchemaUpdateCount());
+            });
+        }
+    }
+
+    /**
      * Cap 4: three frames of a, then [b, a], whose block of a would reach the cap: b's row goes back out.
      */
     @Test
@@ -3230,6 +3506,69 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                 clientEncodedFrame(1, "a"),
                 createMaskedFrame(WebSocketOpcode.BINARY, qwpMessage(tableBlock("b"), tableBlock("a", 200, 2_000_000))),
                 clientEncodedFrame(1, "a"));
+    }
+
+    /**
+     * A schema control frame's reply send can block like an ack, so the receive loop
+     * commits a pending batch before the frame, as it does before a PING. The DESCRIBE
+     * therefore splits the batch: the frame before it commits and is acked on its own,
+     * the frame after it opens a new batch, and nothing is abandoned.
+     */
+    @Test
+    public void testSchemaControlFrameCommitsPendingBatchFirst() throws Exception {
+        assertMemoryLeak(() -> {
+            final HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
+            execute("CREATE TABLE tab (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken token = engine.verifyTableName("tab");
+            final long txnBefore = engine.getTableSequencerAPI().lastTxn(token);
+            try (Connection connection = new Connection(
+                    engine,
+                    httpConfig,
+                    AllowAllSecurityContext.INSTANCE,
+                    false,
+                    createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(100L, 1_000_000L)),
+                    createMaskedFrame(WebSocketOpcode.BINARY, QwpSchemaProtocol.encodeDescribe(7, "tab")),
+                    createMaskedFrame(WebSocketOpcode.BINARY, oneRowMessage(200L, 2_000_000L))
+            )) {
+                connection.getState().setSchemaEnabled(true);
+                Assert.assertFalse(connection.deliverFrames(3));
+                final ObjList<byte[]> sent = connection.sentFrames();
+                Assert.assertEquals("the DESCRIBE splits the batch",
+                        2, engine.getTableSequencerAPI().lastTxn(token) - txnBefore);
+                // Each commit has its own ack: the DESCRIBE's reply flushes the first,
+                // the end of the pass the second.
+                final ObjList<WebSocketResponse> responses = readResponses(sent);
+                Assert.assertEquals(2, responses.size());
+                for (int i = 0; i < 2; i++) {
+                    Assert.assertTrue(responses.getQuick(i).isSuccess());
+                    Assert.assertEquals(i, responses.getQuick(i).getSequence());
+                }
+
+                QwpSchemaResponse reply = null;
+                for (int i = 0, n = sent.size(); i < n; i++) {
+                    final byte[] payload = framePayload(sent.getQuick(i));
+                    if (isSchemaControlReply(payload)) {
+                        Assert.assertNull("one DESCRIBE, one reply", reply);
+                        final long ptr = Unsafe.malloc(payload.length, MemoryTag.NATIVE_DEFAULT);
+                        try {
+                            for (int b = 0; b < payload.length; b++) {
+                                Unsafe.putByte(ptr + b, payload[b]);
+                            }
+                            reply = QwpSchemaProtocol.decodeResponse(ptr, payload.length);
+                        } finally {
+                            Unsafe.free(ptr, payload.length, MemoryTag.NATIVE_DEFAULT);
+                        }
+                    }
+                }
+                // The harness's HTTP context is not authenticated, so the reply is DENIED.
+                // The test checks only that the DESCRIBE is answered.
+                Assert.assertNotNull("the DESCRIBE must be answered", reply);
+                Assert.assertEquals(7, reply.getRequestId());
+                Assert.assertEquals(QwpSchemaProtocol.RESULT_DENIED, reply.getResult());
+            }
+            drainWalQueue();
+            assertQuery("SELECT v FROM tab").noLeakCheck().expectSize().returns("v\n100\n200\n");
+        });
     }
 
     @Test
@@ -3871,6 +4210,18 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         };
     }
 
+    // The payload of an unmasked server frame no larger than a 16-bit extended length.
+    private static byte[] framePayload(byte[] frame) {
+        int length = frame[1] & 0x7F;
+        Assert.assertNotEquals("unexpected 64-bit frame length", 127, length);
+        int offset = 2;
+        if (length == 126) {
+            length = ((frame[2] & 0xFF) << 8) | (frame[3] & 0xFF);
+            offset = 4;
+        }
+        return Arrays.copyOfRange(frame, offset, offset + length);
+    }
+
     private static HttpFullFatServerConfiguration httpConfigWithMaxTables(int maxTables) {
         final LineHttpProcessorConfiguration lineConfig = new DefaultLineHttpProcessorConfiguration(configuration) {
             @Override
@@ -3935,6 +4286,13 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             }
         }
         return -1;
+    }
+
+    private static boolean isSchemaControlReply(byte[] payload) {
+        return payload.length > QwpConstants.HEADER_OFFSET_FLAGS
+                && (readLeShort(payload, QwpConstants.HEADER_OFFSET_MAGIC)
+                | readLeShort(payload, QwpConstants.HEADER_OFFSET_MAGIC + 2) << 16) == QwpConstants.MAGIC_MESSAGE
+                && (payload[QwpConstants.HEADER_OFFSET_FLAGS] & QwpConstants.FLAG_CONTROL) != 0;
     }
 
     private static long lastTxn(CairoEngine engine, String table) {
@@ -4007,6 +4365,35 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                 return testMicrosClock;
             }
         };
+    }
+
+    // Decodes every ack and error frame the server sent with the pinned client's
+    // decoder, on a connection that negotiated schema support, so schema feedback
+    // is decoded too. Skips schema control replies, which carry the QWP header.
+    private static ObjList<WebSocketResponse> readResponses(ObjList<byte[]> frames) {
+        final ObjList<WebSocketResponse> responses = new ObjList<>();
+        for (int i = 0, n = frames.size(); i < n; i++) {
+            final byte[] frame = frames.getQuick(i);
+            if ((frame[0] & 0x0F) != WebSocketOpcode.BINARY) {
+                continue;
+            }
+            final byte[] payload = framePayload(frame);
+            if (isSchemaControlReply(payload)) {
+                continue;
+            }
+            final long ptr = Unsafe.malloc(payload.length, MemoryTag.NATIVE_DEFAULT);
+            try {
+                for (int b = 0; b < payload.length; b++) {
+                    Unsafe.putByte(ptr + b, payload[b]);
+                }
+                final WebSocketResponse response = new WebSocketResponse();
+                Assert.assertTrue(response.readFrom(ptr, payload.length, true));
+                responses.add(response);
+            } finally {
+                Unsafe.free(ptr, payload.length, MemoryTag.NATIVE_DEFAULT);
+            }
+        }
+        return responses;
     }
 
     /**
@@ -5935,9 +6322,9 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                     final long call = ++it.writerCalls;
                     if (it.isWriterFaultTransient ? call == it.writerFaultFromCall : call >= it.writerFaultFromCall) {
                         if (it.isWriterFaultUnexpected) {
-                            throw new IllegalStateException("fuzz: writer acquisition fails");
+                            throw new IllegalStateException(FUZZ_WRITER_FAULT_MESSAGE);
                         }
-                        throw CairoException.nonCritical().put("fuzz: writer acquisition fails");
+                        throw CairoException.nonCritical().put(FUZZ_WRITER_FAULT_MESSAGE);
                     }
                 }
                 return super.getWalWriter(tableToken);
@@ -6023,11 +6410,17 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             }
         }
         if (it.pendingLimitViewFrame > -1 && errorStatusForSeq(sent, it.pendingLimitViewFrame) == QwpConstants.STATUS_WRITE_ERROR) {
-            Assert.assertEquals(
-                    "cannot modify materialized view until its REFRESH LIMIT applies [view=" + tables[FUZZ_VIEW_TABLE] + ']',
-                    errorMessageForSeq(sent, it.pendingLimitViewFrame)
-            );
-            it.viewPendingLimitRefusals++;
+            final String message = errorMessageForSeq(sent, it.pendingLimitViewFrame);
+            if (FUZZ_WRITER_FAULT_MESSAGE.equals(message) && it.hasWriterFaultBeforeViewBlock(it.pendingLimitViewFrame)) {
+                // the scripted fault refused a block before the view's, so the frame never reached the view
+                it.viewPendingLimitWriterFaults++;
+            } else {
+                Assert.assertEquals(
+                        "cannot modify materialized view until its REFRESH LIMIT applies [view=" + tables[FUZZ_VIEW_TABLE] + ']',
+                        message
+                );
+                it.viewPendingLimitRefusals++;
+            }
         }
         // Read after the ingest: a drawn prepare fault makes the iteration commit-faulty only once it fired.
         final boolean isCommitFaulty = it.isCommitFaulty();
@@ -6403,7 +6796,15 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
 
         @Override
         public long openRW(LPSZ name, int opts) {
-            final long fd = super.openRW(name, opts);
+            return trackPath(super.openRW(name, opts), name);
+        }
+
+        @Override
+        public long openRWExisting(LPSZ name) {
+            return trackPath(super.openRWExisting(name), name);
+        }
+
+        private long trackPath(long fd, LPSZ name) {
             if (fd > -1) {
                 paths.put(fd, Utf8s.stringFromUtf8BytesSafe(name));
             }
@@ -6465,6 +6866,9 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         int viewRefusalsAfterBlock;
         // The view frames NACKed with WRITE_ERROR while the view's REFRESH LIMIT waited in its WAL.
         int viewPendingLimitRefusals;
+        // The view frames that a scripted writer fault refused before their view block while the view's REFRESH LIMIT
+        // waited in its WAL.
+        int viewPendingLimitWriterFaults;
         // The frames with a view block without the designated timestamp column NACKed with SCHEMA_MISMATCH.
         int viewServerStampRefusals;
         long writerCalls;
@@ -6589,6 +6993,18 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                     && schemaBefore(bad, 0, frameBlocks.getQuick(bad).getQuick(0)) == -1;
         }
 
+        // The shape of testCommitBatchFuzzPinnedPendingLimitWriterFaultSeed: the first frame is the pending view frame,
+        // and the first writer acquisition of the table of a block before its view block fails, as all later ones.
+        boolean hasPinnedPendingLimitWriterFaultShape() {
+            return pendingLimitViewFrame == 0
+                    && hasWriterFaultBeforeViewBlock(0)
+                    && writerFaultFromCall == 1
+                    && !isWriterFaultTransient
+                    && readOnlyFromCall < 0
+                    && refusedInsertCall < 0
+                    && prepareFaultTable < 0;
+        }
+
         // The shape of testCommitBatchFuzzPinnedRewindSeed: hasBadSecondBlockAfterAppend(),
         // and a table written by more frames before the bad frame than I4 lets it commit.
         boolean hasPinnedRewindShape() {
@@ -6609,6 +7025,21 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                     }
                 }
                 if (frames >= 3 && commitBound(t) < frames) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Whether frame s has a block before its view block of the table whose writer acquisition fails as scripted,
+        // with the CairoException that the server answers with WRITE_ERROR.
+        boolean hasWriterFaultBeforeViewBlock(int s) {
+            if (writerFaultTable < 0 || isWriterFaultUnexpected) {
+                return false;
+            }
+            final IntList blocks = frameBlocks.getQuick(s);
+            for (int b = 0, n = blocks.size(); b < n && blocks.getQuick(b) != FUZZ_VIEW_TABLE; b += 2) {
+                if (blocks.getQuick(b) == writerFaultTable) {
                     return true;
                 }
             }

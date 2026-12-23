@@ -46,12 +46,14 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -80,6 +82,23 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
     // LONG signature for n so both INT literals (auto-widened) and LONG literals resolve; the
     // value is validated to fit in a positive int below.
     private static final String SIGNATURE = NAME + "(DL)";
+
+    @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return NthValueWindowFunctionFactoryHelper.bindWindow(position, args, argPositions, windowContext, supportNullsDesc());
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.DOUBLE;
+    }
 
     @Override
     public String getSignature() {
@@ -135,16 +154,7 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
                     windowContext.getPartitionByRecord()
             );
         }
-        // ROWS frame bounds map to int-sized ring-buffer indices; RANGE uses time deltas
-        // (microseconds/nanoseconds) and only ever participates in long arithmetic.
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -154,7 +164,7 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 // whole partition (no order by, default frame) or (order by, unbounded preceding to unbounded following)
-                if (windowContext.isDefaultFrame() && (!windowContext.isOrdered() || windowContext.getRowsHi() == Long.MAX_VALUE)) {
+                if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -275,9 +285,10 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
                     }
                 } // between current row and current row
                 else if (rowsLo == 0 && rowsHi == 0) {
+                    CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
                     return new NthValueOverCurrentRowFunction(args.get(0), n);
                 } // whole partition
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                else if (windowContext.isWholePartitionFrame()) {
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
@@ -364,11 +375,7 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
             }
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
-                // if there's no order by then all elements are equal in range mode, thus calculation is done on whole result set
-                if (!windowContext.isOrdered() && windowContext.isDefaultFrame()) {
-                    return new NthValueOverWholeResultSetFunction(args.get(0), n);
-                } // between unbounded preceding and unbounded following -- whole result set
-                else if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new NthValueOverWholeResultSetFunction(args.get(0), n);
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -392,7 +399,7 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 // between unbounded preceding and unbounded following -- whole result set
-                if (rowsLo == Long.MIN_VALUE && rowsHi == Long.MAX_VALUE) {
+                if (windowContext.isWholePartitionFrame()) {
                     return new NthValueOverWholeResultSetFunction(args.get(0), n);
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
@@ -709,30 +716,28 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
                 if (!frameLoBounded && frameSize >= n) {
                     // Once frameSize >= n on an unbounded-preceding frame the n-th value is locked;
                     // all map state (size, frameSize, firstIdx, capacity) stays frozen.
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     nthValue = memory.getDouble(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                     return;
                 }
 
-                long newFirstIdx = firstIdx;
-
                 if (frameLoBounded) {
                     // find new bottom border of range frame and remove unneeded elements
+                    long idx = firstIdx;
                     for (long i = 0, nn = size; i < nn; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 // add new element
                 if (size == capacity) { // buffer full
@@ -744,19 +749,21 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
                 }
 
                 // add element to buffer
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDouble(slotOffset + Long.BYTES, d);
                 size++;
 
                 // find new top border of range frame and add new elements
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
                         if (diff <= maxDiff && diff >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -764,11 +771,12 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
                 } else {
                     // unbounded preceding: firstIdx never retreats; extend frame with every
                     // previously-ineligible row whose timestamp is now at least minDiff behind.
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -776,7 +784,7 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
                 }
 
                 if (frameSize >= n) {
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     nthValue = memory.getDouble(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                 } else {
                     nthValue = Double.NaN;
@@ -1145,10 +1153,10 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
             }
 
             if (currentFrameSize > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex(loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = memory.getDouble(startOffset + nthIdx * Double.BYTES);
                     } else if (n == currentFrameSize + 1) {
                         nthValue = d;
@@ -1157,7 +1165,7 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
                     }
                 } else {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = memory.getDouble(startOffset + nthIdx * Double.BYTES);
                     } else {
                         nthValue = Double.NaN;
@@ -1168,7 +1176,7 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
             }
 
             count = Math.min(count + 1, bufferSize);
-            mapValue.putLong(0, (loIdx + 1) % bufferSize);
+            mapValue.putLong(0, advanceRingIndex(loIdx, bufferSize));
             mapValue.putLong(2, count);
 
             memory.putDouble(startOffset + loIdx * Double.BYTES, d);
@@ -1479,7 +1487,7 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
         @Override
         public void computeNext(Record record) {
             if (!frameLoBounded && frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 nthValue = memory.getDouble(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                 return;
             }
@@ -1487,25 +1495,23 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
             long timestamp = record.getTimestamp(timestampIndex);
             double d = arg.getDouble(record);
 
-            long newFirstIdx = firstIdx;
-
             if (frameLoBounded) {
                 // find new bottom border of range frame and remove unneeded elements
+                long idx = firstIdx;
                 for (long i = 0, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             // add new element
             if (size == capacity) { // buffer full
@@ -1517,19 +1523,21 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
             }
 
             // add element to buffer
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putDouble(slotOffset + Long.BYTES, d);
             size++;
 
             // find new top border of range frame and add new elements
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
                     if (diff <= maxDiff && diff >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -1537,11 +1545,12 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
             } else {
                 // unbounded preceding: firstIdx never retreats; extend frame with every
                 // previously-ineligible row whose timestamp is now at least minDiff behind.
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -1549,7 +1558,7 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
             }
 
             if (frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 nthValue = memory.getDouble(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
             } else {
                 nthValue = Double.NaN;
@@ -1682,10 +1691,10 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
             }
 
             if (currentFrameElements > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex((long) loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = buffer.getDouble(nthIdx * Double.BYTES);
                     } else if (n == currentFrameElements + 1) {
                         nthValue = d;
@@ -1694,7 +1703,7 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
                     }
                 } else {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = buffer.getDouble(nthIdx * Double.BYTES);
                     } else {
                         nthValue = Double.NaN;
@@ -1706,7 +1715,7 @@ public class NthValueDoubleWindowFunctionFactory extends AbstractWindowFunctionF
 
             count = Math.min(count + 1, bufferSize);
             buffer.putDouble((long) loIdx * Double.BYTES, d);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

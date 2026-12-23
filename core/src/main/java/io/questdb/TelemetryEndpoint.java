@@ -24,17 +24,15 @@
 
 package io.questdb;
 
+import io.questdb.std.Chars;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.Locale;
 
-/**
- * The collector URL that the server sends telemetry to: an http:// or https:// scheme, a host name
- * or IPv4 address, an optional port and an optional base path. Userinfo, IPv6 literals, queries
- * and fragments are rejected, because the HTTP client cannot use them.
- */
 public final class TelemetryEndpoint {
     private static final String ERROR_PREFIX = "invalid telemetry.send.endpoint: ";
+    private static final int MAX_HOST_LENGTH = 255;
+
     private final String basePath;
     private final String host;
     private final boolean isHttps;
@@ -54,7 +52,6 @@ public final class TelemetryEndpoint {
         }
         for (int i = 0; i < len; i++) {
             final char c = url.charAt(i);
-            // rejects control characters, whitespace and non-ASCII, which also rules out header injection
             if (c <= 0x20 || c >= 0x7F) {
                 throw invalidUrl("URL must contain only printable ASCII characters");
             }
@@ -66,11 +63,11 @@ public final class TelemetryEndpoint {
         final boolean isHttps;
         final int authorityStart;
         final int defaultPort;
-        if (startsWithIgnoreCaseAscii(url, "https://")) {
+        if (Chars.startsWithLowerCase(url, "https://")) {
             isHttps = true;
             authorityStart = 8;
             defaultPort = 443;
-        } else if (startsWithIgnoreCaseAscii(url, "http://")) {
+        } else if (Chars.startsWithLowerCase(url, "http://")) {
             isHttps = false;
             authorityStart = 7;
             defaultPort = 80;
@@ -102,6 +99,9 @@ public final class TelemetryEndpoint {
         if (hostEnd == authorityStart) {
             throw invalidUrl("missing host");
         }
+        if (hostEnd - authorityStart > MAX_HOST_LENGTH) {
+            throw invalidUrl("host is too long");
+        }
 
         int port = defaultPort;
         if (colonIdx != -1) {
@@ -128,7 +128,6 @@ public final class TelemetryEndpoint {
         int labelStart = authorityStart;
         for (int i = authorityStart; i <= hostEnd; i++) {
             if (i == hostEnd || url.charAt(i) == '.') {
-                // an empty label also rejects a trailing dot, which TLS SNI does not allow (RFC 6066, section 3)
                 if (i == labelStart || url.charAt(labelStart) == '-' || url.charAt(i - 1) == '-') {
                     throw invalidUrl("invalid host");
                 }
@@ -177,9 +176,6 @@ public final class TelemetryEndpoint {
                 && basePath.equals(that.basePath);
     }
 
-    /**
-     * Returns "" or a path that starts with '/' and never ends with '/'.
-     */
     public @NotNull String getBasePath() {
         return basePath;
     }
@@ -211,18 +207,5 @@ public final class TelemetryEndpoint {
 
     private static ServerConfigurationException invalidUrl(String reason) {
         return new ServerConfigurationException(ERROR_PREFIX + reason);
-    }
-
-    private static boolean startsWithIgnoreCaseAscii(String s, String lowerCasePrefix) {
-        final int n = lowerCasePrefix.length();
-        if (s.length() < n) {
-            return false;
-        }
-        for (int i = 0; i < n; i++) {
-            if (Character.toLowerCase(s.charAt(i)) != lowerCasePrefix.charAt(i)) {
-                return false;
-            }
-        }
-        return true;
     }
 }

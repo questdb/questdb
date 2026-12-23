@@ -46,9 +46,6 @@ public interface TelemetryConfiguration {
         return 75 * Micros.MINUTE_MICROS;
     }
 
-    /**
-     * Returns the collector the server sends telemetry to, or null when the server sends none.
-     */
     default @Nullable TelemetryEndpoint getSendEndpoint() {
         return null;
     }

@@ -260,6 +260,24 @@ public class LiveViewCheckpointAnchorPlanTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testAnchorExpressionFloorWithoutAStridePlansSingleUnitSegments() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseAndView("ANCHOR EXPRESSION timestamp_floor('h', ts)");
+            final LiveViewCheckpointAnchorPlan plan = refreshAndGetPlan();
+            Assert.assertNotNull(plan);
+            Assert.assertEquals('h', plan.getUnit());
+            Assert.assertEquals(1, plan.getStride());
+            Assert.assertEquals(0, plan.getSegmentOffset());
+
+            final long inBucket = ts("2026-08-01T05:17:00.000000Z");
+            Assert.assertEquals(ts("2026-08-01T05:00:00.000000Z"), plan.getSegmentStart(inBucket));
+            Assert.assertEquals(ts("2026-08-01T06:00:00.000000Z"), plan.getSegmentEndExclusive(inBucket));
+
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
     public void testCalendarUnitSegmentBoundaries() {
         // A month is not a fixed number of microseconds, but its boundaries are still
         // exact: the plan's self-check accepts them because adding one month to a bucket
@@ -288,7 +306,7 @@ public class LiveViewCheckpointAnchorPlanTest extends AbstractLiveViewTest {
     public void testEveryFixedStrideBoundIsAWallOfTheRuntimeFloor() {
         // The property the two bounds exist to carry, swept for the zone-less anchor: each
         // bound the plan reports finite is a wall of the floor the runtime anchor calls -
-        // TimestampFloorOffsetFunction holds this same getTimestampFloorWithOffsetMethod - so
+        // TimestampFloorOffsetFunction holds this same getTimestampFloorWithOriginMethod - so
         // the instant one below a start and the end itself carry another anchor value than
         // the probe. Each bound is held to that on its own, because callers read them apart.
         //
@@ -301,12 +319,13 @@ public class LiveViewCheckpointAnchorPlanTest extends AbstractLiveViewTest {
         for (int precision = 0; precision < 2; precision++) {
             final int timestampType = precision == 0 ? ColumnType.TIMESTAMP_MICRO : ColumnType.TIMESTAMP_NANO;
             final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-            final TimestampDriver.TimestampFloorWithOffsetMethod floor = driver.getTimestampFloorWithOffsetMethod('d');
+            final TimestampDriver.TimestampFloorWithOriginMethod floor = driver.getTimestampFloorWithOriginMethod('d');
             for (int stride = 1; stride <= 2; stride++) {
                 for (int originMinutes = 0; originMinutes < 24 * 60; originMinutes += 15) {
-                    final long origin = driver.fromMinutes(originMinutes);
+                    final long segmentOffset = driver.fromMinutes(originMinutes);
                     final LiveViewCheckpointAnchorPlan plan =
-                            LiveViewCheckpointAnchorPlan.of('d', stride, origin, timestampType);
+                            LiveViewCheckpointAnchorPlan.of('d', stride, segmentOffset, timestampType);
+                    final long origin = segmentOffset != 0 ? segmentOffset : Numbers.LONG_NULL;
                     Assert.assertNotNull(plan);
                     // Four days of quarter-hour probes, each also one tick either side, so
                     // every probe lands on, just below and just above a grid point.

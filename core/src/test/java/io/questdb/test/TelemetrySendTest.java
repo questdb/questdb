@@ -24,1295 +24,2290 @@
 
 package io.questdb.test;
 
+import com.sun.management.ThreadMXBean;
+import io.questdb.Bootstrap;
+import io.questdb.ClientTlsConfiguration;
 import io.questdb.ConsoleActivity;
-import io.questdb.DefaultTelemetryConfiguration;
+import io.questdb.DynamicPropServerConfiguration;
+import io.questdb.FactoryProviderFactoryImpl;
+import io.questdb.PropBootstrapConfiguration;
+import io.questdb.PropertyKey;
+import io.questdb.ServerConfiguration;
+import io.questdb.ServerMain;
+import io.questdb.TelemetryCodec;
 import io.questdb.TelemetryConfiguration;
+import io.questdb.TelemetryConfigurationWrapper;
+import io.questdb.TelemetryDnsHelper;
 import io.questdb.TelemetryEndpoint;
 import io.questdb.TelemetryReader;
+import io.questdb.TelemetryReader.ReadStatus;
 import io.questdb.TelemetrySendJob;
 import io.questdb.TelemetryUploader;
-import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
-import io.questdb.cairo.security.AllowAllSecurityContext;
-import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.EntryUnavailableException;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.pool.ex.EntryLockedException;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.log.Log;
-import io.questdb.log.LogFactory;
-import io.questdb.std.Chars;
-import io.questdb.std.Misc;
-import io.questdb.std.QuietCloseable;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.lifecycle.LifecycleStartupException;
+import io.questdb.mp.Job;
+import io.questdb.network.Net;
+import io.questdb.network.NetworkFacade;
+import io.questdb.network.NetworkFacadeImpl;
+import io.questdb.std.FilesFacadeImpl;
+import io.questdb.std.Long256Impl;
+import io.questdb.std.LongList;
 import io.questdb.std.datetime.MicrosecondClock;
+import io.questdb.std.datetime.NanosecondClock;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.millitime.MillisecondClock;
-import io.questdb.std.str.DirectUtf8Sequence;
+import io.questdb.std.str.DirectUtf8Sink;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.tools.LogCapture;
+import io.questdb.test.tools.TelemetryWireCollector;
+import io.questdb.test.tools.TelemetryWireCollector.WireReply;
+import io.questdb.test.tools.TelemetryWireCollector.WireRequest;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
-import java.time.Instant;
-import java.time.OffsetDateTime;
-import java.util.function.LongSupplier;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
+import java.io.BufferedInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
-public class TelemetrySendTest extends AbstractCairoTest {
-    private static final String ADD_COLUMNS = "{\"columns\":[{\"name\":\"cast\",\"type\":\"LONG\"},{\"name\":\"cast1\",\"type\":\"SHORT\"},{\"name\":\"cast2\",\"type\":\"SHORT\"}],\"dataset\":[";
-    private static final String ID = "0xabcdef0123456789";
-    private static final String ADD_TRAILER = "],\"id\":\"" + ID + "\",\"version\":\"9.9.9\",\"os\":\"Linux\",\"package\":null,\"sender\":\"server\"}";
-    private static final long HOUR = 3_600_000_000L;
-    private static final String INSTANCE_FIELDS = "\"id\":\"" + ID + "\",\"enabled\":true,\"version\":\"9.9.9\",\"os\":\"Linux\",\"package\":null,"
-            + "\"instance_name\":\"\",\"instance_type\":\"q\\\"b\\\\s\\t\",\"instance_desc\":\"caf\u00e9 \uD83D\uDE80\"";
-    private static final Log LOG = LogFactory.getLog(TelemetrySendTest.class);
-    private static final long MINUTE = 60_000_000L;
-    // 2026-01-02T05:00:00Z, after all fixture rows
-    private static final long T0 = micros("2026-01-02T05:00:00Z");
+import static io.questdb.test.tools.TestUtils.assertMemoryLeak;
+import static io.questdb.test.tools.TestUtils.unchecked;
 
-    @Test
-    public void testConfigReplyParsingTable() throws Exception {
-        final String ts = "2026-01-02T03:04:05";
-        final String[][] valid = {
-                // reply, expected lastUpdated as ISO-8601 with colon offset, or null for no cursor
-                {"{\"lastUpdated\":\"" + ts + ".123Z\"}", ts + ".123Z"},
-                {"{\"lastUpdated\":\"" + ts + ".123456Z\"}", ts + ".123456Z"},
-                {"{\"lastUpdated\":\"" + ts + "Z\"}", ts + "Z"},
-                {"{\"lastUpdated\":\"" + ts + ".1Z\"}", ts + ".1Z"},
-                {"{\"lastUpdated\":\"" + ts + ".12Z\"}", ts + ".12Z"},
-                {"{\"lastUpdated\":\"" + ts + ".123456789Z\"}", ts + ".123456Z"},
-                {"{\"lastUpdated\":\"" + ts + "+00:00\"}", ts + "Z"},
-                {"{\"lastUpdated\":\"" + ts + "+02:00\"}", ts + "+02:00"},
-                {"{\"lastUpdated\":\"" + ts + "-0530\"}", ts + "-05:30"},
-                {"{\"lastUpdated\":\"2024-02-29T00:00:00Z\"}", "2024-02-29T00:00:00Z"},
-                {"{}", null},
-                {"{\"lastUpdated\":null}", null},
-                {" {\"lastUpdated\" : null } \r\n\t", null},
-                {"{\"nested\":{\"lastUpdated\":123},\"list\":[1,\"x\"],\"lastUpdated\":\"" + ts + "Z\"}", ts + "Z"},
-                {"{\"lastUpdated\":\"2020-01-01T00:00:00Z\",\"lastUpdated\":\"" + ts + "Z\"}", ts + "Z"},
-        };
-        final String[] invalid = {
-                "", "[]", "\"str\"", "123", "true", "null", "{\"lastUpdated\":\"" + ts + "Z\"", "{},", "{}{}", "{} x",
-                "{\"lastUpdated\":\"null\"}", "{\"lastUpdated\":\"\"}", "{\"lastUpdated\":123}", "{\"lastUpdated\":true}",
-                "{\"lastUpdated\":{}}", "{\"lastUpdated\":[]}", "{\"lastUpdated\":" + ts + "Z}",
-                "{\"lastUpdated\":\"\\u0032026-01-02T03:04:05Z\"}", "{\"lastUpdated\":\"2026-01-02\"}",
-                "{\"lastUpdated\":\"" + ts + "\"}", "{\"lastUpdated\":\"2026-01-02 03:04:05Z\"}",
-                "{\"lastUpdated\":\"" + ts + ".Z\"}", "{\"lastUpdated\":\"20_6-01-02T03:04:05Z\"}",
-                "{\"lastUpdated\":\"2026-02-29T00:00:00Z\"}", "{\"lastUpdated\":\"2026-01-02T24:00:00Z\"}",
-                "{\"lastUpdated\":\"" + ts + "+00\"}", "{\"lastUpdated\":\"" + ts + ".1234567890Z\"}",
-                "{\"lastUpdated\":\"bad\",\"lastUpdated\":\"" + ts + "Z\"}", "{\"lastUpdated\":\"" + ts + "Z\",\"lastUpdated\":\"bad\"}",
-                "{\"foo\"}", "{\"lastUpdated\":\"" + ts + "Z\",\"broken\"}", "   ", "[{}]",
-                // every separator and digit group of the timestamp, then every shape of the tail
-                "{\"lastUpdated\":\"202 -01-02T03:04:05Z\"}", "{\"lastUpdated\":\"2026_01-02T03:04:05Z\"}",
-                "{\"lastUpdated\":\"2026-0a-02T03:04:05Z\"}", "{\"lastUpdated\":\"2026-01_02T03:04:05Z\"}",
-                "{\"lastUpdated\":\"2026-01-0aT03:04:05Z\"}", "{\"lastUpdated\":\"2026-01-02T0a:04:05Z\"}",
-                "{\"lastUpdated\":\"2026-01-02T03_04:05Z\"}", "{\"lastUpdated\":\"2026-01-02T03:0a:05Z\"}",
-                "{\"lastUpdated\":\"2026-01-02T03:04_05Z\"}", "{\"lastUpdated\":\"2026-01-02T03:04:0aZ\"}",
-                "{\"lastUpdated\":\"" + ts + ".123\"}", "{\"lastUpdated\":\"" + ts + "X\"}", "{\"lastUpdated\":\"" + ts + "ZZ\"}",
-                "{\"lastUpdated\":\"" + ts + "+0a:00\"}", "{\"lastUpdated\":\"" + ts + "+02-00\"}",
-                "{\"lastUpdated\":\"" + ts + "+02:0a\"}", "{\"lastUpdated\":\"" + ts + "+02a0\"}",
-                "{\"lastUpdated\":\"" + ts + "+020\"}", "{\"lastUpdated\":\"" + ts + "+02:000\"}",
-        };
+public class TelemetrySendTest extends AbstractBootstrapTest {
+    private static final String DNS_THREAD = "dns-resolver";
+    private static final String TELEMETRY_CONFIG_DDL = "CREATE TABLE telemetry_config ("
+            + "id LONG256, enabled BOOLEAN, version SYMBOL, os SYMBOL, "
+            + "package SYMBOL, instance_name SYMBOL, instance_type SYMBOL, instance_desc SYMBOL)";
+    private static final String TELEMETRY_DDL = "CREATE TABLE telemetry ("
+            + "created TIMESTAMP, event SHORT, origin SHORT) TIMESTAMP(created) PARTITION BY DAY BYPASS WAL";
+    private static final String TEST_ENDPOINT = PropertyKey.TELEMETRY_SEND_ENDPOINT + "=https://localhost:443";
+    private static final String WORKER_THREAD = "telemetry-send_0";
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        unchecked(() -> createDummyConfigurationWithTelemetryEnable(HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, true, TEST_ENDPOINT));
+        dbPath.parent().$();
+    }
+
+    @Test(timeout = 60_000)
+    public void testConsoleActivityActivationAndServerMainEndToEnd() throws Exception {
+        Assert.assertFalse(ConsoleActivity.isWithinWindow(Long.MIN_VALUE, 1_000L, 500L));
+        Assert.assertFalse(ConsoleActivity.isWithinWindow(1_000L, 1_000L, -1L));
+        Assert.assertTrue(ConsoleActivity.isWithinWindow(1_000L, 1_500L, 500L));
+        Assert.assertFalse(ConsoleActivity.isWithinWindow(1_000L, 1_501L, 500L));
+        Assert.assertFalse(ConsoleActivity.isWithinWindow(-10L, Long.MAX_VALUE, 500L));
+        Assert.assertTrue(ConsoleActivity.isWithinWindow(1_500L, 1_000L, 500L));
+        Assert.assertFalse(ConsoleActivity.isWithinWindow(1_501L, 1_000L, 500L));
+        Assert.assertFalse(ConsoleActivity.isWithinWindow(Long.MAX_VALUE, -10L, 500L));
+
+        createDummyConfigurationWithTelemetryEnable(HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, true);
+        assertMemoryLeak(() -> assertWorkerSpawns(new ServerMain(getServerMainArgs()), false, false));
+
+        // Unsubclassed OSS ServerMain with telemetry.enabled=true and an endpoint must spawn the worker.
+        createDummyConfigurationWithTelemetryEnable(HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, true, TEST_ENDPOINT);
         assertMemoryLeak(() -> {
-            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false)) {
+            try (ServerMain ossServer = new ServerMain(getServerMainArgs())) {
+                Assert.assertFalse(ossServer.getConfiguration().isTelemetryHeartbeatRequired());
+                assertWorkerSpawns(ossServer, true, false);
+            }
+        });
+
+        createDummyConfigurationWithTelemetryEnable(
+                HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, false,
+                TEST_ENDPOINT,
+                PropertyKey.TELEMETRY_DISABLE_COMPLETELY + "=false"
+        );
+        assertMemoryLeak(() -> {
+            assertWorkerSpawns(new ServerMain(getServerMainArgs()), false, false);
+            try (ServerMain eeServer = new ServerMain(new Bootstrap(new EnterpriseBootstrapConfiguration(), getServerMainArgs()))) {
+                Assert.assertTrue(eeServer.getConfiguration().isTelemetryHeartbeatRequired());
+                assertWorkerSpawns(eeServer, true, true);
+            }
+        });
+
+        createDummyConfigurationWithTelemetryEnable(
+                HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, false,
+                TEST_ENDPOINT,
+                PropertyKey.TELEMETRY_DISABLE_COMPLETELY + "=true"
+        );
+        assertMemoryLeak(() -> assertWorkerSpawns(
+                new ServerMain(new Bootstrap(new EnterpriseBootstrapConfiguration(), getServerMainArgs())),
+                false,
+                false
+        ));
+
+        createDummyConfigurationWithTelemetryEnable(HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, true, TEST_ENDPOINT);
+        assertMemoryLeak(() -> {
+            try (ServerSocket occupied = new ServerSocket()) {
+                occupied.setReuseAddress(true);
+                occupied.bind(new InetSocketAddress("127.0.0.1", HTTP_PORT));
+                try (ServerMain serverMain = new ServerMain(getServerMainArgs())) {
+                    final LifecycleStartupException startFailure = Assert.assertThrows(LifecycleStartupException.class, serverMain::start);
+                    TestUtils.assertContains(startFailure.getMessage(), "could not bind socket");
+                    Assert.assertNull(TestUtils.findThread(WORKER_THREAD));
+                    Assert.assertNull(TestUtils.findThread(DNS_THREAD));
+                }
+            }
+        });
+
+        assertMemoryLeak(() -> {
+            final CountDownLatch configReceived = new CountDownLatch(1);
+            try (TelemetryWireCollector collector = new TelemetryWireCollector(null, req -> {
+                if ("/v1/telemetry/config".equals(req.path)) {
+                    configReceived.countDown();
+                }
+                return WireReply.ok("{}");
+            })) {
+                createDummyConfigurationWithTelemetryEnable(
+                        HTTP_PORT,
+                        HTTP_MIN_PORT,
+                        PG_PORT,
+                        ILP_PORT,
+                        root,
+                        true,
+                        PropertyKey.TELEMETRY_SEND_ENDPOINT + "=http://127.0.0.1:" + collector.port() + "/v1/telemetry"
+                );
+                final ServerMain serverMain = new ServerMain(getServerMainArgs()) {
+                    @Override
+                    protected TelemetrySendJob createTelemetrySendJob() {
+                        final CairoEngine eng = getEngine();
+                        final TelemetryEndpoint ep = eng.getConfiguration().getTelemetryConfiguration().getSendEndpoint();
+                        Assert.assertNotNull(ep);
+                        return new TelemetrySendJob(
+                                eng,
+                                ep,
+                                ServerConfiguration.OSS,
+                                new TestTelemetryConfig(eng.getConfiguration().getTelemetryConfiguration()).withFirstDelay(0L, 0L)
+                        );
+                    }
+                };
+                final LogCapture logCapture = new LogCapture();
+                logCapture.start();
+                try (serverMain) {
+                    serverMain.start();
+                    logCapture.waitFor("telemetry sender started [host=127.0.0.1, heartbeatOnly=false, firstRunInSec=0]");
+                    final Thread worker = TestUtils.findThread(WORKER_THREAD);
+                    Assert.assertNotNull("telemetry-send worker not found", worker);
+                    Assert.assertTrue(worker.isDaemon());
+                    Assert.assertEquals(Thread.MIN_PRIORITY, worker.getPriority());
+
+                    Assert.assertTrue(configReceived.await(15, TimeUnit.SECONDS));
+
+                    final ConsoleActivity activity = serverMain.getEngine().getConsoleActivity();
+                    Assert.assertEquals(Long.MIN_VALUE, activity.getLastDeliveryMicros());
+                    assertHttpOk("http://127.0.0.1:" + HTTP_PORT + "/exec?query=select+1&src=con");
+                    Assert.assertEquals(Long.MIN_VALUE, activity.getLastDeliveryMicros());
+                    assertHttpOk("http://127.0.0.1:" + HTTP_PORT + "/exec?query=select+1&telemetry=delivered");
+                    Assert.assertEquals(Long.MIN_VALUE, activity.getLastDeliveryMicros());
+                    assertHttpOk("http://127.0.0.1:" + HTTP_PORT + "/exec?query=select+1&src=con&telemetry=delivered");
+                    Assert.assertTrue(activity.getLastDeliveryMicros() > 0L);
+
+                    Assert.assertTrue(serverMain.closeBy(System.nanoTime() + TimeUnit.SECONDS.toNanos(10)));
+                    logCapture.waitFor("telemetry sender stopped");
+                } finally {
+                    logCapture.stop();
+                }
+                Assert.assertNull(TestUtils.findThread(DNS_THREAD));
+                TestUtils.assertEventually(() -> Assert.assertNull(TestUtils.findThread(WORKER_THREAD)));
+                collector.assertNoError();
+                Assert.assertTrue(collector.requests.size() >= 2);
+                Assert.assertEquals("/v1/telemetry/add-ent", collector.requests.get(0).path);
+                TestUtils.assertContains(collector.requests.get(0).headersLower, "content-type: application/json");
+                TestUtils.assertContains(collector.requests.get(0).headersLower, "user-agent: questdb-server/");
+                TestUtils.assertContains(collector.requests.get(0).body, "\"releaseType\":\"OSS\"");
+                TestUtils.assertContains(collector.requests.get(0).body, "\"sender\":\"server\"");
+                Assert.assertEquals("/v1/telemetry/config", collector.requests.get(1).path);
+                Assert.assertEquals(1, collector.connectionsAccepted.get());
+            }
+        });
+    }
+
+    @Test(timeout = 30_000)
+    public void testTelemetryCodecEncodingParsingZeroAllocAndCaps() throws Exception {
+        assertMemoryLeak(() -> {
+            final TelemetryReader.InstanceRow row = new TelemetryReader.InstanceRow();
+            try (CairoEngine engine = new CairoEngine(new DefaultCairoConfiguration(root));
+                 SqlExecutionContextImpl sqlCtx = new SqlExecutionContextImpl(engine, 1)) {
+                sqlCtx.with(engine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(), null, null);
+                engine.execute(TELEMETRY_CONFIG_DDL, sqlCtx);
+                engine.execute("INSERT INTO telemetry_config VALUES ('0x1a2b'::long256, true, '10.3.1', 'Linux', NULL, "
+                        + "'', 'prod\"a\\b', 'line1\n日本語')", sqlCtx);
+                try (TelemetryReader reader = new TelemetryReader(engine, 10_000L)) {
+                    Assert.assertEquals(ReadStatus.OK, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
+                }
+            }
+
+            try (TelemetryCodec codec = new TelemetryCodec(1024 * 1024);
+                 DirectUtf8Sink replyBuf = new DirectUtf8Sink(256)) {
+                Assert.assertTrue(codec.encodeAddEnt(row, "EE"));
+                Assert.assertEquals(
+                        "{\"id\":\"0x1a2b\",\"enabled\":true,\"version\":\"10.3.1\",\"os\":\"Linux\",\"package\":null,"
+                                + "\"instance_name\":\"\",\"instance_type\":\"prod\\\"a\\\\b\",\"instance_desc\":\"line1\\n日本語\","
+                                + "\"releaseType\":\"EE\",\"sender\":\"server\"}",
+                        Utf8s.toString(codec.getBody())
+                );
+
+                Assert.assertTrue(codec.encodeConfig(row));
+                Assert.assertEquals(
+                        "{\"id\":\"0x1a2b\",\"enabled\":true,\"version\":\"10.3.1\",\"os\":\"Linux\",\"package\":null,"
+                                + "\"instance_name\":\"\",\"instance_type\":\"prod\\\"a\\\\b\",\"instance_desc\":\"line1\\n日本語\"}",
+                        Utf8s.toString(codec.getBody())
+                );
+
+                codec.beginAddBody();
+                Assert.assertFalse(codec.finishAddBody(row));
+
+                codec.beginAddBody();
+                Assert.assertTrue(codec.getUsageRowSink().onRow(1_000_000L, (short) 1000, (short) 42));
+                Assert.assertTrue(codec.getUsageRowSink().onRow(2_000_000L, (short) 20, (short) 3));
+                Assert.assertTrue(codec.finishAddBody(row));
+                Assert.assertEquals(
+                        "{\"columns\":[{\"name\":\"cast\",\"type\":\"LONG\"},{\"name\":\"cast1\",\"type\":\"SHORT\"},"
+                                + "{\"name\":\"cast2\",\"type\":\"SHORT\"}],"
+                                + "\"dataset\":[[\"1000000\",1000,42],[\"2000000\",20,3]],"
+                                + "\"id\":\"0x1a2b\",\"version\":\"10.3.1\",\"os\":\"Linux\",\"package\":null,\"sender\":\"server\"}",
+                        Utf8s.toString(codec.getBody())
+                );
+                codec.resetCapacity();
+
+                final long expectedUtcMicros = Micros.toMicros(2026, false, 15, 3, 12, 30, 45, 0, 0);
+                final long expectedFracMicros = Micros.toMicros(2026, false, 15, 3, 12, 30, 45, 123, 456);
+                final Object[][] validReplies = {
+                        {"{}", false, Long.MIN_VALUE},
+                        {"{\"lastUpdated\":null}", false, Long.MIN_VALUE},
+                        {"{\"note\":\"日本語\",\"lastUpdated\":null}", false, Long.MIN_VALUE},
+                        {"{\"lastUpdated\":\"2026-03-15T12:30:45Z\"}", true, expectedUtcMicros},
+                        {"{\"lastUpdated\":\"2026-03-15T12:30:45.123456Z\"}", true, expectedFracMicros},
+                        {"{\"lastUpdated\":\"2026-03-15T12:30:45.123456789Z\"}", true, expectedFracMicros},
+                        {"{\"lastUpdated\":\"2026-03-15T14:30:45+02:00\"}", true, expectedUtcMicros},
+                        {"{\"lastUpdated\":\"2026-03-15T14:30:45+0200\"}", true, expectedUtcMicros},
+                        {"{\"lastUpdated\":\"2026-03-15T07:00:45-05:30\"}", true, expectedUtcMicros},
+                        {"{\"note\":\"日本語\",\"nested\":[1,{\"lastUpdated\":\"2020-01-01T00:00:00Z\"}],\"lastUpdated\":\"2026-03-15T12:30:45Z\"} \t\r\n", true, expectedUtcMicros}
+                };
+                for (Object[] c : validReplies) {
+                    replyBuf.clear();
+                    replyBuf.put((String) c[0]);
+                    Assert.assertTrue((String) c[0], codec.parseConfigReply(replyBuf));
+                    Assert.assertEquals((String) c[0], c[1], codec.hasParsedCursor());
+                    Assert.assertEquals((String) c[0], c[2], codec.getParsedCursorMicros());
+                }
+
+                final String[] invalidReplies = {
+                        "", "   ", "null", "123", "[]", "[1,2]", "{",
+                        "{\"a\"}", "{\"lastUpdated\"}", "{\"a\":1,\"b\"}",
+                        "{},\"k\":{\"lastUpdated\":\"2026-03-15T12:30:45Z\"}",
+                        "[],\"k\":{\"lastUpdated\":\"2026-03-15T12:30:45Z\"}",
+                        "{},\"lastUpdated\":\"2026-03-15T12:30:45Z\"",
+                        "{\"lastUpdated\":\"2026-03-15T12:30:45Z\"},",
+                        "{\"lastUpdated\":\"2026-03-15T12:30:45Z\"}{}",
+                        "{\"lastUpdated\":\"2026-03-15T12:30:45Z\"} x",
+                        "{\"lastUpdated\":\"null\"}", "{\"lastUpdated\":\"\"}",
+                        "{\"lastUpdated\":123}", "{\"lastUpdated\":true}",
+                        "{\"lastUpdated\":{}}", "{\"lastUpdated\":[]}",
+                        "{\"lastUpdated\":\"2026-03-15 12:30:45Z\"}",
+                        "{\"lastUpdated\":\"2026-03-15T12:30:45\"}",
+                        "{\"lastUpdated\":\"2026-03-15T12:30:45z\"}",
+                        "{\"lastUpdated\":\"2026-03-15T12:30:45.Z\"}",
+                        "{\"lastUpdated\":\"2026-03-15T12:30:45.123\"}",
+                        "{\"lastUpdated\":\"2026-03-15T12:30:45.1234567890Z\"}",
+                        "{\"lastUpdated\":\"2026-03-15T12:30:45+2:00\"}",
+                        "{\"lastUpdated\":\"2026-03-15T12:30:45+02:00:00\"}",
+                        "{\"lastUpdated\":\"2026-02-30T12:30:45Z\"}",
+                        "{\"lastUpdated\":\"2026-03-15T12:30:45+25:00\"}",
+                        "{\"lastUpdated\":\"bad\",\"lastUpdated\":\"2026-03-15T12:30:45Z\"}"
+                };
+                for (String invalid : invalidReplies) {
+                    replyBuf.clear();
+                    replyBuf.put(invalid);
+                    Assert.assertFalse(invalid, codec.parseConfigReply(replyBuf));
+                    Assert.assertFalse(invalid, codec.hasParsedCursor());
+                    Assert.assertEquals(invalid, Long.MIN_VALUE, codec.getParsedCursorMicros());
+                }
+
+                Assert.assertEquals(-1L, TelemetryCodec.parseRetryAfterMillis(null));
+                Assert.assertEquals(-1L, TelemetryCodec.parseRetryAfterMillis(new Utf8String("")));
+                Assert.assertEquals(-1L, TelemetryCodec.parseRetryAfterMillis(new Utf8String(" \t ")));
+                Assert.assertEquals(0L, TelemetryCodec.parseRetryAfterMillis(new Utf8String("0")));
+                Assert.assertEquals(120_000L, TelemetryCodec.parseRetryAfterMillis(new Utf8String("120")));
+                Assert.assertEquals(45_000L, TelemetryCodec.parseRetryAfterMillis(new Utf8String(" \t 45 \t ")));
+                Assert.assertEquals(-1L, TelemetryCodec.parseRetryAfterMillis(new Utf8String("-1")));
+                Assert.assertEquals(-1L, TelemetryCodec.parseRetryAfterMillis(new Utf8String("12s")));
+                Assert.assertEquals(-1L, TelemetryCodec.parseRetryAfterMillis(new Utf8String("Wed, 21 Oct 2026 07:28:00 GMT")));
+                Assert.assertEquals(9_223_372_036_854_775_000L, TelemetryCodec.parseRetryAfterMillis(new Utf8String("9223372036854775")));
+                Assert.assertEquals(Long.MAX_VALUE, TelemetryCodec.parseRetryAfterMillis(new Utf8String("9223372036854776")));
+                Assert.assertEquals(Long.MAX_VALUE, TelemetryCodec.parseRetryAfterMillis(new Utf8String("99999999999999999999999")));
+                Assert.assertEquals(-1L, TelemetryCodec.parseRetryAfterMillis(new Utf8String("99999999999999999999999x")));
+
+                Assert.assertEquals(200, TelemetryCodec.parseStatusCode(new Utf8String("HTTP/1.1 200 OK"), new Utf8String("200")));
+                Assert.assertEquals(429, TelemetryCodec.parseStatusCode(new Utf8String("HTTP/1.0 429 Too Many"), new Utf8String("429")));
+                Assert.assertEquals(-1, TelemetryCodec.parseStatusCode(new Utf8String("HTTP/2 200"), new Utf8String("200")));
+                Assert.assertEquals(-1, TelemetryCodec.parseStatusCode(new Utf8String("HTTP/1.1 099 Bad"), new Utf8String("099")));
+                Assert.assertEquals(-1, TelemetryCodec.parseStatusCode(new Utf8String("HTTP/1.1 20 OK"), new Utf8String("20")));
+                Assert.assertEquals(-1, TelemetryCodec.parseStatusCode(new Utf8String("HTTP/1.1 20a OK"), new Utf8String("20a")));
+                Assert.assertEquals(-1, TelemetryCodec.parseStatusCode(new Utf8String("HTTP/1.1 "), null));
+
+                replyBuf.clear();
+                replyBuf.put("{\"lastUpdated\":\"2026-03-15T12:30:45Z\"}");
+                final Utf8String retryHeader = new Utf8String("120");
+                final Utf8String protoLine = new Utf8String("HTTP/1.1 200 OK");
+                final Utf8String code200 = new Utf8String("200");
+                for (int i = 0; i < 256; i++) {
+                    Assert.assertTrue(codec.encodeAddEnt(row, "EE"));
+                    Assert.assertTrue(codec.encodeConfig(row));
+                    codec.beginAddBody();
+                    Assert.assertTrue(codec.getUsageRowSink().onRow(1_000_000L, (short) 1000, (short) 42));
+                    Assert.assertTrue(codec.finishAddBody(row));
+                    Assert.assertTrue(codec.parseConfigReply(replyBuf));
+                    Assert.assertEquals(120_000L, TelemetryCodec.parseRetryAfterMillis(retryHeader));
+                    Assert.assertEquals(200, TelemetryCodec.parseStatusCode(protoLine, code200));
+                    codec.resetCapacity();
+                }
+                try (TestUtils.ThreadMetricsScope<ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+                    final ThreadMXBean bean = scope.getBean();
+                    long minAllocated = Long.MAX_VALUE;
+                    for (int round = 0; round < 8; round++) {
+                        final long allocBefore = bean.getCurrentThreadAllocatedBytes();
+                        for (int i = 0; i < 64; i++) {
+                            codec.encodeAddEnt(row, "EE");
+                            codec.encodeConfig(row);
+                            codec.beginAddBody();
+                            codec.getUsageRowSink().onRow(1_000_000L, (short) 1000, (short) 42);
+                            codec.finishAddBody(row);
+                            codec.parseConfigReply(replyBuf);
+                            TelemetryCodec.parseRetryAfterMillis(retryHeader);
+                            TelemetryCodec.parseStatusCode(protoLine, code200);
+                            codec.resetCapacity();
+                        }
+                        minAllocated = Math.min(minAllocated, bean.getCurrentThreadAllocatedBytes() - allocBefore);
+                        if (minAllocated == 0L) {
+                            break;
+                        }
+                    }
+                    Assert.assertEquals(0L, minAllocated);
+                }
+            }
+
+            try (TelemetryCodec tiny = new TelemetryCodec(64)) {
+                Assert.assertFalse(tiny.encodeAddEnt(row, "EE"));
+                Assert.assertFalse(tiny.encodeConfig(row));
+                tiny.beginAddBody();
+                Assert.assertFalse(tiny.getUsageRowSink().onRow(1_000_000L, (short) 1000, (short) 1));
+                Assert.assertFalse(tiny.finishAddBody(row));
+            }
+            try (TelemetryCodec rowOverflow = new TelemetryCodec(150)) {
+                rowOverflow.beginAddBody();
+                Assert.assertTrue(rowOverflow.getUsageRowSink().onRow(1_000_000L, (short) 1000, (short) 1));
+                Assert.assertFalse(rowOverflow.getUsageRowSink().onRow(2_000_000L, (short) 2000, (short) 2));
+                Assert.assertFalse(rowOverflow.finishAddBody(row));
+            }
+            try (TelemetryCodec trailerOverflow = new TelemetryCodec(200)) {
+                trailerOverflow.beginAddBody();
+                Assert.assertTrue(trailerOverflow.getUsageRowSink().onRow(1_000_000L, (short) 1000, (short) 1));
+                Assert.assertFalse(trailerOverflow.finishAddBody(row));
+            }
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testTelemetryReaderInstanceUsageBoundsAndCancellation() throws Exception {
+        final TelemetryReader.InstanceRow a = new TelemetryReader.InstanceRow();
+        final TelemetryReader.InstanceRow b = new TelemetryReader.InstanceRow();
+        Assert.assertTrue(a.equalsRow(b));
+        a.id.setAll(1, 2, 3, 4);
+        a.isEnabled = true;
+        Assert.assertFalse(a.equalsRow(b));
+        b.copyFrom(a);
+        b.copyFrom(b);
+        Assert.assertTrue(a.equalsRow(b));
+        b.isEnabled = false;
+        Assert.assertFalse(a.equalsRow(b));
+        Assert.assertFalse(b.equalsRow(a));
+        b.isEnabled = true;
+        b.id.setAll(9, 2, 3, 4);
+        Assert.assertFalse(a.equalsRow(b));
+        Assert.assertFalse(b.equalsRow(a));
+        b.id.setAll(1, 9, 3, 4);
+        Assert.assertFalse(a.equalsRow(b));
+        Assert.assertFalse(b.equalsRow(a));
+        b.id.setAll(1, 2, 9, 4);
+        Assert.assertFalse(a.equalsRow(b));
+        Assert.assertFalse(b.equalsRow(a));
+        b.id.setAll(1, 2, 3, 9);
+        Assert.assertFalse(a.equalsRow(b));
+        Assert.assertFalse(b.equalsRow(a));
+        b.id.setAll(1, 2, 3, 4);
+        Assert.assertTrue(a.equalsRow(b));
+        a.clear();
+        Assert.assertTrue(Long256Impl.isNull(a.id.getLong0(), a.id.getLong1(), a.id.getLong2(), a.id.getLong3()));
+        Assert.assertFalse(a.isEnabled);
+
+        assertMemoryLeak(() -> {
+            final AtomicLong cbClock = new AtomicLong(0L);
+            final AtomicInteger cbClockReads = new AtomicInteger();
+            final AtomicBoolean isClosingOnClockRead = new AtomicBoolean();
+            final AtomicReference<CairoEngine> engineRef = new AtomicReference<>();
+
+            final DefaultCairoConfiguration config = new DefaultCairoConfiguration(root) {
+                @Override
+                public @NotNull SqlExecutionCircuitBreakerConfiguration getCircuitBreakerConfiguration() {
+                    return new DefaultSqlExecutionCircuitBreakerConfiguration() {
+                        @Override
+                        public int getCircuitBreakerThrottle() {
+                            return 1;
+                        }
+
+                        @Override
+                        public @NotNull MillisecondClock getClock() {
+                            return () -> {
+                                if (cbClockReads.getAndIncrement() == 0) {
+                                    return 0L;
+                                }
+                                if (isClosingOnClockRead.get()) {
+                                    engineRef.get().setClosing(true);
+                                }
+                                return cbClock.get();
+                            };
+                        }
+                    };
+                }
+
+                @Override
+                public CharSequence getSystemTableNamePrefix() {
+                    return "custom.";
+                }
+            };
+
+            try (CairoEngine engine = new CairoEngine(config);
+                 SqlExecutionContextImpl sqlCtx = new SqlExecutionContextImpl(engine, 1)) {
+                engineRef.set(engine);
+                sqlCtx.with(config.getFactoryProvider().getSecurityContextFactory().getRootContext(), null, null);
                 final TelemetryReader.InstanceRow row = new TelemetryReader.InstanceRow();
-                for (String[] c : valid) {
-                    f.uploader.configReply = c[0];
-                    Assert.assertEquals(c[0], TelemetryUploader.SendResult.OK, f.uploader.sendConfig(row));
-                    Assert.assertEquals(c[0], c[1] != null, f.uploader.hasParsedCursor());
-                    if (c[1] != null) {
-                        Assert.assertEquals(c[0], micros(c[1]), f.uploader.getParsedCursorMicros());
-                    }
-                }
-                for (String reply : invalid) {
-                    f.uploader.configReply = reply;
-                    Assert.assertEquals(reply, TelemetryUploader.SendResult.FAILED, f.uploader.sendConfig(row));
-                    Assert.assertFalse(reply, f.uploader.hasParsedCursor());
-                }
-                // a non-2xx reply fails even with a valid body
-                f.uploader.configReply = "{\"lastUpdated\":null}";
-                f.uploader.status = 302;
-                Assert.assertEquals(TelemetryUploader.SendResult.FAILED, f.uploader.sendConfig(row));
-                f.uploader.status = 199;
-                Assert.assertEquals(TelemetryUploader.SendResult.FAILED, f.uploader.sendConfig(row));
 
-                // an /add body without rows is never sent
-                f.uploader.status = 200;
-                final int requests = f.uploader.requestCount;
-                f.uploader.beginAddBody();
-                Assert.assertEquals(TelemetryUploader.SendResult.FAILED, f.uploader.sendPreparedAdd());
-                Assert.assertEquals(-1, f.uploader.getLastRetryAfterMillis());
-                Assert.assertTrue(f.uploader.getUsageRowSink().onRow(1, (short) 2, (short) 3));
-                Assert.assertTrue(f.uploader.finishAddBody(row));
-                Assert.assertEquals(TelemetryUploader.SendResult.OK, f.uploader.sendPreparedAdd());
-                Assert.assertEquals(requests + 1, f.uploader.requestCount);
-            }
-        });
-    }
+                try (TelemetryReader reader = new TelemetryReader(engine, 10_000L)) {
+                    Assert.assertEquals(ReadStatus.TABLE_UNAVAILABLE, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
 
-    @Test
-    public void testConsoleGateAndCursorRefresh() throws Exception {
-        assertMemoryLeak(() -> {
-            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false)) {
-                f.insertInstanceRow();
-                final ConsoleActivity console = f.engine.getConsoleActivity();
-                long t = f.runFirstCycle();
-                Assert.assertEquals("/add-ent,/config,", f.uploader.paths.toString());
+                    engine.execute(TELEMETRY_CONFIG_DDL, sqlCtx);
+                    Assert.assertEquals(ReadStatus.EMPTY, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
 
-                // a delivery exactly 75 min before the cycle skips it
-                t += HOUR;
-                f.recordDelivery(console, t - 75 * MINUTE);
-                f.assertCycle(t, "");
-                // 75 min + 1 us sends again, and the new delivery forces /config; no rows means no /add
-                t += HOUR;
-                f.recordDelivery(console, t - 75 * MINUTE - 1);
-                f.assertCycle(t, "/config,");
-                // a backward clock step within the window keeps the console active
-                t += HOUR;
-                f.recordDelivery(console, t + 75 * MINUTE);
-                f.assertCycle(t, "");
-                // a step beyond the window does not silence telemetry
-                t += HOUR;
-                f.recordDelivery(console, t + 75 * MINUTE + 1);
-                f.assertCycle(t, "/config,");
+                    engine.execute("INSERT INTO telemetry_config VALUES (NULL, true, '1.0', 'Linux', NULL, '', 't', 'd')", sqlCtx);
+                    Assert.assertEquals(ReadStatus.EMPTY, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
 
-                // a delivery that arrives during /add forces /config once the console goes quiet
-                f.execute("INSERT INTO telemetry VALUES ('2026-01-02T04:30:00.000000Z', 7, 1)");
-                t += HOUR;
-                f.recordDelivery(console, t - 10 * HOUR);
-                f.uploader.onAdd = console::recordDelivery;
-                f.assertCycle(t, "/config,/add,");
-                f.uploader.onAdd = null;
-                Assert.assertEquals(t, console.getLastDeliveryMicros());
-                // the collector now reports the row it ingested
-                f.uploader.configReply = "{\"lastUpdated\":\"2026-01-02T04:30:00Z\"}";
-                t += HOUR;
-                f.assertCycle(t, "");
-                t += HOUR;
-                f.assertCycle(t, "/config,");
-
-                // lastUpdated null with no rows keeps asking /config until a cursor exists
-                f.execute("INSERT INTO telemetry VALUES ('2026-01-02T05:10:00.000000Z', 7, 1)");
-                f.uploader.status = 500;
-                t += HOUR;
-                f.assertCycle(t, "/add,");
-                f.execute("TRUNCATE TABLE telemetry");
-                f.uploader.status = 200;
-                f.uploader.configReply = "{\"lastUpdated\":null}";
-                t += HOUR;
-                f.assertCycle(t, "/config,");
-                t += HOUR;
-                f.assertCycle(t, "/config,");
-                t += HOUR;
-                f.assertCycle(t, "/config,");
-            }
-        });
-    }
-
-    @Test
-    public void testEnterpriseDisabledModeAndAddEntTriggers() throws Exception {
-        assertMemoryLeak(() -> {
-            try (Fixture f = new Fixture("__sys", "EE", 1024 * 1024, false)) {
-                f.telemetryConfiguration.isEnabled = false;
-                f.insertInstanceRow();
-                final long t1 = f.runFirstCycle();
-                Assert.assertEquals("/add-ent,", f.uploader.paths.toString());
-                TestUtils.assertEquals("{" + INSTANCE_FIELDS + ",\"releaseType\":\"EE\",\"sender\":\"server\"}\n", f.uploader.bodies);
-
-                // the same row is not sent again until the heartbeat is due, 24 h by default
-                long t = t1 + HOUR;
-                f.telemetryConfiguration.heartbeatMicros = t - t1 + 1;
-                f.assertCycle(t, "");
-                t += HOUR;
-                f.telemetryConfiguration.heartbeatMicros = t - t1;
-                f.assertCycle(t, "/add-ent,");
-
-                // a change in any single column of the latest row makes /add-ent due, an identical row does not
-                f.telemetryConfiguration.heartbeatMicros = 1000 * HOUR;
-                final String[] rows = {
-                        "'0x01'::long256, true, '9.9.9', 'Linux', NULL, '', 'q\"b\\s\t', 'caf\u00e9 \uD83D\uDE80'",
-                        "'0x01'::long256, false, '9.9.9', 'Linux', NULL, '', 'q\"b\\s\t', 'caf\u00e9 \uD83D\uDE80'",
-                        "'0x01'::long256, false, '9.9.8', 'Linux', NULL, '', 'q\"b\\s\t', 'caf\u00e9 \uD83D\uDE80'",
-                        "'0x01'::long256, false, '9.9.8', 'Darwin', NULL, '', 'q\"b\\s\t', 'caf\u00e9 \uD83D\uDE80'",
-                        "'0x01'::long256, false, '9.9.8', 'Darwin', '', '', 'q\"b\\s\t', 'caf\u00e9 \uD83D\uDE80'",
-                        "'0x01'::long256, false, '9.9.8', 'Darwin', '', NULL, 'q\"b\\s\t', 'caf\u00e9 \uD83D\uDE80'",
-                        "'0x01'::long256, false, '9.9.8', 'Darwin', '', NULL, 'x', 'caf\u00e9 \uD83D\uDE80'",
-                        "'0x01'::long256, false, '9.9.8', 'Darwin', '', NULL, 'x', 'y'",
-                };
-                for (String values : rows) {
-                    f.execute("INSERT INTO telemetry_config VALUES (" + values + ")");
-                    t += HOUR;
-                    f.assertCycle(t, "/add-ent,");
-                    f.execute("INSERT INTO telemetry_config VALUES (" + values + ")");
-                    t += HOUR;
-                    f.assertCycle(t, "");
-                }
-
-                // an /add-ent failure backs off, its recovery resets the backoff
-                f.execute("INSERT INTO telemetry_config VALUES ('0x02'::long256, true, '1', '2', '3', '4', '5', '6')");
-                f.uploader.status = 503;
-                t += HOUR;
-                f.assertCycle(t, "/add-ent,");
-                f.uploader.status = 200;
-                t += HOUR;
-                f.assertNotRunBefore(t);
-                f.assertCycle(t, "/add-ent,");
-                f.uploader.status = 500;
-                f.execute("INSERT INTO telemetry_config VALUES ('0x03'::long256, true, '1', '2', '3', '4', '5', '6')");
-                t += HOUR;
-                f.assertCycle(t, "/add-ent,");
-                f.assertNotRunBefore(t + HOUR);
-            }
-        });
-    }
-
-    @Test
-    public void testFailureBackoffRetryAfterAndPayloadCap() throws Exception {
-        assertMemoryLeak(() -> {
-            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false)) {
-                // the Retry-After table below spans more than the 24 h heartbeat
-                f.telemetryConfiguration.heartbeatMicros = 1000 * HOUR;
-                f.insertInstanceRow();
-                f.uploader.status = 500;
-                long t = f.runFirstCycle();
-                Assert.assertEquals("/add-ent,", f.uploader.paths.toString());
-                // waits after each failure: 1, 2, 4, 8, 16, 24, 24, 24 h
-                final long[] backoffHours = {1, 2, 4, 8, 16, 24, 24};
-                for (long hours : backoffHours) {
-                    t += hours * HOUR;
-                    f.assertNotRunBefore(t);
-                    f.assertCycle(t, "/add-ent,");
-                }
-                // one success resets the backoff
-                f.uploader.status = 200;
-                t += 24 * HOUR;
-                f.assertNotRunBefore(t);
-                f.assertCycle(t, "/add-ent,/config,");
-                f.uploader.status = 500;
-                f.execute("INSERT INTO telemetry VALUES ('2026-01-02T04:30:00.000000Z', 7, 1)");
-                t += HOUR;
-                f.assertCycle(t, "/add,");
-
-                // status, Retry-After ms, expected wait; the backoff step advances on every failure
-                final long[][] retryAfter = {
-                        {429, 60_000L, 2 * HOUR},              // shorter than the 2 h backoff
-                        {500, 5 * 3_600_000L, 4 * HOUR},       // ignored on 500
-                        {429, 10 * 3_600_000L, 10 * HOUR},     // longer than the 8 h backoff
-                        {503, 48 * 3_600_000L, 24 * HOUR},     // capped at 24 h
-                        {503, Long.MAX_VALUE, 24 * HOUR},      // no overflow
-                };
-                long wait = HOUR;
-                for (long[] c : retryAfter) {
-                    f.uploader.status = (int) c[0];
-                    f.uploader.retryAfterMillis = c[1];
-                    t += wait;
-                    f.assertNotRunBefore(t);
-                    f.assertCycle(t, "/config,");
-                    wait = c[2];
-                }
-                f.uploader.status = 200;
-                f.uploader.retryAfterMillis = -1;
-                t += wait;
-                f.assertNotRunBefore(t);
-                f.assertCycle(t, "/config,/add,");
-                // Retry-After 0 keeps the 1 h backoff
-                f.uploader.status = 429;
-                f.uploader.retryAfterMillis = 0;
-                final long nextHourRow = micros("2026-01-09T06:10:00Z");
-                f.execute("INSERT INTO telemetry VALUES ('2026-01-09T06:10:00.000000Z', 7, 1)");
-                t += HOUR;
-                f.assertCycle(t, "/add,");
-                t += HOUR;
-                f.assertNotRunBefore(t);
-
-                // an /add-ent success is kept when /config fails later in the cycle, and the cursor stays
-                f.uploader.status = 200;
-                f.uploader.retryAfterMillis = -1;
-                f.uploader.failPath = "/config";
-                f.execute("INSERT INTO telemetry_config VALUES ('0x05'::long256, true, '1', '2', '3', '4', '5', '6')");
-                f.assertCycle(t, "/add-ent,/config,");
-                f.uploader.failPath = null;
-                // the collector reports the row it ingested before the failures; the cursor moves to the next hour boundary
-                f.uploader.configReply = "{\"lastUpdated\":\"2026-01-02T04:30:00Z\"}";
-                t += 2 * HOUR;
-                f.assertNotRunBefore(t);
-                f.assertCycle(t, "/config,/add,");
-                TestUtils.assertContains(f.uploader.bodies, "\"dataset\":[[\"" + nextHourRow + "\",7,1]]");
-            }
-
-            // the /add body cap: the exact cap passes, one byte less fails, an overflow stops the scan
-            final String dataset = "[\"" + micros("2026-01-02T04:00:00Z") + "\",7,1]";
-            final String trailer = "],\"id\":\"" + ID + "\",\"version\":\"1\",\"os\":\"2\",\"package\":\"3\",\"sender\":\"server\"}";
-            final int bodySize = ADD_COLUMNS.length() + dataset.length() + trailer.length();
-            for (int delta = 0; delta < 2; delta++) {
-                try (Fixture f = new Fixture("__sys", "OSS", bodySize - delta, false)) {
-                    f.execute("INSERT INTO telemetry_config VALUES ('" + ID + "'::long256, true, '1', '2', '3', '4', '5', '6')");
-                    f.execute("INSERT INTO telemetry VALUES ('2026-01-02T04:00:00.000000Z', 7, 1)");
-                    f.runFirstCycle();
-                    Assert.assertEquals(delta == 0 ? "/add-ent,/config,/add," : "/add-ent,/config,", f.uploader.paths.toString());
-                    if (delta == 0) {
-                        TestUtils.assertContains(f.uploader.bodies, ADD_COLUMNS + dataset + trailer);
-                    }
-                }
-            }
-            try (Fixture f = new Fixture("__sys", "OSS", 400, false)) {
-                f.execute("INSERT INTO telemetry_config VALUES ('" + ID + "'::long256, true, '1', '2', '3', '4', '5', '6')");
-                f.execute("INSERT INTO telemetry SELECT '2026-01-02T04:00:00.000000Z'::timestamp + x, 7, 1 FROM long_sequence(100)");
-                f.runFirstCycle();
-                Assert.assertEquals("/add-ent,/config,", f.uploader.paths.toString());
-                // the overflow is a failure: the second one backs off 2 h, where a skip would wait the 1 h interval
-                f.assertNotRunBefore(T0 + 2 * MINUTE + HOUR);
-                f.assertCycle(T0 + 2 * MINUTE + HOUR, "/config,");
-                f.assertNotRunBefore(T0 + 2 * MINUTE + 3 * HOUR);
-                // an overflowed /add body is never sent
-                Assert.assertEquals(TelemetryUploader.SendResult.FAILED, f.uploader.sendPreparedAdd());
-                // an /add-ent body over the cap fails before any request
-                f.execute("INSERT INTO telemetry_config SELECT '" + ID + "'::long256, true, '" + "v".repeat(400) + "', '2', '3', '4', '5', '6' FROM long_sequence(1)");
-                f.assertCycle(f.clock.micros + HOUR, "");
-            }
-        });
-    }
-
-    @Test
-    public void testFullCyclePayloadsAndSystemTablePrefixes() throws Exception {
-        assertMemoryLeak(() -> {
-            for (String prefix : new String[]{"__sys", "sys."}) {
-                try (Fixture f = new Fixture(prefix, "OSS", 1024 * 1024, false)) {
-                    f.insertInstanceRow();
-                    f.execute("INSERT INTO \"" + f.walTable + "\" (created, rowCount, latency) VALUES "
-                            + "('2026-01-02T03:10:00.000000Z', 1500, 2500.0), ('2026-01-02T03:20:00.000000Z', 600, 700.0), "
-                            + "('2026-01-02T05:00:00.000000Z', 1000, 4200.0), ('2026-01-02T05:10:00.000000Z', 2100, 2500.0)");
-                    f.execute("INSERT INTO telemetry VALUES ('2026-01-02T04:00:00.000001Z', 100, 1), ('2026-01-02T04:21:00.000000Z', 101, 2), "
-                            + "('2026-01-02T05:00:00.000000Z', 102, 3)");
-                    final long h3 = micros("2026-01-02T03:00:00Z");
-                    final long t1 = micros("2026-01-02T04:00:00.000001Z");
-                    final long t2 = micros("2026-01-02T04:21:00Z");
-                    final long h5 = micros("2026-01-02T05:00:00Z");
-                    final long h6 = micros("2026-01-02T06:00:00Z");
-                    // first cycle runs at 05:02: only complete hours (< 05:00) are sent, never the in-progress 05:00 hour
-                    f.telemetryConfiguration.intervalMicros = 30 * MINUTE;
-                    long t = f.runFirstCycle();
-                    Assert.assertEquals(prefix, "/add-ent,/config,/add,", f.uploader.paths.toString());
-                    // ceil(2100 / 1000) = 3 thousand rows, 2 transactions, max latency 2.5 s truncated to 2
-                    TestUtils.assertEquals(
-                            "{" + INSTANCE_FIELDS + ",\"releaseType\":\"OSS\",\"sender\":\"server\"}\n"
-                                    + "{" + INSTANCE_FIELDS + "}\n"
-                                    + ADD_COLUMNS
-                                    + "[\"" + h3 + "\",1000,3],[\"" + h3 + "\",2000,2],[\"" + h3 + "\",3000,2],"
-                                    + "[\"" + t1 + "\",100,1],[\"" + t2 + "\",101,2]"
-                                    + ADD_TRAILER + "\n",
-                            f.uploader.bodies
-                    );
-                    TestUtils.assertEquals("questdb-server/1.2.3|application/json\n", f.uploader.headers);
-
-                    // more WAL rows land in hour 05:00 before it closes; a cycle still inside hour 05:00 sends nothing
-                    f.execute("INSERT INTO \"" + f.walTable + "\" (created, rowCount, latency) VALUES ('2026-01-02T05:40:00.000000Z', 3000, 1200.0)");
-                    f.telemetryConfiguration.intervalMicros = HOUR;
-                    f.assertCycle(h5 + 59 * MINUTE, "");
-
-                    // once hour 05:00 closes (at 06:59), the complete 05:00 bucket and exact-boundary 05:00 rows are sent once;
-                    // rows at 06:00:00 are held for the next hour
-                    f.execute("INSERT INTO \"" + f.walTable + "\" (created, rowCount, latency) VALUES ('2026-01-02T06:00:00.000000Z', 1200, 3500.0)");
-                    f.execute("INSERT INTO telemetry VALUES ('2026-01-02T06:00:00.000000Z', 103, 4)");
-                    t = h5 + 59 * MINUTE + HOUR;
-                    f.assertCycle(t, "/add,");
-                    TestUtils.assertEquals(
-                            ADD_COLUMNS
-                                    + "[\"" + h5 + "\",1000,7],[\"" + h5 + "\",2000,3],[\"" + h5 + "\",3000,4],"
-                                    + "[\"" + h5 + "\",102,3]"
-                                    + ADD_TRAILER + "\n",
-                            f.uploader.bodies
-                    );
-
-                    // idle cycles never re-post the 05:00 bucket or move the cursor backwards
-                    t += HOUR;
-                    f.assertCycle(t, "/add,");
-                    TestUtils.assertEquals(
-                            ADD_COLUMNS
-                                    + "[\"" + h6 + "\",1000,2],[\"" + h6 + "\",2000,1],[\"" + h6 + "\",3000,3],"
-                                    + "[\"" + h6 + "\",103,4]"
-                                    + ADD_TRAILER + "\n",
-                            f.uploader.bodies
-                    );
-                    t += HOUR;
-                    f.assertCycle(t, "");
-                    t += HOUR;
-                    f.assertCycle(t, "");
-
-                    // refreshing /config with an hour bucket timestamp (05:00) or mid-hour event (06:00) advances past that hour
-                    final ConsoleActivity console = f.engine.getConsoleActivity();
-                    f.uploader.configReply = "{\"lastUpdated\":\"2026-01-02T06:00:00Z\"}";
-                    t += 2 * HOUR;
-                    f.recordDelivery(console, t - 2 * HOUR);
-                    f.assertCycle(t, "/config,");
-                    f.uploader.configReply = "{\"lastUpdated\":\"2026-01-02T05:00:00Z\"}";
-                    t += 2 * HOUR;
-                    f.recordDelivery(console, t - 2 * HOUR);
-                    f.assertCycle(t, "/config,/add,");
-                    TestUtils.assertEquals(
-                            "{" + INSTANCE_FIELDS + "}\n"
-                                    + ADD_COLUMNS
-                                    + "[\"" + h6 + "\",1000,2],[\"" + h6 + "\",2000,1],[\"" + h6 + "\",3000,3],"
-                                    + "[\"" + h6 + "\",103,4]"
-                                    + ADD_TRAILER + "\n",
-                            f.uploader.bodies
-                    );
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testLogSilenceAndUnexpectedError() throws Exception {
-        final LogCapture capture = new LogCapture();
-        assertMemoryLeak(() -> {
-            capture.start();
-            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false)) {
-                final long queryErrorsBefore = f.engine.getMetrics().healthMetrics().queryErrorCounter();
-                final String marker = "telemetry-send-log-silence-start";
-                LOG.info().$(marker).$();
-                capture.waitFor(marker);
-                // an empty instance table, a normal cycle, then failures of every kind
-                long t = f.runFirstCycle();
-                Assert.assertEquals("", f.uploader.paths.toString());
-                f.insertInstanceRow();
-                t += HOUR;
-                f.assertCycle(t, "/add-ent,/config,");
-                f.uploader.status = 500;
-                f.execute("INSERT INTO telemetry_config VALUES ('0x05'::long256, true, '1', '2', '3', '4', '5', '6')");
-                t += HOUR;
-                f.assertCycle(t, "/add-ent,");
-                f.uploader.status = 200;
-                f.uploader.configReply = "[]";
-                t += HOUR;
-                f.assertCycle(t, "/add-ent,/config,");
-                f.execute("DROP TABLE telemetry");
-                f.uploader.configReply = "{}";
-                t += 2 * HOUR;
-                f.assertCycle(t, "/config,");
-                final String endMarker = "telemetry-send-log-silence-end";
-                LOG.info().$(endMarker).$();
-                capture.waitFor(endMarker);
-                capture.assertLogged(marker);
-                capture.assertNotLoggedREAfter(marker, " [IECA] i\\.q\\.(TelemetryReader|TelemetryUploader|TelemetrySendJob|g\\.e\\.QueryProgress)");
-                Assert.assertEquals(queryErrorsBefore, f.engine.getMetrics().healthMetrics().queryErrorCounter());
-
-                // an unexpected error is logged, stays inside the job and backs off: third failure, 4 h
-                f.execute("CREATE TABLE telemetry (created TIMESTAMP, event SHORT, origin SHORT) TIMESTAMP(created) PARTITION BY DAY BYPASS WAL");
-                f.uploader.toThrow = new RuntimeException("hook failure");
-                t += HOUR;
-                f.assertCycle(t, "/config,");
-                capture.waitFor("unexpected error in telemetry send cycle");
-                f.uploader.toThrow = null;
-                f.assertNotRunBefore(t + 4 * HOUR);
-            } finally {
-                capture.stop();
-            }
-        });
-    }
-
-    @Test
-    public void testMonotonicSchedulingAcrossWallClockSteps() throws Exception {
-        assertMemoryLeak(() -> {
-            // Production constructor uses System::nanoTime so wall-clock steps never stall schedules or trigger early heartbeats
-            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false)) {
-                f.insertInstanceRow();
-                f.telemetryConfiguration.firstDelayMinMicros = 0;
-                f.telemetryConfiguration.firstDelayMaxMicros = 0;
-                f.telemetryConfiguration.intervalMicros = 0;
-                f.telemetryConfiguration.initialBackoffMicros = 0;
-                f.telemetryConfiguration.maxBackoffMicros = 0;
-                f.telemetryConfiguration.heartbeatMicros = 24 * HOUR;
-                final HookUploader prodUploader = new HookUploader(f.telemetryConfiguration);
-                try (TelemetrySendJob prodJob = new TelemetrySendJob(f.engine, "OSS", prodUploader)) {
-                    Assert.assertTrue(prodJob.run());
-                    Assert.assertEquals("/add-ent,/config,", prodUploader.paths.toString());
-
-                    // Backward wall-clock step beyond the console window unblocks ConsoleActivity without stalling the job
-                    final ConsoleActivity console = f.engine.getConsoleActivity();
-                    f.recordDelivery(console, T0);
-                    prodUploader.paths.clear();
-                    f.clock.micros = T0 - 2 * HOUR;
-                    Assert.assertTrue(prodJob.run());
-                    Assert.assertEquals("/config,", prodUploader.paths.toString());
-
-                    // Forward wall-clock jump past 24 h does not fire an early /add-ent heartbeat
-                    prodUploader.paths.clear();
-                    f.clock.micros = T0 + 48 * HOUR;
-                    Assert.assertTrue(prodJob.run());
-                    Assert.assertEquals("", prodUploader.paths.toString());
-
-                    // Backward wall-clock step during failure backoff does not stall retries
-                    f.recordDelivery(console, T0 - 10 * HOUR);
-                    prodUploader.status = 500;
-                    prodUploader.paths.clear();
-                    Assert.assertTrue(prodJob.run());
-                    Assert.assertEquals("/config,", prodUploader.paths.toString());
-                    prodUploader.status = 200;
-                    prodUploader.paths.clear();
-                    f.clock.micros = T0 - 2 * HOUR;
-                    Assert.assertTrue(prodJob.run());
-                    Assert.assertEquals("/config,", prodUploader.paths.toString());
-                }
-            }
-
-            // Deterministic monotonic clock: exact 1 ns boundaries under backward wall-clock steps,
-            // console-window release, failure backoff, 24 h heartbeat, and cursor integrity
-            final long[] monoNanos = {0L};
-            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false, () -> monoNanos[0])) {
-                f.insertInstanceRow();
-                f.execute("INSERT INTO telemetry VALUES ('2026-01-02T04:10:00.000000Z', 100, 1), ('2026-01-02T05:10:00.000000Z', 101, 2)");
-                final long t0410 = micros("2026-01-02T04:10:00Z");
-                final long t0510 = micros("2026-01-02T05:10:00Z");
-                final long firstCycleNanos = 2 * MINUTE * 1_000L;
-                final long hourNanos = HOUR * 1_000L;
-
-                // Cycle 1 at wall=05:02 sends the 04:10 row and advances cursorMicros to 05:00
-                f.clock.micros = T0 + 2 * MINUTE;
-                monoNanos[0] = firstCycleNanos - 1;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] = firstCycleNanos;
-                f.uploader.paths.clear();
-                f.uploader.bodies.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/add-ent,/config,/add,", f.uploader.paths.toString());
-                TestUtils.assertContains(f.uploader.bodies.toString(), "[\"" + t0410 + "\",100,1]");
-
-                // Backward wall-clock step behind cursorMicros (03:02 < 05:00) keeps cursor intact
-                f.clock.micros = T0 - 2 * HOUR + 2 * MINUTE;
-                monoNanos[0] = firstCycleNanos + hourNanos - 1;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] = firstCycleNanos + hourNanos;
-                f.uploader.paths.clear();
-                f.uploader.bodies.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("", f.uploader.paths.toString());
-
-                // Advancing wall clock to 06:02 sends only the 05:10 row (cursor stayed at 05:00)
-                f.clock.micros = T0 + HOUR + 2 * MINUTE;
-                monoNanos[0] += hourNanos;
-                f.uploader.paths.clear();
-                f.uploader.bodies.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/add,", f.uploader.paths.toString());
-                TestUtils.assertEquals(ADD_COLUMNS + "[\"" + t0510 + "\",101,2]" + ADD_TRAILER + "\n", f.uploader.bodies);
-
-                // Console window under backward wall-clock step: inside 75 m skips, beyond 75 m runs
-                final ConsoleActivity console = f.engine.getConsoleActivity();
-                f.recordDelivery(console, T0 + 2 * MINUTE);
-                f.clock.micros = T0 - 28 * MINUTE;
-                monoNanos[0] += hourNanos - 1;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] += 1;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("", f.uploader.paths.toString());
-
-                f.clock.micros = T0 - 2 * HOUR + 2 * MINUTE;
-                monoNanos[0] += hourNanos - 1;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] += 1;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/config,", f.uploader.paths.toString());
-
-                // Failure backoff under backward wall-clock step waits exact monotonic backoff
-                f.uploader.status = 500;
-                f.recordDelivery(console, T0 - 10 * HOUR);
-                monoNanos[0] += hourNanos;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/config,", f.uploader.paths.toString());
-                f.uploader.status = 200;
-                f.clock.micros = T0 - 5 * HOUR;
-                monoNanos[0] += hourNanos - 1;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] += 1;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/config,", f.uploader.paths.toString());
-
-                // 24 h /add-ent heartbeat fires on exact monotonic nanosecond even 100 h behind wall time
-                f.clock.micros = T0 - 100 * HOUR;
-                f.telemetryConfiguration.intervalMicros = 0;
-                final long heartbeatDueNanos = firstCycleNanos + 24 * hourNanos;
-                monoNanos[0] = heartbeatDueNanos - 1;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("", f.uploader.paths.toString());
-                monoNanos[0] = heartbeatDueNanos;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/add-ent,", f.uploader.paths.toString());
-            }
-
-            // First-delay wraparound across Long.MAX_VALUE -> Long.MIN_VALUE
-            monoNanos[0] = Long.MAX_VALUE - 60_000_000_000L;
-            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false, () -> monoNanos[0])) {
-                f.insertInstanceRow();
-                final long firstDeadline = monoNanos[0] + 2 * MINUTE * 1_000L;
-                Assert.assertTrue(firstDeadline < 0);
-                monoNanos[0] = Long.MAX_VALUE;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] = Long.MIN_VALUE;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] = firstDeadline - 1;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] = firstDeadline;
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/add-ent,/config,", f.uploader.paths.toString());
-            }
-
-            // Normal-interval and 24 h heartbeat wraparound across Long.MAX_VALUE -> Long.MIN_VALUE
-            monoNanos[0] = Long.MAX_VALUE - 3 * 60_000_000_000L;
-            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false, () -> monoNanos[0])) {
-                f.insertInstanceRow();
-                final long cycle1Nanos = Long.MAX_VALUE - 60_000_000_000L;
-                monoNanos[0] = cycle1Nanos;
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/add-ent,/config,", f.uploader.paths.toString());
-
-                // 1 h interval wraps from positive cycle1Nanos to negative
-                final long cycle2Nanos = cycle1Nanos + HOUR * 1_000L;
-                Assert.assertTrue(cycle2Nanos < 0);
-                monoNanos[0] = Long.MAX_VALUE;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] = cycle2Nanos - 1;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] = cycle2Nanos;
-                f.telemetryConfiguration.intervalMicros = 0;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("", f.uploader.paths.toString());
-
-                // 24 h heartbeat crosses Long.MAX_VALUE -> Long.MIN_VALUE
-                final long heartbeatNanos = cycle1Nanos + 24 * HOUR * 1_000L;
-                Assert.assertTrue(heartbeatNanos < 0);
-                monoNanos[0] = heartbeatNanos - 1;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("", f.uploader.paths.toString());
-                monoNanos[0] = heartbeatNanos;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/add-ent,", f.uploader.paths.toString());
-            }
-
-            // microsToNanos boundary values: non-positive clamping, 1 us, MAX_MICROS, MAX_MICROS + 1, and saturation
-            final long maxUnclampedMicros = Long.MAX_VALUE / 1_000L;
-            monoNanos[0] = 0L;
-            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false, () -> monoNanos[0])) {
-                f.insertInstanceRow();
-                monoNanos[0] = 2 * MINUTE * 1_000L;
-                Assert.assertTrue(f.job.run());
-
-                // Non-positive intervals clamp to 0 ns (including values whose * 1_000L would overflow positive)
-                for (long nonPositive : new long[]{Long.MIN_VALUE, Long.MIN_VALUE + 1, -(maxUnclampedMicros + 1), -1L, 0L}) {
-                    f.telemetryConfiguration.intervalMicros = nonPositive;
-                    monoNanos[0] += HOUR * 1_000L;
-                    Assert.assertTrue(f.job.run());
-                    monoNanos[0] -= 1;
-                    Assert.assertFalse("non-positive interval " + nonPositive + " must clamp to 0 ns", f.job.run());
-                    monoNanos[0] += 1;
-                    Assert.assertTrue("non-positive interval " + nonPositive + " must be immediately due", f.job.run());
-                }
-
-                // Exact 1 us -> 1_000 ns
-                f.telemetryConfiguration.intervalMicros = 1L;
-                Assert.assertTrue(f.job.run());
-                monoNanos[0] += 999L;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] += 1L;
-
-                // Exact Long.MAX_VALUE / 1_000L does not saturate
-                final long baseBeforeMax = monoNanos[0];
-                f.telemetryConfiguration.intervalMicros = maxUnclampedMicros;
-                Assert.assertTrue(f.job.run());
-                final long exactMaxNanos = maxUnclampedMicros * 1_000L;
-                monoNanos[0] = baseBeforeMax + exactMaxNanos - 1;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] = baseBeforeMax + exactMaxNanos;
-
-                // First saturating value (Long.MAX_VALUE / 1_000L + 1) clamps to Long.MAX_VALUE ns
-                final long baseBeforeOverflow = monoNanos[0];
-                f.telemetryConfiguration.intervalMicros = maxUnclampedMicros + 1;
-                Assert.assertTrue(f.job.run());
-                monoNanos[0] = baseBeforeOverflow + Long.MAX_VALUE - 1;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] = baseBeforeOverflow + Long.MAX_VALUE;
-
-                // Establish a fresh /add-ent timestamp, then test Long.MAX_VALUE heartbeat saturation
-                f.telemetryConfiguration.intervalMicros = 0;
-                f.telemetryConfiguration.heartbeatMicros = 0;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/add-ent,", f.uploader.paths.toString());
-
-                // Heartbeat saturation at Long.MAX_VALUE micros -> Long.MAX_VALUE ns;
-                // evaluating at positive Long.MAX_VALUE while heartbeatBase + Long.MAX_VALUE < 0 pins signed subtraction
-                final long heartbeatBase = monoNanos[0];
-                f.telemetryConfiguration.heartbeatMicros = Long.MAX_VALUE;
-                monoNanos[0] = Long.MAX_VALUE;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("", f.uploader.paths.toString());
-                monoNanos[0] = heartbeatBase + Long.MAX_VALUE - 1;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("", f.uploader.paths.toString());
-                monoNanos[0] = heartbeatBase + Long.MAX_VALUE;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/add-ent,", f.uploader.paths.toString());
-
-                // Negative heartbeat clamps to 0 ns (including overflowing negative values)
-                for (long nonPositive : new long[]{-(maxUnclampedMicros + 1), -10L}) {
-                    f.telemetryConfiguration.heartbeatMicros = nonPositive;
-                    f.uploader.paths.clear();
-                    Assert.assertTrue(f.job.run());
-                    Assert.assertEquals("/add-ent,", f.uploader.paths.toString());
-                }
-
-                // failCycle saturates Retry-After and maxBackoff at Long.MAX_VALUE ns
-                f.telemetryConfiguration.heartbeatMicros = Long.MAX_VALUE;
-                f.telemetryConfiguration.maxBackoffMicros = Long.MAX_VALUE;
-                f.uploader.status = 429;
-                f.uploader.retryAfterMillis = Long.MAX_VALUE;
-                f.recordDelivery(f.engine.getConsoleActivity(), T0 - 10 * HOUR);
-                final long failBase = monoNanos[0];
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/config,", f.uploader.paths.toString());
-                f.uploader.status = 200;
-                f.uploader.retryAfterMillis = -1;
-                monoNanos[0] = failBase + Long.MAX_VALUE - 1;
-                Assert.assertFalse(f.job.run());
-                monoNanos[0] = failBase + Long.MAX_VALUE;
-                f.uploader.paths.clear();
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/add-ent,/config,", f.uploader.paths.toString());
-            }
-        });
-    }
-
-    @Test
-    public void testReaderInstanceAndUsageEdgeCases() throws Exception {
-        assertMemoryLeak(() -> {
-            try (Fixture f = new Fixture("sys.", "OSS", 1024 * 1024, false)) {
-                final TelemetryReader reader = new TelemetryReader(f.engine, 10_000);
-                try {
-                    final TelemetryReader.InstanceRow row = new TelemetryReader.InstanceRow();
-                    final TelemetryReader.InstanceRow copy = new TelemetryReader.InstanceRow();
-                    Assert.assertEquals(TelemetryReader.ReadStatus.EMPTY, reader.readInstanceConfig(row));
-                    f.insertInstanceRow();
-                    Assert.assertEquals(TelemetryReader.ReadStatus.OK, reader.readInstanceConfig(row));
+                    engine.execute("INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '9.9.9', 'Linux', NULL, '', 't', 'd')", sqlCtx);
+                    Assert.assertEquals(ReadStatus.OK, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
+                    Assert.assertEquals(1L, row.id.getLong0());
                     Assert.assertTrue(row.isEnabled);
                     TestUtils.assertEquals("9.9.9", row.getVersion());
                     Assert.assertNull(row.getPackageName());
-                    TestUtils.assertEquals("", row.getInstanceName());
-                    TestUtils.assertEquals("q\"b\\s\t", row.getInstanceType());
-                    TestUtils.assertEquals("caf\u00e9 \uD83D\uDE80", row.getInstanceDesc());
-                    copy.copyFrom(row);
-                    copy.copyFrom(copy);
-                    Assert.assertTrue(copy.equalsRow(row));
-                    // the latest row has a NULL id
-                    f.execute("INSERT INTO telemetry_config VALUES (NULL, true, '1', '2', '3', '4', '5', '6')");
-                    Assert.assertEquals(TelemetryReader.ReadStatus.EMPTY, reader.readInstanceConfig(row));
-                    Assert.assertNull(row.getVersion());
-                    Assert.assertFalse(row.equalsRow(copy));
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
 
-                    // clamping before the SHORT cast; each case is one hour of WAL rows
-                    final long h0 = micros("2026-01-01T00:00:00Z");
-                    final StringSink wal = new StringSink();
-                    // rowCount, count, latency per hour -> expected 1000, 2000, 3000 values
-                    final Object[][] hours = {
-                            {50_000_000L, 1, 40_000_000f, 32_767, 1, 32_767},
-                            {32_767_000L, 1, 32_767_900f, 32_767, 1, 32_767},
-                            {32_767_001L, 1, 1999f, 32_767, 1, 1},
-                            {1L, 1, 0f, 1, 1, 0},
-                            {1001L, 1, -5000f, 2, 1, 32_767},
-                            {1000L, 1, 999f, 1, 1, 0},
-                            {1L, 70_000, 0f, 70, 32_767, 0},
-                            {1L, 32_767, 0f, 33, 32_767, 0},
+                    final TelemetryReader.InstanceRow baseline = new TelemetryReader.InstanceRow();
+                    baseline.copyFrom(row);
+                    Assert.assertTrue(baseline.equalsRow(row));
+                    Assert.assertTrue(row.equalsRow(baseline));
+
+                    final String[] singleFieldVariants = {
+                            "INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '9.9.8', 'Linux', NULL, '', 't', 'd')",
+                            "INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '9.9.10', 'Linux', NULL, '', 't', 'd')",
+                            "INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '9.9.9', 'Darwin', NULL, '', 't', 'd')",
+                            "INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '9.9.9', 'Linux', '', '', 't', 'd')",
+                            "INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '9.9.9', 'Linux', 'oss', '', 't', 'd')",
+                            "INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '9.9.9', 'Linux', NULL, 'node-a', 't', 'd')",
+                            "INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '9.9.9', 'Linux', NULL, '', 'prod', 'd')",
+                            "INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '9.9.9', 'Linux', NULL, '', 't', 'desc-b')"
                     };
-                    for (int i = 0; i < hours.length; i++) {
-                        final Object[] h = hours[i];
-                        f.execute("INSERT INTO \"" + f.walTable + "\" (created, rowCount, latency) SELECT " + (h0 + i * HOUR) + "::timestamp + x, "
-                                + h[0] + ", " + h[2] + "::float FROM long_sequence(" + h[1] + ")");
+                    for (String insertSql : singleFieldVariants) {
+                        engine.execute(insertSql, sqlCtx);
+                        Assert.assertEquals(ReadStatus.OK, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
+                        Assert.assertFalse(insertSql, baseline.equalsRow(row));
+                        Assert.assertFalse(insertSql, row.equalsRow(baseline));
                     }
-                    // rows that never count: rowCount 0 and -1
-                    f.execute("INSERT INTO \"" + f.walTable + "\" (created, rowCount, latency) VALUES (" + (h0 + 20 * HOUR) + "::timestamp, 0, 1.0), (" + (h0 + 20 * HOUR + 1) + "::timestamp, -1, 1.0)");
-                    for (int i = 0; i < hours.length; i++) {
-                        for (int code = 1000; code <= 3000; code += 1000) {
-                            wal.put(h0 + i * HOUR).put(',').put(code).put(',').put((int) hours[i][2 + code / 1000]).put('\n');
-                        }
-                    }
-                    // newest 10_000 of 10_050 telemetry rows, oldest first, negative events kept
-                    final long tel0 = micros("2026-01-02T00:00:00Z");
-                    f.execute("INSERT INTO telemetry SELECT " + tel0 + "::timestamp + x, (x % 3 - 1)::short, (-32768)::short FROM long_sequence(10050)");
-                    final StringSink expected = new StringSink();
-                    expected.put(wal);
-                    for (long x = 51; x <= 10_050; x++) {
-                        expected.put(tel0 + x).put(',').put(x % 3 - 1).put(',').put(Short.MIN_VALUE).put('\n');
-                    }
-                    final StringSink actual = new StringSink();
+                    // Verify InstanceRow.equalsRow() and copyFrom() distinguish NULL, empty, and non-empty packageName.
+                    engine.execute("INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '9.9.9', 'Linux', '', '', 't', 'd')", sqlCtx);
+                    Assert.assertEquals(ReadStatus.OK, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
+                    Assert.assertNull(baseline.getPackageName());
+                    Assert.assertNotNull(row.getPackageName());
+                    Assert.assertEquals(0, row.getPackageName().length());
+                    Assert.assertFalse(baseline.equalsRow(row));
+                    Assert.assertFalse(row.equalsRow(baseline));
+                    final TelemetryReader.InstanceRow copiedEmptyPkg = new TelemetryReader.InstanceRow();
+                    copiedEmptyPkg.copyFrom(row);
+                    Assert.assertTrue(copiedEmptyPkg.equalsRow(row));
+                    Assert.assertFalse(copiedEmptyPkg.equalsRow(baseline));
+                    Assert.assertNotNull(copiedEmptyPkg.getPackageName());
+                    Assert.assertEquals(0, copiedEmptyPkg.getPackageName().length());
+                    engine.execute("INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '9.9.9', 'Linux', 'oss', '', 't', 'd')", sqlCtx);
+                    Assert.assertEquals(ReadStatus.OK, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
+                    Assert.assertFalse(copiedEmptyPkg.equalsRow(row));
+                    Assert.assertFalse(row.equalsRow(copiedEmptyPkg));
+                    engine.execute("INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '9.9.9', 'Linux', NULL, '', 't', 'd')", sqlCtx);
+                    Assert.assertEquals(ReadStatus.OK, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
+                    Assert.assertTrue(baseline.equalsRow(row));
+                    Assert.assertTrue(row.equalsRow(baseline));
+
+                    engine.execute("DROP TABLE telemetry_config", sqlCtx);
+                    engine.execute("CREATE TABLE telemetry_config (id INT, enabled BOOLEAN, version SYMBOL, os SYMBOL, "
+                            + "package SYMBOL, instance_name SYMBOL, instance_type SYMBOL, instance_desc SYMBOL)", sqlCtx);
+                    engine.execute("INSERT INTO telemetry_config VALUES (1, true, '1.0', 'Linux', NULL, '', 't', 'd')", sqlCtx);
+                    // First read hits TableReferenceOutOfDateException on the cached instanceFactory and evicts it.
+                    Assert.assertEquals(ReadStatus.TABLE_UNAVAILABLE, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    // Second read recompiles INSTANCE_SQL so hasExpectedInstanceSchema() rejects id INT.
+                    Assert.assertEquals(ReadStatus.TABLE_UNAVAILABLE, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
+                    Assert.assertNull(row.getVersion());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    engine.execute("DROP TABLE telemetry_config", sqlCtx);
+                    engine.execute("CREATE TABLE telemetry_config (id LONG256, enabled INT, version SYMBOL, os SYMBOL, "
+                            + "package SYMBOL, instance_name SYMBOL, instance_type SYMBOL, instance_desc SYMBOL)", sqlCtx);
+                    engine.execute("INSERT INTO telemetry_config VALUES ('0x01'::long256, 1, '1.0', 'Linux', NULL, '', 't', 'd')", sqlCtx);
+                    Assert.assertEquals(ReadStatus.TABLE_UNAVAILABLE, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
+                    Assert.assertNull(row.getVersion());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    engine.execute("DROP TABLE telemetry_config", sqlCtx);
+                    engine.execute("CREATE TABLE telemetry_config (id LONG256, enabled BOOLEAN, version STRING, os SYMBOL, "
+                            + "package SYMBOL, instance_name SYMBOL, instance_type SYMBOL, instance_desc SYMBOL)", sqlCtx);
+                    engine.execute("INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '1.0', 'Linux', NULL, '', 't', 'd')", sqlCtx);
+                    Assert.assertEquals(ReadStatus.TABLE_UNAVAILABLE, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
+                    Assert.assertNull(row.getVersion());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    engine.execute("DROP TABLE telemetry_config", sqlCtx);
+                    engine.execute("CREATE TABLE telemetry_config (id LONG256, enabled BOOLEAN, version SYMBOL, os SYMBOL, "
+                            + "package SYMBOL, instance_name SYMBOL, instance_type SYMBOL, instance_desc STRING)", sqlCtx);
+                    engine.execute("INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '1.0', 'Linux', NULL, '', 't', 'd')", sqlCtx);
+                    Assert.assertEquals(ReadStatus.TABLE_UNAVAILABLE, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
+                    Assert.assertNull(row.getVersion());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    // Recreating telemetry_config with the expected schema restores normal reads.
+                    engine.execute("DROP TABLE telemetry_config", sqlCtx);
+                    engine.execute(TELEMETRY_CONFIG_DDL, sqlCtx);
+                    engine.execute("INSERT INTO telemetry_config VALUES ('0x02'::long256, false, '10.0.0', 'Linux', 'oss', 'n', 't', 'd')", sqlCtx);
+                    Assert.assertEquals(ReadStatus.OK, reader.readInstanceConfig(row, Job.RUNNING_STATUS));
+                    Assert.assertEquals(2L, row.id.getLong0());
+                    Assert.assertFalse(row.isEnabled);
+                    TestUtils.assertEquals("10.0.0", row.getVersion());
+                    TestUtils.assertEquals("oss", row.getPackageName());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    final String walTable = "custom.telemetry_wal";
+                    final String walTableDdl = "CREATE TABLE \"" + walTable + "\" (created TIMESTAMP, event SHORT, tableId INT, walId INT, "
+                            + "seqTxn LONG, rowCount LONG, physicalRowCount LONG, latency FLOAT, minTimestamp TIMESTAMP, maxTimestamp TIMESTAMP) "
+                            + "TIMESTAMP(created) PARTITION BY DAY BYPASS WAL";
+                    final long h0 = 0L;
+                    final long h1 = Micros.HOUR_MICROS;
+                    final long h2 = 2L * Micros.HOUR_MICROS;
+                    final long h3 = 3L * Micros.HOUR_MICROS;
+                    final StringSink collected = new StringSink();
+                    final LongList activeQueryIds = new LongList();
                     final TelemetryReader.UsageRowSink collect = (created, code, value) -> {
-                        actual.put(created).put(',').put(code).put(',').put(value).put('\n');
+                        activeQueryIds.clear();
+                        engine.getQueryRegistry().getEntryIds(activeQueryIds);
+                        Assert.assertEquals(0, activeQueryIds.size());
+                        collected.put(created).put(',').put(code).put(',').put(value).put('\n');
                         return true;
                     };
-                    Assert.assertEquals(TelemetryReader.ReadStatus.OK, reader.readUsageRows(Long.MIN_VALUE + 1, Long.MAX_VALUE, collect));
-                    TestUtils.assertEquals(expected, actual);
-                    // Long.MIN_VALUE behaves as "no cursor"
-                    actual.clear();
-                    Assert.assertEquals(TelemetryReader.ReadStatus.OK, reader.readUsageRows(Long.MIN_VALUE, Long.MAX_VALUE, collect));
-                    TestUtils.assertEquals(expected, actual);
-                    // half-open [fromMicros, toMicros) bounds: inclusive lower, exclusive upper
-                    actual.clear();
-                    Assert.assertEquals(TelemetryReader.ReadStatus.OK, reader.readUsageRows(tel0 + 10_049, tel0 + 10_050, collect));
-                    TestUtils.assertEquals((tel0 + 10_049) + ",1,-32768\n", actual);
-                    Assert.assertEquals(TelemetryReader.ReadStatus.EMPTY, reader.readUsageRows(tel0 + 10_050, tel0 + 10_050, collect));
-                    Assert.assertEquals(TelemetryReader.ReadStatus.EMPTY, reader.readUsageRows(Long.MIN_VALUE + 1, Long.MIN_VALUE, collect));
-                    Assert.assertEquals(TelemetryReader.ReadStatus.EMPTY, reader.readUsageRows(Long.MAX_VALUE, Long.MAX_VALUE, collect));
 
-                    // a sink that stops early or throws leaves no reader open
-                    final int[] count = {0};
-                    Assert.assertEquals(TelemetryReader.ReadStatus.OK, reader.readUsageRows(Long.MIN_VALUE + 1, Long.MAX_VALUE, (c, k, v) -> ++count[0] < 3));
-                    Assert.assertEquals(3, count[0]);
-                    Assert.assertEquals(0, f.engine.getBusyReaderCount());
+                    // Missing usage tables trigger SqlException during compile() -> TABLE_UNAVAILABLE.
+                    Assert.assertEquals(ReadStatus.TABLE_UNAVAILABLE, reader.readUsageRows(h1, h3, collect, Job.RUNNING_STATUS));
+                    Assert.assertEquals(0, collected.length());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    engine.execute(walTableDdl, sqlCtx);
+                    Assert.assertEquals(ReadStatus.TABLE_UNAVAILABLE, reader.readUsageRows(h1, h3, collect, Job.RUNNING_STATUS));
+                    Assert.assertEquals(0, collected.length());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    // UNION ALL widens SHORT + INT to INT, so hasExpectedUsageSchema() rejects non-SHORT event and origin.
+                    engine.execute("CREATE TABLE telemetry (created TIMESTAMP, event INT, origin SHORT) TIMESTAMP(created) PARTITION BY DAY BYPASS WAL", sqlCtx);
+                    engine.execute("INSERT INTO telemetry VALUES (" + (h1 + 500L) + "::timestamp, 20, 2)", sqlCtx);
+                    Assert.assertEquals(ReadStatus.TABLE_UNAVAILABLE, reader.readUsageRows(h1, h3, collect, Job.RUNNING_STATUS));
+                    Assert.assertEquals(0, collected.length());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    engine.execute("DROP TABLE telemetry", sqlCtx);
+                    engine.execute("CREATE TABLE telemetry (created TIMESTAMP, event SHORT, origin INT) TIMESTAMP(created) PARTITION BY DAY BYPASS WAL", sqlCtx);
+                    engine.execute("INSERT INTO telemetry VALUES (" + (h1 + 500L) + "::timestamp, 20, 2)", sqlCtx);
+                    Assert.assertEquals(ReadStatus.TABLE_UNAVAILABLE, reader.readUsageRows(h1, h3, collect, Job.RUNNING_STATUS));
+                    Assert.assertEquals(0, collected.length());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    engine.execute("DROP TABLE telemetry", sqlCtx);
+                    engine.execute(TELEMETRY_DDL, sqlCtx);
+
+                    // Plan of the exact SQL TelemetryReader compiles, in a serial context like the reader's:
+                    // telemetry_wal is scanned once, on the outer side of the CROSS JOIN, with nothing materialized.
+                    final BindVariableServiceImpl planBindVars = new BindVariableServiceImpl(config);
+                    try (SqlExecutionContextImpl planCtx = new SqlExecutionContextImpl(engine, 0)) {
+                        planCtx.with(config.getFactoryProvider().getSecurityContextFactory().getRootContext(), planBindVars, null);
+                        planBindVars.setTimestamp(0, h1);
+                        planBindVars.setTimestamp(1, h3);
+                        try (
+                                RecordCursorFactory explainFactory = engine.select(
+                                        "EXPLAIN " + TelemetryReader.buildUsageSql(config.getSystemTableNamePrefix()),
+                                        planCtx
+                                );
+                                RecordCursor explainCursor = explainFactory.getCursor(planCtx)
+                        ) {
+                            final StringSink sink = new StringSink();
+                            while (explainCursor.hasNext()) {
+                                sink.put(explainCursor.getRecord().getStrA(0)).put('\n');
+                            }
+                            final String plan = sink.toString();
+                            final String walScan = "scan on: " + walTable;
+                            final int walScanIdx = plan.indexOf(walScan);
+                            Assert.assertTrue("expected one telemetry_wal scan:\n" + plan, walScanIdx > 0 && plan.indexOf(walScan, walScanIdx + walScan.length()) < 0);
+                            Assert.assertTrue("expected telemetry_wal before long_sequence in CROSS JOIN plan:\n" + plan, plan.indexOf("long_sequence") > walScanIdx);
+                            Assert.assertFalse("expected no Materialize in plan:\n" + plan, plan.contains("Materialize"));
+                        }
+                    }
+
+                    engine.execute("INSERT INTO \"" + walTable + "\" VALUES "
+                            + "(" + h0 + "::timestamp, 1, 1, 1, 1, 500, 500, 1000.0, 0, 0), "
+                            + "(" + (h1 + 1000L) + "::timestamp, 1, 1, 1, 2, 1500, 1500, 2500.0, 0, 0), "
+                            + "(" + (h1 + 2000L) + "::timestamp, 1, 1, 1, 3, 2000, 2000, 4000.0, 0, 0), "
+                            + "(" + (h1 + 3000L) + "::timestamp, 1, 1, 1, 4, 0, 0, 99_999, 0, 0), "
+                            + "(" + (h2 + 1000L) + "::timestamp, 1, 1, 1, 5, 50_000_000, 50_000_000, 50_000_000, 0, 0), "
+                            + "(" + h3 + "::timestamp, 1, 1, 1, 6, 9000, 9000, 5000.0, 0, 0)", sqlCtx);
+
+                    engine.execute("INSERT INTO telemetry VALUES "
+                            + "(" + h0 + "::timestamp, 10, 1), "
+                            + "(" + (h1 + 500L) + "::timestamp, 20, 2), "
+                            + "(" + h3 + "::timestamp, 30, 3)", sqlCtx);
+
+                    Assert.assertEquals(ReadStatus.EMPTY, reader.readUsageRows(h2, h2, collect, Job.RUNNING_STATUS));
+                    Assert.assertEquals(ReadStatus.EMPTY, reader.readUsageRows(h3, Long.MIN_VALUE, collect, Job.RUNNING_STATUS));
+                    Assert.assertEquals(ReadStatus.OK, reader.readUsageRows(h1, h3, collect, Job.RUNNING_STATUS));
+                    Assert.assertEquals(
+                            h1 + ",1000,4\n"
+                                    + h1 + ",2000,2\n"
+                                    + h1 + ",3000,4\n"
+                                    + (h1 + 500L) + ",20,2\n"
+                                    + h2 + ",1000,32767\n"
+                                    + h2 + ",2000,1\n"
+                                    + h2 + ",3000,32767\n",
+                            collected.toString()
+                    );
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    collected.clear();
+                    Assert.assertEquals(ReadStatus.CLOSING, reader.readUsageRows(h1, h3, collect, Job.TERMINATING_STATUS));
+                    Assert.assertEquals(ReadStatus.CLOSING, reader.readInstanceConfig(row, Job.TERMINATING_STATUS));
+
+                    final AtomicInteger terminatingPolls = new AtomicInteger();
+                    final Job.WorkerContext cancelInsideQueryCtx = new Job.WorkerContext() {
+                        @Override
+                        public int carrierId() {
+                            return -1;
+                        }
+
+                        @Override
+                        public boolean isTerminating() {
+                            return terminatingPolls.getAndIncrement() >= 2;
+                        }
+                    };
+                    Assert.assertEquals(ReadStatus.CLOSING, reader.readUsageRows(h1, h3, collect, cancelInsideQueryCtx));
+                    Assert.assertEquals(0, collected.length());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    cbClock.set(10_001L);
+                    cbClockReads.set(0);
+                    Assert.assertEquals(ReadStatus.TIMED_OUT, reader.readUsageRows(h1, h3, collect, Job.RUNNING_STATUS));
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    cbClock.set(20_000L);
+                    cbClockReads.set(0);
+                    isClosingOnClockRead.set(true);
                     try {
-                        reader.readUsageRows(Long.MIN_VALUE + 1, Long.MAX_VALUE, (c, k, v) -> {
-                            throw new IllegalStateException("sink failure");
-                        });
-                        Assert.fail();
-                    } catch (IllegalStateException e) {
-                        TestUtils.assertContains(e.getMessage(), "sink failure");
+                        Assert.assertEquals(ReadStatus.CLOSING, reader.readUsageRows(h1, h3, collect, Job.RUNNING_STATUS));
+                    } finally {
+                        isClosingOnClockRead.set(false);
+                        engine.setClosing(false);
                     }
-                    Assert.assertEquals(0, f.engine.getBusyReaderCount());
+                    cbClock.set(0L);
+                    cbClockReads.set(0);
 
-                    // dropped and recreated tables skip, then recover
-                    f.execute("DROP TABLE telemetry_config");
-                    Assert.assertEquals(TelemetryReader.ReadStatus.TABLE_UNAVAILABLE, reader.readInstanceConfig(row));
-                    Assert.assertNull(row.getVersion());
-                    f.createInstanceTable();
-                    f.insertInstanceRow();
-                    Assert.assertEquals(TelemetryReader.ReadStatus.OK, reader.readInstanceConfig(row));
-                    f.execute("DROP TABLE telemetry");
-                    f.execute("CREATE TABLE telemetry (created TIMESTAMP, event SHORT, origin SHORT) TIMESTAMP(created) PARTITION BY DAY BYPASS WAL");
-                    Assert.assertEquals(TelemetryReader.ReadStatus.TABLE_UNAVAILABLE, reader.readUsageRows(Long.MIN_VALUE + 1, Long.MAX_VALUE, collect));
-                    actual.clear();
-                    Assert.assertEquals(TelemetryReader.ReadStatus.OK, reader.readUsageRows(Long.MIN_VALUE + 1, Long.MAX_VALUE, collect));
-                    TestUtils.assertEquals(wal, actual);
-                    Assert.assertEquals(0, f.engine.getBusyReaderCount());
-                    reader.closeCursors();
-                    reader.closeCursors();
+                    final TableToken telemetryToken = engine.verifyTableName("telemetry");
+                    final CairoException[] failures = {
+                            EntryLockedException.instance("test"),
+                            EntryUnavailableException.instance("test"),
+                            CairoException.tableDoesNotExist("telemetry"),
+                            CairoException.tableDropped(telemetryToken),
+                            CairoException.tableSuspended(telemetryToken),
+                            CairoException.critical(0).put("test critical"),
+                            CairoException.nonCritical().put("test non-critical")
+                    };
+                    for (CairoException failure : failures) {
+                        final TelemetryReader.UsageRowSink throwingSink = (c, k, v) -> {
+                            throw failure;
+                        };
+                        final boolean isUnavailable = failure instanceof EntryLockedException
+                                || failure instanceof EntryUnavailableException
+                                || failure.isTableDoesNotExist()
+                                || failure.isTableDropped()
+                                || failure.isTableSuspended();
+                        if (isUnavailable) {
+                            Assert.assertEquals(ReadStatus.TABLE_UNAVAILABLE, reader.readUsageRows(h1, h3, throwingSink, Job.RUNNING_STATUS));
+                        } else {
+                            try {
+                                reader.readUsageRows(h1, h3, throwingSink, Job.RUNNING_STATUS);
+                                Assert.fail("expected CairoException");
+                            } catch (CairoException e) {
+                                Assert.assertSame(failure, e);
+                            }
+                        }
+                        Assert.assertEquals(0, engine.getBusyReaderCount());
+                    }
+
+                    collected.clear();
+                    Assert.assertEquals(ReadStatus.OK, reader.readUsageRows(h1, h3, collect, Job.RUNNING_STATUS));
+                    Assert.assertTrue(collected.length() > 0);
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    // Dropping and recreating telemetry while usageFactory is cached triggers TableReferenceOutOfDateException.
+                    engine.execute("DROP TABLE telemetry", sqlCtx);
+                    engine.execute(TELEMETRY_DDL, sqlCtx);
+                    engine.execute("INSERT INTO telemetry VALUES (" + (h1 + 700L) + "::timestamp, 21, 3)", sqlCtx);
+                    collected.clear();
+                    Assert.assertEquals(ReadStatus.TABLE_UNAVAILABLE, reader.readUsageRows(h1, h3, collect, Job.RUNNING_STATUS));
+                    Assert.assertEquals(0, collected.length());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    Assert.assertEquals(ReadStatus.OK, reader.readUsageRows(h1, h3, collect, Job.RUNNING_STATUS));
+                    Assert.assertEquals(
+                            h1 + ",1000,4\n"
+                                    + h1 + ",2000,2\n"
+                                    + h1 + ",3000,4\n"
+                                    + (h1 + 700L) + ",21,3\n"
+                                    + h2 + ",1000,32767\n"
+                                    + h2 + ",2000,1\n"
+                                    + h2 + ",3000,32767\n",
+                            collected.toString()
+                    );
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    // Dropping and recreating the WAL telemetry table while usageFactory is cached also triggers TableReferenceOutOfDateException.
+                    engine.execute("DROP TABLE \"" + walTable + "\"", sqlCtx);
+                    engine.execute(walTableDdl, sqlCtx);
+                    engine.execute("INSERT INTO \"" + walTable + "\" VALUES (" + (h1 + 1000L) + "::timestamp, 1, 1, 1, 1, 1000, 1000, 2000.0, 0, 0)", sqlCtx);
+                    collected.clear();
+                    Assert.assertEquals(ReadStatus.TABLE_UNAVAILABLE, reader.readUsageRows(h1, h3, collect, Job.RUNNING_STATUS));
+                    Assert.assertEquals(0, collected.length());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                    Assert.assertEquals(ReadStatus.OK, reader.readUsageRows(h1, h3, collect, Job.RUNNING_STATUS));
+                    Assert.assertEquals(
+                            h1 + ",1000,1\n"
+                                    + h1 + ",2000,1\n"
+                                    + h1 + ",3000,2\n"
+                                    + (h1 + 700L) + ",21,3\n",
+                            collected.toString()
+                    );
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testTelemetrySendJobStateMachineAndDnsZeroAlloc() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicLong wallMicros = new AtomicLong(10L * Micros.HOUR_MICROS);
+            final AtomicLong monoNanos = new AtomicLong(1_000_000_000L);
+            final AtomicReference<Function<WireRequest, WireReply>> handlerRef = new AtomicReference<>(req -> WireReply.ok("{}"));
+
+            try (TelemetryWireCollector collector = new TelemetryWireCollector(null, req -> handlerRef.get().apply(req));
+                 CairoEngine engine = new CairoEngine(new DefaultCairoConfiguration(root) {
+                     @Override
+                     public @NotNull MicrosecondClock getMicrosecondClock() {
+                         return wallMicros::get;
+                     }
+
+                     @Override
+                     public @NotNull NanosecondClock getNanosecondClock() {
+                         return monoNanos::get;
+                     }
+                 });
+                 SqlExecutionContextImpl sqlCtx = new SqlExecutionContextImpl(engine, 1)) {
+                sqlCtx.with(engine.getConfiguration().getFactoryProvider().getSecurityContextFactory().getRootContext(), null, null);
+                final String walTable = engine.getConfiguration().getSystemTableNamePrefix() + "telemetry_wal";
+                engine.execute(TELEMETRY_CONFIG_DDL, sqlCtx);
+                engine.execute("CREATE TABLE \"" + walTable + "\" (created TIMESTAMP, event SHORT, tableId INT, walId INT, "
+                        + "seqTxn LONG, rowCount LONG, physicalRowCount LONG, latency FLOAT, minTimestamp TIMESTAMP, maxTimestamp TIMESTAMP) "
+                        + "TIMESTAMP(created) PARTITION BY DAY BYPASS WAL", sqlCtx);
+                engine.execute(TELEMETRY_DDL, sqlCtx);
+
+                final TelemetryEndpoint endpoint = TelemetryEndpoint.parse("http://127.0.0.1:" + collector.port());
+                final TestTelemetryConfig cfg = new TestTelemetryConfig(engine.getConfiguration().getTelemetryConfiguration())
+                        .withEnabled(true)
+                        .withFirstDelay(120_000_000L, 300_000_000L)
+                        .withInterval(Micros.HOUR_MICROS, 5 * Micros.MINUTE_MICROS)
+                        .withBackoff(2L * Micros.HOUR_MICROS, 24L * Micros.HOUR_MICROS);
+
+                final AtomicInteger resolveCalls = new AtomicInteger();
+                final AtomicLong forcedResolveResult = new AtomicLong(0L);
+                final AtomicReference<RuntimeException> injectedRuntime = new AtomicReference<>();
+                final AtomicReference<AssertionError> injectedAssertion = new AtomicReference<>();
+
+                try (TestSendJob job = new TestSendJob(engine, endpoint, cfg, resolveCalls, forcedResolveResult, injectedRuntime, injectedAssertion)) {
+                    Assert.assertFalse(job.run(Job.TERMINATING_STATUS));
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    monoNanos.addAndGet(TimeUnit.MINUTES.toNanos(2) - 1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(0, resolveCalls.get());
+
+                    engine.getConsoleActivity().recordDelivery();
+                    monoNanos.addAndGet(TimeUnit.MINUTES.toNanos(4));
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(0, resolveCalls.get());
+                    Assert.assertEquals(0, collector.requests.size());
+
+                    wallMicros.addAndGet(cfg.getSendConsoleWindowMicros() + Micros.HOUR_MICROS);
+                    cfg.withInterval(Micros.HOUR_MICROS, 0L);
+                    monoNanos.addAndGet(TimeUnit.MINUTES.toNanos(66));
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(0, resolveCalls.get());
+                    Assert.assertEquals(0, collector.requests.size());
+
+                    engine.execute("INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '10.0', 'Linux', NULL, '', 't', 'd')", sqlCtx);
+                    // Retry-After: 0 must not undercut the 2h backoff.
+                    handlerRef.set(req -> WireReply.status(503, "Retry-After: 0\r\n", "{}"));
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(1, resolveCalls.get());
+                    Assert.assertEquals(1, collector.requests.size());
+                    Assert.assertEquals("/add-ent", collector.requests.get(0).path);
+
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(2) - 1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(1, collector.requests.size());
+
+                    handlerRef.set(req -> WireReply.ok("{}"));
+                    monoNanos.addAndGet(1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(2, resolveCalls.get());
+                    Assert.assertEquals(3, collector.requests.size());
+                    Assert.assertEquals("/add-ent", collector.requests.get(1).path);
+                    Assert.assertEquals("/config", collector.requests.get(2).path);
+                    Assert.assertEquals(2, collector.connectionsAccepted.get());
+
+                    final long rowHour = Micros.floorHH(wallMicros.get()) - Micros.HOUR_MICROS;
+                    final long earlierHour = rowHour - Micros.HOUR_MICROS;
+                    final long partialHourTs = rowHour - Micros.MINUTE_MICROS * 15;
+                    final String lastUpdatedBeforeRow = Micros.toUSecString(rowHour - Micros.MINUTE_MICROS * 30);
+                    handlerRef.set(req -> "/config".equals(req.path)
+                            ? WireReply.ok("{\"lastUpdated\":\"" + lastUpdatedBeforeRow + "\"}")
+                            : WireReply.ok("{}"));
+                    engine.execute("INSERT INTO telemetry VALUES "
+                            + "(" + earlierHour + "::timestamp, 6, 1), "
+                            + "(" + partialHourTs + "::timestamp, 19, 1), "
+                            + "(" + rowHour + "::timestamp, 7, 1)", sqlCtx);
+                    engine.execute("INSERT INTO \"" + walTable + "\" VALUES (" + partialHourTs + "::timestamp, 1, 1, 1, 1, 1000, 1000, 2000.0, 0, 0)", sqlCtx);
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(3, resolveCalls.get());
+                    Assert.assertEquals(5, collector.requests.size());
+                    Assert.assertEquals("/config", collector.requests.get(3).path);
+                    Assert.assertEquals("/add", collector.requests.get(4).path);
+                    TestUtils.assertContains(collector.requests.get(4).body, "[\"" + rowHour + "\",7,1]");
+                    Assert.assertFalse(collector.requests.get(4).body.contains("[\"" + earlierHour + "\",6,1]"));
+                    Assert.assertFalse(collector.requests.get(4).body.contains("[\"" + partialHourTs + "\",19,1]"));
+                    Assert.assertFalse(collector.requests.get(4).body.contains("[\"" + earlierHour + "\",1000,"));
+                    Assert.assertEquals(3, collector.connectionsAccepted.get());
+
+                    wallMicros.addAndGet(Micros.HOUR_MICROS);
+                    final long nextRowHour = rowHour + Micros.HOUR_MICROS;
+                    engine.execute("INSERT INTO telemetry VALUES (" + nextRowHour + "::timestamp, 8, 2)", sqlCtx);
+                    handlerRef.set(req -> "/add".equals(req.path) ? WireReply.status(500, "", "{}") : WireReply.ok("{}"));
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(4, resolveCalls.get());
+                    Assert.assertEquals(6, collector.requests.size());
+                    Assert.assertEquals("/add", collector.requests.get(5).path);
+
+                    handlerRef.set(req -> "/config".equals(req.path)
+                            ? WireReply.ok("{\"lastUpdated\":\"" + Micros.toUSecString(nextRowHour - Micros.MINUTE_MICROS * 30) + "\"}")
+                            : WireReply.ok("{}"));
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(2));
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(5, resolveCalls.get());
+                    Assert.assertEquals(8, collector.requests.size());
+                    Assert.assertEquals("/config", collector.requests.get(6).path);
+                    Assert.assertEquals("/add", collector.requests.get(7).path);
+                    TestUtils.assertContains(collector.requests.get(7).body, "[\"" + nextRowHour + "\",8,2]");
+                    Assert.assertFalse(collector.requests.get(7).body.contains("[\"" + rowHour + "\",7,1]"));
+                    Assert.assertFalse(collector.requests.get(7).body.contains("[\"" + earlierHour + "\",6,1]"));
+
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(5, resolveCalls.get());
+                    Assert.assertEquals(8, collector.requests.size());
+
+                    // With telemetry_config populated and unsent rows ready, a recent console delivery suppresses the cycle.
+                    final long suppressedRowHour = nextRowHour + Micros.HOUR_MICROS;
+                    engine.execute("INSERT INTO telemetry VALUES (" + suppressedRowHour + "::timestamp, 9, 1)", sqlCtx);
+                    engine.getConsoleActivity().recordDelivery();
+                    wallMicros.addAndGet(cfg.getSendConsoleWindowMicros());
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(5, resolveCalls.get());
+                    Assert.assertEquals(8, collector.requests.size());
+
+                    wallMicros.addAndGet(Micros.HOUR_MICROS);
+                    handlerRef.set(req -> WireReply.status(429, "Retry-After: 10800\r\n", "{}"));
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(6, resolveCalls.get());
+                    Assert.assertEquals("/config", collector.requests.get(8).path);
+
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(3) - 1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(9, collector.requests.size());
+
+                    handlerRef.set(req -> WireReply.ok("{},\"b\":{\"lastUpdated\":\"1970-01-01T00:00:00Z\"}"));
+                    monoNanos.addAndGet(1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(10, collector.requests.size());
+
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(4) - 1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(10, collector.requests.size());
+
+                    // A lookup that times out, a lookup that fails and a cycle that throws back off like failed
+                    // requests: as the third, fourth and fifth consecutive failures they wait 8h, 16h and the 24h cap.
+                    forcedResolveResult.set(TestSendJob.PENDING);
+                    monoNanos.addAndGet(1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(8, resolveCalls.get());
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(8) - 1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(8, resolveCalls.get());
+
+                    forcedResolveResult.set(TestSendJob.UNRESOLVED);
+                    monoNanos.addAndGet(1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(9, resolveCalls.get());
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(16) - 1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(9, resolveCalls.get());
+                    forcedResolveResult.set(0L);
+
+                    injectedRuntime.set(new RuntimeException("boom"));
+                    monoNanos.addAndGet(1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertNull(injectedRuntime.get());
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(24) - 1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(9, resolveCalls.get());
+
+                    handlerRef.set(req -> WireReply.status(429, "Retry-After: 172800\r\n", "{}"));
+                    monoNanos.addAndGet(1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(10, resolveCalls.get());
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(24) - 1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+
+                    injectedAssertion.set(new AssertionError("expected"));
+                    monoNanos.addAndGet(1L);
+                    try {
+                        job.run(Job.RUNNING_STATUS);
+                        Assert.fail("expected AssertionError");
+                    } catch (AssertionError expected) {
+                        Assert.assertEquals("expected", expected.getMessage());
+                    }
+
+                    handlerRef.set(req -> WireReply.ok("{}"));
+                    engine.execute("DROP TABLE telemetry", sqlCtx);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    final long timeout = TimeUnit.SECONDS.toNanos(5);
+                    for (int i = 0; i < 128; i++) {
+                        final long warm = job.resolve(timeout, Job.RUNNING_STATUS);
+                        Assert.assertNotEquals(TestSendJob.PENDING, warm);
+                        Assert.assertNotEquals(TestSendJob.UNRESOLVED, warm);
+                        Net.freeAddrInfo(warm);
+                    }
+                    final Thread dnsThread = TestUtils.findThread(DNS_THREAD);
+                    Assert.assertNotNull(dnsThread);
+                    Assert.assertTrue(dnsThread.isDaemon());
+                    Assert.assertEquals(Thread.MIN_PRIORITY, dnsThread.getPriority());
+                    try (TestUtils.ThreadMetricsScope<ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+                        final ThreadMXBean bean = scope.getBean();
+                        long minCallerAlloc = Long.MAX_VALUE;
+                        long minDnsAlloc = Long.MAX_VALUE;
+                        for (int round = 0; round < 8; round++) {
+                            final long dnsBefore = bean.getThreadAllocatedBytes(dnsThread.threadId());
+                            final long callerBefore = bean.getCurrentThreadAllocatedBytes();
+                            for (int i = 0; i < 64; i++) {
+                                final long addr = job.resolve(timeout, Job.RUNNING_STATUS);
+                                if (addr == TestSendJob.PENDING || addr == TestSendJob.UNRESOLVED) {
+                                    Assert.fail("unexpected addrInfo: " + addr);
+                                }
+                                Net.freeAddrInfo(addr);
+                            }
+                            minCallerAlloc = Math.min(minCallerAlloc, bean.getCurrentThreadAllocatedBytes() - callerBefore);
+                            minDnsAlloc = Math.min(minDnsAlloc, bean.getThreadAllocatedBytes(dnsThread.threadId()) - dnsBefore);
+                            if (minCallerAlloc == 0L && minDnsAlloc == 0L) {
+                                break;
+                            }
+                        }
+                        Assert.assertEquals(0L, minCallerAlloc);
+                        Assert.assertEquals(0L, minDnsAlloc);
+                    }
+                    Assert.assertEquals(TestSendJob.PENDING, job.resolve(timeout, Job.TERMINATING_STATUS));
+                    Assert.assertEquals(TestSendJob.PENDING, job.resolve(0L, Job.RUNNING_STATUS));
+                    job.close();
+                    Assert.assertEquals(TestSendJob.PENDING, job.resolve(timeout, Job.RUNNING_STATUS));
+                }
+                Assert.assertNull(TestUtils.findThread(DNS_THREAD));
+                assertDnsHelperLifecycleAndLeakCleanup(collector.port());
+
+                engine.execute(TELEMETRY_DDL, sqlCtx);
+                engine.execute("INSERT INTO telemetry VALUES (" + (Micros.floorHH(wallMicros.get()) - Micros.HOUR_MICROS) + "::timestamp, 8, 2)", sqlCtx);
+
+                final int reqBeforeCaps = collector.requests.size();
+                try (TelemetrySendJob capJob = new TelemetrySendJob(
+                        engine, endpoint, ServerConfiguration.OSS,
+                        new TestTelemetryConfig(cfg).withFirstDelay(0L, 0L).withMaxRequestBodyBytes(64)
+                )) {
+                    Assert.assertFalse(capJob.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(reqBeforeCaps, collector.requests.size());
+                }
+                try (TelemetrySendJob addCapJob = new TelemetrySendJob(
+                        engine, endpoint, ServerConfiguration.OSS,
+                        new TestTelemetryConfig(cfg).withFirstDelay(0L, 0L).withMaxRequestBodyBytes(200)
+                )) {
+                    Assert.assertFalse(addCapJob.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(reqBeforeCaps + 2, collector.requests.size());
+                }
+                try (TelemetrySendJob timeoutJob = new TelemetrySendJob(
+                        engine, endpoint, ServerConfiguration.OSS,
+                        new TestTelemetryConfig(cfg).withFirstDelay(0L, 0L).withQueryTimeout(SqlExecutionCircuitBreaker.TIMEOUT_FAIL_ON_FIRST_CHECK)
+                )) {
+                    Assert.assertFalse(timeoutJob.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(reqBeforeCaps + 2, collector.requests.size());
+                }
+
+                final int reqBeforeEe = collector.requests.size();
+                final AtomicInteger eeResolves = new AtomicInteger();
+                try (TelemetrySendJob eeJob = new TelemetrySendJob(
+                        engine, endpoint, "EE",
+                        new TestTelemetryConfig(cfg).withEnabled(false).withFirstDelay(0L, 0L)
+                ) {
+                    @Override
+                    protected long resolveHost(long timeoutNanos, @NotNull WorkerContext workerContext) {
+                        eeResolves.incrementAndGet();
+                        return super.resolveHost(timeoutNanos, workerContext);
+                    }
+                }) {
+                    Assert.assertFalse(eeJob.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(1, eeResolves.get());
+                    Assert.assertEquals(reqBeforeEe + 1, collector.requests.size());
+                    Assert.assertEquals("/add-ent", collector.requests.get(reqBeforeEe).path);
+                    TestUtils.assertContains(collector.requests.get(reqBeforeEe).body, "\"releaseType\":\"EE\"");
+
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
+                    Assert.assertFalse(eeJob.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(1, eeResolves.get());
+                    Assert.assertEquals(reqBeforeEe + 1, collector.requests.size());
+
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(24));
+                    Assert.assertFalse(eeJob.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(2, eeResolves.get());
+                    Assert.assertEquals(reqBeforeEe + 2, collector.requests.size());
+
+                    // Updating telemetry_config before the 24h heartbeat triggers /add-ent immediately and retries until accepted.
+                    engine.execute("INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '10.1', 'Linux', NULL, '', 't', 'd')", sqlCtx);
+                    handlerRef.set(req -> WireReply.status(500, "", "{}"));
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
+                    Assert.assertFalse(eeJob.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(3, eeResolves.get());
+                    Assert.assertEquals(reqBeforeEe + 3, collector.requests.size());
+                    Assert.assertEquals("/add-ent", collector.requests.get(reqBeforeEe + 2).path);
+                    TestUtils.assertContains(collector.requests.get(reqBeforeEe + 2).body, "\"version\":\"10.1\"");
+
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(2) - 1L);
+                    Assert.assertFalse(eeJob.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(reqBeforeEe + 3, collector.requests.size());
+
+                    handlerRef.set(req -> WireReply.ok("{}"));
+                    monoNanos.addAndGet(1L);
+                    Assert.assertFalse(eeJob.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(4, eeResolves.get());
+                    Assert.assertEquals(reqBeforeEe + 4, collector.requests.size());
+                    Assert.assertEquals("/add-ent", collector.requests.get(reqBeforeEe + 3).path);
+                    TestUtils.assertContains(collector.requests.get(reqBeforeEe + 3).body, "\"version\":\"10.1\"");
+
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
+                    Assert.assertFalse(eeJob.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(4, eeResolves.get());
+                    Assert.assertEquals(reqBeforeEe + 4, collector.requests.size());
+                }
+
+                final long baseHour = Micros.floorHH(wallMicros.get());
+                engine.execute("DROP TABLE telemetry", sqlCtx);
+                engine.execute(TELEMETRY_DDL, sqlCtx);
+                engine.execute("INSERT INTO telemetry VALUES (" + (baseHour - Micros.HOUR_MICROS) + "::timestamp, 11, 1)", sqlCtx);
+                final String recoveryCursorReply = "{\"lastUpdated\":\"" + Micros.toUSecString(baseHour - Micros.HOUR_MICROS - 30L * Micros.MINUTE_MICROS) + "\"}";
+                handlerRef.set(req -> "/config".equals(req.path) ? WireReply.ok(recoveryCursorReply) : WireReply.ok("{}"));
+                final int reqBeforeDrop = collector.requests.size();
+                try (TelemetrySendJob recoveryJob = new TelemetrySendJob(
+                        engine, endpoint, ServerConfiguration.OSS,
+                        new TestTelemetryConfig(cfg).withEnabled(true).withFirstDelay(0L, 0L)
+                )) {
+                    Assert.assertFalse(recoveryJob.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(reqBeforeDrop + 3, collector.requests.size());
+                    Assert.assertEquals("/add-ent", collector.requests.get(reqBeforeDrop).path);
+                    Assert.assertEquals("/config", collector.requests.get(reqBeforeDrop + 1).path);
+                    Assert.assertEquals("/add", collector.requests.get(reqBeforeDrop + 2).path);
+                    TestUtils.assertContains(collector.requests.get(reqBeforeDrop + 2).body, "[\"" + (baseHour - Micros.HOUR_MICROS) + "\",11,1]");
+
+                    // Drop and recreate telemetry while usageFactory is cached; the cycle skips without advancing or losing cursorMicros.
+                    wallMicros.addAndGet(Micros.HOUR_MICROS);
+                    engine.execute("DROP TABLE telemetry", sqlCtx);
+                    engine.execute(TELEMETRY_DDL, sqlCtx);
+                    engine.execute("INSERT INTO telemetry VALUES "
+                            + "(" + (baseHour - 30L * Micros.MINUTE_MICROS) + "::timestamp, 12, 1), "
+                            + "(" + (baseHour + 10L * Micros.MINUTE_MICROS) + "::timestamp, 13, 2)", sqlCtx);
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
+                    Assert.assertFalse(recoveryJob.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(reqBeforeDrop + 3, collector.requests.size());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+
+                    // Next normal interval recompiles usageFactory and sends only rows at or after the preserved cursor.
+                    // The collector takes lastUpdated from the last row, even when the latest hour has only WAL data.
+                    final long walOnlyHour = baseHour + Micros.HOUR_MICROS;
+                    engine.execute("INSERT INTO \"" + walTable + "\" (created, rowCount, latency) VALUES (" + (walOnlyHour + 1) + "::timestamp, 3000, 4000.0)", sqlCtx);
+                    wallMicros.addAndGet(Micros.HOUR_MICROS);
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
+                    Assert.assertFalse(recoveryJob.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(reqBeforeDrop + 4, collector.requests.size());
+                    Assert.assertEquals("/add", collector.requests.get(reqBeforeDrop + 3).path);
+                    TestUtils.assertContains(
+                            collector.requests.get(reqBeforeDrop + 3).body,
+                            "\"dataset\":[[\"" + (baseHour + 10L * Micros.MINUTE_MICROS) + "\",13,2],"
+                                    + "[\"" + walOnlyHour + "\",1000,3],[\"" + walOnlyHour + "\",2000,1],[\"" + walOnlyHour + "\",3000,4]]"
+                    );
+                    Assert.assertFalse(collector.requests.get(reqBeforeDrop + 3).body.contains("[\"" + (baseHour - 30L * Micros.MINUTE_MICROS) + "\",12,1]"));
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                }
+                Assert.assertNull(TestUtils.findThread(DNS_THREAD));
+                collector.assertNoError();
+            }
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testTelemetryUploaderWireHttpsDelayedFinAndZeroAlloc() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicReference<Function<WireRequest, WireReply>> handlerRef = new AtomicReference<>(req -> WireReply.ok("{}"));
+            final AtomicBoolean isStopped = new AtomicBoolean();
+            final TestTelemetryConfig cfg = new TestTelemetryConfig(new DefaultCairoConfiguration(root).getTelemetryConfiguration())
+                    .withTimeouts(2_000, 2_000, 2_000, 20)
+                    .withBodyLimits(4096, 128);
+
+            try (TelemetryWireCollector collector = new TelemetryWireCollector(null, req -> handlerRef.get().apply(req));
+                 DirectUtf8Sink body = new DirectUtf8Sink(256)) {
+                body.putAscii("{\"id\":\"0x1\"}");
+                final TelemetryEndpoint ep = TelemetryEndpoint.parse("http://127.0.0.1:" + collector.port() + "/v1");
+                final long addrInfo = Net.getAddrInfo(ep.getHost(), ep.getPort());
+                Assert.assertNotEquals(-1L, addrInfo);
+                try (TelemetryUploader uploader = new TelemetryUploader(ep, cfg, "10.3.1", isStopped::get)) {
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendAddEnt(0L, body));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendAddEnt(-1L, body));
+
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendAddEnt(addrInfo, body));
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+                    Assert.assertEquals("{}", Utf8s.toString(uploader.getReplyBody()));
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendAdd(addrInfo, body));
+                    Assert.assertEquals(1, collector.connectionsAccepted.get());
+
+                    handlerRef.set(req -> WireReply.status(
+                            200,
+                            "Set-Cookie: proxy=1; UnknownProxyAttr=1; Max-Age=bad\r\n",
+                            "{}"
+                    ));
+                    final LogCapture logCapture = new LogCapture();
+                    logCapture.start();
+                    try {
+                        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+                        logCapture.drain();
+                        logCapture.assertNotLogged("unknown cookie attribute");
+                        logCapture.assertNotLogged("invalid cookie Max-Age");
+                    } finally {
+                        logCapture.stop();
+                    }
+
+                    final String cursorJson = "{\"lastUpdated\":\"2026-01-01T00:00:00Z\"}";
+                    try (TelemetryCodec replyCodec = new TelemetryCodec(1024)) {
+                        handlerRef.set(req -> WireReply.raw(
+                                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + cursorJson.length() + "\r\n\r\n" + cursorJson,
+                                false,
+                                true
+                        ));
+                        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+                        Assert.assertEquals(cursorJson, Utf8s.toString(uploader.getReplyBody()));
+                        Assert.assertTrue(replyCodec.parseConfigReply(uploader.getReplyBody()));
+                        Assert.assertTrue(replyCodec.hasParsedCursor());
+
+                        handlerRef.set(req -> WireReply.raw(
+                                "HTTP/1.1 200 OK\r\nConnection: keep-alive, CLOSE\r\nContent-Length: " + cursorJson.length() + "\r\n\r\n" + cursorJson,
+                                false,
+                                true
+                        ));
+                        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+                        Assert.assertEquals(2, collector.connectionsAccepted.get());
+                        Assert.assertEquals(cursorJson, Utf8s.toString(uploader.getReplyBody()));
+                        Assert.assertTrue(replyCodec.parseConfigReply(uploader.getReplyBody()));
+                        Assert.assertTrue(replyCodec.hasParsedCursor());
+
+                        handlerRef.set(req -> WireReply.raw(
+                                "HTTP/1.0 200 OK\r\nContent-Length: " + cursorJson.length() + "\r\n\r\n" + cursorJson,
+                                false,
+                                true
+                        ));
+                        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+                        Assert.assertEquals(3, collector.connectionsAccepted.get());
+                        Assert.assertEquals(cursorJson, Utf8s.toString(uploader.getReplyBody()));
+                        Assert.assertTrue(replyCodec.parseConfigReply(uploader.getReplyBody()));
+                        Assert.assertTrue(replyCodec.hasParsedCursor());
+                    }
+
+                    final CountDownLatch peerClosed = new CountDownLatch(1);
+                    handlerRef.set(req -> new WireReply("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", true, false, peerClosed, null));
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendAddEnt(addrInfo, body));
+                    Assert.assertEquals(4, collector.connectionsAccepted.get());
+                    Assert.assertTrue(peerClosed.await(5, TimeUnit.SECONDS));
+
+                    handlerRef.set(req -> WireReply.raw(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n15\r\n{\"lastUpdated\":null}\n\r\n0\r\n\r\n",
+                            false,
+                            false
+                    ));
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+                    Assert.assertEquals(5, collector.connectionsAccepted.get());
+                    Assert.assertEquals("{\"lastUpdated\":null}\n", Utf8s.toString(uploader.getReplyBody()));
+                    Assert.assertEquals(0, collector.reusedClosedConnections.get());
+
+                    handlerRef.set(req -> WireReply.raw("HTTP/1.1 204 No Content\r\n\r\n", false, false));
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendAdd(addrInfo, body));
+                    Assert.assertEquals(5, collector.connectionsAccepted.get());
+
+                    handlerRef.set(req -> WireReply.status(429, "Retry-After: 120\r\n", "{}"));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
+                    Assert.assertEquals(120_000L, uploader.getLastRetryAfterMillis());
+
+                    handlerRef.set(req -> WireReply.status(503, "Retry-After: 45\r\n", "{}"));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendAdd(addrInfo, body));
+                    Assert.assertEquals(45_000L, uploader.getLastRetryAfterMillis());
+
+                    handlerRef.set(req -> WireReply.raw("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nRetry-After: 180\r\n\r\nrate limited", true, false));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
+                    Assert.assertEquals(180_000L, uploader.getLastRetryAfterMillis());
+
+                    handlerRef.set(req -> WireReply.raw("HTTP/1.0 503 Service Unavailable\r\nRetry-After: 90\r\n\r\nbusy", true, false));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendAdd(addrInfo, body));
+                    Assert.assertEquals(90_000L, uploader.getLastRetryAfterMillis());
+
+                    handlerRef.set(req -> WireReply.raw("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 240\r\nContent-Length: 500\r\n\r\n", true, false));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
+                    Assert.assertEquals(240_000L, uploader.getLastRetryAfterMillis());
+
+                    handlerRef.set(req -> WireReply.raw("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 300\r\nContent-Length: 500\r\n\r\n", true, false));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendAdd(addrInfo, body));
+                    Assert.assertEquals(300_000L, uploader.getLastRetryAfterMillis());
+
+                    handlerRef.set(req -> WireReply.status(500, "", "{}"));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendAdd(addrInfo, body));
+                    Assert.assertEquals(-1L, uploader.getLastRetryAfterMillis());
+
+                    handlerRef.set(req -> WireReply.raw("HTTP/2 200 OK\r\nContent-Length: 2\r\n\r\n{}", true, false));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
+
+                    handlerRef.set(req -> WireReply.raw("HTTP/1.1 200 OK\r\n\r\n{}", true, false));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
+
+                    final int connsBeforeHttpEx = collector.connectionsAccepted.get();
+                    handlerRef.set(req -> WireReply.raw("HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n", false, true));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
+                    Assert.assertEquals(0, uploader.getReplyBody().size());
+                    Assert.assertEquals(connsBeforeHttpEx + 1, collector.connectionsAccepted.get());
+                    handlerRef.set(req -> WireReply.ok("{\"lastUpdated\":null}"));
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+                    Assert.assertEquals("{\"lastUpdated\":null}", Utf8s.toString(uploader.getReplyBody()));
+                    Assert.assertEquals(connsBeforeHttpEx + 2, collector.connectionsAccepted.get());
+                    Assert.assertEquals(0, collector.reusedClosedConnections.get());
+
+                    // Release the single-threaded collector before exercising the STOPPED branch of catch (HttpException).
+                    uploader.disconnect();
+                    final AtomicBoolean isRequestReceived = new AtomicBoolean();
+                    final AtomicBoolean isStopArmed = new AtomicBoolean();
+                    final CountDownLatch clientInAwaitRead = new CountDownLatch(1);
+                    final CountDownLatch responseWritten = new CountDownLatch(1);
+                    final CountDownLatch stopPeerClosed = new CountDownLatch(1);
+                    final BooleanSupplier stopOnHttpExCheck = () -> {
+                        if (isRequestReceived.get() && !isStopArmed.getAndSet(true)) {
+                            clientInAwaitRead.countDown();
+                            awaitLatchOrFail(responseWritten, "timed out waiting for malformed response write");
+                            return false;
+                        }
+                        if (isStopArmed.get()) {
+                            awaitLatchOrFail(stopPeerClosed, "stopCheck fired before disconnect(); expected catch (HttpException) path");
+                            return true;
+                        }
+                        return false;
+                    };
+                    handlerRef.set(req -> new WireReply(
+                            "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n",
+                            false,
+                            true,
+                            stopPeerClosed,
+                            () -> {
+                                isRequestReceived.set(true);
+                                awaitLatchQuietly(clientInAwaitRead);
+                            },
+                            responseWritten::countDown
+                    ));
+                    final TestTelemetryConfig stopHttpExCfg = new TestTelemetryConfig(cfg).withTimeouts(2_000, 2_000, 5_000, 100);
+                    try (TelemetryUploader stopOnHttpExUploader = new TelemetryUploader(ep, stopHttpExCfg, "10.3.1", stopOnHttpExCheck)) {
+                        try {
+                            Assert.assertEquals(TelemetryUploader.SendResult.STOPPED, stopOnHttpExUploader.sendConfig(addrInfo, body));
+                        } finally {
+                            clientInAwaitRead.countDown();
+                        }
+                        Assert.assertEquals(0, responseWritten.getCount());
+                        Assert.assertEquals(0, stopOnHttpExUploader.getReplyBody().size());
+                        Assert.assertEquals(connsBeforeHttpEx + 3, collector.connectionsAccepted.get());
+                        // Running another request before stopOnHttpExUploader.close() proves catch (HttpException) disconnected.
+                        handlerRef.set(req -> WireReply.ok("{}"));
+                        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+                        Assert.assertEquals(connsBeforeHttpEx + 4, collector.connectionsAccepted.get());
+                        Assert.assertEquals(0, collector.reusedClosedConnections.get());
+                    }
+
+                    handlerRef.set(req -> WireReply.ok("a".repeat(200)));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
+                    Assert.assertEquals(0, uploader.getReplyBody().size());
+
+                    handlerRef.set(req -> WireReply.raw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"a\":", true, false));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
+                    Assert.assertEquals(0, uploader.getReplyBody().size());
+
+                    final CountDownLatch stallEntered = new CountDownLatch(1);
+                    final CountDownLatch stallRelease = new CountDownLatch(1);
+                    handlerRef.set(req -> new WireReply(null, true, false, null, () -> {
+                        stallEntered.countDown();
+                        try {
+                            stallRelease.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }));
+                    final Thread stopper = new Thread(() -> {
+                        try {
+                            if (stallEntered.await(5, TimeUnit.SECONDS)) {
+                                isStopped.set(true);
+                            }
+                        } catch (InterruptedException ignored) {
+                        }
+                    });
+                    stopper.setDaemon(true);
+                    stopper.start();
+                    try {
+                        Assert.assertEquals(TelemetryUploader.SendResult.STOPPED, uploader.sendConfig(addrInfo, body));
+                    } finally {
+                        stallRelease.countDown();
+                        stopper.join(5_000);
+                    }
+                    Assert.assertEquals(TelemetryUploader.SendResult.STOPPED, uploader.sendConfig(addrInfo, body));
+                    isStopped.set(false);
+
+                    assertUploaderStaleReuseRetryAndGuards(collector, ep, cfg, addrInfo, body, uploader, handlerRef);
+
+                    handlerRef.set(req -> WireReply.ok("{\"lastUpdated\":\"2026-03-15T12:30:45Z\"}"));
+                    for (int i = 0; i < 64; i++) {
+                        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendAddEnt(addrInfo, body));
+                        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+                        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendAdd(addrInfo, body));
+                        uploader.disconnect();
+                    }
+                    try (TestUtils.ThreadMetricsScope<ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
+                        final ThreadMXBean bean = scope.getBean();
+                        long minAllocated = Long.MAX_VALUE;
+                        for (int round = 0; round < 8; round++) {
+                            final long allocBefore = bean.getCurrentThreadAllocatedBytes();
+                            for (int i = 0; i < 32; i++) {
+                                if (uploader.sendAddEnt(addrInfo, body) != TelemetryUploader.SendResult.OK
+                                        || uploader.sendConfig(addrInfo, body) != TelemetryUploader.SendResult.OK
+                                        || uploader.sendAdd(addrInfo, body) != TelemetryUploader.SendResult.OK) {
+                                    Assert.fail("expected OK during zero-alloc loop");
+                                }
+                                uploader.disconnect();
+                            }
+                            minAllocated = Math.min(minAllocated, bean.getCurrentThreadAllocatedBytes() - allocBefore);
+                            if (minAllocated == 0L) {
+                                break;
+                            }
+                        }
+                        Assert.assertEquals(0L, minAllocated);
+                    }
                 } finally {
-                    reader.close();
-                    reader.close();
+                    Net.freeAddrInfo(addrInfo);
                 }
+                collector.assertNoError();
+            }
 
-                // a query that runs past the timeout fails, an engine that closes aborts
-                final long[] millis = {0};
-                final MillisecondClock stepClock = () -> millis[0] += 20_000;
-                try (TelemetryReader slow = new TelemetryReader(f.engine, 10_000, stepClock)) {
-                    Assert.assertEquals(TelemetryReader.ReadStatus.TIMED_OUT, slow.readUsageRows(Long.MIN_VALUE + 1, Long.MAX_VALUE, (c, k, v) -> true));
-                    Assert.assertEquals(0, f.engine.getBusyReaderCount());
-                    f.engine.signalClose();
-                    Assert.assertEquals(TelemetryReader.ReadStatus.CLOSING, slow.readUsageRows(Long.MIN_VALUE + 1, Long.MAX_VALUE, (c, k, v) -> true));
+            final KeyStore ks = KeyStore.getInstance("JKS");
+            try (InputStream is = TelemetrySendTest.class.getResourceAsStream("/keystore/server.keystore")) {
+                Assert.assertNotNull(is);
+                ks.load(is, "questdb".toCharArray());
+            }
+            final KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            kmf.init(ks, "questdb".toCharArray());
+            final SSLContext serverSsl = SSLContext.getInstance("TLS");
+            serverSsl.init(kmf.getKeyManagers(), null, null);
+            final ClientTlsConfiguration trustConfig = new ClientTlsConfiguration(
+                    "classpath:/keystore/server.keystore",
+                    "questdb".toCharArray(),
+                    ClientTlsConfiguration.TLS_VALIDATION_MODE_FULL
+            );
+
+            final AtomicReference<Function<WireRequest, WireReply>> httpsHandler = new AtomicReference<>(req -> WireReply.ok("{}"));
+            try (TelemetryWireCollector tlsCollector = new TelemetryWireCollector(serverSsl, req -> httpsHandler.get().apply(req));
+                 DirectUtf8Sink body = new DirectUtf8Sink(256)) {
+                body.putAscii("{\"id\":\"0x1\"}");
+                final TelemetryEndpoint ep = TelemetryEndpoint.parse("https://localhost:" + tlsCollector.port());
+                final long addrInfo = Net.getAddrInfo("127.0.0.1", ep.getPort());
+                Assert.assertNotEquals(-1L, addrInfo);
+                try (TelemetryUploader uploader = new TelemetryUploader(ep, cfg, "10.3.1", () -> false, trustConfig)) {
+                    httpsHandler.set(req -> "/config".equals(req.path)
+                            ? WireReply.raw(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n26\r\n{\"lastUpdated\":\"2026-03-15T12:30:45Z\"}\r\n0\r\n\r\n",
+                            false,
+                            false
+                    )
+                            : WireReply.ok("{}"));
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendAddEnt(addrInfo, body));
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+                    Assert.assertEquals("{\"lastUpdated\":\"2026-03-15T12:30:45Z\"}", Utf8s.toString(uploader.getReplyBody()));
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendAdd(addrInfo, body));
+                    Assert.assertEquals(1, tlsCollector.connectionsAccepted.get());
+
+                    httpsHandler.set(req -> WireReply.raw("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}", false, true));
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendAddEnt(addrInfo, body));
+                    httpsHandler.set(req -> WireReply.ok("{}"));
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendAdd(addrInfo, body));
+                    Assert.assertEquals(2, tlsCollector.connectionsAccepted.get());
+                    Assert.assertEquals(0, tlsCollector.reusedClosedConnections.get());
+
+                    // Wire-flight stale-reuse retry over HTTPS: server holds conn 2 open until Request 2 arrives, then closes without headers.
+                    assertStaleReuseRetriedOnce(tlsCollector, httpsHandler, uploader, addrInfo, body, "2026-04-01T00:00:00Z");
+                    Assert.assertEquals(3, tlsCollector.connectionsAccepted.get());
+
+                    uploader.disconnect();
+
+                    // The production constructor validates against the JDK trust store, which does not trust the
+                    // test certificate: the handshake fails and no request reaches the collector.
+                    final int requestsBeforeRejects = tlsCollector.requests.size();
+                    try (TelemetryUploader productionUploader = new TelemetryUploader(ep, cfg, "10.3.1", () -> false)) {
+                        Assert.assertEquals(TelemetryUploader.SendResult.FAILED, productionUploader.sendConfig(addrInfo, body));
+                    }
+                    Assert.assertEquals(4, tlsCollector.connectionsAccepted.get());
+                    Assert.assertEquals(requestsBeforeRejects, tlsCollector.requests.size());
+
+                    // Validation also checks the host name: the trusted certificate names localhost, not 127.0.0.1.
+                    final TelemetryEndpoint ipEp = TelemetryEndpoint.parse("https://127.0.0.1:" + tlsCollector.port());
+                    try (TelemetryUploader ipUploader = new TelemetryUploader(ipEp, cfg, "10.3.1", () -> false, trustConfig)) {
+                        Assert.assertEquals(TelemetryUploader.SendResult.FAILED, ipUploader.sendConfig(addrInfo, body));
+                    }
+                    Assert.assertEquals(5, tlsCollector.connectionsAccepted.get());
+                    Assert.assertEquals(requestsBeforeRejects, tlsCollector.requests.size());
+                } finally {
+                    Net.freeAddrInfo(addrInfo);
+                }
+                tlsCollector.assertNoError();
+            }
+
+            // Reused HTTPS retry must pass the shared request deadline into HttpClient.connect() so a stalled retry TLS handshake times out within requestTimeoutMillis rather than tlsTimeoutMillis.
+            final CountDownLatch stallRetryAccepted = new CountDownLatch(1);
+            final CountDownLatch releaseStallRetry = new CountDownLatch(1);
+            final AtomicReference<Throwable> stallRetryError = new AtomicReference<>();
+            try (ServerSocket stallRetryServer = new ServerSocket()) {
+                stallRetryServer.setReuseAddress(true);
+                stallRetryServer.bind(new InetSocketAddress("127.0.0.1", 0));
+                final int stallRetryPort = stallRetryServer.getLocalPort();
+                final Thread stallRetryThread = new Thread(() -> {
+                    try {
+                        try (Socket raw1 = stallRetryServer.accept()) {
+                            final SSLSocket ssl1 = (SSLSocket) serverSsl.getSocketFactory().createSocket(raw1, null, raw1.getPort(), false);
+                            ssl1.setUseClientMode(false);
+                            ssl1.startHandshake();
+                            final BufferedInputStream in1 = new BufferedInputStream(ssl1.getInputStream());
+                            TelemetryWireCollector.readRequest(in1);
+                            ssl1.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".getBytes(StandardCharsets.US_ASCII));
+                            ssl1.getOutputStream().flush();
+                            // Read Request 2 on reused connection, then close without headers to force a retry.
+                            TelemetryWireCollector.readRequest(in1);
+                        }
+                        try (Socket raw2 = stallRetryServer.accept()) {
+                            stallRetryAccepted.countDown();
+                            // Stall TLS handshake on retry connection until released.
+                            releaseStallRetry.await(10, TimeUnit.SECONDS);
+                        }
+                    } catch (IOException ignored) {
+                    } catch (Throwable th) {
+                        stallRetryError.compareAndSet(null, th);
+                    } finally {
+                        stallRetryAccepted.countDown();
+                    }
+                }, "tls-retry-deadline-server");
+                stallRetryThread.setDaemon(true);
+                stallRetryThread.start();
+
+                final TelemetryEndpoint stallRetryEp = TelemetryEndpoint.parse("https://localhost:" + stallRetryPort);
+                final long stallRetryAddr = Net.getAddrInfo("127.0.0.1", stallRetryPort);
+                Assert.assertNotEquals(-1L, stallRetryAddr);
+                final TestTelemetryConfig retryDeadlineCfg = new TestTelemetryConfig(cfg)
+                        .withTimeouts(5_000, 5_000, 300, 20);
+                try (TelemetryUploader uploader = new TelemetryUploader(stallRetryEp, retryDeadlineCfg, "10.3.1", () -> false, trustConfig);
+                     DirectUtf8Sink body = new DirectUtf8Sink(64)) {
+                    body.putAscii("{\"id\":\"0x1\"}");
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(stallRetryAddr, body));
+                    final long startNanos = System.nanoTime();
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(stallRetryAddr, body));
+                    final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    Assert.assertTrue(stallRetryAccepted.await(5, TimeUnit.SECONDS));
+                    Assert.assertTrue("retry TLS handshake should respect request timeout, elapsed=" + elapsedMillis + "ms", elapsedMillis < 2_500L);
+                } finally {
+                    releaseStallRetry.countDown();
+                    Net.freeAddrInfo(stallRetryAddr);
+                    stallRetryServer.close();
+                    stallRetryThread.join(5_000);
+                }
+                if (stallRetryError.get() != null) {
+                    throw new AssertionError("retry deadline TLS server failed", stallRetryError.get());
+                }
+            }
+
+            try (ServerSocket rawServer = new ServerSocket()) {
+                rawServer.setReuseAddress(true);
+                rawServer.bind(new InetSocketAddress("127.0.0.1", 0));
+                final int corruptPort = rawServer.getLocalPort();
+                final AtomicReference<Throwable> corruptError = new AtomicReference<>();
+                final Thread corruptThread = new Thread(() -> {
+                    try (Socket raw = rawServer.accept()) {
+                        final SSLSocket ssl = (SSLSocket) serverSsl.getSocketFactory().createSocket(raw, null, raw.getPort(), false);
+                        ssl.setUseClientMode(false);
+                        ssl.startHandshake();
+                        TelemetryWireCollector.readRequest(new BufferedInputStream(ssl.getInputStream()));
+                        raw.getOutputStream().write(new byte[]{
+                                0x17, 0x03, 0x03, 0x00, 0x10,
+                                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+                        });
+                        raw.getOutputStream().flush();
+                        while (raw.getInputStream().read() != -1) {
+                        }
+                    } catch (IOException ignored) {
+                    } catch (Throwable th) {
+                        corruptError.compareAndSet(null, th);
+                    }
+                }, "tls-corrupt-record-server");
+                corruptThread.setDaemon(true);
+                corruptThread.start();
+
+                final TelemetryEndpoint corruptEp = TelemetryEndpoint.parse("https://localhost:" + corruptPort);
+                final long corruptAddr = Net.getAddrInfo("127.0.0.1", corruptPort);
+                Assert.assertNotEquals(-1L, corruptAddr);
+                final LogCapture tlsLogCapture = new LogCapture();
+                tlsLogCapture.start();
+                try (TelemetryUploader uploader = new TelemetryUploader(corruptEp, cfg, "10.3.1", () -> false, trustConfig);
+                     DirectUtf8Sink body = new DirectUtf8Sink(64)) {
+                    body.putAscii("{\"id\":\"0x1\"}");
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendAddEnt(corruptAddr, body));
+                    tlsLogCapture.drain();
+                    tlsLogCapture.assertNotLogged(" E ");
+                    tlsLogCapture.assertNotLogged("could not unwrap SSL packet");
+                } finally {
+                    tlsLogCapture.stop();
+                    Net.freeAddrInfo(corruptAddr);
+                    rawServer.close();
+                    corruptThread.join(5_000);
+                }
+                if (corruptError.get() != null) {
+                    throw new AssertionError("corrupt TLS server failed", corruptError.get());
                 }
             }
         });
     }
 
-    @Test
-    public void testReaderTimeoutClosingAndJobLifecycle() throws Exception {
-        assertMemoryLeak(() -> {
-            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false)) {
-                // the production constructor seeds its own schedule on monotonic time and owns the uploader
-                try (TelemetrySendJob seeded = new TelemetrySendJob(f.engine, "OSS", new HookUploader(f.telemetryConfiguration))) {
-                    f.clock.micros = T0 + 10 * HOUR;
-                    Assert.assertFalse(seeded.run());
-                }
-                f.clock.micros = T0;
-                f.insertInstanceRow();
-                f.execute("INSERT INTO telemetry SELECT '2026-01-02T04:00:00.000000Z'::timestamp + x, 7, 1 FROM long_sequence(10000)");
-                // the usage query runs past its timeout: the cycle fails and backs off 1 h
-                f.uploader.onConfig = () -> f.circuitBreakerStepMillis[0] = 20_000;
-                long t = f.runFirstCycle();
-                Assert.assertEquals("/add-ent,/config,", f.uploader.paths.toString());
-                // a second timeout doubles the backoff to 2 h, where a skip would wait the 1 h interval
-                f.circuitBreakerStepMillis[0] = 0;
-                t += HOUR;
-                f.assertNotRunBefore(t);
-                f.assertCycle(t, "/config,");
-                f.uploader.onConfig = null;
-                f.circuitBreakerStepMillis[0] = 0;
-                t += 2 * HOUR;
-                f.assertNotRunBefore(t);
-                f.assertCycle(t, "/config,/add,");
+    private static void assertDnsHelperLifecycleAndLeakCleanup(int port) throws Exception {
+        final AtomicInteger lookupCalls = new AtomicInteger();
+        final AtomicInteger freeCalls = new AtomicInteger();
+        final AtomicReference<CountDownLatch> enteredRef = new AtomicReference<>();
+        final AtomicReference<CountDownLatch> releaseRef = new AtomicReference<>();
+        final AtomicReference<CountDownLatch> exitedRef = new AtomicReference<>();
+        final AtomicBoolean isReturningUnresolved = new AtomicBoolean();
+        final AtomicBoolean isFlippingStopOnLookup = new AtomicBoolean();
+        final AtomicBoolean isDynamicStop = new AtomicBoolean();
 
-                // an assertion error from inside the cycle reaches the caller
-                f.uploader.toThrow = new AssertionError("hook assertion");
-                f.execute("INSERT INTO telemetry VALUES ('2026-01-02T08:00:00.000000Z', 7, 1)");
-                t += HOUR;
-                f.clock.micros = t;
+        final NetworkFacade stubNf = new NetworkFacadeImpl() {
+            @Override
+            public void freeAddrInfo(long pAddrInfo) {
+                freeCalls.incrementAndGet();
+                super.freeAddrInfo(pAddrInfo);
+            }
+
+            @Override
+            public long getAddrInfo(LPSZ host, int p) {
+                lookupCalls.incrementAndGet();
+                final CountDownLatch entered = enteredRef.get();
+                if (entered != null) {
+                    entered.countDown();
+                }
                 try {
-                    f.job.run();
-                    Assert.fail();
-                } catch (AssertionError e) {
-                    Assert.assertEquals("hook assertion", e.getMessage());
-                }
-                f.uploader.toThrow = null;
-
-                // the engine starts closing during /config: the usage read aborts and nothing is scheduled
-                f.uploader.status = 500;
-                f.execute("INSERT INTO telemetry_config VALUES ('0x05'::long256, true, '1', '2', '3', '4', '5', '6')");
-                f.uploader.paths.clear();
-                f.clock.micros = t + 24 * HOUR;
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/add-ent,", f.uploader.paths.toString());
-                f.uploader.status = 200;
-                f.uploader.onConfig = f.engine::signalClose;
-                f.uploader.paths.clear();
-                f.clock.micros = t + 25 * HOUR;
-                Assert.assertTrue(f.job.run());
-                Assert.assertEquals("/add-ent,/config,", f.uploader.paths.toString());
-                Assert.assertEquals(0, f.engine.getBusyReaderCount());
-                // a closing engine and a closed job do not run
-                f.clock.micros = t + 100 * HOUR;
-                Assert.assertFalse(f.job.run());
-                f.job.close();
-                f.job.close();
-                f.uploader.close();
-                f.uploader.disconnect();
-                Assert.assertFalse(f.job.run());
-            }
-        });
-    }
-
-    @Test
-    public void testScheduleFirstDelayAndInterval() throws Exception {
-        assertMemoryLeak(() -> {
-            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, true)) {
-                f.insertInstanceRow();
-                // the first cycle runs in [2 min, 5 min], then every 60 min +/- 5 min
-                f.assertNotRunBefore(T0 + 2 * MINUTE);
-                long t = f.runWhenDue(T0 + 2 * MINUTE - 1);
-                Assert.assertTrue(t <= T0 + 5 * MINUTE);
-                for (int i = 0; i < 20; i++) {
-                    f.assertNotRunBefore(t + 55 * MINUTE);
-                    final long next = f.runWhenDue(t + 55 * MINUTE - 1);
-                    Assert.assertTrue(next <= t + 65 * MINUTE);
-                    t = next;
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testUsageEndsWithWalOnlyHour() throws Exception {
-        assertMemoryLeak(() -> {
-            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false)) {
-                f.insertInstanceRow();
-                final long first = T0 - 2 * HOUR;
-                final long last = T0 - HOUR;
-                final long raw = first + 43 * MINUTE;
-                f.execute("INSERT INTO telemetry VALUES (" + raw + ",100,1)");
-                f.execute("INSERT INTO \"" + f.walTable + "\" (created,rowCount,latency) VALUES (" + (first + 1) + ",1000,2000.0),(" + (last + 1) + ",3000,4000.0)");
-
-                // The collector takes lastUpdated from the last row, not the maximum timestamp.
-                f.runFirstCycle();
-                TestUtils.assertContains(
-                        f.uploader.bodies,
-                        ADD_COLUMNS
-                                + "[\"" + first + "\",1000,1],[\"" + first + "\",2000,1],[\"" + first + "\",3000,2],"
-                                + "[\"" + raw + "\",100,1],"
-                                + "[\"" + last + "\",1000,3],[\"" + last + "\",2000,1],[\"" + last + "\",3000,4]"
-                                + ADD_TRAILER
-                );
-            }
-        });
-    }
-
-    @Test
-    public void testZeroHeapAllocationSteadyState() throws Exception {
-        assertMemoryLeak(() -> {
-            try (Fixture f = new Fixture("__sys", "OSS", 1024 * 1024, false)) {
-                f.uploader.isRecording = false;
-                f.insertInstanceRow();
-                f.execute("INSERT INTO \"" + f.walTable + "\" (created, rowCount, latency) VALUES ('2026-01-02T03:10:00.000000Z', 1500, 2500.0)");
-                f.execute("INSERT INTO telemetry VALUES ('2026-01-02T04:00:00.000001Z', 100, 1)");
-                // every cycle sends all three requests: the heartbeat is always due, a fresh
-                // delivery report forces /config, and /config answers with no cursor
-                f.uploader.configReply = "{\"lastUpdated\":null}";
-                f.telemetryConfiguration.heartbeatMicros = 0;
-                final ConsoleActivity console = f.engine.getConsoleActivity();
-                long t = f.runFirstCycle();
-                for (int i = 0; i < 10; i++) {
-                    t += 2 * HOUR;
-                    f.recordDelivery(console, t - 3 * HOUR);
-                    f.clock.micros = t;
-                    Assert.assertTrue(f.job.run());
-                }
-                final int requestsBefore = f.uploader.requestCount;
-                // minimum over rounds: a one-off C2 deoptimization can materialize scalar-replaced objects in any round
-                long minAllocated = Long.MAX_VALUE;
-                try (TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope()) {
-                    final com.sun.management.ThreadMXBean bean = scope.getBean();
-                    for (int round = 0; round < 5; round++) {
-                        t += 2 * HOUR;
-                        f.recordDelivery(console, t - 3 * HOUR);
-                        f.clock.micros = t;
-                        final long before = bean.getCurrentThreadAllocatedBytes();
-                        final boolean ran = f.job.run();
-                        minAllocated = Math.min(minAllocated, bean.getCurrentThreadAllocatedBytes() - before);
-                        Assert.assertTrue(ran);
+                    final CountDownLatch release = releaseRef.get();
+                    if (release != null) {
+                        try {
+                            Assert.assertTrue(release.await(10, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    final long addr = isReturningUnresolved.get() ? TelemetryDnsHelper.UNRESOLVED : super.getAddrInfo(host, p);
+                    if (isFlippingStopOnLookup.get()) {
+                        isDynamicStop.set(true);
+                    }
+                    return addr;
+                } finally {
+                    final CountDownLatch exited = exitedRef.get();
+                    if (exited != null) {
+                        exited.countDown();
                     }
                 }
-                Assert.assertEquals(15, f.uploader.requestCount - requestsBefore);
-                Assert.assertEquals(0, minAllocated);
             }
-        });
-    }
+        };
 
-    private static long micros(String iso) {
-        final Instant instant = OffsetDateTime.parse(iso).toInstant();
-        return instant.getEpochSecond() * 1_000_000L + instant.getNano() / 1_000;
-    }
-
-    private static class Fixture implements QuietCloseable {
-        // the circuit breaker clock moves by circuitBreakerStepMillis on every read
-        final long[] circuitBreakerStepMillis = {0};
-        final MutableClock clock = new MutableClock();
-        final CairoEngine engine;
-        final TelemetrySendJob job;
-        final SendConfiguration telemetryConfiguration;
-        final HookUploader uploader;
-        final String walTable;
-        // the test's own SQL stays out of the log, so log-silence checks see only the sender
-        private final SqlExecutionContext quietContext;
-
-        Fixture(String prefix, String releaseType, int maxRequestBodyBytes, boolean isRandomSchedule) throws Exception {
-            this(prefix, releaseType, maxRequestBodyBytes, isRandomSchedule, null);
+        // Pre-native early exit: close() joins cleanly with zero native lookup or post-close sink allocation.
+        try (TelemetryDnsHelper earlyExit = new TelemetryDnsHelper("127.0.0.1", port, stubNf)) {
+            Assert.assertEquals(TelemetryDnsHelper.PENDING, earlyExit.resolve(0L, () -> false));
+            Assert.assertEquals(TelemetryDnsHelper.PENDING, earlyExit.resolve(TimeUnit.SECONDS.toNanos(5), () -> true));
+            final AtomicInteger checkCalls = new AtomicInteger();
+            Assert.assertEquals(TelemetryDnsHelper.PENDING, earlyExit.resolve(TimeUnit.SECONDS.toNanos(5), () -> checkCalls.incrementAndGet() >= 2));
+            earlyExit.close();
+            Assert.assertEquals(TelemetryDnsHelper.PENDING, earlyExit.resolve(TimeUnit.SECONDS.toNanos(5), () -> false));
+            Assert.assertNull(TestUtils.findThread(DNS_THREAD));
+            Assert.assertEquals(0, lookupCalls.get());
         }
 
-        Fixture(
-                String prefix,
-                String releaseType,
-                int maxRequestBodyBytes,
-                boolean isRandomSchedule,
-                @Nullable LongSupplier monotonicNanos
-        ) throws Exception {
-            clock.micros = T0;
-            telemetryConfiguration = new SendConfiguration(maxRequestBodyBytes, isRandomSchedule);
-            walTable = prefix + "telemetry_wal";
-            engine = new CairoEngine(new CairoConfigurationWrapper(configuration) {
-                @Override
-                public boolean cairoResourcePoolTracingEnabled() {
-                    return false;
-                }
+        // Real UNRESOLVED, in-flight timeout, busy resolve, late free in run(), mid-wait stop, unclaimed free in finally.
+        try (TelemetryDnsHelper helper = new TelemetryDnsHelper("127.0.0.1", port, stubNf)) {
+            isReturningUnresolved.set(true);
+            Assert.assertEquals(TelemetryDnsHelper.UNRESOLVED, helper.resolve(TimeUnit.SECONDS.toNanos(5), () -> false));
+            Assert.assertEquals(0, freeCalls.get());
+            isReturningUnresolved.set(false);
 
-                @Override
-                public @NotNull MicrosecondClock getMicrosecondClock() {
-                    return clock;
-                }
+            final CountDownLatch timeoutEntered = new CountDownLatch(1);
+            final CountDownLatch timeoutRelease = new CountDownLatch(1);
+            final CountDownLatch timeoutExited = new CountDownLatch(1);
+            enteredRef.set(timeoutEntered);
+            releaseRef.set(timeoutRelease);
+            exitedRef.set(timeoutExited);
+            Assert.assertEquals(TelemetryDnsHelper.PENDING, helper.resolve(TimeUnit.MILLISECONDS.toNanos(40), () -> false));
+            Assert.assertTrue(timeoutEntered.await(5, TimeUnit.SECONDS));
+            final int lookupsBeforeBusy = lookupCalls.get();
+            Assert.assertEquals(TelemetryDnsHelper.PENDING, helper.resolve(TimeUnit.SECONDS.toNanos(5), () -> false));
+            Assert.assertEquals(lookupsBeforeBusy, lookupCalls.get());
+            timeoutRelease.countDown();
+            Assert.assertTrue(timeoutExited.await(5, TimeUnit.SECONDS));
+            TestUtils.assertEventually(() -> Assert.assertEquals(1, freeCalls.get()));
+            enteredRef.set(null);
+            releaseRef.set(null);
+            exitedRef.set(null);
 
-                @Override
-                public @NotNull CharSequence getSystemTableNamePrefix() {
-                    return prefix;
-                }
+            final long recovered = helper.resolve(TimeUnit.SECONDS.toNanos(5), () -> false);
+            Assert.assertTrue(recovered > 0L);
+            Net.freeAddrInfo(recovered);
 
-                @Override
-                public @NotNull TelemetryConfiguration getTelemetryConfiguration() {
-                    return telemetryConfiguration;
-                }
-
-                @Override
-                public boolean isPartitionO3OverwriteControlEnabled() {
-                    return false;
+            final CountDownLatch stopEntered = new CountDownLatch(1);
+            final CountDownLatch stopRelease = new CountDownLatch(1);
+            final CountDownLatch stopExited = new CountDownLatch(1);
+            enteredRef.set(stopEntered);
+            releaseRef.set(stopRelease);
+            exitedRef.set(stopExited);
+            isReturningUnresolved.set(true);
+            isDynamicStop.set(false);
+            final Thread stopper = new Thread(() -> {
+                try {
+                    if (stopEntered.await(5, TimeUnit.SECONDS)) {
+                        isDynamicStop.set(true);
+                    }
+                } catch (InterruptedException ignored) {
                 }
             });
-            quietContext = new SqlExecutionContextImpl(engine, 1) {
-                @Override
-                public boolean shouldLogSql() {
-                    return false;
-                }
-            }.with(AllowAllSecurityContext.INSTANCE);
-            final long[] circuitBreakerMillis = {0};
-            final MillisecondClock circuitBreakerClock = () -> circuitBreakerMillis[0] += circuitBreakerStepMillis[0];
-            final LongSupplier nanoClock = monotonicNanos != null ? monotonicNanos : () -> clock.micros * 1_000L;
-            HookUploader localUploader = null;
+            stopper.setDaemon(true);
+            stopper.start();
             try {
-                createInstanceTable();
-                execute("CREATE TABLE telemetry (created TIMESTAMP, event SHORT, origin SHORT) TIMESTAMP(created) PARTITION BY DAY BYPASS WAL");
-                execute("CREATE TABLE \"" + walTable + "\" (created TIMESTAMP, event SHORT, tableId INT, walId INT, seqTxn LONG, rowCount LONG, "
-                        + "physicalRowCount LONG, latency FLOAT, minTimestamp TIMESTAMP, maxTimestamp TIMESTAMP) TIMESTAMP(created) PARTITION BY DAY BYPASS WAL");
-                localUploader = new HookUploader(telemetryConfiguration);
-                job = new TelemetrySendJob(engine, releaseType, localUploader, TestUtils.generateRandom(LOG), circuitBreakerClock, nanoClock);
-                uploader = localUploader;
-            } catch (Throwable th) {
-                Misc.free(localUploader);
-                engine.close();
-                throw th;
+                Assert.assertEquals(TelemetryDnsHelper.PENDING, helper.resolve(TimeUnit.SECONDS.toNanos(5), isDynamicStop::get));
+            } finally {
+                stopRelease.countDown();
+                stopper.join(5_000);
             }
-        }
+            Assert.assertTrue(stopExited.await(5, TimeUnit.SECONDS));
+            enteredRef.set(null);
+            releaseRef.set(null);
+            exitedRef.set(null);
+            isReturningUnresolved.set(false);
+            Assert.assertEquals(1, freeCalls.get());
 
-        @Override
-        public void close() {
-            Misc.free(job);
-            // tests that share a database root build fixtures one after another
-            if (!engine.isClosing()) {
-                try {
-                    execute("DROP TABLE IF EXISTS telemetry_config");
-                    execute("DROP TABLE IF EXISTS telemetry");
-                    execute("DROP TABLE IF EXISTS \"" + walTable + "\"");
-                } catch (Exception e) {
-                    throw new AssertionError(e);
+            final int lookupsBeforeUnclaimed = lookupCalls.get();
+            final int freesBeforeUnclaimed = freeCalls.get();
+            isFlippingStopOnLookup.set(true);
+            TestUtils.assertEventually(() -> {
+                if (lookupCalls.get() == lookupsBeforeUnclaimed) {
+                    isDynamicStop.set(false);
+                    Assert.assertEquals(TelemetryDnsHelper.PENDING, helper.resolve(TimeUnit.SECONDS.toNanos(5), isDynamicStop::get));
                 }
-            }
-            engine.close();
+                Assert.assertEquals(lookupsBeforeUnclaimed + 1, lookupCalls.get());
+                Assert.assertEquals(freesBeforeUnclaimed + 1, freeCalls.get());
+            });
+            isFlippingStopOnLookup.set(false);
+            isDynamicStop.set(false);
         }
+        Assert.assertNull(TestUtils.findThread(DNS_THREAD));
 
-        void assertCycle(long atMicros, String expectedPaths) {
-            runAt(atMicros);
-            Assert.assertEquals(expectedPaths, uploader.paths.toString());
-            Assert.assertEquals(0, engine.getBusyReaderCount());
+        // close() while in native lookup returns immediately without stalling, and run() frees the late addrInfo.
+        final CountDownLatch closeEntered = new CountDownLatch(1);
+        final CountDownLatch closeRelease = new CountDownLatch(1);
+        enteredRef.set(closeEntered);
+        releaseRef.set(closeRelease);
+        final int freesBeforeClose = freeCalls.get();
+        final TelemetryDnsHelper wedged = new TelemetryDnsHelper("127.0.0.1", port, stubNf);
+        try {
+            Assert.assertEquals(TelemetryDnsHelper.PENDING, wedged.resolve(TimeUnit.MILLISECONDS.toNanos(40), () -> false));
+            Assert.assertTrue(closeEntered.await(5, TimeUnit.SECONDS));
+            final long closeStartNanos = System.nanoTime();
+            wedged.close();
+            Assert.assertTrue(System.nanoTime() - closeStartNanos < TimeUnit.MILLISECONDS.toNanos(80));
+        } finally {
+            closeRelease.countDown();
         }
+        TestUtils.assertEventually(() -> {
+            Assert.assertEquals(freesBeforeClose + 1, freeCalls.get());
+            Assert.assertNull(TestUtils.findThread(DNS_THREAD));
+        });
+    }
 
-        void assertNotRunBefore(long atMicros) {
-            clock.micros = atMicros - 1;
-            Assert.assertFalse(job.run());
-        }
-
-        void createInstanceTable() throws Exception {
-            execute("CREATE TABLE telemetry_config (id LONG256, enabled BOOLEAN, version SYMBOL, os SYMBOL, package SYMBOL, "
-                    + "instance_name SYMBOL, instance_type SYMBOL, instance_desc SYMBOL)");
-        }
-
-        void execute(String sql) throws Exception {
-            engine.execute(sql, quietContext);
-        }
-
-        void insertInstanceRow() throws Exception {
-            execute("INSERT INTO telemetry_config VALUES ('" + ID + "'::long256, true, '9.9.9', 'Linux', NULL, '', 'q\"b\\s\t', 'caf\u00e9 \uD83D\uDE80')");
-        }
-
-        void recordDelivery(ConsoleActivity console, long atMicros) {
-            final long saved = clock.micros;
-            clock.micros = atMicros;
-            console.recordDelivery();
-            clock.micros = saved;
-        }
-
-        void runAt(long atMicros) {
-            uploader.paths.clear();
-            uploader.bodies.clear();
-            clock.micros = atMicros;
-            Assert.assertTrue(job.run());
-        }
-
-        // the fixture schedule is exact: first cycle 2 min after start, then every 60 min
-        long runFirstCycle() {
-            assertNotRunBefore(T0 + 2 * MINUTE);
-            runAt(T0 + 2 * MINUTE);
-            return T0 + 2 * MINUTE;
-        }
-
-        long runWhenDue(long fromMicros) {
-            for (long t = fromMicros + 1_000_000L; t < fromMicros + 2 * HOUR; t += 1_000_000L) {
-                clock.micros = t;
-                if (job.run()) {
-                    return t;
-                }
-            }
-            Assert.fail("no cycle within 2 h");
-            return -1;
+    private static void assertHttpOk(String url) throws Exception {
+        final HttpURLConnection conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
+        conn.setConnectTimeout(5_000);
+        conn.setReadTimeout(5_000);
+        try {
+            Assert.assertEquals(200, conn.getResponseCode());
+        } finally {
+            conn.disconnect();
         }
     }
 
-    private static class HookUploader extends TelemetryUploader {
-        final StringSink bodies = new StringSink();
-        final StringSink headers = new StringSink();
-        final StringSink paths = new StringSink();
-        String configReply = "{\"lastUpdated\":\"2026-01-01T00:00:00Z\"}";
-        @Nullable String failPath;
-        boolean isRecording = true;
-        @Nullable Runnable onAdd;
-        int requestCount;
-        long retryAfterMillis = -1;
-        int status = 200;
-        @Nullable Runnable onConfig;
-        @Nullable Throwable toThrow;
+    private static void assertStaleReuseRetriedOnce(
+            TelemetryWireCollector collector,
+            AtomicReference<Function<WireRequest, WireReply>> handlerRef,
+            TelemetryUploader uploader,
+            long addrInfo,
+            DirectUtf8Sink body,
+            String lastUpdated
+    ) {
+        // Warm a keep-alive connection, then let the server close it on the next request without sending headers.
+        handlerRef.set(req -> WireReply.ok("{}"));
+        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+        final int connsAfterWarm = collector.connectionsAccepted.get();
+        final String reply = "{\"lastUpdated\":\"" + lastUpdated + "\"}";
+        final AtomicInteger attempts = new AtomicInteger();
+        handlerRef.set(req -> attempts.getAndIncrement() == 0 ? WireReply.raw(null, true, false) : WireReply.ok(reply));
+        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+        Assert.assertEquals(reply, Utf8s.toString(uploader.getReplyBody()));
+        Assert.assertEquals(2, attempts.get());
+        Assert.assertEquals(connsAfterWarm + 1, collector.connectionsAccepted.get());
+    }
 
-        HookUploader(TelemetryConfiguration configuration) throws Exception {
-            super(TelemetryEndpoint.parse("http://127.0.0.1:9"), configuration, "1.2.3", () -> false);
+    private static void assertUploaderStaleReuseRetryAndGuards(
+            TelemetryWireCollector collector,
+            TelemetryEndpoint ep,
+            TestTelemetryConfig cfg,
+            long addrInfo,
+            DirectUtf8Sink body,
+            TelemetryUploader uploader,
+            AtomicReference<Function<WireRequest, WireReply>> handlerRef
+    ) throws Exception {
+        // Wire-flight stale-reuse single retry (bounded timeouts, configuredMillis >= 0 in capTimeoutMillis).
+        assertStaleReuseRetriedOnce(collector, handlerRef, uploader, addrInfo, body, "2026-04-01T00:00:00Z");
+
+        // Release collector before scoped uploaders cover negative connect/TLS and unbounded request timeout retries.
+        uploader.disconnect();
+        final int connsBeforeNegConnect = collector.connectionsAccepted.get();
+        try (TelemetryUploader negConnectUploader = new TelemetryUploader(
+                ep,
+                new TestTelemetryConfig(cfg).withTimeouts(-1, -1, 2_000, 20),
+                "10.3.1",
+                () -> false
+        )) {
+            assertStaleReuseRetriedOnce(collector, handlerRef, negConnectUploader, addrInfo, body, "2026-04-02T00:00:00Z");
+            Assert.assertEquals(connsBeforeNegConnect + 2, collector.connectionsAccepted.get());
         }
 
+        final int connsBeforeUnbounded = collector.connectionsAccepted.get();
+        try (TelemetryUploader unboundedUploader = new TelemetryUploader(
+                ep,
+                new TestTelemetryConfig(cfg).withTimeouts(2_000, 2_000, -1, 20),
+                "10.3.1",
+                () -> false
+        )) {
+            assertStaleReuseRetriedOnce(collector, handlerRef, unboundedUploader, addrInfo, body, "2026-04-03T00:00:00Z");
+            Assert.assertEquals(connsBeforeUnbounded + 2, collector.connectionsAccepted.get());
+        }
+
+        // Write-side RST on a reused connection fails request.send() while headers == null and retries once.
+        final int connsBeforeWriteReset = collector.connectionsAccepted.get();
+        final CountDownLatch triggerReset = new CountDownLatch(1);
+        final CountDownLatch resetPeerClosed = new CountDownLatch(1);
+        final AtomicBoolean isResetArmed = new AtomicBoolean();
+        final AtomicInteger resetStopChecks = new AtomicInteger();
+        final AtomicInteger writeResetCalls = new AtomicInteger();
+        final BooleanSupplier resetBeforeSendCheck = () -> {
+            if (isResetArmed.get() && resetStopChecks.incrementAndGet() == 3) {
+                triggerReset.countDown();
+                awaitLatchOrFail(resetPeerClosed, "timed out waiting for peer RST before send");
+            }
+            return false;
+        };
+        try (TelemetryUploader writeResetUploader = new TelemetryUploader(ep, cfg, "10.3.1", resetBeforeSendCheck)) {
+            handlerRef.set(req -> {
+                if (writeResetCalls.getAndIncrement() == 0) {
+                    return new WireReply(
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+                            true,
+                            false,
+                            resetPeerClosed,
+                            null,
+                            () -> {
+                                awaitLatchQuietly(triggerReset);
+                                collector.resetActiveSocketOnClose();
+                            }
+                    );
+                }
+                return WireReply.ok("{\"lastUpdated\":\"2026-04-04T00:00:00Z\"}");
+            });
+            try {
+                Assert.assertEquals(TelemetryUploader.SendResult.OK, writeResetUploader.sendConfig(addrInfo, body));
+                Assert.assertEquals(connsBeforeWriteReset + 1, collector.connectionsAccepted.get());
+                isResetArmed.set(true);
+                Assert.assertEquals(TelemetryUploader.SendResult.OK, writeResetUploader.sendConfig(addrInfo, body));
+            } finally {
+                triggerReset.countDown();
+            }
+            Assert.assertTrue(resetPeerClosed.await(5, TimeUnit.SECONDS));
+            Assert.assertTrue(resetStopChecks.get() >= 3);
+            Assert.assertEquals("{\"lastUpdated\":\"2026-04-04T00:00:00Z\"}", Utf8s.toString(writeResetUploader.getReplyBody()));
+            Assert.assertEquals(2, writeResetCalls.get());
+            Assert.assertEquals(connsBeforeWriteReset + 2, collector.connectionsAccepted.get());
+        }
+
+        // Guard 1: a fresh connection drop before headers does not retry.
+        final int connsBeforeFreshDrop = collector.connectionsAccepted.get();
+        final AtomicInteger freshDropCalls = new AtomicInteger();
+        handlerRef.set(req -> {
+            freshDropCalls.incrementAndGet();
+            return WireReply.raw(null, true, false);
+        });
+        Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
+        Assert.assertEquals(1, freshDropCalls.get());
+        Assert.assertEquals(connsBeforeFreshDrop + 1, collector.connectionsAccepted.get());
+
+        // Guard 2: a reused connection that drops twice stops after one retry.
+        handlerRef.set(req -> WireReply.ok("{}"));
+        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+        final int connsAfterDoubleDropWarm = collector.connectionsAccepted.get();
+        final AtomicInteger doubleDropCalls = new AtomicInteger();
+        handlerRef.set(req -> {
+            doubleDropCalls.incrementAndGet();
+            return WireReply.raw(null, true, false);
+        });
+        Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
+        Assert.assertEquals(2, doubleDropCalls.get());
+        Assert.assertEquals(connsAfterDoubleDropWarm + 1, collector.connectionsAccepted.get());
+
+        // Guard 3: a reused connection failing after complete headers does not retry and keeps 429 Retry-After.
+        handlerRef.set(req -> WireReply.ok("{}"));
+        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+        final int connsAfterMidBodyWarm = collector.connectionsAccepted.get();
+        final AtomicInteger midBodyCalls = new AtomicInteger();
+        handlerRef.set(req -> {
+            midBodyCalls.incrementAndGet();
+            return WireReply.raw("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"a\":", true, false);
+        });
+        Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
+        Assert.assertEquals(0, uploader.getReplyBody().size());
+        Assert.assertEquals(1, midBodyCalls.get());
+        Assert.assertEquals(connsAfterMidBodyWarm, collector.connectionsAccepted.get());
+
+        handlerRef.set(req -> WireReply.ok("{}"));
+        Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
+        final int connsAfter429Warm = collector.connectionsAccepted.get();
+        final AtomicInteger retryAfterReuseCalls = new AtomicInteger();
+        handlerRef.set(req -> {
+            retryAfterReuseCalls.incrementAndGet();
+            return WireReply.raw("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 65\r\n\r\nrate limited", true, false);
+        });
+        Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
+        Assert.assertEquals(65_000L, uploader.getLastRetryAfterMillis());
+        Assert.assertEquals(1, retryAfterReuseCalls.get());
+        Assert.assertEquals(connsAfter429Warm, collector.connectionsAccepted.get());
+
+        // Guard 4: a reused connection timing out before headers does not retry.
+        final CountDownLatch timeoutRelease = new CountDownLatch(1);
+        final CountDownLatch timeoutClosed = new CountDownLatch(1);
+        final AtomicInteger timeoutCalls = new AtomicInteger();
+        try (TelemetryUploader timeoutUploader = new TelemetryUploader(
+                ep,
+                new TestTelemetryConfig(cfg).withTimeouts(2_000, 2_000, 250, 20),
+                "10.3.1",
+                () -> false
+        )) {
+            handlerRef.set(req -> WireReply.ok("{}"));
+            Assert.assertEquals(TelemetryUploader.SendResult.OK, timeoutUploader.sendConfig(addrInfo, body));
+            final int connsAfterTimeoutWarm = collector.connectionsAccepted.get();
+            handlerRef.set(req -> {
+                timeoutCalls.incrementAndGet();
+                return new WireReply(null, true, false, timeoutClosed, () -> awaitLatchQuietly(timeoutRelease));
+            });
+            try {
+                Assert.assertEquals(TelemetryUploader.SendResult.FAILED, timeoutUploader.sendConfig(addrInfo, body));
+            } finally {
+                timeoutRelease.countDown();
+            }
+            Assert.assertTrue(timeoutClosed.await(5, TimeUnit.SECONDS));
+            Assert.assertEquals(1, timeoutCalls.get());
+            Assert.assertEquals(connsAfterTimeoutWarm, collector.connectionsAccepted.get());
+        }
+
+        // Guard 5: a reused connection dropping while stopCheck fires returns STOPPED without retrying.
+        final AtomicBoolean isReuseDropReceived = new AtomicBoolean();
+        final AtomicBoolean isReuseStopArmed = new AtomicBoolean();
+        final CountDownLatch clientReadyForReuseStop = new CountDownLatch(1);
+        final CountDownLatch reuseStopPeerClosed = new CountDownLatch(1);
+        final AtomicInteger stopReuseCalls = new AtomicInteger();
+        final BooleanSupplier stopOnReuseCheck = () -> {
+            if (isReuseDropReceived.get() && !isReuseStopArmed.getAndSet(true)) {
+                clientReadyForReuseStop.countDown();
+                awaitLatchOrFail(reuseStopPeerClosed, "timed out waiting for reused peer close");
+                return false;
+            }
+            return isReuseStopArmed.get();
+        };
+        try (TelemetryUploader stopOnReuseUploader = new TelemetryUploader(
+                ep,
+                new TestTelemetryConfig(cfg).withTimeouts(2_000, 2_000, 2_000, 50),
+                "10.3.1",
+                stopOnReuseCheck
+        )) {
+            handlerRef.set(req -> WireReply.ok("{}"));
+            Assert.assertEquals(TelemetryUploader.SendResult.OK, stopOnReuseUploader.sendConfig(addrInfo, body));
+            final int connsAfterStopWarm = collector.connectionsAccepted.get();
+            handlerRef.set(req -> {
+                stopReuseCalls.incrementAndGet();
+                return new WireReply(null, true, false, reuseStopPeerClosed, () -> {
+                    isReuseDropReceived.set(true);
+                    awaitLatchQuietly(clientReadyForReuseStop);
+                });
+            });
+            try {
+                Assert.assertEquals(TelemetryUploader.SendResult.STOPPED, stopOnReuseUploader.sendConfig(addrInfo, body));
+            } finally {
+                clientReadyForReuseStop.countDown();
+            }
+            Assert.assertTrue(reuseStopPeerClosed.await(5, TimeUnit.SECONDS));
+            Assert.assertEquals(1, stopReuseCalls.get());
+            Assert.assertEquals(connsAfterStopWarm, collector.connectionsAccepted.get());
+        }
+
+        // Guard 6: a reused connection failing after the monotonic request deadline expires does not connect again.
+        final int expiredRequestTimeoutMillis = 200;
+        final AtomicLong req2ReceivedNanos = new AtomicLong();
+        final AtomicBoolean isExpiryDropReleased = new AtomicBoolean();
+        final AtomicBoolean isExpiryWaitDone = new AtomicBoolean();
+        final CountDownLatch clientReadyForExpiryDrop = new CountDownLatch(1);
+        final CountDownLatch expiryPeerClosed = new CountDownLatch(1);
+        final AtomicInteger expiryDropCalls = new AtomicInteger();
+        final BooleanSupplier expireBeforeRetryCheck = () -> {
+            if (req2ReceivedNanos.get() != 0L && !isExpiryDropReleased.getAndSet(true)) {
+                clientReadyForExpiryDrop.countDown();
+                awaitLatchOrFail(expiryPeerClosed, "timed out waiting for peer close before deadline expiry");
+                return false;
+            }
+            if (isExpiryDropReleased.get() && !isExpiryWaitDone.getAndSet(true)) {
+                final long targetNanos = req2ReceivedNanos.get() + TimeUnit.MILLISECONDS.toNanos(expiredRequestTimeoutMillis + 20L);
+                final CountDownLatch waitLatch = new CountDownLatch(1);
+                long remainingNanos = targetNanos - System.nanoTime();
+                while (remainingNanos > 0L) {
+                    try {
+                        waitLatch.await(remainingNanos, TimeUnit.NANOSECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError("interrupted waiting for request deadline expiry", e);
+                    }
+                    remainingNanos = targetNanos - System.nanoTime();
+                }
+            }
+            return false;
+        };
+        try (TelemetryUploader expiredRetryUploader = new TelemetryUploader(
+                ep,
+                new TestTelemetryConfig(cfg).withTimeouts(2_000, 2_000, expiredRequestTimeoutMillis, 20),
+                "10.3.1",
+                expireBeforeRetryCheck
+        )) {
+            handlerRef.set(req -> WireReply.ok("{}"));
+            Assert.assertEquals(TelemetryUploader.SendResult.OK, expiredRetryUploader.sendConfig(addrInfo, body));
+            final int connsAfterExpiryWarm = collector.connectionsAccepted.get();
+            handlerRef.set(req -> expiryDropCalls.getAndIncrement() == 0
+                    ? new WireReply(null, true, false, expiryPeerClosed, () -> {
+                req2ReceivedNanos.set(System.nanoTime());
+                awaitLatchQuietly(clientReadyForExpiryDrop);
+            })
+                    : WireReply.ok("{}"));
+            try {
+                Assert.assertEquals(TelemetryUploader.SendResult.FAILED, expiredRetryUploader.sendConfig(addrInfo, body));
+            } finally {
+                clientReadyForExpiryDrop.countDown();
+            }
+            Assert.assertTrue(expiryPeerClosed.await(5, TimeUnit.SECONDS));
+            Assert.assertTrue(isExpiryWaitDone.get());
+            Assert.assertEquals(1, expiryDropCalls.get());
+            Assert.assertEquals(connsAfterExpiryWarm, collector.connectionsAccepted.get());
+        }
+
+        // Connect failure on a closed port reaches catch (HttpClientException) with !isStopped and headers == null.
+        final int closedPort;
+        try (ServerSocket closedServer = new ServerSocket()) {
+            closedServer.setReuseAddress(true);
+            closedServer.bind(new InetSocketAddress("127.0.0.1", 0));
+            closedPort = closedServer.getLocalPort();
+        }
+        final TelemetryEndpoint closedEp = TelemetryEndpoint.parse("http://127.0.0.1:" + closedPort + "/v1");
+        final long closedAddr = Net.getAddrInfo(closedEp.getHost(), closedEp.getPort());
+        Assert.assertNotEquals(-1L, closedAddr);
+        try (TelemetryUploader closedUploader = new TelemetryUploader(closedEp, cfg, "10.3.1", () -> false)) {
+            Assert.assertEquals(TelemetryUploader.SendResult.FAILED, closedUploader.sendConfig(closedAddr, body));
+            Assert.assertEquals(-1L, closedUploader.getLastRetryAfterMillis());
+            Assert.assertEquals(0, closedUploader.getReplyBody().size());
+        } finally {
+            Net.freeAddrInfo(closedAddr);
+        }
+    }
+
+    private static void assertWorkerSpawns(ServerMain serverMain, boolean isExpected, boolean isUnboundedClose) throws Exception {
+        try (serverMain) {
+            serverMain.start();
+            if (isExpected) {
+                Assert.assertNotNull(TestUtils.findThread(WORKER_THREAD));
+            } else {
+                Assert.assertNull(TestUtils.findThread(WORKER_THREAD));
+            }
+            Assert.assertNull(TestUtils.findThread(DNS_THREAD));
+            if (isUnboundedClose) {
+                serverMain.close();
+                Assert.assertTrue(serverMain.isCloseComplete());
+            } else {
+                Assert.assertTrue(serverMain.closeBy(System.nanoTime() + TimeUnit.SECONDS.toNanos(10)));
+            }
+        }
+        if (isExpected) {
+            TestUtils.assertEventually(() -> Assert.assertNull(TestUtils.findThread(WORKER_THREAD)));
+        }
+    }
+
+    private static void awaitLatchOrFail(CountDownLatch latch, String timeoutMessage) {
+        try {
+            if (!latch.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError(timeoutMessage);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(timeoutMessage, e);
+        }
+    }
+
+    private static void awaitLatchQuietly(CountDownLatch latch) {
+        try {
+            latch.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static final class EnterpriseBootstrapConfiguration extends PropBootstrapConfiguration {
         @Override
-        protected void executeRequest(
-                @NotNull CharSequence method,
-                @NotNull CharSequence path,
-                @NotNull CharSequence userAgent,
-                @NotNull CharSequence contentType,
-                @NotNull DirectUtf8Sequence body,
-                @NotNull TelemetryUploader.Reply reply
+        public ServerConfiguration getServerConfiguration(Bootstrap bootstrap) throws Exception {
+            return new DynamicPropServerConfiguration(
+                    bootstrap.getRootDirectory(),
+                    bootstrap.loadProperties(),
+                    getEnv(),
+                    bootstrap.getLog(),
+                    bootstrap.getBuildInformation(),
+                    FilesFacadeImpl.INSTANCE,
+                    bootstrap.getMicrosecondClock(),
+                    FactoryProviderFactoryImpl.INSTANCE
+            ) {
+                @Override
+                public String getReleaseType() {
+                    return "EE";
+                }
+
+                @Override
+                public boolean isTelemetryHeartbeatRequired() {
+                    return true;
+                }
+            };
+        }
+    }
+
+    private static final class TestSendJob extends TelemetrySendJob {
+        static final long PENDING = DNS_PENDING;
+        static final long UNRESOLVED = DNS_UNRESOLVED;
+
+        private final AtomicLong forcedResolveResult;
+        private final AtomicReference<AssertionError> injectedAssertion;
+        private final AtomicReference<RuntimeException> injectedRuntime;
+        private final AtomicInteger resolveCalls;
+
+        TestSendJob(
+                @NotNull CairoEngine engine,
+                @NotNull TelemetryEndpoint endpoint,
+                @NotNull TelemetryConfiguration configuration,
+                AtomicInteger resolveCalls,
+                AtomicLong forcedResolveResult,
+                AtomicReference<RuntimeException> injectedRuntime,
+                AtomicReference<AssertionError> injectedAssertion
         ) {
-            requestCount++;
-            if (isRecording) {
-                paths.put(path).put(',');
-                Utf8s.utf8ToUtf16(body.ptr(), body.ptr() + body.size(), bodies);
-                bodies.put('\n');
-                if (headers.length() == 0) {
-                    headers.put(userAgent).put('|').put(contentType).put('\n');
-                }
-            }
-            if (toThrow instanceof RuntimeException e) {
-                throw e;
-            }
-            if (toThrow instanceof Error e) {
-                throw e;
-            }
-            if (onConfig != null && Chars.endsWith(path, "/config")) {
-                onConfig.run();
-            }
-            if (onAdd != null && Chars.endsWith(path, "/add")) {
-                onAdd.run();
-            }
-            reply.statusCode = failPath != null && Chars.endsWith(path, failPath) ? 500 : status;
-            reply.retryAfterMillis = retryAfterMillis;
-            if (Chars.endsWith(path, "/config")) {
-                reply.body.putAscii(configReply);
-            }
+            super(engine, endpoint, ServerConfiguration.OSS, configuration);
+            this.resolveCalls = resolveCalls;
+            this.forcedResolveResult = forcedResolveResult;
+            this.injectedRuntime = injectedRuntime;
+            this.injectedAssertion = injectedAssertion;
         }
-    }
 
-    private static class MutableClock implements MicrosecondClock {
-        long micros;
+        long resolve(long timeoutNanos, @NotNull WorkerContext workerContext) {
+            return super.resolveHost(timeoutNanos, workerContext);
+        }
 
         @Override
-        public long getTicks() {
-            return micros;
+        protected long resolveHost(long timeoutNanos, @NotNull WorkerContext workerContext) {
+            resolveCalls.incrementAndGet();
+            final long forced = forcedResolveResult.get();
+            if (forced != 0L) {
+                return forced;
+            }
+            return super.resolveHost(timeoutNanos, workerContext);
+        }
+
+        @Override
+        protected void runCycle(
+                long nowNanos,
+                long nowMicros,
+                long deliveryAtCycleStart,
+                @NotNull WorkerContext workerContext
+        ) {
+            final AssertionError ae = injectedAssertion.getAndSet(null);
+            if (ae != null) {
+                throw ae;
+            }
+            final RuntimeException re = injectedRuntime.getAndSet(null);
+            if (re != null) {
+                throw re;
+            }
+            super.runCycle(nowNanos, nowMicros, deliveryAtCycleStart, workerContext);
         }
     }
 
-    private static class SendConfiguration extends DefaultTelemetryConfiguration {
-        private final boolean isRandomSchedule;
-        private final int maxRequestBodyBytes;
-        long firstDelayMaxMicros;
-        long firstDelayMinMicros = 2 * MINUTE;
-        long heartbeatMicros = 24 * HOUR;
-        long initialBackoffMicros = HOUR;
-        long intervalMicros = HOUR;
-        boolean isEnabled = true;
-        long maxBackoffMicros = 24 * HOUR;
+    private static final class TestTelemetryConfig extends TelemetryConfigurationWrapper {
+        private int connectTimeoutMillis;
+        private long firstDelayMaxMicros;
+        private long firstDelayMinMicros;
+        private long initialBackoffMicros;
+        private long intervalJitterMicros;
+        private long intervalMicros;
+        private boolean isEnabled;
+        private long maxBackoffMicros;
+        private int maxRequestBodyBytes;
+        private int maxResponseBodyBytes;
+        private long queryTimeoutMillis;
+        private int requestTimeoutMillis;
+        private int stopCheckIntervalMillis;
+        private int tlsTimeoutMillis;
 
-        SendConfiguration(int maxRequestBodyBytes, boolean isRandomSchedule) {
-            this.maxRequestBodyBytes = maxRequestBodyBytes;
-            this.isRandomSchedule = isRandomSchedule;
-            this.firstDelayMaxMicros = isRandomSchedule ? 5 * MINUTE : 2 * MINUTE;
+        TestTelemetryConfig(TelemetryConfiguration delegate) {
+            super(delegate);
+            this.isEnabled = delegate.getEnabled();
+            this.firstDelayMinMicros = delegate.getSendFirstDelayMinMicros();
+            this.firstDelayMaxMicros = delegate.getSendFirstDelayMaxMicros();
+            this.intervalMicros = delegate.getSendIntervalMicros();
+            this.intervalJitterMicros = delegate.getSendIntervalJitterMicros();
+            this.initialBackoffMicros = delegate.getSendInitialBackoffMicros();
+            this.maxBackoffMicros = delegate.getSendMaxBackoffMicros();
+            this.maxRequestBodyBytes = delegate.getSendMaxRequestBodyBytes();
+            this.maxResponseBodyBytes = delegate.getSendMaxResponseBodyBytes();
+            this.queryTimeoutMillis = delegate.getSendQueryTimeoutMillis();
+            this.connectTimeoutMillis = delegate.getSendConnectTimeoutMillis();
+            this.tlsTimeoutMillis = delegate.getSendTlsTimeoutMillis();
+            this.requestTimeoutMillis = delegate.getSendRequestTimeoutMillis();
+            this.stopCheckIntervalMillis = delegate.getSendStopCheckIntervalMillis();
         }
 
         @Override
         public boolean getEnabled() {
             return isEnabled;
+        }
+
+        @Override
+        public int getSendConnectTimeoutMillis() {
+            return connectTimeoutMillis;
         }
 
         @Override
@@ -1326,18 +2321,13 @@ public class TelemetrySendTest extends AbstractCairoTest {
         }
 
         @Override
-        public long getSendHeartbeatIntervalMicros() {
-            return heartbeatMicros;
-        }
-
-        @Override
         public long getSendInitialBackoffMicros() {
             return initialBackoffMicros;
         }
 
         @Override
         public long getSendIntervalJitterMicros() {
-            return isRandomSchedule ? 5 * MINUTE : 0;
+            return intervalJitterMicros;
         }
 
         @Override
@@ -1353,6 +2343,78 @@ public class TelemetrySendTest extends AbstractCairoTest {
         @Override
         public int getSendMaxRequestBodyBytes() {
             return maxRequestBodyBytes;
+        }
+
+        @Override
+        public int getSendMaxResponseBodyBytes() {
+            return maxResponseBodyBytes;
+        }
+
+        @Override
+        public long getSendQueryTimeoutMillis() {
+            return queryTimeoutMillis;
+        }
+
+        @Override
+        public int getSendRequestTimeoutMillis() {
+            return requestTimeoutMillis;
+        }
+
+        @Override
+        public int getSendStopCheckIntervalMillis() {
+            return stopCheckIntervalMillis;
+        }
+
+        @Override
+        public int getSendTlsTimeoutMillis() {
+            return tlsTimeoutMillis;
+        }
+
+        TestTelemetryConfig withBackoff(long initialMicros, long maxMicros) {
+            this.initialBackoffMicros = initialMicros;
+            this.maxBackoffMicros = maxMicros;
+            return this;
+        }
+
+        TestTelemetryConfig withBodyLimits(int maxReqBytes, int maxRespBytes) {
+            this.maxRequestBodyBytes = maxReqBytes;
+            this.maxResponseBodyBytes = maxRespBytes;
+            return this;
+        }
+
+        TestTelemetryConfig withEnabled(boolean isEnabled) {
+            this.isEnabled = isEnabled;
+            return this;
+        }
+
+        TestTelemetryConfig withFirstDelay(long minMicros, long maxMicros) {
+            this.firstDelayMinMicros = minMicros;
+            this.firstDelayMaxMicros = maxMicros;
+            return this;
+        }
+
+        TestTelemetryConfig withInterval(long intervalMicros, long jitterMicros) {
+            this.intervalMicros = intervalMicros;
+            this.intervalJitterMicros = jitterMicros;
+            return this;
+        }
+
+        TestTelemetryConfig withMaxRequestBodyBytes(int bytes) {
+            this.maxRequestBodyBytes = bytes;
+            return this;
+        }
+
+        TestTelemetryConfig withQueryTimeout(long millis) {
+            this.queryTimeoutMillis = millis;
+            return this;
+        }
+
+        TestTelemetryConfig withTimeouts(int connectMs, int tlsMs, int requestMs, int stopCheckMs) {
+            this.connectTimeoutMillis = connectMs;
+            this.tlsTimeoutMillis = tlsMs;
+            this.requestTimeoutMillis = requestMs;
+            this.stopCheckIntervalMillis = stopCheckMs;
+            return this;
         }
     }
 }

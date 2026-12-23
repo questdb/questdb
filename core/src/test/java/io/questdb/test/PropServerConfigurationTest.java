@@ -29,6 +29,9 @@ import io.questdb.BuildInformationHolder;
 import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.ServerConfigurationException;
+import io.questdb.TelemetryConfiguration;
+import io.questdb.TelemetryConfigurationWrapper;
+import io.questdb.TelemetryEndpoint;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.ColumnType;
@@ -299,6 +302,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(Integer.MAX_VALUE, configuration.getCairoConfiguration().getSqlJoinMetadataMaxResizes());
         Assert.assertEquals(64, configuration.getCairoConfiguration().getWindowColumnPoolCapacity());
         Assert.assertEquals(128, configuration.getCairoConfiguration().getSqlWindowMaxRecursion());
+        Assert.assertEquals(1000, configuration.getCairoConfiguration().getSqlExpressionMaxDepth());
         Assert.assertEquals(512 * 1024, configuration.getCairoConfiguration().getSqlWindowTreeKeyPageSize());
         Assert.assertEquals(Long.MAX_VALUE, configuration.getCairoConfiguration().getSqlWindowTreeKeyMaxBytes());
         Assert.assertEquals(1024 * 1024, configuration.getCairoConfiguration().getSqlWindowStorePageSize());
@@ -352,6 +356,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(50_000, configuration.getCairoConfiguration().getSqlParallelWorkStealingSpinTimeout());
         Assert.assertEquals(1_000_000, configuration.getCairoConfiguration().getSqlPageFrameMaxRows());
         Assert.assertEquals(100_000, configuration.getCairoConfiguration().getSqlPageFrameMinRows());
+        Assert.assertEquals(1_000, configuration.getCairoConfiguration().getSqlPageFrameRampStartRows());
         Assert.assertEquals(256, configuration.getCairoConfiguration().getPageFrameReduceRowIdListCapacity());
         Assert.assertEquals(16, configuration.getCairoConfiguration().getPageFrameReduceColumnListCapacity());
         Assert.assertEquals(2048, configuration.getCairoConfiguration().getGroupByBatchSize());
@@ -935,6 +940,25 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testDeprecatedLegacyUnionColumnPropagationKey() throws Exception {
+        // cairo.sql.legacy.union.column.propagation shipped in 9.4.2 - 10.2.0, so a server.conf that carries it still
+        // starts under strict validation, whatever its value, and only gets a warning
+        for (String value : new String[]{"true", "false"}) {
+            Properties properties = new Properties();
+            properties.setProperty(PropertyKey.CONFIG_VALIDATION_STRICT.getPropertyPath(), "true");
+            properties.setProperty("cairo.sql.legacy.union.column.propagation", value);
+            Assert.assertNotNull(newPropServerConfiguration(properties));
+
+            PropServerConfiguration.ValidationResult result = validate(properties);
+            Assert.assertNotNull(result);
+            Assert.assertFalse(result.isError());
+            TestUtils.assertContains(result.message(), "Deprecated settings");
+            TestUtils.assertContains(result.message(), "cairo.sql.legacy.union.column.propagation: No longer used");
+            Assert.assertEquals(-1, result.message().indexOf("Obsolete settings"));
+        }
+    }
+
+    @Test
     public void testDeprecatedMaxPagesDerivesMaxBytes() throws Exception {
         Properties properties = new Properties();
         properties.setProperty("cairo.sql.sort.key.page.size", "128k");
@@ -1403,6 +1427,43 @@ public class PropServerConfigurationTest {
         CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
 
         Assert.assertEquals(1, cairo.getSqlSortValuePageSize());
+    }
+
+    @Test
+    public void testWindowInitialRangeBufferSizeValidation() throws Exception {
+        final String key = PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE.getPropertyPath();
+        final String envKey = PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE.getEnvVarName();
+
+        final ObjList<String> invalidValues = new ObjList<>("0", "-1", Integer.toString(Integer.MIN_VALUE));
+        for (int i = 0, n = invalidValues.size(); i < n; i++) {
+            final String invalid = invalidValues.getQuick(i);
+            final String expectedMessage = "invalid configuration value [key=" + key + ", value=" + invalid + ", expected 1 or more]";
+
+            final Properties properties = new Properties();
+            properties.setProperty(key, invalid);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected ServerConfigurationException for " + key + '=' + invalid);
+            } catch (ServerConfigurationException expected) {
+                Assert.assertEquals(expectedMessage, expected.getMessage());
+            }
+
+            final Map<String, String> env = Map.of(envKey, invalid);
+            try {
+                newPropServerConfiguration(root, new Properties(), env, new BuildInformationHolder());
+                Assert.fail("expected ServerConfigurationException for " + envKey + '=' + invalid);
+            } catch (ServerConfigurationException expected) {
+                Assert.assertEquals(expectedMessage, expected.getMessage());
+            }
+        }
+
+        final Properties minProps = new Properties();
+        minProps.setProperty(key, "1");
+        Assert.assertEquals(1, newPropServerConfiguration(minProps).getCairoConfiguration().getSqlWindowInitialRangeBufferSize());
+
+        final Map<String, String> minEnv = Map.of(envKey, "1");
+        Assert.assertEquals(1, newPropServerConfiguration(root, new Properties(), minEnv, new BuildInformationHolder())
+                .getCairoConfiguration().getSqlWindowInitialRangeBufferSize());
     }
 
     @Test
@@ -1888,6 +1949,23 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testInvalidExpressionMaxDepth() throws Exception {
+        for (String value : new String[]{"0", "-1"}) {
+            final Properties properties = new Properties();
+            properties.setProperty("cairo.sql.expression.max.depth", value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail(value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "cairo.sql.expression.max.depth must be between 1 and 2147483647");
+            }
+        }
+        final Properties properties = new Properties();
+        properties.setProperty("cairo.sql.expression.max.depth", "1");
+        Assert.assertEquals(1, newPropServerConfiguration(properties).getCairoConfiguration().getSqlExpressionMaxDepth());
+    }
+
+    @Test
     public void testInvalidGroupByBatchSizeNegative() throws Exception {
         Properties properties = new Properties();
         properties.setProperty("cairo.sql.parallel.groupby.batch.size", "-1");
@@ -2358,6 +2436,27 @@ public class PropServerConfigurationTest {
         Properties properties = new Properties();
         properties.setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS.getPropertyPath(), "0");
         assertInvalidConfiguration(properties, PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS);
+    }
+
+    @Test
+    public void testPageFrameRampStartRowsAcceptsZero() throws Exception {
+        // 0 gives every page frame its regular size
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS.getPropertyPath(), "0");
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(0, configuration.getCairoConfiguration().getSqlPageFrameRampStartRows());
+    }
+
+    @Test
+    public void testPageFrameRampStartRowsRejectsNegative() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS.getPropertyPath(), "-1");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail("expected ServerConfigurationException");
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), "cairo.sql.page.frame.ramp.start.rows must not be negative");
+        }
     }
 
     @Test
@@ -4202,6 +4301,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(100_000, configuration.getSqlParallelWorkStealingSpinTimeout());
         Assert.assertEquals(1000, configuration.getSqlPageFrameMaxRows());
         Assert.assertEquals(100, configuration.getSqlPageFrameMinRows());
+        Assert.assertEquals(10, configuration.getSqlPageFrameRampStartRows());
         Assert.assertEquals(128, configuration.getPageFrameReduceShardCount());
         Assert.assertEquals(1024, configuration.getPageFrameReduceQueueCapacity());
         Assert.assertEquals(2048, configuration.getUnorderedPageFrameReduceQueueCapacity());
@@ -4324,6 +4424,246 @@ public class PropServerConfigurationTest {
             Assert.fail();
         } catch (ServerConfigurationException e) {
             TestUtils.assertContains(e.getMessage(), "must be between 1 and");
+        }
+    }
+
+    @Test
+    public void testTelemetrySendEndpointDefaultsWrapperAndParsing() throws Exception {
+        final Properties props = new Properties();
+        final PropServerConfiguration releaseConfig = newPropServerConfiguration(
+                root,
+                props,
+                null,
+                new BuildInformationHolder("10.3.1", "abc", "25", "QuestDB")
+        );
+        final TelemetryConfiguration releaseTelemetry = releaseConfig.getCairoConfiguration().getTelemetryConfiguration();
+        Assert.assertEquals(TelemetryEndpoint.parse(TelemetryConfiguration.DEFAULT_SEND_ENDPOINT), releaseTelemetry.getSendEndpoint());
+
+        // Wrap a stub with distinct non-default values so deleting any TelemetryConfigurationWrapper
+        // forwarding override falls back to TelemetryConfiguration's interface default and fails.
+        final TelemetryEndpoint customEndpoint = TelemetryEndpoint.parse("https://custom.example.com:8443/custom");
+        final TelemetryConfiguration customStub = new TelemetryConfiguration() {
+            @Override
+            public long getDbSizeEstimateTimeout() {
+                return 1_111L;
+            }
+
+            @Override
+            public boolean getDisableCompletely() {
+                return true;
+            }
+
+            @Override
+            public boolean getEnabled() {
+                return false;
+            }
+
+            @Override
+            public int getQueueCapacity() {
+                return 222;
+            }
+
+            @Override
+            public int getSendConnectTimeoutMillis() {
+                return 1_234;
+            }
+
+            @Override
+            public long getSendConsoleWindowMicros() {
+                return 2_345L;
+            }
+
+            @Override
+            public TelemetryEndpoint getSendEndpoint() {
+                return customEndpoint;
+            }
+
+            @Override
+            public long getSendFirstDelayMaxMicros() {
+                return 3_456L;
+            }
+
+            @Override
+            public long getSendFirstDelayMinMicros() {
+                return 4_567L;
+            }
+
+            @Override
+            public long getSendHeartbeatIntervalMicros() {
+                return 5_678L;
+            }
+
+            @Override
+            public long getSendInitialBackoffMicros() {
+                return 6_789L;
+            }
+
+            @Override
+            public long getSendIntervalJitterMicros() {
+                return 7_890L;
+            }
+
+            @Override
+            public long getSendIntervalMicros() {
+                return 8_901L;
+            }
+
+            @Override
+            public long getSendMaxBackoffMicros() {
+                return 9_012L;
+            }
+
+            @Override
+            public int getSendMaxRequestBodyBytes() {
+                return 10_123;
+            }
+
+            @Override
+            public int getSendMaxResponseBodyBytes() {
+                return 11_234;
+            }
+
+            @Override
+            public long getSendQueryTimeoutMillis() {
+                return 12_345L;
+            }
+
+            @Override
+            public int getSendRequestTimeoutMillis() {
+                return 13_456;
+            }
+
+            @Override
+            public int getSendStopCheckIntervalMillis() {
+                return 14_567;
+            }
+
+            @Override
+            public int getSendTlsTimeoutMillis() {
+                return 15_678;
+            }
+
+            @Override
+            public long getThrottleIntervalMicros() {
+                return 16_789L;
+            }
+
+            @Override
+            public int getTtlWeeks() {
+                return 17;
+            }
+
+            @Override
+            public boolean hideTables() {
+                return true;
+            }
+        };
+        final TelemetryConfigurationWrapper wrapper = new TelemetryConfigurationWrapper(customStub);
+        Assert.assertNotEquals(releaseTelemetry.getSendEndpoint(), wrapper.getSendEndpoint());
+        Assert.assertEquals(customEndpoint, wrapper.getSendEndpoint());
+        Assert.assertNotEquals(releaseTelemetry.getSendConnectTimeoutMillis(), wrapper.getSendConnectTimeoutMillis());
+        Assert.assertEquals(1_234, wrapper.getSendConnectTimeoutMillis());
+        Assert.assertNotEquals(releaseTelemetry.getSendConsoleWindowMicros(), wrapper.getSendConsoleWindowMicros());
+        Assert.assertEquals(2_345L, wrapper.getSendConsoleWindowMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendFirstDelayMaxMicros(), wrapper.getSendFirstDelayMaxMicros());
+        Assert.assertEquals(3_456L, wrapper.getSendFirstDelayMaxMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendFirstDelayMinMicros(), wrapper.getSendFirstDelayMinMicros());
+        Assert.assertEquals(4_567L, wrapper.getSendFirstDelayMinMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendHeartbeatIntervalMicros(), wrapper.getSendHeartbeatIntervalMicros());
+        Assert.assertEquals(5_678L, wrapper.getSendHeartbeatIntervalMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendInitialBackoffMicros(), wrapper.getSendInitialBackoffMicros());
+        Assert.assertEquals(6_789L, wrapper.getSendInitialBackoffMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendIntervalJitterMicros(), wrapper.getSendIntervalJitterMicros());
+        Assert.assertEquals(7_890L, wrapper.getSendIntervalJitterMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendIntervalMicros(), wrapper.getSendIntervalMicros());
+        Assert.assertEquals(8_901L, wrapper.getSendIntervalMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendMaxBackoffMicros(), wrapper.getSendMaxBackoffMicros());
+        Assert.assertEquals(9_012L, wrapper.getSendMaxBackoffMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendMaxRequestBodyBytes(), wrapper.getSendMaxRequestBodyBytes());
+        Assert.assertEquals(10_123, wrapper.getSendMaxRequestBodyBytes());
+        Assert.assertNotEquals(releaseTelemetry.getSendMaxResponseBodyBytes(), wrapper.getSendMaxResponseBodyBytes());
+        Assert.assertEquals(11_234, wrapper.getSendMaxResponseBodyBytes());
+        Assert.assertNotEquals(releaseTelemetry.getSendQueryTimeoutMillis(), wrapper.getSendQueryTimeoutMillis());
+        Assert.assertEquals(12_345L, wrapper.getSendQueryTimeoutMillis());
+        Assert.assertNotEquals(releaseTelemetry.getSendRequestTimeoutMillis(), wrapper.getSendRequestTimeoutMillis());
+        Assert.assertEquals(13_456, wrapper.getSendRequestTimeoutMillis());
+        Assert.assertNotEquals(releaseTelemetry.getSendStopCheckIntervalMillis(), wrapper.getSendStopCheckIntervalMillis());
+        Assert.assertEquals(14_567, wrapper.getSendStopCheckIntervalMillis());
+        Assert.assertNotEquals(releaseTelemetry.getSendTlsTimeoutMillis(), wrapper.getSendTlsTimeoutMillis());
+        Assert.assertEquals(15_678, wrapper.getSendTlsTimeoutMillis());
+        Assert.assertEquals(releaseTelemetry.getSendEndpoint(), new TelemetryConfigurationWrapper(releaseTelemetry).getSendEndpoint());
+
+        final Properties emptyOverride = new Properties();
+        emptyOverride.setProperty(PropertyKey.TELEMETRY_SEND_ENDPOINT.getPropertyPath(), "");
+        final PropServerConfiguration disabledByEmpty = newPropServerConfiguration(
+                root,
+                emptyOverride,
+                null,
+                new BuildInformationHolder("10.3.1", "abc", "25", "QuestDB")
+        );
+        Assert.assertNull(disabledByEmpty.getCairoConfiguration().getTelemetryConfiguration().getSendEndpoint());
+
+        for (String version : new String[]{null, "", "   ", "[DEVELOPMENT]", "unknown", "10.3.1-SNAPSHOT"}) {
+            final PropServerConfiguration devConfig = newPropServerConfiguration(
+                    root,
+                    props,
+                    null,
+                    new BuildInformationHolder(version, "abc", "25", "QuestDB")
+            );
+            Assert.assertNull(devConfig.getCairoConfiguration().getTelemetryConfiguration().getSendEndpoint());
+        }
+
+        final TelemetryEndpoint https = TelemetryEndpoint.parse("HTTPS://Fara.QuestDB.io/v1/telemetry///");
+        Assert.assertTrue(https.isHttps());
+        Assert.assertEquals("fara.questdb.io", https.getHost());
+        Assert.assertEquals(443, https.getPort());
+        Assert.assertEquals("/v1/telemetry", https.getBasePath());
+        Assert.assertEquals("https://fara.questdb.io:443/v1/telemetry", https.toString());
+        Assert.assertEquals(https, TelemetryEndpoint.parse("https://fara.questdb.io:443/v1/telemetry"));
+        Assert.assertEquals(https.hashCode(), TelemetryEndpoint.parse("https://fara.questdb.io:443/v1/telemetry").hashCode());
+
+        final TelemetryEndpoint http = TelemetryEndpoint.parse("http://127.0.0.1:8080/");
+        Assert.assertFalse(http.isHttps());
+        Assert.assertEquals("127.0.0.1", http.getHost());
+        Assert.assertEquals(8080, http.getPort());
+        Assert.assertEquals("", http.getBasePath());
+        Assert.assertNotEquals(https, http);
+        Assert.assertNotEquals(https, "not-an-endpoint");
+
+        final String[][] invalid = {
+                {"", "empty URL"},
+                {"http://bad host", "printable ASCII"},
+                {"http://bad\u0080host", "printable ASCII"},
+                {"http://host?a=1", "query, fragment and backslash"},
+                {"http://host#frag", "query, fragment and backslash"},
+                {"http://host\\path", "query, fragment and backslash"},
+                {"ftp://host", "unsupported or missing scheme"},
+                {"http://", "missing host"},
+                {"http://user@host", "userinfo is not supported"},
+                {"http://[::1]:80", "IPv6 addresses are not supported"},
+                {"http://:80", "missing host"},
+                {"http://" + "a".repeat(256), "host is too long"},
+                {"http://host:", "empty port"},
+                {"http://host:0", "invalid port"},
+                {"http://host:080", "invalid port"},
+                {"http://host:abc", "invalid port"},
+                {"http://host:65536", "port out of range"},
+                {"http://.host", "invalid host"},
+                {"http://host.", "invalid host"},
+                {"http://-host", "invalid host"},
+                {"http://host-", "invalid host"},
+                {"http://a..b", "invalid host"},
+                {"http://___", "invalid host"},
+                {"http://bad!host", "invalid host"},
+                {"http://host/a//b", "empty path segment"}
+        };
+        for (String[] c : invalid) {
+            try {
+                TelemetryEndpoint.parse(c[0]);
+                Assert.fail("expected ServerConfigurationException for: " + c[0]);
+            } catch (ServerConfigurationException expected) {
+                TestUtils.assertContains(expected.getMessage(), c[1]);
+            }
         }
     }
 

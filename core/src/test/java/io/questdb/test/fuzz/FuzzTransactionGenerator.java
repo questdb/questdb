@@ -1565,6 +1565,8 @@ public class FuzzTransactionGenerator {
      * <li>edges on, or one unit next to, the nearest committed rows: {@code lo} on a row,
      * {@code hi - 1} on a row (replaced) or {@code hi} on a row (kept);</li>
      * <li>a narrow window around the commit's rows;</li>
+     * <li>a tight window {@code [minTs, maxTs + 1)} matching the commit's own rows, as incremental
+     * materialized view refreshes emit when extending a partition or rewriting a single bucket;</li>
      * <li>whole partitions, with or without the commit's rows;</li>
      * <li>no rows: a pure delete, or a narrow window on or next to one committed row.</li>
      * </ul>
@@ -1604,7 +1606,7 @@ public class FuzzTransactionGenerator {
             final long lo;
             final long hi;
             boolean isDroppingRows = false;
-            switch (rnd.nextInt(10)) {
+            switch (rnd.nextInt(12)) {
                 case 0, 1, 2, 3 -> {
                     pickWide(transaction, minTs, maxTs);
                     return;
@@ -1627,6 +1629,12 @@ public class FuzzTransactionGenerator {
                     lo = snapLo(rnd, minTs);
                     hi = snapHi(rnd, maxTs);
                     isDroppingRows = true;
+                }
+                case 10, 11 -> {
+                    // Tight window matching the commit's own rows, as incremental materialized view
+                    // refreshes emit when extending a partition or rewriting a single bucket.
+                    lo = minTs;
+                    hi = maxTs + 1;
                 }
                 default -> {
                     isDroppingRows = true;

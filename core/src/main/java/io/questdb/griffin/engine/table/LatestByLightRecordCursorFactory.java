@@ -37,6 +37,7 @@ import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapValue;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -48,6 +49,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
 
 /**
@@ -85,17 +87,22 @@ public class LatestByLightRecordCursorFactory extends AbstractRecordCursorFactor
         assert base.recordCursorSupportsRandomAccess();
         this.base = base;
         this.recordSink = recordSink;
-        ArrayColumnTypes mapValueTypes = new ArrayColumnTypes();
-        mapValueTypes.add(ROW_ID_VALUE_IDX, ColumnType.LONG);
-        if (!orderedByTimestampAsc) {
-            mapValueTypes.add(TIMESTAMP_VALUE_IDX, base.getMetadata().getColumnType(timestampIndex));
-        }
-        // openOnInit=false: the cursor binds the per-query tracker and reopens the map in of(),
-        // so the map's malloc/free pairs are charged symmetrically to the per-query counter.
-        Map latestByMap = MapFactory.createOrderedMap(configuration, columnTypes, mapValueTypes, false);
-        this.cursor = new LatestByLightRecordCursor(latestByMap);
         this.timestampIndex = timestampIndex;
         this.orderedByTimestampAsc = orderedByTimestampAsc;
+        try {
+            ArrayColumnTypes mapValueTypes = new ArrayColumnTypes();
+            mapValueTypes.add(ROW_ID_VALUE_IDX, ColumnType.LONG);
+            if (!orderedByTimestampAsc) {
+                mapValueTypes.add(TIMESTAMP_VALUE_IDX, base.getMetadata().getColumnType(timestampIndex));
+            }
+            // openOnInit=false: the cursor binds the per-query tracker and reopens the map in of(),
+            // so the map's malloc/free pairs are charged symmetrically to the per-query counter.
+            Map latestByMap = MapFactory.createOrderedMap(configuration, columnTypes, mapValueTypes, false);
+            this.cursor = new LatestByLightRecordCursor(latestByMap);
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
+        }
     }
 
     @Override
@@ -116,6 +123,11 @@ public class LatestByLightRecordCursorFactory extends AbstractRecordCursorFactor
             cursor.close();
             throw th;
         }
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
     }
 
     @Override
@@ -174,6 +186,13 @@ public class LatestByLightRecordCursorFactory extends AbstractRecordCursorFactor
                 baseCursor = Misc.free(baseCursor);
                 Misc.free(mapCursor);
                 Misc.free(latestByMap);
+            }
+        }
+
+        @Override
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            if (baseCursor != null) {
+                baseCursor.collectFrameMemoryPools(out);
             }
         }
 
@@ -246,6 +265,11 @@ public class LatestByLightRecordCursorFactory extends AbstractRecordCursorFactor
         @Override
         public void recordAt(Record record, long atRowId) {
             baseCursor.recordAt(record, atRowId);
+        }
+
+        @Override
+        public long resolveBaseRowId(long rowId) {
+            return baseCursor != null ? baseCursor.resolveBaseRowId(rowId) : rowId;
         }
 
         @Override

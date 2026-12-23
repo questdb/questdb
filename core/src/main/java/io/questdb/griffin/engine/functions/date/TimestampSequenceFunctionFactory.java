@@ -25,28 +25,69 @@
 package io.questdb.griffin.engine.functions.date;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 public class TimestampSequenceFunctionFactory implements FunctionFactory {
     private static final String NAME = "timestamp_sequence";
     private static final String SIGNATURE = NAME + "(NL)";
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(0) instanceof ConstantExpression c && asMicros(c) == Numbers.LONG_NULL) {
+            return bindContext.nullConstant(ColumnType.TIMESTAMP_MICRO, position);
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.TIMESTAMP_MICRO;
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isNonDeterministic() {
+        return true;
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return false;
     }
 
     @Override
@@ -60,9 +101,9 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         int timestampType = ColumnType.TIMESTAMP_MICRO;
         Function arg = args.getQuick(0);
         if (arg.isConstant()) {
-            final long start = MicrosTimestampDriver.INSTANCE.from(arg.getTimestamp(null), arg.getType());
+            final long start = asMicros(arg);
             if (start == Numbers.LONG_NULL) {
-                Misc.freeObjList(args);
+                CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
                 return MicrosTimestampDriver.INSTANCE.getTimestampConstantNull();
             }
             Misc.free(arg);
@@ -72,7 +113,30 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         }
     }
 
-    public static class TimestampSequenceFunction extends TimestampFunction {
+    @Override
+    public boolean supportsRandomAccess() {
+        return false;
+    }
+
+    private static long asMicros(ConstantExpression expr) {
+        final int type = expr.getDataType();
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.NULL -> Numbers.LONG_NULL;
+            case ColumnType.DATE -> MicrosTimestampDriver.INSTANCE.fromDate(expr.getLongValue());
+            case ColumnType.TIMESTAMP -> MicrosTimestampDriver.INSTANCE.from(expr.getLongValue(), type);
+            default -> expr.getLong();
+        };
+    }
+
+    private static long asMicros(Function arg) {
+        final int type = arg.getType();
+        if (ColumnType.tagOf(type) == ColumnType.DATE) {
+            return MicrosTimestampDriver.INSTANCE.fromDate(arg.getDate(null));
+        }
+        return MicrosTimestampDriver.INSTANCE.from(arg.getTimestamp(null), ColumnType.getTimestampType(type));
+    }
+
+    public static class TimestampSequenceFunction extends TimestampFunction implements UnaryFunction {
         private final Function longIncrement;
         private final String name;
         private final long start;
@@ -97,6 +161,11 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public Function getArg() {
+            return longIncrement;
+        }
+
+        @Override
         public long getTimestamp(Record rec) {
             final long result = next;
             next += longIncrement.getLong(rec);
@@ -110,13 +179,38 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        @Override
         public boolean isNonDeterministic() {
             return true;
         }
 
         @Override
+        public boolean isRuntimeConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return false;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
+        }
+
+        @Override
         public boolean shouldMemoize() {
             return true;
+        }
+
+        @Override
+        public boolean supportsParallelism() {
+            return longIncrement.supportsParallelism();
         }
 
         @Override
@@ -132,10 +226,11 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         @Override
         public void toTop() {
             next = start;
+            longIncrement.toTop();
         }
     }
 
-    public static final class TimestampSequenceVariableFunction extends TimestampFunction {
+    public static final class TimestampSequenceVariableFunction extends TimestampFunction implements BinaryFunction {
         private final Function longIncrement;
         private final String name;
         private final Function start;
@@ -151,14 +246,22 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            Misc.free(start);
-            Misc.free(longIncrement);
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, start), longIncrement));
         }
 
         @Override
         public void cursorClosed() {
-            start.cursorClosed();
-            longIncrement.cursorClosed();
+            CairoException.rethrowCleanupFailure(Function.cursorClosed(Function.cursorClosed(null, start), longIncrement));
+        }
+
+        @Override
+        public Function getLeft() {
+            return start;
+        }
+
+        @Override
+        public Function getRight() {
+            return longIncrement;
         }
 
         @Override
@@ -176,8 +279,28 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        @Override
         public boolean isNonDeterministic() {
             return true;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return false;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
         }
 
         @Override
@@ -193,6 +316,8 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         @Override
         public void toTop() {
             next = 0;
+            start.toTop();
+            longIncrement.toTop();
         }
     }
 }

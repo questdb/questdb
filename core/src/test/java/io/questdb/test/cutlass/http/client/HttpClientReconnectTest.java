@@ -24,49 +24,45 @@
 
 package io.questdb.test.cutlass.http.client;
 
-import io.questdb.ClientTlsConfiguration;
 import io.questdb.DefaultHttpClientConfiguration;
 import io.questdb.HttpClientConfiguration;
-import io.questdb.cutlass.http.HttpCookie;
-import io.questdb.cutlass.http.HttpException;
-import io.questdb.cutlass.http.client.Fragment;
 import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.http.client.HttpClientException;
 import io.questdb.cutlass.http.client.HttpClientFactory;
 import io.questdb.cutlass.http.client.Response;
-import io.questdb.network.EpollAccessor;
+import io.questdb.log.Log;
+import io.questdb.log.LogFactory;
 import io.questdb.network.EpollFacade;
 import io.questdb.network.EpollFacadeImpl;
+import io.questdb.network.Net;
 import io.questdb.network.NetworkFacade;
 import io.questdb.network.NetworkFacadeImpl;
-import io.questdb.std.Chars;
-import io.questdb.std.MemoryTag;
+import io.questdb.network.PlainSocket;
+import io.questdb.std.ObjList;
 import io.questdb.std.Os;
-import io.questdb.std.Unsafe;
+import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.LPSZ;
-import io.questdb.std.str.StringSink;
-import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.tools.TestUtils;
-import io.questdb.test.tools.TlsProxy;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
-import java.util.function.Supplier;
-import java.util.regex.Pattern;
 
 /**
  * End-to-end coverage of {@link HttpClient}'s keep-alive connection management,
@@ -81,74 +77,76 @@ import java.util.regex.Pattern;
  * </ul>
  */
 public class HttpClientReconnectTest {
-    private static final Utf8String COOKIE_A = new Utf8String("a");
-    private static final Utf8String COOKIE_B = new Utf8String("b");
-    private static final Responder OK_RESPONDER = (request, conn) -> {
-        write(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-        return true;
-    };
-    private static final int ZERO_GC_CHECKS = 9;
-    private static final int ZERO_GC_PHASES = 7;
+    private static final Log LOG = LogFactory.getLog(HttpClientReconnectTest.class);
 
-    @Test
-    public void testConnectFailureMatrix() throws Exception {
+    @Test(timeout = 60_000)
+    public void testConnectionPersistenceAndIncompleteResponseReuse() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (HttpPeer peer = new HttpPeer(OK_RESPONDER)) {
-                final int port = peer.port();
-                final int refusedPort = closedPort();
-                assertConnect(new NetworkFacadeImpl() {
-                    @Override
-                    public long socketTcp(boolean blocking) {
-                        return -1;
-                    }
-                }, null, port, 0, "could not allocate a file descriptor [errno=", false);
-                // a socket without TCP_NODELAY still works; the positive budget takes the timed connect
-                assertConnect(new NetworkFacadeImpl() {
-                    @Override
-                    public int setTcpNoDelay(long fd, boolean noDelay) {
-                        return -1;
-                    }
-                }, null, port, 1_000, "ok", false);
-                assertConnect(new NetworkFacadeImpl() {
-                    @Override
-                    public long getAddrInfo(LPSZ host, int port) {
-                        return -1;
-                    }
-                }, null, port, 0, "could not resolve host [host=localhost]", false);
-                assertConnect(NetworkFacadeImpl.INSTANCE, null, refusedPort, 0, "could not connect to host [host=localhost, port=" + refusedPort + ", errno=", false);
-                assertConnect(new NetworkFacadeImpl() {
-                    @Override
-                    public int connectAddrInfoTimeout(long fd, long pAddrInfo, int timeoutMillis) {
-                        return NetworkFacade.CONNECT_TIMEOUT;
-                    }
-                }, null, port, 100, "could not connect to host [host=localhost, port=" + port + ", errno=", true);
-                assertConnect(new NetworkFacadeImpl() {
-                    @Override
-                    public int configureNonBlocking(long fd) {
-                        return -1;
-                    }
-                }, null, port, 0, "could not configure socket to be non-blocking [fd=", false);
-                if (Os.isLinux()) {
-                    assertConnect(NetworkFacadeImpl.INSTANCE, new EpollFacadeImpl() {
-                        @Override
-                        public int epollCtl(long epfd, int op, long fd, long eventPtr) {
-                            return op == EpollAccessor.EPOLL_CTL_ADD ? -1 : super.epollCtl(epfd, op, fd, eventPtr);
-                        }
-                    }, port, 0, "internal error: epoll_ctl failure [cmd=add, errno=", false);
-                    assertConnect(NetworkFacadeImpl.INSTANCE, new EpollFacadeImpl() {
-                        @Override
-                        public int epollCtl(long epfd, int op, long fd, long eventPtr) {
-                            return op == EpollAccessor.EPOLL_CTL_MOD ? -1 : super.epollCtl(epfd, op, fd, eventPtr);
-                        }
-                    }, port, 0, "internal error: epoll_ctl failure [op=", false);
-                    assertConnect(NetworkFacadeImpl.INSTANCE, new EpollFacadeImpl() {
-                        @Override
-                        public int epollWait(long epfd, long eventPtr, int eventCount, int timeout) {
-                            return -1;
-                        }
-                    }, port, 0, "queue error [errno=", false);
-                }
-            }
+            // Connection: close, HTTP/1.0, and 204 with Connection: close (without recv()) must close eagerly.
+            assertResponseForcesNewConnection(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+                    "ok",
+                    true,
+                    true,
+                    false
+            );
+            assertResponseForcesNewConnection(
+                    "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                    "ok",
+                    true,
+                    false,
+                    false
+            );
+            assertResponseForcesNewConnection(
+                    "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+                    "",
+                    false,
+                    false,
+                    false
+            );
+
+            // Undrained non-empty response body forces a fresh connection on the next request
+            // (both via !isResponseComplete and via isConnectionCloseRequired in isConnectionReusable()).
+            assertResponseForcesNewConnection(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+                    "",
+                    false,
+                    false,
+                    false
+            );
+            assertResponseForcesNewConnection(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello",
+                    "",
+                    false,
+                    false,
+                    false
+            );
+
+            // Trailing bytes after Content-Length, chunked 0\r\n\r\n, and 204 No Content force disconnect.
+            assertResponseForcesNewConnection(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA",
+                    "ok",
+                    true,
+                    false,
+                    false
+            );
+            assertResponseForcesNewConnection(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nEXTRA",
+                    "ok",
+                    true,
+                    false,
+                    false
+            );
+            assertResponseForcesNewConnection(
+                    "HTTP/1.1 204 No Content\r\n\r\nEXTRA",
+                    "",
+                    false,
+                    false,
+                    true
+            );
+
+            assertHostPortSwitchPartialSendAndPeerDisconnect();
+            assertPlainAndDefaultSocketIsPeerClosed();
         });
     }
 
@@ -219,57 +217,6 @@ public class HttpClientReconnectTest {
     }
 
     @Test
-    public void testHttpClientExceptionFormattingAndCompatibility() throws Exception {
-        final StringSink sink = new StringSink();
-        HttpClientException e = HttpClientException.instance("abc").put(1).put('x');
-        Assert.assertSame(e, HttpClientException.instance("abc"));
-        e.put(1).put('x');
-        TestUtils.assertEquals("abc1x", e.getFlyweightMessage());
-        Assert.assertEquals("abc1x", e.getMessage());
-        e.toSink(sink);
-        TestUtils.assertEquals("abc1x", sink);
-        Assert.assertEquals(Integer.MIN_VALUE, e.getErrno());
-
-        e.errno(5).flagAsTimeout().flagAsStopped();
-        Assert.assertEquals("[5] abc1x", e.getMessage());
-        sink.clear();
-        e.toSink(sink);
-        TestUtils.assertEquals("[5] abc1x", sink);
-        Assert.assertEquals(5, e.getErrno());
-        Assert.assertTrue(e.isTimeout());
-        Assert.assertTrue(e.isStopped());
-
-        e = HttpClientException.instance("next");
-        Assert.assertFalse(e.isTimeout());
-        Assert.assertFalse(e.isStopped());
-        Assert.assertEquals(Integer.MIN_VALUE, e.getErrno());
-        Assert.assertEquals("next", e.getMessage());
-
-        final HttpClientException legacy = new HttpClientException("legacy [").put(7).put(']');
-        Assert.assertNotSame(legacy, HttpClientException.instance("x"));
-        Assert.assertEquals("legacy [7]", legacy.getMessage());
-
-        // the peer reads the request and closes the connection without a response
-        runAgainstPeer(
-                DefaultHttpClientConfiguration.INSTANCE,
-                conn -> readRequest(conn.getInputStream()),
-                (client, port) -> {
-                    HttpClient.Request request = client.newRequest("localhost", port);
-                    request.GET().url("/ping");
-                    HttpClient.ResponseHeaders responseHeaders = request.send();
-                    try {
-                        responseHeaders.await(5_000);
-                        Assert.fail("await() must fail when the peer disconnects");
-                    } catch (HttpClientException ex) {
-                        final String message = ex.getMessage();
-                        Assert.assertTrue(message, Pattern.compile("peer disconnect \\[errno=-?\\d+]").matcher(message).find());
-                        Assert.assertFalse(ex.isTimeout());
-                    }
-                }
-        );
-    }
-
-    @Test
     public void testLiveConnectionIsReused() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (ServerSocket server = new ServerSocket(0)) {
@@ -309,624 +256,542 @@ public class HttpClientReconnectTest {
         });
     }
 
-    @Test(timeout = 60_000)
-    public void testNoBodyChunkedReuseTlsAndFailedAwaitState() throws Exception {
-        final String bigChunk = "x".repeat(128);
-        final Responder responder = (request, conn) -> {
-            final int pathLo = request.indexOf(' ') + 1;
-            final String path = request.substring(pathLo, request.indexOf(' ', pathLo));
-            switch (path) {
-                case "/200-fixed" -> write(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-                case "/200-chunked" ->
-                        write(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
-                case "/200-chunked-big" ->
-                        write(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n80\r\n" + bigChunk + "\r\n0\r\n\r\n");
-                case "/204-chunked" -> write(conn, "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n");
-                case "/204-chunked-trail" ->
-                        write(conn, "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
-                case "/304-chunked" -> write(conn, "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n");
-                case "/neg-cl" -> write(conn, "HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\n");
-                case "/over-cap" -> write(conn, "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n");
-                case "/no-framing" -> write(conn, "HTTP/1.1 200 OK\r\n\r\n");
-                case "/bad-ct-chunked" ->
-                        write(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html; bad\r\nTransfer-Encoding: chunked\r\n\r\n");
-                default -> throw new IllegalArgumentException(path);
-            }
-            return true;
-        };
-        final HttpClientConfiguration boundedConfig = new DefaultHttpClientConfiguration() {
-            @Override
-            public long getMaxResponseBodySize() {
-                return 1024;
-            }
-
-            @Override
-            public int getTimeout() {
-                return 1_000;
-            }
-
-            @Override
-            public boolean isBoundedResponseFramingRequired() {
-                return true;
-            }
-        };
-
+    @Test(timeout = 30_000)
+    public void testPreResolvedConnectStopCheckAndFraming() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (HttpPeer peer = new HttpPeer(responder)) {
-                final int port = peer.port();
-
-                // Reused plaintext keep-alive: 200 chunked -> 204 chunked -> 304 chunked -> 200 fixed -> 204 chunked + trailing terminator
-                try (HttpClient client = HttpClientFactory.newPlainTextInstance(boundedConfig)) {
-                    assertPathExchange(client, port, "/200-chunked", true, "hello");
-                    assertPathExchange(client, port, "/204-chunked", false, "");
-                    assertPathExchange(client, port, "/304-chunked", false, "");
-                    assertPathExchange(client, port, "/200-fixed", false, "ok");
-                    Assert.assertEquals(1, peer.connections.get());
-                    assertPathExchange(client, port, "/204-chunked-trail", false, "");
-
-                    // Reused plaintext client after an undrained chunked 200 response whose body outlives the 204 head
-                    final HttpClient.Request undrainedReq = client.newRequest("localhost", port);
-                    undrainedReq.GET().url("/200-chunked-big");
-                    final HttpClient.ResponseHeaders undrainedHeaders = undrainedReq.send(5_000);
-                    undrainedHeaders.await(5_000);
-                    Assert.assertTrue(undrainedHeaders.isChunked());
-                    final Fragment first = undrainedHeaders.getResponse().recv(5_000);
-                    Assert.assertNotNull(first);
-                    final StringSink firstSink = new StringSink();
-                    for (long p = first.lo(); p < first.hi(); p++) {
-                        firstSink.put((char) Unsafe.getByte(p));
-                    }
-                    TestUtils.assertEquals("first", firstSink);
-                    client.disconnect();
-                    assertPathExchange(client, port, "/204-chunked", false, "");
-
-                    // Calling await() a second time after a valid 200 preserves the buffered body
-                    final HttpClient.Request doubleAwaitReq = client.newRequest("localhost", port);
-                    doubleAwaitReq.GET().url("/200-fixed");
-                    final HttpClient.ResponseHeaders doubleAwaitHeaders = doubleAwaitReq.send(5_000);
-                    doubleAwaitHeaders.await(5_000);
-                    doubleAwaitHeaders.await(5_000);
-                    Assert.assertFalse(doubleAwaitHeaders.isChunked());
-                    TestUtils.assertEquals("ok", receiveBody(doubleAwaitHeaders.getResponse()));
-
-                    // Invalid-state guards: pre-await, failed beginResponse, failed parseKnownHeaders, double-await, and post-close
-                    final HttpClient.Request preReq = client.newRequest("localhost", port);
-                    preReq.GET().url("/200-fixed");
-                    final HttpClient.ResponseHeaders preHeaders = preReq.send(5_000);
-                    assertResponseUnavailable(preHeaders, "http response headers not yet received");
-                    preHeaders.await(5_000);
-                    Assert.assertFalse(preHeaders.isChunked());
-                    TestUtils.assertEquals("ok", receiveBody(preHeaders.getResponse()));
-                    preHeaders.close();
-                    assertResponseUnavailable(preHeaders, "http response headers not yet received");
-
-                    final String[][] badCases = {
-                            {"/neg-cl", "negative Content-Length [contentLength=-5]"},
-                            {"/over-cap", "response body exceeds the limit [contentLength=5000, maxResponseBodySize=1024]"},
-                            {"/no-framing", "response missing Content-Length and Transfer-Encoding: chunked"},
-                    };
-                    for (String[] badCase : badCases) {
-                        final String badPath = badCase[0];
-                        assertPathExchange(client, port, "/200-fixed", false, "ok");
-                        final HttpClient.Request badReq = client.newRequest("localhost", port);
-                        badReq.GET().url(badPath);
-                        final HttpClient.ResponseHeaders badHeaders = badReq.send(5_000);
-                        try {
-                            badHeaders.await(1_000);
-                            Assert.fail("await() must fail for " + badPath);
-                        } catch (HttpClientException expected) {
-                            TestUtils.assertContains(expected.getMessage(), badCase[1]);
-                        }
-                        assertResponseUnavailable(badHeaders, "http response not available");
-                        client.disconnect();
-                        assertPathExchange(client, port, "/200-fixed", false, "ok");
-                    }
-
-                    // parseKnownHeaders() throws HttpException after setting incomplete=false;
-                    // a second await() must also fail instead of resurrecting chunkedResponse
-                    assertPathExchange(client, port, "/200-fixed", false, "ok");
-                    final HttpClient.Request badCtReq = client.newRequest("localhost", port);
-                    badCtReq.GET().url("/bad-ct-chunked");
-                    final HttpClient.ResponseHeaders badCtHeaders = badCtReq.send(5_000);
-                    try {
-                        badCtHeaders.await(1_000);
-                        Assert.fail("await() must fail on malformed Content-Type");
-                    } catch (HttpException expected) {
-                        TestUtils.assertContains(expected.getMessage(), "Malformed Content-Type header");
-                    }
-                    assertResponseUnavailable(badCtHeaders, "http response not available");
-                    try {
-                        badCtHeaders.await(1_000);
-                        Assert.fail("second await() must not resurrect a rejected response");
-                    } catch (HttpClientException e) {
-                        TestUtils.assertContains(e.getMessage(), "http response not available");
-                    }
-                    assertResponseUnavailable(badCtHeaders, "http response not available");
-                    client.disconnect();
-                    assertPathExchange(client, port, "/200-fixed", false, "ok");
-                }
-            }
-
-            // Fresh and reused TLS (JavaTlsClientSocket): 204 chunked -> 200 chunked -> 304 chunked -> 200 fixed
-            try (HttpPeer tlsPeer = new HttpPeer(responder)) {
-                final TlsProxy proxy = new TlsProxy("127.0.0.1", tlsPeer.port(), "/keystore/server.keystore", "questdb".toCharArray());
-                final int tlsPort = proxy.start();
-                try (HttpClient client = HttpClientFactory.newTlsInstance(boundedConfig, ClientTlsConfiguration.INSECURE_NO_VALIDATION)) {
-                    // Assert isChunked() before receiveBody() so a pre-fix mismatch fails cleanly before touching address 0
-                    assertPathExchange(client, tlsPort, "/204-chunked", false, "");
-                    assertPathExchange(client, tlsPort, "/200-chunked", true, "hello");
-                    assertPathExchange(client, tlsPort, "/304-chunked", false, "");
-                    assertPathExchange(client, tlsPort, "/200-fixed", false, "ok");
-                    Assert.assertEquals(1, tlsPeer.connections.get());
-                    client.disconnect();
-                } finally {
-                    proxy.stop();
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testPublicConnectReuseSwitchAndDisconnect() throws Exception {
-        final String body = "z".repeat(100);
-        final Responder longBody = (request, conn) -> {
-            write(conn, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + body);
-            return true;
-        };
-        // no liveness probe before reuse, and a 64-byte response buffer, so the body needs more reads than the head
-        final HttpClientConfiguration configuration = new DefaultHttpClientConfiguration() {
-            @Override
-            public boolean fixBrokenConnection() {
-                return false;
-            }
-
-            @Override
-            public int getResponseBufferSize() {
-                return 64;
-            }
-        };
-        TestUtils.assertMemoryLeak(() -> {
-            try (
-                    HttpPeer peer1 = new HttpPeer(longBody);
-                    HttpPeer peer2 = new HttpPeer(longBody);
-                    HttpClient client = HttpClientFactory.newPlainTextInstance(configuration)
-            ) {
-                final int port1 = peer1.port();
-                final int port2 = peer2.port();
-                // negative timeouts wait without a deadline; host names compare without case
-                client.connect("localhost", port1, 5_000, 5_000);
-                TestUtils.assertEquals(body, exchangeUnbounded(client, "localhost", port1));
-                TestUtils.assertEquals(body, exchangeUnbounded(client, "LOCALHOST", port1));
-                TestUtils.assertEquals(body, exchangeUnbounded(client, "localhost", port1));
-                Assert.assertEquals(1, peer1.connections.get());
-                TestUtils.assertEquals(
-                        "GET /ping HTTP/1.1\r\nHost: localhost:" + port1 + "\r\n\r\n"
-                                + "GET /ping HTTP/1.1\r\nHost: LOCALHOST:" + port1 + "\r\n\r\n"
-                                + "GET /ping HTTP/1.1\r\nHost: localhost:" + port1 + "\r\n\r\n",
-                        peer1.requests
-                );
-
-                // another port replaces the connection
-                client.connect("localhost", port2, 5_000, 5_000);
-                TestUtils.assertEquals(body, exchangeUnbounded(client, "localhost", port2));
-                Assert.assertEquals(1, peer2.connections.get());
-                TestUtils.assertEquals(body, exchangeUnbounded(client, "localhost", port1));
-                Assert.assertEquals(2, peer1.connections.get());
-
-                // after disconnect() the next request opens a new connection
-                client.disconnect();
-                TestUtils.assertEquals(body, exchangeUnbounded(client, "localhost", port1));
-                Assert.assertEquals(3, peer1.connections.get());
-
-                final HttpClient.Request request = client.newRequest("localhost", port1);
-                request.GET().url("/ping");
-                final HttpClient.ResponseHeaders responseHeaders = request.send(-1);
-                try {
-                    responseHeaders.isChunked();
-                    Assert.fail("the framing is unknown before the head arrives");
-                } catch (HttpClientException e) {
-                    TestUtils.assertContains(e.getMessage(), "http response headers not yet received");
-                }
-                responseHeaders.await(-1);
-                TestUtils.assertEquals(body, receiveBody(responseHeaders.getResponse()));
-                Assert.assertEquals(3, peer1.connections.get());
-            }
-
-            try (HttpClient client = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration() {
+            final AtomicBoolean isStopped = new AtomicBoolean();
+            final AtomicBoolean stopAfterConnect = new AtomicBoolean();
+            final AtomicInteger getAddrInfoCalls = new AtomicInteger();
+            final NetworkFacade facade = new NetworkFacadeImpl() {
                 @Override
-                public int getMaximumRequestBufferSize() {
-                    return 256;
-                }
-            })) {
-                final HttpClient.Request request = client.newRequest("localhost", 1);
-                request.POST().url("/ping").withContent();
-                try {
-                    request.putAscii("z".repeat(1_000));
-                    Assert.fail("the request outgrows the buffer limit");
-                } catch (HttpClientException e) {
-                    TestUtils.assertContains(e.getMessage(), "transaction is too large");
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testResponseFramingAndBodyCapMatrix() throws Exception {
-        final StringSink body512 = new StringSink();
-        for (int i = 0; i < 512; i++) {
-            body512.put((char) ('a' + i % 26));
-        }
-        // a fixed body larger than the 128-byte request buffer but within the limit
-        assertExchange(1024, false, "HTTP/1.1 200 OK\r\nContent-Length: 512\r\n\r\n" + body512, "200 " + body512);
-        assertExchange(4, false, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabcde",
-                "error: response body exceeds the limit [contentLength=5, maxResponseBodySize=4]");
-        assertExchange(Long.MAX_VALUE, false, "HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\n",
-                "error: negative Content-Length [contentLength=-5]");
-        assertExchange(4, false, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n", "200 abcd");
-        assertExchange(4, false, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabcde\r\n0\r\n\r\n",
-                "error: response body exceeds the limit [maxResponseBodySize=4]");
-        // a body that ends only when the server closes the connection
-        assertExchange(Long.MAX_VALUE, true, "HTTP/1.1 200 OK\r\n\r\nabc",
-                "error: response missing Content-Length and Transfer-Encoding: chunked");
-        assertExchange(Long.MAX_VALUE, false, "HTTP/1.1 200 OK\r\n\r\nabc", "200 ");
-        assertExchange(Long.MAX_VALUE, true, "HTTP/1.1 204 No Content\r\n\r\n", "204 ");
-        assertExchange(Long.MAX_VALUE, true, "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", "204 ");
-        assertExchange(Long.MAX_VALUE, true, "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "204 ");
-        // RFC 9112 6.3: a 304 may announce a length or transfer encoding it never sends
-        assertExchange(Long.MAX_VALUE, true, "HTTP/1.1 304 Not Modified\r\nContent-Length: 10\r\n\r\n", "304 ");
-        assertExchange(Long.MAX_VALUE, true, "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n", "304 ");
-        assertExchange(4, true, "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\nContent-Length: 10\r\n\r\n0\r\n\r\n", "304 ");
-        // a status line without a status code skips the no-body status check
-        assertExchange(Long.MAX_VALUE, false, "HTTP/1.1 200\r\nContent-Length: 2\r\n\r\nok", "null ok");
-
-        // negative maxResponseBodySize (the default): fixed-length is capped at max(requestBufSize, responseBufSize),
-        // while chunked stays unbounded for streaming callers
-        final String body64 = "a".repeat(64);
-        final String body100 = "c".repeat(100);
-        final String body128 = "d".repeat(128);
-        assertDefaultCapExchange(64, 64, "HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n" + body64, "200 " + body64);
-        assertDefaultCapExchange(64, 64, "HTTP/1.1 200 OK\r\nContent-Length: 65\r\n\r\n",
-                "error: response body exceeds the limit [contentLength=65, maxResponseBodySize=64]");
-        assertDefaultCapExchange(64, 64, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n64\r\n" + body100 + "\r\n0\r\n\r\n",
-                "200 " + body100);
-        assertDefaultCapExchange(64, 128, "HTTP/1.1 200 OK\r\nContent-Length: 128\r\n\r\n" + body128, "200 " + body128);
-        assertDefaultCapExchange(64, 128, "HTTP/1.1 200 OK\r\nContent-Length: 129\r\n\r\n",
-                "error: response body exceeds the limit [contentLength=129, maxResponseBodySize=128]");
-        assertDefaultCapExchange(128, 64, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + body100, "200 " + body100);
-        assertDefaultCapExchange(128, 64, "HTTP/1.1 200 OK\r\nContent-Length: 129\r\n\r\n",
-                "error: response body exceeds the limit [contentLength=129, maxResponseBodySize=128]");
-
-        // more distinct cookies than the cookie map holds before it grows
-        final StringSink cookieResponse = new StringSink();
-        cookieResponse.put("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n");
-        for (int i = 0; i < 17; i++) {
-            cookieResponse.put("Set-Cookie: c").put(i).put("=v").put(i).put("\r\n");
-        }
-        cookieResponse.put("\r\nok");
-        final byte[] cookieWire = cookieResponse.toString().getBytes(StandardCharsets.US_ASCII);
-        runAgainstPeer(
-                DefaultHttpClientConfiguration.INSTANCE,
-                conn -> respondAndAwaitClose(conn, cookieWire),
-                (client, port) -> {
-                    HttpClient.Request request = client.newRequest("localhost", port);
-                    request.GET().url("/ping");
-                    HttpClient.ResponseHeaders responseHeaders = request.send();
-                    responseHeaders.await(5_000);
-                    Assert.assertEquals(17, responseHeaders.getCookieList().size());
-                    for (int i = 0; i < 17; i++) {
-                        final HttpCookie cookie = responseHeaders.getCookie(new Utf8String("c" + i));
-                        Assert.assertNotNull("c" + i, cookie);
-                        TestUtils.assertEquals("v" + i, cookie.value);
+                public int connectAddrInfo(long fd, long lpAddrInfo) {
+                    final int rc = super.connectAddrInfo(fd, lpAddrInfo);
+                    if (stopAfterConnect.get()) {
+                        isStopped.set(true);
                     }
-                    TestUtils.assertEquals("ok", receiveBody(responseHeaders.getResponse()));
+                    return rc;
                 }
-        );
-    }
 
-    @Test(timeout = 20_000)
-    public void testStopCheckAbortsPolledWaitQuickly() throws Exception {
-        final CountDownLatch requestRead = new CountDownLatch(1);
-        final HttpClientConfiguration configuration = new DefaultHttpClientConfiguration() {
-            @Override
-            public BooleanSupplier getStopCheck() {
-                // flips once the peer holds the request, so the client is already waiting for the response
-                return () -> requestRead.getCount() == 0;
-            }
+                @Override
+                public long getAddrInfo(CharSequence host, int port) {
+                    getAddrInfoCalls.incrementAndGet();
+                    return super.getAddrInfo(host, port);
+                }
 
-            @Override
-            public int getStopCheckIntervalMillis() {
-                return 20;
-            }
-        };
-        runAgainstPeer(
-                configuration,
-                conn -> {
-                    readRequest(conn.getInputStream());
-                    requestRead.countDown();
-                    awaitClose(conn);
-                },
-                (client, port) -> {
-                    HttpClient.Request request = client.newRequest("localhost", port);
-                    request.GET().url("/ping");
-                    HttpClient.ResponseHeaders responseHeaders = request.send();
-                    final long startNanos = System.nanoTime();
+                @Override
+                public long getAddrInfo(LPSZ host, int port) {
+                    getAddrInfoCalls.incrementAndGet();
+                    return super.getAddrInfo(host, port);
+                }
+            };
+            final HttpClientConfiguration cfg = new DefaultHttpClientConfiguration() {
+                @Override
+                public boolean fixBrokenConnection() {
+                    return false;
+                }
+
+                @Override
+                public int getConnectTimeout() {
+                    return 2_000;
+                }
+
+                @Override
+                public long getMaxResponseBodySize() {
+                    return 64L;
+                }
+
+                @Override
+                public NetworkFacade getNetworkFacade() {
+                    return facade;
+                }
+
+                @Override
+                public BooleanSupplier getStopCheck() {
+                    return isStopped::get;
+                }
+
+                @Override
+                public int getStopCheckIntervalMillis() {
+                    return 25;
+                }
+
+                @Override
+                public boolean isBoundedResponseFramingRequired() {
+                    return true;
+                }
+            };
+
+            final String[] responses = {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n0\r\n\r\n",
+                    "HTTP/1.1 204 No Content\r\n\r\n",
+                    "HTTP/1.1 304 Not Modified\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Length: 65\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n41\r\n" + "a".repeat(65) + "\r\n0\r\n\r\n"
+            };
+            final String[] expectedErrors = {
+                    "response body exceeds the limit",
+                    "negative Content-Length",
+                    "missing Content-Length",
+                    "response body exceeds the limit"
+            };
+
+            final AtomicReference<Throwable> serverError = new AtomicReference<>();
+            final AtomicInteger accepted = new AtomicInteger();
+            final CountDownLatch stallAccepted = new CountDownLatch(1);
+            try (ServerSocket server = new ServerSocket()) {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress("127.0.0.1", 0));
+                final int port = server.getLocalPort();
+                final Thread serverThread = new Thread(() -> {
                     try {
-                        // no deadline: only the stop check ends the wait
-                        responseHeaders.await(-1);
-                        Assert.fail("await() must stop");
-                    } catch (HttpClientException e) {
-                        final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-                        Assert.assertTrue(e.isStopped());
-                        Assert.assertFalse(e.isTimeout());
-                        Assert.assertTrue("await(-1) took " + elapsedMillis + " ms to stop", elapsedMillis < 2_000);
-                    }
-                    // already stopped: connect() refuses before touching the network
-                    try {
-                        client.connect("localhost", port + 1, 1_000, 1_000);
-                        Assert.fail("connect() must refuse once stopped");
-                    } catch (HttpClientException e) {
-                        Assert.assertTrue(e.isStopped());
-                    }
-                }
-        );
-    }
-
-    @Test(timeout = 60_000)
-    public void testTlsRoundTripAndHandshakeFailures() throws Exception {
-        // the socket takes at most 50 bytes per call, so encrypted bytes stay queued between writes
-        final HttpClientConfiguration trickle = new DefaultHttpClientConfiguration() {
-            @Override
-            public NetworkFacade getNetworkFacade() {
-                return new NetworkFacadeImpl() {
-                    @Override
-                    public int sendRaw(long fd, long buffer, int bufferLen) {
-                        return super.sendRaw(fd, buffer, Math.min(bufferLen, 50));
-                    }
-                };
-            }
-        };
-        TestUtils.assertMemoryLeak(() -> {
-            try (HttpPeer peer = new HttpPeer(OK_RESPONDER)) {
-                final TlsProxy proxy = new TlsProxy("127.0.0.1", peer.port(), "/keystore/server.keystore", "questdb".toCharArray());
-                final int tlsPort = proxy.start();
-                try (HttpClient client = HttpClientFactory.newTlsInstance(trickle, ClientTlsConfiguration.INSECURE_NO_VALIDATION)) {
-                    client.connect("localhost", tlsPort, 5_000, 5_000);
-                    for (int i = 0; i < 2; i++) {
-                        final HttpClient.Request request = client.newRequest("localhost", tlsPort);
-                        request.POST().url("/ping").withContent().putAscii("p".repeat(2_000));
-                        final HttpClient.ResponseHeaders responseHeaders = request.send(5_000);
-                        responseHeaders.await(5_000);
-                        TestUtils.assertEquals("ok", receiveBody(responseHeaders.getResponse()));
-                    }
-                    Assert.assertEquals(1, peer.connections.get());
-                    client.disconnect();
-                } finally {
-                    proxy.stop();
-                }
-            }
-        });
-
-        final Supplier<HttpClient> tlsClient = () -> HttpClientFactory.newTlsInstance(DefaultHttpClientConfiguration.INSTANCE, ClientTlsConfiguration.INSECURE_NO_VALIDATION);
-        // a peer that drops the connection mid-handshake
-        runAgainstPeer(
-                tlsClient,
-                conn -> conn.getInputStream().read(),
-                (client, port) -> {
-                    try {
-                        client.connect("localhost", port, 5_000, 5_000);
-                        Assert.fail("the handshake must fail");
-                    } catch (HttpClientException e) {
-                        TestUtils.assertContains(e.getMessage(), "could not start TLS session [fd=");
-                        Assert.assertFalse(e.isTimeout());
-                    }
-                }
-        );
-        // a peer that never answers runs the handshake into its budget
-        runAgainstPeer(
-                tlsClient,
-                HttpClientReconnectTest::awaitClose,
-                (client, port) -> assertTimesOutWithin(() -> client.connect("localhost", port, 5_000, 200))
-        );
-    }
-
-    @Test(timeout = 20_000)
-    public void testWholeCallTimeoutsAndNoSendDoubleSubtraction() throws Exception {
-        // response head: at 40 ms per byte it takes about 4 s, far beyond the 250 ms budget
-        final byte[] dribbledHead = ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Pad: " + "x".repeat(60) + "\r\n\r\nok")
-                .getBytes(StandardCharsets.US_ASCII);
-        runAgainstPeer(
-                DefaultHttpClientConfiguration.INSTANCE,
-                conn -> {
-                    readRequest(conn.getInputStream());
-                    OutputStream out = conn.getOutputStream();
-                    try {
-                        for (byte b : dribbledHead) {
-                            out.write(b);
-                            out.flush();
-                            Os.sleep(40);
+                        try (Socket conn = server.accept()) {
+                            accepted.incrementAndGet();
+                            final InputStream in = conn.getInputStream();
+                            final OutputStream out = conn.getOutputStream();
+                            for (int i = 0; i < 4; i++) {
+                                readRequest(in);
+                                out.write(responses[i].getBytes(StandardCharsets.US_ASCII));
+                                out.flush();
+                            }
                         }
-                    } catch (IOException ignore) {
-                        // the client gave up on the response head and closed the connection
+                        for (int i = 4; i < responses.length; i++) {
+                            try (Socket conn = server.accept()) {
+                                accepted.incrementAndGet();
+                                readRequest(conn.getInputStream());
+                                conn.getOutputStream().write(responses[i].getBytes(StandardCharsets.US_ASCII));
+                                conn.getOutputStream().flush();
+                            }
+                        }
+                        try (Socket timeoutConn = server.accept()) {
+                            accepted.incrementAndGet();
+                            readRequest(timeoutConn.getInputStream());
+                            while (timeoutConn.getInputStream().read() != -1) {
+                            }
+                        }
+                        try (Socket stopConn = server.accept()) {
+                            accepted.incrementAndGet();
+                            readRequest(stopConn.getInputStream());
+                            stallAccepted.countDown();
+                            while (stopConn.getInputStream().read() != -1) {
+                            }
+                        }
+                        try (Socket postConnectStop = server.accept()) {
+                            accepted.incrementAndGet();
+                            while (postConnectStop.getInputStream().read() != -1) {
+                            }
+                        }
+                    } catch (Throwable th) {
+                        serverError.compareAndSet(null, th);
                     }
-                },
-                (client, port) -> {
-                    HttpClient.Request request = client.newRequest("localhost", port);
-                    request.GET().url("/ping");
-                    HttpClient.ResponseHeaders responseHeaders = request.send();
-                    assertTimesOutWithin(() -> responseHeaders.await(250));
-                }
-        );
+                }, "http-client-preresolved-server");
+                serverThread.setDaemon(true);
+                serverThread.start();
 
-        // request: the facade sends one byte per 35 ms, so the 200-byte body needs about 7 s against 300 ms
-        final HttpClientConfiguration slowSend = new DefaultHttpClientConfiguration() {
-            @Override
-            public NetworkFacade getNetworkFacade() {
-                return new NetworkFacadeImpl() {
-                    @Override
-                    public int sendRaw(long fd, long buffer, int bufferLen) {
-                        Os.sleep(35);
-                        return super.sendRaw(fd, buffer, Math.min(bufferLen, 1));
+                final long addrInfo = Net.getAddrInfo("127.0.0.1", port);
+                Assert.assertNotEquals(-1L, addrInfo);
+                try (HttpClient client = HttpClientFactory.newPlainTextInstance(cfg);
+                     DirectUtf8Sink body = new DirectUtf8Sink(128)) {
+                    Assert.assertEquals("hello", exchangeWithAddrInfo(client, port, addrInfo, body));
+                    Assert.assertEquals("world", exchangeWithAddrInfo(client, port, addrInfo, body));
+                    Assert.assertEquals("", exchangeWithAddrInfo(client, port, addrInfo, body));
+                    Assert.assertEquals("", exchangeWithAddrInfo(client, port, addrInfo, body));
+                    Assert.assertEquals(1, accepted.get());
+                    Assert.assertEquals(0, getAddrInfoCalls.get());
+                    client.disconnect();
+
+                    for (String expectedError : expectedErrors) {
+                        try {
+                            exchangeWithAddrInfo(client, port, addrInfo, body);
+                            Assert.fail("expected framing/cap error: " + expectedError);
+                        } catch (HttpClientException expected) {
+                            Assert.assertFalse(expected.isTimeout());
+                            Assert.assertFalse(expected.isStopped());
+                            TestUtils.assertContains(expected.getMessage(), expectedError);
+                        }
+                        client.disconnect();
                     }
-                };
+
+                    try {
+                        client.connect("localhost", port, addrInfo, 2_000, 2_000);
+                        client.newRequest("localhost", port).GET().url("/stall").send(2_000).await(80);
+                        Assert.fail("expected timeout");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isTimeout());
+                    }
+                    client.disconnect();
+
+                    final Thread stopper = new Thread(() -> {
+                        try {
+                            if (stallAccepted.await(5, TimeUnit.SECONDS)) {
+                                isStopped.set(true);
+                            }
+                        } catch (InterruptedException ignored) {
+                        }
+                    });
+                    stopper.setDaemon(true);
+                    stopper.start();
+                    try {
+                        client.connect("localhost", port, addrInfo, 2_000, 2_000);
+                        client.newRequest("localhost", port).GET().url("/stop").send(2_000).await(5_000);
+                        Assert.fail("expected stopped");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isStopped());
+                    } finally {
+                        stopper.join(5_000);
+                        client.disconnect();
+                    }
+
+                    try {
+                        client.connect("localhost", port, addrInfo, 2_000, 2_000);
+                        Assert.fail("expected stopped before connect");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isStopped());
+                    }
+
+                    isStopped.set(false);
+                    stopAfterConnect.set(true);
+                    try {
+                        client.connect("localhost", port, addrInfo, 2_000, 2_000);
+                        Assert.fail("expected stopped after connectAddrInfo");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isStopped());
+                    }
+                    // The stopped connect completes in the accept backlog; wait for the fixture to accept it before closing the server.
+                    TestUtils.assertEventually(() -> Assert.assertEquals(8, accepted.get()), 10);
+                    Assert.assertEquals(0, getAddrInfoCalls.get());
+                } finally {
+                    Net.freeAddrInfo(addrInfo);
+                    server.close();
+                    serverThread.join(5_000);
+                }
+                if (serverError.get() != null) {
+                    throw new AssertionError("server fixture failed", serverError.get());
+                }
             }
-        };
-        runAgainstPeer(
-                slowSend,
-                HttpClientReconnectTest::awaitClose,
-                (client, port) -> {
-                    HttpClient.Request request = client.newRequest("localhost", port);
-                    request.POST().url("/ping").withContent().putAscii("y".repeat(200));
-                    assertTimesOutWithin(() -> request.send(300));
-                }
-        );
 
-        // header and body share one budget: at 4 bytes per 35 ms the ~66-byte header takes ~600 ms and the
-        // 80-byte body ~700 ms, each within 1 s, but together they overrun it
-        final HttpClientConfiguration slowSendBy4 = new DefaultHttpClientConfiguration() {
-            @Override
-            public NetworkFacade getNetworkFacade() {
-                return new NetworkFacadeImpl() {
-                    @Override
-                    public int sendRaw(long fd, long buffer, int bufferLen) {
-                        Os.sleep(35);
-                        return super.sendRaw(fd, buffer, Math.min(bufferLen, 4));
-                    }
-                };
+            final int closedPort;
+            try (ServerSocket tmp = new ServerSocket()) {
+                tmp.setReuseAddress(true);
+                tmp.bind(new InetSocketAddress("127.0.0.1", 0));
+                closedPort = tmp.getLocalPort();
             }
-        };
-        runAgainstPeer(
-                slowSendBy4,
-                HttpClientReconnectTest::awaitClose,
-                (client, port) -> {
-                    HttpClient.Request request = client.newRequest("localhost", port);
-                    request.POST().url("/ping").withContent().putAscii("y".repeat(80));
-                    assertTimesOutWithin(() -> request.send(1_000));
+            final long closedAddr = Net.getAddrInfo("127.0.0.1", closedPort);
+            Assert.assertNotEquals(-1L, closedAddr);
+            isStopped.set(false);
+            stopAfterConnect.set(false);
+            try (HttpClient client = HttpClientFactory.newPlainTextInstance(cfg)) {
+                try {
+                    client.connect("localhost", closedPort, closedAddr, 2_000, 2_000);
+                    Assert.fail("expected connect refused");
+                } catch (HttpClientException expected) {
+                    Assert.assertFalse(expected.isTimeout());
+                    Assert.assertFalse(expected.isStopped());
+                    TestUtils.assertContains(expected.getMessage(), "could not connect to host");
                 }
-        );
+            } finally {
+                Net.freeAddrInfo(closedAddr);
+            }
 
-        // a socket that reports writable but accepts nothing times out at once
-        runAgainstPeer(
-                new DefaultHttpClientConfiguration() {
+            if (Os.isLinux()) {
+                final AtomicBoolean fakeStopped = new AtomicBoolean();
+                final AtomicBoolean stopInPoll = new AtomicBoolean();
+                final AtomicInteger pollCalls = new AtomicInteger();
+                final HttpClientConfiguration stallConnectCfg = new DefaultHttpClientConfiguration() {
                     @Override
-                    public NetworkFacade getNetworkFacade() {
-                        return new NetworkFacadeImpl() {
+                    public int getConnectTimeout() {
+                        return 80;
+                    }
+
+                    @Override
+                    public EpollFacade getEpollFacade() {
+                        return new EpollFacadeImpl() {
                             @Override
-                            public int sendRaw(long fd, long buffer, int bufferLen) {
+                            public int epollWait(long epfd, long eventPtr, int eventCount, int timeout) {
+                                if (stopInPoll.get() && pollCalls.incrementAndGet() >= 2) {
+                                    fakeStopped.set(true);
+                                }
+                                Os.sleep(Math.min(timeout, 25));
                                 return 0;
                             }
                         };
                     }
-                },
-                HttpClientReconnectTest::awaitClose,
-                (client, port) -> {
-                    HttpClient.Request request = client.newRequest("localhost", port);
-                    request.GET().url("/ping");
-                    assertTimesOutWithin(() -> request.send(5_000));
-                }
-        );
 
-        // a 64-byte response buffer receives a 256-byte head over several reads
-        final String headPrefix = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Pad: ";
-        final String head = headPrefix + "x".repeat(256 - headPrefix.length() - 4) + "\r\n\r\n";
-        Assert.assertEquals(256, head.length());
-        final byte[] wire = (head + "ok").getBytes(StandardCharsets.US_ASCII);
-        runAgainstPeer(
-                new DefaultHttpClientConfiguration() {
                     @Override
-                    public int getResponseBufferSize() {
-                        return 64;
+                    public NetworkFacade getNetworkFacade() {
+                        return new NetworkFacadeImpl() {
+                            @Override
+                            public int connectAddrInfo(long fd, long lpAddrInfo) {
+                                return -1;
+                            }
+
+                            @Override
+                            public int errno() {
+                                return 115;
+                            }
+                        };
                     }
-                },
-                conn -> respondAndAwaitClose(conn, wire),
-                (client, port) -> {
-                    HttpClient.Request request = client.newRequest("localhost", port);
-                    request.GET().url("/ping");
-                    HttpClient.ResponseHeaders responseHeaders = request.send();
-                    responseHeaders.await(5_000);
-                    TestUtils.assertEquals("200", responseHeaders.getStatusCode());
-                    TestUtils.assertEquals("ok", receiveBody(responseHeaders.getResponse()));
-                }
-        );
-    }
 
-    @Test(timeout = 120_000)
-    public void testZeroGcHappyAndFailurePaths() throws Exception {
-        final AtomicBoolean isStopRequested = new AtomicBoolean();
-        final BooleanSupplier stopCheck = isStopRequested::get;
-        final HttpClientConfiguration configuration = new DefaultHttpClientConfiguration() {
-            @Override
-            public long getMaxResponseBodySize() {
-                return 1024;
-            }
-
-            @Override
-            public BooleanSupplier getStopCheck() {
-                return stopCheck;
-            }
-
-            @Override
-            public int getStopCheckIntervalMillis() {
-                return 10;
-            }
-
-            @Override
-            public boolean isBoundedResponseFramingRequired() {
-                return true;
-            }
-        };
-        TestUtils.assertMemoryLeak(() -> {
-            final int refusedPort = closedPort();
-            final long payload = Unsafe.malloc(16, MemoryTag.NATIVE_DEFAULT);
-            try (
-                    HttpPeer peer = new HttpPeer(HttpClientReconnectTest::respondByPath);
-                    HttpClient client = HttpClientFactory.newPlainTextInstance(configuration);
-                    TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope()
-            ) {
-                for (int i = 0; i < 16; i++) {
-                    Unsafe.putByte(payload + i, (byte) ('A' + i));
-                }
-                final com.sun.management.ThreadMXBean bean = scope.getBean();
-                final int port = peer.port();
-                final int cycles = 6;
-                // bytes allocated per phase of each cycle: happy path, then each failure path
-                final long[][] phaseBytes = new long[cycles][ZERO_GC_PHASES];
-                final int[] passedChecks = new int[cycles];
-                for (int cycle = 0; cycle < cycles; cycle++) {
-                    passedChecks[cycle] = runZeroGcCycle(client, port, refusedPort, isStopRequested, payload, bean, phaseBytes[cycle]);
-                }
-                for (int cycle = 0; cycle < cycles; cycle++) {
-                    Assert.assertEquals("passed checks in cycle " + cycle, ZERO_GC_CHECKS, passedChecks[cycle]);
-                }
-                // The first cycle warms pools and flyweights up. JIT deoptimization can attribute stray bytes to
-                // this thread in any one cycle, so each phase must reach 0 in at least one later cycle, as
-                // LowerCaseUtf8SequenceObjHashMapTest does; an allocation on the path shows in every cycle.
-                final long[] minPhaseBytes = new long[ZERO_GC_PHASES];
-                Arrays.fill(minPhaseBytes, Long.MAX_VALUE);
-                for (int cycle = 1; cycle < cycles; cycle++) {
-                    for (int phase = 0; phase < ZERO_GC_PHASES; phase++) {
-                        minPhaseBytes[phase] = Math.min(minPhaseBytes[phase], phaseBytes[cycle][phase]);
+                    @Override
+                    public BooleanSupplier getStopCheck() {
+                        return fakeStopped::get;
                     }
+
+                    @Override
+                    public int getStopCheckIntervalMillis() {
+                        return 25;
+                    }
+                };
+                final long dummyAddr = Net.getAddrInfo("127.0.0.1", closedPort);
+                try (HttpClient client = HttpClientFactory.newPlainTextInstance(stallConnectCfg)) {
+                    try {
+                        client.connect("localhost", closedPort, dummyAddr, 80, 1_000);
+                        Assert.fail("expected connect timeout");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isTimeout());
+                    }
+                    try {
+                        client.connect("localhost", closedPort, dummyAddr, 5_000, 5_000, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(80));
+                        Assert.fail("expected shared-deadline connect timeout");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isTimeout());
+                    }
+                    try {
+                        client.connect("localhost", closedPort, dummyAddr, -1, -1, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(80));
+                        Assert.fail("expected shared-deadline unbounded connect timeout");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isTimeout());
+                    }
+                    pollCalls.set(0);
+                    stopInPoll.set(true);
+                    try {
+                        client.connect("localhost", closedPort, dummyAddr, 5_000, 1_000);
+                        Assert.fail("expected connect stopped");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isStopped());
+                    }
+                } finally {
+                    Net.freeAddrInfo(dummyAddr);
                 }
-                Assert.assertArrayEquals("allocated bytes per cycle and phase: " + Arrays.deepToString(phaseBytes),
-                        new long[ZERO_GC_PHASES], minPhaseBytes);
-            } finally {
-                Unsafe.free(payload, 16, MemoryTag.NATIVE_DEFAULT);
             }
         });
     }
 
-    private static void assertConnect(
-            NetworkFacade nf,
-            EpollFacade epollFacade,
-            int port,
-            int connectTimeout,
-            String expectedPrefix,
-            boolean isTimeoutExpected
-    ) {
-        final HttpClientConfiguration configuration = new DefaultHttpClientConfiguration() {
+    @Test(timeout = 30_000)
+    public void testResponseHeadersAwaitSplitPreAwaitPostFailureAndFramingFallback() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String padValue = "p".repeat(80);
+            final HttpClientConfiguration smallBufCfg = new DefaultHttpClientConfiguration() {
+                @Override
+                public int getConnectTimeout() {
+                    return 2_000;
+                }
+
+                @Override
+                public long getMaxResponseBodySize() {
+                    return 1024L;
+                }
+
+                @Override
+                public int getResponseBufferSize() {
+                    return 32;
+                }
+
+                @Override
+                public boolean isBoundedResponseFramingRequired() {
+                    return true;
+                }
+            };
+
+            final AtomicReference<Throwable> serverError = new AtomicReference<>();
+            try (ServerSocket server = new ServerSocket()) {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress("127.0.0.1", 0));
+                final int port = server.getLocalPort();
+                final Thread serverThread = new Thread(() -> {
+                    try (Socket conn = server.accept()) {
+                        final InputStream in = conn.getInputStream();
+                        final OutputStream out = conn.getOutputStream();
+
+                        readRequest(in);
+                        out.write(("HTTP/1.1 200 OK\r\nX-Pad: " + padValue + "\r\nContent-Length: 5\r\n\r\nhello").getBytes(StandardCharsets.US_ASCII));
+                        out.flush();
+
+                        readRequest(in);
+                        out.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nworld\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                        out.flush();
+
+                        readRequest(in);
+                        out.write("HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                        out.flush();
+                    } catch (Throwable th) {
+                        serverError.compareAndSet(null, th);
+                    }
+                }, "http-response-headers-coverage-server");
+                serverThread.setDaemon(true);
+                serverThread.start();
+
+                try (HttpClient client = HttpClientFactory.newPlainTextInstance(smallBufCfg);
+                     DirectUtf8Sink body = new DirectUtf8Sink(64)) {
+                    // 1. Pre-await getResponse() and isChunked() fail with "not yet received".
+                    final HttpClient.ResponseHeaders h1 = client.newRequest("localhost", port).GET().url("/split").send(2_000);
+                    try {
+                        h1.getResponse();
+                        Assert.fail("expected pre-await getResponse() failure");
+                    } catch (HttpClientException expected) {
+                        TestUtils.assertContains(expected.getMessage(), "http response headers not yet received");
+                    }
+                    try {
+                        h1.isChunked();
+                        Assert.fail("expected pre-await isChunked() failure");
+                    } catch (HttpClientException expected) {
+                        TestUtils.assertContains(expected.getMessage(), "http response headers not yet received");
+                    }
+
+                    // 2. Split headers across 32-byte response buffer + repeated await() idempotency.
+                    h1.await(2_000);
+                    Assert.assertTrue(Utf8s.equalsAscii("200", h1.getStatusCode()));
+                    Assert.assertTrue(Utf8s.equalsAscii(padValue, h1.getHeader(new Utf8String("X-Pad"))));
+                    Assert.assertFalse(h1.isChunked());
+                    h1.await(2_000);
+                    TestUtils.drainHttpResponse(h1.getResponse(), body);
+                    Assert.assertEquals("hello", Utf8s.toString(body));
+
+                    // Chunked response reports isChunked() == true.
+                    body.clear();
+                    final HttpClient.ResponseHeaders h2 = client.newRequest("localhost", port).GET().url("/chunked").send(2_000);
+                    h2.await(2_000);
+                    Assert.assertTrue(h2.isChunked());
+                    TestUtils.drainHttpResponse(h2.getResponse(), body);
+                    Assert.assertEquals("world", Utf8s.toString(body));
+
+                    // 3. Post-failure await(), getResponse(), and isChunked() fail with "not available".
+                    final HttpClient.ResponseHeaders h3 = client.newRequest("localhost", port).GET().url("/neg-len").send(2_000);
+                    try {
+                        h3.await(2_000);
+                        Assert.fail("expected negative Content-Length failure");
+                    } catch (HttpClientException expected) {
+                        Assert.assertFalse(expected.isTimeout());
+                        Assert.assertFalse(expected.isStopped());
+                        Assert.assertFalse(expected.isPeerDisconnect());
+                        TestUtils.assertContains(expected.getMessage(), "negative Content-Length");
+                    }
+                    try {
+                        h3.await(2_000);
+                        Assert.fail("expected post-failure await() failure");
+                    } catch (HttpClientException expected) {
+                        TestUtils.assertContains(expected.getMessage(), "http response not available");
+                    }
+                    try {
+                        h3.getResponse();
+                        Assert.fail("expected post-failure getResponse() failure");
+                    } catch (HttpClientException expected) {
+                        TestUtils.assertContains(expected.getMessage(), "http response not available");
+                    }
+                    try {
+                        h3.isChunked();
+                        Assert.fail("expected post-failure isChunked() failure");
+                    } catch (HttpClientException expected) {
+                        TestUtils.assertContains(expected.getMessage(), "http response not available");
+                    }
+                    client.disconnect();
+                } finally {
+                    server.close();
+                    serverThread.join(5_000);
+                }
+                if (serverError.get() != null) {
+                    throw new AssertionError("response headers server failed", serverError.get());
+                }
+            }
+
+            // 4. Default isBoundedResponseFramingRequired() == false fallback accepts framing-less
+            // 302 responses and closes the connection before the next request.
+            final AtomicInteger accepted = new AtomicInteger();
+            final CountDownLatch releaseConn1 = new CountDownLatch(1);
+            final AtomicReference<Throwable> fallbackError = new AtomicReference<>();
+            try (ServerSocket server = new ServerSocket()) {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress("127.0.0.1", 0));
+                final int port = server.getLocalPort();
+                final Thread serverThread = new Thread(() -> {
+                    Socket conn1 = null;
+                    try {
+                        conn1 = server.accept();
+                        accepted.incrementAndGet();
+                        readRequest(conn1.getInputStream());
+                        conn1.getOutputStream().write("HTTP/1.1 302 Found\r\nLocation: /moved\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                        conn1.getOutputStream().flush();
+
+                        try (Socket conn2 = server.accept()) {
+                            accepted.incrementAndGet();
+                            readRequest(conn2.getInputStream());
+                            writeResponse(conn2.getOutputStream());
+                        }
+                        releaseConn1.await(10, TimeUnit.SECONDS);
+                    } catch (Throwable th) {
+                        fallbackError.compareAndSet(null, th);
+                    } finally {
+                        if (conn1 != null) {
+                            try {
+                                conn1.close();
+                            } catch (IOException ignored) {
+                            }
+                        }
+                    }
+                }, "http-framing-fallback-server");
+                serverThread.setDaemon(true);
+                serverThread.start();
+
+                try (HttpClient client = HttpClientFactory.newPlainTextInstance();
+                     DirectUtf8Sink body = new DirectUtf8Sink(64)) {
+                    final HttpClient.ResponseHeaders h1 = client.newRequest("localhost", port).GET().url("/redirect").send(2_000);
+                    h1.await(2_000);
+                    Assert.assertTrue(Utf8s.equalsAscii("302", h1.getStatusCode()));
+                    Assert.assertTrue(Utf8s.equalsAscii("/moved", h1.getHeader(new Utf8String("Location"))));
+                    Assert.assertFalse(h1.isChunked());
+                    Assert.assertNull(h1.getResponse().recv(2_000));
+
+                    final HttpClient.ResponseHeaders h2 = client.newRequest("localhost", port).GET().url("/after").send(2_000);
+                    h2.await(2_000);
+                    TestUtils.drainHttpResponse(h2.getResponse(), body);
+                    Assert.assertEquals("ok", Utf8s.toString(body));
+                    Assert.assertEquals(2, accepted.get());
+                    Assert.assertFalse(client.isConnectionReused());
+                } finally {
+                    releaseConn1.countDown();
+                    server.close();
+                    serverThread.join(5_000);
+                }
+                if (fallbackError.get() != null) {
+                    throw new AssertionError("framing fallback server failed", fallbackError.get());
+                }
+            }
+        });
+    }
+
+    private static void assertHostPortSwitchPartialSendAndPeerDisconnect() throws Exception {
+        final AtomicInteger accepted1 = new AtomicInteger();
+        final AtomicInteger accepted2 = new AtomicInteger();
+        final AtomicLong lastFd = new AtomicLong(-1L);
+        final CountDownLatch closeServer2Conn2 = new CountDownLatch(1);
+        final CountDownLatch server2Conn2Closed = new CountDownLatch(1);
+        final CountDownLatch releaseAll = new CountDownLatch(1);
+        final AtomicReference<Throwable> serverError = new AtomicReference<>();
+
+        final NetworkFacade nf = new NetworkFacadeImpl() {
             @Override
-            public EpollFacade getEpollFacade() {
-                return epollFacade != null ? epollFacade : EpollFacadeImpl.INSTANCE;
+            public long socketTcp(boolean blocking) {
+                final long fd = super.socketTcp(blocking);
+                lastFd.set(fd);
+                return fd;
+            }
+        };
+        final HttpClientConfiguration cfg = new DefaultHttpClientConfiguration() {
+            @Override
+            public int getConnectTimeout() {
+                return 2_000;
             }
 
             @Override
@@ -934,151 +799,474 @@ public class HttpClientReconnectTest {
                 return nf;
             }
         };
-        try (HttpClient client = HttpClientFactory.newPlainTextInstance(configuration)) {
-            String actual;
-            boolean isTimeout = false;
-            try {
-                client.connect("localhost", port, connectTimeout, 5_000);
-                final HttpClient.Request request = client.newRequest("localhost", port);
-                request.GET().url("/ping");
-                final HttpClient.ResponseHeaders responseHeaders = request.send(5_000);
-                responseHeaders.await(5_000);
-                actual = receiveBody(responseHeaders.getResponse());
-            } catch (HttpClientException e) {
-                actual = e.getMessage();
-                isTimeout = e.isTimeout();
-            }
-            Assert.assertTrue(expectedPrefix + " <- " + actual, actual.startsWith(expectedPrefix));
-            Assert.assertEquals(actual, isTimeoutExpected, isTimeout);
-        }
-    }
 
-    private static void assertDefaultCapExchange(int requestBufferSize, int responseBufferSize, String response, String expected) throws Exception {
-        final HttpClientConfiguration configuration = new DefaultHttpClientConfiguration() {
-            @Override
-            public int getInitialRequestBufferSize() {
-                return requestBufferSize;
-            }
+        try (ServerSocket server1 = new ServerSocket();
+             ServerSocket server2 = new ServerSocket()) {
+            server1.setReuseAddress(true);
+            server1.bind(new InetSocketAddress("127.0.0.1", 0));
+            server2.setReuseAddress(true);
+            server2.bind(new InetSocketAddress("127.0.0.1", 0));
+            final int port1 = server1.getLocalPort();
+            final int port2 = server2.getLocalPort();
 
-            @Override
-            public int getResponseBufferSize() {
-                return responseBufferSize;
-            }
-        };
-        assertExchange(configuration, response, expected);
-    }
+            final Thread server1Thread = new Thread(() -> {
+                final ObjList<Socket> held = new ObjList<>();
+                try {
+                    // Conn 1 serves two keep-alive requests on localhost:port1.
+                    final Socket c1 = server1.accept();
+                    held.add(c1);
+                    accepted1.incrementAndGet();
+                    readRequest(c1.getInputStream());
+                    c1.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok1".getBytes(StandardCharsets.US_ASCII));
+                    c1.getOutputStream().flush();
+                    readRequest(c1.getInputStream());
+                    c1.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok1b".getBytes(StandardCharsets.US_ASCII));
+                    c1.getOutputStream().flush();
 
-    private static void assertExchange(long maxResponseBodySize, boolean isBoundedFramingRequired, String response, String expected) throws Exception {
-        final HttpClientConfiguration configuration = new DefaultHttpClientConfiguration() {
-            @Override
-            public int getInitialRequestBufferSize() {
-                return 128;
-            }
+                    // Conn 2 serves host-mismatch reconnect (127.0.0.1:port1).
+                    final Socket c2 = server1.accept();
+                    held.add(c2);
+                    accepted1.incrementAndGet();
+                    readRequest(c2.getInputStream());
+                    c2.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok1c".getBytes(StandardCharsets.US_ASCII));
+                    c2.getOutputStream().flush();
 
-            @Override
-            public long getMaxResponseBodySize() {
-                return maxResponseBodySize;
-            }
+                    // Conn 3 serves port-mismatch reconnect via 3-arg send().
+                    final Socket c3 = server1.accept();
+                    held.add(c3);
+                    accepted1.incrementAndGet();
+                    readRequest(c3.getInputStream());
+                    c3.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok1d".getBytes(StandardCharsets.US_ASCII));
+                    c3.getOutputStream().flush();
 
-            @Override
-            public int getTimeout() {
-                return 1_000;
-            }
+                    // Conn 4 receives partial POST content (1 of 2 bytes) and stays open.
+                    final Socket c4 = server1.accept();
+                    held.add(c4);
+                    accepted1.incrementAndGet();
+                    readRequest(c4.getInputStream());
+                    Assert.assertEquals('a', c4.getInputStream().read());
 
-            @Override
-            public boolean isBoundedResponseFramingRequired() {
-                return isBoundedFramingRequired;
-            }
-        };
-        assertExchange(configuration, response, expected);
-    }
+                    // Conn 5 serves the request following sendPartialContent().
+                    final Socket c5 = server1.accept();
+                    held.add(c5);
+                    accepted1.incrementAndGet();
+                    readRequest(c5.getInputStream());
+                    c5.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok1e".getBytes(StandardCharsets.US_ASCII));
+                    c5.getOutputStream().flush();
 
-    private static void assertExchange(HttpClientConfiguration configuration, String response, String expected) throws Exception {
-        final byte[] wire = response.getBytes(StandardCharsets.US_ASCII);
-        runAgainstPeer(
-                configuration,
-                conn -> respondAndAwaitClose(conn, wire),
-                (client, port) -> {
-                    HttpClient.Request request = client.newRequest("localhost", port);
-                    request.GET().url("/ping");
-                    String actual;
-                    try {
-                        HttpClient.ResponseHeaders responseHeaders = request.send();
-                        responseHeaders.await(5_000);
-                        final Utf8Sequence statusCode = responseHeaders.getStatusCode();
-                        actual = (statusCode == null ? "null" : statusCode.asAsciiCharSequence()) + " " + receiveBody(responseHeaders.getResponse());
-                    } catch (HttpClientException e) {
-                        actual = "error: " + e.getMessage();
-                    }
-                    TestUtils.assertEquals(response, expected, actual);
+                    releaseAll.await(10, TimeUnit.SECONDS);
+                } catch (Throwable th) {
+                    serverError.compareAndSet(null, th);
+                } finally {
+                    closeSockets(held);
                 }
-        );
+            }, "http-switch-server-1");
+            server1Thread.setDaemon(true);
+            server1Thread.start();
+
+            final Thread server2Thread = new Thread(() -> {
+                final ObjList<Socket> held = new ObjList<>();
+                try {
+                    // Conn 1 serves port-mismatch reconnect via connect(addrInfo).
+                    final Socket c1 = server2.accept();
+                    held.add(c1);
+                    accepted2.incrementAndGet();
+                    readRequest(c1.getInputStream());
+                    c1.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok2a".getBytes(StandardCharsets.US_ASCII));
+                    c1.getOutputStream().flush();
+
+                    // Conn 2 serves newRequest() switch, then closes with TCP FIN.
+                    try (Socket c2 = server2.accept()) {
+                        accepted2.incrementAndGet();
+                        readRequest(c2.getInputStream());
+                        c2.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok2b".getBytes(StandardCharsets.US_ASCII));
+                        c2.getOutputStream().flush();
+                        Assert.assertTrue(closeServer2Conn2.await(10, TimeUnit.SECONDS));
+                    }
+                    server2Conn2Closed.countDown();
+
+                    // Conn 3 serves reconnect after peer FIN.
+                    final Socket c3 = server2.accept();
+                    held.add(c3);
+                    accepted2.incrementAndGet();
+                    readRequest(c3.getInputStream());
+                    c3.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok2c".getBytes(StandardCharsets.US_ASCII));
+                    c3.getOutputStream().flush();
+
+                    // Conn 4 closes immediately after reading request -> peer disconnect.
+                    try (Socket c4 = server2.accept()) {
+                        accepted2.incrementAndGet();
+                        readRequest(c4.getInputStream());
+                    }
+
+                    // Conn 5 stalls after reading request -> timeout.
+                    final Socket c5 = server2.accept();
+                    held.add(c5);
+                    accepted2.incrementAndGet();
+                    readRequest(c5.getInputStream());
+
+                    releaseAll.await(10, TimeUnit.SECONDS);
+                } catch (Throwable th) {
+                    serverError.compareAndSet(null, th);
+                    server2Conn2Closed.countDown();
+                } finally {
+                    closeSockets(held);
+                }
+            }, "http-switch-server-2");
+            server2Thread.setDaemon(true);
+            server2Thread.start();
+
+            final long addrInfo1 = Net.getAddrInfo("127.0.0.1", port1);
+            final long addrInfo2 = Net.getAddrInfo("127.0.0.1", port2);
+            Assert.assertNotEquals(-1L, addrInfo1);
+            Assert.assertNotEquals(-1L, addrInfo2);
+            try (HttpClient client = HttpClientFactory.newPlainTextInstance(cfg);
+                 DirectUtf8Sink body = new DirectUtf8Sink(64)) {
+                // Fresh two-step connect(addrInfo) + send().
+                Assert.assertEquals("ok1", exchangeWithAddrInfo(client, port1, addrInfo1, body));
+                Assert.assertEquals(1, accepted1.get());
+                Assert.assertFalse(client.isConnectionReused());
+
+                // Second keep-alive request reuses conn 1.
+                Assert.assertEquals("ok1b", exchangeWithAddrInfo(client, port1, addrInfo1, body));
+                Assert.assertEquals(1, accepted1.get());
+                Assert.assertTrue(client.isConnectionReused());
+
+                // Host mismatch on open connection via connect(otherHost, port1, addrInfo1, ...).
+                body.clear();
+                client.connect("127.0.0.1", port1, addrInfo1, 2_000, 2_000);
+                final HttpClient.ResponseHeaders hHost = client.newRequest("127.0.0.1", port1).GET().url("/host").send(2_000);
+                hHost.await(2_000);
+                TestUtils.drainHttpResponse(hHost.getResponse(), body);
+                Assert.assertEquals("ok1c", Utf8s.toString(body));
+                Assert.assertEquals(2, accepted1.get());
+                Assert.assertFalse(client.isConnectionReused());
+
+                // Port mismatch on open connection via connect("127.0.0.1", port2, addrInfo2, ...).
+                body.clear();
+                client.connect("127.0.0.1", port2, addrInfo2, 2_000, 2_000);
+                final HttpClient.ResponseHeaders hPort = client.newRequest("127.0.0.1", port2).GET().url("/port").send(2_000);
+                hPort.await(2_000);
+                TestUtils.drainHttpResponse(hPort.getResponse(), body);
+                Assert.assertEquals("ok2a", Utf8s.toString(body));
+                Assert.assertEquals(1, accepted2.get());
+                Assert.assertFalse(client.isConnectionReused());
+
+                // Port mismatch via 3-arg request.send("127.0.0.1", port1, timeout) while connected to port2.
+                body.clear();
+                final HttpClient.Request switchReq = client.newRequest("127.0.0.1", port2).GET().url("/send-switch");
+                final HttpClient.ResponseHeaders hSendSwitch = switchReq.send("127.0.0.1", port1, 2_000);
+                hSendSwitch.await(2_000);
+                TestUtils.drainHttpResponse(hSendSwitch.getResponse(), body);
+                Assert.assertEquals("ok1d", Utf8s.toString(body));
+                Assert.assertEquals(3, accepted1.get());
+                Assert.assertFalse(client.isConnectionReused());
+
+                // sendPartialContent() marks response incomplete so next request opens a fresh connection.
+                client.disconnect();
+                final HttpClient.Request partialReq = client.newRequest("127.0.0.1", port1).POST().url("/partial").withContent();
+                partialReq.put("ab");
+                partialReq.sendPartialContent(1, 2_000);
+
+                body.clear();
+                final HttpClient.ResponseHeaders hAfterPartial = client.newRequest("127.0.0.1", port1).GET().url("/after-partial").send(2_000);
+                hAfterPartial.await(2_000);
+                TestUtils.drainHttpResponse(hAfterPartial.getResponse(), body);
+                Assert.assertEquals("ok1e", Utf8s.toString(body));
+                Assert.assertEquals(5, accepted1.get());
+                Assert.assertFalse(client.isConnectionReused());
+
+                // Host/port switch via newRequest() resets connection state.
+                body.clear();
+                final HttpClient.ResponseHeaders hNewReq = client.newRequest("localhost", port2).GET().url("/newreq").send(2_000);
+                hNewReq.await(2_000);
+                TestUtils.drainHttpResponse(hNewReq.getResponse(), body);
+                Assert.assertEquals("ok2b", Utf8s.toString(body));
+                Assert.assertEquals(2, accepted2.get());
+                Assert.assertFalse(client.isConnectionReused());
+
+                // Reconnect after peer FIN.
+                closeServer2Conn2.countDown();
+                Assert.assertTrue(server2Conn2Closed.await(10, TimeUnit.SECONDS));
+                TestUtils.assertEventually(() -> Assert.assertTrue(Net.isPeerDisconnected(lastFd.get())), 10);
+
+                body.clear();
+                final HttpClient.ResponseHeaders hReconnect = client.newRequest("localhost", port2).GET().url("/reconn").send(2_000);
+                hReconnect.await(2_000);
+                TestUtils.drainHttpResponse(hReconnect.getResponse(), body);
+                Assert.assertEquals("ok2c", Utf8s.toString(body));
+                Assert.assertEquals(3, accepted2.get());
+                Assert.assertFalse(client.isConnectionReused());
+
+                // Peer disconnect exception vs timeout exception.
+                client.disconnect();
+                try {
+                    client.newRequest("localhost", port2).GET().url("/drop").send(2_000).await(2_000);
+                    Assert.fail("expected peer disconnect");
+                } catch (HttpClientException expected) {
+                    Assert.assertFalse(expected.isTimeout());
+                    Assert.assertFalse(expected.isStopped());
+                    Assert.assertTrue(expected.isPeerDisconnect());
+                    TestUtils.assertContains(expected.getMessage(), "peer disconnect");
+                }
+
+                client.disconnect();
+                try {
+                    client.newRequest("localhost", port2).GET().url("/stall").send(2_000).await(80);
+                    Assert.fail("expected timeout");
+                } catch (HttpClientException expected) {
+                    Assert.assertTrue(expected.isTimeout());
+                    Assert.assertFalse(expected.isStopped());
+                    Assert.assertFalse(expected.isPeerDisconnect());
+                }
+                // The timed-out request needs no server reply; wait for the fixture to accept it before closing the server.
+                TestUtils.assertEventually(() -> Assert.assertEquals(5, accepted2.get()), 10);
+            } finally {
+                closeServer2Conn2.countDown();
+                releaseAll.countDown();
+                Net.freeAddrInfo(addrInfo1);
+                Net.freeAddrInfo(addrInfo2);
+                server1.close();
+                server2.close();
+                server1Thread.join(5_000);
+                server2Thread.join(5_000);
+            }
+            if (serverError.get() != null) {
+                throw new AssertionError("host/port switch server failed", serverError.get());
+            }
+        }
     }
 
-    private static void assertPathExchange(
-            HttpClient client,
-            int port,
-            String path,
-            boolean isChunkedExpected,
-            String expectedBody
-    ) {
-        final HttpClient.Request request = client.newRequest("localhost", port);
-        request.GET().url(path);
-        final HttpClient.ResponseHeaders responseHeaders = request.send(5_000);
-        responseHeaders.await(5_000);
-        Assert.assertEquals(path, isChunkedExpected, responseHeaders.isChunked());
-        TestUtils.assertEquals(path, expectedBody, receiveBody(responseHeaders.getResponse()));
+    private static void assertPlainAndDefaultSocketIsPeerClosed() throws Exception {
+        final AtomicBoolean isStubClosed = new AtomicBoolean();
+        final io.questdb.network.Socket stub = new io.questdb.network.Socket() {
+            @Override
+            public void close() {
+                isStubClosed.set(true);
+            }
+
+            @Override
+            public long getFd() {
+                return -1;
+            }
+
+            @Override
+            public boolean isClosed() {
+                return isStubClosed.get();
+            }
+
+            @Override
+            public boolean isMorePlaintextBuffered() {
+                return false;
+            }
+
+            @Override
+            public boolean isTlsSessionStarted() {
+                return false;
+            }
+
+            @Override
+            public void of(long fd) {
+            }
+
+            @Override
+            public int recv(long bufferPtr, int bufferLen) {
+                return 0;
+            }
+
+            @Override
+            public int send(long bufferPtr, int bufferLen) {
+                return 0;
+            }
+
+            @Override
+            public int shutdown(int how) {
+                return 0;
+            }
+
+            @Override
+            public void startTlsSession(@Nullable CharSequence peerName) {
+            }
+
+            @Override
+            public boolean supportsTls() {
+                return false;
+            }
+
+            @Override
+            public int tlsIO(int readinessFlags) {
+                return 0;
+            }
+
+            @Override
+            public boolean wantsTlsRead() {
+                return false;
+            }
+
+            @Override
+            public boolean wantsTlsWrite() {
+                return false;
+            }
+        };
+        Assert.assertFalse(stub.isPeerClosed());
+        stub.close();
+        Assert.assertTrue(stub.isPeerClosed());
+
+        final CountDownLatch closePeer = new CountDownLatch(1);
+        final CountDownLatch peerClosed = new CountDownLatch(1);
+        final AtomicReference<Throwable> serverError = new AtomicReference<>();
+        try (ServerSocket server = new ServerSocket()) {
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress("127.0.0.1", 0));
+            final int port = server.getLocalPort();
+            final Thread serverThread = new Thread(() -> {
+                try (Socket accepted = server.accept()) {
+                    Assert.assertTrue(closePeer.await(10, TimeUnit.SECONDS));
+                    accepted.close();
+                    peerClosed.countDown();
+                } catch (Throwable th) {
+                    serverError.compareAndSet(null, th);
+                    peerClosed.countDown();
+                }
+            }, "plain-socket-peer-closed-server");
+            serverThread.setDaemon(true);
+            serverThread.start();
+
+            final long addrInfo = Net.getAddrInfo("127.0.0.1", port);
+            Assert.assertNotEquals(-1L, addrInfo);
+            try (PlainSocket plain = new PlainSocket(NetworkFacadeImpl.INSTANCE, LOG)) {
+                Assert.assertTrue(plain.isPeerClosed());
+                final long fd = Net.socketTcp(true);
+                Assert.assertTrue(fd >= 0);
+                try {
+                    Assert.assertEquals(0, Net.connectAddrInfo(fd, addrInfo));
+                    Assert.assertEquals(0, Net.configureNonBlocking(fd));
+                    plain.of(fd);
+                } catch (Throwable th) {
+                    if (plain.isClosed()) {
+                        Net.close(fd);
+                    }
+                    throw th;
+                }
+                Assert.assertFalse(plain.isPeerClosed());
+                closePeer.countDown();
+                Assert.assertTrue(peerClosed.await(10, TimeUnit.SECONDS));
+                TestUtils.assertEventually(() -> Assert.assertTrue(plain.isPeerClosed()), 10);
+                plain.close();
+                Assert.assertTrue(plain.isPeerClosed());
+            } finally {
+                closePeer.countDown();
+                Net.freeAddrInfo(addrInfo);
+                server.close();
+                serverThread.join(5_000);
+            }
+            if (serverError.get() != null) {
+                throw new AssertionError("PlainSocket test server failed", serverError.get());
+            }
+        }
     }
 
-    private static void assertResponseUnavailable(HttpClient.ResponseHeaders headers, String expectedMessage) {
-        try {
-            headers.getResponse();
-            Assert.fail("getResponse() must fail");
-        } catch (HttpClientException e) {
-            TestUtils.assertContains(e.getMessage(), expectedMessage);
-        }
-        try {
-            headers.isChunked();
-            Assert.fail("isChunked() must fail");
-        } catch (HttpClientException e) {
-            TestUtils.assertContains(e.getMessage(), expectedMessage);
+    private static void assertResponseForcesNewConnection(
+            String firstResponse,
+            String expectedFirstBody,
+            boolean isDrainFirstBody,
+            boolean isPreResolved,
+            boolean isAssertNullFirstRecv
+    ) throws Exception {
+        final AtomicInteger accepted = new AtomicInteger();
+        final CountDownLatch releaseConn1 = new CountDownLatch(1);
+        final AtomicReference<Throwable> serverError = new AtomicReference<>();
+        try (ServerSocket server = new ServerSocket()) {
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress("127.0.0.1", 0));
+            final int port = server.getLocalPort();
+            final Thread serverThread = new Thread(() -> {
+                Socket conn1 = null;
+                try {
+                    conn1 = server.accept();
+                    accepted.incrementAndGet();
+                    readRequest(conn1.getInputStream());
+                    conn1.getOutputStream().write(firstResponse.getBytes(StandardCharsets.US_ASCII));
+                    conn1.getOutputStream().flush();
+
+                    try (Socket conn2 = server.accept()) {
+                        accepted.incrementAndGet();
+                        readRequest(conn2.getInputStream());
+                        conn2.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok2".getBytes(StandardCharsets.US_ASCII));
+                        conn2.getOutputStream().flush();
+                    }
+                    releaseConn1.await(10, TimeUnit.SECONDS);
+                } catch (Throwable th) {
+                    serverError.compareAndSet(null, th);
+                } finally {
+                    if (conn1 != null) {
+                        try {
+                            conn1.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+            }, "http-force-reconnect-server");
+            serverThread.setDaemon(true);
+            serverThread.start();
+
+            final HttpClientConfiguration cfg = new DefaultHttpClientConfiguration() {
+                @Override
+                public boolean fixBrokenConnection() {
+                    return !isPreResolved;
+                }
+
+                @Override
+                public int getConnectTimeout() {
+                    return 2_000;
+                }
+            };
+            final long addrInfo = Net.getAddrInfo("127.0.0.1", port);
+            Assert.assertNotEquals(-1L, addrInfo);
+            try (HttpClient client = HttpClientFactory.newPlainTextInstance(cfg);
+                 DirectUtf8Sink body = new DirectUtf8Sink(64)) {
+                if (isPreResolved) {
+                    client.connect("localhost", port, addrInfo, 2_000, 2_000);
+                }
+                final HttpClient.ResponseHeaders h1 = client.newRequest("localhost", port).GET().url("/one").send(2_000);
+                h1.await(2_000);
+                if (isDrainFirstBody) {
+                    TestUtils.drainHttpResponse(h1.getResponse(), body);
+                    Assert.assertEquals(expectedFirstBody, Utf8s.toString(body));
+                } else if (isAssertNullFirstRecv) {
+                    Assert.assertNull(h1.getResponse().recv(2_000));
+                }
+                Assert.assertEquals(1, accepted.get());
+
+                body.clear();
+                if (isPreResolved) {
+                    client.connect("localhost", port, addrInfo, 2_000, 2_000);
+                }
+                final HttpClient.ResponseHeaders h2 = client.newRequest("localhost", port).GET().url("/two").send(2_000);
+                h2.await(2_000);
+                TestUtils.drainHttpResponse(h2.getResponse(), body);
+                Assert.assertEquals("ok2", Utf8s.toString(body));
+                Assert.assertEquals(2, accepted.get());
+                Assert.assertFalse(client.isConnectionReused());
+            } finally {
+                releaseConn1.countDown();
+                Net.freeAddrInfo(addrInfo);
+                server.close();
+                serverThread.join(5_000);
+            }
+            if (serverError.get() != null) {
+                throw new AssertionError("force-reconnect server failed", serverError.get());
+            }
         }
     }
 
-    private static void assertTimesOutWithin(Runnable call) {
-        final long startNanos = System.nanoTime();
-        try {
-            call.run();
-            Assert.fail("the call must time out");
-        } catch (HttpClientException e) {
-            final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-            TestUtils.assertContains(e.getMessage(), "timed out");
-            Assert.assertTrue(e.isTimeout());
-            Assert.assertTrue("the call took " + elapsedMillis + " ms", elapsedMillis < 2_000);
+    private static void closeSockets(ObjList<Socket> sockets) {
+        for (int i = 0, n = sockets.size(); i < n; i++) {
+            try {
+                sockets.getQuick(i).close();
+            } catch (IOException ignored) {
+            }
         }
-    }
-
-    // keeps the connection open until the client closes it, so the client works at its own pace
-    private static void awaitClose(Socket conn) throws IOException {
-        InputStream in = conn.getInputStream();
-        //noinspection StatementWithEmptyBody
-        while (in.read() != -1) {
-        }
-    }
-
-    private static int closedPort() throws IOException {
-        try (ServerSocket server = new ServerSocket(0)) {
-            return server.getLocalPort();
-        }
-    }
-
-    private static long drainBody(Response response, int timeout) {
-        long size = 0;
-        Fragment fragment;
-        while ((fragment = response.recv(timeout)) != null) {
-            size += fragment.hi() - fragment.lo();
-        }
-        return size;
     }
 
     private static void exchange(HttpClient client, int port) {
@@ -1092,78 +1280,18 @@ public class HttpClientReconnectTest {
         }
     }
 
-    private static String exchangeUnbounded(HttpClient client, String host, int port) {
-        final HttpClient.Request request = client.newRequest(host, port);
-        request.GET().url("/ping");
-        final HttpClient.ResponseHeaders responseHeaders = request.send(-1);
-        responseHeaders.await(-1);
-        final StringSink body = new StringSink();
-        final Response response = responseHeaders.getResponse();
-        Fragment fragment;
-        while ((fragment = response.recv(-1)) != null) {
-            for (long p = fragment.lo(); p < fragment.hi(); p++) {
-                body.put((char) Unsafe.getByte(p));
-            }
-        }
-        return body.toString();
-    }
-
-    // returns 1 when the exchange fails with the expected message and flags, 0 otherwise; allocation-free
-    private static int failingExchange(
+    private static String exchangeWithAddrInfo(
             HttpClient client,
             int port,
-            String path,
-            int awaitTimeout,
-            AtomicBoolean stopAfterSend,
-            String expectedMessage,
-            boolean isTimeoutExpected,
-            boolean isStoppedExpected
+            long addrInfo,
+            DirectUtf8Sink body
     ) {
-        try {
-            final HttpClient.Request request = client.newRequest("localhost", port);
-            request.GET().url(path);
-            final HttpClient.ResponseHeaders responseHeaders = request.send(5_000);
-            if (stopAfterSend != null) {
-                stopAfterSend.set(true);
-            }
-            responseHeaders.await(awaitTimeout);
-            return 0;
-        } catch (HttpClientException e) {
-            return Chars.contains(e.getFlyweightMessage(), expectedMessage)
-                    && e.isTimeout() == isTimeoutExpected
-                    && e.isStopped() == isStoppedExpected ? 1 : 0;
-        } finally {
-            if (stopAfterSend != null) {
-                stopAfterSend.set(false);
-            }
-            client.disconnect();
-        }
-    }
-
-    // reads one request head and its Content-Length body; null at the end of the stream
-    private static String readFullRequest(InputStream in) throws IOException {
-        final StringBuilder request = new StringBuilder();
-        while (request.length() < 4 || request.lastIndexOf("\r\n\r\n") != request.length() - 4) {
-            final int b = in.read();
-            if (b == -1) {
-                return null;
-            }
-            request.append((char) b);
-        }
-        int contentLength = 0;
-        for (String line : request.toString().split("\r\n")) {
-            if (line.regionMatches(true, 0, "Content-Length:", 0, 15)) {
-                contentLength = Integer.parseInt(line.substring(15).trim());
-            }
-        }
-        for (int i = 0; i < contentLength; i++) {
-            final int b = in.read();
-            if (b == -1) {
-                return null;
-            }
-            request.append((char) b);
-        }
-        return request.toString();
+        body.clear();
+        client.connect("localhost", port, addrInfo, 2_000, 2_000);
+        final HttpClient.ResponseHeaders headers = client.newRequest("localhost", port).GET().url("/test").send(2_000);
+        headers.await(2_000);
+        TestUtils.drainHttpResponse(headers.getResponse(), body);
+        return Utf8s.toString(body);
     }
 
     private static void readRequest(InputStream in) throws Exception {
@@ -1179,229 +1307,8 @@ public class HttpClientReconnectTest {
         }
     }
 
-    private static String receiveBody(Response response) {
-        final StringSink body = new StringSink();
-        Fragment fragment;
-        while ((fragment = response.recv()) != null) {
-            for (long p = fragment.lo(); p < fragment.hi(); p++) {
-                body.put((char) Unsafe.getByte(p));
-            }
-        }
-        return body.toString();
-    }
-
-    private static long recordPhase(com.sun.management.ThreadMXBean bean, long[] phaseBytes, int phase, long allocatedBefore) {
-        final long allocated = bean.getCurrentThreadAllocatedBytes();
-        phaseBytes[phase] = allocated - allocatedBefore;
-        return allocated;
-    }
-
-    private static void respondAndAwaitClose(Socket conn, byte[] wire) throws Exception {
-        readRequest(conn.getInputStream());
-        OutputStream out = conn.getOutputStream();
-        out.write(wire);
-        out.flush();
-        awaitClose(conn);
-    }
-
-    private static boolean respondByPath(String request, Socket conn) throws IOException {
-        final int pathLo = request.indexOf(' ') + 1;
-        final String path = request.substring(pathLo, request.indexOf(' ', pathLo));
-        switch (path) {
-            case "/ok" ->
-                    write(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/\r\nRetry-After: 5\r\n\r\nok");
-            case "/chunked" -> write(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n");
-            case "/close" -> {
-                return false;
-            }
-            case "/hold" -> {
-                awaitClose(conn);
-                return false;
-            }
-            case "/big" -> {
-                write(conn, "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n");
-                awaitClose(conn);
-                return false;
-            }
-            case "/nolen" -> {
-                write(conn, "HTTP/1.1 200 OK\r\n\r\n");
-                awaitClose(conn);
-                return false;
-            }
-            default -> throw new IllegalArgumentException(path);
-        }
-        return true;
-    }
-
-    private static void runAgainstPeer(
-            HttpClientConfiguration configuration,
-            PeerScript peerScript,
-            ClientScript clientScript
-    ) throws Exception {
-        runAgainstPeer(() -> HttpClientFactory.newPlainTextInstance(configuration), peerScript, clientScript);
-    }
-
-    private static void runAgainstPeer(
-            Supplier<HttpClient> clientFactory,
-            PeerScript peerScript,
-            ClientScript clientScript
-    ) throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            try (ServerSocket server = new ServerSocket(0)) {
-                final AtomicReference<Throwable> peerFailure = new AtomicReference<>();
-                Thread peerThread = new Thread(() -> {
-                    try (Socket conn = server.accept()) {
-                        peerScript.run(conn);
-                    } catch (Throwable t) {
-                        peerFailure.set(t);
-                    }
-                }, "http-client-peer");
-                peerThread.setDaemon(true);
-                peerThread.start();
-
-                try (HttpClient client = clientFactory.get()) {
-                    clientScript.run(client, server.getLocalPort());
-                }
-
-                peerThread.join(10_000);
-                if (peerFailure.get() != null) {
-                    throw new AssertionError("peer fixture failed", peerFailure.get());
-                }
-                Assert.assertFalse("peer fixture thread did not terminate", peerThread.isAlive());
-            }
-        });
-    }
-
-    private static int runZeroGcCycle(
-            HttpClient client,
-            int port,
-            int refusedPort,
-            AtomicBoolean isStopRequested,
-            long payload,
-            com.sun.management.ThreadMXBean bean,
-            long[] phaseBytes
-    ) {
-        int passed = 0;
-        long allocated = bean.getCurrentThreadAllocatedBytes();
-        client.connect("localhost", port, 1_000, 1_000);
-        for (int i = 0; i < 3; i++) {
-            final HttpClient.Request request = client.newRequest("localhost", port);
-            request.POST()
-                    .url(i == 1 ? "/chunked" : "/ok")
-                    .header("User-Agent", "questdb-test")
-                    .withContent()
-                    .putNonAscii(payload, payload + 16);
-            final HttpClient.ResponseHeaders responseHeaders = request.send(5_000);
-            responseHeaders.await(5_000);
-            final boolean hasCookies = i == 1 || (responseHeaders.getCookie(COOKIE_A) != null && responseHeaders.getCookie(COOKIE_B) != null);
-            if (drainBody(responseHeaders.getResponse(), 5_000) == 2 && hasCookies) {
-                passed++;
-            }
-        }
-        client.disconnect();
-        allocated = recordPhase(bean, phaseBytes, 0, allocated);
-
-        try {
-            client.connect("localhost", refusedPort, 1_000, 1_000);
-        } catch (HttpClientException e) {
-            if (Chars.contains(e.getFlyweightMessage(), "could not connect to host")) {
-                passed++;
-            }
-        }
-        allocated = recordPhase(bean, phaseBytes, 1, allocated);
-        passed += failingExchange(client, port, "/close", 5_000, null, "peer disconnect", false, false);
-        allocated = recordPhase(bean, phaseBytes, 2, allocated);
-        passed += failingExchange(client, port, "/hold", 30, null, "timed out", true, false);
-        allocated = recordPhase(bean, phaseBytes, 3, allocated);
-        passed += failingExchange(client, port, "/big", 5_000, null, "response body exceeds the limit", false, false);
-        allocated = recordPhase(bean, phaseBytes, 4, allocated);
-        passed += failingExchange(client, port, "/nolen", 5_000, null, "response missing Content-Length", false, false);
-        allocated = recordPhase(bean, phaseBytes, 5, allocated);
-        passed += failingExchange(client, port, "/hold", 5_000, isStopRequested, "stopped", false, true);
-        recordPhase(bean, phaseBytes, 6, allocated);
-        return passed;
-    }
-
-    private static void write(Socket conn, String response) throws IOException {
-        final OutputStream out = conn.getOutputStream();
-        out.write(response.getBytes(StandardCharsets.US_ASCII));
-        out.flush();
-    }
-
     private static void writeResponse(OutputStream out) throws Exception {
         out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".getBytes(StandardCharsets.US_ASCII));
         out.flush();
-    }
-
-    @FunctionalInterface
-    private interface ClientScript {
-        void run(HttpClient client, int port) throws Exception;
-    }
-
-    @FunctionalInterface
-    private interface PeerScript {
-        void run(Socket conn) throws Exception;
-    }
-
-    @FunctionalInterface
-    private interface Responder {
-        // returns whether the connection stays open for the next request
-        boolean respond(String request, Socket conn) throws IOException;
-    }
-
-    /**
-     * Serves keep-alive connections one after another and records every request it reads.
-     */
-    private static final class HttpPeer implements AutoCloseable {
-        final AtomicInteger connections = new AtomicInteger();
-        final StringBuffer requests = new StringBuffer();
-        private final AtomicReference<Throwable> failure = new AtomicReference<>();
-        private final ServerSocket server;
-        private final Thread thread;
-
-        HttpPeer(Responder responder) throws IOException {
-            server = new ServerSocket(0);
-            thread = new Thread(() -> {
-                while (true) {
-                    final Socket conn;
-                    try {
-                        conn = server.accept();
-                    } catch (IOException closed) {
-                        return;
-                    }
-                    connections.incrementAndGet();
-                    try (conn) {
-                        final InputStream in = conn.getInputStream();
-                        String request;
-                        while ((request = readFullRequest(in)) != null) {
-                            requests.append(request);
-                            if (!responder.respond(request, conn)) {
-                                break;
-                            }
-                        }
-                    } catch (IOException ignore) {
-                        // the client dropped the connection
-                    } catch (Throwable t) {
-                        failure.set(t);
-                    }
-                }
-            }, "http-client-peer");
-            thread.setDaemon(true);
-            thread.start();
-        }
-
-        @Override
-        public void close() throws Exception {
-            server.close();
-            thread.join(10_000);
-            Assert.assertFalse("peer thread did not terminate", thread.isAlive());
-            if (failure.get() != null) {
-                throw new AssertionError("peer failed", failure.get());
-            }
-        }
-
-        int port() {
-            return server.getLocalPort();
-        }
     }
 }

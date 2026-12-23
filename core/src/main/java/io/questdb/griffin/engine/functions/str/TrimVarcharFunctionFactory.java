@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.str;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
@@ -43,6 +44,11 @@ import org.jetbrains.annotations.Nullable;
 import static io.questdb.std.str.Utf8s.trim;
 
 public class TrimVarcharFunctionFactory implements FunctionFactory {
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.VARCHAR;
+    }
+
     @Override
     public String getSignature() {
         return "trim(Ø)";
@@ -88,13 +94,23 @@ public class TrimVarcharFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            UnaryFunction.super.close();
             Misc.free(sink);
+            UnaryFunction.super.close();
         }
 
         @Override
         public Function getArg() {
             return arg;
+        }
+
+        @Override
+        public int getComplexity() {
+            return COMPLEXITY_NONE;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_NONE;
         }
 
         @Override
@@ -131,9 +147,9 @@ public class TrimVarcharFunctionFactory implements FunctionFactory {
 
         @Override
         public void close() {
-            UnaryFunction.super.close();
             sinkA.close();
             sinkB.close();
+            UnaryFunction.super.close();
         }
 
         @Override

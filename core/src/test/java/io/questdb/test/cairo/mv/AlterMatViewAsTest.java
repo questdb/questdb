@@ -2282,6 +2282,17 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
                     "'Europe/London'",
                     "materialized view query must keep the view's SAMPLE BY time zone and offset [timeZone=, offset=00:00]"
             );
+            // a SHOW names the base table but has no SAMPLE BY grid, neither its time zone and offset nor its interval
+            assertAlterFails(
+                    "AS (SHOW COLUMNS FROM base)",
+                    "SHOW",
+                    "materialized view query must keep the view's sampling interval, use SAMPLE BY or GROUP BY timestamp_floor() [interval=1h]"
+            );
+            assertAlterFails(
+                    "AS (SHOW CREATE TABLE base)",
+                    "SHOW",
+                    "materialized view query must keep the view's sampling interval, use SAMPLE BY or GROUP BY timestamp_floor() [interval=1h]"
+            );
             assertAlterFails(
                     "AS (SELECT ts AS ts2, sym, last(price) AS price FROM base SAMPLE BY 1h)",
                     "SELECT",
@@ -2820,12 +2831,12 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
                     "SELECT ts, sym, sum(price) AS price FROM rv_ok SAMPLE BY 1h",
                     "SELECT * FROM (SELECT ts, sym, sum(price) AS price FROM base SAMPLE BY 1h)",
                     "SELECT timestamp_floor('1h', ts) AS ts, sym, sum(price) AS price FROM base ORDER BY ts",
-                    "SELECT timestamp_floor('1h', ts, '2024-01-01T00:00:00.000000Z') AS ts, sym, sum(price) AS price FROM base ORDER BY ts",
                     "SELECT timestamp_floor('1h', x) AS ts, sym, sum(price) AS price FROM (SELECT ts AS x, sym, price FROM base) TIMESTAMP(x) ORDER BY ts",
                     "SELECT b.ts, b.sym, sum(b.price) AS price FROM base b JOIN other o ON (sym) SAMPLE BY 1h",
                     "SELECT b.ts, b.sym, sum(b.price) AS price FROM (SELECT * FROM base WHERE price > 0) b JOIN other o ON (sym) SAMPLE BY 1h",
                     "SELECT b.ts, b.sym, sum(b.price + o.x) AS price FROM (base WHERE price > 0) b ASOF JOIN other o ON (sym) SAMPLE BY 1h",
                     "SELECT ts, sym, sum(price) AS price, max(ts2) AS last_ts2 FROM base SAMPLE BY 1h",
+                    "SELECT timestamp_floor('1h', ts, '1970-01-01') AS ts, sym, sum(price) AS price FROM base ORDER BY ts",
                     "SELECT ts, sym, sum(price) AS price FROM base SAMPLE BY 1h"
             };
             final StringSink expected = new StringSink();
@@ -2851,6 +2862,26 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             }
             // the last SQL sums the price of each symbol by the hour
             assertQuery("av").timestamp("ts").noLeakCheck().expectSize().returns(expected);
+
+            // A from origin buckets the base timestamp only from the origin on: timestamp_floor() floors every
+            // timestamp before it to the origin, so ALTER refuses it as CREATE does, even on the epoch's grid.
+            final String fromOrigin = "SELECT timestamp_floor('1h', ts, '2024-01-01T00:00:00.000000Z') AS ts, sym, sum(price) AS price FROM base ORDER BY ts";
+            final String fromOriginError = "timestamp_floor() in a materialized view does not support a from origin, use the offset argument";
+            final String alterFromOrigin = "ALTER MATERIALIZED VIEW av AS (" + fromOrigin + ")";
+            assertAlterRefused("av", alterFromOrigin, alterFromOrigin.indexOf("'2024"), fromOriginError);
+            final String createFromOrigin = "CREATE MATERIALIZED VIEW parity WITH BASE base AS (" + fromOrigin + ") PARTITION BY DAY";
+            assertExceptionNoLeakCheck(createFromOrigin, createFromOrigin.indexOf("'2024"), fromOriginError);
+            Assert.assertNull(engine.getTableTokenIfExists("parity"));
+
+            // The epoch starts weeks on its Thursday, while the view refreshes the Monday weeks of the SQL it holds:
+            // ALTER refuses the epoch on a weekly view as CREATE does.
+            execute("CREATE MATERIALIZED VIEW wv AS ("
+                    + "SELECT timestamp_floor('1w', ts) AS ts, sym, sum(price) AS price FROM base) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            final String epochWeeks = "SELECT timestamp_floor('1w', ts, '1970-01-01') AS ts, sym, sum(price) AS price "
+                    + "FROM base ORDER BY ts";
+            final String alterEpochWeeks = "ALTER MATERIALIZED VIEW wv AS (" + epochWeeks + ")";
+            assertAlterRefused("wv", alterEpochWeeks, alterEpochWeeks.indexOf("'1970"), fromOriginError);
         });
     }
 
@@ -4668,6 +4699,69 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testValidationOfGridOfDeclaredTimestamp() throws Exception {
+        // The grid is the bucketing of the view's timestamp, not the first timestamp_floor() of the query.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts2 TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES (1, '2024-02-28T07:20:00Z', '2024-03-01T00:10:00Z'), (2, '2024-02-28T09:40:00Z', '2024-03-01T05:00:00Z')");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW hv AS (SELECT timestamp_floor('1h', ts2) a, timestamp_floor('1d', ts) ts, sum(x) s FROM t GROUP BY 1, 2) TIMESTAMP(ts) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            final String sameGrid = "SELECT timestamp_floor('1h', ts2) a, timestamp_floor('1d', ts) ts, max(x)::LONG s FROM t GROUP BY 1, 2 ORDER BY ts";
+            execute("ALTER MATERIALIZED VIEW hv AS (" + sameGrid + ")");
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO t VALUES (32, '2024-02-28T10:30:00Z', '2024-03-01T10:30:00Z')");
+            drainWalAndMatViewQueues();
+            assertSqlCursors("SELECT * FROM (" + sameGrid + ") ORDER BY ts, a", "SELECT * FROM hv ORDER BY ts, a");
+
+            final String otherGrid = "ALTER MATERIALIZED VIEW hv AS (SELECT timestamp_floor('1d', ts2) a, timestamp_floor('1h', ts) ts, max(x) s FROM t GROUP BY 1, 2 ORDER BY ts)";
+            assertExceptionNoLeakCheck(otherGrid, otherGrid.indexOf("'1h'"), "materialized view query must keep the view's sampling interval [interval=1d, queryInterval=1h]");
+        });
+    }
+
+    @Test
+    public void testValidationOfGridReadFromTheBoundQuery() throws Exception {
+        // The grid that CREATE reads from the bound query, which ALTER ... AS keeps: the arguments of a
+        // timestamp_floor(), a nested SAMPLE BY or timestamp_floor(), or a TIME ZONE that folds to a constant. Offsets compare by the minutes
+        // they shift the grid by.
+        assertMemoryLeak(() -> {
+            createBase("base");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 1.0, 1.0, '2024-01-01T00:10:00.000000Z'),
+                    ('a', 2.0, 2.0, '2024-01-01T00:20:00.000000Z'),
+                    ('b', 3.0, 3.0, '2024-01-01T01:40:00.000000Z'),
+                    ('a', 4.0, 4.0, '2024-03-31T00:50:00.000000Z'),
+                    ('b', 5.0, 5.0, '2024-03-31T01:20:00.000000Z')
+                    """);
+            drainWalQueue();
+            final String[][] views = {
+                    {"floor_offset", "SELECT timestamp_floor('1h', ts, null, '%1$s', null) AS ts, sym, %2$s(price) AS price FROM base ORDER BY ts"},
+                    {"floor_utc_zone", "SELECT timestamp_floor_utc('1h', ts, null, '%1$s', 'Europe/Berlin') AS ts, sym, %2$s(price) AS price FROM base ORDER BY ts"},
+                    {"nested_offset", "SELECT ts, sym, price FROM (SELECT ts, sym, %2$s(price) AS price FROM base SAMPLE BY 1h ALIGN TO CALENDAR WITH OFFSET '%1$s')"},
+                    {"folded_zone", "SELECT ts, sym, %2$s(price) AS price FROM base SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE concat('Europe/', 'Berlin') WITH OFFSET '%1$s'"},
+                    {"nested_floor", "SELECT timestamp_floor('15m', d) AS ts, sym, %2$s(p) AS price FROM (SELECT timestamp_floor_utc('1d', ts, null, '%1$s', null) AS d, sym, sum(price) AS p FROM base GROUP BY 1, 2) ORDER BY ts"},
+            };
+            for (String[] view : views) {
+                final String name = view[0];
+                execute("CREATE MATERIALIZED VIEW " + name + " AS (" + view[1].formatted("00:15", "sum") + ") PARTITION BY DAY");
+                drainWalAndMatViewQueues();
+
+                final String otherGrid = "ALTER MATERIALIZED VIEW " + name + " AS (" + view[1].formatted("00:30", "max") + ")";
+                assertExceptionNoLeakCheck(otherGrid, otherGrid.indexOf("'00:30'"), "materialized view query must keep the view's SAMPLE BY time zone and offset [timeZone=");
+
+                final String sameGrid = view[1].formatted("+00:15", "max");
+                execute("ALTER MATERIALIZED VIEW " + name + " AS (" + sameGrid + ")");
+                drainWalAndMatViewQueues();
+                Assert.assertEquals(sameGrid, engine.getDependentViewGraph().getViewDefinition(engine.verifyTableName(name)).getMatViewSql());
+                execute("REFRESH MATERIALIZED VIEW " + name + " FULL");
+                drainWalAndMatViewQueues();
+                assertSqlCursors("SELECT ts, sym, price FROM (" + sameGrid + ") ORDER BY ts, sym", "SELECT ts, sym, price FROM " + name + " ORDER BY ts, sym");
+            }
+        });
+    }
+
+    @Test
     public void testValidationOfGridAndTimestamp() throws Exception {
         // The SAMPLE BY interval, its unit, time zone and offset of the view's, and its designated timestamp under its
         // type and as the query's designated timestamp.
@@ -4685,7 +4779,7 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
                     "materialized view query must keep the view's SAMPLE BY time zone and offset [timeZone=Europe/London, offset=00:15]");
             assertAlterFails("AS (SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Paris' WITH OFFSET '00:15')", "'Europe/Paris'",
                     "materialized view query must keep the view's SAMPLE BY time zone and offset [timeZone=Europe/London, offset=00:15]");
-            assertAlterFails("AS (SELECT timestamp_floor('1h', ts) AS ts, sym, last(price) AS price FROM base)", "SELECT",
+            assertAlterFails("AS (SELECT timestamp_floor('1h', ts) AS ts, sym, last(price) AS price FROM base)", "'1h'",
                     "materialized view query must keep the view's SAMPLE BY time zone and offset [timeZone=Europe/London, offset=00:15]");
             // the same time zone in another case, and a statement that ends with a semicolon
             execute(ALTER_PREFIX + "AS (SELECT ts, sym, max(price) AS price FROM base SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'europe/london' WITH OFFSET '00:15');");
@@ -4784,30 +4878,31 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
         // pass opens the sequencer of every table with a save point before the load.
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
         final AtomicBoolean isCounting = new AtomicBoolean();
-        final AtomicInteger txnLogOpens = new AtomicInteger();
-        final StringSink txnLogFile = new StringSink();
+        final AtomicInteger sequencerOpens = new AtomicInteger();
+        // A sequencer open is the only read-write open of its log's metadata index.
+        final StringSink txnLogIndexFile = new StringSink();
         final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
             @Override
             public long openRW(LPSZ name, int opts) {
-                if (isCounting.get() && txnLogFile.length() > 0 && Utf8s.endsWithAscii(name, txnLogFile)) {
-                    txnLogOpens.incrementAndGet();
+                if (isCounting.get() && txnLogIndexFile.length() > 0 && Utf8s.endsWithAscii(name, txnLogIndexFile)) {
+                    sequencerOpens.incrementAndGet();
                 }
                 return super.openRW(name, opts);
             }
         };
         assertMemoryLeak(ff, () -> {
             createBaseWithRefreshedView("MANUAL");
-            txnLogFile.put(viewToken().getDirName()).put(Files.SEPARATOR).put(WalUtils.SEQ_DIR).put(Files.SEPARATOR).put(WalUtils.TXNLOG_FILE_NAME);
+            txnLogIndexFile.put(viewToken().getDirName()).put(Files.SEPARATOR).put(WalUtils.SEQ_DIR).put(Files.SEPARATOR).put(WalUtils.TXNLOG_FILE_NAME_META_INX);
             Assert.assertEquals(engine.getTableSequencerAPI().lastTxn(viewToken()), engine.getTableSequencerAPI().getTxnTracker(viewToken()).getWriterTxn());
             restartEngineCountingBoot(isCounting, (restarted, context) -> {
-                Assert.assertEquals(0, txnLogOpens.get());
+                Assert.assertEquals(0, sequencerOpens.get());
                 Assert.assertEquals(-1, viewState(restarted).getPendingDefinitionSeqTxn());
             });
             execute(ALTER_PREFIX + "SET REFRESH LIMIT 1 HOUR");
             final long lastTxn = engine.getTableSequencerAPI().lastTxn(viewToken());
             Assert.assertEquals(lastTxn - 1, engine.getTableSequencerAPI().getTxnTracker(viewToken()).getWriterTxn());
             restartEngineCountingBoot(isCounting, (restarted, context) -> {
-                Assert.assertEquals(1, txnLogOpens.get());
+                Assert.assertEquals(1, sequencerOpens.get());
                 Assert.assertEquals(-1, viewState(restarted).getPendingDefinitionSeqTxn());
             });
         });

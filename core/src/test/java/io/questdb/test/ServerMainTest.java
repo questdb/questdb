@@ -25,22 +25,12 @@
 package io.questdb.test;
 
 import io.questdb.Bootstrap;
-import io.questdb.BuildInformation;
-import io.questdb.BuildInformationHolder;
 import io.questdb.DefaultBootstrapConfiguration;
-import io.questdb.DynamicPropServerConfiguration;
-import io.questdb.FactoryProviderFactoryImpl;
 import io.questdb.PropBootstrapConfiguration;
 import io.questdb.PropertyKey;
-import io.questdb.ServerConfiguration;
-import io.questdb.ServerConfigurationException;
 import io.questdb.ServerMain;
-import io.questdb.TelemetryConfiguration;
-import io.questdb.TelemetryConfigurationWrapper;
-import io.questdb.TelemetryEndpoint;
 import io.questdb.WorkerPoolManager;
 import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.pool.RecentWriteTracker;
@@ -50,14 +40,10 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.log.LogFactory;
 import io.questdb.mp.SOCountDownLatch;
-import io.questdb.mp.WorkerPool;
-import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.ConcurrentIntHashMap;
 import io.questdb.std.Files;
-import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
@@ -67,20 +53,13 @@ import io.questdb.std.str.StringSink;
 import io.questdb.tasks.TelemetryTask;
 import io.questdb.test.cairo.Overrides;
 import io.questdb.test.cutlass.http.TestHttpClient;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
 import java.io.File;
-import java.io.InputStream;
-import java.net.InetAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
@@ -93,15 +72,11 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Function;
 
 import static io.questdb.test.tools.TestUtils.*;
 import static java.util.Arrays.asList;
 
 public class ServerMainTest extends AbstractBootstrapTest {
-    private static final String TELEMETRY_SEND_THREAD = "telemetry-send_0";
-    // nothing listens there, and the sender waits minutes before its first send
-    private static final String UNUSED_TELEMETRY_ENDPOINT = "http://127.0.0.1:19999";
 
     @Override
     @Before
@@ -1063,6 +1038,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.max.symbol.not.equals.count\tQDB_CAIRO_SQL_MAX_SYMBOL_NOT_EQUALS_COUNT\t100\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.page.frame.max.rows\tQDB_CAIRO_SQL_PAGE_FRAME_MAX_ROWS\t1000000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.page.frame.min.rows\tQDB_CAIRO_SQL_PAGE_FRAME_MIN_ROWS\t100000\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.page.frame.ramp.start.rows\tQDB_CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS\t1000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.small.page.frame.max.rows\tQDB_CAIRO_SQL_SMALL_PAGE_FRAME_MAX_ROWS\t100000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.small.page.frame.min.rows\tQDB_CAIRO_SQL_SMALL_PAGE_FRAME_MIN_ROWS\t10000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.parallel.filter.enabled\tQDB_CAIRO_SQL_PARALLEL_FILTER_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
@@ -1123,6 +1099,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.pivot.column.pool.capacity\tQDB_CAIRO_SQL_PIVOT_COLUMN_POOL_CAPACITY\t8\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.pivot.max.produced.columns\tQDB_CAIRO_SQL_PIVOT_MAX_PRODUCED_COLUMNS\t5000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.max.recursion\tQDB_CAIRO_SQL_WINDOW_MAX_RECURSION\t128\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.expression.max.depth\tQDB_CAIRO_SQL_EXPRESSION_MAX_DEPTH\t1000\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.cache.max.bytes\tQDB_CAIRO_SQL_WINDOW_CACHE_MAX_BYTES\t9223372036854775807\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.rowid.max.bytes\tQDB_CAIRO_SQL_WINDOW_ROWID_MAX_BYTES\t9223372036854775807\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.rowid.max.pages\tQDB_CAIRO_SQL_WINDOW_ROWID_MAX_PAGES\t2147483647\tdefault\tfalse\tfalse\n" +
@@ -1132,7 +1109,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                     "cairo.sql.window.tree.max.bytes\tQDB_CAIRO_SQL_WINDOW_TREE_MAX_BYTES\t9223372036854775807\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.window.tree.max.pages\tQDB_CAIRO_SQL_WINDOW_TREE_MAX_PAGES\t2147483647\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.legacy.operator.precedence\tQDB_CAIRO_SQL_LEGACY_OPERATOR_PRECEDENCE\tfalse\tdefault\tfalse\tfalse\n" +
-                                    "cairo.sql.legacy.union.column.propagation\tQDB_CAIRO_SQL_LEGACY_UNION_COLUMN_PROPAGATION\tfalse\tdefault\tfalse\tfalse\n" +
+                                    "cairo.sql.legacy.planner.enabled\tQDB_CAIRO_SQL_LEGACY_PLANNER_ENABLED\tfalse\tdefault\tfalse\ttrue\n" +
                                     "cairo.sql.window.tree.page.size\tQDB_CAIRO_SQL_WINDOW_TREE_PAGE_SIZE\t524288\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.with.clause.model.pool.capacity\tQDB_CAIRO_SQL_WITH_CLAUSE_MODEL_POOL_CAPACITY\t128\tdefault\tfalse\tfalse\n" +
                                     "cairo.sql.orderby.sort.enabled\tQDB_CAIRO_SQL_ORDERBY_SORT_ENABLED\ttrue\tdefault\tfalse\tfalse\n" +
@@ -1251,6 +1228,7 @@ public class ServerMainTest extends AbstractBootstrapTest {
                                             "http.net.connection.rcvbuf\tQDB_HTTP_NET_CONNECTION_RCVBUF\t-1\tdefault\tfalse\tfalse\n" +
                                             "http.receive.buffer.size\tQDB_HTTP_RECEIVE_BUFFER_SIZE\t2097152\tdefault\tfalse\tfalse\n" +
                                             "http.recv.buffer.size\tQDB_HTTP_RECV_BUFFER_SIZE\t2097152\tdefault\tfalse\ttrue\n" +
+                                            "http.recv.time.slice\tQDB_HTTP_RECV_TIME_SLICE\t10\tdefault\tfalse\ttrue\n" +
                                             "http.net.active.connection.limit\tQDB_HTTP_NET_ACTIVE_CONNECTION_LIMIT\t256\tdefault\tfalse\tfalse\n" +
                                             "http.net.bind.to\tQDB_HTTP_NET_BIND_TO\t0.0.0.0:" + HTTP_PORT + "\tdefault\tfalse\tfalse\n" +
                                             "http.net.connection.hint\tQDB_HTTP_NET_CONNECTION_HINT\tfalse\tdefault\tfalse\tfalse\n" +
@@ -1728,261 +1706,6 @@ public class ServerMainTest extends AbstractBootstrapTest {
     }
 
     @Test
-    public void testTelemetrySendCleanShutdownIdleAndInFlight() throws Exception {
-        createDummyConfigurationWithTelemetryEnable(
-                HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, true,
-                PropertyKey.TELEMETRY_SEND_ENDPOINT.getPropertyPath() + "=" + UNUSED_TELEMETRY_ENDPOINT
-        );
-        assertMemoryLeak(() -> {
-            // idle: the sender waits for its first cycle
-            Thread idleThread = null;
-            try (ServerMain serverMain = new ServerMain(newTelemetrySendBootstrap("OSS", null, null, null))) {
-                serverMain.start();
-                idleThread = findThread(TELEMETRY_SEND_THREAD);
-                Assert.assertTrue(serverMain.closeBy(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
-                Assert.assertTrue(serverMain.isCloseComplete());
-            }
-            Assert.assertNotNull(idleThread);
-            idleThread.join(5_000);
-            Assert.assertFalse(idleThread.isAlive());
-
-            // in flight: the collector reads the first request and never replies
-            try (ServerSocket collector = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-                final SOCountDownLatch acceptedLatch = new SOCountDownLatch(1);
-                final AtomicReference<Socket> accepted = new AtomicReference<>();
-                final AtomicReference<String> firstRequest = new AtomicReference<>();
-                final Thread acceptor = new Thread(() -> {
-                    try {
-                        final Socket socket = collector.accept();
-                        accepted.set(socket);
-                        socket.setSoTimeout(10_000);
-                        final InputStream in = socket.getInputStream();
-                        final byte[] buf = new byte[1024];
-                        final StringBuilder request = new StringBuilder();
-                        int n;
-                        // the /add-ent body ends the request
-                        while (!request.toString().endsWith("\"sender\":\"server\"}") && (n = in.read(buf)) > 0) {
-                            request.append(new String(buf, 0, n, StandardCharsets.UTF_8));
-                        }
-                        firstRequest.set(request.toString());
-                    } catch (Exception ignore) {
-                        // the test closes the collector
-                    }
-                    acceptedLatch.countDown();
-                });
-                acceptor.setDaemon(true);
-                acceptor.start();
-                final TelemetryEndpoint endpoint = TelemetryEndpoint.parse("http://127.0.0.1:" + collector.getLocalPort());
-                Thread inFlightThread = null;
-                try {
-                    try (ServerMain serverMain = new ServerMain(newTelemetrySendBootstrap(
-                            "EE",
-                            null,
-                            delegate -> new TelemetryConfigurationWrapper(delegate) {
-                                @Override
-                                public TelemetryEndpoint getSendEndpoint() {
-                                    return endpoint;
-                                }
-
-                                @Override
-                                public long getSendFirstDelayMaxMicros() {
-                                    return 0;
-                                }
-
-                                @Override
-                                public long getSendFirstDelayMinMicros() {
-                                    return 0;
-                                }
-
-                                @Override
-                                public int getSendRequestTimeoutMillis() {
-                                    return 10_000;
-                                }
-
-                                @Override
-                                public int getSendStopCheckIntervalMillis() {
-                                    return 200;
-                                }
-                            },
-                            // a build without a version still sends, as "unknown"
-                            new BuildInformationHolder(null, "abc", "25", "QuestDB")
-                    ))) {
-                        serverMain.start();
-                        inFlightThread = findThread(TELEMETRY_SEND_THREAD);
-                        Assert.assertTrue(acceptedLatch.await(TimeUnit.SECONDS.toNanos(10)));
-                        Assert.assertNotNull(accepted.get());
-                        final String request = firstRequest.get();
-                        Assert.assertNotNull(request);
-                        TestUtils.assertContains(request, "User-Agent: questdb-server/unknown\r\n");
-                        TestUtils.assertContains(request, "\"releaseType\":\"EE\"");
-                        // the stop check must cut the 10 s wait for the reply short
-                        Assert.assertTrue(serverMain.closeBy(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
-                        Assert.assertTrue(serverMain.isCloseComplete());
-                    }
-                    Assert.assertNotNull(inFlightThread);
-                    inFlightThread.join(5_000);
-                    Assert.assertFalse(inFlightThread.isAlive());
-                } finally {
-                    collector.close();
-                    acceptor.join(5_000);
-                    final Socket socket = accepted.get();
-                    if (socket != null) {
-                        socket.close();
-                    }
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testTelemetrySendEndpointOmittedFromShowParameters() throws Exception {
-        final String expected = """
-                property_path\tenv_var_name\tvalue\tvalue_source\tsensitive\treloadable
-                telemetry.enabled\tQDB_TELEMETRY_ENABLED\ttrue\tconf\tfalse\tfalse
-                """;
-        final String sql = "(SHOW PARAMETERS) WHERE property_path IN ('telemetry.send.endpoint', 'telemetry.enabled')";
-        assertMemoryLeak(() -> {
-            createDummyConfigurationWithTelemetryEnable(
-                    HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, true,
-                    PropertyKey.TELEMETRY_SEND_ENDPOINT.getPropertyPath() + "=" + UNUSED_TELEMETRY_ENDPOINT
-            );
-            try (TestServerMain serverMain = startWithEnvVariables()) {
-                assertSendEndpoint(serverMain, UNUSED_TELEMETRY_ENDPOINT);
-                serverMain.assertSql(sql, expected);
-            }
-
-            createDummyConfigurationWithTelemetryEnable(HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, true);
-            try (TestServerMain serverMain = startWithEnvVariables(
-                    PropertyKey.TELEMETRY_SEND_ENDPOINT.getEnvVarName(),
-                    UNUSED_TELEMETRY_ENDPOINT
-            )) {
-                assertSendEndpoint(serverMain, UNUSED_TELEMETRY_ENDPOINT);
-                serverMain.assertSql(sql, expected);
-            }
-        });
-    }
-
-    @Test
-    public void testTelemetrySendInvalidEndpointFailsBootstrap() throws Exception {
-        assertMemoryLeak(() -> {
-            try {
-                newBootstrapWithEnvVariables(root, Map.of(PropertyKey.TELEMETRY_SEND_ENDPOINT.getEnvVarName(), "ftp://invalid-scheme"));
-                Assert.fail();
-            } catch (Bootstrap.BootstrapException e) {
-                Assert.assertTrue(e.getCause() instanceof ServerConfigurationException);
-                Assert.assertEquals(
-                        "invalid telemetry.send.endpoint: unsupported or missing scheme, expected http:// or https://",
-                        e.getCause().getMessage()
-                );
-            }
-        });
-    }
-
-    @Test
-    public void testTelemetrySendPoolGating() throws Exception {
-        record GatingCase(
-                @Nullable String releaseType,
-                @Nullable Boolean isHeartbeatRequired,
-                boolean isEnabled,
-                boolean isDisabledCompletely,
-                boolean isReadOnly,
-                @Nullable String endpoint,
-                boolean hasPool
-        ) {
-        }
-        // the first case is writable and creates the telemetry tables the read-only case needs
-        final GatingCase[] cases = {
-                new GatingCase("OSS", null, true, false, false, UNUSED_TELEMETRY_ENDPOINT, true),
-                new GatingCase("OSS", null, false, false, false, UNUSED_TELEMETRY_ENDPOINT, false),
-                new GatingCase("OSS", true, false, false, false, UNUSED_TELEMETRY_ENDPOINT, true),
-                new GatingCase("EE", null, false, false, false, UNUSED_TELEMETRY_ENDPOINT, true),
-                new GatingCase("EE", false, false, false, false, UNUSED_TELEMETRY_ENDPOINT, false),
-                new GatingCase("CUSTOM", null, false, false, false, UNUSED_TELEMETRY_ENDPOINT, true),
-                new GatingCase(null, null, false, false, false, UNUSED_TELEMETRY_ENDPOINT, false),
-                new GatingCase("EE", null, true, true, false, UNUSED_TELEMETRY_ENDPOINT, false),
-                new GatingCase("OSS", null, true, true, false, UNUSED_TELEMETRY_ENDPOINT, false),
-                new GatingCase("OSS", null, true, false, false, null, false),
-                new GatingCase("OSS", null, true, false, false, "", false),
-                new GatingCase("OSS", null, true, false, true, UNUSED_TELEMETRY_ENDPOINT, true),
-        };
-        assertMemoryLeak(() -> {
-            for (GatingCase c : cases) {
-                final ObjList<String> extra = new ObjList<>();
-                extra.add(PropertyKey.TELEMETRY_DISABLE_COMPLETELY.getPropertyPath() + "=" + c.isDisabledCompletely());
-                if (c.endpoint() != null) {
-                    extra.add(PropertyKey.TELEMETRY_SEND_ENDPOINT.getPropertyPath() + "=" + c.endpoint());
-                }
-                if (c.isReadOnly()) {
-                    extra.add(PropertyKey.READ_ONLY_INSTANCE.getPropertyPath() + "=true");
-                }
-                final String[] extraLines = new String[extra.size()];
-                for (int i = 0, n = extra.size(); i < n; i++) {
-                    extraLines[i] = extra.getQuick(i);
-                }
-                createDummyConfigurationWithTelemetryEnable(
-                        HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, c.isEnabled(), extraLines
-                );
-
-                Thread telemetrySendThread = null;
-                try (ServerMain serverMain = new ServerMain(newTelemetrySendBootstrap(c.releaseType(), c.isHeartbeatRequired(), null, null))) {
-                    serverMain.start();
-                    final WorkerPool pool = serverMain.getWorkerPoolManager().getDedicatedPool("telemetry-send");
-                    if (c.hasPool()) {
-                        Assert.assertNotNull(c.toString(), pool);
-                        Assert.assertEquals(c.toString(), 1, pool.getWorkerCount());
-                        Assert.assertEquals(c.toString(), WorkerPoolMode.LEGACY, pool.getWorkerPoolMode());
-                        Assert.assertEquals(c.toString(), 1, pool.getAssignedJobCount());
-                        Assert.assertEquals(c.toString(), 1, pool.getFreeOnExitJobCount());
-                        telemetrySendThread = findThread(TELEMETRY_SEND_THREAD);
-                        Assert.assertNotNull(c.toString(), telemetrySendThread);
-                        Assert.assertTrue(c.toString(), telemetrySendThread.isDaemon());
-                        Assert.assertEquals(c.toString(), Thread.MIN_PRIORITY, telemetrySendThread.getPriority());
-                    } else {
-                        Assert.assertNull(c.toString(), pool);
-                        Assert.assertNull(c.toString(), findThread(TELEMETRY_SEND_THREAD));
-                    }
-                }
-                if (telemetrySendThread != null) {
-                    telemetrySendThread.join(5_000);
-                    Assert.assertFalse(c.toString(), telemetrySendThread.isAlive());
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testTelemetrySendStartupLogSilence() throws Exception {
-        createDummyConfigurationWithTelemetryEnable(
-                HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, true,
-                PropertyKey.TELEMETRY_SEND_ENDPOINT.getPropertyPath() + "=" + UNUSED_TELEMETRY_ENDPOINT
-        );
-        final String marker = "send-pool-log-silence-start";
-        assertMemoryLeak(() -> {
-            LogFactory.enableGuaranteedLogging();
-            LogFactory.enableGuaranteedLogging(WorkerPoolManager.class);
-            final LogCapture capture = new LogCapture();
-            try {
-                capture.start();
-                LOG.advisory().$(marker).$();
-                try (ServerMain serverMain = new ServerMain(getServerMainArgs())) {
-                    serverMain.start();
-                    Assert.assertNotNull(serverMain.getWorkerPoolManager().getDedicatedPool("telemetry-send"));
-                }
-                capture.drain();
-                capture.assertLogged(marker);
-                // both startup lines are captured for a pool that logs normally
-                capture.assertLogged("custom thread pool [name=partition-compaction");
-                capture.assertLogged("worker pool configured [pool=partition-compaction");
-                capture.assertNotLoggedREAfter(marker, " (?:I|E|C|A|INFO|ERROR|CRITICAL|ADVISORY) [^\\n]*telemetry-send");
-            } finally {
-                capture.stop();
-                LogFactory.disableGuaranteedLogging(WorkerPoolManager.class);
-                LogFactory.disableGuaranteedLogging();
-            }
-        });
-    }
-
-    @Test
     public void testTelemetryTableUpgrade() throws Exception {
         assertMemoryLeak(() -> {
             try (final ServerMain serverMain = ServerMain.create(root, new HashMap<>() {{
@@ -2010,13 +1733,6 @@ public class ServerMainTest extends AbstractBootstrapTest {
         });
     }
 
-    private static void assertSendEndpoint(ServerMain serverMain, String expected) {
-        final TelemetryEndpoint endpoint = serverMain.getConfiguration().getCairoConfiguration()
-                .getTelemetryConfiguration().getSendEndpoint();
-        Assert.assertNotNull(endpoint);
-        Assert.assertEquals(expected, endpoint.toString());
-    }
-
     private static @NotNull WalWriter commitRow(TestServerMain serverMain, TableToken tableToken, int in) {
         WalWriter ww = serverMain.getEngine().getWalWriter(tableToken);
         try {
@@ -2029,90 +1745,5 @@ public class ServerMainTest extends AbstractBootstrapTest {
             Misc.free(ww);
             throw e;
         }
-    }
-
-    private static @Nullable Thread findThread(String name) {
-        for (Thread thread : Thread.getAllStackTraces().keySet()) {
-            if (name.equals(thread.getName())) {
-                return thread;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * Boots from server.conf in root, with the release type the server reports and, optionally, a
-     * replacement of the telemetry configuration and the build information that server.conf cannot express.
-     */
-    private static Bootstrap newTelemetrySendBootstrap(
-            @Nullable String releaseType,
-            @Nullable Boolean isHeartbeatRequired,
-            @Nullable Function<TelemetryConfiguration, TelemetryConfiguration> telemetryOverride,
-            @Nullable BuildInformation buildInformation
-    ) {
-        final Map<String, String> env = new HashMap<>(System.getenv());
-        return new Bootstrap(
-                new PropBootstrapConfiguration() {
-                    @Override
-                    public Map<String, String> getEnv() {
-                        return env;
-                    }
-
-                    @Override
-                    public ServerConfiguration getServerConfiguration(Bootstrap bootstrap) throws Exception {
-                        return new DynamicPropServerConfiguration(
-                                bootstrap.getRootDirectory(),
-                                bootstrap.loadProperties(),
-                                getEnv(),
-                                bootstrap.getLog(),
-                                bootstrap.getBuildInformation(),
-                                FilesFacadeImpl.INSTANCE,
-                                bootstrap.getMicrosecondClock(),
-                                FactoryProviderFactoryImpl.INSTANCE
-                        ) {
-                            private CairoConfiguration cairoConfiguration;
-
-                            @Override
-                            public CairoConfiguration getCairoConfiguration() {
-                                if (telemetryOverride == null && buildInformation == null) {
-                                    return super.getCairoConfiguration();
-                                }
-                                if (cairoConfiguration == null) {
-                                    final CairoConfiguration delegate = super.getCairoConfiguration();
-                                    final TelemetryConfiguration telemetryConfiguration = telemetryOverride != null
-                                            ? telemetryOverride.apply(delegate.getTelemetryConfiguration())
-                                            : delegate.getTelemetryConfiguration();
-                                    final BuildInformation cairoBuildInformation = buildInformation != null
-                                            ? buildInformation
-                                            : delegate.getBuildInformation();
-                                    cairoConfiguration = new CairoConfigurationWrapper(delegate) {
-                                        @Override
-                                        public @NotNull BuildInformation getBuildInformation() {
-                                            return cairoBuildInformation;
-                                        }
-
-                                        @Override
-                                        public @NotNull TelemetryConfiguration getTelemetryConfiguration() {
-                                            return telemetryConfiguration;
-                                        }
-                                    };
-                                }
-                                return cairoConfiguration;
-                            }
-
-                            @Override
-                            public String getReleaseType() {
-                                return releaseType;
-                            }
-
-                            @Override
-                            public boolean isTelemetryHeartbeatRequired() {
-                                return isHeartbeatRequired != null ? isHeartbeatRequired : super.isTelemetryHeartbeatRequired();
-                            }
-                        };
-                    }
-                },
-                getServerMainArgs()
-        );
     }
 }

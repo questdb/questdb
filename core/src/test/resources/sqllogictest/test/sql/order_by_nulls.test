@@ -1,0 +1,221 @@
+# NULLS FIRST and NULLS LAST on a column with two NULLs, a lowest, a middle and a highest value.
+# The expected rows come from SQLite. The rows hold no infinities and only ASCII text.
+
+statement ok
+DROP TABLE IF EXISTS nl_int
+
+statement ok
+CREATE TABLE nl_int (id INT, v INT)
+
+statement ok
+INSERT INTO nl_int VALUES (1, 0), (2, NULL), (3, -2147483647), (4, 2147483647), (5, NULL)
+
+query I
+SELECT id FROM nl_int ORDER BY v NULLS FIRST, id
+----
+2
+5
+3
+1
+4
+
+query I
+SELECT id FROM nl_int ORDER BY v NULLS FIRST, id LIMIT 3
+----
+2
+5
+3
+
+query I
+SELECT id FROM nl_int ORDER BY v NULLS LAST, id
+----
+3
+1
+4
+2
+5
+
+query I
+SELECT id FROM nl_int ORDER BY v NULLS LAST, id LIMIT 3
+----
+3
+1
+4
+
+query I
+SELECT id FROM nl_int ORDER BY v DESC NULLS FIRST, id
+----
+2
+5
+4
+1
+3
+
+query I
+SELECT id FROM nl_int ORDER BY v DESC NULLS FIRST, id LIMIT 3
+----
+2
+5
+4
+
+query I
+SELECT id FROM nl_int ORDER BY v DESC NULLS LAST, id
+----
+4
+1
+3
+2
+5
+
+query I
+SELECT id FROM nl_int ORDER BY v DESC NULLS LAST, id LIMIT 3
+----
+4
+1
+3
+
+statement ok
+DROP TABLE IF EXISTS nl_double
+
+statement ok
+CREATE TABLE nl_double (id INT, v DOUBLE)
+
+statement ok
+INSERT INTO nl_double VALUES (1, 0.0), (2, NULL), (3, -1.5), (4, 1.5), (5, NULL)
+
+query I
+SELECT id FROM nl_double ORDER BY v NULLS FIRST, id
+----
+2
+5
+3
+1
+4
+
+query I
+SELECT id FROM nl_double ORDER BY v NULLS FIRST, id LIMIT 3
+----
+2
+5
+3
+
+query I
+SELECT id FROM nl_double ORDER BY v NULLS LAST, id
+----
+3
+1
+4
+2
+5
+
+query I
+SELECT id FROM nl_double ORDER BY v NULLS LAST, id LIMIT 3
+----
+3
+1
+4
+
+query I
+SELECT id FROM nl_double ORDER BY v DESC NULLS FIRST, id
+----
+2
+5
+4
+1
+3
+
+query I
+SELECT id FROM nl_double ORDER BY v DESC NULLS FIRST, id LIMIT 3
+----
+2
+5
+4
+
+query I
+SELECT id FROM nl_double ORDER BY v DESC NULLS LAST, id
+----
+4
+1
+3
+2
+5
+
+query I
+SELECT id FROM nl_double ORDER BY v DESC NULLS LAST, id LIMIT 3
+----
+4
+1
+3
+
+statement ok
+DROP TABLE IF EXISTS nl_varchar
+
+statement ok
+CREATE TABLE nl_varchar (id INT, v VARCHAR)
+
+statement ok
+INSERT INTO nl_varchar VALUES (1, 'a'), (2, NULL), (3, ''), (4, 'b'), (5, NULL)
+
+query I
+SELECT id FROM nl_varchar ORDER BY v NULLS FIRST, id
+----
+2
+5
+3
+1
+4
+
+query I
+SELECT id FROM nl_varchar ORDER BY v NULLS FIRST, id LIMIT 3
+----
+2
+5
+3
+
+query I
+SELECT id FROM nl_varchar ORDER BY v NULLS LAST, id
+----
+3
+1
+4
+2
+5
+
+query I
+SELECT id FROM nl_varchar ORDER BY v NULLS LAST, id LIMIT 3
+----
+3
+1
+4
+
+query I
+SELECT id FROM nl_varchar ORDER BY v DESC NULLS FIRST, id
+----
+2
+5
+4
+1
+3
+
+query I
+SELECT id FROM nl_varchar ORDER BY v DESC NULLS FIRST, id LIMIT 3
+----
+2
+5
+4
+
+query I
+SELECT id FROM nl_varchar ORDER BY v DESC NULLS LAST, id
+----
+4
+1
+3
+2
+5
+
+query I
+SELECT id FROM nl_varchar ORDER BY v DESC NULLS LAST, id LIMIT 3
+----
+4
+1
+3

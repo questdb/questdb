@@ -24,10 +24,6 @@
 
 package io.questdb.network;
 
-/**
- * Blocks until the socket is ready for {@link IOOperation#READ} or {@link IOOperation#WRITE}, or throws when the
- * caller's deadline expires.
- */
 @FunctionalInterface
 public interface SocketReadinessWaiter {
     void awaitReady(int ioOperation);

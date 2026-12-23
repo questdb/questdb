@@ -31,7 +31,6 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 import javax.net.ssl.*;
 import java.io.FileInputStream;
@@ -62,6 +61,7 @@ public final class JavaTlsClientSocket implements Socket {
     private static final long CAPACITY_FIELD_OFFSET;
     private static final int INITIAL_BUFFER_CAPACITY_BYTES = 256 * 1024;
     private static final long LIMIT_FIELD_OFFSET;
+    private static final int MAX_PROBE_RECORDS = 64;
     private static final SocketReadinessWaiter NO_OP_WAITER = ioOperation -> {
     };
     private static final int STATE_CLOSING = 3;
@@ -86,42 +86,29 @@ public final class JavaTlsClientSocket implements Socket {
         CAPACITY_FIELD_OFFSET = Unsafe.objectFieldOffset(capacityField);
     }
 
-    // placeholder view of the caller's recv() buffer; address, limit and capacity are set per call
     private final ByteBuffer callerOutputBuffer;
     private final Socket delegate;
+    private final boolean isErrorLoggingEnabled;
     private final Log log;
-    private final @Nullable SSLEngine testSslEngine;
     private final ClientTlsConfiguration tlsConfig;
     private final ByteBuffer unwrapInputBuffer;
-    // spill buffer for plaintext of a record that does not fit the caller's recv() buffer
     private final ByteBuffer unwrapOutputBuffer;
-    // placeholder view of the caller's send() buffer; address, limit and capacity are set per call
     private final ByteBuffer wrapInputBuffer;
     private final ByteBuffer wrapOutputBuffer;
-    // unwrapInputBuffer holds a record the fd no longer signals, so the caller must recv() before waiting
     private boolean hasUnprocessedRecordPending;
+    private boolean isTlsSessionBroken;
     private SSLEngine sslEngine;
     private int state = STATE_EMPTY;
     private long unwrapInputBufferPtr;
     private long unwrapOutputBufferPtr;
     private long wrapOutputBufferPtr;
 
-    JavaTlsClientSocket(NetworkFacade nf, Log log, ClientTlsConfiguration tlsConfig) {
-        this(nf, log, tlsConfig, null);
-    }
-
-    /**
-     * Lets tests drive the handshake and record paths with a scripted {@link SSLEngine}; production code passes
-     * {@code null} and gets an engine built from {@code tlsConfig}.
-     */
-    @TestOnly
-    public JavaTlsClientSocket(NetworkFacade nf, Log log, ClientTlsConfiguration tlsConfig, @Nullable SSLEngine testSslEngine) {
+    JavaTlsClientSocket(NetworkFacade nf, Log log, ClientTlsConfiguration tlsConfig, boolean isErrorLoggingEnabled) {
         this.delegate = new PlainSocket(nf, log);
         this.log = log;
+        this.isErrorLoggingEnabled = isErrorLoggingEnabled;
         this.tlsConfig = tlsConfig;
-        this.testSslEngine = testSslEngine;
-        // the placeholders and the internal buffers start empty; startTlsSession() allocates the internal ones
-        // so the same ByteBuffer instances serve every TLS session of this socket
+
         this.wrapInputBuffer = ByteBuffer.allocateDirect(0);
         this.callerOutputBuffer = ByteBuffer.allocateDirect(0);
         this.wrapOutputBuffer = ByteBuffer.allocateDirect(0);
@@ -146,7 +133,6 @@ public final class JavaTlsClientSocket implements Socket {
     private static long freeBuffer(ByteBuffer buffer, long ptr) {
         if (ptr != 0) {
             int capacity = buffer.capacity();
-            // reset first so a bug cannot dereference a dangling pointer through the view
             resetBufferToPointer(buffer, 0, 0);
             Unsafe.free(ptr, capacity, MemoryTag.NATIVE_TLS_RSS);
         }
@@ -170,7 +156,6 @@ public final class JavaTlsClientSocket implements Socket {
     private static void resetBufferToPointer(ByteBuffer buffer, long ptr, int len) {
         assert buffer.isDirect();
         Unsafe.putLong(buffer, ADDRESS_FIELD_OFFSET, ptr);
-        // Buffer.limit and Buffer.capacity are int fields
         Unsafe.putInt(buffer, LIMIT_FIELD_OFFSET, len);
         Unsafe.putInt(buffer, CAPACITY_FIELD_OFFSET, len);
         buffer.position(0);
@@ -178,42 +163,37 @@ public final class JavaTlsClientSocket implements Socket {
 
     @Override
     public void close() {
+        final int prevState = state;
+        if (prevState == STATE_CLOSING || prevState == STATE_EMPTY) {
+            return;
+        }
         log.debug().$("closing TLS socket [fd=").$(delegate.getFd()).$(']').$();
-        switch (state) {
-            case STATE_CLOSING: // intentional fall through
-            case STATE_EMPTY:
-                return;
-            case STATE_TLS: {
+        state = STATE_CLOSING;
+        hasUnprocessedRecordPending = false;
+        isTlsSessionBroken = false;
+        try {
+            if (prevState == STATE_TLS) {
                 assert sslEngine != null;
-                state = STATE_CLOSING;
-                hasUnprocessedRecordPending = false;
                 sslEngine.closeOutbound();
-                try {
-                    // close_notify must not encrypt the caller bytes the last send() pointed this view at
-                    resetBufferToPointer(wrapInputBuffer, 0, 0);
-                    // the result does not matter: wrap() only generates the close_notify record
-                    sslEngine.wrap(wrapInputBuffer, wrapOutputBuffer);
-                    while (wantsTlsWrite()) {
-                        // tlsIO() reports progress as 0, so only writeToSocket() tells a stall from progress
-                        if (writeToSocket(wrapOutputBuffer.position()) <= 0) {
-                            log.debug().$("could not send TLS close_notify").$();
-                            break;
-                        }
+                resetBufferToPointer(wrapInputBuffer, 0, 0);
+                sslEngine.wrap(wrapInputBuffer, wrapOutputBuffer);
+                while (wantsTlsWrite()) {
+                    if (writeToSocket(wrapOutputBuffer.position()) <= 0) {
+                        log.debug().$("could not send TLS close_notify").$();
+                        break;
                     }
-                } catch (SSLException e) {
-                    log.debug().$("could not send TLS close_notify").$(e).$();
                 }
-                sslEngine = null;
-            } // fall through
-            case STATE_PLAINTEXT:
-                state = STATE_CLOSING;
-                sslEngine = null;
-                hasUnprocessedRecordPending = false;
-                // a failed startTlsSession() leaves the buffers allocated in the plaintext state
-                freeInternalBuffers();
+            }
+        } catch (SSLException e) {
+            log.debug().$("could not send TLS close_notify").$(e).$();
+        } finally {
+            sslEngine = null;
+            freeInternalBuffers();
+            try {
                 delegate.close();
+            } finally {
                 state = STATE_EMPTY;
-                break;
+            }
         }
     }
 
@@ -223,18 +203,31 @@ public final class JavaTlsClientSocket implements Socket {
     }
 
     @Override
-    public boolean hasBufferedInput() {
-        return unwrapOutputBuffer.position() != 0 || hasUnprocessedRecordPending;
-    }
-
-    @Override
     public boolean isClosed() {
         return delegate.isClosed();
     }
 
     @Override
     public boolean isMorePlaintextBuffered() {
-        return hasBufferedInput();
+        return unwrapOutputBuffer.position() != 0 || hasUnprocessedRecordPending;
+    }
+
+    @Override
+    public boolean isPeerClosed() {
+        if (state == STATE_PLAINTEXT) {
+            return delegate.isPeerClosed();
+        }
+        if (state != STATE_TLS) {
+            return true;
+        }
+        assert sslEngine != null && !delegate.isClosed();
+        if (isTlsSessionBroken || sslEngine.isInboundDone() || sslEngine.isOutboundDone()) {
+            return true;
+        }
+        if (delegate.isPeerClosed()) {
+            return true;
+        }
+        return probeTlsPeerClosed();
     }
 
     @Override
@@ -251,23 +244,26 @@ public final class JavaTlsClientSocket implements Socket {
 
     @Override
     public int recv(long bufferPtr, int bufferLen) {
+        if (state != STATE_TLS) {
+            return -1;
+        }
         assert sslEngine != null;
 
         try {
-            // plaintext spilled by an earlier call goes out first
             if (unwrapOutputBuffer.position() != 0) {
                 return drainUnwrapOutputBuffer(bufferPtr, bufferLen);
             }
+            if (isTlsSessionBroken || sslEngine.isInboundDone()) {
+                return -1;
+            }
             hasUnprocessedRecordPending = false;
 
-            // decrypt straight into the caller's buffer; spill only a record that does not fit there
             resetBufferToPointer(callerOutputBuffer, bufferPtr, bufferLen);
             ByteBuffer output = callerOutputBuffer;
             boolean isSpilling = false;
 
             for (; ; ) {
                 int n = readFromSocket();
-                assert unwrapInputBuffer.position() == 0 : "unwrapInputBuffer is not compacted";
                 int bytesAvailable = unwrapInputBuffer.limit();
                 if (bytesAvailable == 0) {
                     if (output.position() != 0) {
@@ -276,28 +272,16 @@ public final class JavaTlsClientSocket implements Socket {
                     return Math.min(n, 0);
                 }
 
-                SSLEngineResult result = sslEngine.unwrap(unwrapInputBuffer, output);
-
-                // compact the TLS buffer; the regions overlap when more remains than was consumed
-                int bytesConsumed = result.bytesConsumed();
-                int bytesRemaining = bytesAvailable - bytesConsumed;
-                if (bytesRemaining > 0 && bytesConsumed > 0) {
-                    Vect.memmove(unwrapInputBufferPtr, unwrapInputBufferPtr + bytesConsumed, bytesRemaining);
-                }
-                unwrapInputBuffer.position(0);
-                unwrapInputBuffer.limit(bytesRemaining);
+                SSLEngineResult result = unwrapAndCompact(output);
 
                 switch (result.getStatus()) {
                     case BUFFER_UNDERFLOW:
                         if (output.position() != 0) {
                             return isSpilling ? drainUnwrapOutputBuffer(bufferPtr, bufferLen) : output.position();
                         }
-                        // a stream that ended inside a record can never complete it: report the disconnect,
-                        // since 0 would read as "no data yet" while the fd stays readable at EOF
                         return n < 0 ? n : 0;
                     case BUFFER_OVERFLOW:
                         if (output.position() != 0) {
-                            // the fd may be empty by the next call, so remember the record it cannot signal
                             hasUnprocessedRecordPending = true;
                             return isSpilling ? drainUnwrapOutputBuffer(bufferPtr, bufferLen) : output.position();
                         }
@@ -309,10 +293,17 @@ public final class JavaTlsClientSocket implements Socket {
                         }
                         break;
                     case OK:
+                        // SSLEngine returns OK with 0/0 when waiting on unsupported post-handshake renegotiation; fail the socket instead of spinning.
+                        if (result.bytesConsumed() == 0 && result.bytesProduced() == 0) {
+                            isTlsSessionBroken = true;
+                            if (output.position() != 0) {
+                                return isSpilling ? drainUnwrapOutputBuffer(bufferPtr, bufferLen) : output.position();
+                            }
+                            return -1;
+                        }
                         break;
                     case CLOSED:
                         log.debug().$("SSL engine closed").$();
-                        // return what we have; the next call reports -1 so the caller learns the connection is done
                         if (output.position() != 0) {
                             return isSpilling ? drainUnwrapOutputBuffer(bufferPtr, bufferLen) : output.position();
                         }
@@ -320,32 +311,33 @@ public final class JavaTlsClientSocket implements Socket {
                 }
             }
         } catch (SSLException e) {
-            log.error().$("could not unwrap SSL packet").$(e).$();
+            markTlsUnwrapError(e);
             return -1;
         }
     }
 
     @Override
     public int send(long bufferPtr, int bufferLen) {
+        if (state != STATE_TLS || isTlsSessionBroken) {
+            return -1;
+        }
+        assert sslEngine != null;
         try {
             resetBufferToPointer(wrapInputBuffer, bufferPtr, bufferLen);
             wrapInputBuffer.position(0);
             int plainBytesConsumed = 0;
             for (; ; ) {
-                // try to send whatever we have in the encrypted buffer
                 int bytesToSend = wrapOutputBuffer.position();
                 if (bytesToSend > 0) {
                     int sent = writeToSocket(bytesToSend);
                     if (sent < 0) {
                         return sent;
                     } else if (sent < bytesToSend) {
-                        // we didn't manage to send everything we wanted, the socket is full
                         return plainBytesConsumed;
                     }
                 }
 
                 if (wrapInputBuffer.remaining() == 0) {
-                    // we sent whatever we could and there is nothing left to be wrapped
                     return plainBytesConsumed;
                 }
 
@@ -356,20 +348,32 @@ public final class JavaTlsClientSocket implements Socket {
                         throw new AssertionError("Underflow while reading a plain text. This should not happen, please report as a bug");
                     case BUFFER_OVERFLOW:
                         if (wrapOutputBuffer.position() == 0) {
-                            // not even a single byte was written to the output buffer even the buffer is empty
-                            // apparently the output buffer cannot fit even a single TLS record. let's grow it and try again!
                             growWrapOutputBuffer();
                         }
                         break;
                     case OK:
+                        // SSLEngine returns OK with 0/0 when waiting on unsupported post-handshake renegotiation; fail the socket instead of spinning.
+                        if (result.bytesConsumed() == 0 && result.bytesProduced() == 0) {
+                            isTlsSessionBroken = true;
+                            return -1;
+                        }
                         break;
                     case CLOSED:
-                        log.error().$("Attempt to send to a closed SSLEngine").$();
+                        if (isErrorLoggingEnabled) {
+                            log.error().$("Attempt to send to a closed SSLEngine").$();
+                        } else {
+                            log.debug().$("Attempt to send to a closed SSLEngine").$();
+                        }
                         return -1;
                 }
             }
         } catch (SSLException e) {
-            log.error().$("could not wrap SSL packet").$(e).$();
+            isTlsSessionBroken = true;
+            if (isErrorLoggingEnabled) {
+                log.error().$("could not wrap SSL packet").$(e).$();
+            } else {
+                log.debug().$("could not wrap SSL packet").$(e).$();
+            }
             return -1;
         }
     }
@@ -385,16 +389,16 @@ public final class JavaTlsClientSocket implements Socket {
     }
 
     @Override
-    public void startTlsSession(CharSequence peerName, SocketReadinessWaiter waiter) throws TlsSessionInitFailedException {
+    public void startTlsSession(@Nullable CharSequence peerName, SocketReadinessWaiter waiter) throws TlsSessionInitFailedException {
         assert state == STATE_PLAINTEXT;
         prepareInternalBuffers();
         try {
-            this.sslEngine = testSslEngine != null ? testSslEngine : createSslEngine(peerName);
+            this.sslEngine = createSslEngine(peerName);
             this.sslEngine.beginHandshake();
             runHandshake(waiter);
-            // a post-handshake record (e.g. a TLS 1.3 NewSessionTicket) may have arrived with the last flight
+            // Retain bytes that arrived in the final handshake segment (e.g. TLS 1.3 NewSessionTicket or coalesced response data).
             hasUnprocessedRecordPending = unwrapInputBuffer.limit() > 0;
-            // write mode and empty
+            isTlsSessionBroken = false;
             unwrapOutputBuffer.clear();
             wrapOutputBuffer.clear();
             state = STATE_TLS;
@@ -403,8 +407,8 @@ public final class JavaTlsClientSocket implements Socket {
             throw TlsSessionInitFailedException.instance("TLS session creation failed [error=").put(e.getMessage()).put(']');
         } finally {
             if (state != STATE_TLS) {
-                // any failure, including a waiter timeout, must not leave isTlsSessionStarted() true
                 sslEngine = null;
+                freeInternalBuffers();
             }
         }
     }
@@ -487,24 +491,23 @@ public final class JavaTlsClientSocket implements Socket {
     }
 
     private int drainUnwrapOutputBuffer(long bufferPtr, int bufferLen) {
-        unwrapOutputBuffer.flip();
-        int oldPosition = unwrapOutputBuffer.position();
-        int len = Math.min(bufferLen, unwrapOutputBuffer.remaining());
-        if (len > 0) {
-            Vect.memcpy(bufferPtr, unwrapOutputBufferPtr + oldPosition, len);
+        int buffered = unwrapOutputBuffer.position();
+        int toCopy = Math.min(buffered, bufferLen);
+        if (toCopy > 0) {
+            Vect.memcpy(bufferPtr, unwrapOutputBufferPtr, toCopy);
+            int remaining = buffered - toCopy;
+            if (remaining > 0) {
+                Vect.memmove(unwrapOutputBufferPtr, unwrapOutputBufferPtr + toCopy, remaining);
+            }
+            unwrapOutputBuffer.position(remaining);
         }
-        unwrapOutputBuffer.position(oldPosition + len);
-        unwrapOutputBuffer.compact();
-        return len;
+        return toCopy;
     }
 
     private void freeInternalBuffers() {
-        // each buffer on its own: prepareInternalBuffers() may have failed after allocating only some of them
         wrapOutputBufferPtr = freeBuffer(wrapOutputBuffer, wrapOutputBufferPtr);
         unwrapInputBufferPtr = freeBuffer(unwrapInputBuffer, unwrapInputBufferPtr);
         unwrapOutputBufferPtr = freeBuffer(unwrapOutputBuffer, unwrapOutputBufferPtr);
-        resetBufferToPointer(wrapInputBuffer, 0, 0);
-        resetBufferToPointer(callerOutputBuffer, 0, 0);
     }
 
     private void growUnwrapOutputBuffer() {
@@ -515,21 +518,113 @@ public final class JavaTlsClientSocket implements Socket {
         wrapOutputBufferPtr = expandBuffer(wrapOutputBuffer, wrapOutputBufferPtr);
     }
 
+    // Also drops buffered plaintext, which recv() would otherwise drain before it checks isTlsSessionBroken.
+    private void markTlsSessionBroken() {
+        isTlsSessionBroken = true;
+        hasUnprocessedRecordPending = false;
+        unwrapInputBuffer.position(0);
+        unwrapInputBuffer.limit(0);
+        unwrapOutputBuffer.clear();
+    }
+
+    private void markTlsUnwrapError(SSLException e) {
+        markTlsSessionBroken();
+        if (isErrorLoggingEnabled) {
+            log.error().$("could not unwrap SSL packet").$(e).$();
+        } else {
+            log.debug().$("could not unwrap SSL packet").$(e).$();
+        }
+    }
+
     private void prepareInternalBuffers() {
         int initialCapacity = Integer.getInteger("questdb.experimental.tls.buffersize", INITIAL_BUFFER_CAPACITY_BYTES);
-        this.wrapOutputBufferPtr = allocateMemoryAndResetBuffer(wrapOutputBuffer, initialCapacity);
-        this.unwrapInputBufferPtr = allocateMemoryAndResetBuffer(unwrapInputBuffer, initialCapacity);
-        unwrapInputBuffer.flip(); // read mode
-        this.unwrapOutputBufferPtr = allocateMemoryAndResetBuffer(unwrapOutputBuffer, initialCapacity);
+        try {
+            this.wrapOutputBufferPtr = allocateMemoryAndResetBuffer(wrapOutputBuffer, initialCapacity);
+            this.unwrapInputBufferPtr = allocateMemoryAndResetBuffer(unwrapInputBuffer, initialCapacity);
+            this.unwrapOutputBufferPtr = allocateMemoryAndResetBuffer(unwrapOutputBuffer, initialCapacity);
+            unwrapInputBuffer.flip();
+        } catch (Throwable th) {
+            freeInternalBuffers();
+            throw th;
+        }
+    }
+
+    private boolean probeTlsPeerClosed() {
+        try {
+            boolean isDelegateEof = false;
+            for (int i = 0; i < MAX_PROBE_RECORDS; i++) {
+                int n = readFromSocket();
+                if (n < 0) {
+                    isDelegateEof = true;
+                }
+                int bytesAvailable = unwrapInputBuffer.limit();
+                if (bytesAvailable == 0) {
+                    hasUnprocessedRecordPending = false;
+                    return isDelegateEof;
+                }
+
+                SSLEngineResult result = unwrapAndCompact(unwrapOutputBuffer);
+                switch (result.getStatus()) {
+                    case CLOSED -> {
+                        log.debug().$("SSL engine closed").$();
+                        hasUnprocessedRecordPending = false;
+                        return true;
+                    }
+                    case BUFFER_UNDERFLOW -> {
+                        if (isDelegateEof) {
+                            markTlsSessionBroken();
+                            return true;
+                        }
+                        if (n == 0) {
+                            hasUnprocessedRecordPending = false;
+                            return false;
+                        }
+                    }
+                    case BUFFER_OVERFLOW -> {
+                        hasUnprocessedRecordPending = true;
+                        return isDelegateEof;
+                    }
+                    case OK -> {
+                        SSLEngineResult.HandshakeStatus hs = result.getHandshakeStatus();
+                        if (hs == SSLEngineResult.HandshakeStatus.NEED_TASK) {
+                            runDelegatedTasks();
+                            hs = sslEngine.getHandshakeStatus();
+                        }
+                        if (hs == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
+                            if (!"TLSv1.3".equals(sslEngine.getSession().getProtocol()) || !tryFlushPostHandshakeWrap()) {
+                                markTlsSessionBroken();
+                                return true;
+                            }
+                            continue;
+                        }
+                        if (hs == SSLEngineResult.HandshakeStatus.NEED_UNWRAP
+                                && !"TLSv1.3".equals(sslEngine.getSession().getProtocol())) {
+                            markTlsSessionBroken();
+                            return true;
+                        }
+                        if (result.bytesConsumed() == 0 && result.bytesProduced() == 0) {
+                            markTlsSessionBroken();
+                            return true;
+                        }
+                    }
+                }
+            }
+            if (isDelegateEof || unwrapOutputBuffer.position() == 0) {
+                markTlsSessionBroken();
+                return true;
+            }
+            hasUnprocessedRecordPending = unwrapInputBuffer.limit() > 0;
+            return false;
+        } catch (SSLException e) {
+            markTlsUnwrapError(e);
+            return true;
+        }
     }
 
     private int readFromSocket() {
-        // unwrap input buffer: read mode
-
-        int writerPos = unwrapInputBuffer.limit(); // we are in the read mode, so limit (for reader) = position for writer
+        int writerPos = unwrapInputBuffer.limit();
         int freeSpace = unwrapInputBuffer.capacity() - writerPos;
         if (freeSpace == 0) {
-            // no point in reading if we have no space left
             return 0;
         }
 
@@ -544,39 +639,35 @@ public final class JavaTlsClientSocket implements Socket {
         return n;
     }
 
-    /**
-     * Drives the handshake to completion. When the non-blocking socket would block, it hands control to
-     * {@code waiter}, which enforces the caller's deadline, instead of spinning on read or write.
-     */
+    private void runDelegatedTasks() {
+        Runnable task;
+        while ((task = sslEngine.getDelegatedTask()) != null) {
+            task.run();
+        }
+    }
+
     private void runHandshake(SocketReadinessWaiter waiter) throws SSLException, TlsSessionInitFailedException {
         SSLEngineResult.HandshakeStatus handshakeStatus = sslEngine.getHandshakeStatus();
-        // getHandshakeStatus() reports a finished handshake as NOT_HANDSHAKING, never FINISHED
         while (handshakeStatus != SSLEngineResult.HandshakeStatus.FINISHED
                 && handshakeStatus != SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING) {
             switch (handshakeStatus) {
-                case NEED_TASK:
-                    Runnable task;
-                    while ((task = sslEngine.getDelegatedTask()) != null) {
-                        task.run();
-                    }
+                case NEED_TASK -> {
+                    runDelegatedTasks();
                     handshakeStatus = sslEngine.getHandshakeStatus();
-                    break;
-                case NEED_WRAP: {
+                }
+                case NEED_WRAP -> {
                     SSLEngineResult result = sslEngine.wrap(wrapInputBuffer, wrapOutputBuffer);
                     handshakeStatus = result.getHandshakeStatus();
                     switch (result.getStatus()) {
-                        case BUFFER_UNDERFLOW:
-                            // wrap() during the handshake does not read the input buffer at all
-                            throw new AssertionError("Buffer underflow during TLS handshake. This should not happen. please report as a bug");
-                        case BUFFER_OVERFLOW:
+                        case BUFFER_UNDERFLOW ->
+                                throw new AssertionError("Buffer underflow during TLS handshake. This should not happen. please report as a bug");
+                        case BUFFER_OVERFLOW -> {
                             if (wrapOutputBuffer.position() != 0) {
-                                // only the OK branch drains this buffer, so retrying would spin forever
                                 throw new AssertionError("Buffer overflow during TLS handshake with non-empty output buffer. This should not happen, please report as a bug");
                             }
                             growWrapOutputBuffer();
-                            break;
-                        case OK:
-                            // wrapOutputBuffer: write mode
+                        }
+                        case OK -> {
                             int written = 0;
                             int bufferLimit = wrapOutputBuffer.position();
                             while (written < bufferLimit) {
@@ -590,53 +681,92 @@ public final class JavaTlsClientSocket implements Socket {
                                 written += n;
                             }
                             wrapOutputBuffer.clear();
-                            break;
-                        case CLOSED:
-                            throw TlsSessionInitFailedException.instance("server closed connection unexpectedly");
+                        }
+                        case CLOSED ->
+                                throw TlsSessionInitFailedException.instance("server closed connection unexpectedly");
                     }
-                    break;
                 }
-                case NEED_UNWRAP: {
+                case NEED_UNWRAP -> {
                     int n = readFromSocket();
-                    if (n < 0) {
+                    int bytesAvailable = unwrapInputBuffer.limit();
+                    if (n < 0 && bytesAvailable == 0) {
                         throw TlsSessionInitFailedException.instance("socket read error");
                     }
-                    int bytesAvailable = unwrapInputBuffer.limit();
-                    SSLEngineResult result = sslEngine.unwrap(unwrapInputBuffer, unwrapOutputBuffer);
-                    handshakeStatus = result.getHandshakeStatus();
-                    // compact, or a multi-record flight that fills the buffer leaves no room to read the rest
-                    int bytesConsumed = result.bytesConsumed();
-                    int bytesRemaining = bytesAvailable - bytesConsumed;
-                    if (bytesRemaining > 0 && bytesConsumed > 0) {
-                        Vect.memmove(unwrapInputBufferPtr, unwrapInputBufferPtr + bytesConsumed, bytesRemaining);
+                    if (bytesAvailable == 0) {
+                        waiter.awaitReady(IOOperation.READ);
+                        break;
                     }
-                    unwrapInputBuffer.position(0);
-                    unwrapInputBuffer.limit(bytesRemaining);
+                    SSLEngineResult result = unwrapAndCompact(unwrapOutputBuffer);
+                    handshakeStatus = result.getHandshakeStatus();
                     switch (result.getStatus()) {
-                        case BUFFER_UNDERFLOW:
-                            // a positive n read part of a record, so read on; n == 0 means the socket is drained
+                        case BUFFER_UNDERFLOW -> {
+                            if (n < 0) {
+                                throw TlsSessionInitFailedException.instance("socket read error");
+                            }
                             if (n == 0) {
                                 waiter.awaitReady(IOOperation.READ);
                             }
-                            break;
-                        case BUFFER_OVERFLOW:
+                        }
+                        case BUFFER_OVERFLOW -> {
                             if (unwrapOutputBuffer.position() != 0) {
-                                // nothing in the handshake loop drains this buffer, so retrying would spin forever
                                 throw new AssertionError("Buffer overflow during TLS handshake with non-empty output buffer. This should not happen, please report as a bug");
                             }
                             growUnwrapOutputBuffer();
-                            break;
-                        case OK:
-                            break;
-                        case CLOSED:
-                            throw TlsSessionInitFailedException.instance("server closed connection unexpectedly");
+                        }
+                        case OK -> {
+                        }
+                        case CLOSED ->
+                                throw TlsSessionInitFailedException.instance("server closed connection unexpectedly");
                     }
-                    break;
                 }
-                default:
-                    throw new AssertionError("unexpected TLS handshake status: " + handshakeStatus);
+                default -> throw new AssertionError("unexpected TLS handshake status: " + handshakeStatus);
             }
         }
+    }
+
+    private boolean tryFlushPostHandshakeWrap() throws SSLException {
+        SSLEngineResult.HandshakeStatus hs = SSLEngineResult.HandshakeStatus.NEED_WRAP;
+        for (int i = 0; i < MAX_PROBE_RECORDS; i++) {
+            resetBufferToPointer(wrapInputBuffer, 0, 0);
+            SSLEngineResult result = sslEngine.wrap(wrapInputBuffer, wrapOutputBuffer);
+            if (result.getStatus() != SSLEngineResult.Status.OK
+                    || (result.bytesConsumed() == 0 && result.bytesProduced() == 0)) {
+                return false;
+            }
+            while (wrapOutputBuffer.position() > 0) {
+                int sent = writeToSocket(wrapOutputBuffer.position());
+                if (sent < 0) {
+                    return false;
+                }
+                if (sent == 0) {
+                    break;
+                }
+            }
+            hs = result.getHandshakeStatus();
+            if (hs == SSLEngineResult.HandshakeStatus.NEED_TASK) {
+                runDelegatedTasks();
+                hs = sslEngine.getHandshakeStatus();
+            }
+            if (hs != SSLEngineResult.HandshakeStatus.NEED_WRAP) {
+                break;
+            }
+        }
+        return hs == SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING
+                || hs == SSLEngineResult.HandshakeStatus.FINISHED;
+    }
+
+    private SSLEngineResult unwrapAndCompact(ByteBuffer output) throws SSLException {
+        assert unwrapInputBuffer.position() == 0 : "unwrapInputBuffer is not compacted";
+        int bytesAvailable = unwrapInputBuffer.limit();
+        SSLEngineResult result = sslEngine.unwrap(unwrapInputBuffer, output);
+        int bytesConsumed = result.bytesConsumed();
+        int bytesRemaining = bytesAvailable - bytesConsumed;
+        if (bytesRemaining > 0 && bytesConsumed > 0) {
+            Vect.memmove(unwrapInputBufferPtr, unwrapInputBufferPtr + bytesConsumed, bytesRemaining);
+        }
+        unwrapInputBuffer.position(0);
+        unwrapInputBuffer.limit(bytesRemaining);
+        return result;
     }
 
     private int writeToSocket(int bytesToSend) {

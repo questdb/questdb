@@ -35,17 +35,16 @@ import io.questdb.std.str.DirectUtf8String;
  */
 public abstract class AbstractChunkedResponse implements Response, Fragment {
     private final static int CRLF_LEN = 2;
-    // 15 significant hex digits stay below 2^60, so a chunk size can never wrap a long
     private static final int MAX_CHUNK_SIZE_HEX_DIGITS = 15;
     private static final int STATE_CHUNK_DATA = 1;
     private static final int STATE_CHUNK_DATA_END = 2;
     private static final int STATE_CHUNK_SIZE = 0;
+    private static final int STATE_DONE = 3;
     private final long bufHi;
     private final long bufLo;
     private final DirectUtf8String chunkSize = new DirectUtf8String();
     private final int defaultTimeout;
     long available;
-    // declared chunk sizes so far, checked against maxResponseBodySize
     long bytesReceived;
     long consumed = 0;
     long dataAddr;
@@ -76,19 +75,9 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
     /**
      * Begins processing a new chunk of response data.
      *
-     * @param lo the low address of the data
-     * @param hi the high address of the data
-     */
-    public void begin(long lo, long hi) {
-        begin(lo, hi, Long.MAX_VALUE);
-    }
-
-    /**
-     * Begins processing a new chunked body.
-     *
      * @param lo                  the low address of the data
      * @param hi                  the high address of the data
-     * @param maxResponseBodySize the largest total of chunk sizes the body may declare
+     * @param maxResponseBodySize the most body bytes the response may carry across all chunks
      */
     public void begin(long lo, long hi, long maxResponseBodySize) {
         this.maxResponseBodySize = maxResponseBodySize;
@@ -114,19 +103,17 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
         return dataAddr;
     }
 
-    /**
-     * Returns the next body fragment, or null after the last chunk. A non-negative {@code timeout} bounds the
-     * whole call; a negative one waits without a deadline.
-     */
     @Override
     public Fragment recv(int timeout) {
+        if (state == STATE_DONE) {
+            return null;
+        }
         final boolean isBounded = timeout >= 0;
-        final long deadlineNanos = isBounded ? System.nanoTime() + timeout * 1_000_000L : 0;
+        final long deadlineNanos = isBounded ? System.nanoTime() + timeout * 1_000_000L : 0L;
         while (true) {
             if (receive || dataLo == dataHi) {
                 compactBuffer();
                 if (dataHi == bufHi) {
-                    // a full buffer without a complete chunk-size line would ask the socket for 0 bytes forever
                     throw HttpClientException.instance("malformed chunk size");
                 }
                 dataHi += recvOrDie(dataHi, bufHi, isBounded ? AbstractResponse.remainingMillisOrDie(deadlineNanos) : timeout);
@@ -228,14 +215,16 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
                     // we have to have two bytes here
                     if (dataLo < dataHi && (dataHi - dataLo) >= CRLF_LEN) {
                         if (getByte(dataLo) == '\r' && getByte(dataLo + 1) == '\n') {
-                            state = STATE_CHUNK_SIZE;
                             dataLo += CRLF_LEN;
                             receive = false;
                             // we had to consume the tail CRLF after the last chunk
                             // not to leave garbage in the recv buffer
                             if (size == 0) {
+                                state = STATE_DONE;
+                                onResponseComplete(dataLo < dataHi);
                                 return null;
                             }
+                            state = STATE_CHUNK_SIZE;
                             break;
                         } else {
                             throw HttpClientException.instance("malformed chunk");
@@ -283,6 +272,9 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
         assert addr >= bufLo;
         assert addr < bufHi;
         return Unsafe.getByte(addr);
+    }
+
+    protected void onResponseComplete(boolean hasTrailingBytes) {
     }
 
     /**

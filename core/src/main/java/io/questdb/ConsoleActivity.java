@@ -27,9 +27,6 @@ package io.questdb;
 import io.questdb.std.datetime.MicrosecondClock;
 import org.jetbrains.annotations.NotNull;
 
-/**
- * Remembers when the web console last reported that it delivered telemetry itself.
- */
 public class ConsoleActivity {
     private final MicrosecondClock clock;
     private volatile long lastDeliveryMicros = Long.MIN_VALUE;
@@ -38,18 +35,11 @@ public class ConsoleActivity {
         this.clock = clock;
     }
 
-    /**
-     * Returns true when a delivery at lastDeliveryMicros lies within windowMicros of nowMicros,
-     * in either direction. A backward step of the wall clock (an NTP correction) keeps the
-     * console active only while the step is within the window, so a large jump back does not
-     * silence telemetry. Long.MIN_VALUE means no delivery was recorded.
-     */
     public static boolean isWithinWindow(long lastDeliveryMicros, long nowMicros, long windowMicros) {
         if (lastDeliveryMicros == Long.MIN_VALUE || windowMicros < 0) {
             return false;
         }
         if (nowMicros >= lastDeliveryMicros) {
-            // the difference overflows to a negative value when the two are more than Long.MAX_VALUE apart
             final long elapsed = nowMicros - lastDeliveryMicros;
             return elapsed >= 0 && elapsed <= windowMicros;
         }

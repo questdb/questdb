@@ -39,8 +39,11 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.arr.DirectArray;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
@@ -60,6 +63,8 @@ import io.questdb.test.griffin.engine.TestBinarySequence;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class RecordChainTest extends AbstractCairoTest {
     public static final long SIZE_4M = 4 * 1024 * 1024L;
@@ -325,6 +330,102 @@ public class RecordChainTest extends AbstractCairoTest {
                     }
                 }
         );
+    }
+
+    @Test
+    public void testSymbolTableCacheResolvesOnceAndClearsOnReset() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sym_t (s1 SYMBOL, s2 SYMBOL)");
+            execute("INSERT INTO sym_t VALUES ('a', 'x'), ('b', 'y'), (NULL, 'z'), ('a', NULL)");
+            try (TableReader reader = getReader("sym_t")) {
+                entityColumnFilter.of(reader.getMetadata().getColumnCount());
+                final RecordSink recordSink = RecordSinkFactory.getInstance(configuration, asm, reader.getMetadata(), entityColumnFilter);
+                try (
+                        RecordChain chain = new RecordChain(reader.getMetadata(), recordSink, 4 * 1024 * 1024L, Integer.MAX_VALUE);
+                        TestTableReaderRecordCursor cursor = new TestTableReaderRecordCursor().of(reader)
+                ) {
+                    final AtomicInteger s1Lookups = new AtomicInteger();
+                    final AtomicInteger s2Lookups = new AtomicInteger();
+                    final ObjList<NullIncludingSymbolTable> wrapped = new ObjList<>();
+                    final SymbolTableSource countingSource = new SymbolTableSource() {
+                        @Override
+                        public SymbolTable getSymbolTable(int columnIndex) {
+                            if (columnIndex == 0) {
+                                s1Lookups.incrementAndGet();
+                                return NullIncludingSymbolTable.wrapBorrowed(cursor.getSymbolTable(0), 0, wrapped);
+                            }
+                            if (columnIndex == 1) {
+                                s2Lookups.incrementAndGet();
+                                return cursor.getSymbolTable(1);
+                            }
+                            return null;
+                        }
+
+                        @Override
+                        public SymbolTable newSymbolTable(int columnIndex) {
+                            return cursor.newSymbolTable(columnIndex);
+                        }
+                    };
+
+                    final Record srcRecord = cursor.getRecord();
+                    long offset = -1L;
+                    while (cursor.hasNext()) {
+                        offset = chain.put(srcRecord, offset);
+                    }
+
+                    chain.setSymbolTableResolver(countingSource);
+                    final Record rec = chain.getRecord();
+                    final String[] expectedS1 = {"a", "b", null, "a"};
+                    final String[] expectedS2 = {"x", "y", "z", null};
+
+                    // First full pass: each symbol column resolves once across all getSymA/getSymB reads.
+                    chain.toTop();
+                    int idx = 0;
+                    while (chain.hasNext()) {
+                        TestUtils.assertEquals(expectedS1[idx], rec.getSymA(0));
+                        TestUtils.assertEquals(expectedS1[idx], rec.getSymB(0));
+                        TestUtils.assertEquals(expectedS2[idx], rec.getSymA(1));
+                        TestUtils.assertEquals(expectedS2[idx], rec.getSymB(1));
+                        idx++;
+                    }
+                    Assert.assertEquals(4, idx);
+                    Assert.assertEquals(1, s1Lookups.get());
+                    Assert.assertEquals(1, s2Lookups.get());
+
+                    // Re-reading without reset must still hit the cached tables (no extra lookups).
+                    chain.toTop();
+                    while (chain.hasNext()) {
+                        rec.getSymA(0);
+                        rec.getSymA(1);
+                    }
+                    Assert.assertEquals(1, s1Lookups.get());
+                    Assert.assertEquals(1, s2Lookups.get());
+
+                    // Resetting the resolver invalidates the cache.
+                    chain.setSymbolTableResolver(countingSource);
+                    chain.toTop();
+                    Assert.assertTrue(chain.hasNext());
+                    TestUtils.assertEquals("a", rec.getSymA(0));
+                    TestUtils.assertEquals("x", rec.getSymA(1));
+                    Assert.assertEquals(2, s1Lookups.get());
+                    Assert.assertEquals(2, s2Lookups.get());
+
+                    // Clearing the chain also invalidates the cache.
+                    chain.clear();
+                    cursor.toTop();
+                    offset = -1L;
+                    while (cursor.hasNext()) {
+                        offset = chain.put(srcRecord, offset);
+                    }
+                    chain.toTop();
+                    Assert.assertTrue(chain.hasNext());
+                    TestUtils.assertEquals("a", rec.getSymA(0));
+                    TestUtils.assertEquals("x", rec.getSymA(1));
+                    Assert.assertEquals(3, s1Lookups.get());
+                    Assert.assertEquals(3, s2Lookups.get());
+                }
+            }
+        });
     }
 
     private static void populateChain(RecordChain chain, TableReader reader) {

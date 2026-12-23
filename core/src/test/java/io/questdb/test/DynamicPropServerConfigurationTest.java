@@ -48,6 +48,7 @@ import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
 import io.questdb.cutlass.http.HttpRequestHandler;
 import io.questdb.cutlass.http.HttpRequestHandlerFactory;
 import io.questdb.cutlass.http.HttpServer;
+import io.questdb.cutlass.http.HttpServerConfiguration;
 import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.http.client.HttpClientException;
 import io.questdb.cutlass.http.client.HttpClientFactory;
@@ -769,6 +770,44 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                         "{\"query\":\"select length('qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq');\",\"columns\":[{\"name\":\"length('qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[150]],\"count\":1}",
                         query
                 );
+            }
+        });
+    }
+
+    @Test
+    public void testHttpRecvTimeSliceReload() throws Exception {
+        assertMemoryLeak(() -> {
+            try (FileWriter w = new FileWriter(serverConf)) {
+                w.write("http.net.bind.to=0.0.0.0:9001\n");
+            }
+
+            try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                serverMain.start();
+                final HttpServerConfiguration httpConfig = serverMain.getConfiguration().getHttpServerConfiguration();
+                Assert.assertEquals(HttpServerConfiguration.DEFAULT_RECV_TIME_SLICE_MILLIS, httpConfig.getRecvTimeSliceMillis());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("http.net.bind.to=0.0.0.0:9001\n");
+                    w.write("http.recv.time.slice=3\n");
+                }
+                assertReloadConfigEventually();
+                // a plain number without a unit is in milliseconds
+                Assert.assertEquals(3, httpConfig.getRecvTimeSliceMillis());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("http.net.bind.to=0.0.0.0:9001\n");
+                    w.write("http.recv.time.slice=1s\n");
+                }
+                assertReloadConfigEventually();
+                Assert.assertEquals(1_000, httpConfig.getRecvTimeSliceMillis());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("http.net.bind.to=0.0.0.0:9001\n");
+                    w.write("http.recv.time.slice=500us\n");
+                }
+                assertReloadConfigEventually();
+                // the value has millisecond precision
+                Assert.assertEquals(0, httpConfig.getRecvTimeSliceMillis());
             }
         });
     }
@@ -2276,6 +2315,30 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
 
                 int capacity = serverMain.getConfiguration().getCairoConfiguration().getSqlJitMaxInListSizeThreshold();
                 Assert.assertEquals(1000, capacity);
+            }
+        });
+    }
+
+    @Test
+    public void testSqlLegacyPlannerEnabled() throws Exception {
+        assertMemoryLeak(() -> {
+            try (ServerMain serverMain = new ServerMain(getBootstrap())) {
+                serverMain.start();
+                Assert.assertFalse(serverMain.getConfiguration().getCairoConfiguration().isSqlLegacyPlannerEnabled());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("cairo.sql.legacy.planner.enabled=true\n");
+                }
+                assertReloadConfigEventually();
+                Assert.assertTrue(serverMain.getConfiguration().getCairoConfiguration().isSqlLegacyPlannerEnabled());
+                // the engine, whose configuration its compilers read, sees the reloaded value
+                Assert.assertTrue(serverMain.getEngine().getConfiguration().isSqlLegacyPlannerEnabled());
+
+                try (FileWriter w = new FileWriter(serverConf)) {
+                    w.write("cairo.sql.legacy.planner.enabled=false\n");
+                }
+                assertReloadConfigEventually();
+                Assert.assertFalse(serverMain.getEngine().getConfiguration().isSqlLegacyPlannerEnabled());
             }
         });
     }

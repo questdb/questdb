@@ -442,6 +442,9 @@ public class ShowTableStorageTest extends AbstractCairoTest {
     @Test
     public void testNonWalDdlBusyWhileReadingTxnAndDiskSize() throws Exception {
         final FileStepHookFilesFacade ff = new FileStepHookFilesFacade();
+        // a stopped clock never closes the racy window, so the cache keeps no partition size and every step's
+        // file op runs however long a hook stalls
+        setCurrentMicros(System.currentTimeMillis() * 1000L);
         assertMemoryLeak(ff, () -> {
             createTable("x", false);
             final String dirName = engine.verifyTableName("x").getDirName();

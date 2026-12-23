@@ -46,6 +46,7 @@ import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.lv.LiveViewStateStore;
 import io.questdb.cairo.lv.WalSegmentPageFrameCursor;
 import io.questdb.cairo.pool.PoolListener;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.ReadOnlySecurityContext;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.Record;
@@ -73,6 +74,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -517,6 +519,67 @@ public class LiveViewTest extends AbstractLiveViewTest {
             execute("CREATE LIVE VIEW IF NOT EXISTS lv FLUSH EVERY 1s START FROM NOW AS " +
                     "SELECT val, ts, count(*) OVER (PARTITION BY 0 ORDER BY ts ROWS BETWEEN 1000000 PRECEDING AND CURRENT ROW) AS rn FROM base");
             execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testCreateLiveViewLegacyRejectsDeniedBaseColumns() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (val INT, unused INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            final String sql = """
+                    CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS
+                    SELECT val, ts, count(*) OVER (PARTITION BY 0 ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS rn
+                    FROM base
+                    """;
+            try (SqlExecutionContext ctx = new SqlExecutionContextImpl(engine, 1).with(new AllowAllSecurityContext() {
+                @Override
+                public void authorizeSelect(TableToken table, @NotNull ObjList<CharSequence> columns) {
+                    throw CairoException.authorization().put("denied ").put(table.getTableName()).put(columns.toString());
+                }
+            })) {
+                try {
+                    engine.execute(sql, ctx);
+                    Assert.fail("CREATE LIVE VIEW must check the base columns before creating the view");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isAuthorizationError());
+                    TestUtils.assertEquals("denied base[val,ts]", e.getFlyweightMessage());
+                }
+                Assert.assertNull(engine.getTableTokenIfExists("lv"));
+            }
+            execute(sql);
+            Assert.assertTrue(engine.verifyTableName("lv").isLiveView());
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testCreateLiveViewIfNotExistsWithNameTakenAfterItsCheck() throws Exception {
+        // IF NOT EXISTS found the name free, and another session took it before the view was made: a live view
+        // satisfies IF NOT EXISTS, while a table fails the CREATE, and either stays as it is
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (val INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            final String create = "CREATE LIVE VIEW IF NOT EXISTS lv FLUSH EVERY 1s START FROM NOW AS " +
+                    "SELECT val, ts, count(*) OVER (PARTITION BY 0 ORDER BY ts ROWS BETWEEN 1000000 PRECEDING AND CURRENT ROW) AS rn FROM base";
+            try (SqlExecutionContext staleContext = newContextMissing("lv")) {
+                execute("CREATE TABLE lv (val INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+                final TableToken tableToken = engine.verifyTableName("lv");
+                try {
+                    execute(create, staleContext);
+                    Assert.fail("expected to fail: " + create);
+                } catch (SqlException e) {
+                    Assert.assertEquals(31, e.getPosition());
+                    TestUtils.assertEquals("table or view with the requested name already exists", e.getFlyweightMessage());
+                }
+                Assert.assertEquals(tableToken, engine.verifyTableName("lv"));
+                execute("DROP TABLE lv");
+
+                execute(create.replace(" IF NOT EXISTS", ""));
+                final TableToken viewToken = engine.verifyTableName("lv");
+                execute(create, staleContext);
+                Assert.assertEquals(viewToken, engine.verifyTableName("lv"));
+                execute("DROP LIVE VIEW lv");
+            }
         });
     }
 
@@ -3494,6 +3557,38 @@ public class LiveViewTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testRefreshWithWhereSubqueryOverGrowingJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(0);
+            execute("CREATE TABLE base (ts TIMESTAMP, x INT, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE a (k INT, s SYMBOL)");
+            execute("CREATE TABLE b (k INT)");
+            execute("INSERT INTO a VALUES (1, 'base'), (2, 'other'), (3, 'x')");
+            execute("INSERT INTO b SELECT x::INT FROM long_sequence(9)");
+            // the join of the subquery hashes the 3 rows of a, a choice its scans keep while a holds at most 10 rows
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS SELECT ts, x, count(*) OVER (PARTITION BY g ORDER BY ts "
+                    + "ROWS BETWEEN 1_000_000 PRECEDING AND CURRENT ROW) AS rn FROM base WHERE g IN (SELECT a.s FROM a JOIN b ON a.k = b.k)");
+            execute("INSERT INTO base VALUES ('2026-01-01T00:00:01.000000Z', 10, 'base')");
+            drainWalQueue();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToCompletion(job, "lv");
+                driveRefreshToQuiescence(job);
+                // the refresh keeps the compiled build side once a outgrows those row counts
+                execute("INSERT INTO a SELECT (x + 3)::INT, 'n' || x FROM long_sequence(20)");
+                execute("INSERT INTO base VALUES ('2026-01-01T00:00:02.000000Z', 20, 'base'), ('2026-01-01T00:00:03.000000Z', 30, 'other')");
+                driveRefreshToQuiescence(job);
+                assertNoRefreshFaults("lv");
+                assertQuery("SELECT x, rn FROM lv ORDER BY ts").noLeakCheck().expectSize().returns("""
+                        x\trn
+                        10\t1
+                        20\t2
+                        30\t1
+                        """);
+            }
+        });
+    }
+
+    @Test
     public void testRefreshWithSymbolColumnComparisonHandlesNullOnlyColumn() throws Exception {
         // Edge-case coverage for raw-WAL SYMBOL equality: the right column b carries a
         // committed NULL but zero distinct non-NULL symbols before the view exists, and the
@@ -3695,7 +3790,7 @@ public class LiveViewTest extends AbstractLiveViewTest {
         // DeferredSingleSymbolFilterPageFrameRecordCursorFactory whose predicate lives in the
         // row cursor, invisible to the incremental refresh path (which applies only the residual
         // filter Function). Before the fix the view admitted every base row - including sym='b' -
-        // because the intended WhereClauseParser.useIndexedSymbolFilters guard was never read.
+        // because nothing suppressed indexed-symbol key extraction for a live view compile.
         // Suppressing indexed-symbol key extraction during live view compilation now leaves the
         // predicate as a residual filter the refresh applies, so only sym='a' rows survive and rn
         // advances only for survivors (identical to the non-indexed WHERE val > 5 case above).
@@ -3751,7 +3846,7 @@ public class LiveViewTest extends AbstractLiveViewTest {
         // testRefreshWithPatternFilterOnIndexedSymbolCachedWindowShape covers.
         //
         // The gate now skips the symbol-pattern index for a live view compile, exactly as
-        // WhereClauseParser suppresses indexed-symbol key extraction there, so the planner emits
+        // ScanFactoryGenerator suppresses indexed-symbol key extraction there, so the planner emits
         // the plain filter-over-full-scan shape the refresh path handles - the same shape the
         // unindexed twin testRefreshWithPatternFilterOnSymbol already gets.
         assertMemoryLeak(() -> {

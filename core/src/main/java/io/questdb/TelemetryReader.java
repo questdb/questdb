@@ -36,17 +36,14 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
-import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlCompiler;
-import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
-import io.questdb.log.Log;
-import io.questdb.log.LogFactory;
+import io.questdb.mp.Job;
 import io.questdb.std.Chars;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
@@ -60,44 +57,34 @@ import io.questdb.tasks.TelemetryTask;
 import io.questdb.tasks.TelemetryWalTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
-/**
- * Reads the local telemetry tables for the telemetry sender. Each read closes its cursor before
- * returning, so no table reader stays open across a network call.
- */
-public class TelemetryReader implements QuietCloseable {
+public final class TelemetryReader implements QuietCloseable {
     private static final String INSTANCE_SQL = "SELECT id, enabled, version, os, package, instance_name, instance_type, instance_desc FROM "
             + TelemetryConfigLogger.TELEMETRY_CONFIG_TABLE_NAME
             + " LIMIT -1";
-    private static Log LOG = LogFactory.getLog(TelemetryReader.class);
+
     private final BindVariableServiceImpl bindVariableService;
     private final NetworkSqlExecutionCircuitBreaker circuitBreaker;
     private final CairoEngine engine;
     private final SqlExecutionContextImpl executionContext;
     private final String usageSql;
     private RecordCursor activeCursor;
+    private @NotNull Job.WorkerContext activeWorkerContext = Job.RUNNING_STATUS;
     private RecordCursorFactory instanceFactory;
     private RecordCursorFactory usageFactory;
 
     public TelemetryReader(@NotNull CairoEngine engine, long queryTimeoutMillis) {
-        this(engine, queryTimeoutMillis, null);
-    }
-
-    @TestOnly
-    public TelemetryReader(
-            @NotNull CairoEngine engine,
-            long queryTimeoutMillis,
-            @Nullable MillisecondClock circuitBreakerClock
-    ) {
         this.engine = engine;
         final CairoConfiguration configuration = engine.getConfiguration();
         this.usageSql = buildUsageSql(configuration.getSystemTableNamePrefix());
         this.bindVariableService = new BindVariableServiceImpl(configuration);
         final SqlExecutionCircuitBreakerConfiguration baseConfiguration = configuration.getCircuitBreakerConfiguration();
-        final MillisecondClock clock = circuitBreakerClock != null ? circuitBreakerClock : baseConfiguration.getClock();
-        // fd -1 has no connection to probe, so only the clock, the timeout and the throttle matter
         this.circuitBreaker = new NetworkSqlExecutionCircuitBreaker(engine, new DefaultSqlExecutionCircuitBreakerConfiguration() {
+            @Override
+            public long getCircuitBreakerConnectionCheckThrottle() {
+                return 0L;
+            }
+
             @Override
             public int getCircuitBreakerThrottle() {
                 return baseConfiguration.getCircuitBreakerThrottle();
@@ -105,17 +92,20 @@ public class TelemetryReader implements QuietCloseable {
 
             @Override
             public @NotNull MillisecondClock getClock() {
-                return clock;
+                return baseConfiguration.getClock();
             }
 
             @Override
             public long getQueryTimeout() {
                 return queryTimeoutMillis;
             }
-        }).of(-1);
-        // single-threaded: the sender runs on its own worker and must not use the shared query pool
+        }) {
+            @Override
+            protected boolean testConnection(long fd) {
+                return activeWorkerContext.isTerminating();
+            }
+        }.of(-1);
         this.executionContext = new SqlExecutionContextImpl(engine, 0) {
-            // keeps Enterprise view auditing from wrapping the compiled factory
             @Override
             public boolean isBackgroundJob() {
                 return true;
@@ -128,7 +118,6 @@ public class TelemetryReader implements QuietCloseable {
 
             @Override
             public void storeTelemetry(short event, short origin) {
-                // reading telemetry must not write telemetry rows
             }
         };
         this.executionContext.with(
@@ -138,6 +127,34 @@ public class TelemetryReader implements QuietCloseable {
                 -1,
                 circuitBreaker
         );
+    }
+
+    public static String buildUsageSql(CharSequence systemTableNamePrefix) {
+        final String walTable = "\"" + systemTableNamePrefix + TelemetryWalTask.TABLE_NAME + "\"";
+        // Put the SAMPLE BY subquery on the left of CROSS JOIN so long_sequence(3) rewinds in memory
+        // instead of re-scanning the WAL telemetry table three times per cycle.
+        // The collector takes lastUpdated from the last row, which may be a WAL summary rather than a raw event.
+        return """
+                SELECT * FROM (
+                    SELECT created::long, (x * 1000)::short, case x when 1 then rowsK when 2 then requests else latencyMax end FROM (
+                        (
+                            SELECT
+                                created,
+                                case when r > 32_767 or r < 0 then 32_767::short else r::short end AS rowsK,
+                                case when c > 32_767 or c < 0 then 32_767::short else c::short end AS requests,
+                                case when l > 32_767 then 32_767::short when l < 0 then 0::short else l::short end AS latencyMax
+                            FROM (
+                                SELECT created, ceil(sum(rowCount) / 1000.0) AS r, count() AS c, max(latency) / 1000.0 AS l
+                                FROM %1$s WHERE created >= $1 AND created < $2 AND rowCount > 0 SAMPLE BY 1h ALIGN TO CALENDAR
+                            )
+                        ) CROSS JOIN long_sequence(3)
+                    )
+                    UNION ALL
+                    SELECT created::long, event, origin FROM (
+                        SELECT created, event, origin FROM %2$s WHERE created >= $1 AND created < $2 LIMIT -10_000
+                    )
+                ) ORDER BY 1 ASC
+                """.formatted(walTable, TelemetryTask.TABLE_NAME);
     }
 
     @Override
@@ -156,37 +173,27 @@ public class TelemetryReader implements QuietCloseable {
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    public void closeCursors() {
-        final RecordCursor cursor = activeCursor;
-        activeCursor = null;
-        Misc.free(cursor);
-    }
-
-    @TestOnly
-    public SqlExecutionContext getExecutionContext() {
-        return executionContext;
-    }
-
-    /**
-     * Reads the latest telemetry_config row into {@code out}. Returns EMPTY, with {@code out}
-     * cleared, when the table has no rows or the latest row has a null id.
-     */
-    public ReadStatus readInstanceConfig(@NotNull InstanceRow out) {
+    public ReadStatus readInstanceConfig(@NotNull InstanceRow out, @NotNull Job.WorkerContext workerContext) {
         out.clear();
-        if (engine.isClosing()) {
+        if (workerContext.isTerminating() || engine.isClosing()) {
             return ReadStatus.CLOSING;
         }
+        activeWorkerContext = workerContext;
         try {
             circuitBreaker.resetTimer();
             executionContext.initNow();
             if (instanceFactory == null) {
                 final RecordCursorFactory factory = compile(INSTANCE_SQL);
-                if (!hasExpectedInstanceSchema(factory.getMetadata())) {
-                    Misc.free(factory);
-                    LOG.debug().$("unexpected telemetry_config schema").$();
-                    return ReadStatus.TABLE_UNAVAILABLE;
+                try {
+                    if (!hasExpectedInstanceSchema(factory.getMetadata())) {
+                        Misc.free(factory);
+                        return ReadStatus.TABLE_UNAVAILABLE;
+                    }
+                    instanceFactory = factory;
+                } catch (Throwable th) {
+                    Misc.free(factory, th);
+                    throw th;
                 }
-                instanceFactory = factory;
             }
             final RecordCursor cursor = openCursor(instanceFactory);
             if (!cursor.hasNext()) {
@@ -199,42 +206,40 @@ public class TelemetryReader implements QuietCloseable {
             }
             out.id.copyFrom(id);
             out.isEnabled = record.getBool(1);
-            out.hasVersion = copyNullable(out.version, readSymbol(cursor, record, 2));
-            out.hasOs = copyNullable(out.os, readSymbol(cursor, record, 3));
-            out.hasPackageName = copyNullable(out.packageName, readSymbol(cursor, record, 4));
-            out.hasInstanceName = copyNullable(out.instanceName, readSymbol(cursor, record, 5));
-            out.hasInstanceType = copyNullable(out.instanceType, readSymbol(cursor, record, 6));
-            out.hasInstanceDesc = copyNullable(out.instanceDesc, readSymbol(cursor, record, 7));
+            out.hasVersion = copyNullable(out.version, record.getSymA(2));
+            out.hasOs = copyNullable(out.os, record.getSymA(3));
+            out.hasPackageName = copyNullable(out.packageName, record.getSymA(4));
+            out.hasInstanceName = copyNullable(out.instanceName, record.getSymA(5));
+            out.hasInstanceType = copyNullable(out.instanceType, record.getSymA(6));
+            out.hasInstanceDesc = copyNullable(out.instanceDesc, record.getSymA(7));
             return ReadStatus.OK;
-        } catch (TableReferenceOutOfDateException e) {
+        } catch (TableReferenceOutOfDateException | SqlException e) {
             out.clear();
-            return onTableGone(e.getFlyweightMessage(), true);
-        } catch (SqlException e) {
-            out.clear();
-            return onTableGone(e.getFlyweightMessage(), true);
+            return onTableGone(true);
         } catch (CairoException e) {
             out.clear();
-            return onCairoException(e, true);
+            return onCairoException(e, true, workerContext);
         } finally {
+            activeWorkerContext = Job.RUNNING_STATUS;
+            circuitBreaker.unsetTimer();
             closeCursors();
         }
     }
 
-    /**
-     * Streams the usage rows with {@code fromMicros <= created < toMicros} into {@code sink}
-     * in ascending source time. Pass {@code Long.MIN_VALUE} or {@code Long.MIN_VALUE + 1} for
-     * {@code fromMicros} when no lower bound is known. Returns OK when at least one row
-     * reached the sink, even if the sink stopped the scan early.
-     */
-    public ReadStatus readUsageRows(long fromMicros, long toMicros, @NotNull UsageRowSink sink) {
-        if (engine.isClosing()) {
+    public ReadStatus readUsageRows(
+            long fromMicros,
+            long toMicros,
+            @NotNull UsageRowSink sink,
+            @NotNull Job.WorkerContext workerContext
+    ) {
+        if (workerContext.isTerminating() || engine.isClosing()) {
             return ReadStatus.CLOSING;
         }
-        // LONG_NULL as a bind value would match no rows at all
-        final long boundFrom = fromMicros == Numbers.LONG_NULL ? Long.MIN_VALUE + 1 : fromMicros;
+        final long boundFrom = fromMicros == Numbers.LONG_NULL ? Long.MIN_VALUE + 1L : fromMicros;
         if (toMicros == Numbers.LONG_NULL || boundFrom >= toMicros) {
             return ReadStatus.EMPTY;
         }
+        activeWorkerContext = workerContext;
         try {
             circuitBreaker.resetTimer();
             executionContext.initNow();
@@ -242,12 +247,16 @@ public class TelemetryReader implements QuietCloseable {
             bindVariableService.setTimestamp(1, toMicros);
             if (usageFactory == null) {
                 final RecordCursorFactory factory = compile(usageSql);
-                if (!hasExpectedUsageSchema(factory.getMetadata())) {
-                    Misc.free(factory);
-                    LOG.debug().$("unexpected telemetry usage schema").$();
-                    return ReadStatus.TABLE_UNAVAILABLE;
+                try {
+                    if (!hasExpectedUsageSchema(factory.getMetadata())) {
+                        Misc.free(factory);
+                        return ReadStatus.TABLE_UNAVAILABLE;
+                    }
+                    usageFactory = factory;
+                } catch (Throwable th) {
+                    Misc.free(factory, th);
+                    throw th;
                 }
-                usageFactory = factory;
             }
             final RecordCursor cursor = openCursor(usageFactory);
             final Record record = cursor.getRecord();
@@ -257,45 +266,20 @@ public class TelemetryReader implements QuietCloseable {
                 if (!sink.onRow(record.getLong(0), record.getShort(1), record.getShort(2))) {
                     return ReadStatus.OK;
                 }
-                // stop before fetching more rows; the circuit breaker checks only every few rows
-                if (engine.isClosing()) {
+                if (workerContext.isTerminating() || engine.isClosing()) {
                     return ReadStatus.CLOSING;
                 }
             }
             return hasRows ? ReadStatus.OK : ReadStatus.EMPTY;
-        } catch (TableReferenceOutOfDateException e) {
-            return onTableGone(e.getFlyweightMessage(), false);
-        } catch (SqlException e) {
-            return onTableGone(e.getFlyweightMessage(), false);
+        } catch (TableReferenceOutOfDateException | SqlException e) {
+            return onTableGone(false);
         } catch (CairoException e) {
-            return onCairoException(e, false);
+            return onCairoException(e, false, workerContext);
         } finally {
+            activeWorkerContext = Job.RUNNING_STATUS;
+            circuitBreaker.unsetTimer();
             closeCursors();
         }
-    }
-
-    private static String buildUsageSql(CharSequence systemTableNamePrefix) {
-        final String walTable = "\"" + systemTableNamePrefix + TelemetryWalTask.TABLE_NAME + "\"";
-        // The collector takes lastUpdated from the last row, even when only WAL has data in the latest hour.
-        return """
-                SELECT * FROM (
-                    SELECT created::long, 1000::short, case when v > 32_767 or v < 0 then 32_767::short else v::short end FROM (
-                        SELECT created, ceil(sum(rowCount) / 1000.0) AS v FROM %1$s WHERE created >= $1 AND created < $2 AND rowCount > 0 SAMPLE BY 1h ALIGN TO CALENDAR
-                    )
-                    UNION ALL
-                    SELECT created::long, 2000::short, case when v > 32_767 or v < 0 then 32_767::short else v::short end FROM (
-                        SELECT created, count() AS v FROM %1$s WHERE created >= $1 AND created < $2 AND rowCount > 0 SAMPLE BY 1h ALIGN TO CALENDAR
-                    )
-                    UNION ALL
-                    SELECT created::long, 3000::short, case when v > 32_767 or v < 0 then 32_767::short else v::short end FROM (
-                        SELECT created, max(latency) / 1000.0 AS v FROM %1$s WHERE created >= $1 AND created < $2 AND rowCount > 0 SAMPLE BY 1h ALIGN TO CALENDAR
-                    )
-                    UNION ALL
-                    SELECT created::long, event, origin FROM (
-                        SELECT created, event, origin FROM %2$s WHERE created >= $1 AND created < $2 LIMIT -10_000
-                    )
-                ) ORDER BY 1 ASC
-                """.formatted(walTable, TelemetryTask.TABLE_NAME);
     }
 
     private static boolean copyNullable(StringSink sink, @Nullable CharSequence value) {
@@ -307,7 +291,6 @@ public class TelemetryReader implements QuietCloseable {
         return true;
     }
 
-    // the SELECT list fixes the column count; a table can still change the column types
     private static boolean hasExpectedInstanceSchema(RecordMetadata metadata) {
         if (ColumnType.tagOf(metadata.getColumnType(0)) != ColumnType.LONG256
                 || ColumnType.tagOf(metadata.getColumnType(1)) != ColumnType.BOOLEAN) {
@@ -321,20 +304,15 @@ public class TelemetryReader implements QuietCloseable {
         return true;
     }
 
-    // created::long is always LONG; the UNION ALL widens code and value when the telemetry columns are wider
     private static boolean hasExpectedUsageSchema(RecordMetadata metadata) {
         return ColumnType.tagOf(metadata.getColumnType(1)) == ColumnType.SHORT
                 && ColumnType.tagOf(metadata.getColumnType(2)) == ColumnType.SHORT;
     }
 
-    // record.getSymA() allocates a symbol table view per cursor open; the key lookup does not
-    private static @Nullable CharSequence readSymbol(RecordCursor cursor, Record record, int columnIndex) {
-        final SymbolTable symbolTable = cursor.getSymbolTable(columnIndex);
-        if (symbolTable != null && symbolTable.supportsKeyValueAccess()) {
-            final int key = record.getInt(columnIndex);
-            return key == SymbolTable.VALUE_IS_NULL ? null : symbolTable.valueOf(key);
-        }
-        return record.getSymA(columnIndex);
+    private void closeCursors() {
+        final RecordCursor cursor = activeCursor;
+        activeCursor = null;
+        Misc.free(cursor);
     }
 
     private RecordCursorFactory compile(CharSequence sql) throws SqlException {
@@ -343,7 +321,6 @@ public class TelemetryReader implements QuietCloseable {
         }
     }
 
-    // Closes the cursor before its factory. With a primary failure, cleanup failures attach to it.
     private void freeFactory(boolean isInstanceQuery, @Nullable Throwable primary) {
         final RecordCursor cursor = activeCursor;
         activeCursor = null;
@@ -362,25 +339,18 @@ public class TelemetryReader implements QuietCloseable {
         }
     }
 
-    private ReadStatus onCairoException(CairoException e, boolean isInstanceQuery) {
-        final String query = isInstanceQuery ? "instance" : "usage";
+    private ReadStatus onCairoException(CairoException e, boolean isInstanceQuery, Job.WorkerContext workerContext) {
         if (e.isInterruption()) {
-            // closing never reverts, and nothing else holds this breaker to cancel it
-            if (engine.isClosing()) {
-                LOG.debug().$("telemetry query cancelled [query=").$(query).I$();
+            if (workerContext.isTerminating() || engine.isClosing()) {
                 return ReadStatus.CLOSING;
             }
-            LOG.debug().$("telemetry query timed out [query=").$(query).I$();
             return ReadStatus.TIMED_OUT;
         }
         if (e instanceof EntryLockedException || e instanceof EntryUnavailableException) {
-            // the table is busy for now; keep the compiled factory
-            final CharSequence message = e.getFlyweightMessage();
-            LOG.debug().$("telemetry table busy [query=").$(query).$(", msg=").$safe(message).I$();
             return ReadStatus.TABLE_UNAVAILABLE;
         }
         if (e.isTableDoesNotExist() || e.isTableDropped() || e.isTableSuspended()) {
-            return onTableGone(e.getFlyweightMessage(), isInstanceQuery);
+            return onTableGone(isInstanceQuery);
         }
         if (e.isCritical()) {
             freeFactory(isInstanceQuery, e);
@@ -388,23 +358,30 @@ public class TelemetryReader implements QuietCloseable {
         throw e;
     }
 
-    private ReadStatus onTableGone(CharSequence message, boolean isInstanceQuery) {
+    private ReadStatus onTableGone(boolean isInstanceQuery) {
         freeFactory(isInstanceQuery, null);
-        final String query = isInstanceQuery ? "instance" : "usage";
-        LOG.debug().$("telemetry table unavailable [query=").$(query).$(", msg=").$safe(message).I$();
         return ReadStatus.TABLE_UNAVAILABLE;
     }
 
     private RecordCursor openCursor(RecordCursorFactory factory) throws SqlException {
-        // QueryProgress registers every open in the query registry and logs failures at ERROR
+        // Unwrap QueryProgress so background telemetry queries do not appear in query_activity() / QueryRegistry.
         final RecordCursorFactory base = factory instanceof QueryProgress progress ? progress.getBaseFactory() : factory;
         return activeCursor = base.getCursor(executionContext);
     }
 
-    /**
-     * Reusable holder for the latest telemetry_config row. Nullable symbol columns keep null
-     * distinct from the empty string.
-     */
+    public enum ReadStatus {
+        OK,
+        EMPTY,
+        TABLE_UNAVAILABLE,
+        TIMED_OUT,
+        CLOSING
+    }
+
+    @FunctionalInterface
+    public interface UsageRowSink {
+        boolean onRow(long createdMicros, short code, short value);
+    }
+
     public static final class InstanceRow implements Mutable {
         public final Long256Impl id = new Long256Impl();
         private final StringSink instanceDesc = new StringSink();
@@ -454,12 +431,12 @@ public class TelemetryReader implements QuietCloseable {
         public boolean equalsRow(@NotNull InstanceRow other) {
             return isEnabled == other.isEnabled
                     && id.equals(other.id)
-                    && equalsNullable(getVersion(), other.getVersion())
-                    && equalsNullable(getOs(), other.getOs())
-                    && equalsNullable(getPackageName(), other.getPackageName())
-                    && equalsNullable(getInstanceName(), other.getInstanceName())
-                    && equalsNullable(getInstanceType(), other.getInstanceType())
-                    && equalsNullable(getInstanceDesc(), other.getInstanceDesc());
+                    && Chars.equalsNullable(getVersion(), other.getVersion())
+                    && Chars.equalsNullable(getOs(), other.getOs())
+                    && Chars.equalsNullable(getPackageName(), other.getPackageName())
+                    && Chars.equalsNullable(getInstanceName(), other.getInstanceName())
+                    && Chars.equalsNullable(getInstanceType(), other.getInstanceType())
+                    && Chars.equalsNullable(getInstanceDesc(), other.getInstanceDesc());
         }
 
         public @Nullable CharSequence getInstanceDesc() {
@@ -485,32 +462,5 @@ public class TelemetryReader implements QuietCloseable {
         public @Nullable CharSequence getVersion() {
             return hasVersion ? version : null;
         }
-
-        private static boolean equalsNullable(@Nullable CharSequence a, @Nullable CharSequence b) {
-            return a == null ? b == null : b != null && Chars.equals(a, b);
-        }
-    }
-
-    public enum ReadStatus {
-        // at least one row read, or the usage sink stopped the scan early
-        OK,
-        // no rows, or the latest telemetry_config row has a null id
-        EMPTY,
-        // a table is missing, dropped, suspended, busy or changed; the caller skips the cycle
-        TABLE_UNAVAILABLE,
-        // the query timed out; the caller fails the cycle with backoff
-        TIMED_OUT,
-        // the engine is shutting down or the query was cancelled
-        CLOSING
-    }
-
-    @FunctionalInterface
-    public interface UsageRowSink {
-        /**
-         * Receives each usage row in ascending source time.
-         *
-         * @return true to continue, false to stop the scan
-         */
-        boolean onRow(long createdMicros, short code, short value);
     }
 }

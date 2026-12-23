@@ -1827,7 +1827,12 @@ public class MatViewFuzzOpGeneratorCoverageTest {
         }
 
         private boolean hasDroppedColumn() {
-            return isDropped.getTrueCount() > 0;
+            for (int i = 0, n = isDropped.size(); i < n; i++) {
+                if (isDropped.get(i)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         // A dropped slot comes before the slot of the view's column.

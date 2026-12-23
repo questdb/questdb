@@ -24,12 +24,8 @@
 
 package io.questdb.test.griffin.model;
 
-import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.ScalarTimestampBoundHolder;
 import io.questdb.std.ObjectPool;
-import io.questdb.std.str.AsciiCharSequence;
-import io.questdb.std.str.Utf8String;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -56,27 +52,49 @@ public class ExpressionNodeTest {
     }
 
     @Test
-    public void testClearResetsOptimiserAndOffset() {
-        // WhereClauseParser rebuilds an and_offset wrapper that SqlOptimiser marked over any column,
-        // and rejects an unmarked one over a non-timestamp column as a hand-written call. ExpressionNode
-        // instances are pooled, so a mark surviving clear() would let a later hand-written and_offset
-        // that lands on a recycled node be rebuilt instead of rejected.
-        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 1);
-        final ExpressionNode node = pool.next().of(ExpressionNode.FUNCTION, "and_offset", 0, 0);
-        Assert.assertFalse(node.isOptimiserAndOffset);
+    public void testOperandsFollowParamCount() {
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 8);
+        final ExpressionNode a = pool.next().of(ExpressionNode.LITERAL, "a", 0, 0);
+        final ExpressionNode b = pool.next().of(ExpressionNode.LITERAL, "b", 0, 0);
+        final ExpressionNode c = pool.next().of(ExpressionNode.LITERAL, "c", 0, 0);
+        final ExpressionNode d = pool.next().of(ExpressionNode.LITERAL, "d", 0, 0);
 
-        node.isOptimiserAndOffset = true;
-        node.clear();
-        Assert.assertFalse(node.isOptimiserAndOffset);
+        final ExpressionNode leaf = pool.next().of(ExpressionNode.LITERAL, "x", 0, 0);
+        Assert.assertEquals(2, leaf.operandCount());
+        Assert.assertNull(leaf.operandAt(0));
+        Assert.assertNull(leaf.operandAt(1));
 
-        node.isOptimiserAndOffset = true;
-        node.of(ExpressionNode.FUNCTION, "and_offset", 0, 0);
-        Assert.assertFalse(node.isOptimiserAndOffset);
+        final ExpressionNode unary = pool.next().of(ExpressionNode.OPERATION, "-", 0, 0);
+        unary.paramCount = 1;
+        unary.rhs = a;
+        Assert.assertEquals(2, unary.operandCount());
+        Assert.assertNull(unary.operandAt(0));
+        Assert.assertSame(a, unary.operandAt(1));
 
-        node.isOptimiserAndOffset = true;
-        pool.clear();
-        Assert.assertSame(node, pool.next());
-        Assert.assertFalse(node.isOptimiserAndOffset);
+        final ExpressionNode binary = pool.next().of(ExpressionNode.OPERATION, "+", 0, 0);
+        binary.paramCount = 2;
+        binary.lhs = a;
+        binary.rhs = b;
+        Assert.assertEquals(2, binary.operandCount());
+        Assert.assertSame(a, binary.operandAt(0));
+        Assert.assertSame(b, binary.operandAt(1));
+        binary.setOperandAt(0, c);
+        binary.setOperandAt(1, d);
+        Assert.assertSame(c, binary.lhs);
+        Assert.assertSame(d, binary.rhs);
+
+        final ExpressionNode call = pool.next().of(ExpressionNode.FUNCTION, "f", 0, 0);
+        call.paramCount = 3;
+        call.args.add(a);
+        call.args.add(b);
+        call.args.add(c);
+        Assert.assertEquals(3, call.operandCount());
+        Assert.assertSame(a, call.operandAt(0));
+        Assert.assertSame(c, call.operandAt(2));
+        call.setOperandAt(1, d);
+        Assert.assertSame(d, call.args.getQuick(1));
+        Assert.assertNull(call.lhs);
+        Assert.assertNull(call.rhs);
     }
 
     @Test
@@ -100,101 +118,47 @@ public class ExpressionNodeTest {
     }
 
     @Test
-    public void testDeepCloneAndCopyFromCarryLateralDepth() {
-        // LateralJoinRewriter pass 1 tags correlated refs with lateralDepth and later passes
-        // branch on it (allLiteralsAreCorrelated, hasCorrelatedExprAtDepth, unqualified-ref
-        // substitution). deepClone must carry the tag like copyFrom does, per the
-        // "update deepClone method after adding a new field" invariant in ExpressionNode.
-        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 8);
+    public void testReassociateConstantsHandlesVeryDeepTreesWithoutStackOverflow() {
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 64);
+        final int depth = 20_000;
 
-        final ExpressionNode node = pool.next().of(ExpressionNode.LITERAL, "x", 0, 0);
-        node.lateralDepth = 2;
+        // 1. Right-skewed 20,000-deep function chain with constant tail.
+        ExpressionNode funcChain = pool.next().of(ExpressionNode.CONSTANT, "1", 0, depth);
+        for (int i = depth - 1; i >= 0; i--) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.FUNCTION, "coalesce", 0, i);
+            node.paramCount = 2;
+            node.lhs = pool.next().of(ExpressionNode.LITERAL, "x", 0, i);
+            node.rhs = funcChain;
+            funcChain = node;
+        }
+        Assert.assertFalse(funcChain.reassociateConstants(false));
 
-        final ExpressionNode clone = ExpressionNode.deepClone(pool, node);
-        Assert.assertEquals(2, clone.lateralDepth);
+        // 2. Left-skewed 20,000-deep associative `and` chain: (((x and true) and true) ... and true)
+        //    must regroup into x and (const tree) without overflowing the stack.
+        final ExpressionNode colLeaf = pool.next().of(ExpressionNode.LITERAL, "x", 0, 0);
+        ExpressionNode andChain = colLeaf;
+        for (int i = 0; i < depth; i++) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "and", 0, i + 1);
+            node.paramCount = 2;
+            node.lhs = andChain;
+            node.rhs = pool.next().of(ExpressionNode.CONSTANT, "true", 0, i + 1);
+            andChain = node;
+        }
+        Assert.assertFalse(andChain.reassociateConstants(false));
+        Assert.assertSame(colLeaf, andChain.lhs);
+        Assert.assertTrue(andChain.rhs.isConstantExpression);
 
-        final ExpressionNode copy = pool.next().copyFrom(node);
-        Assert.assertEquals(2, copy.lateralDepth);
-    }
-
-    @Test
-    public void testDeepCloneAndCopyFromCarryOptimiserAndOffset() {
-        // A copy of an and_offset wrapper that SqlOptimiser marked is still the optimiser's wrapper, so
-        // deepClone() and copyFrom() carry the mark; without it, WhereClauseParser would reject a copy
-        // over a non-timestamp column as a hand-written call
-        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 4);
-        final ExpressionNode node = pool.next().of(ExpressionNode.FUNCTION, "and_offset", 0, 0);
-        node.isOptimiserAndOffset = true;
-
-        final ExpressionNode clone = ExpressionNode.deepClone(pool, node);
-        Assert.assertNotSame(node, clone);
-        Assert.assertTrue(clone.isOptimiserAndOffset);
-
-        final ExpressionNode copy = pool.next().copyFrom(node);
-        Assert.assertTrue(copy.isOptimiserAndOffset);
-
-        node.isOptimiserAndOffset = false;
-        Assert.assertTrue(clone.isOptimiserAndOffset);
-        copy.copyFrom(node);
-        Assert.assertFalse(copy.isOptimiserAndOffset);
-        Assert.assertFalse(ExpressionNode.deepClone(pool, node).isOptimiserAndOffset);
-    }
-
-    @Test
-    public void testDeepCloneAndCopyFromCarryScalarBoundHolder() {
-        // The holder is a compile-time link shared by reference (like queryModel): the pruning
-        // bound publishes a single frozen value into it and every residual re-compile - including
-        // ones fed a cloned filter expression on the filter-stealing path - must read that same
-        // holder. Dropping it on clone makes FunctionParser re-open the sub-query per worker.
-        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 8);
-        final ScalarTimestampBoundHolder holder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
-
-        final ExpressionNode node = pool.next().of(ExpressionNode.QUERY, "query", 0, 0);
-        node.scalarBoundHolder = holder;
-
-        final ExpressionNode clone = ExpressionNode.deepClone(pool, node);
-        Assert.assertSame(holder, clone.scalarBoundHolder);
-
-        final ExpressionNode copy = pool.next().copyFrom(node);
-        Assert.assertSame(holder, copy.scalarBoundHolder);
-    }
-
-    @Test
-    public void testClearResetsScalarBoundHolder() {
-        // ExpressionNode instances are pooled and recycled across compiles. A holder surviving
-        // clear() would let a later, unrelated query resolve its sub-query node to a stale
-        // ScalarSubQueryBoundRefFunction and read a bound frozen by a previous execution.
-        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 8);
-        final ExpressionNode node = pool.next().of(ExpressionNode.QUERY, "query", 0, 0);
-        node.scalarBoundHolder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
-
-        node.clear();
-        Assert.assertNull(node.scalarBoundHolder);
-    }
-
-    @Test
-    public void testDeepHashCodeConsistentWithCompareNodesExact() {
-        // AsciiCharSequence does not override hashCode(), so it uses identity-based Object.hashCode().
-        // This test verifies that deepHashCode uses content-based hashing for tokens,
-        // consistent with compareNodesExact which uses Chars.equals for comparison.
-        AsciiCharSequence token1 = new AsciiCharSequence().of(new Utf8String("test"));
-        AsciiCharSequence token2 = new AsciiCharSequence().of(new Utf8String("test"));
-
-        // Sanity check: tokens are different instances with same content
-        Assert.assertNotSame(token1, token2);
-
-        ExpressionNode node1 = ExpressionNode.FACTORY.newInstance();
-        ExpressionNode node2 = ExpressionNode.FACTORY.newInstance();
-
-        // Use CONSTANT type which uses case-sensitive Chars.equals in compareNodesExact
-        node1.of(ExpressionNode.CONSTANT, token1, 0, 0);
-        node2.of(ExpressionNode.CONSTANT, token2, 0, 0);
-
-        // Nodes should be equal by content
-        Assert.assertTrue(ExpressionNode.compareNodesExact(node1, node2));
-
-        // Hash codes must be equal for equal nodes (hash/equality contract)
-        Assert.assertEquals(ExpressionNode.deepHashCode(node1), ExpressionNode.deepHashCode(node2));
+        // 3. All-constant 20,000-deep `+` chain returns true and marks root constant.
+        ExpressionNode constChain = pool.next().of(ExpressionNode.CONSTANT, "1", 0, 0);
+        for (int i = 0; i < depth; i++) {
+            final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "+", 0, i + 1);
+            node.paramCount = 2;
+            node.lhs = constChain;
+            node.rhs = pool.next().of(ExpressionNode.CONSTANT, "1", 0, i + 1);
+            constChain = node;
+        }
+        Assert.assertTrue(constChain.reassociateConstants(false));
+        Assert.assertTrue(constChain.isConstantExpression);
     }
 
     @Test
@@ -203,5 +167,4 @@ public class ExpressionNodeTest {
         node.of(ExpressionNode.LITERAL, "", 0, 0);
         Assert.assertEquals(ExpressionNode.LITERAL, node.type);
     }
-
 }

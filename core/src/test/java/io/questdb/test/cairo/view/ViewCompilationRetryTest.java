@@ -82,21 +82,24 @@ public class ViewCompilationRetryTest extends AbstractViewTest {
     }
 
     @Test
-    public void testAlterInvalidColumnAfterPlanRetry() throws Exception {
+    public void testAlterInvalidColumnOfPlanOfReplacedTable() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED, "true");
         assertMemoryLeak(() -> {
+            // The statement checks the column names on the optimised plan, before generation would find x replaced
+            // and compile the SELECT again, so the attempt that binds the replaced x reports the invalid name.
             createTables(false);
             createView("v", OLD_VIEW_SQL);
             final RacingSecurityContext securityContext = new RacingSecurityContext(false, true, 1);
             try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(securityContext, null, null, -1, null)) {
+                final String sql = "ALTER VIEW v AS (SELECT a * 10 FROM x ASOF JOIN y ON (k))";
                 assertExceptionNoLeakCheck(
-                        "ALTER VIEW v AS (SELECT a * 10 FROM x ASOF JOIN y ON (k))",
-                        16,
+                        sql,
+                        sql.indexOf("* 10"),
                         "invalid column name [name=a * 10, position=0]",
                         context
                 );
                 Assert.assertEquals(1, securityContext.changeCount);
-                Assert.assertEquals(2, securityContext.yVisits);
+                Assert.assertEquals(1, securityContext.yVisits);
                 Assert.assertFalse(context.isMetadataProbe());
                 assertNothingBusy();
                 assertViewDefinition("v", OLD_VIEW_SQL);
@@ -271,7 +274,7 @@ public class ViewCompilationRetryTest extends AbstractViewTest {
                     execute(sql, context);
                     Assert.fail("expected the view compilation to exhaust its retries");
                 } catch (SqlException e) {
-                    Assert.assertEquals(isCreate ? 0 : sql.indexOf('('), e.getPosition());
+                    Assert.assertEquals(isCreate ? 0 : sql.indexOf(VIEW_SQL), e.getPosition());
                     Assert.assertEquals(
                             "cached query plan cannot be used because table schema has changed [table=x', expectedTableId="
                                     + tableId + ", actualTableId=" + tableId + ", expectedMetadataVersion="

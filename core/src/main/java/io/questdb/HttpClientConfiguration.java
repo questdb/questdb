@@ -42,11 +42,8 @@ public interface HttpClientConfiguration {
         return true;
     }
 
-    /**
-     * TCP connect budget in milliseconds; 0 keeps the blocking connect bounded only by the OS.
-     */
     default int getConnectTimeout() {
-        return 0;
+        return -1;
     }
 
     HttpClientCookieHandlerFactory getCookieHandlerFactory();
@@ -63,18 +60,12 @@ public interface HttpClientConfiguration {
         return KqueueFacadeImpl.INSTANCE;
     }
 
-    default int getMaximumRequestBufferSize() {
-        return Integer.MAX_VALUE;
+    default long getMaxResponseBodySize() {
+        return -1L;
     }
 
-    /**
-     * Largest response body the client accepts, fixed-length or chunked. A negative value keeps
-     * the legacy default: fixed-length bodies are capped at the larger of
-     * {@link #getInitialRequestBufferSize()} and {@link #getResponseBufferSize()}, and chunked
-     * bodies are unbounded.
-     */
-    default long getMaxResponseBodySize() {
-        return -1;
+    default int getMaximumRequestBufferSize() {
+        return Integer.MAX_VALUE;
     }
 
     default NetworkFacade getNetworkFacade() {
@@ -93,16 +84,10 @@ public interface HttpClientConfiguration {
         return "/settings";
     }
 
-    /**
-     * When it returns true, the client aborts the current wait with a stopped {@code HttpClientException}.
-     */
     default @Nullable BooleanSupplier getStopCheck() {
         return null;
     }
 
-    /**
-     * Longest single socket wait, in milliseconds, between two {@link #getStopCheck()} polls.
-     */
     default int getStopCheckIntervalMillis() {
         return 200;
     }
@@ -115,10 +100,11 @@ public interface HttpClientConfiguration {
         return 4;
     }
 
-    /**
-     * When true, the client rejects a response that ends only when the server closes the connection.
-     */
     default boolean isBoundedResponseFramingRequired() {
         return false;
+    }
+
+    default boolean isCookieParsingEnabled() {
+        return true;
     }
 }

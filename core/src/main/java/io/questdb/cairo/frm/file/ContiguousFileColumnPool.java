@@ -29,10 +29,12 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.frm.FrameColumn;
 import io.questdb.cairo.frm.FrameColumnPool;
 import io.questdb.cairo.frm.FrameColumnTypePool;
+import io.questdb.cairo.idx.PostingSealPurgeSink;
 import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.mp.ConcurrentPool;
 import io.questdb.std.ObjectFactory;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 
@@ -76,7 +78,11 @@ public class ContiguousFileColumnPool implements FrameColumnPool, Closeable {
                 long columnTop,
                 int columnIndex,
                 boolean isEmpty,
-                boolean canWrite
+                boolean canWrite,
+                long currentTableTxn,
+                @Nullable PostingSealPurgeSink postingSealPurgeSink,
+                long partitionTimestamp,
+                long partitionNameTxn
         ) {
             boolean isIndexed = indexBlockCapacity > 0;
 
@@ -93,7 +99,21 @@ public class ContiguousFileColumnPool implements FrameColumnPool, Closeable {
             if (columnType == ColumnType.SYMBOL) {
                 if (canWrite && isIndexed) {
                     ContiguousFileIndexedFrameColumn indexedColumn = getIndexedColumn();
-                    indexedColumn.ofRW(partitionPath, columnName, columnTxn, columnType, indexBlockCapacity, indexType, columnTop, columnIndex, isEmpty);
+                    indexedColumn.ofRW(
+                            partitionPath,
+                            columnName,
+                            columnTxn,
+                            columnType,
+                            indexBlockCapacity,
+                            indexType,
+                            columnTop,
+                            columnIndex,
+                            isEmpty,
+                            currentTableTxn,
+                            postingSealPurgeSink,
+                            partitionTimestamp,
+                            partitionNameTxn
+                    );
                     return indexedColumn;
                 }
             }

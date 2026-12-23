@@ -635,19 +635,17 @@ public class LiveViewDefinition {
         public final long anchorDailyTimeUs;
         public final @Nullable String anchorDailyTimeZone;
         // CREATE-time-only, like anchorPosition: the token of the CREATE statement that an error from
-        // compiling anchorExpressionSql points at. That text is the parser's rendering of the typed
-        // ANCHOR EXPRESSION, or the expression it synthesizes from ANCHOR DAILY, so its own offsets are
-        // not statement offsets: this holds the typed expression's root token, or the ANCHOR keyword for
-        // ANCHOR DAILY. Not persisted - 0 when read back from _lv; only CairoEngine.createLiveView reads it.
+        // compiling anchorExpressionSql points at under the legacy planner. That text is the parser's
+        // rendering of the typed ANCHOR EXPRESSION, or the expression it synthesizes from ANCHOR DAILY, so
+        // its own offsets are not statement offsets: this holds the typed expression's root token, or the
+        // ANCHOR keyword for ANCHOR DAILY. Not persisted - 0 when read back from _lv; only
+        // LiveViewLegacyAnchor.validate reads it.
         public final int anchorExpressionPosition;
         public final String anchorExpressionSql;
         public final byte anchorKind;
-        // CREATE-time-only: offset of the ANCHOR keyword in the user's
-        // original CREATE SQL. Used by validateAnchorPurity to anchor reject
-        // positions in the source the user typed rather than in the
-        // re-parsed desugared expression. Not persisted - reset to 0 when an
-        // LvAnchorSpec is rehydrated from disk, which is harmless because
-        // validateAnchorPurity runs at CREATE only and never at restart.
+        // CREATE-time-only: offset of the ANCHOR keyword in the user's original CREATE SQL, where
+        // LiveViewLegacyAnchor.validate places the rejects of the re-parsed anchor text. Not persisted -
+        // 0 when read back from _lv, which is harmless because that check runs at CREATE only.
         public final int anchorPosition;
         public final ObjList<String> partitionColumnNames;
         public final String windowName;
