@@ -202,6 +202,30 @@ public class ViewGraph implements Mutable {
         updateDependencies(viewToken, viewDefinition, REMOVE);
     }
 
+    /**
+     * Gives the view its new name after a rename. The definition is replaced, not changed: compiled queries hold it.
+     * The views that read this one are kept under the name they read, so their entries stay.
+     */
+    public synchronized void updateToken(TableToken updatedToken) {
+        final ViewDefinition currentDefinition = getViewDefinition(updatedToken);
+        if (currentDefinition == null) {
+            // view has been dropped concurrently
+            return;
+        }
+        final ViewDefinition newDefinition = new ViewDefinition();
+        newDefinition.init(
+                updatedToken,
+                currentDefinition.getViewSql(),
+                currentDefinition.getDependencies(),
+                currentDefinition.getFormatVersion(),
+                currentDefinition.getSeqTxn(),
+                currentDefinition.isAudited()
+        );
+        definitionsByTableDirName.put(updatedToken.getDirName(), newDefinition);
+        updateDependencies(currentDefinition.getViewToken(), currentDefinition, REMOVE);
+        updateDependencies(updatedToken, newDefinition, ADD);
+    }
+
     public synchronized boolean updateView(
             TableToken viewToken,
             @NotNull String viewSql,

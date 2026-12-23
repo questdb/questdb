@@ -153,6 +153,10 @@ public class ViewCompilerJob implements Job, QuietCloseable {
             }
             return;
         }
+        if (!viewDefinition.getViewToken().getTableName().equals(viewToken.getTableName())) {
+            // The view was renamed after the request; the rename asked for a compile under the new name.
+            return;
+        }
 
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             // view went from invalid to valid state

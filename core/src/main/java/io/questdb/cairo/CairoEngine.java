@@ -850,12 +850,21 @@ public class CairoEngine implements Closeable, WriterSource {
         if (updatedTableToken.isMatView() && dependentViewGraph.getViewDefinition(updatedTableToken) == null) {
             throw CairoException.nonCritical().put("materialized view has not been registered yet [name=").put(updatedTableToken.getTableName()).put(']');
         }
+        // The state follows the definition when a view is loaded: a rename before it would leave both under the old name.
+        final ViewState viewState = updatedTableToken.isView() ? viewStateStore.getViewState(updatedTableToken) : null;
+        if (updatedTableToken.isView() && viewState == null) {
+            throw CairoException.nonCritical().put("view has not been registered yet [name=").put(updatedTableToken.getTableName()).put(']');
+        }
         tableNameRegistry.rename(token.getTableName(), updatedTableToken.getTableName(), token);
         if (token.isWal()) {
             tableSequencerAPI.applyRename(updatedTableToken);
         }
         if (updatedTableToken.isMatView()) {
             dependentViewGraph.updateToken(updatedTableToken);
+        }
+        if (viewState != null) {
+            viewGraph.updateToken(updatedTableToken);
+            viewState.updateToken(updatedTableToken, configuration.getMicrosecondClock().getTicks());
         }
         if (updatedTableToken.isLiveView()) {
             // A live view is renamed only by the replication apply path: a downloaded view whose
