@@ -188,9 +188,15 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         close();
     }
 
-    private static long calculateSkipTransactionCount(TableToken tableToken, long initialSeqTxn, WalTxnDetails walTxnDetails) {
-        // Check all future transactions to see if any fully replace this transaction's range or table is truncated
-        final long lastSeqTxn = walTxnDetails.getLastSeqTxn();
+    private static long calculateSkipTransactionCount(
+            TableToken tableToken,
+            long initialSeqTxn,
+            WalTxnDetails walTxnDetails,
+            long nextSkippedSeqTxn
+    ) {
+        // Check all future transactions to see if any fully replace this transaction's range or table is truncated.
+        // A transaction that is itself skipped never applies, so it replaces and truncates nothing.
+        final long lastSeqTxn = Math.min(walTxnDetails.getLastSeqTxn(), nextSkippedSeqTxn - 1);
         // Loop-invariant for the whole scan; hoisted out of the inner loop below.
         final boolean isMatView = tableToken.isMatView();
 
@@ -1135,7 +1141,12 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     long skipTxnCount = 0;
                     // A transaction into a Delta-active partition is never skipped, so the O(pending) scan would be wasted.
                     if (!writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn)) {
-                        skipTxnCount = calculateSkipTransactionCount(tableToken, seqTxn, txnDetails);
+                        skipTxnCount = calculateSkipTransactionCount(
+                                tableToken,
+                                seqTxn,
+                                txnDetails,
+                                engine.getWalTxnTypeHandler().getNextSkippedSeqTxn(tableToken, seqTxn)
+                        );
                         if (skipTxnCount > 0 && writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn + skipTxnCount)) {
                             skipTxnCount = 0;
                         }

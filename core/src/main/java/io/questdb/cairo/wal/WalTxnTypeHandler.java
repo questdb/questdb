@@ -46,6 +46,19 @@ public interface WalTxnTypeHandler {
         return null;
     }
 
+    /**
+     * Returns the first transaction after {@code seqTxn} that WAL apply has to skip, or {@link Long#MAX_VALUE} when
+     * there is none. WAL apply ends a block of transactions before it, and does not let it replace or truncate the
+     * transactions that precede it. See {@link #getSkipUpToSeqTxn(TableToken, long)}.
+     */
+    default long getNextSkippedSeqTxn(TableToken tableToken, long seqTxn) {
+        return Long.MAX_VALUE;
+    }
+
+    /**
+     * Returns the last transaction of the range to skip that holds {@code seqTxn}, or {@code -1} when WAL apply has to
+     * apply {@code seqTxn}.
+     */
     default long getSkipUpToSeqTxn(TableToken tableToken, long seqTxn) {
         return -1L;
     }

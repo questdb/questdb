@@ -8718,6 +8718,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 }
             }
         }
+        if (blockSize > 1) {
+            // A transaction that WAL apply has to skip starts the next block, where ApplyWal2TableJob skips it.
+            final long nextSkippedSeqTxn = engine.getWalTxnTypeHandler().getNextSkippedSeqTxn(tableToken, seqTxn);
+            assert nextSkippedSeqTxn > seqTxn;
+            blockSize = (int) Math.min(blockSize, nextSkippedSeqTxn - seqTxn);
+        }
         if (blockSize < formedBlockSize) {
             walTxnDetails.clearLastBlockCutByRowLimit();
             // Pressure control sizes the block after an out-of-memory failure by the one this apply takes
