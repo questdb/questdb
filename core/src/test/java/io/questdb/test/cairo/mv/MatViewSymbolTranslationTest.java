@@ -616,7 +616,7 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                             2024-01-01T02:00:00.000000Z\tAA\ts1\taa\t13
                             2024-01-01T02:00:00.000000Z\tBB\ts2\tbb\t24
                             """);
-            // Computed view has no static SYMBOL->SYMBOL columns so cache stays empty.
+            // None of mv_computed's columns expose a SymbolMapReaderImpl backing reader, so cache stays empty.
             Assert.assertEquals(0, getCache("mv_computed").getHitCount());
             Assert.assertEquals(0, getCache("mv_computed").getMissCount());
 
@@ -819,15 +819,23 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                 final MatViewSymbolTranslationCache cache2 = getCache("mv2");
                 Assert.assertEquals(0, cache2.getAllocatedBytes());
                 Assert.assertEquals(4_096, globalBudget.getUsedBytes());
-                assertQuery("SELECT count(), sum(cnt) FROM mv2").expectSize().noRandomAccess().noLeakCheck().returns("""
+                // Verify actual sym values (not just counts) persisted via Row.putSym fallback when starved.
+                assertQuery("""
+                        SELECT count(), sum(cnt)
+                        FROM mv2
+                        WHERE (sym = 'G_1' AND cnt = 3)
+                           OR (sym != 'G_1' AND starts_with(sym, 'G_') AND cnt = 1)
+                        """).expectSize().noRandomAccess().noLeakCheck().returns("""
                         count\tsum
                         400\t402
                         """);
 
-                // Exercise tryGrow() hitting global budget exhaustion: 4,096-byte budget with 2,048 bytes
-                // already held by another view, so tightCache allocates 2,048 bytes and fails tryReserve on grow.
+                // Exercise tryGrow() hitting global budget exhaustion and later recovering from a full 8-way set:
+                // 4,096-byte budget with 2,048 bytes held by another view so tightCache stalls at 2,048 bytes,
+                // fills its 8-way sets, then doubles to 4,096 bytes once the external reservation is released.
                 final NativeMemoryBudget tightBudget = new NativeMemoryBudget(4_096);
                 Assert.assertTrue(tightBudget.tryReserve(2_048));
+                boolean isTightReserved = true;
                 final MatViewSymbolTranslationCache tightCache = new MatViewSymbolTranslationCache(tightBudget, 8_192);
                 try (
                         WalWriter w = engine.getWalWriter(engine.verifyTableName("mv1"));
@@ -842,10 +850,24 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                     Assert.assertEquals(2_048, tightCache.getAllocatedBytes(1));
                     Assert.assertEquals(4_096, tightBudget.getUsedBytes());
                     Assert.assertTrue("expected LRU evictions when tryGrow hits global budget", tightCache.getEvictionCount() > 0);
+
+                    // Release the external 2,048 bytes and keep feeding misses past the 4,096-attempt cooldown
+                    // so a full 8-way set triggers tryGrow() -> 4,096 bytes and recomputes setAddr cleanly.
+                    tightBudget.release(2_048);
+                    isTightReserved = false;
+                    for (int pass = 0; pass < 40 && tightCache.getAllocatedBytes(1) == 2_048; pass++) {
+                        c.toTop();
+                        copyAllWithTranslation(c, w, copier, tightCache);
+                    }
+                    Assert.assertEquals(4_096, tightCache.getAllocatedBytes(1));
+                    Assert.assertEquals(4_096, tightBudget.getUsedBytes());
+                    Assert.assertTrue("cache must store > 256 entries after recovering to 4,096 bytes", tightCache.getCachedSymbolCount(1) > 256);
                     w.rollback();
                 } finally {
                     tightCache.close();
-                    tightBudget.release(2_048);
+                    if (isTightReserved) {
+                        tightBudget.release(2_048);
+                    }
                 }
                 Assert.assertEquals(0, tightBudget.getUsedBytes());
 

@@ -163,15 +163,6 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         }
     }
 
-    private static boolean contains(int[] values, int target) {
-        for (int value : values) {
-            if (value == target) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     void closeColumn(int viewWriterColIndex) {
         if (viewWriterColIndex >= 0 && viewWriterColIndex < columnCaches.size()) {
             final ColumnCache cache = columnCaches.getQuick(viewWriterColIndex);
@@ -242,6 +233,15 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         if (viewKey >= 0 && viewKey < viewInitialSymbolCount) {
             colCache.put(baseKey, viewKey);
         }
+    }
+
+    private static boolean contains(int[] values, int target) {
+        for (int value : values) {
+            if (value == target) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
