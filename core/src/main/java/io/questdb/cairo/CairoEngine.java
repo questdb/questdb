@@ -4813,7 +4813,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     private static TableWriter checkLegacyWriterMode(TableWriter writer) {
-        // Conversion can finish between the admission check and acquiring this writer.
+        // The token lacks the Delta flag when the registry could not read _meta. The writer has read it.
         if (writer != null && writer.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS) {
             writer.close();
             throw CairoException.nonCritical().put("legacy writer commands are not supported for Delta tables");

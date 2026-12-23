@@ -350,7 +350,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 tud = getTableUpdateDetailsFromSharedArea(securityContext, netIoJob, ctx, parser);
             }
         } catch (EntryUnavailableException ex) {
-            // Table writer is locked or a Delta table switch is in progress.
+            // Table writer is locked
             if (ctx.checkTableBusyLogHysteresis()) {
                 LOG.info().$("could not get table writer [tableName=").$(measurementName)
                         .$(", ex=`")
@@ -359,7 +359,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
             }
             return SCHEDULE_TABLE_BUSY;
         } catch (TableReferenceOutOfDateException ex) {
-            // Table was dropped/recreated or switched between lookup and writer acquisition; retry.
+            // Table was dropped, recreated or renamed between lookup and writer acquisition; retry.
             return SCHEDULE_TABLE_BUSY;
         } catch (CairoException ex) {
             // Table could not be created
@@ -644,8 +644,8 @@ public class LineTcpMeasurementScheduler implements Closeable {
                         }
                         TelemetryTask.store(telemetry, TelemetryOrigin.ILP_TCP, TelemetryEvent.ILP_RESERVE_WRITER);
                         if (engine.isWalTable(tableToken)) {
-                            // Build the per-connection WAL/Delta TUD after releasing the global lock so
-                            // writer admission (e.g. a pending Delta table switch) never stalls other tables.
+                            // Build the per-connection WAL/Delta TUD after releasing the global lock, so that
+                            // opening its writer never stalls other tables.
                             walTableToken = tableToken;
                             break;
                         } else {
