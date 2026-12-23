@@ -749,7 +749,7 @@ final class AccessPathPlanning implements Mutable {
             final int timestampIndex = output.getColumnIndexById(scan.getNativeTimestampColumnId());
             if (timestampIndex >= 0) {
                 intervals.analyse(predicate, scan.getNativeTimestampColumnId(), output.getColumnType(timestampIndex),
-                        context.getTableAccessInfo(scan).hasParquetPartitions(), depth, context.getRewriter());
+                        !isSequencedUpdate && context.getTableAccessInfo(scan).hasParquetPartitions(), depth, context.getRewriter());
                 residual = intervals.getResidual();
             } else {
                 intervals.of(timestampType);
