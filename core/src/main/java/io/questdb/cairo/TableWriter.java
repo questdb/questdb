@@ -1451,6 +1451,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         try {
             return metadataChange.apply(this, true);
         } catch (Throwable th) {
+            // Don't mark transaction as applied if exception occurred
             setSeqTxn(seqTxn - 1);
             throw th;
         }
@@ -5583,8 +5584,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     }
                 } else if (metadata.isColumnIndexed(index) && index < indexers.size()) {
                     // No partition is open to rebind to, but an O3 posting seal can leave the indexer open on the
-                    // last partition it sealed. Release it, so no later seal, e.g. before a Delta table switch,
-                    // writes under the old name; the next partition open binds it under the new one.
+                    // last partition it sealed. Release it, so no later seal writes under the old name; the
+                    // next partition open binds it under the new one.
                     ColumnIndexer indexer = indexers.getQuick(index);
                     if (indexer != null) {
                         indexer.releaseIndexWriterNoTruncate();

@@ -347,6 +347,8 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
         @Override
         public void commit() {
             try {
+                // The read-only check before compiling is check-then-act: the role can flip while the SELECT runs.
+                // The fence checks the role again.
                 writer.commitWithRoleFence(engine, false);
             } catch (EntryUnavailableException e) {
                 if (committedIntermediateBatch) {
