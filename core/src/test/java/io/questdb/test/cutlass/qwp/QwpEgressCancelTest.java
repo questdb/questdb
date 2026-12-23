@@ -50,6 +50,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
+import io.questdb.std.Os;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -745,16 +746,28 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
                     PropertyKey.GRIFFIN_QUERY_CONTINUATION_WAKE_INTERVAL.getEnvVarName(), "10"
             )) {
                 createTablesToWaitFor(serverMain);
-                try (WireClient wire = new WireClient()) {
-                    // The first 20,000 rows pass without a wait, enough for the first batch.
-                    wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(
-                            1, "SELECT x FROM waiting WHERE x <= 20_000 OR wait_wal_table('awaited', 1)", 1, 0, 0, 0
-                    ));
-                    QwpWireTestFixtures.assertQwpMessageKind(wire.readFrame(WebSocketOpcode.BINARY), QwpEgressMsgKind.RESULT_BATCH);
-                    assertQueryWorkersWait(serverMain);
-                    final byte[] credit = QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildCreditFrame(1, 1 << 20));
-                    wire.send(Arrays.copyOf(credit, 5));
-                    wire.assertClosed();
+                boolean isStreamParked = false;
+                for (int txn = 1; !isStreamParked; txn++) {
+                    final long waitsBefore = awaitedTracker(serverMain).getWaiterRegistrationCount();
+                    try (WireClient wire = new WireClient()) {
+                        // The first 20,000 rows pass without a wait, enough for the first batch.
+                        wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(
+                                1, "SELECT x FROM waiting WHERE x <= 20_000 OR wait_wal_table('awaited', " + txn + ")", 1, 0, 0, 0
+                        ));
+                        // The thread that serves the connection filters page frames too. When it takes a later
+                        // one before the first batch is complete, it waits as well, and no batch comes: end the
+                        // wait, and try a query that waits for the next transaction.
+                        isStreamParked = wire.awaitBytes(TimeUnit.SECONDS.toMillis(5L * txn));
+                        if (!isStreamParked) {
+                            serverMain.execute("INSERT INTO awaited VALUES (" + txn + "::TIMESTAMP)");
+                            continue;
+                        }
+                        QwpWireTestFixtures.assertQwpMessageKind(wire.readFrame(WebSocketOpcode.BINARY), QwpEgressMsgKind.RESULT_BATCH);
+                        assertQueryWorkersWait(serverMain, waitsBefore);
+                        final byte[] credit = QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildCreditFrame(1, 1 << 20));
+                        wire.send(Arrays.copyOf(credit, 5));
+                        wire.assertClosed();
+                    }
                 }
                 TestUtils.assertEventually(() -> Assert.assertFalse(isRunning(serverMain, "wait_wal_table")));
                 assertNoQueryWorker(readers);
@@ -956,7 +969,7 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
                     client.connect();
                     final QueryOutcome outcome = new QueryOutcome(client, false);
                     final Thread query = startQuery(client, sql + " /* cancel_wait */", outcome);
-                    assertQueryWorkersWait(serverMain);
+                    assertQueryWorkersWait(serverMain, 0);
                     client.cancel();
                     joinCancelled(serverMain, query, "cancel_wait");
                     outcome.assertCancelled();
@@ -965,7 +978,7 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
                 try (WireClient wire = new WireClient()) {
                     final long waitsBefore = awaitedTracker(serverMain).getWaiterRegistrationCount();
                     wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(1, sql));
-                    TestUtils.assertEventually(() -> Assert.assertTrue(awaitedTracker(serverMain).getWaiterRegistrationCount() > waitsBefore + 1));
+                    assertQueryWorkersWait(serverMain, waitsBefore);
                     final int pingCount = 200;
                     for (int i = 0; i < pingCount; i++) {
                         wire.send(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.PING, PING_PAYLOAD));
@@ -1018,9 +1031,9 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
         }
     }
 
-    // The query's owner waits for one page frame at most, so a second wait is a query worker's.
-    private static void assertQueryWorkersWait(TestServerMain serverMain) throws Exception {
-        TestUtils.assertEventually(() -> Assert.assertTrue(awaitedTracker(serverMain).getWaiterRegistrationCount() > 1));
+    // The thread that serves the connection waits for one page frame at most, so a second wait is a query worker's.
+    private static void assertQueryWorkersWait(TestServerMain serverMain, long waitsBefore) throws Exception {
+        TestUtils.assertEventually(() -> Assert.assertTrue(awaitedTracker(serverMain).getWaiterRegistrationCount() > waitsBefore + 1));
     }
 
     // The connection still serves queries.
@@ -1255,6 +1268,18 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
             Assert.assertEquals(requestId, readLong(frame, QwpConstants.HEADER_SIZE + 1));
             Assert.assertEquals(STATUS_CANCELLED, frame[QwpConstants.HEADER_SIZE + 9]);
             Assert.assertArrayEquals(PING_PAYLOAD, readFrame(WebSocketOpcode.PONG));
+        }
+
+        // Whether the server sends anything within the time.
+        boolean awaitBytes(long millis) throws Exception {
+            final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+            while (in.available() == 0) {
+                if (System.nanoTime() > deadline) {
+                    return false;
+                }
+                Os.sleep(10);
+            }
+            return true;
         }
 
         // Reads one unmasked server frame, which must have the opcode, and returns its payload.
