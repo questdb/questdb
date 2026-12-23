@@ -207,8 +207,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // 8. geometry ref: the _txn slot-3 word a COMPOSITE write published, or NO_GEOMETRY_REF when the
     //    partition's geometry did not change.
     // 9. dedup sort flags: whether the write kept the dedup key order, see PARTITION_SINK_DEDUP_SORT_OFFSET
+    // 10. seqTxn of the last transaction of the commit that wrote the partition, -1 on a non-WAL table
     // ... column top for every column
-    public static final int PARTITION_SINK_SIZE_LONGS = 10;
+    public static final int PARTITION_SINK_SIZE_LONGS = 11;
     public static final int PARTITION_SINK_COL_TOP_OFFSET = PARTITION_SINK_SIZE_LONGS * Long.BYTES;
     // Slot 9 of the O3 partition update sink: what the write did to the dedup key order of the partition's rows,
     // see TxReader.PARTITION_DEDUP_SORTED_BIT. No flag: the order is not known to hold, the bit is cleared.
@@ -219,6 +220,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     public static final long PARTITION_SINK_DEDUP_SORT_SET = 2;
     // The same for the partition this write split off the partition.
     public static final long PARTITION_SINK_DEDUP_SORT_SPLIT_SET = 4;
+    public static final int PARTITION_SINK_SEQ_TXN_OFFSET = 10 * Long.BYTES;
     // The high int of a partition update sink block's flags word (the low int is partitionMutates): what
     // the post-commit seal sweep must do about the partition's COVERING posting indexes. Here: rebuild the
     // covered sidecar, because the O3 write indexed the rows without their covered values.
@@ -515,7 +517,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private final LowerCaseCharSequenceIntHashMap validationMap = new LowerCaseCharSequenceIntHashMap();
     private final WalBlockBudgetImpl walBlockBudget = new WalBlockBudgetImpl();
     // Each row's transaction as its offset from the block's first, indexed relative to the block's O3 rowLo;
-    // recorded only while a block that may write a delta-active partition applies.
+    // recorded only while a block applies that may write a delta-active partition, or whose transactions' min and
+    // max timestamps don't tell which partitions they write.
     private final DirectIntList walBlockRowTxnOffsets = new DirectIntList(0, MemoryTag.NATIVE_O3);
     private final long writerId;
     private ObjList<? extends MemoryA> activeColumns;
@@ -1995,6 +1998,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         try {
             commit();
             evictCompositeFrames(true);
+            if (tableToken.isWal()) {
+                // Published by this ALTER's commit, see markPartitionDataChanged()
+                for (int i = 0, n = txWriter.getPartitionCount(); i < n; i++) {
+                    compactPartitionWithoutFreeGeneration(i);
+                }
+            }
             tombstoneCoveredColumnInOtherIndexes(metadata.getColumnMetadata(existingColIndex).getWriterIndex());
 
             LOG.info().$("converting column [table=").$(tableToken).$(", column=").$safe(columnName)
@@ -2104,6 +2113,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
 
         purgeCommittedParquetToNativeSources();
+        processPartitionRemoveCandidates();
 
         try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
             metadataRW.hydrateTable(metadata);
@@ -4916,12 +4926,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 ? walApplySeqTxn
                 : (tableToken.isWal() ? txWriter.getSeqTxn() : 0);
         if (!txWriter.setPartitionSeqTxn(partitionIndex, dataChangeSeqTxn)) {
-            // A COMPOSITE partition spends its offset-3 word on the geometry pointer, so there is nowhere to
-            // stamp a seqTxn and the rewrite would otherwise leave the staleness key standing still. The squash
-            // counter lives in the masked-size word, which a composite partition does NOT spend, and it is the
-            // other half of the key every incremental consumer already reads (backup's CheckpointManifest, the
-            // storage-policy scan). Bump it so a partition whose bytes just changed stops looking identical.
-            // ALTER COLUMN TYPE keeps the partition's name txn and row count, so this is the only word that moves.
+            // A COMPOSITE partition spends its offset-3 word on the geometry pointer and keeps its seqTxn in the
+            // geometry record, so stamp that.
+            if (dataChangeSeqTxn > 0) {
+                getGeometry().resolve(partitionIndex);
+                setGeometryRefRetiringGenerations(
+                        txWriter.getPartitionTimestampByIndex(partitionIndex),
+                        publishGeometry(partitionIndex, dataChangeSeqTxn)
+                );
+            }
+            // The squash counter is the other half of the key an incremental backup compares. It is the only word
+            // that moves on a non-WAL table: ALTER COLUMN TYPE keeps the partition's name txn and row count.
             if (!txWriter.incrementPartitionSquashCounter(partitionIndex)) {
                 // 16 bits exhausted - fall back to the squash timestamp file, exactly as squashSplitPartitions does.
                 squashSplitPartitions_updateSquashTimestampFile(
@@ -6065,6 +6080,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // named by the current txn: it is first visible at txn + 1, so scanPartitionTailHolders()
             // finds its tail range empty and the squash below appends into it in place.
             txWriter.insertPartition(partitionIndex, lastLogicalPartitionTimestamp, 0, txWriter.txn);
+            // It has no rows, so the squash must not take it for a partition that lost its seqTxn.
+            txWriter.setPartitionSeqTxn(partitionIndex, Math.max(0, nativePartitionSeqTxn(partitionIndex + 1)));
             try {
                 setStateForTimestamp(other.trimTo(pathSize), lastLogicalPartitionTimestamp);
                 // A failed attempt at this txn can leave the directory behind. No _txn references it,
@@ -6226,10 +6243,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         // The copy holds the pieces the stale check found unchanged, in order: it keeps their dedup key order.
         final boolean isDedupSorted = isDedupSorted(partitionIndex, partitionIndex + 1);
+        final long seqTxn = nativePartitionSeqTxn(partitionIndex);
         // Keeps the entry's flag bits, READ ONLY included, so a frozen partition stays frozen in this same commit.
         txWriter.updatePartitionSizeAndTxnByRawIndex(partitionIndex * LONGS_PER_TX_ATTACHED_PARTITION, liveRows);
         // The new directory is one piece at row 0, the ordinary shape, so it publishes no geometry record.
         setPartitionGeometryRefTracked(partitionTimestamp, NO_GEOMETRY_REF);
+        txWriter.setPartitionSeqTxn(partitionIndex, Math.max(0, seqTxn));
+        // After the stamp, which clears the bit.
         txWriter.setPartitionDedupSorted(partitionTimestamp, isDedupSorted);
 
         ColumnTopSink sink = columnVersionWriter.asColumnTopSink(partitionTimestamp);
@@ -6849,6 +6869,21 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
+     * The seqTxn of partitions {@code [lo, hi)} merged into one: the highest of theirs. When only some have one, the
+     * others may hold newer rows and the result is {@code currentSeqTxn}. Not positive when none has one.
+     */
+    static long mergeSeqTxns(TxReader txReader, PartitionGeometry geometry, int lo, int hi, long currentSeqTxn) {
+        long mergedSeqTxn = -1;
+        boolean isAnyUnknown = false;
+        for (int i = lo; i < hi; i++) {
+            final long seqTxn = txReader.isPartitionComposite(i) ? geometry.getSeqTxn(i) : txReader.getNativePartitionSeqTxn(i);
+            isAnyUnknown |= seqTxn <= 0;
+            mergedSeqTxn = Math.max(mergedSeqTxn, seqTxn);
+        }
+        return isAnyUnknown && mergedSeqTxn > 0 ? currentSeqTxn : mergedSeqTxn;
+    }
+
+    /**
      * The commit mode of a {@code _meta} swap and its rollback: the swap's fsyncs and durable renames run
      * only in the modes that promise power-loss durability, SYNC and ADAPTIVE. NOSYNC and ASYNC make none.
      */
@@ -7219,8 +7254,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             TableWriterPressureControl pressureControl,
             boolean isDeltaBlock
     ) {
-        // The whole block applies as one O3 operation that stamps every touched partition with one
-        // seqTxn, so use the block's last (the committed seqTxn).
+        // The whole block applies as one O3 operation that commits the block's last seqTxn. Each partition
+        // is stamped with its own last one, see getLastWriteSeqTxn().
         walApplySeqTxn = startSeqTxn + blockTransactionCount - 1;
         // WalTxnDetails stamps FORCE_FULL_COMMIT on a transaction with a non-default dedup mode and
         // on its predecessor, so a block always applies under the default mode. A NO_DEDUP
@@ -7297,7 +7332,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 copiedToMemory = false;
             } else {
                 o3Lo = 0;
-                o3LoHi = processWalCommitBlock_sortWalSegmentTimestamps(isDeltaBlock);
+                o3LoHi = processWalCommitBlock_sortWalSegmentTimestamps(
+                        isDeltaBlock || hasWalTxnSpanningPartition(startSeqTxn, walApplySeqTxn)
+                );
                 timestampAddr = o3TimestampMem.getAddress();
                 copiedToMemory = true;
             }
@@ -7422,10 +7459,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         txWriter.updatePartitionSizeByTimestamp(lastPartitionTimestamp, txWriter.transientRowCount);
         if (walApplySeqTxn > 0) {
             // In-order appends to the active partition take this fast path instead of the O3 sink,
-            // so stamp the last (native) partition with the apply seqTxn here too.
+            // so stamp the last (native) partition with the seqTxn of its last write here too.
+            // In a block, they are its first rows.
             final int lastRaw = (txWriter.getPartitionCount() - 1) * LONGS_PER_TX_ATTACHED_PARTITION;
             if (lastRaw >= 0 && !txWriter.isPartitionParquetByRawIndex(lastRaw)) {
-                txWriter.setPartitionSeqTxnByRawIndex(lastRaw, walApplySeqTxn);
+                txWriter.setPartitionSeqTxnByRawIndex(lastRaw, getLastWriteSeqTxn(txWriter.getLagMinTimestamp(), maxTimestamp, 0, lagRowCount - 1));
             }
         }
         txWriter.setMinTimestamp(Math.min(txWriter.getMinTimestamp(), txWriter.getLagMinTimestamp()));
@@ -9162,6 +9200,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         final long srcNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
         // The copy appends the pieces in order: the plain partition keeps their dedup key order.
         final boolean isDedupSorted = isDedupSorted(partitionIndex, partitionIndex + 1);
+        final long seqTxn = nativePartitionSeqTxn(partitionIndex);
 
         final long e = geometry.getE(partitionIndex);
         LOG.info().$("compacting partition, REWRITE [table=").$(tableToken)
@@ -9232,6 +9271,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         txWriter.updatePartitionSizeAndTxnByRawIndex(partitionIndex * LONGS_PER_TX_ATTACHED_PARTITION, liveRows);
         // The new directory is one piece at row 0, the ordinary shape, so it publishes no geometry record.
         setPartitionGeometryRefTracked(partitionTs, NO_GEOMETRY_REF);
+        txWriter.setPartitionSeqTxn(partitionIndex, Math.max(0, seqTxn));
+        // After the stamp, which clears the bit.
         txWriter.setPartitionDedupSorted(partitionTs, isDedupSorted);
         partitionRemoveCandidates.add(partitionTs, srcNameTxn);
 
@@ -9245,6 +9286,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             throw e2;
         }
         return true;
+    }
+
+    /**
+     * Rewrites a composite partition, within the caller's transaction, when it has no generation left for another
+     * geometry record and therefore could not take a new seqTxn.
+     */
+    private void compactPartitionWithoutFreeGeneration(int partitionIndex) {
+        if (txWriter.isPartitionComposite(partitionIndex)
+                && !getGeometry().hasGenerationForNextPublish(partitionIndex, getGeometry().getPieceCount(partitionIndex))) {
+            compactPartitionNoCommit(partitionIndex);
+        }
     }
 
     /**
@@ -9683,7 +9735,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         folders.clear();
         long liveRows = 0;
         int compositeFolderCount = 0;
-        long seqTxn = -1;
         for (int partitionIndex = lo; partitionIndex < hi; partitionIndex++) {
             if (txWriter.isPartitionComposite(partitionIndex)) {
                 compositeFolderCount++;
@@ -9703,8 +9754,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // The squash tracker word of the layout; nothing re-checks it, the conversion runs under this writer.
             folders.add(txWriter.getPartitionSquashCount(partitionIndex));
             liveRows += folderRows;
-            seqTxn = Math.max(seqTxn, nativePartitionSeqTxn(partitionIndex));
         }
+        long seqTxn = mergeSeqTxns(txWriter, getGeometry(), lo, hi, txWriter.getSeqTxn());
         if (seqTxn <= 0) {
             seqTxn = txWriter.getSeqTxn();
         }
@@ -11926,6 +11977,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 .$(", rows=").$(rowCount)
                 .I$();
 
+        final long seqTxn = nativePartitionSeqTxn(partitionIndex);
         geometry.beginUpdate(partitionIndex);
         for (int p = 0; p < bestLo; p++) {
             addScratchPiece(geometry, pieces, p);
@@ -11938,17 +11990,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             geometry.commitUpdate(partitionIndex, e);
             // E must not move: assert what commitUpdate's own max() already enforces, defensively.
             assert geometry.getE(partitionIndex) == e;
-            final long geometryRef = geometry.publish(
-                    partitionIndex,
-                    txWriter.getTxn() + 1,
-                    getCompositePartitionSeqTxn(),
-                    configuration.getMicrosecondClock().getTicks(),
-                    getFlushCommitMode()
-            );
-            setGeometryRefRetiringGenerations(partitionTs, geometryRef);
+            setGeometryRefRetiringGenerations(partitionTs, publishGeometry(partitionIndex, seqTxn));
         } else {
             geometry.abandonUpdate();
             setGeometryRefRetiringGenerations(partitionTs, NO_GEOMETRY_REF);
+            txWriter.setPartitionSeqTxn(partitionIndex, Math.max(0, seqTxn));
         }
         commitTxWriterAndPublishPendingPostingSealPurges(effectiveCommitMode);
         return true;
@@ -12437,6 +12483,27 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
+     * The seqTxn of the last transaction being applied that wrote to a partition, given the partition's range and
+     * its rows, counted from the block's first. Tells apart the transactions of a block, which apply as one commit.
+     */
+    private long getLastWriteSeqTxn(long timestampLo, long timestampHi, long rowLo, long rowHi) {
+        // Not positive outside a block
+        final long startSeqTxn = segmentCopyInfo.getStartTxn();
+        if (walBlockRowTxnOffsets.size() > 0) {
+            assert rowLo >= 0 && rowLo <= rowHi && rowHi < walBlockRowTxnOffsets.size();
+            return startSeqTxn + Vect.maxInt(walBlockRowTxnOffsets.getAddress() + rowLo * Integer.BYTES, rowHi - rowLo + 1);
+        }
+        // A transaction that overlaps the range has its first or its last row there, or the block is in order and
+        // the rows there can only be its own
+        long seqTxn = walApplySeqTxn;
+        while (startSeqTxn > 0 && seqTxn > startSeqTxn
+                && (walTxnDetails.getMaxTimestamp(seqTxn) < timestampLo || walTxnDetails.getMinTimestamp(seqTxn) > timestampHi)) {
+            seqTxn--;
+        }
+        return seqTxn;
+    }
+
+    /**
      * The lowest name txn among the column files of the partition, {@code Long.MAX_VALUE} when no column is live.
      * {@link PartitionOverwriteControl} uses it to tell a mutation of new column versions from one of the files a
      * reader maps.
@@ -12865,6 +12932,21 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         for (int i = 0; i < columnCount; i++) {
             if (metadata.getColumnType(i) > 0 && metadata.isColumnIndexed(i)
                     && IndexType.isPosting(metadata.getColumnIndexType(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a transaction starts below a partition and ends above it, so that its min and max timestamps don't
+     * tell if it has a row there.
+     */
+    private boolean hasWalTxnSpanningPartition(long seqTxnLo, long seqTxnHi) {
+        for (long seqTxn = seqTxnLo; seqTxn <= seqTxnHi; seqTxn++) {
+            final long maxTimestamp = walTxnDetails.getMaxTimestamp(seqTxn);
+            final long partitionHi = txWriter.getCurrentPartitionMaxTimestamp(walTxnDetails.getMinTimestamp(seqTxn));
+            if (partitionHi < maxTimestamp && txWriter.getCurrentPartitionMaxTimestamp(partitionHi + 1) < maxTimestamp) {
                 return true;
             }
         }
@@ -13545,8 +13627,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 return seqTxn <= getCompositePartitionSeqTxn() - hotCommits;
             }
         }
-        // Non-WAL folders, and WAL folders published without a seqTxn stamp - an O3 split's suffix, a
-        // MOVE-TAIL tail, a squash of unstamped sources - age by the txn that named their directory.
+        // Non-WAL folders, and WAL folders without a seqTxn stamp - released versions published an O3 split's
+        // suffix, a MOVE-TAIL tail and a folded folder without one - age by the txn that named their directory.
         // Treating an unstamped folder as forever hot would pin a day above the split cap for good.
         return txWriter.getPartitionNameTxn(partitionIndex) < lastCommitTxn - hotCommits;
     }
@@ -14087,6 +14169,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         final long partitionNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
         final long liveRows = txWriter.getPartitionSize(partitionIndex);
         final long deadRows = geometry.getE(partitionIndex) - liveRows;
+        final long seqTxn = nativePartitionSeqTxn(partitionIndex);
         if (deadRows > 0) {
             // First commit: the partition stays composite with E lowered to the live rows, so the files are never
             // shorter than E. A failed TRIM-FILES below then leaves nothing to undo, and the next attempt finds this
@@ -14098,14 +14181,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     .$(", deadRows=").$(deadRows)
                     .I$();
             geometry.lowerEToLiveRows(partitionIndex);
-            final long geometryRef = geometry.publish(
-                    partitionIndex,
-                    txWriter.getTxn() + 1,
-                    getCompositePartitionSeqTxn(),
-                    configuration.getMicrosecondClock().getTicks(),
-                    getFlushCommitMode()
-            );
-            setGeometryRefRetiringGenerations(partitionTs, geometryRef);
+            setGeometryRefRetiringGenerations(partitionTs, publishGeometry(partitionIndex, seqTxn));
             // The partition ends up plain with fewer rows under the same name txn, and later in-place appends
             // can bring the row count back to a value an incremental backup already archived, with different
             // rows. Name txn, row count and the cleared geometry would then all match that archive, so bump the
@@ -14147,6 +14223,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // The single piece's rows stay where they are: the plain partition keeps their dedup key order.
         final boolean isDedupSorted = isDedupSorted(partitionIndex, partitionIndex + 1);
         setGeometryRefRetiringGenerations(partitionTs, NO_GEOMETRY_REF);
+        txWriter.setPartitionSeqTxn(partitionIndex, Math.max(0, seqTxn));
+        // After the stamp, which clears the bit.
         txWriter.setPartitionDedupSorted(partitionTs, isDedupSorted);
         commitTxWriterAndPublishPendingPostingSealPurges(effectiveCommitMode);
         return true;
@@ -14562,6 +14640,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         final long partitionTs = txWriter.getPartitionTimestampByIndex(partitionIndex);
         final long srcNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
+        final long seqTxn = nativePartitionSeqTxn(partitionIndex);
         // The tail's floor timestamp: the first tail piece's tsLo.
         final long tailPartitionTs = O3CompositeMergeStrategy.getTsLo(bounds, cut);
         assert tailPartitionTs > partitionTs;
@@ -14640,18 +14719,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         geometry.commitUpdate(partitionIndex, e);
         // E must not move: assert what commitUpdate's own max() already enforces, defensively.
         assert geometry.getE(partitionIndex) == e;
-        final long geometryRef = geometry.publish(
-                partitionIndex,
-                txWriter.getTxn() + 1,
-                getCompositePartitionSeqTxn(),
-                configuration.getMicrosecondClock().getTicks(),
-                getFlushCommitMode()
-        );
-        setGeometryRefRetiringGenerations(partitionTs, geometryRef);
+        setGeometryRefRetiringGenerations(partitionTs, publishGeometry(partitionIndex, seqTxn));
 
         // insertPartition only touches attachedPartitions.
         final boolean wasActivePartition = partitionIndex == txWriter.getPartitionCount() - 1;
         txWriter.insertPartition(partitionIndex + 1, tailPartitionTs, written, newNameTxn);
+        txWriter.setPartitionSeqTxn(partitionIndex + 1, Math.max(0, seqTxn));
         // The sibling this leaves behind is a split like any other, and squashSplitPartitions scans from
         // minSplitPartitionTimestamp - so without this it never sees a MOVE-TAIL's output at all and the
         // split population grows past o3.partition.max.splits unchecked. Measured on a 100M-row
@@ -15047,8 +15120,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             long o3TimestampHi,
             boolean isRunInline
     ) {
-        // _pm seqTxn for an in-place parquet rewrite: the apply seqTxn (high-water off the data-apply path).
-        long partitionSeqTxn = walApplySeqTxn > 0 ? walApplySeqTxn : getSeqTxn();
+        // _pm seqTxn for an in-place parquet rewrite: the partition's own one (high-water on a non-WAL table).
+        final long sinkSeqTxn = Unsafe.getLong(partitionUpdateSinkAddr + PARTITION_SINK_SEQ_TXN_OFFSET);
+        final long partitionSeqTxn = sinkSeqTxn > 0 ? sinkSeqTxn : getSeqTxn();
         // The last partition of a commit runs here rather than through the queue: this thread would otherwise only
         // wait for it. Running a task here is what a full queue makes it do anyway.
         long cursor = isRunInline ? -1 : messageBus.getO3PartitionPubSeq().next();
@@ -15135,6 +15209,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 final long o3SplitPartitionSize = Unsafe.getLong(blockAddress + 5 * Long.BYTES);
                 // Whatever the composite write published, carried across without being looked into.
                 final long geometryRef = Unsafe.getLong(blockAddress + 8 * Long.BYTES);
+                final long partitionSeqTxn = Math.max(0, Unsafe.getLong(blockAddress + PARTITION_SINK_SEQ_TXN_OFFSET));
                 if (isO3PartitionUnchanged(blockAddress)) {
                     continue;
                 }
@@ -15361,9 +15436,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                             // the old pointer cannot survive it. Clear before the stamp, which is a no-op
                             // while the partition still reads as composite.
                             setPartitionGeometryRefTracked(partitionTimestamp, NO_GEOMETRY_REF);
-                            // Native mutate: stamp the apply seqTxn; non-WAL stamps 0 (the cleared
+                            // Native mutate: stamp the partition's seqTxn; non-WAL stamps 0 (the cleared
                             // word) so a stale version cannot outlive the bytes it identifies.
-                            txWriter.setPartitionSeqTxnByRawIndex(partitionIndexRaw, walApplySeqTxn > 0 ? walApplySeqTxn : 0);
+                            txWriter.setPartitionSeqTxnByRawIndex(partitionIndexRaw, partitionSeqTxn);
                             partitionRemoveCandidates.add(partitionTimestamp, srcNameTxn);
                         }
                         txWriter.bumpPartitionTableVersion();
@@ -15410,10 +15485,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         // inserted, so resolve it by timestamp before stamping a native partition.
                         final int rawIndex = txWriter.findAttachedPartitionRawIndexByLoTimestamp(partitionTimestamp);
                         if (rawIndex > -1 && !txWriter.isPartitionParquetByRawIndex(rawIndex)) {
-                            // O3 append changes the partition's bytes: stamp the apply seqTxn; non-WAL
+                            // O3 append changes the partition's bytes: stamp the partition's seqTxn; non-WAL
                             // stamps 0 (the cleared word) so a stale version cannot outlive the bytes
                             // it identifies.
-                            txWriter.setPartitionSeqTxnByRawIndex(rawIndex, walApplySeqTxn > 0 ? walApplySeqTxn : 0);
+                            txWriter.setPartitionSeqTxnByRawIndex(rawIndex, partitionSeqTxn);
                         }
                         if (partitionTimestamp != lastPartitionTimestamp) {
                             txWriter.bumpPartitionTableVersion();
@@ -15429,6 +15504,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                                 || ((dedupSortFlags & PARTITION_SINK_DEDUP_SORT_KEEP) != 0 && wasDedupSorted)
                 );
                 if (newPartitionTimestamp != partitionTimestamp) {
+                    txWriter.setPartitionSeqTxn(txWriter.getPartitionIndex(newPartitionTimestamp), partitionSeqTxn);
                     txWriter.setPartitionDedupSorted(newPartitionTimestamp, (dedupSortFlags & PARTITION_SINK_DEDUP_SORT_SPLIT_SET) != 0);
                 }
 
@@ -15493,6 +15569,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 // the partition-timestamp consistency assert at the top of the next processWalCommit.
                 partitionTimestampHi = txWriter.getCurrentPartitionMaxTimestamp(txWriter.getMaxTimestamp());
                 assert partitionTimestampHi != Long.MIN_VALUE;
+                stampDaysWithRemovedPartitions();
             } else {
                 LOG.info().$("replace commit truncated the table [table=").$(tableToken).$();
                 // All partitions are removed. The table is in the same state as softly truncated
@@ -15667,9 +15744,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
                             txWriter.insertPartition(insertPartitionIndex, newSplitPartitionTimestamp, prevPartitionSize - newPrevPartitionSize, txWriter.txn);
                             txWriter.setPartitionReadOnly(insertPartitionIndex, isPrevPartitionReadOnly);
-                            if (newPrevPartitionSize == 0) {
-                                txWriter.setPartitionSeqTxn(insertPartitionIndex, getCompositePartitionSeqTxn());
-                            }
+                            // The day lost the rows of the removed split
+                            txWriter.setPartitionSeqTxn(insertPartitionIndex, getCompositePartitionSeqTxn());
                             setStateForTimestamp(other, newSplitPartitionTimestamp);
                             ff.mkdir(other.$(), configuration.getMkDirMode());
                             // Self-tracking (no external ColumnTopSink): safe here the same way
@@ -16676,6 +16752,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         long partitionTimestamp = o3TimestampMin;
         final long minO3PartitionTimestamp = txWriter.getPartitionTimestampByTimestamp(o3TimestampMin);
         long maxO3PartitionTimestamp = txWriter.getPartitionTimestampByTimestamp(o3TimestampMax);
+        // rowLo is past it when a fast append already took the block's first rows
+        final long walBlockRowLo = srcOooMax - walBlockRowTxnOffsets.size();
 
         try {
             resizePartitionUpdateSink();
@@ -16891,6 +16969,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                             append && getCommitDedupSortVersion() != PartitionGeometryFile.DEDUP_SORT_VERSION_UNSET
                                     ? (srcDataMax == 0 ? PARTITION_SINK_DEDUP_SORT_SET : PARTITION_SINK_DEDUP_SORT_KEEP)
                                     : 0
+                    );
+                    // Every row of the commit in [o3Timestamp, srcOooTimestampCeil] goes to this partition
+                    Unsafe.putLong(
+                            partitionUpdateSinkAddr + PARTITION_SINK_SEQ_TXN_OFFSET,
+                            walApplySeqTxn > 0
+                                    ? getLastWriteSeqTxn(o3Timestamp, srcOooTimestampCeil, srcOooLo - walBlockRowLo, srcOooHi - walBlockRowLo)
+                                    : getCompositePartitionSeqTxn()
                     );
                     Unsafe.putLong(partitionUpdateSinkAddr, partitionTimestamp);
                     // original partition timestamp
@@ -17822,7 +17907,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     // The name of the method starts from processWalCommitBlock to keep the methods close together after code formatting
-    private long processWalCommitBlock_sortWalSegmentTimestamps(boolean isDeltaBlock) {
+    private long processWalCommitBlock_sortWalSegmentTimestamps(boolean isRowTxnNeeded) {
         int timestampIndex = metadata.getTimestampIndex();
 
         // For each column, we will need a dense list of column addresses
@@ -17949,7 +18034,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 timestampAddr = swapTimestampInMemCols(timestampIndex);
                 totalRows = dedupedRowCount;
             }
-            if (isDeltaBlock) {
+            if (isRowTxnNeeded) {
                 fillWalBlockRowTxnOffsetsFromReverseIndex(timestampAddr, indexFormat);
             }
 
@@ -19264,6 +19349,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    private long publishGeometry(int partitionIndex, long seqTxn) {
+        return getGeometry().publish(
+                partitionIndex,
+                txWriter.getTxn() + 1,
+                seqTxn,
+                configuration.getMicrosecondClock().getTicks(),
+                getFlushCommitMode()
+        );
+    }
+
     private void publishMergedLogicalPartition(
             long logicalPartitionTimestamp,
             LongList folders,
@@ -19289,13 +19384,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         // The merged directory holds the folders' rows in folder and piece order: it keeps their dedup key order.
         final boolean isMergedDedupSorted = !isParquetConversion && isDedupSorted(firstIndex, firstIndex + folderCount);
-        long mergedSeqTxn = 0;
+        final long mergedSeqTxn = mergeSeqTxns(txWriter, getGeometry(), firstIndex, firstIndex + folderCount, getCompositePartitionSeqTxn());
         boolean isMergedReadOnly = false;
         boolean isMergedSealStamped = false;
         // The bucket holds the run's rows only when every folder was uploaded.
         boolean isMergedRemote = true;
         for (int i = 0; i < folderCount; i++) {
-            mergedSeqTxn = Math.max(mergedSeqTxn, nativePartitionSeqTxn(firstIndex + i));
             isMergedReadOnly |= txWriter.isPartitionReadOnly(firstIndex + i);
             isMergedSealStamped |= txWriter.isPartitionSealStamped(firstIndex + i);
             isMergedRemote &= txWriter.isPartitionRemote(firstIndex + i);
@@ -19324,7 +19418,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 txWriter.setPartitionSealStamped(firstIndex, true);
             }
         } else {
-            txWriter.setPartitionSeqTxn(firstIndex, mergedSeqTxn);
+            txWriter.setPartitionSeqTxn(firstIndex, Math.max(0, mergedSeqTxn));
             // After the stamp, which clears the bit.
             txWriter.setPartitionDedupSorted(logicalPartitionTimestamp, isMergedDedupSorted);
         }
@@ -23014,14 +23108,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (force
                 || isColdSmallSquashTarget(targetPartitionIndex, lastCommitTxn)
                 || isSquashTargetOutOfGenerations(targetPartitionIndex)) {
-            final long targetSeqTxn = nativePartitionSeqTxn(targetPartitionIndex);
             compactPartitionToPlain(targetPartitionIndex, "squash");
-            // Maintenance must not make an old accumulator look like it took the last data commit.
-            if (!force) {
-                txWriter.setPartitionSeqTxn(targetPartitionIndex, targetSeqTxn);
-                // The stamp cleared the bit of a plain target, whose rows did not move.
-                txWriter.setPartitionDedupSortedByRawIndex(targetPartitionIndex * LONGS_PER_TX_ATTACHED_PARTITION, wasTargetDedupSorted);
-            }
         }
         // A composite target's rows stop short of its files: the appends have to start past the dead space,
         // at E, or they would land on top of rows a piece still points at. Its live count and its geometry
@@ -23143,8 +23230,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     targetPartitionNameTxn,
                     targetFrame.getRowCount()
             );
-            // Cold version of the merged partition: max of the merged sources' offset-3 seqTxns, not the high-water.
-            long squashedSeqTxn = Math.max(0, nativePartitionSeqTxn(targetPartitionIndex));
+            final long squashedSeqTxn = mergeSeqTxns(
+                    txWriter,
+                    geometry,
+                    targetPartitionIndex,
+                    targetPartitionIndex + 1 + squashCount,
+                    getCompositePartitionSeqTxn()
+            );
             // Routing bounds of the run the loop appends, needed only when the target stays composite.
             long squashedPieceTsLo = Long.MAX_VALUE;
             long squashedPieceTsHi = Numbers.LONG_NULL;
@@ -23163,7 +23255,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     break;
                 }
                 long sourcePartition = txWriter.getPartitionTimestampByIndex(sourceIndex);
-                squashedSeqTxn = Math.max(squashedSeqTxn, nativePartitionSeqTxn(sourceIndex));
 
                 other.trimTo(pathSize);
                 long sourceNameTxn = txWriter.getPartitionNameTxnByPartitionTimestamp(sourcePartition);
@@ -23292,13 +23383,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     // preserving: file-adjacent pieces already tile one contiguous run.
                     geometry.foldPending();
                     geometry.commitUpdate(targetPartitionIndex, targetExtent + appendedRows);
-                    final long targetGeometryRef = geometry.publish(
-                            targetPartitionIndex,
-                            txWriter.getTxn() + 1,
-                            getCompositePartitionSeqTxn(),
-                            configuration.getMicrosecondClock().getTicks(),
-                            getFlushCommitMode()
-                    );
+                    final long targetGeometryRef = publishGeometry(targetPartitionIndex, squashedSeqTxn);
                     txWriter.updatePartitionSizeByTimestamp(targetPartition, newLiveRows);
                     setGeometryRefRetiringGenerations(targetPartition, targetGeometryRef);
                 } else {
@@ -23306,7 +23391,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     // Squashing leaves the target one contiguous piece at row 0, the ordinary shape.
                     setGeometryRefRetiringGenerations(targetPartition, NO_GEOMETRY_REF);
                 }
-                txWriter.setPartitionSeqTxn(targetPartitionIndex, squashedSeqTxn);
+                txWriter.setPartitionSeqTxn(targetPartitionIndex, Math.max(0, squashedSeqTxn));
                 txWriter.setPartitionDedupSortedByRawIndex(targetPartitionIndex * LONGS_PER_TX_ATTACHED_PARTITION, isSquashDedupSorted);
                 if (!txWriter.incrementPartitionSquashCounter(targetPartitionIndex)) {
                     // The squash counter overflew its 16 bits
@@ -23590,6 +23675,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         timestampAddr = o3TimestampMem.getAddress();
         return timestampAddr;
+    }
+
+    /**
+     * A replace commit can remove whole partitions of a split day and touch none that stay. The day lost rows, and a
+     * removed partition may have had its highest seqTxn, so the first one that stays takes the commit's.
+     */
+    private void stampDaysWithRemovedPartitions() {
+        for (int i = 0, n = partitionRemoveCandidates.size(); i < n; i += 2) {
+            final int partitionIndex = txWriter.getLogicalPartitionFirstIndex(partitionRemoveCandidates.getQuick(i));
+            if (partitionIndex > -1
+                    && !txWriter.isPartitionParquet(partitionIndex)
+                    && nativePartitionSeqTxn(partitionIndex) != getCompositePartitionSeqTxn()) {
+                compactPartitionWithoutFreeGeneration(partitionIndex);
+                markPartitionDataChanged(partitionIndex);
+            }
+        }
     }
 
     private void switchPartition(long timestamp) {

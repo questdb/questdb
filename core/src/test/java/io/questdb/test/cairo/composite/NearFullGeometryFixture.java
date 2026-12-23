@@ -33,7 +33,6 @@ import io.questdb.cairo.TxReader;
 import io.questdb.cairo.TxWriter;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
-import io.questdb.std.ObjList;
 import io.questdb.std.str.Path;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -133,7 +132,7 @@ final class NearFullGeometryFixture {
                     : PartitionGeometryFile.MAX_FILE_SIZE - record.getRecordSize() - PartitionGeometryFile.maxRecordSize(roomForPieces);
             record.append(ff, path, generation, offset, configuration.getCommitMode());
             writer.setPartitionGeometryRefForTest(partitionTs, TxReader.packGeometryRef(generation, offset));
-            txWriter.commit(new ObjList<>());
+            txWriter.commit(writer.getDenseSymbolMapWriters());
         }
     }
 }
