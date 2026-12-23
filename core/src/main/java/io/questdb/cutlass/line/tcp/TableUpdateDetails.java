@@ -278,6 +278,9 @@ public class TableUpdateDetails implements Closeable {
                 if (ex.isReadOnlyAccessRefusal()) {
                     throw ex;
                 }
+                if (isRenameFollowed && isRenameInProgress(ex)) {
+                    return false;
+                }
                 if (!ex.isTableDropped()) {
                     handleCommitException(ex);
                 }
@@ -337,6 +340,9 @@ public class TableUpdateDetails implements Closeable {
         } catch (EntryUnavailableException retryable) {
             return false;
         } catch (CairoException ex) {
+            if (tableToken.isDelta() && isRenameInProgress(ex)) {
+                return false;
+            }
             if (ex.isReadOnlyAccessRefusal()) {
                 if (tableToken.isDelta()) {
                     dropRows("node is read-only");
@@ -624,6 +630,16 @@ public class TableUpdateDetails implements Closeable {
         } catch (Throwable th) {
             LOG.error().$("could not perform emergency rollback [table=").$(tableToken).$(", e=").$(th).I$();
         }
+    }
+
+    /**
+     * A RENAME reserves the old name before it registers the new one, so a commit in between finds no table under the
+     * old name. The next attempt finds the new name. The rows of a dropped table are not tried again.
+     */
+    private boolean isRenameInProgress(CairoException ex) {
+        return ex.isTableDoesNotExist()
+                && !engine.isTableDropped(tableToken)
+                && engine.getUpdatedTableTokenIfSameTable(tableToken) != null;
     }
 
     public long commitIfIntervalElapsed(long wallClockMillis) throws CommitFailedException {
