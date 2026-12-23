@@ -3199,23 +3199,20 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         }
         lo += Integer.BYTES;
         valueSize -= Integer.BYTES;
-        PGNonNullVarcharArrayView arrayView = varcharArrayViewPool.next();
 
         // dimensions == 1
         int dimensionSize = getInt(lo, msgLimit, "malformed array dimension size");
         if (dimensionSize < 0) {
             throw kaput().put("array dimension size cannot be negative [size=").put(dimensionSize).put(']');
         }
-        try {
-            arrayView.addDimLen(dimensionSize);
-        } catch (ArithmeticException e) {
-            throw kaput().put("array size overflow");
-        }
         lo += Integer.BYTES;
         valueSize -= Integer.BYTES;
 
         lo += Integer.BYTES; // skip lower bound, it's always 1
         valueSize -= Integer.BYTES;
+
+        PGNonNullVarcharArrayView arrayView = varcharArrayViewPool.next();
+        arrayView.addDimLen(dimensionSize);
         arrayView.setPtrAndBuildOffsetIndex(lo, lo + valueSize, this);
         bindVariableService.setArray(i, arrayView);
     }

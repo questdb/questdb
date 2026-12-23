@@ -36,6 +36,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 
 /**
  * A read-only view into a binary encoded VARCHAR array received from PGWire clients.
@@ -54,10 +55,17 @@ public final class PGNonNullVarcharArrayView extends ArrayView implements FlatAr
         this.flatView = this;
     }
 
+    public void addDimLen(int dimLen) {
+        // compute the new length first; on overflow multiplyExact throws and shape stays consistent
+        int newLen = Math.multiplyExact(flatViewLength, dimLen);
+        shape.add(dimLen);
+        flatViewLength = newLen;
+    }
+
     @Override
     public void appendToMemFlat(MemoryA mem, int offset, int length) {
         for (int i = 0; i < length; i++) {
-            mem.putVarchar(getVarcharAt(i));
+            mem.putVarchar(getVarcharAt(offset + i));
         }
     }
 
@@ -89,9 +97,9 @@ public final class PGNonNullVarcharArrayView extends ArrayView implements FlatAr
      * @return the UTF-8 string at the specified index
      */
     public Utf8Sequence getVarcharAt(int index) {
-        if (index < 0 || index >= flatViewLength) {
+        if (index < 0 || index >= elementOffsets.size()) {
             throw CairoException.nonCritical().put("array index out of bounds [index=").put(index)
-                    .put(", length=").put(flatViewLength).put(']');
+                    .put(", length=").put(elementOffsets.size()).put(']');
         }
 
         long elementAddr = elementOffsets.getQuick(index);
@@ -107,13 +115,72 @@ public final class PGNonNullVarcharArrayView extends ArrayView implements FlatAr
         return flatViewLength;
     }
 
-    private static boolean isAscii(long addr, int len) {
-        for (int i = 0; i < len; i++) {
-            if (Unsafe.getByte(addr + i) < 0) {
-                return false;
+    /**
+     * Sets memory pointers and builds element offset index for O(1) random access.
+     * Must be called after shape was set up via {@link #addDimLen(int)}.
+     */
+    public void setPtrAndBuildOffsetIndex(long lo, long hi, PGPipelineEntry pipelineEntry)
+            throws PGMessageProcessingException {
+        assert shape.size() > 0;
+
+        try {
+            final int elementCount = flatViewLength;
+            final long payloadSize = hi - lo;
+            if (elementCount < 0 || payloadSize < 0 || elementCount > payloadSize / Integer.BYTES) {
+                throw PGMessageProcessingException.instance(pipelineEntry)
+                        .put("malformed varchar array payload [elementCount=").put(elementCount)
+                        .put(", payloadSize=").put(payloadSize).put(']');
             }
+
+            elementOffsets.clear();
+            elementOffsets.setPos(elementCount);
+            isAsciis.clear();
+            isAsciis.setPos(elementCount);
+            long ptr = lo;
+            for (int i = 0; i < elementCount; i++) {
+                if (hi - ptr < Integer.BYTES) {
+                    throw PGMessageProcessingException.instance(pipelineEntry)
+                            .put("truncated varchar array element header [index=").put(i)
+                            .put(", remaining=").put(hi - ptr).put(']');
+                }
+                int elementLenBE = Unsafe.getInt(ptr);
+                // -1 indicates NULL element
+                if (elementLenBE == -1) {
+                    elementOffsets.setQuick(i, -1);
+                    isAsciis.setQuick(i, true);
+                    ptr += Integer.BYTES;
+                } else {
+                    int elementLen = Numbers.bswap(elementLenBE);
+                    long dataPtr = ptr + Integer.BYTES;
+                    long remaining = hi - dataPtr;
+                    if (elementLen < 0 || elementLen > remaining) {
+                        throw PGMessageProcessingException.instance(pipelineEntry)
+                                .put("invalid varchar array element length [index=").put(i)
+                                .put(", length=").put(elementLen)
+                                .put(", remaining=").put(remaining).put(']');
+                    }
+                    int sequenceType = Utf8s.getUtf8SequenceType(dataPtr, dataPtr + elementLen);
+                    if (sequenceType < 0) {
+                        throw PGMessageProcessingException.instance(pipelineEntry)
+                                .put("invalid UTF8 encoding for varchar array element [index=").put(i).put(']');
+                    }
+                    elementOffsets.setQuick(i, ptr);
+                    isAsciis.setQuick(i, sequenceType == 0);
+                    ptr = dataPtr + elementLen;
+                }
+            }
+
+            if (ptr != hi) {
+                throw PGMessageProcessingException.instance(pipelineEntry)
+                        .put("unexpected array size [expected=").put(payloadSize)
+                        .put(", actual=").put(ptr - lo).put(']');
+            }
+            this.type = ColumnType.encodeArrayType(ColumnType.VARCHAR, shape.size(), false);
+            defaultStrides();
+        } catch (PGMessageProcessingException e) {
+            clear();
+            throw e;
         }
-        return true;
     }
 
     private void defaultStrides() {
@@ -128,50 +195,5 @@ public final class PGNonNullVarcharArrayView extends ArrayView implements FlatAr
             strides.set(i, stride);
             stride *= shape.get(i);
         }
-    }
-
-    void addDimLen(int dimLen) {
-        // compute the new length first; on overflow multiplyExact throws and shape stays consistent
-        int newLen = Math.multiplyExact(flatViewLength, dimLen);
-        shape.add(dimLen);
-        flatViewLength = newLen;
-    }
-
-    /**
-     * Sets memory pointers and builds element offset index for O(1) random access.
-     * Must be called after shape was set up via {@link #addDimLen(int)}.
-     */
-    void setPtrAndBuildOffsetIndex(long lo, long hi, PGPipelineEntry pipelineEntry)
-            throws PGMessageProcessingException {
-        assert shape.size() > 0;
-
-        final int elementCount = flatViewLength;
-        elementOffsets.clear();
-        elementOffsets.setPos(elementCount);
-        isAsciis.clear();
-        isAsciis.setPos(elementCount);
-        long ptr = lo;
-        for (int i = 0; i < elementCount; i++) {
-            int elementLenBE = Unsafe.getInt(ptr);
-            // -1 indicates NULL element
-            if (elementLenBE == -1) {
-                elementOffsets.setQuick(i, -1);
-                isAsciis.setQuick(i, true);
-                ptr += Integer.BYTES;
-            } else {
-                int elementLen = Numbers.bswap(elementLenBE);
-                elementOffsets.setQuick(i, ptr);
-                isAsciis.setQuick(i, isAscii(ptr + Integer.BYTES, elementLen));
-                ptr += Integer.BYTES + elementLen;
-            }
-        }
-
-        if (ptr != hi) {
-            throw PGMessageProcessingException.instance(pipelineEntry)
-                    .put("unexpected array size [expected=").put(hi - lo)
-                    .put(", actual=").put(ptr - lo).put(']');
-        }
-        this.type = ColumnType.encodeArrayType(ColumnType.VARCHAR, shape.size(), false);
-        defaultStrides();
     }
 }
