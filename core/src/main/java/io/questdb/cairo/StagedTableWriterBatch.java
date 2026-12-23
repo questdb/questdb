@@ -168,26 +168,6 @@ public final class StagedTableWriterBatch<T> {
         return count;
     }
 
-    private static void awaitStagedPublicationRetry(
-            StagedTableWriter blocker,
-            long deadlineNanos,
-            boolean pinCarrierThread
-    ) {
-        if (!pinCarrierThread) {
-            blocker.awaitStagedPublicationRetry(deadlineNanos);
-            return;
-        }
-        // WriterPool checks owning OS thread id on close; prevent carrier migration while a non-WAL
-        // TableWriter is parked alongside staged writers.
-        final SuspensionScope.CarrierScope scope = SuspensionScope.scope();
-        final SuspensionScope.Mode previousMode = SuspensionScope.enterBlocking(scope);
-        try {
-            blocker.awaitStagedPublicationRetry(deadlineNanos);
-        } finally {
-            SuspensionScope.restoreMode(scope, previousMode);
-        }
-    }
-
     /**
      * Accepts all staged writers inside {@code roleSwitchReadLock}. Dropped tables are marked
      * {@link EntryState#DROPPED} rather than evicted inline so {@code finishStagedCommit} still
@@ -213,16 +193,10 @@ public final class StagedTableWriterBatch<T> {
         }
     }
 
-    /**
-     * Acquires all exclusive writers (releasing any acquired ones before waiting on a blocker)
-     * and stages every prepared commit outside {@code roleSwitchReadLock}. Evicts dropped tables
-     * immediately when {@code ignoreDropped} is true.
-     */
-    private void acquireAndStage(
+    private void acquireAll(
             CairoEngine engine,
             boolean ignoreDropped,
             @Nullable ObjList<T> droppedSink,
-            boolean pinCarrierThread,
             CommitCallback<T> callback
     ) {
         final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
@@ -267,7 +241,7 @@ public final class StagedTableWriterBatch<T> {
                 entries.getQuick(i).writer.releaseAcquiredStagedPublication();
             }
             try {
-                awaitStagedPublicationRetry(blocker, deadline, pinCarrierThread);
+                blocker.awaitStagedPublicationRetry(deadline);
             } catch (CairoException ex) {
                 if (ignoreDropped && ex.isTableDropped()) {
                     final int idx = indexOfWriter(blocker);
@@ -278,6 +252,33 @@ public final class StagedTableWriterBatch<T> {
                 }
                 throw ex;
             }
+        }
+    }
+
+    /**
+     * Acquires all exclusive writers (releasing any acquired ones before waiting on a blocker)
+     * and stages every prepared commit outside {@code roleSwitchReadLock}. Evicts dropped tables
+     * immediately when {@code ignoreDropped} is true.
+     */
+    private void acquireAndStage(
+            CairoEngine engine,
+            boolean ignoreDropped,
+            @Nullable ObjList<T> droppedSink,
+            boolean pinCarrierThread,
+            CommitCallback<T> callback
+    ) {
+        if (pinCarrierThread) {
+            // WriterPool checks owning OS thread id on close; prevent carrier migration while a non-WAL
+            // TableWriter is parked alongside staged writers.
+            final SuspensionScope.CarrierScope scope = SuspensionScope.scope();
+            final SuspensionScope.Mode previousMode = SuspensionScope.enterBlocking(scope);
+            try {
+                acquireAll(engine, ignoreDropped, droppedSink, callback);
+            } finally {
+                SuspensionScope.restoreMode(scope, previousMode);
+            }
+        } else {
+            acquireAll(engine, ignoreDropped, droppedSink, callback);
         }
         for (int i = 0; i < count; ) {
             if (engine.isReadOnlyMode()) {
