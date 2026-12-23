@@ -41,7 +41,6 @@ import io.questdb.std.Chars;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
-
 public class InsertOperationImpl implements InsertOperation {
     private final InsertOperationFuture doneFuture = new InsertOperationFuture();
     private final CairoEngine engine;

@@ -61,7 +61,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionOwner;
 import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.griffin.engine.functions.bind.ArrayBindVariable;
-import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.log.Log;

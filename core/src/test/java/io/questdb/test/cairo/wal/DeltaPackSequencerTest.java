@@ -44,7 +44,6 @@ import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalTxnDetails;
 import io.questdb.cairo.wal.WalTxnTypeHandler;
 import io.questdb.cairo.wal.seq.TableMetadataChangeLog;
-import io.questdb.cairo.wal.seq.TableSequencer;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.cairo.wal.seq.TableTransactionLogV1;
