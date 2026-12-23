@@ -411,6 +411,8 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
     // point's _txn copy once. A save point written meanwhile copies a later _txn, which cannot list a version this
     // task may delete: a partition created or attached later gets a parsed name txn (directory suffix + 1) at or
     // above the snapshot's txn.
+    // A Delta table also replays the commits after a save point from the partition directories they wrote, so a
+    // version stays until every save point includes its creation.
     private boolean isDroppedVersionFree(
             TableToken tableToken,
             FilesFacade ff,
@@ -421,6 +423,9 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
             long nameTxn,
             long lastTxn
     ) {
+        if (tableToken.isDelta() && !isEpochRangeAvailable(tableToken, 0, nameTxn)) {
+            return false;
+        }
         final int holders = txnScoreboard.scanRangeHolders(nameTxn, lastTxn);
         if (holders == TxnScoreboard.RANGE_FREE && isEpochRangeAvailable(tableToken, nameTxn, lastTxn)) {
             return true;
@@ -512,7 +517,8 @@ public class O3PartitionPurgeJob extends AbstractQueueConsumerJob<O3PartitionPur
                 boolean rangeUnlocked = !checkpointInProgress
                         && previousNameVersion < nextNameVersion
                         && txnScoreboard.isRangeAvailable(previousNameVersion, nextNameVersion)
-                        && isEpochRangeAvailable(tableToken, previousNameVersion, nextNameVersion);
+                        // Like a dropped version, a replaced one of a Delta table is replayed from its directory.
+                        && isEpochRangeAvailable(tableToken, tableToken.isDelta() ? 0 : previousNameVersion, nextNameVersion);
 
                 // Sometimes TableWriter can create a partition folder before committing the transaction
                 // and then clean it before committing because it was not necessary to do a copy on write.
