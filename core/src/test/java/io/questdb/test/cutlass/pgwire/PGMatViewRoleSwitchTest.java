@@ -233,9 +233,18 @@ public class PGMatViewRoleSwitchTest extends BasePGTest {
                     readLock.unlock();
                     Os.pause();
                 }
-                final Lock fence = MatViewCommitFence.acquire(engine);
-                isFenceAcquired.set(true);
-                fence.unlock();
+                // MatViewCommitFence uses the non-blocking primary write gate: while a role-switch writer
+                // is pending it refuses immediately with read-only access rather than blocking on writerGate.
+                try {
+                    final Lock fence = MatViewCommitFence.acquire(engine);
+                    isFenceAcquired.set(true);
+                    fence.unlock();
+                } catch (io.questdb.cairo.CairoException e) {
+                    if (!e.isAuthorizationError()) {
+                        throw e;
+                    }
+                    isFenceAcquired.set(true);
+                }
             } catch (Throwable th) {
                 helperError.compareAndSet(null, th);
             } finally {

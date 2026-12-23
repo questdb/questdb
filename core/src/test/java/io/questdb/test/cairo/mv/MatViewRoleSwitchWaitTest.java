@@ -366,11 +366,23 @@ public class MatViewRoleSwitchWaitTest extends AbstractCairoTest {
                     readLock.unlock();
                     Os.pause();
                 }
-                // the statement's timer expires while the holder waits at the fence behind the pending writer
+                // the statement's timer expires while the holder hits the commit fence behind the pending writer;
+                // MatViewCommitFence uses the non-blocking primary write gate and refuses immediately without
+                // blocking on writerGate, so the holder releases the view latch right away.
                 isTimeoutRequested.set(true);
-                final Lock fence = MatViewCommitFence.acquire(engine);
-                isFenceAcquired.set(true);
-                fence.unlock();
+                try {
+                    final Lock fence = MatViewCommitFence.acquire(engine);
+                    isFenceAcquired.set(true);
+                    fence.unlock();
+                } catch (io.questdb.cairo.CairoException e) {
+                    if (!e.isAuthorizationError()) {
+                        throw e;
+                    }
+                    isFenceAcquired.set(true);
+                }
+                while (!isWriterDone.get()) {
+                    Os.pause();
+                }
             } catch (Throwable th) {
                 error.compareAndSet(null, th);
             } finally {

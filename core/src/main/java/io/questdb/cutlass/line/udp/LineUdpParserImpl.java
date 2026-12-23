@@ -168,8 +168,11 @@ public class LineUdpParserImpl implements LineUdpParser, Closeable {
         // we run first (we flush as PRIMARY and the flip's write acquire waits for this read hold).
         // This closes the window where a node demoted mid-ingest would otherwise flush a cached
         // writer to a read-only replica, while other commit paths share the read side concurrently.
+        if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+            releaseWriterCache();
+            return;
+        }
         final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
         try {
             if (engine.isReadOnlyMode()) {
                 releaseWriterCache();

@@ -2480,8 +2480,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             }
         }
         boolean isCommitted = false;
+        if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+            final CairoException th = CairoException.readOnlyAccess();
+            LOG.error().$('[').$(fd).$("] commit batch refused [firstSeq=").$(firstCommitBatchSequence)
+                    .$(", lastSeq=").$(lastCommitBatchSequence)
+                    .$("]: ").$((Throwable) th).$();
+            rejectCommitError(th);
+            return onCommitBatchFailed(commitBatchEntries.getQuick(0));
+        }
         final Lock roleSwitchLock = engine.getRoleSwitchReadLock();
-        roleSwitchLock.lock();
         try {
             isCommitted = commitBatchEntriesUnderFence(n);
         } finally {

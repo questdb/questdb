@@ -1575,6 +1575,16 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Permanently closes primary write admission for an irreversible PRIMARY-to-REPLICA demotion
+     * until an explicit {@link #openRoleSwitchPrimaryWriteAdmission()} reopens it on promotion.
+     * Non-reentrant primary writes fail fast with read-only access without blocking on
+     * {@code writerGate}, eliminating 3-thread lock-inversion deadlocks by construction.
+     */
+    public void closeRoleSwitchPrimaryWriteAdmission() {
+        roleSwitchLock.closePrimaryWriteAdmission();
+    }
+
+    /**
      * Runs the post-restore engine initialization that historically lived inside the constructor.
      * MUST be called after
      * BackupRestoreEnvelope.start() reaches READY when the orchestrator boots the engine envelope.
@@ -3641,6 +3651,10 @@ public class CairoEngine implements Closeable, WriterSource {
         return configuration.isReadOnlyInstance();
     }
 
+    public boolean isRoleSwitchPrimaryWriteAdmissionClosed() {
+        return roleSwitchLock.isPrimaryWriteAdmissionClosed();
+    }
+
     /**
      * Returns true when the calling execution holds the role-switch read lock while a role switch, such as a demote,
      * waits for the write lock. The role switch cannot proceed until that read hold goes away, and every fenced commit
@@ -3957,6 +3971,13 @@ public class CairoEngine implements Closeable, WriterSource {
      * boundary to consult execution state owned by the currently mounted Fiber segment.
      */
     public void onSqlExecutionCooperativePoll() {
+    }
+
+    /**
+     * Opens primary write admission after a REPLICA-to-PRIMARY promotion publishes the primary role.
+     */
+    public void openRoleSwitchPrimaryWriteAdmission() {
+        roleSwitchLock.openPrimaryWriteAdmission();
     }
 
     /**
@@ -4546,6 +4567,19 @@ public class CairoEngine implements Closeable, WriterSource {
             return state.getViewDefinition();
         }
         return stateDef;
+    }
+
+    /**
+     * Non-blocking primary-write acquisition of the role-switch read lock. Reentrant callers that
+     * already hold the read lock succeed even while a demote drains; new non-reentrant callers
+     * return {@code false} immediately when primary write admission is closed or a role-switch
+     * writer is pending/active, never blocking on {@code writerGate}.
+     *
+     * @return {@code true} if the read lock was acquired (caller must unlock
+     * {@link #getRoleSwitchReadLock()}), {@code false} if primary writes are closed or draining
+     */
+    public boolean tryAcquireRoleSwitchPrimaryWriteLock() {
+        return roleSwitchLock.tryLockPrimaryWrite();
     }
 
     public boolean tryLockWalPurgeJob(long timeout, TimeUnit timeUnit) {

@@ -3477,8 +3477,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // ran first (refuse) or this runs fully as PRIMARY while the flip's write acquire
                 // waits. The fence is a no-op for pure-OSS deployments (uncontended read lock, static
                 // flag).
+                if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                    throw CairoException.readOnlyAccess();
+                }
                 final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
                 try {
                     if (engine.isReadOnlyMode()) {
                         throw CairoException.readOnlyAccess();
@@ -6392,8 +6394,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             if (engine.isReadOnlyMode()) {
                                 throw CairoException.readOnlyAccess();
                             }
+                            if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                                throw CairoException.readOnlyAccess();
+                            }
                             final Lock lock = engine.getRoleSwitchReadLock();
-                            lock.lock();
                             try {
                                 if (engine.isReadOnlyMode()) {
                                     throw CairoException.readOnlyAccess();

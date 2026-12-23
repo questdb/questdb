@@ -1013,6 +1013,220 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testTryAcquirePrimaryWriteLockFailsFastWithoutBlockingWhenAdmissionClosedOrWriterPending() throws Exception {
+        assertMemoryLeak(() -> {
+            try (CairoEngine primaryEngine = buildPrimaryEngine()) {
+                final Lock readLock = primaryEngine.getRoleSwitchReadLock();
+                final Lock writeLock = primaryEngine.getRoleSwitchWriteLock();
+
+                // Steady state: non-reentrant acquire succeeds and increments count.
+                Assert.assertFalse(primaryEngine.isRoleSwitchPrimaryWriteAdmissionClosed());
+                final AtomicBoolean writerAcquired = new AtomicBoolean();
+                final Thread writer = new Thread(() -> {
+                    writeLock.lock();
+                    try {
+                        writerAcquired.set(true);
+                    } finally {
+                        writeLock.unlock();
+                    }
+                }, "primary-write-gate-writer");
+                writer.setDaemon(true);
+                Assert.assertTrue(primaryEngine.tryAcquireRoleSwitchPrimaryWriteLock());
+                try {
+                    Assert.assertEquals(1, primaryEngine.getRoleSwitchReadLockCount());
+                    // Reentrant acquire succeeds even after admission is closed and a writer is pending.
+                    primaryEngine.closeRoleSwitchPrimaryWriteAdmission();
+                    Assert.assertTrue(primaryEngine.isRoleSwitchPrimaryWriteAdmissionClosed());
+                    Assert.assertTrue(primaryEngine.isRoleSwitchWaitingForCurrentReadHold());
+                    Assert.assertTrue(primaryEngine.tryAcquireRoleSwitchPrimaryWriteLock());
+                    readLock.unlock();
+                    Assert.assertEquals(1, primaryEngine.getRoleSwitchReadLockCount());
+
+                    // Start a pending writer; a separate thread must fail fast (never block on writerGate).
+                    writer.start();
+                    awaitThreadWaiting(writer);
+
+                    final AtomicBoolean otherAcquired = new AtomicBoolean(true);
+                    final Thread other = new Thread(() -> otherAcquired.set(primaryEngine.tryAcquireRoleSwitchPrimaryWriteLock()),
+                            "primary-write-gate-non-reentrant");
+                    other.setDaemon(true);
+                    other.start();
+                    other.join(TimeUnit.SECONDS.toMillis(5));
+                    Assert.assertFalse("non-reentrant primary write must fail fast without blocking", other.isAlive());
+                    Assert.assertFalse("non-reentrant primary write must return false while draining", otherAcquired.get());
+                    Assert.assertFalse("writer must still be waiting on our active read hold", writerAcquired.get());
+
+                    // Even while the writer is queued, our reentrant hold succeeds.
+                    Assert.assertTrue(primaryEngine.tryAcquireRoleSwitchPrimaryWriteLock());
+                    readLock.unlock();
+                } finally {
+                    readLock.unlock();
+                }
+
+                writer.join(TimeUnit.SECONDS.toMillis(5));
+                Assert.assertFalse("writer must complete once read hold releases", writer.isAlive());
+                Assert.assertTrue("writer must have acquired writeLock", writerAcquired.get());
+
+                // After release, admission stays closed until explicitly reopened.
+                Assert.assertFalse(primaryEngine.tryAcquireRoleSwitchPrimaryWriteLock());
+                primaryEngine.openRoleSwitchPrimaryWriteAdmission();
+                Assert.assertFalse(primaryEngine.isRoleSwitchPrimaryWriteAdmissionClosed());
+                Assert.assertTrue(primaryEngine.tryAcquireRoleSwitchPrimaryWriteLock());
+                readLock.unlock();
+                Assert.assertEquals(0, primaryEngine.getRoleSwitchReadLockCount());
+            }
+        });
+    }
+
+    @Test
+    public void testTryAcquirePrimaryWriteLockBreaksThreeThreadMonitorInversionDeadlock() throws Exception {
+        assertMemoryLeak(() -> {
+            try (CairoEngine primaryEngine = buildPrimaryEngine()) {
+                final Lock readLock = primaryEngine.getRoleSwitchReadLock();
+                final Lock writeLock = primaryEngine.getRoleSwitchWriteLock();
+                final Object domainMonitor = new Object();
+
+                final CountDownLatch aHoldsRead = new CountDownLatch(1);
+                final CountDownLatch bHoldsMonitor = new CountDownLatch(1);
+                final CountDownLatch demotePending = new CountDownLatch(1);
+                final AtomicBoolean aCompletedNested = new AtomicBoolean();
+                final AtomicBoolean bFailedFast = new AtomicBoolean();
+                final AtomicBoolean cAcquiredWrite = new AtomicBoolean();
+                final AtomicReference<Throwable> threadErr = new AtomicReference<>();
+
+                // Thread A: acquires primary write lock first, then enters domainMonitor + nested primary write lock.
+                final Thread threadA = new Thread(() -> {
+                    try {
+                        Assert.assertTrue(primaryEngine.tryAcquireRoleSwitchPrimaryWriteLock());
+                        try {
+                            aHoldsRead.countDown();
+                            Assert.assertTrue(bHoldsMonitor.await(10, TimeUnit.SECONDS));
+                            Assert.assertTrue(demotePending.await(10, TimeUnit.SECONDS));
+                            synchronized (domainMonitor) {
+                                Assert.assertTrue(
+                                        "reentrant primary write inside draining hold must succeed",
+                                        primaryEngine.tryAcquireRoleSwitchPrimaryWriteLock()
+                                );
+                                try {
+                                    aCompletedNested.set(true);
+                                } finally {
+                                    readLock.unlock();
+                                }
+                            }
+                        } finally {
+                            readLock.unlock();
+                        }
+                    } catch (Throwable t) {
+                        threadErr.compareAndSet(null, t);
+                    }
+                }, "thread-a-ddl");
+
+                // Thread B: acquires domainMonitor first, then tries non-reentrant primary write lock.
+                final Thread threadB = new Thread(() -> {
+                    try {
+                        Assert.assertTrue(aHoldsRead.await(10, TimeUnit.SECONDS));
+                        synchronized (domainMonitor) {
+                            bHoldsMonitor.countDown();
+                            Assert.assertTrue(demotePending.await(10, TimeUnit.SECONDS));
+                            if (!primaryEngine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                                bFailedFast.set(true);
+                            } else {
+                                readLock.unlock();
+                            }
+                        }
+                    } catch (Throwable t) {
+                        threadErr.compareAndSet(null, t);
+                    }
+                }, "thread-b-acl");
+
+                // Thread C: closes primary write admission and acquires writeLock.
+                final Thread threadC = new Thread(() -> {
+                    try {
+                        Assert.assertTrue(aHoldsRead.await(10, TimeUnit.SECONDS));
+                        Assert.assertTrue(bHoldsMonitor.await(10, TimeUnit.SECONDS));
+                        primaryEngine.closeRoleSwitchPrimaryWriteAdmission();
+                        demotePending.countDown();
+                        if (writeLock.tryLock(10, TimeUnit.SECONDS)) {
+                            try {
+                                cAcquiredWrite.set(true);
+                            } finally {
+                                writeLock.unlock();
+                            }
+                        }
+                    } catch (Throwable t) {
+                        threadErr.compareAndSet(null, t);
+                    }
+                }, "thread-c-demote");
+
+                threadA.start();
+                threadB.start();
+                threadC.start();
+
+                threadA.join(TimeUnit.SECONDS.toMillis(10));
+                threadB.join(TimeUnit.SECONDS.toMillis(10));
+                threadC.join(TimeUnit.SECONDS.toMillis(10));
+
+                Assert.assertNull(threadErr.get());
+                Assert.assertFalse("thread A must not deadlock", threadA.isAlive());
+                Assert.assertFalse("thread B must not deadlock", threadB.isAlive());
+                Assert.assertFalse("thread C must not deadlock", threadC.isAlive());
+                Assert.assertTrue("thread B must fail fast and release monitor", bFailedFast.get());
+                Assert.assertTrue("thread A must complete nested primary write", aCompletedNested.get());
+                Assert.assertTrue("thread C must acquire write lock cleanly", cAcquiredWrite.get());
+                Assert.assertEquals(0, primaryEngine.getRoleSwitchReadLockCount());
+            }
+        });
+    }
+
+    @Test
+    public void testTryAcquirePrimaryWriteLockRestoresFiberMode() throws Exception {
+        assertMemoryLeak(() -> {
+            try (CairoEngine primaryEngine = buildPrimaryEngine()) {
+                final AtomicReference<Throwable> taskError = new AtomicReference<>();
+                final FiberRuntime runtime = new FiberRuntime(1);
+                final Lock readLock = primaryEngine.getRoleSwitchReadLock();
+                final FiberTask task = new FiberTask() {
+                    @Override
+                    protected void onError(Throwable th) {
+                        taskError.set(th);
+                    }
+
+                    @Override
+                    protected boolean runStep() {
+                        Assert.assertEquals(SuspensionScope.Mode.FIBER, SuspensionScope.getMode());
+                        Assert.assertTrue(primaryEngine.tryAcquireRoleSwitchPrimaryWriteLock());
+                        try {
+                            Assert.assertEquals(SuspensionScope.Mode.BLOCKING, SuspensionScope.getMode());
+                            Assert.assertEquals(1, primaryEngine.getRoleSwitchReadLockCount());
+                            Assert.assertTrue(primaryEngine.tryAcquireRoleSwitchPrimaryWriteLock());
+                            try {
+                                Assert.assertEquals(1, primaryEngine.getRoleSwitchReadLockCount());
+                            } finally {
+                                readLock.unlock();
+                            }
+                        } finally {
+                            readLock.unlock();
+                        }
+                        Assert.assertEquals(SuspensionScope.Mode.FIBER, SuspensionScope.getMode());
+                        return true;
+                    }
+                };
+                try {
+                    Assert.assertSame(LaunchResult.LAUNCHED, runtime.launch(task));
+                    Assert.assertEquals(1, runtime.drain(1));
+                    if (taskError.get() != null) {
+                        throw new AssertionError(taskError.get());
+                    }
+                    Assert.assertTrue(task.isDone());
+                } finally {
+                    close(runtime);
+                }
+                Assert.assertEquals(0, primaryEngine.getRoleSwitchReadLockCount());
+            }
+        });
+    }
+
     private static void assertReadOnlyRefusal(CairoException e) {
         Assert.assertTrue("exception must be an authorization error", e.isAuthorizationError());
         Assert.assertTrue(
