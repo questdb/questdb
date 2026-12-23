@@ -1297,6 +1297,50 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGroupByConstantRepeatedInPattern() throws Exception {
+        // IN, LIKE and regular expressions take a constant, which a key of the same spelling does not replace
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE names (name VARCHAR)");
+            execute("INSERT INTO names VALUES ('abc'), ('aaa'), (NULL)");
+            for (String call : new String[]{"max(name) IN ('abc', 'q')", "max(name) LIKE 'abc'", "max(name) ~ 'abc'"}) {
+                for (String where : new String[]{"", " WHERE name <> 'abc'"}) {
+                    final boolean isMatch = where.isEmpty();
+                    for (String group : new String[]{" GROUP BY tag", " GROUP BY 'abc'", " GROUP BY 1"}) {
+                        assertQuery("SELECT 'abc' tag, " + call + " b FROM names" + where + group)
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("tag\tb\nabc\t" + isMatch + "\n");
+                        assertQuery("SELECT 'abc' tag FROM names" + where + group + " HAVING " + call)
+                                .noLeakCheck()
+                                .returns(isMatch ? "tag\nabc\n" : "tag\n");
+                        assertQuery("SELECT 'abc' tag FROM names" + where + group + " ORDER BY " + call)
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("tag\nabc\n");
+                    }
+                }
+            }
+            execute("CREATE TABLE tagged AS (SELECT name, name::SYMBOL sym FROM names WHERE name IS NOT NULL)");
+            assertQuery("SELECT 'abc' tag, sym, max(name) IN ('abc', 'q') b FROM tagged GROUP BY tag, ROLLUP(sym) ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            tag\tsym\tb
+                            abc\t\ttrue
+                            abc\taaa\tfalse
+                            abc\tabc\ttrue
+                            """);
+            // the key itself, and a constant computed with
+            assertQuery("SELECT 'abc' tag, 'abc' copy, concat('abc', max(name)) c FROM names GROUP BY tag HAVING tag = 'abc' AND 'abc' = tag")
+                    .noLeakCheck()
+                    .returns("""
+                            tag\tcopy\tc
+                            abc\tabc\tabcabc
+                            """);
+        });
+    }
+
+    @Test
     public void testGroupByConstantsOnlyMultiKey() throws Exception {
         // SqlOptimiser drops effectively-constant GROUP BY keys when at least one
         // other group-by key remains, but used to leave the dropped entries in
@@ -4015,6 +4059,28 @@ public class GroupByTest extends AbstractCairoTest {
                             5\t1
                             7\t1
                             """);
+
+            // ORDER BY computes over the names it reads without HAVING, whichever name HAVING reads
+            for (String having : new String[]{"d >= 0", "d >= 0 AND s > 0", "max(x) - min(x) >= 0"}) {
+                for (String order : new String[]{"-s", "abs(s) DESC", "s + 1 DESC", "round(s::DOUBLE, 1) DESC", "-sum(x)"}) {
+                    assertQuery("SELECT sym, sum(x) s, max(x) - min(x) d FROM t GROUP BY sym HAVING " + having + " ORDER BY " + order + ", sym")
+                            .noLeakCheck()
+                            .returns("""
+                                    sym\ts\td
+                                    b\t12\t2
+                                    \t3\t0
+                                    a\t3\t1
+                                    """);
+                }
+                assertQuery("SELECT sym k, sum(x) s, max(x) - min(x) d FROM t GROUP BY sym HAVING " + having + " ORDER BY concat(k, 'z') DESC")
+                        .noLeakCheck()
+                        .returns("""
+                                k\ts\td
+                                \t3\t0
+                                b\t12\t2
+                                a\t3\t1
+                                """);
+            }
 
             // an error in the selected value points into the select list
             assertQuery("SELECT sym, nofunc(sym) a, count() FROM t GROUP BY sym HAVING a > 1")
@@ -6761,23 +6827,19 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Distinct
-                                  keys: ref0
-                                    VirtualRecord
-                                      functions: [dateadd('h',1,created)]
-                                        Async JIT Stream Group By workers: 1
-                                          keys: [created]
-                                          filter: null!=created
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: tab
+                            VirtualRecord
+                              functions: [dateadd('h',1,created)]
+                                Async JIT Stream Group By workers: 1
+                                  keys: [created]
+                                  filter: null!=created
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: tab
                             """);
 
             assertQuery(query)
                     .noRandomAccess()
                     .timestamp("ref0")
-                    .expectSize()
                     .noLeakCheck()
                     .returns("""
                             ref0

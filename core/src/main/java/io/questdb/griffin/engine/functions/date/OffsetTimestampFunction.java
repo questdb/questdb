@@ -49,7 +49,7 @@ class OffsetTimestampFunction extends TimestampFunction implements UnaryFunction
      * {@code type}.
      */
     static boolean preservesOrder(int argumentType, int type, long offset) {
-        return argumentType == type && offset <= Long.MAX_VALUE - ColumnType.getTimestampDriver(type).getMaxDesignatedTimestamp();
+        return argumentType == type && offset <= Long.MAX_VALUE - ColumnType.getTimestampDriver(type).getMaxValidDesignatedTimestamp();
     }
 
     @Override

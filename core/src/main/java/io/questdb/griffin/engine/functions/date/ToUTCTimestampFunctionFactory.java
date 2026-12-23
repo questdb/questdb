@@ -87,6 +87,13 @@ public class ToUTCTimestampFunctionFactory implements FunctionFactory, Monotonic
     }
 
     @Override
+    public long getTimestampShift(FunctionExpression call, ConstantArguments arguments) throws SqlException {
+        final long offset = ToTimezoneTimestampFunctionFactory.constantZoneOffset(
+                arguments.constant(call.argumentAt(1)).getStrA(null), call.argumentAt(1).getPosition(), call.getDataType());
+        return offset != Numbers.LONG_NULL ? -offset : Numbers.LONG_NULL;
+    }
+
+    @Override
     public TimestampPrecisionUse getTimestampPrecisionUse(BoundExpression firstArgument) {
         return TimestampPrecisionUse.PRESERVING;
     }
@@ -137,10 +144,8 @@ public class ToUTCTimestampFunctionFactory implements FunctionFactory, Monotonic
         if (getTimestampArgumentIndex(call, arguments) < 0) {
             return false;
         }
-        final CharSequence tz = arguments.constant(call.argumentAt(1)).getStrA(null);
-        final int type = call.getDataType();
-        return ToTimezoneTimestampFunctionFactory.constantZoneRules(tz, call.argumentAt(1).getPosition(), type) == null
-                && OffsetTimestampFunction.preservesOrder(call.argumentAt(0).getDataType(), type, fixedOffset(tz, type));
+        final long shift = getTimestampShift(call, arguments);
+        return shift != Numbers.LONG_NULL && OffsetTimestampFunction.preservesOrder(call.argumentAt(0).getDataType(), call.getDataType(), shift);
     }
 
     private static long fixedOffset(CharSequence tz, int timestampType) {
@@ -200,6 +205,11 @@ public class ToUTCTimestampFunctionFactory implements FunctionFactory, Monotonic
         @Override
         public int invertTimestampInterval(Interval io) {
             return MonotonicTimestampFunction.invertZoneOffsetShift(io, tzRules, timestampDriver, 1);
+        }
+
+        @Override
+        public boolean preservesTimestampOrder() {
+            return tzRules.hasFixedOffset() && OffsetTimestampFunction.preservesOrder(timestampFunc.getType(), getType(), -tzRules.getOffset(0));
         }
     }
 

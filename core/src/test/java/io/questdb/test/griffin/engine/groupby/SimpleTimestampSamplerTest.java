@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.groupby;
 
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.engine.groupby.SimpleTimestampSampler;
+import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.datetime.nanotime.Nanos;
@@ -54,6 +55,38 @@ public class SimpleTimestampSamplerTest {
         return Arrays.asList(new Object[][]{
                 {TestTimestampType.MICRO}, {TestTimestampType.NANO}
         });
+    }
+
+    @Test
+    public void testMaxSamplerBucket() throws Exception {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        // the widest of the consecutive buckets of the unit from 2020 on
+        final int[] intervals = {1, 2, 3, 1_500};
+        for (char unit : new char[]{'n', 'U', 'T', 's', 'm', 'h', 'd', 'w', 'M', 'y'}) {
+            for (int interval : intervals) {
+                if (unit == 'n' && timestampDriver.fromNanos(interval) == 0 || (unit == 'y' || unit == 'M' || unit == 'w') && interval > 3) {
+                    continue;
+                }
+                final TimestampSampler sampler = timestampDriver.getTimestampSampler(interval, unit, 0);
+                sampler.setStart(timestampDriver.parseFloorLiteral("2020-01-01"));
+                long widest = 0;
+                long bucket = sampler.round(timestampDriver.parseFloorLiteral("2020-01-01"));
+                for (int i = 0; i < 12; i++) {
+                    final long next = sampler.nextTimestamp(bucket);
+                    widest = Math.max(widest, next - bucket);
+                    bucket = next;
+                }
+                final long bound = timestampDriver.maxSamplerBucket(interval, unit);
+                if (interval == 1 || unit != 'M' && unit != 'y') {
+                    Assert.assertEquals(interval + String.valueOf(unit), widest, bound);
+                } else {
+                    Assert.assertTrue(interval + String.valueOf(unit), widest <= bound);
+                }
+            }
+        }
+        Assert.assertEquals(Long.MAX_VALUE, timestampDriver.maxSamplerBucket(Long.MAX_VALUE, 'y'));
+        Assert.assertEquals(Long.MAX_VALUE, timestampDriver.maxSamplerBucket(Long.MAX_VALUE, 'M'));
+        Assert.assertEquals(Long.MAX_VALUE, timestampDriver.maxSamplerBucket(Long.MAX_VALUE, 'd'));
     }
 
     @Test

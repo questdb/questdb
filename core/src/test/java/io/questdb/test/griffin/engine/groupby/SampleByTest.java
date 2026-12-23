@@ -7775,10 +7775,11 @@ public class SampleByTest extends AbstractCairoTest {
             for (String align : new String[]{"", " ALIGN TO FIRST OBSERVATION"}) {
                 for (String value : new String[]{"count() > 0", "count()", "max(x) - min(x)"}) {
                     final String distinct = "SELECT DISTINCT dateadd('h', 1, ts) ts, " + value + " v FROM t SAMPLE BY 1d" + align;
-                    assertQuery("SELECT ts FROM (" + distinct + ")")
+                    // a DISTINCT stays over plain aggregates and knows how many rows it holds
+                    final QueryAssertion buckets = assertQuery("SELECT ts FROM (" + distinct + ")");
+                    (value.equals("count()") ? buckets.expectSize() : buckets)
                             .noLeakCheck()
                             .noRandomAccess()
-                            .expectSize()
                             .timestamp("ts")
                             .returns("""
                                     ts
@@ -15822,6 +15823,126 @@ public class SampleByTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .noLeakCheck()
                     .returns("timestamp\tcount\n");
+        });
+    }
+
+    @Test
+    public void testSampleByShiftedBucketKeepsOrder() throws Exception {
+        // adding a constant to the bucket changes neither the order of the buckets nor which of them differ
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE micros AS (SELECT x::INT x, timestamp_sequence('2021-10-31', 1_800_000_000) ts FROM long_sequence(8)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE nanos AS (SELECT x, ts::TIMESTAMP_NS ts FROM micros) TIMESTAMP(ts) PARTITION BY DAY");
+            final Object[][] shifts = {
+                    {"dateadd('h', -5, ts)", -18_000_000_000L},
+                    {"dateadd('w', 1, ts)", 604_800_000_000L},
+                    {"dateadd('n', -5_000, ts)", -5L},
+                    {"dateadd('h', -5, ts, 'UTC')", -18_000_000_000L},
+                    {"dateadd('h', 1, dateadd('d', -1, ts))", -82_800_000_000L},
+                    {"to_timezone(ts, '-05:00')", -18_000_000_000L},
+                    {"to_timezone(ts, '+05:00')", 18_000_000_000L},
+                    {"to_timezone(ts, 'UTC')", 0L},
+                    {"to_utc(ts, '+05:00')", -18_000_000_000L},
+                    {"to_utc(ts, 'GMT')", 0L}
+            };
+            final String[] clauses = {
+                    " ALIGN TO FIRST OBSERVATION",
+                    " ALIGN TO CALENDAR",
+                    " ALIGN TO CALENDAR TIME ZONE 'America/New_York'",
+                    " ALIGN TO CALENDAR WITH OFFSET '00:30'",
+                    " FROM '2021-10-31' TO '2021-11-01'",
+                    " FROM '2021-10-30' TO '2021-11-01' FILL(NULL)",
+                    " FILL(PREV) ALIGN TO FIRST OBSERVATION",
+                    " FILL(LINEAR)",
+                    " FROM '2021-10-31' TO '2021-11-01' FILL(LINEAR)"
+            };
+            for (String table : new String[]{"micros", "nanos"}) {
+                final String type = table.equals("nanos") ? "TIMESTAMP_NS" : "TIMESTAMP";
+                for (String source : new String[]{table, "(SELECT * FROM " + table + " WHERE x > 0)"}) {
+                    for (String clause : clauses) {
+                        final String buckets = "(SELECT ts, sum(x) s FROM " + source + " SAMPLE BY 1h" + clause + ")";
+                        for (Object[] shift : shifts) {
+                            assertShiftedBuckets((String) shift[0], (long) shift[1] * (table.equals("nanos") ? 1_000 : 1), type, source, clause, buckets);
+                        }
+                        assertShiftedBuckets("ts - 3_600_000_000", -3_600_000_000L, type, source, clause, buckets);
+                        assertShiftedBuckets("ts + 3_600_000_000", 3_600_000_000L, type, source, clause, buckets);
+                    }
+                }
+            }
+
+            // a month earlier, the last days of a month fall together, and so do the hours that the clocks repeat
+            for (String table : new String[]{"micros", "nanos"}) {
+                for (String call : new String[]{"dateadd('M', -1, ts)", "to_timezone(ts, 'Europe/Berlin')", "to_utc(ts, 'Europe/Berlin')"}) {
+                    assertQuery("SELECT DISTINCT " + call + " ts, sum(x) + 1 s FROM " + table + " SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                            .noLeakCheck()
+                            .assertsPlanContaining("Distinct", "sort");
+                }
+            }
+            // these keep the order of the buckets, while several buckets may share a value
+            for (String[] row : new String[][]{
+                    {"date_trunc('day', ts)", "micros"},
+                    {"dateadd('h', -5, timestamp_floor('2h', ts, '2021-10-31T00:30'))", "micros"},
+                    {"dateadd('h', -5, timestamp_floor('2h', ts, '2021-10-31T00:30'))", "nanos"},
+                    {"ts::TIMESTAMP", "nanos"}
+            }) {
+                final String distinct = "SELECT DISTINCT " + row[0] + " ts, sum(x) + 1 s FROM " + row[1] + " SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
+                assertQuery(distinct).noLeakCheck().assertsPlanContaining("Distinct");
+                assertQuery(distinct).noLeakCheck().assertsPlanNotContaining("sort");
+            }
+            // the shift itself overflows, which leaves no order to prove
+            assertQuery("SELECT DISTINCT dateadd('w', 2_000_000_000, ts) ts, sum(x) + 1 s FROM micros SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Distinct", "sort");
+            assertQuery("SELECT DISTINCT to_timezone(ts, 'Europe/Berlin') ts, count() + 1 c FROM micros SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tc
+                            2021-10-31T02:00:00.000000Z\t3
+                            2021-10-31T03:00:00.000000Z\t3
+                            2021-10-31T04:00:00.000000Z\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByShiftedFillOverOpenRange() throws Exception {
+        // a TO that only execution knows may end above any timestamp the shift can raise
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES (1, '2024-01-01T00:10:00.000000Z'), (2, '2024-01-01T02:20:00.000000Z')");
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosTimestampDriver.floor("2024-01-01T04"));
+            for (Object[] row : new Object[][]{
+                    {"FROM '2024-01-01' TO $1", "-1", false},
+                    {"FROM '2024-01-01' TO $1", "1", true},
+                    {"FROM $1 - 14_400_000_000 TO '2024-01-01T04'", "-1", true},
+                    {"FROM $1 - 14_400_000_000 TO '2024-01-01T04'", "1", false},
+                    // a FROM that is a number of microseconds
+                    {"FROM 1_704_067_200_000_000 TO '2024-01-01T04'", "-1", true}
+            }) {
+                final boolean isEarlier = row[1].equals("-1");
+                final boolean isSorted = (boolean) row[2];
+                final String query = "SELECT dateadd('h', " + row[1] + ", ts) ts, sum(x) s FROM (SELECT * FROM t WHERE x > 0) SAMPLE BY 1h " + row[0] + " FILL(NULL)";
+                final QueryAssertion assertion = assertQuery(query).noLeakCheck().timestamp("ts");
+                (isSorted ? assertion.withPlanContaining("sort") : assertion.noRandomAccess().withPlanNotContaining("sort"))
+                        .returns(isEarlier ? """
+                                ts\ts
+                                2023-12-31T23:00:00.000000Z\t1
+                                2024-01-01T00:00:00.000000Z\tnull
+                                2024-01-01T01:00:00.000000Z\t2
+                                2024-01-01T02:00:00.000000Z\tnull
+                                """ : """
+                                ts\ts
+                                2024-01-01T01:00:00.000000Z\t1
+                                2024-01-01T02:00:00.000000Z\tnull
+                                2024-01-01T03:00:00.000000Z\t2
+                                2024-01-01T04:00:00.000000Z\tnull
+                                """);
+            }
+            // text beyond the range of a nanosecond timestamp
+            assertQuery("SELECT dateadd('h', 1, ts) ts, sum(x) s FROM t SAMPLE BY 1h FROM now() TO '3000-01-01' FILL(NULL)")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `3000-01-01` [STRING -> TIMESTAMP_NS]");
         });
     }
 
@@ -28862,6 +28983,14 @@ public class SampleByTest extends AbstractCairoTest {
 
     private void assertScalarSubQueryBound(String sql, String expected) throws Exception {
         assertQuery(sql).noLeakCheck().timestamp("ts").inferRandomAccess().sizeMayVary().returns(expected);
+    }
+
+    private void assertShiftedBuckets(
+            String call, long shift, String type, String source, String clause, String buckets
+    ) throws Exception {
+        final String query = "SELECT DISTINCT " + call + " ts, sum(x) + 1 s FROM " + source + " SAMPLE BY 1h" + clause;
+        assertQuery(query).noLeakCheck().assertsPlanNotContaining("sort", "Distinct");
+        assertSqlCursors("SELECT (ts::LONG + " + shift + "L)::" + type + " ts, s + 1 s FROM " + buckets, query);
     }
 
     // Asserts first(v) and last(v) per bucket of a SAMPLE BY over the table and clauses in sampleBy, on the
