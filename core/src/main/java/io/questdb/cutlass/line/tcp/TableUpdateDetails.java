@@ -44,6 +44,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.MetadataService;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
@@ -413,6 +414,17 @@ public class TableUpdateDetails implements Closeable {
         return writerAPI.getUncommittedRowCount() == 0;
     }
 
+    /**
+     * Whether this entry's WAL writer is outdated, see {@link #isWriterOutdated()}, and can be replaced without the
+     * loss of a row. A protocol that reports a failed commit to the client keeps a writer with rows, so that their
+     * commit is refused.
+     */
+    public boolean isIdleWriterOutdated() {
+        return isWriterOutdated()
+                && writerAPI.getUncommittedRowCount() == 0
+                && !((WalWriter) writerAPI).isDistressed();
+    }
+
     public boolean isTableRenamed() {
         var currentTableToken = writerAPI.getTableToken();
         var newTableToken = engine.getUpdatedTableToken(currentTableToken);
@@ -425,6 +437,13 @@ public class TableUpdateDetails implements Closeable {
 
     public boolean isWriterInError() {
         return writerInError;
+    }
+
+    /**
+     * Whether this entry's WAL writer commits nothing any more, see {@link WalWriter#isWalIdOutdated()}.
+     */
+    public boolean isWriterOutdated() {
+        return writerAPI instanceof WalWriter walWriter && walWriter.isWalIdOutdated();
     }
 
     public void markMeasurement() {

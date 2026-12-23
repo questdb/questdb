@@ -320,7 +320,9 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 if (tud == null) {
                     tud = getTableUpdateDetailsFromSharedArea(securityContext, netIoJob, ctx, parser);
                 }
-            } else if (tud.isWriterInError() || tud.getWriter() == null) {
+            } else if (tud.isWriterInError() || tud.getWriter() == null || tud.isWriterOutdated()) {
+                // An outdated writer goes even with rows: nothing can commit them, close() logs their loss, and this
+                // line must not join them.
                 TableUpdateDetails removed = ctx.removeTableUpdateDetails(measurementName);
                 assert tud == removed;
                 removed.close();

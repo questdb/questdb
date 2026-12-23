@@ -477,9 +477,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 // The loop below commits one table at a time and undoes none, so a materialized view whose commit
                 // refuses the transaction's rows would refuse them after the tables ahead of it committed. Run the
                 // check the view's commit runs on every pending writer first, so that a refusal fails COMMIT before
-                // any table commits. The check does nothing on writers without a pre-commit validator.
+                // any table commits. The check does nothing on writers without a pre-commit validator. A writer that
+                // the transaction holds since before a promotion of this node refuses the same way.
                 for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
                     if (pendingWriter.value instanceof WalWriter walWriter) {
+                        if (walWriter.isWalIdOutdated()) {
+                            throw CairoException.readOnlyAccess();
+                        }
                         walWriter.validateUncommittedUserRows();
                     }
                 }

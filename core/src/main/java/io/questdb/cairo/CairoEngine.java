@@ -3114,6 +3114,14 @@ public class CairoEngine implements Closeable, WriterSource {
         return walGroupCommitFlushQueue;
     }
 
+    /**
+     * The period in which this node hands out WAL IDs. A WAL writer remembers the one it took its ID in, see
+     * {@link #isWalIdOutdated(TableToken, int)}.
+     */
+    public int getWalIdEpoch() {
+        return 0;
+    }
+
     public @NotNull WalLocker getWalLocker() {
         return walLocker;
     }
@@ -3682,6 +3690,14 @@ public class CairoEngine implements Closeable, WriterSource {
         }
         final ObjHashSet<String> configured = configuration.getWalApplySuspendedTables();
         return configured != null && configured.contains(tableToken.getDirName());
+    }
+
+    /**
+     * Whether a WAL ID that the table handed out in {@code walIdEpoch} must name no further transactions. The base
+     * engine never outdates one.
+     */
+    public boolean isWalIdOutdated(TableToken tableToken, int walIdEpoch) {
+        return false;
     }
 
     @TestOnly

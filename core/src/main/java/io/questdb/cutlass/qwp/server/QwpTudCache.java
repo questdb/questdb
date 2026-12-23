@@ -688,7 +688,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         int key = tableUpdateDetails.keyIndex(tableNameUtf8);
         if (key < 0) {
             WalTableUpdateDetails tud = tableUpdateDetails.valueAt(key);
-            if (!isTableTokenStale(tud)) {
+            if (!isTableTokenStale(tud) && !tud.isIdleWriterOutdated()) {
                 try {
                     throwIfWriterDistressed(tud);
                     applyPendingStructureChanges(tud);
@@ -1090,6 +1090,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // loops that failure latches writerInError, which evicts the entry in the
     // same commit pass. A dropped table's rows cannot be re-homed and are
     // discarded; a renamed table's rows are salvaged below instead.
+    // An entry without rows whose writer is outdated goes here too.
     private void evictStaleTud(int key, Utf8Sequence tableNameUtf8, WalTableUpdateDetails tud) {
         final boolean hadBufferedRows = !tud.isFirstRow();
         final boolean isRenamed = engine.getTableTokenByDirName(tud.getTableToken().getDirName()) != null;
