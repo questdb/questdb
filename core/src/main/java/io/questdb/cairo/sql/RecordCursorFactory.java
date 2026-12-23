@@ -88,16 +88,6 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
-     * Whether this factory's scan can yield rows at or after {@code minTimestamp}.
-     * Fail-safe: returns {@code true} unless an underlying deterministic interval scan proves
-     * all intervals end strictly before {@code minTimestamp}.
-     */
-    default boolean canReachTimestamp(long minTimestamp, SqlExecutionContext executionContext) throws SqlException {
-        final RecordCursorFactory base = getBaseFactory();
-        return base == null || base.canReachTimestamp(minTimestamp, executionContext);
-    }
-
-    /**
      * Changes the page frame sizes for this factory.
      *
      * @param minRows minimum rows per page frame
@@ -206,6 +196,16 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     @Nullable
     default Function getFilter() {
         return null;
+    }
+
+    /**
+     * Inclusive upper timestamp bound of the currently open cursor's resolved intervals, or
+     * {@link Long#MAX_VALUE} when no interval bound is active. Read-only: never re-evaluates
+     * interval expressions or advances PRNG state.
+     */
+    default long getMaxReachableTimestamp() {
+        final RecordCursorFactory base = getBaseFactory();
+        return base == null ? Long.MAX_VALUE : base.getMaxReachableTimestamp();
     }
 
     /**

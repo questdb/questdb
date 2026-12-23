@@ -89,11 +89,6 @@ abstract class AbstractPageFrameRecordCursorFactory extends AbstractRecordCursor
     }
 
     @Override
-    public boolean canReachTimestamp(long minTimestamp, SqlExecutionContext executionContext) throws SqlException {
-        return partitionFrameCursorFactory.canReachTimestamp(minTimestamp, executionContext);
-    }
-
-    @Override
     public String getBaseColumnName(int columnIndex) {
         return partitionFrameCursorFactory.getTableDescriptor().getColumnName(columnIndexes.getQuick(columnIndex));
     }
@@ -107,6 +102,11 @@ abstract class AbstractPageFrameRecordCursorFactory extends AbstractRecordCursor
             frameCursor.close();
             throw e;
         }
+    }
+
+    @Override
+    public long getMaxReachableTimestamp() {
+        return partitionFrameCursorFactory.getMaxReachableTimestamp();
     }
 
     @Override

@@ -843,6 +843,290 @@ public class UpdateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUpdateAlternatingNativeParquetSkipsPreScanWhenBoundPrecedesTrailingParquet() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_SQL_ALL_PARTITION_OPERATIONS_ALLOWED, true);
+        final AtomicBoolean counting = new AtomicBoolean();
+        final AtomicInteger p1ParquetOpens = new AtomicInteger();
+        final AtomicInteger p2ReadOpens = new AtomicInteger();
+        final AtomicInteger p3ParquetOpens = new AtomicInteger();
+        assertMemoryLeak(() -> {
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    if (counting.get()) {
+                        if (Utf8s.containsAscii(name, "2024-01-02") && Utf8s.endsWithAscii(name, "data.parquet")) {
+                            p1ParquetOpens.incrementAndGet();
+                        } else if (Utf8s.containsAscii(name, "2024-01-04") && Utf8s.endsWithAscii(name, "data.parquet")) {
+                            p3ParquetOpens.incrementAndGet();
+                        } else if (Utf8s.containsAscii(name, "2024-01-03") && Utf8s.containsAscii(name, "x.d")) {
+                            p2ReadOpens.incrementAndGet();
+                        }
+                    }
+                    return super.openRO(name);
+                }
+            };
+            execute("CREATE TABLE up (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO up VALUES
+                    ('2024-01-01T00:00:00', 1),
+                    ('2024-01-02T00:00:00', 2),
+                    ('2024-01-03T00:00:00', 3),
+                    ('2024-01-03T01:00:00', 4),
+                    ('2024-01-04T00:00:00', 5)
+                    """);
+            execute("ALTER TABLE up CONVERT PARTITION TO PARQUET LIST '2024-01-02', '2024-01-04'");
+            drainWalQueue();
+
+            engine.releaseInactive();
+            counting.set(true);
+            try {
+                update("UPDATE up SET x = 30 WHERE ts IN '2024-01-03' AND x = 3");
+                drainWalQueue();
+            } finally {
+                counting.set(false);
+            }
+
+            Assert.assertEquals("P1 must not be opened", 0, p1ParquetOpens.get());
+            Assert.assertEquals("P3 must not be opened", 0, p3ParquetOpens.get());
+            // 1 open by TableReader for the single write pass + 1 open by UpdateOperatorImpl srcColumns (not 2x reader scans).
+            Assert.assertTrue("bounded interval ending before P3 must not double-scan P2, got " + p2ReadOpens.get(), p2ReadOpens.get() <= 2);
+            final TableToken tt = engine.verifyTableName("up");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tt));
+            try (TableReader reader = getReader(tt)) {
+                Assert.assertFalse(reader.getTxFile().isPartitionParquet(0));
+                Assert.assertTrue(reader.getTxFile().isPartitionParquet(1));
+                Assert.assertFalse(reader.getTxFile().isPartitionParquet(2));
+                Assert.assertTrue(reader.getTxFile().isPartitionParquet(3));
+            }
+            assertQuery("up")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tx
+                            2024-01-01T00:00:00.000000Z\t1
+                            2024-01-02T00:00:00.000000Z\t2
+                            2024-01-03T00:00:00.000000Z\t30
+                            2024-01-03T01:00:00.000000Z\t4
+                            2024-01-04T00:00:00.000000Z\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testUpdateFoundParquetCapsPass2AtPreScanLastRowId() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_SQL_ALL_PARTITION_OPERATIONS_ALLOWED, true);
+        final AtomicBoolean counting = new AtomicBoolean();
+        final AtomicInteger trailingParquetOpens = new AtomicInteger();
+        assertMemoryLeak(() -> {
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    if (counting.get()
+                            && Utf8s.endsWithAscii(name, "data.parquet")
+                            && (Utf8s.containsAscii(name, "2024-01-03")
+                            || Utf8s.containsAscii(name, "2024-01-04")
+                            || Utf8s.containsAscii(name, "2024-01-05"))) {
+                        trailingParquetOpens.incrementAndGet();
+                    }
+                    return super.openRO(name);
+                }
+            };
+            execute("CREATE TABLE up (ts TIMESTAMP, x INT, tag VARCHAR) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO up VALUES
+                    ('2024-01-01T00:00:00', 1, 'hit'),
+                    ('2024-01-02T00:00:00', 2, 'hit'),
+                    ('2024-01-03T00:00:00', 3, 'miss'),
+                    ('2024-01-04T00:00:00', 4, 'miss'),
+                    ('2024-01-05T00:00:00', 5, 'miss')
+                    """);
+            execute("ALTER TABLE up CONVERT PARTITION TO PARQUET LIST '2024-01-02', '2024-01-03', '2024-01-04', '2024-01-05'");
+            drainWalQueue();
+
+            engine.releaseInactive();
+            counting.set(true);
+            try {
+                update("UPDATE up SET x = 99 WHERE tag = 'hit'");
+                drainWalQueue();
+            } finally {
+                counting.set(false);
+            }
+
+            // Each of the 3 trailing untouched Parquet partitions (P2, P3, P4) is opened once in Pass 1
+            // and must not be reopened in Pass 2 after P1 is converted back to native.
+            Assert.assertEquals("Pass 2 must stop at Pass 1's lastRowId after converting P1", 3, trailingParquetOpens.get());
+            final TableToken tt = engine.verifyTableName("up");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tt));
+            try (TableReader reader = getReader(tt)) {
+                Assert.assertFalse(reader.getTxFile().isPartitionParquet(0));
+                Assert.assertFalse("matched P1 must be converted to native", reader.getTxFile().isPartitionParquet(1));
+                Assert.assertTrue(reader.getTxFile().isPartitionParquet(2));
+                Assert.assertTrue(reader.getTxFile().isPartitionParquet(3));
+                Assert.assertTrue(reader.getTxFile().isPartitionParquet(4));
+            }
+            assertQuery("up")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tx\ttag
+                            2024-01-01T00:00:00.000000Z\t99\thit
+                            2024-01-02T00:00:00.000000Z\t99\thit
+                            2024-01-03T00:00:00.000000Z\t3\tmiss
+                            2024-01-04T00:00:00.000000Z\t4\tmiss
+                            2024-01-05T00:00:00.000000Z\t5\tmiss
+                            """);
+        });
+    }
+
+    @Test
+    public void testUpdateScalarSubqueryIntervalEvaluatesSubqueryOnceWhenBoundBeforeParquet() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_SQL_ALL_PARTITION_OPERATIONS_ALLOWED, true);
+        final AtomicBoolean counting = new AtomicBoolean();
+        final AtomicInteger p1ParquetOpens = new AtomicInteger();
+        final AtomicInteger evTsOpens = new AtomicInteger();
+        final AtomicInteger readerGets = new AtomicInteger();
+        assertMemoryLeak(() -> {
+            ff = new TestFilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    if (counting.get()) {
+                        if (Utf8s.containsAscii(name, "2024-01-02") && Utf8s.endsWithAscii(name, "data.parquet")) {
+                            p1ParquetOpens.incrementAndGet();
+                        } else if (Utf8s.containsAscii(name, "2024-01-01") && Utf8s.containsAscii(name, "ev_ts.d")) {
+                            evTsOpens.incrementAndGet();
+                        }
+                    }
+                    return super.openRO(name);
+                }
+            };
+            execute("CREATE TABLE up (ts TIMESTAMP, ev_ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO up VALUES
+                    ('2024-01-01T00:00:00', '2024-01-01T01:00:00', 1),
+                    ('2024-01-01T01:00:00', '2024-01-01T01:00:00', 2),
+                    ('2024-01-02T00:00:00', '2024-01-02T00:00:00', 3)
+                    """);
+            execute("ALTER TABLE up CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            drainWalQueue();
+
+            // Sequence the WAL UPDATE before enabling counters so counts measure WAL apply execution only.
+            update("UPDATE up SET x = 10 WHERE ts <= (SELECT max(ev_ts) FROM up WHERE ts IN '2024-01-01')");
+            engine.releaseInactive();
+            final PoolListener previousListener = engine.getPoolListener();
+            engine.setPoolListener((factoryType, thread, token, event, segment, position) -> {
+                if (counting.get()
+                        && factoryType == PoolListener.SRC_READER
+                        && event == PoolListener.EV_GET
+                        && token != null
+                        && "up".equals(token.getTableName())) {
+                    readerGets.incrementAndGet();
+                }
+            });
+            try {
+                counting.set(true);
+                drainWalQueue();
+            } finally {
+                counting.set(false);
+                engine.setPoolListener(previousListener);
+            }
+
+            Assert.assertEquals("bounded subquery ending before P1 must never open P1", 0, p1ParquetOpens.get());
+            Assert.assertEquals("scalar subquery column must be opened once", 1, evTsOpens.get());
+            // Outer cursor + 1 scalar subquery evaluation = 2 reader acquisitions (no pre-cursor re-evaluation).
+            Assert.assertEquals("scalar subquery must be evaluated once", 2, readerGets.get());
+            final TableToken tt = engine.verifyTableName("up");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tt));
+            try (TableReader reader = getReader(tt)) {
+                Assert.assertFalse(reader.getTxFile().isPartitionParquet(0));
+                Assert.assertTrue(reader.getTxFile().isPartitionParquet(1));
+            }
+            assertQuery("up")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tev_ts\tx
+                            2024-01-01T00:00:00.000000Z\t2024-01-01T01:00:00.000000Z\t10
+                            2024-01-01T01:00:00.000000Z\t2024-01-01T01:00:00.000000Z\t10
+                            2024-01-02T00:00:00.000000Z\t2024-01-02T00:00:00.000000Z\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testUpdateWalSubqueryRndIntervalMatchesNativeAndParquet() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_SQL_ALL_PARTITION_OPERATIONS_ALLOWED, true);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE up_native (ts TIMESTAMP, k INT, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE up_parquet (ts TIMESTAMP, k INT, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String seedData = """
+                    ('2024-01-01T00:00:00', 1, 10),
+                    ('2024-01-01T01:00:00', 2, 20),
+                    ('2024-01-02T00:00:00', 3, 30),
+                    ('2024-01-02T01:00:00', 4, 40)
+                    """;
+            execute("INSERT INTO up_native VALUES " + seedData);
+            execute("INSERT INTO up_parquet VALUES " + seedData);
+            execute("ALTER TABLE up_parquet CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            drainWalQueue();
+
+            // 1. Nested random scalar subquery interval + random SET value across multiple pinned seeds.
+            for (long seed = 1; seed <= 8; seed++) {
+                sqlExecutionContext.getRandom().reset(seed, seed * 31L + 7L);
+                update("UPDATE up_native SET v = rnd_int(0, 10000, 0) "
+                        + "WHERE ts <= (SELECT ts FROM up_native WHERE k = (SELECT rnd_int(1, 4, 0) FROM up_native LIMIT 1) LIMIT 1)");
+                sqlExecutionContext.getRandom().reset(seed, seed * 31L + 7L);
+                update("UPDATE up_parquet SET v = rnd_int(0, 10000, 0) "
+                        + "WHERE ts <= (SELECT ts FROM up_parquet WHERE k = (SELECT rnd_int(1, 4, 0) FROM up_parquet LIMIT 1) LIMIT 1)");
+                drainWalQueue();
+
+                // Re-convert P1 on up_parquet when updated so subsequent seeds also exercise the native+parquet layout.
+                try (TableReader reader = getReader("up_parquet")) {
+                    if (!reader.getTxFile().isPartitionParquet(1)) {
+                        execute("ALTER TABLE up_parquet CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+                        drainWalQueue();
+                    }
+                }
+            }
+
+            // 2. Deterministic SET with nested random scalar subquery interval and direct random interval bound.
+            sqlExecutionContext.getRandom().reset(1234L, 5678L);
+            update("UPDATE up_native SET v = 999 "
+                    + "WHERE ts <= (SELECT dateadd('h', 0, ts) FROM up_native WHERE k = (SELECT rnd_int(1, 4, 0) FROM up_native LIMIT 1) LIMIT 1)");
+            sqlExecutionContext.getRandom().reset(1234L, 5678L);
+            update("UPDATE up_parquet SET v = 999 "
+                    + "WHERE ts <= (SELECT dateadd('h', 0, ts) FROM up_parquet WHERE k = (SELECT rnd_int(1, 4, 0) FROM up_parquet LIMIT 1) LIMIT 1)");
+            drainWalQueue();
+
+            try (TableReader reader = getReader("up_parquet")) {
+                if (!reader.getTxFile().isPartitionParquet(1)) {
+                    execute("ALTER TABLE up_parquet CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+                    drainWalQueue();
+                }
+            }
+
+            sqlExecutionContext.getRandom().reset(4321L, 8765L);
+            update("UPDATE up_native SET v = 777 "
+                    + "WHERE ts <= dateadd('d', rnd_int(0, 1, 0), '2024-01-01T00:00:00')");
+            sqlExecutionContext.getRandom().reset(4321L, 8765L);
+            update("UPDATE up_parquet SET v = 777 "
+                    + "WHERE ts <= dateadd('d', rnd_int(0, 1, 0), '2024-01-01T00:00:00')");
+            drainWalQueue();
+
+            sink.clear();
+            engine.print("SELECT ts, k, v FROM up_native", sink, sqlExecutionContext);
+            final String expected = sink.toString();
+            assertQuery("SELECT ts, k, v FROM up_parquet")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns(expected);
+        });
+    }
+
+    @Test
     public void testUpdateWalRndSetAndWherePass2RollbackLeavesNoOrphanedFiles() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_SQL_ALL_PARTITION_OPERATIONS_ALLOWED, true);
         assertMemoryLeak(() -> {

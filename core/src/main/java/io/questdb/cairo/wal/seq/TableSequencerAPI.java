@@ -694,6 +694,11 @@ public class TableSequencerAPI implements QuietCloseable {
         this.testNextTxnIfLastTxnBarrier = barrier;
     }
 
+    @TestOnly
+    public void setTxnTracker(TableToken tableToken, SeqTxnTracker tracker) {
+        seqTxnTrackers.put(tableToken.getDirName(), tracker);
+    }
+
     public void suspendTable(final TableToken tableToken, ErrorTag errorTag, String errorMessage) {
         getSeqTxnTracker(tableToken).setSuspended(errorTag, errorMessage);
     }

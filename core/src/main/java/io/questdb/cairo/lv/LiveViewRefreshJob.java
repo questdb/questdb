@@ -3272,17 +3272,22 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         // has already skipped rows in a commit this view has not processed, stop
                         // here so the next turn routes through the applied-base check.
                         final SeqTxnTracker baseTracker = engine.getTableSequencerAPI().getTxnTracker(baseToken);
-                        // Read maxReadOnlyPartitionCeil BEFORE readOnlySkippedSeqTxn so any
-                        // apply that skipped rows and later cleared the last read-only partition
-                        // is guaranteed visible through the volatile happens-before edge.
-                        final long readOnlyCeil = baseTracker.getMaxReadOnlyPartitionCeil();
-                        if (baseTracker.getWriterTxn() < txn
-                                || isReadOnlyCeilAboveFrontier(readOnlyCeil, instance.getLatestSeenTs())
-                                || hasPendingReadOnlySkip(baseTracker, instance.getLastProcessedSeqTxn())) {
+                        // Check writerTxn BEFORE reading maxReadOnlyPartitionCeil: TableWriter.commitSeqTxn()
+                        // publishes maxReadOnlyPartitionCeil before ApplyWal2TableJob advances writerTxn.
+                        if (baseTracker.getWriterTxn() < txn) {
                             advanceTo = advanceToBeforeCommit;
-                            if (advanceTo < 0 && baseTracker.getWriterTxn() < txn) {
+                            if (advanceTo < 0) {
                                 ensureBaseApplied(baseToken, txn);
                             }
+                            break;
+                        }
+                        // Read maxReadOnlyPartitionCeil BEFORE readOnlySkippedSeqTxn: apply records
+                        // readOnlySkippedSeqTxn before any later commit can clear the last read-only
+                        // partition, so this order preserves the volatile happens-before edge.
+                        final long readOnlyCeil = baseTracker.getMaxReadOnlyPartitionCeil();
+                        if (isReadOnlyCeilAboveFrontier(readOnlyCeil, instance.getLatestSeenTs())
+                                || hasPendingReadOnlySkip(baseTracker, instance.getLastProcessedSeqTxn())) {
+                            advanceTo = advanceToBeforeCommit;
                             break;
                         }
                     }
@@ -4970,6 +4975,77 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         return latestSeenTs == Numbers.LONG_NULL || readOnlyCeil == Long.MAX_VALUE || latestSeenTs < readOnlyCeil;
     }
 
+    private boolean hasPreRestartReadOnlyRisk(
+            TableToken baseToken,
+            SeqTxnTracker tracker,
+            long lastProcessedSeqTxn,
+            long knownAppliedSeqTxn
+    ) {
+        if (lastProcessedSeqTxn < 0) {
+            return false;
+        }
+        // Only commits applied before this process started lack in-memory readOnlySkippedSeqTxn tracking.
+        // recordApplied() writes dedupSignalTrackedFromSeqTxn before ApplyWal2TableJob updates writerTxn.
+        final long trackedFrom = tracker.getDedupSignalTrackedFromSeqTxn();
+        if (trackedFrom != Numbers.LONG_NULL && lastProcessedSeqTxn + 1 >= trackedFrom) {
+            return false;
+        }
+        final long appliedSeqTxn;
+        if (tracker.isInitialised()) {
+            appliedSeqTxn = tracker.getWriterTxn();
+        } else if (knownAppliedSeqTxn != Numbers.LONG_NULL) {
+            appliedSeqTxn = knownAppliedSeqTxn;
+        } else {
+            try (TableReader reader = engine.getReader(baseToken)) {
+                appliedSeqTxn = reader.getTxFile().getSeqTxn();
+            } catch (CairoException e) {
+                if (e.isTableDoesNotExist() || e.isTableDropped()) {
+                    return false;
+                }
+                throw e;
+            }
+        }
+        final long preRestartAppliedHi = trackedFrom != Numbers.LONG_NULL
+                ? Math.min(appliedSeqTxn, trackedFrom - 1)
+                : appliedSeqTxn;
+        if (preRestartAppliedHi <= lastProcessedSeqTxn) {
+            return false;
+        }
+        int scanned = 0;
+        try (
+                TransactionLogCursor txnCursor = engine.getTableSequencerAPI().getCursor(baseToken, lastProcessedSeqTxn);
+                WalEventReader eventReader = walEventReader
+        ) {
+            while (txnCursor.hasNext()) {
+                final long txn = txnCursor.getTxn();
+                if (txn > preRestartAppliedHi) {
+                    break;
+                }
+                if (++scanned > 256) {
+                    return true;
+                }
+                final int walId = txnCursor.getWalId();
+                if (walId <= 0) {
+                    return true;
+                }
+                walPath.of(engine.getConfiguration().getDbRoot())
+                        .concat(baseToken)
+                        .concat(WAL_NAME_BASE).put(walId).slash().put(txnCursor.getSegmentId());
+                final WalEventCursor eventCursor = WalTxnDetails.openWalEFile(walPath, eventReader, txnCursor.getSegmentTxn(), txn);
+                if (!WalTxnType.isDataType(eventCursor.getType())) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (CairoException e) {
+            if (e.isTableDoesNotExist() || e.isTableDropped()) {
+                return false;
+            }
+            // Fail-safe: e.g. missing/purged raw WAL segment -> route through applied base.
+            return true;
+        }
+    }
+
     private boolean isReadOnlyPartitionBase(LiveViewInstance instance) {
         final TableToken baseToken = instance.getDefinition().getBaseTableToken();
         if (baseToken == null) {
@@ -4977,10 +5053,12 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         }
         final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(baseToken);
         long ceil = tracker.getMaxReadOnlyPartitionCeil();
+        long knownAppliedSeqTxn = Numbers.LONG_NULL;
         if (ceil == SeqTxnTracker.READ_ONLY_PARTITION_CEIL_UNKNOWN) {
             // Cold after restart before any TableWriter has opened this table: inspect _txn once.
             try (TableReader reader = engine.getReader(baseToken)) {
                 tracker.initMaxReadOnlyPartitionCeil(reader.getTxFile().getMaxReadOnlyPartitionCeil());
+                knownAppliedSeqTxn = reader.getTxFile().getSeqTxn();
                 ceil = tracker.getMaxReadOnlyPartitionCeil();
             } catch (CairoException e) {
                 if (!e.isTableDoesNotExist() && !e.isTableDropped()) {
@@ -4993,7 +5071,16 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         // cleared the last read-only partition (PARTITION_DELTA_SWITCH, DROP PARTITION, TRUNCATE)
         // after dropping rows at an earlier seqTxn, this view must still route through the
         // applied-base path until it has processed past that seqTxn.
-        if (hasPendingReadOnlySkip(tracker, instance.getLastProcessedSeqTxn())) {
+        final long lastProcessedSeqTxn = instance.getLastProcessedSeqTxn();
+        if (hasPendingReadOnlySkip(tracker, lastProcessedSeqTxn)) {
+            return true;
+        }
+        // After a restart, in-memory readOnlySkippedSeqTxn starts at LONG_NULL. If pre-restart
+        // applied commits ahead of this view contain any non-DATA commit (such as PARTITION_SEAL,
+        // PARTITION_DELTA_SWITCH, DROP PARTITION, or TRUNCATE), route catch-up through the
+        // applied base so rows dropped on a subsequently cleared read-only partition cannot be
+        // materialized from raw WAL.
+        if (hasPreRestartReadOnlyRisk(baseToken, tracker, lastProcessedSeqTxn, knownAppliedSeqTxn)) {
             return true;
         }
         if (ceil == SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE || ceil == SeqTxnTracker.READ_ONLY_PARTITION_CEIL_UNKNOWN) {

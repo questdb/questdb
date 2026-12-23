@@ -175,9 +175,14 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                         sqlExecutionContext.setPartitionFormatChangeTolerated(true);
                         // Pass 1 already scanned the full cursor and converted every parquet partition the
                         // UPDATE reached; execute the write pass directly instead of pre-scanning again when
-                        // an untouched parquet partition still trails the updated native partitions.
+                        // an untouched parquet partition still trails the updated native partitions. For
+                        // deterministic scans without cursor functions or subqueries, cap Pass 2 at Pass 1's
+                        // last matched row so trailing untouched parquet partitions are not re-decompressed
+                        // (convertPartitionParquetToNativeForUpdate preserves partition indices and local row IDs).
                         allowPreScan = false;
-                        stopAfterRowId = Long.MIN_VALUE;
+                        stopAfterRowId = !op.getFactory().isNonDeterministic() && !op.hasCursorOrSubquery()
+                                ? preScanLastRowId
+                                : Long.MIN_VALUE;
                     } else {
                         assert rowsUpdated == UPDATE_PRE_SCAN_NO_PARQUET;
                         // Pre-scan confirmed this UPDATE touches no parquet partitions; execute the write pass.
@@ -635,39 +640,35 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
     }
 
     /**
-     * Returns the index of the latest convertible parquet partition if at least one native partition
-     * precedes it and the cursor factory can reach the first such convertible parquet partition, or
-     * {@code -1} otherwise. All-native tables, all-parquet tables, standard oldest-first archival
-     * layouts, and interval-bounded updates that end before the first trailing convertible parquet
-     * partition return {@code -1} so they pay zero pre-scan overhead.
+     * Returns the index of the latest reachable convertible parquet partition if at least one native
+     * partition precedes it, or {@code -1} otherwise. Reads {@link RecordCursorFactory#getMaxReachableTimestamp()}
+     * from the already-opened cursor without re-evaluating interval bounds or advancing {@code Rnd}.
+     * All-native tables, all-parquet tables, standard oldest-first archival layouts, and interval-bounded
+     * updates that end before the next trailing convertible parquet partition return an index below the
+     * targeted native partition (or {@code -1}) so they pay zero pre-scan overhead.
      */
     private int findLastConvertibleParquetIndexWithPrecedingNative(
             TableToken tableToken,
-            RecordCursorFactory factory,
-            SqlExecutionContext sqlExecutionContext
-    ) throws SqlException {
+            RecordCursorFactory factory
+    ) {
         final boolean isWal = tableToken.isWal();
+        final long maxReachableTimestamp = factory.getMaxReachableTimestamp();
         boolean seenNative = false;
-        int firstConvertibleParquetIndex = -1;
         int lastConvertibleParquetIndex = -1;
         for (int i = 0, n = tableWriter.getPartitionCount(); i < n; i++) {
+            if (tableWriter.getPartitionTimestamp(i) > maxReachableTimestamp) {
+                break;
+            }
             if (tableWriter.isPartitionParquet(i)) {
                 if (seenNative
                         && !tableWriter.isPartitionReadOnly(i)
                         && !tableWriter.isPartitionDeltaActive(i)
                         && (isWal || tableWriter.isPartitionConversionLicensed(i))) {
-                    if (firstConvertibleParquetIndex == -1) {
-                        firstConvertibleParquetIndex = i;
-                    }
                     lastConvertibleParquetIndex = i;
                 }
             } else {
                 seenNative = true;
             }
-        }
-        if (firstConvertibleParquetIndex > -1
-                && !factory.canReachTimestamp(tableWriter.getPartitionTimestamp(firstConvertibleParquetIndex), sqlExecutionContext)) {
-            return -1;
         }
         return lastConvertibleParquetIndex;
     }
@@ -1008,14 +1009,14 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
 
             // Update may be queued and requester already disconnected, force check someone still waits for it
             op.forceTestTimeout();
-            final int lastConvertibleParquetIndex = allowPreScan
-                    ? findLastConvertibleParquetIndexWithPrecedingNative(tableToken, factory, sqlExecutionContext)
-                    : -1;
             boolean preScanOnly = false;
             // Row by row updates for now
             // This should happen parallel per file (partition and column)
             PageFrameSequence.enterUntrackedScope();
             try (RecordCursor recordCursor = factory.getCursor(sqlExecutionContext)) {
+                final int lastConvertibleParquetIndex = allowPreScan
+                        ? findLastConvertibleParquetIndexWithPrecedingNative(tableToken, factory)
+                        : -1;
                 Record masterRecord = recordCursor.getRecord();
 
                 long prevRow = 0;
@@ -1113,6 +1114,7 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                 }
 
                 if (parquetPartitionTimestamps.size() > 0) {
+                    preScanLastRowId = lastRowId;
                     return UPDATE_PRE_SCAN_FOUND_PARQUET;
                 }
                 if (preScanOnly) {

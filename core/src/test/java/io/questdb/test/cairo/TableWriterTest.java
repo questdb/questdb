@@ -480,8 +480,9 @@ public class TableWriterTest extends AbstractCairoTest {
 
             final TableToken nativeToken = engine.verifyTableName("t_active_native");
             final LongList toDrop = new LongList();
-            // Unsorted + duplicate + absent + first + active.
+            // Unsorted + duplicate + earlier absent + trailing absent + first + active.
             toDrop.add(MicrosTimestampDriver.floor("2024-01-04"));
+            toDrop.add(MicrosTimestampDriver.floor("2023-12-31"));
             toDrop.add(MicrosTimestampDriver.floor("2024-01-01"));
             toDrop.add(MicrosTimestampDriver.floor("2024-01-03"));
             toDrop.add(MicrosTimestampDriver.floor("2024-01-04"));
@@ -609,6 +610,29 @@ public class TableWriterTest extends AbstractCairoTest {
                     .returns("""
                             count\tmax
                             1003\t50
+                            """);
+
+            // Drop the surviving composite partition and active partition together (multi-partition
+            // path) to verify compositePartitionCount decrement and subsequent writes.
+            toDrop.clear();
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-01"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-03"));
+            try (TableWriter writer = getWriter(compToken)) {
+                Assert.assertTrue("fixture: day 1 must remain composite", writer.getTxWriter().isPartitionComposite(0));
+                Assert.assertEquals(2, writer.removePartitions(toDrop));
+                Assert.assertEquals(0, writer.getPartitionCount());
+                Assert.assertEquals(0L, writer.size());
+            }
+
+            execute("INSERT INTO t_active_comp VALUES (9006, '2024-01-04T01:00:00.000000Z', 60)");
+            drainWalQueue();
+            assertQuery("SELECT count(), max(y) FROM t_active_comp")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count\tmax
+                            1\t60
                             """);
         });
     }

@@ -72,18 +72,19 @@ public interface PartitionFrameCursorFactory extends Sinkable, Closeable, Planna
      */
     void authorizeSelect(SqlExecutionContext executionContext) throws SqlException;
 
-    /**
-     * Whether this scan can yield frames with rows at or after {@code minTimestamp}.
-     * Fail-safe: returns {@code true} unless deterministic interval bounds prove otherwise.
-     */
-    default boolean canReachTimestamp(long minTimestamp, SqlExecutionContext executionContext) throws SqlException {
-        return true;
-    }
-
     @Override
     void close();
 
     PartitionFrameCursor getCursor(SqlExecutionContext executionContext, IntList columnIndexes, int order) throws SqlException;
+
+    /**
+     * Inclusive upper timestamp bound of the currently open cursor's resolved intervals, or
+     * {@link Long#MAX_VALUE} when no interval bound is active. Read-only: never re-evaluates
+     * interval expressions or advances PRNG state.
+     */
+    default long getMaxReachableTimestamp() {
+        return Long.MAX_VALUE;
+    }
 
     /**
      * Order of records in the partition frame in regard to timestamp.
