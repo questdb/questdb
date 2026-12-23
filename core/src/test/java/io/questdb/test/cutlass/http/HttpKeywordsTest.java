@@ -88,6 +88,15 @@ public class HttpKeywordsTest {
     }
 
     @Test
+    public void testIsDelivered() {
+        Assert.assertTrue(HttpKeywords.isDelivered(new Utf8String("delivered")));
+        Assert.assertTrue(HttpKeywords.isDelivered(new Utf8String("DeLiVeReD")));
+        Assert.assertFalse(HttpKeywords.isDelivered(null));
+        Assert.assertFalse(HttpKeywords.isDelivered(new Utf8String("deliver")));
+        Assert.assertFalse(HttpKeywords.isDelivered(new Utf8String("deliverex")));
+    }
+
+    @Test
     public void testIsHeaderContentLength() {
         for (String name : new String[]{
                 "Content-Length",
