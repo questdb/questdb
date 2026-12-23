@@ -2999,8 +2999,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     @Override
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
+        throwIfDurabilityFailed();
         verifyTableToken(tableToken);
         rejectViewWrite(tableToken);
+        rejectLiveViewWrite(tableToken);
         if (!tableToken.isWal()) {
             return writerPool.get(tableToken, lockReason);
         }
@@ -3012,10 +3014,12 @@ public class CairoEngine implements Closeable, WriterSource {
 
     @Override
     public TableWriterAPI getTableWriterAPI(CharSequence tableName, @NotNull String lockReason) {
+        throwIfDurabilityFailed();
         TableToken tableToken = verifyTableNameForRead(tableName);
         // Do not call getTableWriterAPI(TableToken tableToken, String lockReason),
         // it will do unnecessary token verification
         rejectViewWrite(tableToken);
+        rejectLiveViewWrite(tableToken);
         if (!tableToken.isWal()) {
             return writerPool.get(tableToken, lockReason);
         }
@@ -3161,6 +3165,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public TableWriter getWriter(TableToken tableToken, @NotNull String lockReason) {
         throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
         return writerPool.get(tableToken, lockReason);
     }
 
@@ -3171,6 +3176,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public TableWriter getWriterOrPublishCommand(TableToken tableToken, @NotNull AsyncWriterCommand asyncWriterCommand) {
         throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
         return writerPool.getWriterOrPublishCommand(tableToken, asyncWriterCommand.getCommandName(), asyncWriterCommand);
     }
 
@@ -3179,7 +3185,9 @@ public class CairoEngine implements Closeable, WriterSource {
             @NotNull AsyncWriterCommand asyncWriterCommand,
             @NotNull LongConsumer publishedWriterIdSink
     ) {
+        throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
         return writerPool.getWriterOrPublishCommand(
                 tableToken,
                 asyncWriterCommand.getCommandName(),
@@ -4876,6 +4884,12 @@ public class CairoEngine implements Closeable, WriterSource {
             rec.$(", msg=").$safe(th.getMessage());
         }
         rec.I$();
+    }
+
+    private static void rejectLiveViewWrite(TableToken tableToken) {
+        if (tableToken.isLiveView()) {
+            throw CairoException.nonCritical().put("cannot modify live view [view=").put(tableToken.getTableName()).put(']');
+        }
     }
 
     private static void rejectViewWrite(TableToken tableToken) {

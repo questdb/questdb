@@ -39,6 +39,7 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.pool.ex.EntryLockedException;
 import io.questdb.cairo.sql.TableMetadata;
@@ -46,6 +47,8 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.ops.AlterOperation;
+import io.questdb.griffin.engine.ops.AlterOperationBuilder;
 import io.questdb.mp.Job;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.mp.WorkerPool;
@@ -81,6 +84,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
+import java.util.function.Supplier;
 
 import static io.questdb.cairo.TableUtils.TABLE_EXISTS;
 import static io.questdb.cairo.TableUtils.TABLE_RESERVED;
@@ -168,6 +172,82 @@ public class CairoEngineTest extends AbstractCairoTest {
                 Assert.assertTrue(engineA.isDurabilityFailed());
                 Assert.assertTrue(engineB.isDurabilityFailed());
             }
+        });
+    }
+
+    @Test
+    public void testDurabilityPoisoningRejectsGetTableWriterApiAndPublishCommand() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_wal (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE TABLE t_nonwal (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            execute("CREATE VIEW v_dur AS (SELECT a, ts FROM t_wal)");
+            drainViewQueue();
+            execute("CREATE LIVE VIEW lv_dur FLUSH EVERY 1s START FROM NOW AS "
+                    + "SELECT ts, a, row_number() OVER w AS rn FROM t_wal "
+                    + "WINDOW w AS (PARTITION BY a ORDER BY ts ANCHOR DAILY '00:00')");
+
+            final TableToken walToken = engine.verifyTableName("t_wal");
+            final TableToken nonWalToken = engine.verifyTableName("t_nonwal");
+            final TableToken viewToken = engine.verifyTableName("v_dur");
+            final TableToken lvToken = engine.verifyTableName("lv_dur");
+            final AlterOperation nonWalCmd = new AlterOperationBuilder()
+                    .ofDropColumn(0, nonWalToken, nonWalToken.getTableId())
+                    .build();
+            final AlterOperation viewCmd = new AlterOperationBuilder()
+                    .ofDropColumn(0, viewToken, viewToken.getTableId())
+                    .build();
+            final AtomicInteger sinkCalls = new AtomicInteger();
+
+            // Positive control before poisoning: 3-arg getWriterOrPublishCommand returns a live writer
+            // without invoking the publish sink.
+            try (TableWriter writer = engine.getWriterOrPublishCommand(nonWalToken, nonWalCmd, id -> sinkCalls.incrementAndGet())) {
+                Assert.assertNotNull(writer);
+            }
+            Assert.assertEquals(0, sinkCalls.get());
+
+            // Hold a writer acquired before poisoning so we also verify the publish-to-held-writer
+            // path is refused before enqueueing once poisoned.
+            try (TableWriter heldBeforePoison = engine.getWriter(nonWalToken, "pre-poison-hold")) {
+                Assert.assertNotNull(heldBeforePoison);
+                final CairoError poisoned = engine.poisonOnDataSyncFailure(
+                        CairoException.dataSyncFailureCarry(5, "fsync").put("injected EIO")
+                );
+                Assert.assertNotNull(poisoned);
+                Assert.assertTrue(engine.isDurabilityFailed());
+                try {
+                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI(walToken, "test"));
+                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI("t_wal", "test"));
+                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI(nonWalToken, "test"));
+                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI("t_nonwal", "test"));
+                    // Precedence: durability poisoning beats view/live-view and missing-table checks.
+                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI(viewToken, "test"));
+                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI("v_dur", "test"));
+                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI(lvToken, "test"));
+                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI("lv_dur", "test"));
+                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI("does_not_exist", "test"));
+
+                    // Both getWriterOrPublishCommand overloads refuse even when a writer is held.
+                    assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(nonWalToken, nonWalCmd));
+                    assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
+                            nonWalToken,
+                            nonWalCmd,
+                            id -> sinkCalls.incrementAndGet()
+                    ));
+                    assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
+                            viewToken,
+                            viewCmd,
+                            id -> sinkCalls.incrementAndGet()
+                    ));
+                    Assert.assertEquals(0, sinkCalls.get());
+                    Assert.assertEquals(0, engine.getBusyWalWriterCount());
+                    Assert.assertEquals(1, engine.getBusyWriterCount());
+                } finally {
+                    engine.resetDurabilityFailure();
+                }
+            }
+            Assert.assertEquals(0, engine.getBusyWriterCount());
+            Assert.assertEquals(0, engine.getBusyWalWriterCount());
         });
     }
 
@@ -862,6 +942,14 @@ public class CairoEngineTest extends AbstractCairoTest {
     }
 
     // A failed flush of a file under root, by its descriptor and by its mapping, stops owner and not bystander
+    private static void assertDurabilityPoisoned(Supplier<TableWriterAPI> acquire) {
+        try (TableWriterAPI ignored = acquire.get()) {
+            Assert.fail("expected CairoError on durability-poisoned engine");
+        } catch (CairoError expected) {
+            TestUtils.assertContains(expected.getMessage(), "engine is poisoned by a failed durability barrier");
+        }
+    }
+
     private static void assertFailedFlushOfFileStopsOnly(FilesFacade ff, File root, CairoEngine owner, CairoEngine bystander) {
         final long size = Files.PAGE_SIZE;
         try (Path path = new Path().of(root.getAbsolutePath()).concat("a.d")) {
