@@ -1408,7 +1408,7 @@ final class FilterPushdown implements OptimiserPass {
         keyedJoin = join;
         keyedPosition = position;
         try {
-            return context.getRewriter().retainConjuncts(predicate, unkeyedStepConjuncts);
+            return context.getRewriter().retainConjunctsPreservingInAll(predicate, unkeyedStepConjuncts);
         } finally {
             keyedJoin = null;
         }

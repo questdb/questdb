@@ -59,7 +59,6 @@ import io.questdb.griffin.engine.functions.decimal.Decimal32Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal64Function;
 import io.questdb.griffin.engine.functions.decimal.Decimal8Function;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -98,10 +97,7 @@ public class CoalesceFunctionFactory implements FunctionFactory {
             case BOOLEAN, SHORT, BYTE, CHAR -> {
                 final BoundExpression first = args.getQuick(0);
                 if (isNull(first.getDataType())) {
-                    final ConstantExpression nullConst = bindContext.nullConstant(returnType, position);
-                    yield first instanceof ConstantExpression firstConst && firstConst.isInAllFolded()
-                            ? nullConst.markInAllFolded()
-                            : nullConst;
+                    yield bindContext.nullConstant(returnType, position);
                 }
                 yield first;
             }

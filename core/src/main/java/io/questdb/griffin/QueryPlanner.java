@@ -528,6 +528,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     @TestOnly
+    int getMaxExpressionInAllFoldedColumnsCapacity() {
+        return planNodePools.getMaxExpressionInAllFoldedColumnsCapacity();
+    }
+
+    @TestOnly
     int getPlanTableColumnCapacity() {
         return planTables.getMaxTableColumnCapacity();
     }

@@ -1036,6 +1036,36 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInAllFoldedColumnsCopyDoesNotPinOversizedCapacity() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE in_all_copy_t (a LONG, b LONG)");
+            final int terms = OutputSchema.MAX_RETAINED_CAPACITY + 100;
+            final StringSink viewSql = new StringSink();
+            viewSql.put("CREATE VIEW v_in_all_copy AS (DECLARE OVERRIDABLE @x := ALL SELECT a FROM in_all_copy_t WHERE a > 0 AND (");
+            for (int i = 0; i < terms; i++) {
+                if (i > 0) {
+                    viewSql.put(" + ");
+                }
+                viewSql.put('a');
+            }
+            viewSql.put(" > 0 OR b IN @x))");
+
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()
+            ) {
+                compiler.execute(op, sqlExecutionContext);
+                compiler.clear();
+                final int maxCapacity = compiler.getMaxExpressionInAllFoldedColumnsCapacity();
+                Assert.assertTrue(
+                        "pooled BoundExpression inAllFoldedColumns must trim to <= MAX_RETAINED_CAPACITY, got " + maxCapacity,
+                        maxCapacity <= OutputSchema.MAX_RETAINED_CAPACITY
+                );
+            }
+        });
+    }
+
+    @Test
     public void testWideInAllFoldedRewriterReturnsRoom() throws Exception {
         assertMemoryLeak(() -> {
             final int colCount = OutputSchema.MAX_RETAINED_CAPACITY + 88;

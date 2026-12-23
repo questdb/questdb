@@ -1147,11 +1147,236 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace('', CASE WHEN b IN @b THEN 'a' ELSE 'b' END, cast(k AS STRING)) AS s FROM x", "{x=[a, b]}", readsB);
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace(cast(a AS STRING), '', CASE WHEN b IN @b THEN cast(k AS STRING) ELSE 'z' END) AS s FROM x", "{x=[a, b]}", readsB);
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace(cast(a AS VARCHAR), ''::VARCHAR, CASE WHEN b IN @b THEN cast(k AS VARCHAR) ELSE 'z'::VARCHAR END) AS s FROM x", "{x=[a, b]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace('', CASE WHEN b IN @b THEN '' ELSE 'a' END, cast(k AS STRING)) AS s FROM x", "{x=[a, b]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace('', cast(k AS STRING), CASE WHEN b IN @b THEN NULL::STRING ELSE 'x' END) AS s FROM x", "{x=[a, b]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace(cast(a AS STRING), cast(k AS STRING), NULL::STRING) AS s FROM x WHERE b IN @b", "{x=[a, b]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace(cast(a AS VARCHAR), cast(k AS VARCHAR), NULL::VARCHAR) AS s FROM x WHERE b IN @b", "{x=[a, b]}", readsB);
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, substring(NULL::STRING, 1, CASE WHEN b IN @b THEN 0 ELSE 1 END) AS s FROM x", "{x=[a, b]}", readsB);
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, substring(cast(k AS STRING), 1, 0) AS s FROM x WHERE b IN @b", "{x=[a, b]}", readsB);
             // When the triggering empty/NULL argument of replace() IS IN ALL-folded, the dropped sibling IS lent.
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace(cast(a AS STRING), cast(k AS STRING), CASE WHEN b IN @b THEN NULL::STRING ELSE 'x' END) AS s FROM x", "{x=[a, b, k]}", readsB);
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace(cast(a AS VARCHAR), CASE WHEN b IN @b THEN ''::VARCHAR ELSE '1'::VARCHAR END, cast(k AS VARCHAR)) AS s FROM x", "{x=[a, b, k]}", readsB);
             assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, replace(cast(a AS VARCHAR), cast(k AS VARCHAR), CASE WHEN b IN @b THEN NULL::VARCHAR ELSE 'x'::VARCHAR END) AS s FROM x", "{x=[a, b, k]}", readsB);
+
+            // Unconditional bindCall / constant-folding short-circuits that produce the same constant regardless of
+            // IN ALL must not mark the result inAllFolded or lend dead sibling k.
+            final String[] deadSimplifiedSqls = {
+                    "DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @out := 'x' SELECT a, @out AS val FROM x WHERE (NULL::DOUBLE + CASE WHEN b IN @b THEN 1.0 ELSE 2.0 END) IS NULL OR k = 'k1'",
+                    "DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @out := 'x' SELECT a, @out AS val FROM x WHERE ((b IN @b) != NULL) OR k = 'k1'",
+                    "DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @out := 'x' SELECT a, @out AS val, left(concat(k, cast(b IN @b AS STRING)), NULL::INT) AS s FROM x",
+                    "DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @out := 'x' SELECT a, @out AS val FROM x WHERE typeOf(b IN @b) = 'BOOLEAN' OR k = 'k1'",
+                    "DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @out := 'x' SELECT a, @out AS val FROM x WHERE (CASE WHEN b IN @b THEN NULL ELSE NULL END) IS NULL OR k = 'k1'",
+                    "DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @out := 'x' SELECT a, @out AS val FROM x WHERE COALESCE(CASE WHEN b IN @b THEN NULL END, k = 'k1')",
+                    "DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @out := 'x' SELECT a, @out AS val FROM x WHERE COALESCE(NULL, b IN @b, k = 'k1')",
+                    "DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @out := 'x' SELECT a, @out AS val, format_type(CAST(b IN @b AS INT), length(k)) AS s FROM x",
+                    "DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @out := 'x' SELECT a, @out AS val FROM x WHERE format_type(CAST(b IN @b AS INT), 0) IS NULL OR k = 'k1'",
+                    "DECLARE OVERRIDABLE @b := ALL, OVERRIDABLE @out := 'x' SELECT a, @out AS val FROM x WHERE CASE true WHEN true THEN true WHEN false THEN true ELSE (b IN @b) END OR k = 'k1'"
+            };
+            for (String deadSql : deadSimplifiedSqls) {
+                assertReads(false, deadSql, "{x=[a, b]}", readsB);
+                assertOverrideDenied(deadSql, "DECLARE @out := k SELECT * FROM v", "permission denied [table=x, columns=k]");
+            }
+            // Positive control: when the SWITCH key itself is IN ALL-folded, the discarded ELSE branch becomes live
+            // under override and must still lend k.
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE CASE (b IN @b) WHEN true THEN true WHEN false THEN true ELSE k = 'k1' END",
+                    "{x=[a, b, k]}",
+                    readsB
+            );
+        });
+    }
+
+    @Test
+    public void testOverridableAllPreservesInAllColumnsAcrossFilterPushdownDecorrelationCursorsAndRoundDecimal() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String[] readsB = {"SELECT * FROM v", "DECLARE @b := (2,) SELECT * FROM v"};
+            final String[] readsD = {"SELECT * FROM v", "DECLARE @d := (99,) SELECT * FROM v"};
+
+            // FilterPushdown AND-split across join inputs (including wrapped-join merged Filter attaching
+            // inAllFoldedColumns onto the AND node itself), computed-projection splitConjuncts, and CROSS JOIN keySteps.
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT x.a FROM x JOIN y ON x.k = y.k WHERE ((y.d IN @d OR y.c > 0) AND x.a > 0) AND y.k = 'k1'",
+                    "{x=[a, k], y=[c, d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT a FROM (SELECT x.a, y.k, y.c, y.d FROM x JOIN y ON x.k = y.k WHERE x.a > 0 AND y.k = 'k1') WHERE d IN @d OR c > 0",
+                    "{x=[a, k], y=[c, d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT a FROM (SELECT x.a, x.b + 1 AS bp, y.k, y.c, y.d FROM x JOIN y ON x.k = y.k) WHERE ((d IN @d OR c > 0) AND bp > 1) AND a > 0",
+                    "{x=[a, b, k], y=[c, d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT x.a FROM x CROSS JOIN y WHERE (y.d IN @d OR y.c > 0) AND x.k = y.k",
+                    "{x=[a, k], y=[c, d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT x.a FROM x CROSS JOIN y WHERE x.k = y.k AND (y.d IN @d OR y.c > 0)",
+                    "{x=[a, k], y=[c, d, k]}",
+                    readsD
+            );
+
+            // Decorrelation CorrelationKeys.dropEqualities, keyOuterConditions, and DecorrelationContext.isTrue.
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT o.a FROM x o CROSS JOIN LATERAL (SELECT y.k FROM y WHERE y.k = o.k AND (y.d IN @d OR y.c > 0)) l",
+                    "{x=[a, k], y=[c, d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT o.a FROM x o CROSS JOIN LATERAL (SELECT y.k FROM y WHERE (y.d IN @d OR y.c > 0) AND y.k = o.k) l",
+                    "{x=[a, k], y=[c, d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT o.a FROM x o CROSS JOIN LATERAL (SELECT y.k FROM y WHERE y.k = o.k AND (y.d IN @d OR y.c > 0) AND y.k = 'k1') l",
+                    "{x=[a, k], y=[c, d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT o.a FROM x o CROSS JOIN LATERAL (SELECT y.k FROM y WHERE y.k = o.k AND (y.d IN @d OR o.b > 0)) l",
+                    "{x=[a, b, k], y=[d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT o.a FROM x o CROSS JOIN LATERAL (SELECT DISTINCT y.k FROM y WHERE y.k = o.k AND (y.d IN @d OR y.c > 0)) l",
+                    "{x=[a, k], y=[c, d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT o.a, l.n FROM x o CROSS JOIN LATERAL (SELECT y.k, count() n FROM y WHERE y.k = o.k AND (y.d IN @d OR y.c > 0) GROUP BY y.k) l",
+                    "{x=[a, k], y=[c, d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT o.a FROM x o JOIN LATERAL (SELECT y.k, y.c, y.d FROM y) l ON l.k = o.k AND (l.d IN @d OR l.c > 0)",
+                    "{x=[a, k], y=[c, d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT o.a FROM x o CROSS JOIN LATERAL (SELECT y.k FROM y JOIN x x2 ON y.k = x2.k AND (y.d IN @d OR y.c > 0) WHERE x2.k = o.k) l",
+                    "{x=[a, k], y=[c, d, k]}",
+                    readsD
+            );
+
+            // Boolean scalar subquery (CursorExpression) preserves inAllFoldedColumns in FunctionBinder.toBooleanSubquery
+            // and BoundExpressionRewriter.map (including through derived-table projections).
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE (SELECT true) AND (b IN @b OR k = 'k1')",
+                    "{x=[a, b, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE (b IN @b OR k = 'k1') AND (SELECT true)",
+                    "{x=[a, b, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM (SELECT a, b, k FROM x) WHERE (SELECT true) AND (b IN @b OR k = 'k1')",
+                    "{x=[a, b, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM (SELECT a, b + 1 AS bp, k AS k2 FROM x) WHERE (SELECT true) AND (bp IN @b OR k2 = 'k1')",
+                    "{x=[a, b, k]}",
+                    readsB
+            );
+
+            // HORIZON JOIN ON residual with IN ALL + sibling column lends y(c).
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT x.ts, x.a, count(y.k) n FROM x HORIZON JOIN y ON x.k = y.k AND (y.d IN @d OR y.c > 0) RANGE FROM 0s TO 1s STEP 1s AS h",
+                    "{x=[a, k, ts], y=[c, d, k, ts]}",
+                    readsD
+            );
+
+            // RoundDecimalFunctionFactory family returning arg 0 when scale >= value scale marks IN ALL decision.
+            execute("CREATE TABLE x_dec (ts TIMESTAMP, k SYMBOL, b LONG, d DECIMAL(10, 2)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x_dec VALUES ('1970-01-01T00:00:00.000000Z', 'k1', 2, 1.50m)");
+            drainWalQueue();
+            for (String fn : new String[]{"round", "round_down", "round_half_even", "round_up", "ceil", "ceiling", "floor"}) {
+                assertReads(
+                        false,
+                        "DECLARE OVERRIDABLE @b := ALL SELECT ts, " + fn + "(d, CASE WHEN b IN @b THEN 2 ELSE 1 END) AS r FROM x_dec",
+                        "{x_dec=[b, d, ts]}",
+                        readsB
+                );
+                assertReads(
+                        false,
+                        "DECLARE OVERRIDABLE @b := ALL SELECT ts FROM x_dec WHERE " + fn + "(1.50m, CASE WHEN b IN @b THEN 2 ELSE 1 END) = 1.50m OR k = 'k1'",
+                        "{x_dec=[b, k, ts]}",
+                        readsB
+                );
+            }
+
+            // Main-path coverage for AND/OR operand orders (including non-top-level AND expressions exercising
+            // AndFunctionFactory.bindCall directly), JoinOrdering, FilterPushdown reduced LEFT JOIN,
+            // TemporalJoinBinder WINDOW JOIN NOT IN, multi-use CTE RemappedCopy, and implicit NULL->VARCHAR conversion.
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE (k = 'k1' OR b IN @b) AND a > 0", "{x=[a, b, k]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE a > 0 AND (k = 'k1' OR b IN @b)", "{x=[a, b, k]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a, ((k = 'k1' OR b IN @b) AND a > 0) AS f1, (a > 0 AND (k = 'k1' OR b IN @b)) AS f2 FROM x", "{x=[a, b, k]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE a > 0 OR (k = 'k1' AND b NOT IN @b)", "{x=[a, b, k]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @b := ALL SELECT a FROM x WHERE (k = 'k1' OR b IN @b) AND false", "{x=[a, b]}", readsB);
+            assertReads(false, "DECLARE OVERRIDABLE @d := ALL SELECT x.a FROM x LEFT JOIN y ON x.k = y.k AND (y.d IN @d OR y.c = 1)", "{x=[a, k], y=[c, d, k]}", readsD);
+            assertReads(false, "DECLARE OVERRIDABLE @d := ALL SELECT x.a, y.c FROM x LEFT JOIN y ON y.d IN @d WHERE y.c > 0", "{x=[a], y=[c, d]}", readsD);
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT x.ts, x.a, sum(y.c) s FROM x WINDOW JOIN y ON x.k = y.k AND y.d NOT IN @d RANGE BETWEEN 2 HOURS PRECEDING AND 2 HOURS FOLLOWING",
+                    "{x=[a, k, ts], y=[c, d, k, ts]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT x.a FROM x JOIN y ON x.k = y.k AND x.b > 0 AND (y.d IN @d OR y.c > 0)",
+                    "{x=[a, b, k], y=[c, d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @d := ALL SELECT x.a FROM x JOIN y ON x.k = y.k AND x.b > 0 AND (y.d IN @d OR y.c > 0) AND false",
+                    "{x=[a, b, k], y=[d, k]}",
+                    readsD
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a FROM (SELECT a, b, k AS k2 FROM x) WHERE (k2 = 'k1' OR b IN @b) AND a > 0",
+                    "{x=[a, b, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL WITH c AS (SELECT a, b, k FROM x) SELECT c1.a, c2.a AS a2 FROM c c1 JOIN c c2 ON c1.a = c2.a WHERE (c1.b IN @b OR c1.k = 'k1') AND c2.a > 0",
+                    "{x=[a, b, k]}",
+                    readsB
+            );
+            assertReads(
+                    false,
+                    "DECLARE OVERRIDABLE @b := ALL SELECT a, replace(cast(a AS VARCHAR), cast(k AS VARCHAR), CASE WHEN b IN @b THEN NULL::STRING ELSE 'x' END) AS s FROM x",
+                    "{x=[a, b, k]}",
+                    readsB
+            );
         });
     }
 

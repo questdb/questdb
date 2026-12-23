@@ -195,7 +195,7 @@ public abstract sealed class BoundExpression implements Mutable
         final IntList source = other.inAllFoldedColumns;
         if (source != null && source.size() > 0) {
             if (inAllFoldedColumns == null) {
-                inAllFoldedColumns = new IntList(source.size());
+                inAllFoldedColumns = new IntList(Math.min(source.size(), OutputSchema.MAX_RETAINED_CAPACITY));
             }
             inAllFoldedColumns.addAll(source);
         }

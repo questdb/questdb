@@ -146,6 +146,9 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
                 return bindContext.nullConstant(ColumnType.getDecimalType(1, 0), position);
             }
             if (roundingScale >= ColumnType.getDecimalScale(argType)) {
+                if (scaleConst.isInAllFolded() || scaleConst.hasInAllFoldedColumns()) {
+                    bindContext.markInAllFoldedDecision();
+                }
                 return value;
             }
         }

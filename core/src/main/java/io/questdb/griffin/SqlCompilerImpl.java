@@ -1146,6 +1146,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getMaxExpressionInAllFoldedColumnsCapacity() {
+        return planner.getMaxExpressionInAllFoldedColumnsCapacity();
+    }
+
+    @TestOnly
     public int getPlanTableColumnCapacity() {
         return planner.getPlanTableColumnCapacity();
     }

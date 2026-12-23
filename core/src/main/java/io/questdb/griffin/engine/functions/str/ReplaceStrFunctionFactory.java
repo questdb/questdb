@@ -64,12 +64,20 @@ public class ReplaceStrFunctionFactory implements FallibleFunctionFactory {
         final boolean null2 = arg2 instanceof ConstantExpression c && c.getStr() == null;
         final boolean null1 = arg1 instanceof ConstantExpression c && c.getStr() == null;
         final boolean null0 = arg0 instanceof ConstantExpression c && c.getStr() == null;
+        final boolean empty0 = arg0 instanceof ConstantExpression c && c.getStr() != null && c.getStr().isEmpty();
+        final boolean isPlainEmpty0 = empty0 && !((ConstantExpression) arg0).isInAllFolded();
         if (null2 || null1 || null0) {
             final boolean isPlainNull = null2 && !((ConstantExpression) arg2).isInAllFolded()
                     || null1 && !((ConstantExpression) arg1).isInAllFolded()
-                    || null0 && !((ConstantExpression) arg0).isInAllFolded();
+                    || null0 && !((ConstantExpression) arg0).isInAllFolded()
+                    || isPlainEmpty0;
             final ConstantExpression result = bindContext.nullConstant(ColumnType.STRING, position);
             return isPlainNull ? result : result.markInAllFolded();
+        }
+        if (isPlainEmpty0) {
+            return ColumnType.tagOf(arg0.getDataType()) == ColumnType.STRING
+                    ? arg0
+                    : bindContext.nextConstant().ofString("", position);
         }
         if (arg1 instanceof ConstantExpression term && term.getStr().isEmpty()) {
             if (term.isInAllFolded() || term.hasInAllFoldedColumns()) {
@@ -77,7 +85,8 @@ public class ReplaceStrFunctionFactory implements FallibleFunctionFactory {
             }
             return arg0;
         }
-        if (arg0 instanceof ConstantExpression value && value.getStr().isEmpty()) {
+        if (empty0) {
+            final ConstantExpression value = (ConstantExpression) arg0;
             if (ColumnType.tagOf(value.getDataType()) == ColumnType.STRING) {
                 if (value.isInAllFolded() || value.hasInAllFoldedColumns()) {
                     bindContext.markInAllFoldedDecision();
