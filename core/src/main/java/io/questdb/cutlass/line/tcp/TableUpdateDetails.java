@@ -514,7 +514,9 @@ public class TableUpdateDetails implements Closeable {
         var newTableToken = engine.getUpdatedTableToken(currentTableToken);
         // After a Delta writer followed a rename, only the sender still uses the old name.
         return newTableToken != currentTableToken
-                || (commitOnClose && tableToken.isDelta() && engine.getTableTokenIfExists(Utf8s.toString(tableNameUtf8)) != currentTableToken);
+                || (commitOnClose && tableToken.isDelta()
+                && !Utf8s.equalsIgnoreCaseAscii(currentTableToken.getTableName(), tableNameUtf8)
+                && engine.getTableTokenIfExists(Utf8s.toString(tableNameUtf8)) != currentTableToken);
     }
 
     public boolean isWal() {
