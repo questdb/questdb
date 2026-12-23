@@ -981,6 +981,26 @@ public abstract class HttpClient implements QuietCloseable {
                     totalBytesReceived += len;
                     unprocessedLo = parse(unprocessedLo, responseParserBufLo + totalBytesReceived, false, true);
                     if (!isIncomplete()) {
+                        if (hasMalformedHeader()) {
+                            throw new HttpClientException("malformed HTTP response header");
+                        }
+                        if (hasDuplicateContentLength()) {
+                            throw new HttpClientException("duplicate Content-Length header in HTTP response");
+                        }
+                        if (hasDuplicateTransferEncoding()) {
+                            throw new HttpClientException("duplicate Transfer-Encoding header in HTTP response");
+                        }
+                        final int transferEncoding = getTransferEncoding();
+                        if (transferEncoding != HttpKeywords.TRANSFER_ENCODING_NONE && hasContentLength()) {
+                            throw new HttpClientException("conflicting Transfer-Encoding and Content-Length headers in HTTP response");
+                        }
+                        if (isMalformedContentLength()) {
+                            throw new HttpClientException("malformed Content-Length header in HTTP response");
+                        }
+                        if (transferEncoding == HttpKeywords.TRANSFER_ENCODING_MALFORMED
+                                || transferEncoding == HttpKeywords.TRANSFER_ENCODING_UNSUPPORTED) {
+                            throw new HttpClientException("unsupported or malformed Transfer-Encoding header in HTTP response");
+                        }
                         if (isChunked()) {
                             chunkedResponse.begin(unprocessedLo, responseParserBufLo + totalBytesReceived);
                         } else {
@@ -1028,7 +1048,7 @@ public abstract class HttpClient implements QuietCloseable {
             if (isIncomplete()) {
                 throw new HttpClientException("http response headers not yet received");
             }
-            return HttpKeywords.isChunked(getHeader(HEADER_TRANSFER_ENCODING));
+            return getTransferEncoding() == HttpKeywords.TRANSFER_ENCODING_CHUNKED;
         }
 
         private void free() {

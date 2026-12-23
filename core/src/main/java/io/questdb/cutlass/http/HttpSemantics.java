@@ -72,7 +72,11 @@ public class HttpSemantics {
      * @return the address of the first character that isn't a whitespace.
      */
     public static long swallowOWS(long lo, long hi) {
-        while (lo < hi && (char) Unsafe.getByte(lo) == ' ') {
+        while (lo < hi) {
+            final byte b = Unsafe.getByte(lo);
+            if (b != ' ' && b != '\t') {
+                break;
+            }
             lo++;
         }
         return lo;
