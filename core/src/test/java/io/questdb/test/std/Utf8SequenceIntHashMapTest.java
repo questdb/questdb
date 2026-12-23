@@ -260,4 +260,39 @@ public class Utf8SequenceIntHashMapTest {
             }
         }
     }
+
+    @Test
+    public void testTruncateComparesNoKeptKey() {
+        final int[] comparisons = new int[1];
+        final Utf8SequenceIntHashMap map = new Utf8SequenceIntHashMap();
+        for (int i = 0; i < 10_000; i++) {
+            map.put(new CountingKey("k" + i, comparisons), i);
+        }
+        comparisons[0] = 0;
+        map.truncate(5_000);
+        Assert.assertEquals(0, comparisons[0]);
+        Assert.assertEquals(5_000, map.size());
+        Assert.assertEquals(4_999, map.get(new Utf8String("k4999")));
+        Assert.assertEquals(-1, map.get(new Utf8String("k5000")));
+    }
+
+    private static class CountingKey extends Utf8String {
+        private final int[] comparisons;
+
+        private CountingKey(String value, int[] comparisons) {
+            super(value);
+            this.comparisons = comparisons;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            comparisons[0]++;
+            return super.equals(other);
+        }
+
+        @Override
+        public int hashCode() {
+            return super.hashCode();
+        }
+    }
 }
