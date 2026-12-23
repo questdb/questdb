@@ -219,7 +219,7 @@ public class TableUpdateDetails implements Closeable {
             closeLocals();
             if (writerAPI != null) {
                 try {
-                    if (commitOnClose && (!writerInError || writerAPI.commitsPendingOnError()) && writerAPI.hasPendingDataToCommit()) {
+                    if (commitOnClose && writerAPI.hasPendingDataToCommit()) {
                         if (!engine.isReadOnlyMode()) {
                             authorizeCommit();
                             writerAPI.commitWithRoleFence(engine, false);
@@ -287,7 +287,8 @@ public class TableUpdateDetails implements Closeable {
      * a retryable condition and the caller should keep or defer closing this entry.
      */
     boolean tryCommitOnClose() {
-        if (writerAPI == null || !commitOnClose || !writerAPI.hasPendingDataToCommit()) {
+        // A refused line marks the entry in error, but leaves the rows before it valid in a Delta writer.
+        if (writerAPI == null || !commitOnClose || (writerInError && !tableToken.isDelta()) || !writerAPI.hasPendingDataToCommit()) {
             return true;
         }
         try {
@@ -389,14 +390,6 @@ public class TableUpdateDetails implements Closeable {
 
     SecurityContext getOwnSecurityContext() {
         return ownSecurityContext;
-    }
-
-    /**
-     * Whether closing this entry has to commit rows. A refused line marks the entry in error, but leaves the rows
-     * before it valid in a Delta writer.
-     */
-    boolean hasRowsToCommitOnClose() {
-        return writerAPI != null && (!writerInError || tableToken.isDelta()) && writerAPI.hasPendingDataToCommit();
     }
 
     void setDeferredBytes(long deferredBytes) {
@@ -605,7 +598,7 @@ public class TableUpdateDetails implements Closeable {
                     .$(", table=").$(tableToken).I$();
             if (isWal()) {
                 if (!tryCommit(withLag)) {
-                    // Destination writer is contended (e.g. Delta ADD INDEX); keep buffered rows intact
+                    // Another operation holds the Delta table; keep buffered rows intact
                     // and retry shortly without stalling the network I/O worker.
                     nextCommitTime = wallClockMillis + Math.min(commitInterval, 50L);
                     return nextCommitTime;
@@ -636,7 +629,7 @@ public class TableUpdateDetails implements Closeable {
         try {
             if (isWal()) {
                 if (!tryCommit(true)) {
-                    // Writer is busy (e.g. Delta ADD INDEX); defer commit without rolling back rows.
+                    // Another operation holds the Delta table; defer commit without rolling back rows.
                     nextCommitTime = millisecondClock.getTicks() + Math.min(commitInterval, 50L);
                     return;
                 }

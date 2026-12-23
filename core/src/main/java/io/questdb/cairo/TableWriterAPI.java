@@ -101,14 +101,6 @@ public interface TableWriterAPI extends Closeable {
     void commit();
 
     /**
-     * Returns whether close-time commit should still flush pending buffered rows after a
-     * prior error latched {@code writerInError}.
-     */
-    default boolean commitsPendingOnError() {
-        return true;
-    }
-
-    /**
      * Commits ingress data while excluding a role change. Writers that wait for a
      * mode transition must perform that wait before acquiring the role fence.
      */

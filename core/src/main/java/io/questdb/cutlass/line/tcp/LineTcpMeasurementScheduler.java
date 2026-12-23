@@ -689,7 +689,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
     /**
      * Whether the table can take one more line. Newer rows of a table with DEDUP keys must not commit before the rows
      * of a closed connection, which would then replace them. The buffered rows of a table share its byte limit. At the
-     * row limit the append would commit, and wait for a table that another operation holds, e.g. a long ADD INDEX.
+     * row limit the append would commit, and wait for a table that another operation holds.
      */
     private boolean canAppendToDelta(TableUpdateDetails tud) throws CommitFailedException {
         final TableWriterAPI writer = tud.getWriter();
@@ -754,7 +754,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
      * Returns false when the rows have to wait because another operation holds the table.
      */
     private boolean commitOrDropOnClose(TableUpdateDetails tud) {
-        if (!tud.hasRowsToCommitOnClose() || tud.tryCommitOnClose()) {
+        if (tud.tryCommitOnClose()) {
             return true;
         }
         final TableToken token = tud.getTableToken();
