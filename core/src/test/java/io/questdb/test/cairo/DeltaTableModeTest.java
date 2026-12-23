@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnVersionWriter;
 import io.questdb.cairo.MetadataCacheWriter;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableFlagResolverImpl;
@@ -40,6 +41,7 @@ import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.mig.EngineMigration;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
@@ -310,6 +312,62 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                 }
                 assertRefused(() -> reopened.getTableWriterAPI(reopenedToken, "test"), "Delta table writer is not available");
             }
+        });
+    }
+
+    @Test
+    public void testStartRepairsInterruptedMetadataChange() throws Exception {
+        // Adaptive restores the files from the save point, whatever the change left.
+        setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        // A reader gives up on metadata it cannot open after this time on the real clock.
+        spinLockTimeout = 100;
+        setCurrentMicros(-1);
+        assertMemoryLeak(() -> {
+            final TableToken token = createDelta();
+            final java.nio.file.Path dir = java.nio.file.Path.of(configuration.getDbRoot().toString(), token.getDirName());
+            final java.nio.file.Path meta = dir.resolve(TableUtils.META_FILE_NAME);
+            final java.nio.file.Path prev = dir.resolve(TableUtils.META_PREV_FILE_NAME);
+            final java.nio.file.Path todo = dir.resolve(TableUtils.TODO_FILE_NAME);
+
+            // Before _todo_ is armed: no _meta, and an older swap left its own file under the first name.
+            final byte[] older = Files.readAllBytes(meta);
+            try (TableWriter writer = engine.getWriter(token, "test")) {
+                writer.addColumn("a", ColumnType.INT, AllowAllSecurityContext.INSTANCE);
+            }
+            RecoveryCoordinatorTest.crashMetaSwap(token, false);
+            Files.move(prev, dir.resolve(TableUtils.META_PREV_FILE_NAME + ".1"));
+            Files.write(prev, older);
+            Files.delete(todo);
+            assertRepairedAtStart(token, 3);
+
+            // The same, after an earlier start opened a table writer, which left an empty _meta.
+            RecoveryCoordinatorTest.crashMetaSwap(token, false);
+            Files.delete(todo);
+            Files.createFile(meta);
+            assertRepairedAtStart(token, 3);
+
+            // _todo_ is armed, before and after the new _meta is in place.
+            RecoveryCoordinatorTest.crashMetaSwap(token, false);
+            assertRepairedAtStart(token, 3);
+            RecoveryCoordinatorTest.crashMetaSwap(token, true);
+            assertRepairedAtStart(token, 3);
+
+            // _cv is committed, _txn is not.
+            RecoveryCoordinatorTest.crashMetaSwap(token, true);
+            try (Path path = new Path();
+                 ColumnVersionWriter columnVersions = new ColumnVersionWriter(configuration, path.of(dir.toString()).concat(TableUtils.COLUMN_VERSION_FILE_NAME).$(), true)) {
+                columnVersions.upsertDefaultTxnName(2, 7, 0);
+                columnVersions.commit();
+            }
+            assertRepairedAtStart(token, 3);
+
+            // No file has the metadata that _txn names: the instance starts, and the table stays as it is.
+            Files.move(meta, dir.resolve("_meta.bak"));
+            try (CairoEngine ignored = new CairoEngine(configuration)) {
+                Assert.assertFalse(Files.exists(meta));
+            }
+            Files.move(dir.resolve("_meta.bak"), meta);
+            assertRepairedAtStart(token, 3);
         });
     }
 
@@ -775,6 +833,21 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             Assert.fail("expected refusal: " + message);
         } catch (CairoException e) {
             TestUtils.assertContains(e.getFlyweightMessage(), message);
+        }
+    }
+
+    /** A reader opens on the metadata that {@code _txn} names before any table writer does, and a change goes on from it. */
+    private static void assertRepairedAtStart(TableToken token, int columnCount) {
+        engine.releaseAllReaders();
+        engine.releaseAllWriters();
+        try (CairoEngine started = new CairoEngine(configuration)) {
+            try (TableReader reader = started.getReader(token)) {
+                Assert.assertEquals(columnCount, reader.getMetadata().getColumnCount());
+            }
+            try (TableWriter writer = started.getWriter(token, "test")) {
+                writer.addColumn("extra", ColumnType.LONG, AllowAllSecurityContext.INSTANCE);
+                writer.removeColumn("extra");
+            }
         }
     }
 
