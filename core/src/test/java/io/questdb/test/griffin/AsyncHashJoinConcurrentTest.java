@@ -387,8 +387,8 @@ public class AsyncHashJoinConcurrentTest extends AbstractCairoTest {
         assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(WORKER_COUNT, mode), (db, compiler, ignore) -> {
             final String[] queries = {
                     "SELECT t.k, t.v, d.w FROM t LEFT JOIN (SELECT * FROM d WHERE s::STRING LIKE 's1%') d ON t.k = d.k",
-                    "SELECT t.k, t.v, d.w, d.s FROM t JOIN (SELECT * FROM d WHERE s::STRING ~ 's[2-4]') d ON t.l = d.l",
-                    "SELECT t.k, t.v, d.w FROM t JOIN (SELECT * FROM d WHERE w::STRING LIKE '%7%') d ON t.s = d.s",
+                    "SELECT t.k, t.v, d.w, d.s FROM t JOIN (SELECT * FROM d WHERE s::STRING ~ 's[2-4]') d ON t.l = d.l WHERE t.ts >= '2024'",
+                    "SELECT t.k, t.v, d.w FROM t JOIN (SELECT * FROM d WHERE w::STRING LIKE '%7%') d ON t.s = d.s WHERE t.ts >= '2024'",
                     "SELECT t.k, t.v, d.w FROM t LEFT JOIN (SELECT * FROM d WHERE s::STRING LIKE '%3') d ON t.k = d.k ORDER BY t.ts DESC LIMIT 300",
             };
             final ObjList<String> expected = new ObjList<>();

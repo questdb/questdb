@@ -4,7 +4,10 @@
 #
 # The runner starts QuestDB with cairo.sql.parallel.hash.join.enabled=true, so these joins run
 # on the parallel hash join, which stacks the joins of a star into stages of one operator;
-# HashJoinStarSqllogicTest checks that the runner's server plans them so. The queries above the
+# HashJoinStarSqllogicTest checks that the runner's server plans them so. An INNER first join of a
+# whole table with a filtered one keeps the serial joins, as the serial join may switch the input it
+# hashes, which the parallel one cannot: such a query comes twice, the second time with a condition on
+# the left table that every row passes, which brings the parallel join back. The queries above the
 # "QuestDB-specific" line follow DuckDB semantics, and DuckDB returns their expected rows. Two
 # types differ, which leaves the values alone: the SYMBOL key column is a VARCHAR in DuckDB, and
 # QuestDB's window sum() of an INT column returns a DOUBLE where DuckDB's returns an integer. The
@@ -333,6 +336,20 @@ ORDER BY s.id, c.cname, p.pname
 7 Cid cheese
 8 Dan apple
 
+query ITT nosort
+SELECT s.id, c.cname, p.pname
+FROM sales s
+JOIN customers c ON s.cust = c.cust
+JOIN products p ON s.prod = p.prod
+WHERE p.price * s.qty >= 3 AND c.region <> 'EU' AND s.id > 0
+ORDER BY s.id, c.cname, p.pname
+----
+2 Bob bread
+3 Cid apple
+7 Cid cheddar
+7 Cid cheese
+8 Dan apple
+
 # A later LEFT join's misses alone
 query II nosort
 SELECT s.id, s.store
@@ -480,6 +497,18 @@ Alpine 2 9
 Mill 2 2
 Valley 2 9
 
+query TII nosort
+SELECT su.sname, count(*), sum(s.qty)
+FROM sales s
+JOIN (SELECT * FROM suppliers WHERE sname LIKE '%l%') su ON s.prod = su.prod
+WHERE s.id > 0
+GROUP BY su.sname
+ORDER BY su.sname
+----
+Alpine 2 9
+Mill 2 2
+Valley 2 9
+
 # An INNER first join whose left table is the smaller, under a WHERE that compares a column of the
 # joined table with the left table's join key: kc_o holds keys 1, 1, 1 and 2, and kc_a keys 1, 1
 # and 2, and three rows of key 3, which kc_o lacks. a.t > o.x holds for kc_a rows 10 and 11 and
@@ -506,6 +535,16 @@ SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x
 3 10
 3 11
 
+query II rowsort
+SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x AND o.id > 0
+----
+1 10
+1 11
+2 10
+2 11
+3 10
+3 11
+
 query I nosort
 SELECT count(*) FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x
 ----
@@ -514,6 +553,16 @@ SELECT count(*) FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x
 # The same comparison before a conjunct over both tables' other columns
 query II rowsort
 SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x AND a.id + o.id > 0
+----
+1 10
+1 11
+2 10
+2 11
+3 10
+3 11
+
+query II rowsort
+SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x AND a.id + o.id > 0 AND o.id > 0
 ----
 1 10
 1 11
@@ -537,9 +586,31 @@ SELECT * FROM (
 
 query II nosort
 SELECT * FROM (
+    SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x AND o.id > 0
+    EXCEPT
+    SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x + 9 AND o.id > 0
+) ORDER BY 1, 2
+----
+1 10
+2 10
+3 10
+
+query II nosort
+SELECT * FROM (
     SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x
     INTERSECT
     SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x + 9
+) ORDER BY 1, 2
+----
+1 11
+2 11
+3 11
+
+query II nosort
+SELECT * FROM (
+    SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x AND o.id > 0
+    INTERSECT
+    SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x + 9 AND o.id > 0
 ) ORDER BY 1, 2
 ----
 1 11

@@ -142,6 +142,7 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                     JOIN (SELECT * FROM d2 WHERE test_latched_counter()) b ON f.k = b.k
                     JOIN (SELECT * FROM d3 WHERE test_latched_counter()) c ON f.k = c.k
                     JOIN (SELECT * FROM d4 WHERE test_latched_counter()) e ON f.k = e.k
+                    WHERE f.ts >= '2024'
                     """;
             final AtomicInteger stageInvocations = new AtomicInteger();
             TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
@@ -173,7 +174,7 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 0);
             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_ROWS_PER_PARTITION, 16);
             sqlExecutionContext.changePageFrameSizes(8, 8);
-            final String largeSql = "SELECT f.v, a.w1 FROM f JOIN (SELECT * FROM d1 WHERE test_latched_counter()) a ON f.k = a.k";
+            final String largeSql = "SELECT f.v, a.w1 FROM f JOIN (SELECT * FROM d1 WHERE test_latched_counter()) a ON f.k = a.k WHERE f.ts >= '2024'";
             final AtomicInteger frameInvocations = new AtomicInteger();
             TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                 @Override
@@ -222,6 +223,7 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                         JOIN (SELECT * FROM d_big WHERE test_latched_counter()) d ON f2.k = d.k
                         JOIN (SELECT * FROM d_big WHERE test_latched_counter()) e ON f2.k = e.k
                         JOIN (SELECT * FROM d_big WHERE test_latched_counter()) g ON f2.k = g.k
+                        WHERE f2.ts >= '2024'
                         """;
                 final AtomicInteger multiStageHits = new AtomicInteger();
                 final CountDownLatch failedStage = new CountDownLatch(1);
@@ -829,7 +831,7 @@ public class AsyncHashJoinFailureTest extends AbstractCairoTest {
                     ) TIMESTAMP(ts) PARTITION BY DAY
                     """);
             for (String join : new String[]{" JOIN ", " LEFT JOIN "}) {
-                final String sql = "SELECT t.k, t.v, b.p FROM t" + join + "(SELECT * FROM bf WHERE (p * $1)::DECIMAL(4,0) > 0::DECIMAL(4,0)) b ON t.k = b.k";
+                final String sql = "SELECT t.k, t.v, b.p FROM t" + join + "(SELECT * FROM bf WHERE (p * $1)::DECIMAL(4,0) > 0::DECIMAL(4,0)) b ON t.k = b.k WHERE t.ts >= '2024'";
                 bindVariableService.clear();
                 bindVariableService.setLong(0, 1_000);
                 final String expected = error(sql, false, sqlExecutionContext);

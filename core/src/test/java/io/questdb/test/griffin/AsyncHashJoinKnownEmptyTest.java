@@ -165,7 +165,7 @@ public class AsyncHashJoinKnownEmptyTest extends AbstractCairoTest {
             assertGated("SELECT a.x, b.v FROM " + GATED_A + " LEFT JOIN " + COUNTED_B + " ON a.k = b.k AND b.v > a.x", 0, "x\tv\n", opened);
             // a projection between the gate and the join
             assertGated("SELECT a.z x, b.v FROM (SELECT x z, k j FROM a WHERE $1 = 1) a LEFT JOIN " + COUNTED_B + " ON a.j = b.k", 0, "x\tv\n", opened);
-            assertGated("SELECT a.x, b.v FROM " + GATED_A + " JOIN " + COUNTED_B + " ON a.k = b.k", 0, "x\tv\n", """
+            assertGated("SELECT a.x, b.v FROM (SELECT * FROM a WHERE ts >= '1970' AND $1 = 1) a JOIN " + COUNTED_B + " ON a.k = b.k", 0, "x\tv\n", """
                     x\tv
                     1\t10
                     2\t20

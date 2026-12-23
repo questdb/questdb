@@ -4,7 +4,10 @@
 #
 # The runner starts QuestDB with cairo.sql.parallel.hash.join.enabled=true, so these joins run on
 # the parallel hash join, and the GROUP BY on the fused GROUP BY over a hash join;
-# HashJoinSymbolKeySqllogicTest checks that the runner's server plans them so. The events table's
+# HashJoinSymbolKeySqllogicTest checks that the runner's server plans them so. An INNER join of a
+# whole table with a filtered one keeps the serial join, which may switch the input it hashes, so such
+# a query comes twice, the second time with a condition on the left table that every row passes, which
+# brings the parallel join back. The events table's
 # SYMBOL column holds 1,002 texts: the 1,000 of a day that the table drops, whose texts stay in the
 # dictionary, and two of its three rows. A probe of events reads fewer rows than one per 256 texts,
 # the bound of the fused GROUP BY and below the parallel hash join's, so each worker translates the
@@ -119,6 +122,10 @@ SELECT e.v, e.sym, d.w FROM events e JOIN (SELECT * FROM dims WHERE w < 0) d ON 
 ----
 
 query ITI nosort
+SELECT e.v, e.sym, d.w FROM events e JOIN (SELECT * FROM dims WHERE w < 0) d ON e.sym = d.sym WHERE e.v > 0 ORDER BY e.v
+----
+
+query ITI nosort
 SELECT e.v, e.sym, d.w FROM events e LEFT JOIN (SELECT * FROM dims WHERE w < 0) d ON e.sym = d.sym WHERE e.sym IS NOT NULL ORDER BY e.v
 ----
 1 a NULL
@@ -202,6 +209,11 @@ SELECT d.w, count(*) FROM events e JOIN dims d ON e.sym = d.sym GROUP BY d.w ORD
 # A filter on the joined table that keeps its NULL row: events' NULL row meets it.
 query ITI nosort
 SELECT e.v, e.sym, d.w FROM events e JOIN (SELECT * FROM dims WHERE w > 35) d ON e.sym = d.sym ORDER BY e.v
+----
+3 NULL 40
+
+query ITI nosort
+SELECT e.v, e.sym, d.w FROM events e JOIN (SELECT * FROM dims WHERE w > 35) d ON e.sym = d.sym WHERE e.v > 0 ORDER BY e.v
 ----
 3 NULL 40
 

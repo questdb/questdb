@@ -145,7 +145,7 @@ public class AsyncHashJoinStarContextTest extends AbstractCairoTest {
                     "(" + star + " EXCEPT " + swapped + ") ORDER BY 1, 2, 3",
                     "(" + star + " INTERSECT " + swapped + ") ORDER BY 1, 2, 3",
                     "WITH j AS (" + STAR + ") SELECT k, w, ev FROM j WHERE v % 2 = 0",
-                    "WITH j AS (" + SWAPPED + ") SELECT j.w, j.ev FROM j WHERE j.v > 10",
+                    "WITH j AS (" + SWAPPED + ") SELECT j.w, j.ev FROM j WHERE j.ev > 2 OR j.ev IS NULL",
                     "SELECT * FROM (" + STAR + ") WHERE gw > 2 OR gw IS NULL",
                     "SELECT count(*) FROM (" + STAR + ")",
                     "SELECT count(*) FROM (" + SWAPPED + ")",

@@ -124,7 +124,7 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
     private static final String[] POST_FILTERS = {
             // The anti-join, which keeps the probe rows without a match.
             "d.w IS NULL",
-            "d.w IS NOT NULL AND d.w < t.v",
+            "d.w IS NOT NULL AND d.w < t.v AND t.v > 0",
             "coalesce(d.w, 0) + t.v > 40",
             "d.s = 's2' OR t.v < 10",
             "d.s = t.sym OR d.w IS NULL",

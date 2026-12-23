@@ -124,7 +124,11 @@ import java.util.concurrent.locks.LockSupport;
  *       read a VARCHAR column of each, a payload that the join cannot copy, so that its readers
  *       decode the dimension's row groups, which the consumer reads, and {@code PARQUET_VAR_RESIDUAL}
  *       reads it for a LEFT join's ON residual, which keeps the ordinary plan with the operator on:
- *       the probe tasks would read it. {@code SMALL_SINGLE} and {@code SMALL_STAR} join the
+ *       the probe tasks would read it. {@code SWITCH_LIMIT_10} and {@code SWITCH_FULL} join
+ *       {@code d1}, 1,000 rows, with the fact table past its first million rows, an interval scan, and
+ *       read ten rows and every row. They keep the ordinary plan with the operator on, too: that plan
+ *       gives up the hash of the fact table past 8,000 rows and hashes {@code d1}, which the operator
+ *       cannot. {@code SMALL_SINGLE} and {@code SMALL_STAR} join the
  *       first {@code probeRows} rows of the fact table, or of the copy that
  *       {@code probePartitionRows} names, with the small dimensions: one and two joins.
  *       {@code SMALL_LEFT_TINY} LEFT joins those rows with {@code dtiny}, 500 rows over 50 daily
@@ -163,7 +167,8 @@ import java.util.concurrent.locks.LockSupport;
  *       in 1,000 of the rows pass, and every row: the join runs it once per fact row with a match.
  *       {@code KEY_CONDITION_SELECTIVE} joins {@code kco}, 100,000 rows over 100 keys, the smaller
  *       input, with {@code kca}, 1,000,000 rows over the same keys, under a WHERE that compares a
- *       column of {@code kca} with {@code kco}'s key and that 1 row of {@code kca} in 1,000 passes:
+ *       column of {@code kca} with {@code kco}'s key, cast so that the planner does not move it into
+ *       {@code kca}'s scan, and that 1 row of {@code kca} in 1,000 passes:
  *       the join hashes {@code kco} and checks the condition once per row of {@code kca}, and each
  *       passing row meets 1,000 rows of {@code kco}. {@code COUNT_KEY_CONDITION_SELECTIVE} and
  *       {@code COUNT_KEY_CONDITION_ALL} count the rows of that join, and of the join under a
@@ -287,8 +292,8 @@ import java.util.concurrent.locks.LockSupport;
  * untimed, and prints one {@code HASHJOIN-REPORT} line: rows and a checksum (equal across plans),
  * wall and CPU time of the consumer and the workers, the peak of the per-query tracked memory, and
  * the operator's dispatch limit, ring memory, continuation chunks and probe frame count. The
- * {@code LIMIT_*}, {@code PAGE_*} and {@code SHORT_*} shapes add the median time to the first row
- * and the worker CPU per execution over 20 executions. With {@code -Dquestdb.bench.printPlan=true}
+ * {@code LIMIT_*}, {@code PAGE_*}, {@code SHORT_*} and {@code SWITCH_LIMIT_10} shapes add the median
+ * time to the first row and the worker CPU per execution over 20 executions. With {@code -Dquestdb.bench.printPlan=true}
  * the set-up prints the query's plan. With {@code -Dquestdb.bench.report=<file>} in the forked JVM's arguments the
  * line also goes to that file.
  */
@@ -407,6 +412,7 @@ public class ParallelHashJoinBenchmark {
             "FANOUT_50_BUILD_ONLY_RESIDUAL", "FANOUT_50_BUILD_ONLY_RESIDUAL_ALL",
             "SWAP_STACK_100K", "SWAP_STACK_LARGE",
             "PARQUET_VAR_BUILD_1", "PARQUET_VAR_BUILD_2", "PARQUET_VAR_BUILD_4", "PARQUET_VAR_RESIDUAL",
+            "SWITCH_LIMIT_10", "SWITCH_FULL",
             "SMALL_SINGLE", "SMALL_STAR", "SMALL_LEFT_TINY", "SMALL_LEFT_TINY_FILTER", "SMALL_LEFT_TINY_LIMIT",
             "COUNT_FANOUT_50", "COUNT_FANOUT_50_AFTER_PAGE", "COUNT_FANOUT_1000", "COUNT_FANOUT_1000_AFTER_PAGE",
             "COUNT_TINY_PROBE", "COUNT_TINY_PROBE_AFTER_PAGE", "COUNT_FANOUT_2_LARGE", "COUNT_FANOUT_2_LARGE_AFTER_PAGE",
@@ -997,19 +1003,21 @@ public class ParallelHashJoinBenchmark {
         if (Boolean.getBoolean("questdb.bench.printPlan")) {
             System.out.println("HASHJOIN-PLAN shape=" + shape + '\n' + planText);
         }
-        // The probe tasks of PARQUET_VAR_RESIDUAL would read a VARCHAR payload of a Parquet build,
-        // which keeps the ordinary plan.
-        if ((isOperator && !"PARQUET_VAR_RESIDUAL".equals(shape)) != planText.contains(OPERATOR_NODE)) {
+        // The probe tasks of PARQUET_VAR_RESIDUAL would read a VARCHAR payload of a Parquet build, and
+        // the ordinary join of the SWITCH_ shapes switches the input it hashes, both of which keep the
+        // ordinary plan.
+        final boolean isOrdinaryKept = "PARQUET_VAR_RESIDUAL".equals(shape) || shape.startsWith("SWITCH_");
+        if ((isOperator && !isOrdinaryKept) != planText.contains(OPERATOR_NODE)) {
             throw new IllegalStateException("routing drift: plan=" + plan + " shape=" + shape + '\n' + planText);
         }
         // SMALL_LEFT_TINY_LIMIT scans its whole table under the LIMIT.
         if ((shape.startsWith("SMALL_") && !"SMALL_LEFT_TINY_LIMIT".equals(shape)
-                || shape.startsWith("PARQUET_VAR_") || shape.startsWith("COUNT_TINY_PROBE")
+                || shape.startsWith("PARQUET_VAR_") || shape.startsWith("SWITCH_") || shape.startsWith("COUNT_TINY_PROBE")
                 || shape.startsWith("FANOUT_1000_") || shape.startsWith("FANOUT_MISESTIMATE_LEFT")
                 || "FANOUT_200_SMALL_WHERE_NONE".equals(shape) || shape.startsWith("SYMBOL_10M_PREFIX_")
                 || shape.startsWith("SYMBOL_10M_SHUFFLED_PREFIX_")
                 || !symbol10mPredicate(shape).isEmpty()) && !planText.contains("Interval forward scan")) {
-            throw new IllegalStateException("the probe is not an interval scan: shape=" + shape + '\n' + planText);
+            throw new IllegalStateException("the plan has no interval scan: shape=" + shape + '\n' + planText);
         }
         final RecordMetadata metadata = factory.getMetadata();
         types = new int[metadata.getColumnCount()];
@@ -1120,7 +1128,7 @@ public class ParallelHashJoinBenchmark {
                         wall / 1e6, consumerCpu / 1e6, workerCpu / 1e6))
                 .append(" peakTrackedBytes=").append(peak);
 
-        if (shape.startsWith("LIMIT_") || shape.startsWith("PAGE_") || shape.startsWith("SHORT_")) {
+        if (shape.startsWith("LIMIT_") || shape.startsWith("PAGE_") || shape.startsWith("SHORT_") || "SWITCH_LIMIT_10".equals(shape)) {
             final long[] firstRow = new long[LIMIT_PROBE_EXECUTIONS];
             final long limitWorkerCpu0 = cpuNanos(threads, workerThreadIds);
             final long limitConsumerCpu0 = threads.getCurrentThreadCpuTime();
@@ -1234,6 +1242,9 @@ public class ParallelHashJoinBenchmark {
             case "PARQUET_VAR_RESIDUAL" ->
                     "SELECT f.id, a.w FROM fact f LEFT JOIN d3_pq a ON f.k3 = a.k AND a.name <> f.note " +
                             "WHERE f.ts < " + smallProbeBound();
+            // d1 reports its 1,000 rows and the fact table's range, 9,000,000 of its rows, none.
+            case "SWITCH_LIMIT_10", "SWITCH_FULL" -> "SELECT d.name, f.ts, f.v FROM d1 d JOIN fact f ON f.k1 = d.k WHERE f.ts >= "
+                    + probeBound(1_000_000) + ("SWITCH_LIMIT_10".equals(shape) ? " LIMIT 10" : "");
             // The first probeRows rows of smallProbeTable(), an interval scan.
             case "SMALL_SINGLE" -> "SELECT f.id, f.v, d1.w FROM " + smallProbeTable()
                     + " f JOIN d1 ON f.k1 = d1.k WHERE f.ts < " + smallProbeTableBound();
@@ -1290,13 +1301,14 @@ public class ParallelHashJoinBenchmark {
                     "SELECT f.id, f.v, x.w FROM fact f LEFT JOIN dup1000 x ON f.k1 = x.k AND f.v >= 0 WHERE f.ts < "
                             + smallProbeBound();
             // A WHERE over kca and kco's key, which the join checks once per row of kca when it hashes
-            // kco, the smaller input: d - x is id % 1,000.
+            // kco, the smaller input: d - x is id % 1,000. The cast keeps the planner from reading kca's key
+            // in place of kco's and filtering kca's scan.
             case "KEY_CONDITION_SELECTIVE", "COUNT_KEY_CONDITION_SELECTIVE" ->
-                    "SELECT o.id, a.id FROM kco o JOIN kca a ON o.x = a.x WHERE a.d - o.x > 998";
+                    "SELECT o.id, a.id FROM kco o JOIN kca a ON o.x = a.x WHERE a.d - o.x::LONG > 998";
             case "COUNT_KEY_CONDITION_ALL" ->
-                    "SELECT o.id, a.id FROM kco o JOIN kca a ON o.x = a.x WHERE a.d - o.x > 0";
+                    "SELECT o.id, a.id FROM kco o JOIN kca a ON o.x = a.x WHERE a.d - o.x::LONG > 0";
             case "KEY_CONDITION_ALL_FANOUT_10" ->
-                    "SELECT o.id, a.id FROM kco10 o JOIN kca a ON o.x = a.x WHERE a.d - o.x > 0";
+                    "SELECT o.id, a.id FROM kco10 o JOIN kca a ON o.x = a.x WHERE a.d - o.x::LONG > 0";
             case "FANOUT_50_POST_FILTER_ALL" ->
                     "SELECT f.id, f.v, x.w FROM fact f JOIN dup50 x ON f.k1 = x.k WHERE x.w + f.v >= 0 AND f.ts < "
                             + probeBound(FAN_OUT_PROBE_ROWS);

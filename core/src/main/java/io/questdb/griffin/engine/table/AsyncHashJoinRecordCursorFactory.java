@@ -571,17 +571,20 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
 
     // The serial light hash join's pick of the input it hashes, see HashJoinLightRecordCursorFactory: the input the
     // rule picks from the tables' row counts, or the one its planner recorded, or, for the smaller input, the left one
-    // when both inputs report their sizes and the left one is the smaller. A serial join whose left input alone reports
-    // its size hashes the right input, and switches to the left one should the right one outgrow it by far; this join
-    // keeps hashing the right input, whose rows then come in another order, which no consumer of such a join reads.
+    // when both inputs report their sizes and the left one is the smaller, and the right one when the left one reports
+    // none. Where the left input reports its size and the right one may not, the serial join may switch the input it
+    // hashes midway, so the planner keeps that join, see JoinInput.isTrialBuildPossible().
     private boolean isLeftInputBuilt(HashJoinInput leftInput, PageFrameCursor leftCursor, HashJoinInput rightInput, PageFrameCursor rightCursor) {
         final BuildSideRule rule = spec.getBuildSideRule();
         return switch (rule != null ? rule.chooseAtExecution() : spec.getBuildSide()) {
             case MASTER -> true;
             case FIXED_MASTER, SLAVE -> false;
-            case SMALLER ->
-                    BuildSide.smaller(leftInput.getSerialSize(leftCursor), rightInput.getSerialSize(rightCursor), BuildSide.SLAVE)
-                            == BuildSide.MASTER;
+            case SMALLER -> {
+                final long leftRows = leftInput.getSerialSize(leftCursor);
+                final long rightRows = rightInput.getSerialSize(rightCursor);
+                assert leftRows < 0 || rightRows > -1 || HashJoinBuildFrames.isKnownEmpty(leftCursor) : "the serial join may switch the input it hashes";
+                yield BuildSide.smaller(leftRows, rightRows, BuildSide.SLAVE) == BuildSide.MASTER;
+            }
         };
     }
 

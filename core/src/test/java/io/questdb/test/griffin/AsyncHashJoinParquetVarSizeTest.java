@@ -1284,11 +1284,11 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
                 sqlExecutionContext.setJitMode(jitMode);
                 assertBuildPhaseProjection(
-                        "SELECT a.id, b.v, b.z FROM a JOIN b ON a.k = b.k WHERE b.x = 99",
+                        "SELECT a.id, b.v, b.z FROM a JOIN b ON a.k = b.k WHERE b.x = 99 AND a.ts >= '2024'",
                         false, jitMode == SqlJitMode.JIT_MODE_ENABLED, "k", "x"
                 );
                 assertBuildPhaseProjection(
-                        "SELECT a.id, b.v, b.z FROM a JOIN b ON a.k = b.k WHERE b.x < 3",
+                        "SELECT a.id, b.v, b.z FROM a JOIN b ON a.k = b.k WHERE b.x < 3 AND a.ts >= '2024'",
                         false, jitMode == SqlJitMode.JIT_MODE_ENABLED, "k", "x"
                 );
             }
@@ -1296,7 +1296,7 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
 
             // 4. Filtered build with interpreted WHERE filter (LIKE).
             assertBuildPhaseProjection(
-                    "SELECT a.id, b.v, b.z FROM a JOIN b ON a.k = b.k WHERE b.v LIKE 'v1%'",
+                    "SELECT a.id, b.v, b.z FROM a JOIN b ON a.k = b.k WHERE b.v LIKE 'v1%' AND a.ts >= '2024'",
                     false, false, "k", "v"
             );
 
@@ -1345,7 +1345,7 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                     false, false, "k"
             );
             assertBuildPhaseProjection(
-                    "SELECT a.id, bp.v, bp.z FROM a JOIN read_parquet('b_build_proj.parquet') bp ON a.k = bp.k WHERE bp.x < 3",
+                    "SELECT a.id, bp.v, bp.z FROM a JOIN read_parquet('b_build_proj.parquet') bp ON a.k = bp.k WHERE bp.x < 3 AND a.ts >= '2024'",
                     false, true, "k", "x"
             );
 
@@ -1355,7 +1355,7 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                     "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(101)) TIMESTAMP(bts) PARTITION BY DAY");
             execute("ALTER TABLE b_narrow CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-02'");
             assertBuildPhaseProjection(
-                    "SELECT a.id, b_narrow.x FROM a JOIN b_narrow ON a.k = b_narrow.k WHERE b_narrow.x < 3 AND (b_narrow.bts > '2020-01-01' OR b_narrow.x = 0)",
+                    "SELECT a.id, b_narrow.x FROM a JOIN b_narrow ON a.k = b_narrow.k WHERE b_narrow.x < 3 AND (b_narrow.bts > '2020-01-01' OR b_narrow.x = 0) AND a.ts >= '2024'",
                     false, true, (String[]) null
             );
 
@@ -1368,11 +1368,11 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             execute("ALTER TABLE b_top ADD COLUMN added_filter INT");
             execute("ALTER TABLE b_top ADD COLUMN added_payload VARCHAR");
             assertBuildPhaseProjection(
-                    "SELECT a.id, b_top.v, b_top.added_payload FROM a JOIN b_top ON a.k = b_top.k WHERE b_top.x < 3",
+                    "SELECT a.id, b_top.v, b_top.added_payload FROM a JOIN b_top ON a.k = b_top.k WHERE b_top.x < 3 AND a.ts >= '2024'",
                     false, true, "k", "x"
             );
             assertBuildPhaseProjection(
-                    "SELECT a.id, b_top.v FROM a JOIN b_top ON a.k = b_top.k WHERE b_top.added_filter IS NULL",
+                    "SELECT a.id, b_top.v FROM a JOIN b_top ON a.k = b_top.k WHERE b_top.added_filter IS NULL AND a.ts >= '2024'",
                     false, true, "k", "added_filter"
             );
             // Short-string VARCHAR filter column (data address 0, aux address non-zero) with JIT filter.
@@ -1381,7 +1381,7 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                     "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(201)) TIMESTAMP(bts) PARTITION BY DAY");
             execute("ALTER TABLE b_short_vc CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-02'");
             assertBuildPhaseProjection(
-                    "SELECT a.id, b_short_vc.v FROM a JOIN b_short_vc ON a.k = b_short_vc.k WHERE b_short_vc.sv IS NOT NULL",
+                    "SELECT a.id, b_short_vc.v FROM a JOIN b_short_vc ON a.k = b_short_vc.k WHERE b_short_vc.sv IS NOT NULL AND a.ts >= '2024'",
                     false, true, "k", "sv"
             );
 
@@ -1440,7 +1440,7 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                     // 0% selectivity JIT-filtered wide Parquet build: succeeds well under 768 KiB.
                     final String zeroSelSql = "SELECT f_mem.id, d_mem.v0, d_mem.v1, d_mem.v2, d_mem.v3, d_mem.v4, " +
                             "d_mem.v5, d_mem.v6, d_mem.v7, d_mem.v8, d_mem.v9 " +
-                            "FROM f_mem JOIN d_mem ON f_mem.k = d_mem.k WHERE d_mem.flag = 1";
+                            "FROM f_mem JOIN d_mem ON f_mem.k = d_mem.k WHERE d_mem.flag = 1 AND f_mem.ts >= '2024'";
                     final String expectedZero = ordinary(zeroSelSql, context);
                     try (RecordCursorFactory factory = db.select(zeroSelSql, context)) {
                         final AsyncHashJoinRecordCursorFactory join = find(factory);

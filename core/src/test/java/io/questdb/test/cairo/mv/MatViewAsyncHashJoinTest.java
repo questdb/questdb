@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -39,13 +40,17 @@ import org.junit.Test;
 /**
  * The parallel hash join inside materialized views: a view whose query joins its base table, which
  * every refresh narrows to the step's interval, refreshed with the operator on and off, with
- * {@code cairo.mat.view.parallel.sql.enabled} on and off, compared after every refresh; and views
- * with an {@code EXPIRE ROWS} policy read as the probe and as the build input of a join, which
- * returns the ordinary plan's rows whether or not the view's read qualifies for the operator.
+ * {@code cairo.mat.view.parallel.sql.enabled} on and off, compared after every refresh; views whose
+ * refreshes read the base table as the right input of a join, which the ordinary plan may switch from
+ * hashing it to hashing the left one, and so keep that plan; and views with an {@code EXPIRE ROWS}
+ * policy read as the probe and as the build input of a join, which returns the ordinary plan's rows
+ * whether or not the view's read qualifies for the operator.
  */
 public class MatViewAsyncHashJoinTest extends AbstractCairoTest {
     private static final String OPERATOR = "operator";
     private static final String ORDINARY = "ordinary";
+    // The ordinary plan, whose hash join hashed its left input instead of the right one.
+    private static final String ORDINARY_SWITCHED = "ordinary, switched";
 
     @Override
     @Before
@@ -114,6 +119,48 @@ public class MatViewAsyncHashJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRefreshOfAJoinThatMaySwitch() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_PARALLEL_SQL_ENABLED, "true");
+            // The GROUP BY runs over the join rather than fuse with it.
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_ENABLED, "false");
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "true");
+            sqlExecutionContext.setParallelHashJoinEnabled(true);
+            sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+            // A refresh, full or incremental, reads the time ranges of trades that it refreshes, whose rows it
+            // does not know in advance. On the right of plants, which the join reads whole, trades may
+            // outgrow plants by far, so the refreshes run the ordinary join, which then hashes plants. On the
+            // left, beside a filtered plants, neither input tells its row count, so they run the operator.
+            final String[] views = {
+                    "SELECT timestamp_floor('1h', t.ts) ts, p.country, count(*) n, sum(t.qty) q, min(p.kwp) k FROM plants p JOIN trades t ON t.plant_id = p.plant_id",
+                    "SELECT timestamp_floor('1h', t.ts) ts, p.country, count(*) n, sum(t.qty) q, min(p.kwp) k FROM trades t JOIN plants p ON t.plant_id = p.plant_id WHERE p.kwp > 4",
+            };
+            for (int i = 0; i < views.length; i++) {
+                final String view = views[i];
+                final boolean isOperator = i == 1;
+                execute("CREATE TABLE trades (plant_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                createDimensions();
+                execute("CREATE MATERIALIZED VIEW mv WITH BASE trades AS (" + view + ") TIMESTAMP(ts) PARTITION BY DAY");
+                // The 5 rows of plants stay hashed beside 2 trades, and give way to 40 trades and more.
+                execute("INSERT INTO trades VALUES (1, 10, '2024-01-01T00:10'), (2, 20, '2024-01-01T00:20')");
+                assertViewHoldsItsQuery(view, isOperator ? OPERATOR : ORDINARY);
+                execute("INSERT INTO trades SELECT (x % 5)::INT, x, timestamp_sequence('2024-01-01T01', 60_000_000) FROM long_sequence(200)");
+                assertViewHoldsItsQuery(view, isOperator ? OPERATOR : ORDINARY_SWITCHED);
+                // Late rows, which the refresh reads with the rest of their hours.
+                execute("INSERT INTO trades SELECT (x % 5)::INT, -x, timestamp_sequence('2024-01-01T00:30', 90_000_000) FROM long_sequence(100)");
+                assertViewHoldsItsQuery(view, isOperator ? OPERATOR : ORDINARY_SWITCHED);
+                execute("INSERT INTO plants VALUES (4, 'IT', 6)");
+                execute("REFRESH MATERIALIZED VIEW mv FULL");
+                assertViewHoldsItsQuery(view, isOperator ? OPERATOR : ORDINARY_SWITCHED);
+                execute("DROP MATERIALIZED VIEW mv");
+                execute("DROP TABLE trades");
+                dropDimensions();
+                drainWalAndMatViewQueues();
+            }
+        });
+    }
+
+    @Test
     public void testRefreshOfStackedJoinViews() throws Exception {
         assertMemoryLeak(() -> {
             for (boolean isParallelSql : new boolean[]{true, false}) {
@@ -155,7 +202,7 @@ public class MatViewAsyncHashJoinTest extends AbstractCairoTest {
     }
 
     // The factory the last refresh cached in the view state, described by whether it runs the
-    // operator.
+    // operator, or an ordinary hash join that switched the input it hashed.
     private static String cachedFactory() {
         final TableToken token = engine.verifyTableName("mv");
         final MatViewState state = engine.getMatViewStateStore().getViewState(token);
@@ -166,6 +213,9 @@ public class MatViewAsyncHashJoinTest extends AbstractCairoTest {
             for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
                 if (f instanceof AsyncHashJoinRecordCursorFactory) {
                     return OPERATOR;
+                }
+                if (f instanceof HashJoinLightRecordCursorFactory join && join.isMasterHashedInstead()) {
+                    return ORDINARY_SWITCHED;
                 }
             }
             return ORDINARY;
@@ -180,6 +230,15 @@ public class MatViewAsyncHashJoinTest extends AbstractCairoTest {
         final StringSink sink = new StringSink();
         printSql("SELECT * FROM mv ORDER BY 1, 2, 3, 4, 5", sink);
         snapshot.append(sink).append("----\n");
+    }
+
+    // Refreshes the view, and asserts that it holds the rows of its query, whose aggregates do not depend on the
+    // order of the join's rows, and that the refresh ran the given plan.
+    private static void assertViewHoldsItsQuery(String view, String expectedFactory) throws Exception {
+        drainWalAndMatViewQueues();
+        drainPurgeJob();
+        assertSqlCursors("(" + view + ") ORDER BY ts, country", "SELECT * FROM mv ORDER BY ts, country");
+        Assert.assertEquals(view, expectedFactory, cachedFactory());
     }
 
     private static void assertMatchesOrdinaryPlan(String sql, boolean isOperator) throws Exception {

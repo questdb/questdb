@@ -62,6 +62,7 @@ public final class FuzzConfig {
     public static final String PARQUET_ROW_GROUP_PROP = "questdb.fuzz.parquet.row.group";
     public static final String QUERIES_PROP = "questdb.fuzz.queries";
     public static final String SET_OPERATION_PROP = "questdb.fuzz.setop";
+    public static final String SMALL_TABLE_PROP = "questdb.fuzz.small.table";
     public static final String STORAGE_PROP = "questdb.fuzz.storage";
     public static final String VERIFY_CURSOR_PROP = "questdb.fuzz.verify.cursor";
     public static final String WINDOW_JOIN_PROP = "questdb.fuzz.windowjoin";
@@ -96,6 +97,8 @@ public final class FuzzConfig {
     // runs stay green instead of failing a working generator.
     private static final int DEFAULT_NUM_QUERIES = 1_000;
     private static final int MAX_SMALL_PAGE_FRAME_ROWS = 32;
+    // The fewest rows of a small first table, see getTableRows().
+    private static final int MIN_SMALL_TABLE_ROWS = 4;
     // A SAMPLE BY FILL over a join, keyed on a column from each side, emits one row per pair
     // of joined rows and bucket, and a LEFT JOIN after a join one per pair of joined rows and
     // row of the third table that the ON keeps. On forConcurrency's tables either reaches tens
@@ -113,6 +116,7 @@ public final class FuzzConfig {
     private final boolean isEquiJoinFocusEnabled;
     private final boolean isEquiJoinSwapFocusEnabled;
     private final boolean isFaultInjectionEnabled;
+    private final boolean isFirstTableSmall;
     private final boolean isGroupingSetsEnabled;
     private final boolean isHashJoinEnabled;
     private final boolean isHorizonJoinEnabled;
@@ -304,6 +308,14 @@ public final class FuzzConfig {
                 ((seedBits >>> 10) & 1) == 0 ? 0 : 1 + (int) ((seedBits >>> 11) & 7)
         );
         this.parquetRowGroupSize = Integer.getInteger(PARQUET_ROW_GROUP_PROP, 0);
+        // The serial light hash join of a whole table with a filtered one hashes the filtered one until the
+        // filter keeps more than 8 rows per row of the whole one, then hashes that one instead and returns
+        // the rows in another order. Tables of nearly the same rows never get there, so a run may give its
+        // first table a sixteenth of the others' rows: -Dquestdb.fuzz.small.table=true or =false says so,
+        // or, without the property, the seed does, in one run of four, without drawing from it, as it
+        // picks the knobs above.
+        final String smallTable = System.getProperty(SMALL_TABLE_PROP);
+        this.isFirstTableSmall = smallTable != null ? Boolean.parseBoolean(smallTable) : ((seedBits >>> 14) & 3) == 2;
         // The run's primary tables take storage shapes that their shadows do not: non-WAL and
         // non-partitioned tables, column tops and a dropped column (see FuzzTableFactory). On by
         // default; pass -Dquestdb.fuzz.storage=false to keep every table a partitioned WAL table
@@ -432,9 +444,12 @@ public final class FuzzConfig {
      * margin at which a wrong table size would swap a join that should not swap. A table can still
      * gain up to three rows from a composite partition (see FuzzTableFactory), which may make two
      * tables the same size, the swap's other edge.
+     * <p>
+     * In a run whose first table is small, see {@link #isFirstTableSmall()}, that one holds a
+     * sixteenth of {@link #getRowsPerTable()}, and at least {@link #MIN_SMALL_TABLE_ROWS} rows.
      */
     public int getTableRows(int tableIndex) {
-        return rowsPerTable + tableIndex;
+        return isFirstTableSmall && tableIndex == 0 ? Math.max(MIN_SMALL_TABLE_ROWS, rowsPerTable / 16) : rowsPerTable + tableIndex;
     }
 
     public long getStepMicros() {
@@ -483,6 +498,14 @@ public final class FuzzConfig {
 
     public boolean isFaultInjectionEnabled() {
         return isFaultInjectionEnabled;
+    }
+
+    /**
+     * Whether the run's first table holds a sixteenth of the rows of the others, so that a serial hash
+     * join of it, unfiltered, with a filtered one may switch the input it hashes.
+     */
+    public boolean isFirstTableSmall() {
+        return isFirstTableSmall;
     }
 
     public boolean isGroupingSetsEnabled() {

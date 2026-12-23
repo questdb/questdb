@@ -868,6 +868,45 @@ public final class PhysicalProperties {
     }
 
     /**
+     * Whether the cursor of the factory tells how many rows it holds as it opens, see
+     * {@link io.questdb.cairo.sql.RecordCursor#sizeEstimate}: YES when it does at every open, whatever the tables hold
+     * then, as that of a scan of every row of a table, a live view or a file; NO when it does at none, unless it knows
+     * itself to be empty, as that of a scan of timestamp intervals and that of a filter that evaluates its predicate on
+     * each row. A projection, a sort that keeps its input's order and a filter folded to true tell what their input
+     * does, and so does a gate, whose cursor knows itself to be empty when the gate is shut. UNKNOWN for a guarded read
+     * whose two reads differ, a scan read for its last rows and any other plan.
+     */
+    public static Capability tellsSize(LogicalPlan plan) {
+        return switch (plan) {
+            case FilterPlan filter -> {
+                final ScanPlan scan = PlanToFactoryRules.fusedScan(filter);
+                if (scan != null && (scan.getAccessPath() != ScanPlan.AccessPath.PAGE_FRAMES || scan.getResidual() == null)) {
+                    yield tellsSize(scan);
+                }
+                yield switch (scan != null ? scan.getResidualAlgorithm() : filter.getAlgorithm()) {
+                    case FOLDED_TRUE, GATE -> tellsSize(filter.getChild());
+                    case PARALLEL, SERIAL -> Capability.NO;
+                    case null, default -> Capability.UNKNOWN;
+                };
+            }
+            case FunctionSourcePlan source -> source.isPageFrameSupported() ? Capability.YES : Capability.UNKNOWN;
+            case GuardedReadPlan read -> {
+                final Capability open = tellsSize(read.getOpen());
+                yield open == tellsSize(read.getFiltered()) ? open : Capability.UNKNOWN;
+            }
+            case ProjectPlan project -> tellsSize(project.getChild());
+            case ScanPlan scan ->
+                    scan.getAccessPath() != ScanPlan.AccessPath.PAGE_FRAMES || scan.isLastRowsRead() ? Capability.UNKNOWN
+                            : Capability.of(!scan.isIntervalScan());
+            case SortPlan sort ->
+                    sort.getAlgorithm() != null && sort.getAlgorithm().isInputOrder() ? tellsSize(sort.getChild()) : Capability.UNKNOWN;
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, HorizonJoinPlan _, JoinPlan _,
+                 LatestByPlan _, LimitPlan _, SampleByPlan _, SetOperationPlan _, SourceReadPlan _, WindowJoinPlan _,
+                 WindowPlan _ -> Capability.UNKNOWN;
+        };
+    }
+
+    /**
      * The index of the designated timestamp in the metadata of the factory, -1 for none, or {@link #UNKNOWN_TIMESTAMP}.
      */
     public static int timestampIndex(LogicalPlan plan) {

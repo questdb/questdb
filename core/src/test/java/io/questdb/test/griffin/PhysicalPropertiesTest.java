@@ -37,12 +37,18 @@ import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.optimiser.PlanVerifier;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
+import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.GuardedReadPlan;
+import io.questdb.griffin.plan.logical.HorizonJoinPlan;
 import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
+import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OrderProof;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
@@ -53,6 +59,7 @@ import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ReadPlan;
 import io.questdb.griffin.plan.logical.RowCopy;
+import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
@@ -60,6 +67,7 @@ import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.SourceReadPlan;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
 import io.questdb.griffin.plan.logical.WindowJoinStep;
+import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -985,6 +993,120 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTellsSizeFollowsTheCursor() throws Exception {
+        assertMemoryLeak(() -> {
+            inputRoot = root;
+            sqlExecutionContext.setParallelReadParquetEnabled(true);
+            bindVariableService.setTimestamp("from", 0);
+            execute("CREATE TABLE f AS (SELECT x, x::TIMESTAMP ts FROM long_sequence(3))");
+            encodeTable("f", "f.parquet");
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE u (ts TIMESTAMP, k LONG, sym SYMBOL INDEX) TIMESTAMP(ts) PARTITION BY DAY");
+            for (boolean isFilled : new boolean[]{false, true}) {
+                if (isFilled) {
+                    execute("INSERT INTO t SELECT x::TIMESTAMP, x FROM long_sequence(5)");
+                    execute("INSERT INTO u SELECT x::TIMESTAMP, x, 'a' FROM long_sequence(5)");
+                }
+                for (String sql : new String[]{
+                        // a scan of every row, in either direction, projections of it, computed or not
+                        "SELECT * FROM t",
+                        "SELECT * FROM t ORDER BY ts DESC",
+                        "SELECT x FROM t",
+                        "SELECT x + 1 y FROM t",
+                        "SELECT * FROM (t TIMESTAMP(ts))",
+                        // a file
+                        "SELECT * FROM read_parquet('f.parquet')",
+                        // a filter that every row passes, which the optimiser drops, and a gate, open and shut
+                        "SELECT * FROM t WHERE length('abc') = 3",
+                        "SELECT * FROM t WHERE now() > '2000-01-01'",
+                        "SELECT * FROM t WHERE now() < '2000-01-01'",
+                        "SELECT * FROM read_parquet('f.parquet') WHERE length('abc') = 3",
+                        "SELECT * FROM read_parquet('f.parquet') WHERE now() > '2000-01-01'",
+                }) {
+                    assertTellsSize(Capability.YES, sql);
+                }
+                for (String sql : new String[]{
+                        // intervals, of constants and of values that only execution knows
+                        "SELECT * FROM t WHERE ts >= '1970'",
+                        "SELECT * FROM t WHERE ts >= :from",
+                        "SELECT * FROM t WHERE ts < now()",
+                        "SELECT x FROM t WHERE ts >= '1970' ORDER BY ts DESC",
+                        // a gate over them, open and shut
+                        "SELECT * FROM t WHERE ts >= '1970' AND now() > '2000-01-01'",
+                        "SELECT * FROM t WHERE ts >= '1970' AND now() < '2000-01-01'",
+                        // a filter that evaluates its predicate on each row
+                        "SELECT * FROM t WHERE x > 1",
+                        "SELECT x + 1 y FROM t WHERE ts >= '1970' AND x > 1",
+                        "SELECT * FROM read_parquet('f.parquet') WHERE x > 1",
+                        "SELECT * FROM (SELECT x, count() c FROM t GROUP BY x) WHERE c > 0",
+                }) {
+                    assertTellsSize(Capability.NO, sql);
+                }
+                sqlExecutionContext.setParallelFilterEnabled(false);
+                assertTellsSize(Capability.NO, "SELECT * FROM t WHERE x > 1");
+                sqlExecutionContext.setParallelFilterEnabled(true);
+            }
+            // Of these, the property makes no claim.
+            assertTellsUnknownSize("SELECT x, count() FROM t GROUP BY x", AggregatePlan.class);
+            assertTellsUnknownSize("SELECT DISTINCT ts, x, max(x) OVER () m FROM t", DistinctPlan.class);
+            assertTellsUnknownSize("""
+                    SELECT t.x, l.x FROM t JOIN LATERAL (
+                        SELECT a.x FROM t a WHERE a.x = t.x AND a.ts >= t.ts
+                        UNION ALL
+                        SELECT b.x FROM t b WHERE b.x = t.x AND b.ts >= t.ts
+                    ) l
+                    """, DomainReadPlan.class);
+            assertTellsUnknownSize("SELECT ts, sum(x) FROM t SAMPLE BY 1h FILL(NULL)", FillPlan.class);
+            assertTellsUnknownSize("SELECT * FROM t WHERE abs(-1) = 2", FilterPlan.class);
+            assertTellsUnknownSize("SELECT x, ts FROM t SUBSAMPLE lttb(x, 2)", FilterPlan.class);
+            assertTellsUnknownSize("SELECT * FROM long_sequence(5)", FunctionSourcePlan.class);
+            assertTellsUnknownSize("SELECT t.ts, h.offset, u.k FROM t HORIZON JOIN u u LIST (0s, 1s) AS h", HorizonJoinPlan.class);
+            assertTellsUnknownSize("SELECT t.x, u.k FROM t JOIN u ON t.x = u.k", JoinPlan.class);
+            assertTellsUnknownSize("SELECT * FROM (SELECT x, ts FROM t WHERE x > 1) LATEST ON ts PARTITION BY x", LatestByPlan.class);
+            assertTellsUnknownSize("SELECT * FROM t LIMIT 2", LimitPlan.class);
+            assertTellsUnknownSize("SELECT ts, sum(x) FROM t SAMPLE BY 1h FILL(LINEAR)", SampleByPlan.class);
+            assertTellsUnknownSize("SELECT * FROM t WHERE ts = '2024' AND ts = '2025'", ScanPlan.class);
+            assertTellsUnknownSize("SELECT * FROM u WHERE sym = 'a'", ScanPlan.class);
+            assertTellsUnknownSize("SELECT * FROM t UNION ALL SELECT * FROM t", SetOperationPlan.class);
+            assertTellsUnknownSize("SELECT * FROM t ORDER BY x", SortPlan.class);
+            assertTellsUnknownSize("SELECT o.x, o.c, r.y FROM (SELECT x, count() c FROM t GROUP BY x) o JOIN LATERAL (SELECT x y FROM t WHERE x <= o.x) r ORDER BY o.x, r.y", SourceReadPlan.class);
+            assertTellsUnknownSize("SELECT t.ts, sum(u.k) s FROM t WINDOW JOIN u RANGE BETWEEN 1 HOUR PRECEDING AND CURRENT ROW", WindowJoinPlan.class);
+            assertTellsUnknownSize("SELECT x, sum(x) OVER () s FROM t", WindowPlan.class);
+            sqlExecutionContext.setParallelReadParquetEnabled(false);
+            assertTellsUnknownSize("SELECT * FROM read_parquet('f.parquet')", FunctionSourcePlan.class);
+            sqlExecutionContext.setParallelReadParquetEnabled(true);
+            // A LIMIT over a LEFT join reads the last rows of its master, whatever the scan holds.
+            assertPlanned(engine, sqlExecutionContext, "SELECT t.x, u.k FROM t LEFT JOIN u ON t.x = u.k LIMIT -2", LogicalPlan.class,
+                    plan -> Assert.assertEquals(Capability.UNKNOWN, PhysicalProperties.tellsSize(find(plan, ScanPlan.class, ScanPlan::isLastRowsRead))));
+            // A guarded read answers for the read that an execution picks: a whole table or a time range of it, or two
+            // time ranges.
+            final String guarded = "SELECT t.x, u.k, w.x y FROM t JOIN %s u ON u.k = t.x RIGHT JOIN t w ON w.x = t.x WHERE u.ts >= :from";
+            assertTellsUnknownSize(guarded.formatted("u"), GuardedReadPlan.class);
+            assertPlanned(engine, sqlExecutionContext, guarded.formatted("(SELECT * FROM u WHERE ts >= '1970')"), GuardedReadPlan.class,
+                    read -> Assert.assertEquals(Capability.NO, PhysicalProperties.tellsSize(read)));
+            // Nothing is decided yet.
+            assertPlanned(engine, sqlExecutionContext, "SELECT * FROM t WHERE x > 1", FilterPlan.class, filter -> {
+                final ScanPlan scan = find(filter, ScanPlan.class);
+                scan.clearAccessPath();
+                Assert.assertEquals(Capability.UNKNOWN, PhysicalProperties.tellsSize(scan));
+                Assert.assertEquals(Capability.UNKNOWN, PhysicalProperties.tellsSize(filter));
+            });
+            assertPlanned(engine, sqlExecutionContext, "SELECT * FROM read_parquet('f.parquet') WHERE x > 1", FilterPlan.class, filter -> {
+                filter.setAlgorithm(null);
+                Assert.assertEquals(Capability.UNKNOWN, PhysicalProperties.tellsSize(filter));
+                // A filter that operator planning folds to true builds nothing over its input.
+                filter.setAlgorithm(FilterPlan.Algorithm.FOLDED_TRUE);
+                Assert.assertEquals(Capability.YES, PhysicalProperties.tellsSize(filter));
+            });
+            assertPlanned(engine, sqlExecutionContext, "SELECT * FROM t ORDER BY ts DESC", SortPlan.class, sort -> {
+                Assert.assertEquals(Capability.YES, PhysicalProperties.tellsSize(sort));
+                sort.setAlgorithm(null);
+                Assert.assertEquals(Capability.UNKNOWN, PhysicalProperties.tellsSize(sort));
+            });
+        });
+    }
+
+    @Test
     public void testTimeFrameCursorOverScans() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
@@ -1288,6 +1410,34 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             Assert.assertEquals(expected, read.getAlgorithm());
             Assert.assertEquals(expectedCopy, read.getSource().getInput().getOutputCopy());
         }
+    }
+
+    /**
+     * Asserts that the cursors of the query tell their row count as they open when the property is YES, and that they
+     * do not when it is NO, unless they know themselves to be empty.
+     */
+    private static void assertTellsSize(Capability expected, String sql) throws Exception {
+        try (
+                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+        ) {
+            Assert.assertEquals(sql, expected, PhysicalProperties.tellsSize(compiler.getPlanForTesting()));
+            for (int i = 0; i < 2; i++) {
+                // the factory of the plan, whose cursor the query's own wraps
+                try (RecordCursor cursor = factory.getBaseFactory().getCursor(sqlExecutionContext)) {
+                    final long rows = cursor.sizeEstimate();
+                    if (expected == Capability.YES) {
+                        Assert.assertTrue(sql + ", rows: " + rows, rows > -1);
+                    } else {
+                        Assert.assertTrue(sql + ", rows: " + rows, rows == -1 || cursor.isKnownEmpty());
+                    }
+                }
+            }
+        }
+    }
+
+    private static <T extends LogicalPlan> void assertTellsUnknownSize(String sql, Class<T> type) throws Exception {
+        assertPlanned(engine, sqlExecutionContext, sql, type, plan -> Assert.assertEquals(sql, Capability.UNKNOWN, PhysicalProperties.tellsSize(plan)));
     }
 
     private static void assertTimeFrame(Capability expected, String sql) throws Exception {

@@ -64,7 +64,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * executed many times with new values, in text and binary transfer, against a server whose
  * connections run the operator and one whose connections run the ordinary plan, and a walking join
  * that the driver fetches seven rows at a time while the query workers join the frames ahead of the
- * one the server's cursor holds. The two servers return the same rows in the same order.
+ * one the server's cursor holds. The two servers return the same rows in the same order. So does a
+ * statement whose join keeps the ordinary plan on both, as that plan may switch the input it hashes.
  */
 public class PGAsyncHashJoinTest extends BasePGTest {
     // [lo, hi]: the values each execution binds.
@@ -287,6 +288,68 @@ public class PGAsyncHashJoinTest extends BasePGTest {
     }
 
     @Test
+    public void testNamedStatementThatMaySwitchItsBuild() throws Exception {
+        assertMemoryLeak(() -> {
+            // m holds 3 rows and tells so, and the bound filter leaves the rows of s unknown, so the ordinary
+            // join hashes s until the filter keeps more than 24 of its rows, 8 per row of m, and then hashes m
+            // instead. The operator cannot switch, so the statement keeps the ordinary join on both servers.
+            // The values keep no row of s, 24 rows, 25 and every row.
+            execute("CREATE TABLE m AS (SELECT x::INT id, x::INT k FROM long_sequence(3))");
+            execute("CREATE TABLE s AS (SELECT x::INT id, (x % 9 + 1)::INT k, x v FROM long_sequence(27))");
+            final String sql = "SELECT m.id, s.id id1 FROM m JOIN s ON s.k = m.k WHERE s.v > ?";
+            final long[] bounds = {27, 3, 2, 0};
+            // the rows of s of each key newest first, in m's order, and, once the join hashed m, the rows of s
+            // in their order
+            final String[] rows = {
+                    "",
+                    "1,27\n1,18\n1,9\n2,19\n2,10\n3,20\n3,11\n",
+                    "1,9\n2,10\n3,11\n1,18\n2,19\n3,20\n1,27\n",
+                    "2,1\n3,2\n1,9\n2,10\n3,11\n1,18\n2,19\n3,20\n1,27\n",
+            };
+            for (boolean isParallel : new boolean[]{false, true}) {
+                withServer(isParallel, WorkerPoolMode.LEGACY, port -> {
+                    for (boolean isBinary : new boolean[]{true, false}) {
+                        // A prepare threshold of 1 makes pgjdbc parse a named statement once and bind it again
+                        // on every later execution.
+                        try (Connection connection = getConnection(Mode.EXTENDED, port, isBinary, 1)) {
+                            // pgjdbc fetches in chunks only outside autocommit.
+                            connection.setAutoCommit(false);
+                            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                                statement.setFetchSize(7);
+                                for (int pass = 0; pass < 2; pass++) {
+                                    for (int i = 0; i < bounds.length; i++) {
+                                        statement.setLong(1, bounds[i]);
+                                        final StringSink actual = new StringSink();
+                                        try (ResultSet resultSet = statement.executeQuery()) {
+                                            Assert.assertEquals(7, resultSet.getFetchSize());
+                                            while (resultSet.next()) {
+                                                actual.put(resultSet.getInt(1)).put(',').put(resultSet.getInt(2)).put('\n');
+                                            }
+                                        }
+                                        TestUtils.assertEquals("parallel join: " + isParallel + ", s.v > " + bounds[i], rows[i], actual);
+                                    }
+                                }
+                            }
+                            try (PreparedStatement explain = connection.prepareStatement("EXPLAIN " + sql)) {
+                                explain.setLong(1, bounds[0]);
+                                try (ResultSet resultSet = explain.executeQuery()) {
+                                    final StringBuilder plan = new StringBuilder();
+                                    while (resultSet.next()) {
+                                        plan.append(resultSet.getString(1)).append('\n');
+                                    }
+                                    TestUtils.assertContains(plan, "Hash Join Light");
+                                    Assert.assertEquals(plan.toString(), -1, plan.indexOf("Hash Join workers:"));
+                                }
+                            }
+                            connection.commit();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    @Test
     public void testNamedStatementWithBuildLikePattern() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE f AS (SELECT (x % 9)::INT k, x v, timestamp_sequence('2024-01-01', 1_800_000_000) ts FROM long_sequence(120)) TIMESTAMP(ts) PARTITION BY DAY");
@@ -300,7 +363,7 @@ public class PGAsyncHashJoinTest extends BasePGTest {
                         FROM long_sequence(120)
                     ) TIMESTAMP(ts) PARTITION BY DAY
                     """);
-            final String sql = "SELECT f.ts, f.k, f.v, d.w, d.vch FROM f JOIN (SELECT * FROM dp WHERE vch LIKE ? AND test_latched_counter()) d ON f.k = d.k";
+            final String sql = "SELECT f.ts, f.k, f.v, d.w, d.vch FROM f JOIN (SELECT * FROM dp WHERE vch LIKE ? AND test_latched_counter()) d ON f.k = d.k WHERE f.ts >= '2024'";
             // Patterns that keep some rows, every row and none, executed twice over.
             final String[] patterns = {"%a%", "%", "zzz%", "bar1%"};
             final StringSink expected = new StringSink();
@@ -343,7 +406,7 @@ public class PGAsyncHashJoinTest extends BasePGTest {
             execute("CREATE TABLE fs (sym SYMBOL CAPACITY 524288, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO fs SELECT 'k' || x, x, timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(300_000)");
             execute("CREATE TABLE dt AS (SELECT ('k' || x)::SYMBOL sym, x w FROM long_sequence(100_000))");
-            final String sql = "SELECT fs.ts, fs.sym, dt.w FROM fs JOIN dt ON fs.sym = dt.sym WHERE dt.w <= ?";
+            final String sql = "SELECT fs.ts, fs.sym, dt.w FROM fs JOIN dt ON fs.sym = dt.sym WHERE dt.w <= ? AND fs.ts >= '2024'";
             final long[] bounds = {100, 1_000_000, 100};
             final StringSink expected = new StringSink();
             final StringSink actual = new StringSink();

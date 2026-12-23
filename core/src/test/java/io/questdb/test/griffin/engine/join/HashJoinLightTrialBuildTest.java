@@ -753,16 +753,32 @@ public class HashJoinLightTrialBuildTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE m AS (SELECT x::INT id FROM long_sequence(3))");
             execute("CREATE TABLE a AS (SELECT x::INT id FROM long_sequence(60_000))");
-            execute("CREATE TABLE b AS (SELECT x::INT id, x::INT v FROM long_sequence(200_000))");
-            // a hash of the 60_000 rows of a would not fit the limit, and the filter keeps one row of b
-            assertJoin("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id WHERE b.v = 1", "id\tid1\n1\t1\n", false, 0);
-            // nor would a hash of the 200_000 rows the filter keeps of b, which the join stops at the 25th
-            assertJoin("SELECT m.id, b.id FROM m JOIN b ON b.id = m.id WHERE b.v > 0", """
-                    id\tid1
-                    1\t1
-                    2\t2
-                    3\t3
-                    """, true, 0);
+            execute("""
+                    CREATE TABLE b AS (
+                        SELECT x::INT id, x::INT v, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(200_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY""");
+            // the parallel hash join could not stop its hash of b, so the joins run serially with it on, too
+            for (boolean isParallelJoin : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelHashJoinEnabled(isParallelJoin);
+                // a hash of the 200_000 rows a filter or a time range keeps of b would not fit the limit, and the join
+                // stops it at the 25th
+                for (String filter : new String[]{"b.v > 0", "b.ts >= '2024-01-01'"}) {
+                    final String sql = "SELECT m.id, b.id FROM m JOIN b ON b.id = m.id WHERE " + filter;
+                    final String rows = """
+                            id\tid1
+                            1\t1
+                            2\t2
+                            3\t3
+                            """;
+                    assertQuery(sql).noLeakCheck().noRandomAccess().returns(rows);
+                    try (RecordCursorFactory factory = select(sql)) {
+                        assertJoin(factory, rows, true, 0);
+                        Assert.assertTrue(lightJoin(factory).isMasterHashedInstead());
+                    }
+                }
+                // nor would a hash of the 60_000 rows of a, and the filter keeps one row of b
+                assertJoin("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id WHERE b.v = 1", "id\tid1\n1\t1\n", false, 0);
+            }
         });
     }
 

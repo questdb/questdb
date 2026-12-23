@@ -24,8 +24,12 @@
 
 package io.questdb.test.griffin.fuzz;
 
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
@@ -67,7 +71,9 @@ import java.util.regex.Pattern;
  * {@link EquiJoinClause#unwrapLimitForm(String)} and {@link EquiJoinClause#closing(String, int)},
  * through which this test and {@link EquiJoinStarShapeCoverageTest} read a query of a LIMIT form
  * and the parentheses of any query. Pins the inputs that scan a covering index too, over tables that
- * have one: their forms, on either side of a join, their keys, and their plans over real tables.
+ * have one: their forms, on either side of a join, their keys, and their plans over real tables. And
+ * pins the joins of a small first table, see {@link FuzzConfig#isFirstTableSmall()}, whose serial plan
+ * switches the input it hashes, which the operator does not run.
  * <p>
  * The generator is random, so each assertion runs over a corpus; the seed is fixed so a failure
  * is reproducible.
@@ -666,8 +672,8 @@ public class EquiJoinShapeCoverageTest extends AbstractCairoTest {
             sqlExecutionContext.setParallelHashJoinEnabled(true);
             final FuzzTable covering = tables("sym", "c0", "c2").getQuick(0);
             final FuzzTable plain = tables(null).getQuick(1);
-            createTable(covering);
-            createTable(plain);
+            createTable(covering, 150);
+            createTable(plain, 150);
             final Rnd rnd = new Rnd(0x5eed, 0xc0e6);
             final int[][] scans = new int[COVERING_INPUTS.length][2];
             for (int side = 0; side < 2; side++) {
@@ -804,6 +810,56 @@ public class EquiJoinShapeCoverageTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFilteredInputOverASmallTableSwitchesTheSerialJoin() throws Exception {
+        // With a small first table, some INNER joins of it, unfiltered, with a filtered second one keep more
+        // than 8 rows of the second per row of the first, so that the serial join hashes the first instead
+        // and returns the rows in another order than an operator that kept hashing the second would. The
+        // parallel join axis compares the rows in order, so it meets any such join that takes the operator.
+        assertMemoryLeak(() -> {
+            final FuzzConfig config = config(FuzzConfig.SMALL_TABLE_PROP, "true");
+            Assert.assertTrue(config.isFirstTableSmall());
+            final FuzzTable small = table("t0");
+            final FuzzTable large = table("t1");
+            createTable(small, config.getTableRows(0));
+            createTable(large, config.getTableRows(1));
+            final Pattern bareInnerFirst = Pattern.compile("^SELECT .*? FROM t0 l JOIN ");
+            final Rnd rnd = new Rnd(0x5eed, 0x57a7);
+            int candidates = 0;
+            int switched = 0;
+            for (int i = 0; i < CORPUS_SIZE; i++) {
+                final String sql = EquiJoinClause.unwrapLimitForm(EquiJoinClause.generate(rnd, small, large, null, false).sql());
+                if (!bareInnerFirst.matcher(sql).find()) {
+                    continue;
+                }
+                candidates++;
+                final boolean isSwitched;
+                sqlExecutionContext.setParallelHashJoinEnabled(false);
+                try (RecordCursorFactory factory = select(sql)) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        TestUtils.drainCursor(cursor);
+                    }
+                    final ObjList<HashJoinLightRecordCursorFactory> joins = ParallelHashJoinTestUtils.findAll(factory, sqlExecutionContext, HashJoinLightRecordCursorFactory.class);
+                    isSwitched = joins.size() > 0 && joins.getQuick(0).isMasterHashedInstead();
+                } catch (SqlException | CairoException | ImplicitCastException e) {
+                    // A generated condition that fails, as it compiles or runs, fails the query in every plan.
+                    continue;
+                } finally {
+                    sqlExecutionContext.setParallelHashJoinEnabled(true);
+                }
+                if (isSwitched) {
+                    switched++;
+                    try (RecordCursorFactory factory = select(sql)) {
+                        Assert.assertEquals(sql, 0, ParallelHashJoinTestUtils.findAll(factory, sqlExecutionContext).size());
+                    }
+                }
+            }
+            final String counts = "INNER joins of the bare small table: " + candidates + ", switched: " + switched;
+            Assert.assertTrue(counts, candidates > CORPUS_SIZE / 10);
+            Assert.assertTrue(counts, switched >= 10);
+        });
+    }
+
+    @Test
     public void testLimitMakesQueryNonDeterministicForMultisetAxes() {
         // A LIMIT without a total order may keep other rows on the storage shadow, which scans an
         // indexed input in another order, so only the parallel join axis compares its rows.
@@ -818,6 +874,37 @@ public class EquiJoinShapeCoverageTest extends AbstractCairoTest {
             limits += hasLimit ? 1 : 0;
         }
         Assert.assertTrue(limits > 0);
+    }
+
+    @Test
+    public void testSmallFirstTableTakesNoDraw() {
+        // The property, or the seed in one run of four, makes the run's first table small: a sixteenth of the
+        // rows, four at least, and the other tables keep theirs. Whichever says so, the seed's generator goes
+        // on with the same draws.
+        final Rnd seeds = new Rnd(0x5eed, 0x5ea1);
+        int smallRuns = 0;
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            final long seed0 = seeds.nextLong();
+            final long seed1 = seeds.nextLong();
+            final Rnd rnd = new Rnd(seed0, seed1);
+            final FuzzConfig config = new FuzzConfig(rnd);
+            final int rows = config.getRowsPerTable();
+            if (config.isFirstTableSmall()) {
+                smallRuns++;
+                Assert.assertEquals(Math.max(4, rows / 16), config.getTableRows(0));
+            } else {
+                Assert.assertEquals(rows, config.getTableRows(0));
+            }
+            Assert.assertEquals(rows + 1, config.getTableRows(1));
+            Assert.assertEquals(rows + 2, config.getTableRows(2));
+            final long nextDraw = rnd.nextLong();
+            for (boolean isSmall : new boolean[]{true, false}) {
+                final Rnd propertyRnd = new Rnd(seed0, seed1);
+                Assert.assertEquals(isSmall, config(propertyRnd, FuzzConfig.SMALL_TABLE_PROP, Boolean.toString(isSmall)).isFirstTableSmall());
+                Assert.assertEquals(nextDraw, propertyRnd.nextLong());
+            }
+        }
+        Assert.assertTrue("runs with a small first table: " + smallRuns, smallRuns > CORPUS_SIZE / 5 && smallRuns < CORPUS_SIZE * 3 / 10);
     }
 
     @Test
@@ -1014,14 +1101,18 @@ public class EquiJoinShapeCoverageTest extends AbstractCairoTest {
         Assert.assertEquals(sql, text, EquiJoinClause.limitFormText(sql));
     }
 
-    // A config whose constructor reads the given properties, each key followed by its value.
     private static FuzzConfig config(String... keyValues) {
+        return config(new Rnd(), keyValues);
+    }
+
+    // A config whose constructor reads the given properties, each key followed by its value.
+    private static FuzzConfig config(Rnd rnd, String... keyValues) {
         final String[] previous = new String[keyValues.length / 2];
         for (int i = 0; i < keyValues.length; i += 2) {
             previous[i / 2] = System.setProperty(keyValues[i], keyValues[i + 1]);
         }
         try {
-            return new FuzzConfig(new Rnd());
+            return new FuzzConfig(rnd);
         } finally {
             for (int i = 0; i < keyValues.length; i += 2) {
                 if (previous[i / 2] == null) {
@@ -1058,8 +1149,8 @@ public class EquiJoinShapeCoverageTest extends AbstractCairoTest {
         return corpus.toString();
     }
 
-    // Creates the table with its index and 150 rows, as FuzzTableFactory creates one.
-    private static void createTable(FuzzTable table) throws SqlException {
+    // Creates the table with its index and the given rows, as FuzzTableFactory creates one.
+    private static void createTable(FuzzTable table, int rows) throws SqlException {
         final StringSink ddl = new StringSink();
         final StringSink values = new StringSink();
         for (int i = 0, n = table.getColumnCount(); i < n; i++) {
@@ -1071,7 +1162,7 @@ public class EquiJoinShapeCoverageTest extends AbstractCairoTest {
             values.put(i > 0 ? ", " : "").put(column.getName().equals("ts") ? "timestamp_sequence('2024-01-01', 1_800_000_000L)" : column.getType().getRndCall());
         }
         execute("CREATE TABLE " + table.getName() + " (" + ddl + ") TIMESTAMP(ts) PARTITION BY DAY");
-        execute("INSERT INTO " + table.getName() + " SELECT " + values + " FROM long_sequence(150)");
+        execute("INSERT INTO " + table.getName() + " SELECT " + values + " FROM long_sequence(" + rows + ")");
     }
 
     // The key of the query's first join: the equalities that its ON condition starts with.

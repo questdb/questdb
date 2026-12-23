@@ -93,7 +93,9 @@ import org.jetbrains.annotations.Nullable;
  * about its order as the plan derives the answers for them, see
  * {@link PhysicalProperties#masterFollowsOrderAdvice(JoinPlan, int, boolean)}. An INNER first join whose planner left
  * the input it hashes to its inputs' sizes or row counts picks it as the serial join does, and may then hash its left
- * input, see {@link AsyncHashJoinSpec#setBuildSide}.
+ * input, see {@link AsyncHashJoinSpec#setBuildSide}. An INNER first join that may hash its right input on trial and its
+ * left one instead, see {@link JoinInput#isTrialBuildPossible}, keeps the serial plan, and so do the joins after it: only
+ * the serial join makes that switch.
  * <p>
  * Each join runs its filters on the workers, for each pair: a LEFT join's ON residual, whose leading conjuncts that
  * read the join's right input alone may filter that input's rows instead, an INNER join's conjuncts that the serial
@@ -918,7 +920,8 @@ final class ParallelHashJoinFactoryGenerator {
      * The plan of the step at {@code position}, or null when it keeps its serial plan, and so do the steps after it: an
      * INNER or LEFT light hash join of keys, NULL-extended by its keys, over an input the operator reads page frames of,
      * whose keys read the left input's columns alone, reconcile as the serial join reconciles them and translate
-     * SYMBOL keys through static symbol tables, and whose filters the workers can run.
+     * SYMBOL keys through static symbol tables, whose serial join does not switch the input it hashes, see
+     * {@link JoinInput#isTrialBuildPossible}, and whose filters the workers can run.
      */
     private @Nullable StepPlan planStep(JoinPlan join, int position, Plan plan, SqlExecutionContext executionContext) throws SqlException {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
@@ -935,6 +938,7 @@ final class ParallelHashJoinFactoryGenerator {
                 || step.getSlaveNullKeyCheck() != null
                 || step.getNullExtension() == JoinNullExtension.BY_ON_RESIDUAL
                 || step.getDeferredNullKeyBatchRows() != 0
+                || step.isTrialBuildPossible()
                 || PlanToFactoryRules.isSlaveEmptied(step)
                 || PlanToFactoryRules.isMasterEmptied(step)
                 || LogicalPlans.hasUpdateScan(step.getInput())) {

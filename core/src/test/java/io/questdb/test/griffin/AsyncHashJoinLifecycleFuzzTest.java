@@ -38,6 +38,7 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinTupleRing;
 import io.questdb.log.Log;
@@ -68,8 +69,10 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
  * A run keeps one factory per query: joins that never swap their inputs, joins and stacks that
  * swap them when the left table is the smaller, stages that walk their matches under an ON residual
  * and a post-join filter, a stolen probe filter over a SYMBOL key, a pushed-down build ON filter,
- * a backward probe, and LIMITs that reach the join from a sub-query, from the end, and from a bind
- * variable that each execution sets. An execution reads every row, or stops part of the way and
+ * a backward probe, stolen filters of both inputs, and LIMITs that reach the join from a sub-query,
+ * from the end, and from a bind variable that each execution sets. Two more queries filter the right
+ * table alone: their serial join may switch the input it hashes, so they keep it, however the tables
+ * change. An execution reads every row, or stops part of the way and
  * closes, counts the rest after some rows, rewinds, is cancelled after some rows or at one of its
  * circuit breaker's checks, or runs under a per-query memory limit. Between executions, the tables
  * gain rows in order and out of order, lose them to TRUNCATE and DROP PARTITION, convert
@@ -103,6 +106,8 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
     // The executions of a run after its scripted ones.
     private static final String EXECUTIONS_PROP = "questdb.fuzz.join.lifecycle.executions";
     private static final int E_MAX_ROWS = 60;
+    // The first of the queries that keep the serial join, which end QUERIES.
+    private static final int FIRST_SERIAL_QUERY = 11;
     private static final int HOUR_DROPPED = 2;
     private static final int HOUR_NATIVE = 0;
     private static final int HOUR_PARQUET = 1;
@@ -164,6 +169,13 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
             // A LIMIT that each execution binds, which reaches the join of each branch of a UNION ALL;
             // directly over a join, it may read the last rows of t, which the serial join does.
             "SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k UNION ALL SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k LIMIT $1",
+            // Filters of both inputs, neither of which then tells its row count.
+            "SELECT t.k, t.v, d.w FROM t JOIN d ON t.k = d.k WHERE d.w % 3 <> 0 AND t.v % 3 = 0",
+            // A filter of the right input alone, over tables that keep the serial join hashing it, and over
+            // tables of which the right one keeps more than 8 rows per row of the left one, which the
+            // serial join then hashes instead.
+            "SELECT t.k, t.v, d.w FROM t JOIN d ON t.k = d.k WHERE d.w % 3 <> 0",
+            "SELECT e.ev, t.v FROM e JOIN t ON e.k = t.k WHERE t.v % 3 <> 0",
     };
     // The most rows that the run adds to t's seed rows, past which an insert starts t over.
     private static final int T_MAX_ADDED_ROWS = 900;
@@ -291,6 +303,8 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
         private int parquetExecutions;
         private int staleFactories;
         private int swappedExecutions;
+        // The executions whose serial join hashed its left input instead of the right one.
+        private int switchedExecutions;
         private int tAddedRows;
         private int wideExecutions;
 
@@ -310,7 +324,7 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
         private void assertReleased(int query, String label) {
             final RecordCursorFactory factory = factories.getQuick(query);
             final ObjList<AsyncHashJoinRecordCursorFactory> joins = factory != null ? findAll(factory, context) : new ObjList<>();
-            Assert.assertTrue(label, factory == null || joins.size() > 0);
+            Assert.assertTrue(label, factory == null || isSerial(query) == (joins.size() == 0));
             for (int i = 0, n = joins.size(); i < n; i++) {
                 final AsyncHashJoinRecordCursorFactory join = joins.getQuick(i);
                 Assert.assertEquals(label, 0, join.getAtom().getRing().getAllocatedBytes());
@@ -327,7 +341,7 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
                 return;
             }
             final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factories.getQuick(query), context);
-            Assert.assertTrue(label, joins.size() > 0);
+            Assert.assertEquals(label, isSerial(query), joins.size() == 0);
             for (int i = 0, n = joins.size(); i < n; i++) {
                 Assert.assertEquals(label + ", ring bytes after toTop()", 0, joins.getQuick(i).getAtom().getRing().getAllocatedBytes());
             }
@@ -361,7 +375,7 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
         private void compile(int query, String label) throws SqlException {
             final RecordCursorFactory factory = db.select(QUERIES[query], context);
             factories.setQuick(query, factory);
-            Assert.assertTrue(label, findAll(factory, context).size() > 0);
+            Assert.assertEquals(label, isSerial(query), findAll(factory, context).size() == 0);
         }
 
         private void createTables() throws Exception {
@@ -450,20 +464,26 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
                     }
                     default -> throw new AssertionError(op);
                 }
-                final AsyncHashJoinRecordCursorFactory join = findAll(factories.getQuick(query), context).getQuick(0);
-                if (join.getAtom().isSwapped()) {
-                    swappedExecutions++;
-                }
-                if (join.getAtom().getParquetProbeFrameCount() > 0) {
-                    parquetExecutions++;
-                }
-                // An execution that built and bound its ring picked a tuple layout.
-                final HashJoinTupleRing ring = join.getAtom().getRing();
-                if (ring.getTupleBytes() > 0) {
-                    if (ring.isNarrow()) {
-                        narrowExecutions++;
-                    } else {
-                        wideExecutions++;
+                if (isSerial(query)) {
+                    if (findAll(factories.getQuick(query), context, HashJoinLightRecordCursorFactory.class).getQuick(0).isMasterHashedInstead()) {
+                        switchedExecutions++;
+                    }
+                } else {
+                    final AsyncHashJoinRecordCursorFactory join = findAll(factories.getQuick(query), context).getQuick(0);
+                    if (join.getAtom().isSwapped()) {
+                        swappedExecutions++;
+                    }
+                    if (join.getAtom().getParquetProbeFrameCount() > 0) {
+                        parquetExecutions++;
+                    }
+                    // An execution that built and bound its ring picked a tuple layout.
+                    final HashJoinTupleRing ring = join.getAtom().getRing();
+                    if (ring.getTupleBytes() > 0) {
+                        if (ring.isNarrow()) {
+                            narrowExecutions++;
+                        } else {
+                            wideExecutions++;
+                        }
                     }
                 }
             } catch (CairoException e) {
@@ -541,6 +561,11 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
             expected.setAll(QUERIES.length, null);
         }
 
+        // Whether the query keeps the serial join, which may switch the input it hashes.
+        private boolean isSerial(int query) {
+            return query >= FIRST_SERIAL_QUERY;
+        }
+
         private String label(int query, String what) {
             return "execution " + executionCount + " [" + mode.name() + "], " + what + ": " + QUERIES[query];
         }
@@ -549,6 +574,7 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
             LOG.info().$("lifecycle fuzz done [mode=").$(mode.name())
                     .$(", executions=").$(executionCount)
                     .$(", swapped=").$(swappedExecutions)
+                    .$(", switchedSerial=").$(switchedExecutions)
                     .$(", overParquetProbeFrames=").$(parquetExecutions)
                     .$(", cancelled=").$(cancelledExecutions)
                     .$(", overMemoryLimit=").$(limitedExecutions)
@@ -735,6 +761,9 @@ public class AsyncHashJoinLifecycleFuzzTest extends AbstractCairoTest {
                 execute(query, OP_READ);
             }
             Assert.assertEquals(0, swappedExecutions);
+            // The filter keeps 600 of t's 900 rows, more than 8 for each of the 30 rows of e at most, and 100
+            // of d's 150 rows, far fewer than that for each row of t.
+            Assert.assertEquals(1, switchedExecutions);
             cancelBeforeTheFirstRow(3);
             failUnderMemoryLimit(0, 256);
             // d outgrows t: the joins of the two table scans, and the stack over one, swap.

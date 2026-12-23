@@ -106,7 +106,7 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
             "SELECT t.v, d1.w, d2.w2, d3.w3 FROM t LEFT JOIN d1 ON t.k = d1.k AND d1.w > t.v % 9 JOIN d2 ON t.lk = d2.lk LEFT JOIN d3 ON t.sym = d3.s",
             "SELECT t.v, d1.w, d2.w2 FROM t JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk WHERE d2.w2 > t.v",
             "SELECT d1.w, t.v, d3.w3 FROM d1 JOIN t ON d1.k = t.k LEFT JOIN d3 ON d1.s = d3.s",
-            "SELECT t.v, e.w FROM t JOIN (SELECT * FROM d1 WHERE w < 0) e ON t.k = e.k",
+            "SELECT t.v, e.w FROM t JOIN (SELECT * FROM d1 WHERE w < 0) e ON t.k = e.k WHERE t.ts >= '2024'",
             "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE (d1.k + 20)::DOUBLE < t.v",
             "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE (d1.k + 20)::DOUBLE < t.v AND t.v + d1.w > 0",
     };
@@ -283,7 +283,7 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
             //    once per row of t and hands the row's chain on: stage 0 is non-enumerated and skips
             //    copy.
             assertCountOnlyPayloadCopy(
-                    "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE t.v > d1.k",
+                    "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE d1.k::DOUBLE < t.v",
                     new boolean[]{false},
                     new boolean[]{true}
             );
@@ -291,7 +291,7 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
             // 8. The same with a conjunct that stays, which runs over each pair: stage 0 is
             //    enumerated and copies.
             assertCountOnlyPayloadCopy(
-                    "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE t.v > d1.k AND t.v + d1.w > 0",
+                    "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE d1.k::DOUBLE < t.v AND t.v + d1.w > 0",
                     new boolean[]{true},
                     new boolean[]{true}
             );
@@ -662,10 +662,10 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
             // An INNER join over an empty build dispatches no task, and an empty probe has no frame:
             // their counts index nothing. Nor do the counts over builds of one row per key: an empty
             // LEFT build, a build of one row, and a stack of builds of one row per key.
-            assertCountIndexes("SELECT t.v, e.w FROM t JOIN (SELECT * FROM d1 WHERE w < 0) e ON t.k = e.k", 0, null);
+            assertCountIndexes("SELECT t.v, e.w FROM t JOIN (SELECT * FROM d1 WHERE w < 0) e ON t.k = e.k WHERE t.ts >= '2024'", 0, null);
             assertCountIndexes("SELECT te.v, d1.w FROM te LEFT JOIN d1 ON te.k = d1.k", 0, null);
             assertCountIndexes("SELECT t.v, e.w FROM t LEFT JOIN (SELECT * FROM d1 WHERE w < 0) e ON t.k = e.k", 0, null);
-            assertCountIndexes("SELECT t.v, e.w FROM t JOIN (SELECT * FROM d1 WHERE w = 1) e ON t.k = e.k", 0, null);
+            assertCountIndexes("SELECT t.v, e.w FROM t JOIN (SELECT * FROM d1 WHERE w = 1) e ON t.k = e.k WHERE t.ts >= '2024'", 0, null);
             assertCountIndexes("SELECT t.v, u1.w, d3.w3 FROM t LEFT JOIN u1 ON t.k = u1.k LEFT JOIN d3 ON t.sym = d3.s", 0, null);
             assertCountIndexes("SELECT t.v, d22.w FROM t JOIN d22 ON t.k = d22.k", 1, null);
             assertCountIndexes("SELECT t.v, dn.w FROM t JOIN dn ON t.k = dn.k", 1, null);
@@ -709,7 +709,7 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_ROWS_PER_PARTITION, 2);
             for (boolean isFiltered : new boolean[]{false, true}) {
                 final String sql = isFiltered
-                        ? "SELECT t.v, e.w FROM t JOIN (SELECT * FROM d1 WHERE w > 2) e ON t.k = e.k"
+                        ? "SELECT t.v, e.w FROM t JOIN (SELECT * FROM d1 WHERE w > 2) e ON t.k = e.k WHERE t.ts >= '2024'"
                         : "SELECT t.v, d1.w FROM t JOIN d1 ON t.k = d1.k";
                 assertCountIndexes(sql, 1, join -> {
                     final HashJoinBuildStage stage = join.getAtom().getStage(0);
@@ -744,7 +744,7 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
             }
             // A WHERE over the build alone, with a bind variable, under a negative LIMIT: the build
             // filters m's rows, which still repeat keys 1 and 3, and the stage hands its chains on.
-            final String buildFiltered = "SELECT t.v, m.w FROM t JOIN m ON t.k = m.k WHERE m.w > :lo LIMIT -5";
+            final String buildFiltered = "SELECT t.v, m.w FROM t JOIN m ON t.k = m.k WHERE m.w > :lo AND t.ts >= '2024' LIMIT -5";
             for (long lo : new long[]{1, 4}) {
                 sqlExecutionContext.getBindVariableService().clear();
                 sqlExecutionContext.getBindVariableService().setLong("lo", lo);

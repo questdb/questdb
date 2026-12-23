@@ -326,7 +326,7 @@ public class AsyncHashJoinPerformancePropertiesTest extends AbstractCairoTest {
             }
             sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
             try {
-                final String join = "SELECT r2k.k, r2k.g, pa.w FROM r2k JOIN " + filtered + " ON r2k.k = pa.k";
+                final String join = "SELECT r2k.k, r2k.g, pa.w FROM r2k JOIN " + filtered + " ON r2k.k = pa.k WHERE r2k.ts >= '2024'";
                 assertParallelHashJoin(join, sqlExecutionContext);
                 try (RecordCursorFactory factory = select(join)) {
                     final AsyncHashJoinRecordCursorFactory asyncJoin = find(factory);

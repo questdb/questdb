@@ -290,8 +290,8 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             // which leaves nothing behind, and the factory runs on.
             final String join = "SELECT f.ts, f.sym, d.v FROM f JOIN (SELECT * FROM dk WHERE v % 2 = 0 AND v <= ";
             final String[] queries = {
-                    join + "248 OR v > 99_124) d ON f.sym = d.sym LIMIT 249",
-                    join + "2_498 OR v > 91_000) d ON f.sym = d.sym LIMIT 2_562"
+                    join + "248 OR v > 99_124) d ON f.sym = d.sym WHERE f.ts >= '2024' LIMIT 249",
+                    join + "2_498 OR v > 91_000) d ON f.sym = d.sym WHERE f.ts >= '2024' LIMIT 2_562"
             };
             final long[] checkCounts = {2, 13};
             for (int q = 0; q < queries.length; q++) {
@@ -757,7 +757,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             // slots, and once the reader has read their 124 rows, the join reads past January 1st's frame,
             // whose other rows miss, and the translation widens to f's rows, into the map. The rows that a
             // client reads first narrow the first window as the LIMIT does, and the client reads on.
-            final String split = "SELECT f.ts, f.sym, d.v FROM f JOIN (SELECT * FROM dk WHERE v % 2 = 0 AND v <= 248 OR v > 99_124) d ON f.sym = d.sym";
+            final String split = "SELECT f.ts, f.sym, d.v FROM f JOIN (SELECT * FROM dk WHERE v % 2 = 0 AND v <= 248 OR v > 99_124) d ON f.sym = d.sym WHERE f.ts >= '2024'";
             final TranslationCheck isSplitMap = join -> assertBuildMap(join.getAtom().getStage(0), 0, 8L * 2_048);
             assertTranslationAcrossRead(split + " LIMIT 249", Long.MAX_VALUE, 124, AsyncHashJoinSymbolKeyTranslationTest::assertSlotCached,
                     isSplitMap, sqlExecutionContext);
@@ -2385,7 +2385,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, bindVariableService, configuration, LOG, (db, context) -> {
             createTables(db, context);
             createManyTextTable(db, context);
-            final String inner = "SELECT f.ts, f.sym, d.v FROM f JOIN (SELECT * FROM dk WHERE v % 2 = 0 AND v <= 2_000) d ON f.sym = d.sym";
+            final String inner = "SELECT f.ts, f.sym, d.v FROM f JOIN (SELECT * FROM dk WHERE v % 2 = 0 AND v <= 2_000) d ON f.sym = d.sym WHERE f.ts >= '2024'";
             final String left = "SELECT f.ts, f.sym, d.v FROM f LEFT JOIN (SELECT * FROM dk WHERE v % 2 = 0 AND v <= 2_000) d ON f.sym = d.sym";
             final TranslationCheck isEvenMap = join -> assertBuildMap(join.getAtom().getStage(0), 0, 8L * 2_048);
             // Frames of 64 rows: the first window of a LIMIT of 249 rows, and of the 200 rows that a client

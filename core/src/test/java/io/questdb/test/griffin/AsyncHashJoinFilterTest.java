@@ -264,7 +264,7 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
                         sqlExecutionContext.changePageFrameSizes(frameRows, frameRows);
                         for (String filter : BUILD_FILTERS) {
                             for (String join : JOINS) {
-                                final String sql = "SELECT t.k, t.v, d2.w, d2.s, d2.vch FROM t" + join + "(SELECT * FROM d WHERE " + filter + ") d2 ON t.k = d2.k";
+                                final String sql = "SELECT t.k, t.v, d2.w, d2.s, d2.vch FROM t" + join + "(SELECT * FROM d WHERE " + filter + ") d2 ON t.k = d2.k WHERE t.ts >= '2024'";
                                 final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
                                 // The stolen filter runs as JIT code when the ordinary plan's filter does.
                                 final boolean isCompiled = ordinaryPlan(sql, sqlExecutionContext).contains("Async JIT Filter");
@@ -291,7 +291,7 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
                 // filter, which the join cannot steal then, but not to the build's.
                 for (String limit : new String[]{" LIMIT 4", " LIMIT -4", " LIMIT 3, 7"}) {
                     assertParallelHashJoin("SELECT t.k, t.v, d2.w FROM t LEFT JOIN (SELECT * FROM d WHERE w > 10) d2 ON t.k = d2.k" + limit, sqlExecutionContext);
-                    assertParallelHashJoin("SELECT t.k, t.v, d2.w FROM t JOIN (SELECT * FROM d WHERE vch ~ 'v[12]') d2 ON t.k = d2.k" + limit, sqlExecutionContext);
+                    assertParallelHashJoin("SELECT t.k, t.v, d2.w FROM t JOIN (SELECT * FROM d WHERE vch ~ 'v[12]') d2 ON t.k = d2.k WHERE t.ts >= '2024'" + limit, sqlExecutionContext);
                 }
             }
         });
@@ -481,7 +481,7 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
                 }
                 // A build filter that keeps no row: the INNER join returns no row and dispatches no
                 // probe task, the LEFT join reads every probe row with NULL build columns.
-                final String inner = "SELECT t.k, d2.w FROM t JOIN (SELECT * FROM d WHERE w < 0) d2 ON t.k = d2.k";
+                final String inner = "SELECT t.k, d2.w FROM t JOIN (SELECT * FROM d WHERE w < 0) d2 ON t.k = d2.k WHERE t.ts >= '2024'";
                 assertParallelHashJoin(inner, sqlExecutionContext);
                 try (RecordCursorFactory factory = select(inner)) {
                     final AsyncHashJoinRecordCursorFactory join = find(factory);
@@ -565,16 +565,15 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             // The left input is the smaller one, so an unfiltered INNER join's ordinary plan swaps its
             // inputs, and so does the operator. A filtered input's cursor reports no size, but its
             // table bounds its rows: under a filter of small, whose table holds fewer rows than big's,
-            // both plans hash small; under a filter or an interval of big, neither table proves its
-            // input the smaller, and both plans hash big, whose size its cursor does not report.
+            // both plans hash small; under a filter or an interval of big as well, neither table proves
+            // its input the smaller, and both plans hash big, whose size its cursor does not report.
             execute("CREATE TABLE small AS (SELECT (x % 4)::INT k, x v, timestamp_sequence('2024-01-01', 600_000_000) ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY HOUR");
             execute("CREATE TABLE big AS (SELECT (x % 6)::INT k, x w, timestamp_sequence('2023-12-31', 600_000_000) bts FROM long_sequence(50)) TIMESTAMP(bts) PARTITION BY HOUR");
             final Object[][] cases = {
                     {"SELECT small.v, big.w FROM small JOIN big ON small.k = big.k", true},
                     {"SELECT small.v, big.w FROM small JOIN big ON small.k = big.k WHERE small.v > 3", true},
-                    {"SELECT small.v, b.w FROM small JOIN (SELECT * FROM big WHERE w > 3) b ON small.k = b.k", false},
                     {"SELECT small.v, b.w FROM small JOIN (SELECT * FROM big WHERE w > 3) b ON small.k = b.k WHERE small.v > 3", false},
-                    {"SELECT small.v, b.w FROM small JOIN (SELECT * FROM big WHERE bts IN '2023-12-31T02') b ON small.k = b.k", false},
+                    {"SELECT small.v, b.w FROM small JOIN (SELECT * FROM big WHERE bts IN '2023-12-31T02') b ON small.k = b.k WHERE small.v > 3", false},
             };
             for (Object[] c : cases) {
                 final String sql = (String) c[0];
@@ -591,6 +590,11 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
                         Assert.assertEquals(sql, isSwapped, join.getAtom().isSwapped());
                     }
                 }
+            }
+            // Under a filter or an interval of big alone, small reports its size and big does not: the serial
+            // join may switch to hashing small, which the operator cannot, so the join keeps the serial plan.
+            for (String filter : new String[]{"w > 3", "bts IN '2023-12-31T02'"}) {
+                assertOrdinaryPlan("SELECT small.v, b.w FROM small JOIN (SELECT * FROM big WHERE " + filter + ") b ON small.k = b.k", sqlExecutionContext);
             }
         });
     }
@@ -636,7 +640,7 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             createInterpretedFilterTables();
             // A filter that runs interpreted over bd's three frames builds in rounds at the server's
             // default rows, at none and at the most that the property takes.
-            final String like = "SELECT p.k, p.v, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE b.vch LIKE '%a%'";
+            final String like = "SELECT p.k, p.v, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE p.ts >= '2024' AND b.vch LIKE '%a%'";
             for (long minRows : new long[]{0, 300_000, Long.MAX_VALUE}) {
                 setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, minRows);
                 assertBuildPath(like, "buildFilter: ", true);
@@ -644,7 +648,7 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             // A filter that the JIT compiled leaves the decision to bd's 60 rows: one row short of the
             // configured rows, the owner builds, and at the configured rows the build runs in rounds.
             final boolean isJit = JitUtil.isJitSupported();
-            final String jit = "SELECT p.k, p.v, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE b.w > 10";
+            final String jit = "SELECT p.k, p.v, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE p.ts >= '2024' AND b.w > 10";
             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 61);
             assertBuildPath(jit, isJit ? "buildJitFilter: " : "buildFilter: ", !isJit);
             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, 60);
@@ -670,7 +674,7 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
                     sqlExecutionContext.setJitMode(filter.equals("@w > 10") ? SqlJitMode.JIT_MODE_DISABLED : SqlJitMode.JIT_MODE_ENABLED);
                     // An INNER join with the filter on the build table, and a LEFT join over a filtered
                     // sub-query.
-                    assertBuildPath("SELECT p.k, p.v, b.w, b.vch FROM pt p JOIN bd b ON " + key + " WHERE " + filter.replace("@", "b."), "buildFilter: ", true);
+                    assertBuildPath("SELECT p.k, p.v, b.w, b.vch FROM pt p JOIN bd b ON " + key + " WHERE p.ts >= '2024' AND " + filter.replace("@", "b."), "buildFilter: ", true);
                     assertBuildPath("SELECT p.k, p.v, b.w, b.vch FROM pt p LEFT JOIN (SELECT * FROM bd WHERE " + filter.replace("@", "") + ") b ON " + key, "buildFilter: ", true);
                 }
             }
@@ -679,8 +683,8 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             // LEFT join's ON condition on the build alone, which the ordinary plan never ran on the
             // workers, leave the decision to the rows, so the owner builds.
             final boolean isJit = JitUtil.isJitSupported();
-            assertBuildPath("SELECT p.k, p.v, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE b.w > 10", isJit ? "buildJitFilter: " : "buildFilter: ", !isJit);
-            assertBuildPath("SELECT p.k, p.v, b.w, b.vch FROM pt p JOIN bd1 b ON p.k = b.k WHERE b.vch LIKE '%a%'", "buildFilter: ", false);
+            assertBuildPath("SELECT p.k, p.v, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE p.ts >= '2024' AND b.w > 10", isJit ? "buildJitFilter: " : "buildFilter: ", !isJit);
+            assertBuildPath("SELECT p.k, p.v, b.w, b.vch FROM pt p JOIN bd1 b ON p.k = b.k WHERE p.ts >= '2024' AND b.vch LIKE '%a%'", "buildFilter: ", false);
             assertBuildPath("SELECT p.k, p.v, b.w, b.vch FROM pt p LEFT JOIN bd b ON p.k = b.k", null, false);
             final String buildOn = "SELECT p.k, p.v, b.w, b.vch FROM pt p LEFT JOIN bd b ON p.k = b.k AND b.vch LIKE '%a%'";
             assertQuery(buildOn).noLeakCheck().assertsPlanContaining("buildOnFilter: ");
@@ -694,7 +698,7 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             createInterpretedFilterTables();
             // A filter that keeps no row: the INNER join returns none and dispatches no probe task, the
             // LEFT join reads every probe row with NULL build columns.
-            final String inner = "SELECT p.k, p.v, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE b.vch LIKE 'zzz%'";
+            final String inner = "SELECT p.k, p.v, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE p.ts >= '2024' AND b.vch LIKE 'zzz%'";
             assertBuildPath(inner, "buildFilter: ", true);
             try (RecordCursorFactory factory = select(inner)) {
                 final AsyncHashJoinRecordCursorFactory join = find(factory);
@@ -706,12 +710,12 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             }
             assertBuildPath("SELECT p.k, p.v, b.w FROM pt p LEFT JOIN (SELECT * FROM bd WHERE vch LIKE 'zzz%') b ON p.k = b.k", "buildFilter: ", true);
             // A filter that keeps every row: length() is -1 for NULL.
-            assertBuildPath("SELECT p.k, p.v, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE length(b.vch) >= -1", "buildFilter: ", true);
+            assertBuildPath("SELECT p.k, p.v, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE p.ts >= '2024' AND length(b.vch) >= -1", "buildFilter: ", true);
             // Kept rows above and at most rows.per.partition: bar holds the 16 values of x from 1 to 60
             // divisible by 3 but not by 5, and bar1 two of them, 12 and 18.
             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_ROWS_PER_PARTITION, 4);
             for (String pattern : new String[]{"bar%", "bar1%"}) {
-                final String sql = "SELECT p.k, p.v, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE b.vch LIKE '" + pattern + "'";
+                final String sql = "SELECT p.k, p.v, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE p.ts >= '2024' AND b.vch LIKE '" + pattern + "'";
                 assertBuildPath(sql, "buildFilter: ", true);
                 try (RecordCursorFactory factory = select(sql)) {
                     final HashJoinBuildStage stage = find(factory).getAtom().getStage(0);
@@ -726,7 +730,7 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_ROWS_PER_PARTITION, (String) null);
             // Exactly two frames, frames of one row each, and a filter column that holds NULL only.
             execute("CREATE TABLE bd2 AS (SELECT * FROM bd WHERE ts < '2024-01-03') TIMESTAMP(ts) PARTITION BY DAY");
-            assertBuildPath("SELECT p.k, p.v, b.w FROM pt p JOIN bd2 b ON p.k = b.k WHERE b.vch LIKE '%a%'", "buildFilter: ", true);
+            assertBuildPath("SELECT p.k, p.v, b.w FROM pt p JOIN bd2 b ON p.k = b.k WHERE p.ts >= '2024' AND b.vch LIKE '%a%'", "buildFilter: ", true);
             execute("CREATE TABLE bn AS (SELECT k, w, vch FROM bd)");
             sqlExecutionContext.changePageFrameSizes(1, 1);
             assertBuildPath("SELECT p.k, p.v, b.w FROM pt p LEFT JOIN (SELECT * FROM bn WHERE vch LIKE '%a%') b ON p.k = b.k", "buildFilter: ", true);
@@ -770,13 +774,13 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             execute("CREATE TABLE bdn AS (SELECT * FROM bd) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             drainWalQueue();
             for (String table : new String[]{"bdw", "bdn"}) {
-                assertBuildPath("SELECT p.k, p.v, b.w, b.vch FROM pt p JOIN " + table + " b ON p.k = b.k WHERE b.vch LIKE '%a%'", "buildFilter: ", true);
+                assertBuildPath("SELECT p.k, p.v, b.w, b.vch FROM pt p JOIN " + table + " b ON p.k = b.k WHERE p.ts >= '2024' AND b.vch LIKE '%a%'", "buildFilter: ", true);
             }
             // Parquet frames, which the frame tasks decode, among a native one; the payload reads fixed
             // size columns, which a Parquet build serves.
             execute("CREATE TABLE bq AS (SELECT * FROM bd) TIMESTAMP(ts) PARTITION BY DAY");
             execute("ALTER TABLE bq CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-03'");
-            assertBuildPath("SELECT p.k, p.v, b.w FROM pt p JOIN bq b ON p.k = b.k WHERE b.vch LIKE '%a%'", "buildFilter: ", true);
+            assertBuildPath("SELECT p.k, p.v, b.w FROM pt p JOIN bq b ON p.k = b.k WHERE p.ts >= '2024' AND b.vch LIKE '%a%'", "buildFilter: ", true);
             assertBuildPath("SELECT p.k, p.v, b.w FROM pt p LEFT JOIN (SELECT * FROM bq WHERE str ~ 'a.c') b ON p.k = b.k", "buildFilter: ", true);
             assertQuery("SELECT count() c, sum(isParquet::INT) p FROM table_partitions('bq')")
                     .noLeakCheck()
@@ -830,11 +834,11 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
     public void testInterpretedBuildFilterInSqlContexts() throws Exception {
         assertMemoryLeak(() -> {
             createInterpretedFilterTables();
-            final String join = "SELECT p.k, p.v, p.ts, b.w, b.vch FROM pt p JOIN bd b ON p.k = b.k WHERE b.vch LIKE '%a%'";
-            final String narrower = "SELECT p.k, p.v, p.ts, b.w, b.vch FROM pt p JOIN bd b ON p.k = b.k WHERE b.vch LIKE '%a3%'";
+            final String join = "SELECT p.k, p.v, p.ts, b.w, b.vch FROM pt p JOIN bd b ON p.k = b.k WHERE p.ts >= '2024' AND b.vch LIKE '%a%'";
+            final String narrower = "SELECT p.k, p.v, p.ts, b.w, b.vch FROM pt p JOIN bd b ON p.k = b.k WHERE p.ts >= '2024' AND b.vch LIKE '%a3%'";
             for (String sql : new String[]{
                     // The filtered build input as a CTE and as a sub-query, and the join under a query.
-                    "WITH b AS (SELECT * FROM bd WHERE vch LIKE '%a%') SELECT p.k, p.v, b.w FROM pt p JOIN b ON p.k = b.k",
+                    "WITH b AS (SELECT * FROM bd WHERE vch LIKE '%a%') SELECT p.k, p.v, b.w FROM pt p JOIN b ON p.k = b.k WHERE p.ts >= '2024'",
                     "SELECT p.k, p.v, b.w FROM pt p LEFT JOIN (SELECT * FROM bd WHERE vch LIKE '%a%') b ON p.k = b.k",
                     "SELECT k, v, w FROM (" + join + ") WHERE v % 2 = 0",
                     // LIMITs, a negative one among them, and an ORDER BY over the join.
@@ -843,14 +847,14 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
                     join + " LIMIT 2, 5",
                     join + " ORDER BY b.w DESC, p.v LIMIT 3",
                     // A window function over the join.
-                    "SELECT p.k, p.v, b.w, row_number() OVER (PARTITION BY p.k ORDER BY p.ts) rn FROM pt p JOIN bd b ON p.k = b.k WHERE b.vch LIKE '%a%'",
+                    "SELECT p.k, p.v, b.w, row_number() OVER (PARTITION BY p.k ORDER BY p.ts) rn FROM pt p JOIN bd b ON p.k = b.k WHERE p.ts >= '2024' AND b.vch LIKE '%a%'",
             }) {
                 assertBuildPath(sql, "buildFilter: vch like %a%", true);
             }
             // Set operations of two such joins, and LATEST ON over one, whose factories do not lead to
             // the join's: the build scans' filters record where they run in test_latched_counter().
-            final String latched = "SELECT p.k, p.v, p.ts, b.w, b.vch FROM pt p JOIN (SELECT * FROM bd WHERE vch LIKE '%a%' AND test_latched_counter()) b ON p.k = b.k";
-            final String narrowerLatched = "SELECT p.k, p.v, p.ts, b.w, b.vch FROM pt p JOIN (SELECT * FROM bd WHERE vch LIKE '%a3%' AND test_latched_counter()) b ON p.k = b.k";
+            final String latched = "SELECT p.k, p.v, p.ts, b.w, b.vch FROM pt p JOIN (SELECT * FROM bd WHERE vch LIKE '%a%' AND test_latched_counter()) b ON p.k = b.k WHERE p.ts >= '2024'";
+            final String narrowerLatched = "SELECT p.k, p.v, p.ts, b.w, b.vch FROM pt p JOIN (SELECT * FROM bd WHERE vch LIKE '%a3%' AND test_latched_counter()) b ON p.k = b.k WHERE p.ts >= '2024'";
             for (String sql : new String[]{
                     latched + " UNION ALL " + narrowerLatched,
                     "(" + latched + " EXCEPT " + narrowerLatched + ") ORDER BY 1, 2, 3",
@@ -861,7 +865,7 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             }
             // A pattern in a bind variable, which each execution of the factory reads anew: some rows,
             // every row and none pass.
-            final String bound = "SELECT p.k, p.v, b.w, b.vch FROM pt p JOIN bd b ON p.k = b.k WHERE b.vch LIKE $1";
+            final String bound = "SELECT p.k, p.v, b.w, b.vch FROM pt p JOIN bd b ON p.k = b.k WHERE p.ts >= '2024' AND b.vch LIKE $1";
             bindVariableService.clear();
             bindVariableService.setStr(0, "%a%");
             try (RecordCursorFactory factory = select(bound)) {
@@ -879,7 +883,7 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             }
             // EXPLAIN shows the filter as before: the decision is the execution's. The build scan
             // reads vch for the filter, a VARCHAR payload column, so the build never copies its payload.
-            assertQuery("SELECT p.k, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE b.vch LIKE '%a%'")
+            assertQuery("SELECT p.k, b.w FROM pt p JOIN bd b ON p.k = b.k WHERE p.ts >= '2024' AND b.vch LIKE '%a%'")
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
@@ -888,7 +892,8 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
                                     Probe
                                         PageFrame
                                             Row forward scan
-                                            Frame forward scan on: pt
+                                            Interval forward scan on: pt
+                                              intervals: [("2024-01-01T00:00:00.000000Z","MAX")]
                                     Build
                                       joinType: inner
                                       condition: b.k=p.k
@@ -1153,7 +1158,7 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
                     "SELECT tp.k, tp.p, d.w FROM tp LEFT JOIN d ON tp.k = d.k WHERE " + poison,
                     "SELECT tp.k, tp.p, d.w FROM tp JOIN d ON tp.k = d.k WHERE " + poison,
                     "SELECT t.k, b.p FROM t LEFT JOIN (SELECT * FROM tp WHERE " + poison + ") b ON t.k = b.k",
-                    "SELECT t.k, b.p FROM t JOIN (SELECT * FROM tp WHERE " + poison + ") b ON t.k = b.k",
+                    "SELECT t.k, b.p FROM t JOIN (SELECT * FROM tp WHERE " + poison + ") b ON t.k = b.k WHERE t.ts >= '2024'",
             };
             sqlExecutionContext.changePageFrameSizes(3, 3);
             setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_ROWS_PER_PARTITION, 4);

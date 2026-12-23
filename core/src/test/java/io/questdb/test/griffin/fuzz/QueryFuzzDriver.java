@@ -124,10 +124,12 @@ public final class QueryFuzzDriver {
     // Share of the parallel join axis's completed comparisons that a working planner runs on the
     // parallel hash join, as run()'s guard models it. The share is below 100% because the
     // generator sends a minority of its queries through inputs the operator refuses, LIMIT barriers
-    // and sorted right inputs, and the optimiser keeps the ordinary plan for some filters. A default
-    // run of 1_000 queries measured 19 of 27, and a 20_000-query run 414 of 589, both 70%. The
-    // baseline sits well below that, and the guard fails a run with the fused axis's false-alarm
-    // rate, FUSED_SHARE_FALSE_ALARM, while it still fails every guarded run of a planner that stops
+    // and sorted right inputs, and the optimiser keeps the ordinary plan for some filters and for an
+    // INNER join of a whole table with a filtered one, whose serial join may switch the input it
+    // hashes. Four 20_000-query runs measured 60% to 66% over 429 to 598 comparisons each, and six
+    // under questdb.fuzz.equijoin.focus 60% to 64% over 5_259 to 5_640. The baseline sits well below
+    // that, and the guard fails a run with the fused axis's false-alarm rate,
+    // FUSED_SHARE_FALSE_ALARM, while it still fails every guarded run of a planner that stops
     // running the operator (0.5^25 = 3e-8 at the smallest guarded sample).
     private static final double PARALLEL_JOIN_SHARE_BASELINE = 0.5;
     // Per-query chance, in percent, of generating a bind-variable variant.
@@ -136,11 +138,12 @@ public final class QueryFuzzDriver {
     // Share of the comparisons that ran the parallel hash join in which the operator stacked two
     // joins or more, as run()'s guard models it. About half of the equi-join queries are stars,
     // and the operator stacks a star's later join unless the join keeps the ordinary plan: a
-    // snowflake key, an input that exposes no page frames, a residual the workers cannot run. Two
-    // 20_000-query runs measured 155 of 383 and 163 of 453, 36% to 40%. The baseline sits below
-    // that, and the guard fails a run with the fused axis's false-alarm rate, while it fails a
-    // planner that stops stacking from 33 operator runs on (0.7^33 = 7.7e-6), which a default run of
-    // 1_000 queries reaches only now and then and a large run always.
+    // snowflake key, an input that exposes no page frames, a residual the workers cannot run. The
+    // runs that PARALLEL_JOIN_SHARE_BASELINE describes measured 33% to 40% over 281 to 360 operator
+    // runs each, and the focused ones 32% to 37% over 3_191 to 3_559. The baseline sits below that,
+    // and the guard fails a run with the fused axis's false-alarm rate, while it fails a planner that
+    // stops stacking from 33 operator runs on (0.7^33 = 7.7e-6), which a default run of 1_000 queries
+    // reaches only now and then and a large run always.
     private static final double STACKED_SHARE_BASELINE = 0.3;
 
     private QueryFuzzDriver() {
@@ -433,8 +436,7 @@ public final class QueryFuzzDriver {
                 .$(runner.getParallelJoinAxisSwapped()).$(" whose execution swapped them; ")
                 .$(runner.getParallelJoinAxisRuns()).$(" comparisons across ")
                 .$(generatedByShape[QueryShape.EQUI_JOIN.ordinal()]).$(" equi-join queries; ")
-                .$(runner.getUntypedLimitAxisRuns()).$(" comparisons of bind forms whose LIMIT and SELECT list share an untyped $1; ")
-                .$(runner.getParallelJoinAxisReorientedRuns()).$(" comparisons not in order, as a serial join hashed its master instead")
+                .$(runner.getUntypedLimitAxisRuns()).$(" comparisons of bind forms whose LIMIT and SELECT list share an untyped $1")
                 .$();
         LOG.info().$("fuzz parallel join pressure: ").$(runner.getParallelJoinAliasedRuns()).$(" executions with more frames than ring entries, ")
                 .$(runner.getParallelJoinNarrowedWindowRuns()).$(" with a window that narrowed, ")

@@ -59,7 +59,6 @@ import io.questdb.griffin.engine.groupby.GroupingSetsRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.StreamGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinRecordCursorFactory;
-import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.EncodedSortLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.EncodedSortLimitedLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.EncodedSortRecordCursorFactory;
@@ -151,10 +150,7 @@ import java.util.regex.Pattern;
  *       primary at JIT-off a second time with the parallel hash join disabled and
  *       compares it with the pivot, which may use the operator, row for row and in
  *       order: the operator returns the ordinary plan's rows in the ordinary plan's
- *       order, so any difference, even in the order alone, is a defect. The exception
- *       is a serial light hash join that hashed its slave first and, once the slave
- *       outgrew its master, its master instead, which the operator does not do: the
- *       two runs then compare as on the other axes, see {@code isReoriented}. Every other
+ *       order, so any difference, even in the order alone, is a defect. Every other
  *       axis runs the operator on both of its sides and compares multisets. When
  *       the query's bind form reads its LIMIT and an expression of its SELECT list
  *       through the positional {@code $1}, which the compile leaves undefined, as a
@@ -352,10 +348,6 @@ public class QueryRunner {
     // two different plans, so they are what keeps the axis from going vacuous.
     private int parallelJoinAxisCompletedRuns;
     private int parallelJoinAxisRuns;
-    // Comparisons of the parallel join axis and the untyped LIMIT axis whose runs both returned rows
-    // and that reconciled as the other axes do, since a serial join of the run with the operator
-    // disabled hashed its master instead, see isReoriented().
-    private int parallelJoinAxisReorientedRuns;
     private int parallelJoinAxisSelected;
     // Of the comparisons whose pivot used the parallel hash join: those whose operator stacked two
     // joins or more, the most joins one operator stacked, those whose first join was a swap
@@ -703,10 +695,6 @@ public class QueryRunner {
      */
     public int getParallelJoinAxisRuns() {
         return parallelJoinAxisRuns;
-    }
-
-    public int getParallelJoinAxisReorientedRuns() {
-        return parallelJoinAxisReorientedRuns;
     }
 
     /**
@@ -1975,21 +1963,6 @@ public class QueryRunner {
             rowsRead++;
         }
         return rowsRead;
-    }
-
-    /**
-     * The serial light hash joins of the query that hashed their slave first and their master instead
-     * in their last execution, see {@link HashJoinLightRecordCursorFactory#isMasterHashedInstead()}.
-     */
-    private int masterHashedInsteadJoins(RecordCursorFactory factory) {
-        final ObjList<HashJoinLightRecordCursorFactory> joins = ParallelHashJoinTestUtils.findAll(factory, executionContext, HashJoinLightRecordCursorFactory.class);
-        int count = 0;
-        for (int i = 0, n = joins.size(); i < n; i++) {
-            if (joins.getQuick(i).isMasterHashedInstead()) {
-                count++;
-            }
-        }
-        return count;
     }
 
     /**
@@ -3386,17 +3359,6 @@ public class QueryRunner {
     }
 
     /**
-     * True when a serial light hash join of {@code ordinary}, a run with the parallel hash join
-     * disabled, hashed its slave first and its master instead, where {@code parallel}, the run with
-     * it enabled, ran the join in the operator, which keeps hashing the slave. The serial join then
-     * returns the joined rows in the slave's order, and the operator in the master's: the plan
-     * promises neither order, and the rows that a LIMIT keeps may differ.
-     */
-    private static boolean isReoriented(Outcome parallel, Outcome ordinary) {
-        return ordinary.masterHashedInsteadJoins > parallel.masterHashedInsteadJoins;
-    }
-
-    /**
      * Runs the query on the primary at JIT-off with the parallel hash join disabled into
      * {@code rowsH}: the second run of the parallel join axis.
      */
@@ -3415,9 +3377,7 @@ public class QueryRunner {
      * {@link #runParallelJoinOff}), against the pivot {@code bJ}, which ran with it enabled. Two
      * runs that return rows must return the same rows in the same order, whether or not the query
      * is deterministic for the multiset axes: the operator reproduces the ordinary plan's order,
-     * and so the rows that a LIMIT keeps. The exception is a serial join that hashed its master
-     * instead, which the operator does not do, see {@link #isReoriented}; the two runs then
-     * reconcile as on the other axes. Two runs that fail reconcile as on the other axes too. The
+     * and so the rows that a LIMIT keeps. Two runs that fail reconcile as on the other axes. The
      * run with the operator disabled must not render it, or the axis compares a plan with itself
      * and proves nothing; that is a harness failure, reported as such.
      */
@@ -3445,21 +3405,18 @@ public class QueryRunner {
             }
         }
         if (bJ.failure == null && bP.failure == null) {
-            if (!isReoriented(bJ, bP)) {
-                if (RowSetDigest.rowsetEqualsInOrder(rowsB, rowsH)) {
-                    return Result.ok();
-                }
-                return Result.failed(query.sql(), divergence(
-                        "parallel hash join divergence (in order)",
-                        bJ,
-                        bP,
-                        rowsB,
-                        rowsH,
-                        "parallel on ",
-                        "parallel off"
-                ));
+            if (RowSetDigest.rowsetEqualsInOrder(rowsB, rowsH)) {
+                return Result.ok();
             }
-            parallelJoinAxisReorientedRuns++;
+            return Result.failed(query.sql(), divergence(
+                    "parallel hash join divergence (in order)",
+                    bJ,
+                    bP,
+                    rowsB,
+                    rowsH,
+                    "parallel on ",
+                    "parallel off"
+            ));
         }
         return reconcilePair(
                 query.sql(),
@@ -3615,8 +3572,7 @@ public class QueryRunner {
      * between the run with the parallel hash join as the pivot runs it, {@code parallel}, and the
      * run with it disabled, {@code ordinary}: the plan must not change the statement's types, so
      * both give {@code $1} and the columns the ordinary plan's types, and return the same rows in
-     * the same order, as the parallel join axis requires of the literal form, or fail alike. Runs
-     * that {@link #isReoriented} reconcile as on the other axes.
+     * the same order, as the parallel join axis requires of the literal form, or fail alike.
      */
     private Result runUntypedLimitVariant(GeneratedQuery query, Outcome parallel, Outcome ordinary) {
         untypedLimitAxisRuns++;
@@ -3630,21 +3586,18 @@ public class QueryRunner {
                         + "  parallel on : " + untypedLimitTypes + '\n'
                         + "  parallel off: " + untypedLimitTypesOrdinary));
             }
-            if (!isReoriented(parallel, ordinary)) {
-                if (RowSetDigest.rowsetEqualsInOrder(rowsD, rowsI)) {
-                    return Result.ok();
-                }
-                return Result.failed(sql, divergence(
-                        "untyped LIMIT divergence (in order)",
-                        parallel,
-                        ordinary,
-                        rowsD,
-                        rowsI,
-                        "parallel on ",
-                        "parallel off"
-                ));
+            if (RowSetDigest.rowsetEqualsInOrder(rowsD, rowsI)) {
+                return Result.ok();
             }
-            parallelJoinAxisReorientedRuns++;
+            return Result.failed(sql, divergence(
+                    "untyped LIMIT divergence (in order)",
+                    parallel,
+                    ordinary,
+                    rowsD,
+                    rowsI,
+                    "parallel on ",
+                    "parallel off"
+            ));
         }
         return reconcilePair(
                 sql,
@@ -3867,7 +3820,6 @@ public class QueryRunner {
                     parallelHashJoinStages,
                     isParallelHashJoinSwapCandidate,
                     isParallelHashJoinSwapped,
-                    Chars.indexOf(plan, 0, plan.length(), "Hash Join Light") >= 0 ? masterHashedInsteadJoins(factory) : 0,
                     fpColumnMask
             );
         } catch (CursorCheckException e) {
@@ -4343,9 +4295,6 @@ public class QueryRunner {
             int parallelHashJoinStages,
             boolean isParallelHashJoinSwapCandidate,
             boolean isParallelHashJoinSwapped,
-            // The serial light hash joins of the plan that hashed their slave first and their master
-            // instead, see HashJoinLightRecordCursorFactory.isMasterHashedInstead().
-            int masterHashedInsteadJoins,
             boolean isOverflowPastLimit,
             boolean[] fpColumnMask,
             Throwable failure,
@@ -4358,11 +4307,11 @@ public class QueryRunner {
         }
 
         static Outcome error(Throwable t, String message, boolean usesParquet, boolean hasFusedHashJoin, boolean isOverflowPastLimit) {
-            return new Outcome(0, false, -1, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, false, 0, false, false, 0, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
+            return new Outcome(0, false, -1, false, false, false, false, usesParquet, hasFusedHashJoin, false, false, false, 0, false, false, isOverflowPastLimit, EMPTY_FP_MASK, t, t.getClass().getSimpleName(), message);
         }
 
         static Outcome ok(int rowsRead, boolean hasIndex, boolean hasPushedLimit, boolean hasEarlyExitGroupBy, boolean hasBlockingAggregation, boolean usesParquet) {
-            return new Outcome(rowsRead, false, -1, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, false, 0, false, false, 0, false, EMPTY_FP_MASK, null, null, null);
+            return new Outcome(rowsRead, false, -1, hasIndex, hasPushedLimit, hasEarlyExitGroupBy, hasBlockingAggregation, usesParquet, false, false, false, false, 0, false, false, false, EMPTY_FP_MASK, null, null, null);
         }
 
         static Outcome ok(
@@ -4377,7 +4326,7 @@ public class QueryRunner {
                 boolean hasFullHashJoin,
                 boolean[] fpColumnMask
         ) {
-            return ok(rowsRead, hasEmptyTable, aggregateRowsOverEmptyTable, hasIndex, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, hasFullHashJoin, 0, false, false, 0, fpColumnMask);
+            return ok(rowsRead, hasEmptyTable, aggregateRowsOverEmptyTable, hasIndex, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, hasFullHashJoin, 0, false, false, fpColumnMask);
         }
 
         static Outcome ok(
@@ -4393,11 +4342,10 @@ public class QueryRunner {
                 int parallelHashJoinStages,
                 boolean isParallelHashJoinSwapCandidate,
                 boolean isParallelHashJoinSwapped,
-                int masterHashedInsteadJoins,
                 boolean[] fpColumnMask
         ) {
             return new Outcome(rowsRead, hasEmptyTable, aggregateRowsOverEmptyTable, hasIndex, false, false, false, usesParquet, hasFusedHashJoin, hasFusedEmptyInnerBuild, hasStreamGroupBy, hasFullHashJoin, parallelHashJoinStages,
-                    isParallelHashJoinSwapCandidate, isParallelHashJoinSwapped, masterHashedInsteadJoins, false, fpColumnMask, null, null, null);
+                    isParallelHashJoinSwapCandidate, isParallelHashJoinSwapped, false, fpColumnMask, null, null, null);
         }
 
         boolean hasParallelHashJoin() {

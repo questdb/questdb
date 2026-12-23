@@ -897,7 +897,7 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
                     {"WITH j AS (" + JOIN_D1 + ") SELECT * FROM j LIMIT 3", 1},
                     {"WITH j AS (" + JOIN_D1 + ") SELECT v, w FROM j LIMIT 3", 1},
                     {"SELECT * FROM jv LIMIT 3", 1},
-                    {"SELECT * FROM (" + JOIN_D1 + ") WHERE w > 15 LIMIT 3", 1},
+                    {"SELECT * FROM (" + JOIN_D1 + ") WHERE w > 15 AND v > 0 LIMIT 3", 1},
                     {"SELECT * FROM (" + JOIN_D1 + ") WHERE v > 2 LIMIT 3", 5},
                     {"SELECT * FROM (" + JOIN_D1 + " WHERE d1.w > t.v) LIMIT 3", 1},
                     {"SELECT * FROM (" + STARS[2] + ") LIMIT 3", 1},

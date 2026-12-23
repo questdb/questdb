@@ -319,17 +319,26 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             sqlExecutionContext.changePageFrameSizes(2, 3);
             // A filter's cursor and an interval scan's report no size, but the table of a filtered or
             // interval input bounds its rows: l's 13 rows never exceed r's 30, so the join hashes l
-            // under a filter or an interval of l, as the ordinary plan does. Under one of r, neither
+            // under a filter or an interval of l, as the ordinary plan does. Under one of each, neither
             // table proves its input the smaller, and the join hashes r, whose size its cursor does
             // not report.
             final Object[][] cases = {
                     {"SELECT * FROM l JOIN r ON l.k = r.k WHERE l.v > 0", true},
-                    {"SELECT * FROM l JOIN (SELECT * FROM r WHERE w > 0) r ON l.k = r.k", false},
+                    {"SELECT * FROM l JOIN (SELECT * FROM r WHERE w > 0) r ON l.k = r.k WHERE l.v > 0", false},
                     {"SELECT * FROM l JOIN r ON l.k = r.k WHERE l.ts IN '2024-01-01'", true},
-                    {"SELECT * FROM l JOIN (SELECT * FROM r WHERE rts IN '2023-12-31') r ON l.k = r.k", false},
+                    {"SELECT * FROM l JOIN (SELECT * FROM r WHERE rts IN '2023-12-31') r ON l.k = r.k WHERE l.ts IN '2024-01-01'", false},
             };
             for (Object[] c : cases) {
                 assertExecution((String) c[0], (boolean) c[1]);
+            }
+            // Under one of r alone, l reports its size and r does not: the serial join may switch to hashing
+            // l, which the operator cannot, so the join keeps the serial plan.
+            final String[] serialQueries = {
+                    "SELECT * FROM l JOIN (SELECT * FROM r WHERE w > 0) r ON l.k = r.k",
+                    "SELECT * FROM l JOIN (SELECT * FROM r WHERE rts IN '2023-12-31') r ON l.k = r.k",
+            };
+            for (String sql : serialQueries) {
+                assertOrdinaryPlan(sql, sqlExecutionContext);
             }
             // A scan of Parquet partitions that prunes row groups by the filter's conditions reports no
             // size either, and the filter's cursor none in any case.
@@ -337,6 +346,9 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             execute("ALTER TABLE r CONVERT PARTITION TO PARQUET WHERE rts < '2023-12-31T02'");
             for (int i = 0; i < 2; i++) {
                 assertExecution((String) cases[i][0], (boolean) cases[i][1]);
+            }
+            for (String sql : serialQueries) {
+                assertOrdinaryPlan(sql, sqlExecutionContext);
             }
             // Over unfiltered Parquet partitions, the join swaps as over native ones.
             TestUtils.assertContains(assertExecution("SELECT * FROM l JOIN r ON l.k = r.k", true), INPUT_SWAP);
@@ -1014,7 +1026,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             // A lateral join's condition reads o's key, which the lateral join keys a's key on, so it
             // reads a's columns alone and filters a's scan, which the join hashes: the condition runs
             // once per row of a.
-            final String lateral = "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND " + RIGHT_ROW_CONDITION + ") l";
+            final String lateral = "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND " + RIGHT_ROW_CONDITION + ") l WHERE o.id > 0";
             TestUtils.assertContains(assertParallelHashJoin(lateral, sqlExecutionContext), "buildFilter: x::timestamp<test_timestamp_counter");
             assertEvaluations(lateral, false, 6);
             // Contexts whose join swaps, and runs the condition once per row of a with a match.

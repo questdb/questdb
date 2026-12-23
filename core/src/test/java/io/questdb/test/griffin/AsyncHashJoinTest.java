@@ -792,13 +792,13 @@ public class AsyncHashJoinTest extends AbstractCairoTest {
                     "SELECT t.k, t.v, b.w FROM t JOIN d b ON t.k = b.k WHERE t.ts IN '2024-01-01T01'",
                     "SELECT t.k, t.v, b.w FROM t LEFT JOIN d b ON t.k = b.k WHERE t.ts IN '2024-01-01T01'",
                     // The build scans an interval.
-                    "SELECT t.k, t.v, b.w FROM t JOIN (SELECT * FROM d WHERE dts IN '2023-12-31T01') b ON t.k = b.k",
+                    "SELECT t.k, t.v, b.w FROM t JOIN (SELECT * FROM d WHERE dts IN '2023-12-31T01') b ON t.k = b.k WHERE t.v > 0",
                     "SELECT t.k, t.v, b.w FROM t LEFT JOIN (SELECT * FROM d WHERE dts IN '2023-12-31T01') b ON t.k = b.k",
                     // Both do.
                     "SELECT t.k, t.v, b.w FROM t JOIN (SELECT * FROM d WHERE dts IN '2023-12-31') b ON t.k = b.k WHERE t.ts IN '2024-01-01T02'",
                     // An interval that holds no row.
                     "SELECT t.k, t.v, b.w FROM t LEFT JOIN d b ON t.k = b.k WHERE t.ts IN '2030'",
-                    "SELECT t.k, t.v, b.w FROM t JOIN (SELECT * FROM d WHERE dts IN '2030') b ON t.k = b.k",
+                    "SELECT t.k, t.v, b.w FROM t JOIN (SELECT * FROM d WHERE dts IN '2030') b ON t.k = b.k WHERE t.v > 0",
             }) {
                 final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
                 TestUtils.assertContains(plan, "Interval forward scan");
