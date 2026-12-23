@@ -47,14 +47,17 @@ final class TableWriterDeltaSupport {
     static void addColdDeltaIndex(TableWriter writer, int columnIndex, long seqTxn, boolean isNewColumn) {
         final TxWriter txWriter = writer.getTxWriter();
         final PartitionDeltaWriter deltaWriter = writer.getPartitionDeltaWriter();
-        for (int partitionIndex = 0, n = txWriter.getPartitionCount(); partitionIndex < n; partitionIndex++) {
+        final int partitionCount = txWriter.getPartitionCount();
+        for (int partitionIndex = 0; partitionIndex < partitionCount; partitionIndex++) {
             if (deltaWriter == null || !txWriter.getPartitionHasDelta(partitionIndex)) {
                 throw CairoException.critical(0).put("cannot index a Delta table partition without a catalog [table=")
                         .put(writer.getTableToken())
                         .put(", partitionTimestamp=").ts(writer.getTimestampType(), txWriter.getPartitionTimestampByIndex(partitionIndex))
                         .put(']');
             }
-            deltaWriter.addIndex(writer, partitionIndex, columnIndex, seqTxn, isNewColumn);
+        }
+        if (partitionCount > 0) {
+            deltaWriter.addIndex(writer, columnIndex, seqTxn, isNewColumn);
         }
     }
 
