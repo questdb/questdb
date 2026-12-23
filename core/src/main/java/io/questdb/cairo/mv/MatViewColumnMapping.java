@@ -722,6 +722,13 @@ public final class MatViewColumnMapping {
             assert symbolQueryCols != null && symbolViewWriterCols != null
                     && baseReaders != null && columnCaches != null
                     && viewInitialSymCounts != null && isFastPath != null;
+            if (!cache.isEnabled()) {
+                if (cache.hasColumnCaches()) {
+                    cache.close();
+                }
+                resetSymbolTranslation();
+                return;
+            }
             try {
                 cache.pruneUnusedColumns(symbolViewWriterCols);
                 this.walWriter = walWriter;

@@ -36,6 +36,7 @@ import io.questdb.griffin.engine.table.SelectedRecord;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
+import io.questdb.std.NativeMemoryBudget;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -220,7 +221,7 @@ public class MatViewState implements QuietCloseable {
     // reads it to tell whether the refresh task it enqueued has left the queue.
     private final AtomicLong refreshSeq = new AtomicLong();
     // Protected by this.latch.
-    private final MatViewSymbolTranslationCache symbolTranslationCache = new MatViewSymbolTranslationCache();
+    private final MatViewSymbolTranslationCache symbolTranslationCache;
     private final MatViewTelemetryFacade telemetryFacade;
     // The sequencer txn up to which this node's WAL apply of the view has applied, or passed for good, every transaction
     // of the view's WAL, or -1: the WAL apply job raises it after each SQL transaction and definition event it finishes
@@ -456,8 +457,21 @@ public class MatViewState implements QuietCloseable {
             @NotNull MatViewDefinition viewDefinition,
             MatViewTelemetryFacade telemetryFacade
     ) {
+        this(viewDefinition, telemetryFacade, null, MatViewSymbolTranslationCache.DEFAULT_COLUMN_MAX_BYTES);
+    }
+
+    public MatViewState(
+            @NotNull MatViewDefinition viewDefinition,
+            MatViewTelemetryFacade telemetryFacade,
+            @Nullable NativeMemoryBudget symbolTranslationCacheBudget,
+            long symbolTranslationCacheColumnMaxBytes
+    ) {
         this.viewDefinition = viewDefinition;
         this.telemetryFacade = telemetryFacade;
+        this.symbolTranslationCache = new MatViewSymbolTranslationCache(
+                symbolTranslationCacheBudget,
+                symbolTranslationCacheColumnMaxBytes
+        );
         final long initialDefinitionSeqTxn = viewDefinition.getSqlDefinitionSeqTxn();
         this.columnMappingSummary = initialDefinitionSeqTxn < 0
                 ? VersionedColumnMappingSummary.INITIAL

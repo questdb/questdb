@@ -705,6 +705,16 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public long getMatViewSymbolTranslationCacheColumnMaxSize() {
+        return 64L * Numbers.SIZE_1MB;
+    }
+
+    @Override
+    public long getMatViewSymbolTranslationCacheMaxSize() {
+        return 256L * Numbers.SIZE_1MB;
+    }
+
+    @Override
     public int getMaxCrashFiles() {
         return 1;
     }

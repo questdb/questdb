@@ -242,6 +242,8 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(100, configuration.getCairoConfiguration().getMatViewMaxRefreshIntervals());
         Assert.assertEquals(Micros.YEAR_MICROS_NONLEAP, configuration.getCairoConfiguration().getMatViewMaxRefreshStepUs());
         Assert.assertEquals(15_000, configuration.getCairoConfiguration().getMatViewRefreshIntervalsUpdatePeriod());
+        Assert.assertEquals(268_435_456, configuration.getCairoConfiguration().getMatViewSymbolTranslationCacheMaxSize());
+        Assert.assertEquals(67_108_864, configuration.getCairoConfiguration().getMatViewSymbolTranslationCacheColumnMaxSize());
         Assert.assertTrue(configuration.getCairoConfiguration().getDefaultSymbolCacheFlag());
         Assert.assertEquals(256, configuration.getCairoConfiguration().getDefaultSymbolCapacity());
         Assert.assertEquals(30, configuration.getCairoConfiguration().getFileOperationRetryCount());
@@ -4196,6 +4198,8 @@ public class PropServerConfigurationTest {
         // 2s
         Assert.assertEquals(2_000, configuration.getViewCompileBusyRetryTimeout());
         Assert.assertFalse(configuration.isMatViewEnabled());
+        Assert.assertEquals(134_217_728, configuration.getMatViewSymbolTranslationCacheMaxSize());
+        Assert.assertEquals(16_777_216, configuration.getMatViewSymbolTranslationCacheColumnMaxSize());
         Assert.assertTrue(configuration.getDefaultSymbolCacheFlag());
         Assert.assertEquals(512, configuration.getDefaultSymbolCapacity());
         Assert.assertEquals(10, configuration.getFileOperationRetryCount());
