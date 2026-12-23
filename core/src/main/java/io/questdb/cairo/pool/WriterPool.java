@@ -81,7 +81,6 @@ public class WriterPool extends AbstractPool {
     public static final String OWNERSHIP_REASON_NONE = null;
     public static final String OWNERSHIP_REASON_RELEASED = "released";
     public static final String OWNERSHIP_REASON_UNKNOWN = "unknown";
-    static final String OWNERSHIP_REASON_WRITER_ERROR = "writer error";
     private static final long ENTRY_COMMAND_PUBLISHER_COUNT = Unsafe.getFieldOffset(Entry.class, "commandPublisherCount");
     private static final long ENTRY_OWNER = Unsafe.getFieldOffset(Entry.class, "owner");
     private static final long ENTRY_WRITER = Unsafe.getFieldOffset(Entry.class, "writer");
@@ -285,20 +284,29 @@ public class WriterPool extends AbstractPool {
      * @return lock reason as String
      */
     public String lock(TableToken tableToken, String lockReason) {
-        checkClosed();
+        assertLockReasonIsNone(lockReason);
 
         long thread = Thread.currentThread().threadId();
 
         while (true) {
+            checkClosed();
             Entry e = entries.get(tableToken.getDirName());
             if (e == null) {
                 // We are racing to create new writer!
                 final String dirName = tableToken.getDirName();
                 e = new Entry(clock.getTicks(), dirName);
+                e.ownershipReason = lockReason;
                 Entry other = entries.putIfAbsent(dirName, e);
                 if (other == null) {
-                    if (lockAndNotify(thread, e, tableToken, lockReason)) {
-                        return OWNERSHIP_REASON_NONE;
+                    try {
+                        if (lockAndNotify(thread, e, tableToken)) {
+                            return OWNERSHIP_REASON_NONE;
+                        }
+                    } catch (Throwable th) {
+                        closeLockFd(e);
+                        e.owner = -thread - 3;
+                        evictEntry(e);
+                        throw th;
                     }
                     // Evict the entry while this thread still owns it, and never hand it back. A free entry would let
                     // another thread's get() open a writer in it, which the eviction would then leave outside the
@@ -316,23 +324,21 @@ public class WriterPool extends AbstractPool {
                 e.ownershipReason = lockReason;
                 try {
                     closeWriter(thread, e, PoolListener.EV_LOCK_CLOSE, PoolConstants.CR_NAME_LOCK);
+                    if (lockAndNotify(thread, e, tableToken)) {
+                        return OWNERSHIP_REASON_NONE;
+                    }
                 } catch (Throwable th) {
-                    // The writer is unusable after a close, thrown or not, and closeWriter() has already nulled it.
-                    // Leave the entry free and empty, with the reason a completed close sets and the owner a failed
-                    // table lock below resets: the next get() opens a new writer, the next lock() locks the table, and
-                    // the reaper evicts it.
-                    e.ownershipReason = OWNERSHIP_REASON_RELEASED;
-                    Unsafe.storeFence();
-                    Unsafe.putOrderedLong(e, ENTRY_OWNER, UNALLOCATED);
+                    // Close any acquired lock fd and leave the entry free and empty with its reason cleared:
+                    // the writer is unusable after closeWriter() (thrown or not), so the next get() opens a
+                    // new writer, the next lock() locks the table, and the reaper evicts it.
+                    closeLockFd(e);
+                    releaseOwnership(e);
                     throw th;
                 }
-                if (lockAndNotify(thread, e, tableToken, lockReason)) {
-                    return OWNERSHIP_REASON_NONE;
-                }
                 // The entry stays in the pool, free and empty: the next get() opens a writer in it, and the reaper
-                // evicts it. Report the failure from here: once free, the entry may already carry the next holder's
-                // reason.
-                e.owner = UNALLOCATED;
+                // evicts it. Clear the reason before freeing the entry so the next holder never inherits a stale
+                // failure reason while stamping its own.
+                releaseOwnership(e);
                 return OWNERSHIP_REASON_MISSING;
             }
 
@@ -344,13 +350,22 @@ public class WriterPool extends AbstractPool {
                 continue;
             }
 
+            final String reason = awaitOwnershipReason(e);
+            //noinspection StringEquality
+            if (reason == OWNERSHIP_REASON_NONE) {
+                // The holder released the entry or an eviction claimed it while we resolved its
+                // reason - retry rather than report a spurious busy error.
+                Os.pause();
+                continue;
+            }
+
             // A busy WAL table writer is business as usual: the apply jobs take it, see getWriterEntry().
             final LogRecord log = tableToken.isWal() ? LOG.info() : LOG.error();
             log.$("could not lock, busy [table=").$(tableToken)
                     .$(", owner=").$(owner)
                     .$(", thread=").$(thread).I$();
             notifyListener(thread, tableToken, PoolListener.EV_LOCK_BUSY);
-            return reinterpretOwnershipReason(e.ownershipReason);
+            return reason;
         }
     }
 
@@ -482,6 +497,7 @@ public class WriterPool extends AbstractPool {
                     w.tick(true);
                 }
             } finally {
+                e.ownershipReason = OWNERSHIP_REASON_NONE;
                 Unsafe.cas(e, ENTRY_OWNER, thread, UNALLOCATED);
             }
         }
@@ -506,25 +522,29 @@ public class WriterPool extends AbstractPool {
      * stamping its reason - {@code owner} and {@code ownershipReason} are two separate stores, so a reader can land
      * between them however early the stamp happens.
      *
-     * @return the holder's reason, or {@link #OWNERSHIP_REASON_NONE} if it released while we waited - the entry is no
-     * longer busy and the caller should retry rather than report it as such
+     * @return the holder's reason, or {@link #OWNERSHIP_REASON_NONE} if the holder released the entry or an eviction
+     * claimed it while we waited - the caller should retry rather than report it busy
      */
     private String awaitOwnershipReason(Entry e) {
+        onAwaitOwnershipReason();
         while (true) {
             final String reason = e.ownershipReason;
+            // Check owner after reading reason: UNALLOCATED (-1), QUEUE_PROCESSING_OWNER (-2), and
+            // release/eviction owners (-thread - 3) are all negative. Re-checking after the read
+            // closes the window where returnToPool() or releaseAll() transitions owner negative
+            // while this thread resolves the reason.
+            if (e.owner < 0) {
+                return OWNERSHIP_REASON_NONE;
+            }
             //noinspection StringEquality
             if (reason != OWNERSHIP_REASON_NONE) {
                 return reason;
-            }
-            if (e.owner == UNALLOCATED) {
-                return OWNERSHIP_REASON_NONE;
             }
             Os.pause();
         }
     }
 
     private TableWriter checkClosedAndGetWriter(TableToken tableToken, Entry e, String lockReason) {
-        assertLockReasonIsNone(lockReason);
         if (isClosed()) {
             // pool closed, but we somehow managed to lock writer
             // make sure that interceptor cleared to allow calling thread close writer normally
@@ -536,6 +556,13 @@ public class WriterPool extends AbstractPool {
         return logAndReturn(e, PoolListener.EV_GET);
     }
 
+    private void closeLockFd(Entry e) {
+        if (e.lockFd != -1) {
+            ff.close(e.lockFd);
+            e.lockFd = -1;
+        }
+    }
+
     private void closeWriter(long thread, Entry e, short ev, int reason) {
         TableWriter w = e.writer;
         if (w != null) {
@@ -545,7 +572,6 @@ public class WriterPool extends AbstractPool {
             drainCommandPublishers(e);
             w.setLifecycleManager(DefaultLifecycleManager.INSTANCE);
             w.close();
-            e.ownershipReason = OWNERSHIP_REASON_RELEASED;
             LOG.info().$("closed [table=").$(tableToken)
                     .$(", reason=").$(PoolConstants.closeReasonText(reason))
                     .$(", by=").$(thread)
@@ -597,8 +623,7 @@ public class WriterPool extends AbstractPool {
                     .$(", msg=").$safe(ex.getFlyweightMessage())
                     .$(", errno=").$(ex.getErrno())
                     .I$();
-            e.ownershipReason = OWNERSHIP_REASON_WRITER_ERROR;
-            e.owner = UNALLOCATED;
+            releaseOwnership(e);
             notifyListener(thread, tableToken, PoolListener.EV_CREATE_EX);
             throw ex;
         } catch (CairoError ex) {
@@ -606,15 +631,13 @@ public class WriterPool extends AbstractPool {
                     .$(", thread=").$(e.owner)
                     .$(", ex=").$safe(ex.getFlyweightMessage())
                     .I$();
-            e.ownershipReason = OWNERSHIP_REASON_WRITER_ERROR;
-            e.owner = UNALLOCATED;
+            releaseOwnership(e);
             notifyListener(thread, tableToken, PoolListener.EV_CREATE_EX);
             throw ex;
         } catch (Throwable th) {
             // Required completion during construction can fail outside the Cairo exception hierarchy too.
             // Release ownership even when no writer was published.
-            e.ownershipReason = OWNERSHIP_REASON_WRITER_ERROR;
-            e.owner = UNALLOCATED;
+            releaseOwnership(e);
             notifyListener(thread, tableToken, PoolListener.EV_CREATE_EX);
             throw th;
         }
@@ -639,9 +662,8 @@ public class WriterPool extends AbstractPool {
     // Removes an entry that the calling thread owns and never hands back, so that no other thread can
     // claim it once it is out of the map. The entry caches the map key it was inserted under, so this
     // removes it in O(1), even once e.writer has been nulled, and only when the key still maps to this
-    // exact entry. Two rare paths reach it: a lock() that created the entry and could not lock the
-    // table, and an orphaned entry whose writer was already freed out of band (TableWriter.destroy(),
-    // reached only by a dropped WAL table).
+    // exact entry. Callers reach it from a failed new-entry lock(), a distressed writer close in
+    // returnToPool(), and an orphaned entry whose writer TableWriter.destroy() already freed out of band.
     private void evictEntry(Entry e) {
         entries.remove(e.dirName, e);
     }
@@ -653,6 +675,7 @@ public class WriterPool extends AbstractPool {
             @Nullable LongConsumer publishedWriterIdSink
     ) {
         checkClosed();
+        assertLockReasonIsNone(lockReason);
 
         long thread = Thread.currentThread().threadId();
 
@@ -704,8 +727,9 @@ public class WriterPool extends AbstractPool {
                 String reason = awaitOwnershipReason(e);
                 //noinspection StringEquality
                 if (reason == OWNERSHIP_REASON_NONE) {
-                    // The holder released while we were resolving its reason, so the entry may well be
-                    // free now - retry the acquire rather than report a busy entry that is not busy.
+                    // The holder released the entry or an eviction claimed it while we resolved its
+                    // reason - retry the acquire rather than report a spurious busy error.
+                    Os.pause();
                     continue;
                 }
 
@@ -724,8 +748,7 @@ public class WriterPool extends AbstractPool {
 
     // Takes the table lock for an entry the calling thread owns. When the lock fails, the entry keeps its owner: the
     // caller decides whether the entry goes back to the pool or out of it.
-    private boolean lockAndNotify(long thread, Entry e, TableToken tableToken, String lockReason) {
-        assertLockReasonIsNone(lockReason);
+    private boolean lockAndNotify(long thread, Entry e, TableToken tableToken) {
         Path path = Path.getThreadLocal(root).concat(tableToken.getDirName());
         e.lockFd = TableUtils.lock(ff, TableUtils.lockName(path));
         if (e.lockFd == -1) {
@@ -736,7 +759,6 @@ public class WriterPool extends AbstractPool {
         }
         LOG.debug().$("locked [table=").$(tableToken).$(", thread=").$(thread).I$();
         notifyListener(thread, tableToken, PoolListener.EV_LOCK_SUCCESS);
-        e.ownershipReason = lockReason;
         return true;
     }
 
@@ -755,6 +777,11 @@ public class WriterPool extends AbstractPool {
         // but not to confuse the caller, we have to provide a non-null value
         //noinspection StringEquality
         return providedReason == OWNERSHIP_REASON_NONE ? OWNERSHIP_REASON_UNKNOWN : providedReason;
+    }
+
+    private void releaseOwnership(Entry e) {
+        e.ownershipReason = OWNERSHIP_REASON_NONE;
+        e.owner = UNALLOCATED;
     }
 
     private boolean returnToPool(Entry e) {
@@ -790,12 +817,16 @@ public class WriterPool extends AbstractPool {
         }
 
         if (isDistressed) {
+            // Mark the entry for eviction with a negative owner (matching releaseAll()) before
+            // closing the writer, so concurrent get() and lock() callers retry until eviction
+            // finishes instead of reporting a stale or spurious busy reason.
+            e.owner = -thread - 3;
             try {
                 closeWriter(thread, e, PoolListener.EV_LOCK_CLOSE, PoolConstants.CR_DISTRESSED);
             } finally {
                 // The writer is unusable even when its close threw: evict the entry, and let the throw reach the
                 // borrower's close() call.
-                entries.remove(tableToken.getDirName());
+                evictEntry(e);
                 notifyListener(thread, tableToken, PoolListener.EV_RETURN);
             }
             return true;
@@ -823,8 +854,7 @@ public class WriterPool extends AbstractPool {
                         .$(", error=").$(th).I$();
             }
 
-            Unsafe.storeFence();
-            Unsafe.putOrderedLong(e, ENTRY_OWNER, UNALLOCATED);
+            e.owner = UNALLOCATED;
 
             if (isClosed()) {
                 // when pool is closed it could be busy releasing writer
@@ -860,6 +890,13 @@ public class WriterPool extends AbstractPool {
     protected void closePool() {
         super.closePool();
         LOG.debug().$("closed").$();
+    }
+
+    /**
+     * Test hook that {@link #awaitOwnershipReason(Entry)} invokes on entry.
+     * Tests override it to park a waiter deterministically while an eviction claims the entry.
+     */
+    protected void onAwaitOwnershipReason() {
     }
 
     @Override
