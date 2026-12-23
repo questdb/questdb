@@ -201,7 +201,7 @@ public class CairoTextWriter implements Closeable, Mutable {
             if (dus.size() == 0) {
                 continue;
             }
-            if (onField(line, dus, w, i)) {
+            if (onField(line, dus, w, i, false)) {
                 return;
             }
         }
@@ -210,39 +210,7 @@ public class CairoTextWriter implements Closeable, Mutable {
     }
 
     public void onFieldsPartitioned(long line, ObjList<DirectUtf8String> values, int valuesLength) {
-        final int timestampIndex = this.timestampIndex;
-        DirectUtf8String dus = values.getQuick(timestampIndex);
-        try {
-            final TableWriter.Row w = writer.newRow(timestampAdapter.getTimestamp(dus));
-            for (int i = 0; i < valuesLength; i++) {
-                dus = values.getQuick(i);
-                if (i == timestampIndex || dus.size() == 0) {
-                    continue;
-                }
-                if (onField(line, dus, w, i)) {
-                    return;
-                }
-            }
-            w.append();
-            writtenLineCount++;
-        } catch (Exception e) {
-            logError(line, timestampIndex, dus);
-            if (atomicity == Atomicity.SKIP_ALL) {
-                // No row to cancel here: newRow() rejects the designated timestamp before the
-                // row exists, and onField() cancels the row and rolls back before it throws, so
-                // this rollback is a no-op for it. The rollback also covers an append() failure.
-                writer.rollback();
-                if (e instanceof CairoException ce) {
-                    throw ce;
-                }
-                throw CairoException.nonCritical().put("bad syntax [line=").put(line).put(", col=").put(timestampIndex).put(']');
-            }
-            return;
-        }
-        // The batch commit stays out of the row catch above: its failure concerns every uncommitted
-        // row, which writtenLineCount already counts, so it fails the import in every atomicity
-        // mode, as the final commit does.
-        checkUncommittedRowCount();
+        appendPartitioned(line, values, valuesLength, 0);
     }
 
     public void setCreate(boolean create) {
@@ -266,21 +234,78 @@ public class CairoTextWriter implements Closeable, Mutable {
         return NO_INDEX;
     }
 
+    /**
+     * Appends a row, or skips it when a value does not parse and the atomicity asks for it.
+     *
+     * @param loggedFields number of leading fields whose errors an earlier attempt at this row counted
+     */
+    private void appendPartitioned(long line, ObjList<DirectUtf8String> values, int valuesLength, int loggedFields) {
+        final int timestampIndex = this.timestampIndex;
+        DirectUtf8String dus = values.getQuick(timestampIndex);
+        int i = 0;
+        try {
+            final TableWriter.Row w = writer.newRow(timestampAdapter.getTimestamp(dus));
+            for (; i < valuesLength; i++) {
+                dus = values.getQuick(i);
+                if (i == timestampIndex || dus.size() == 0) {
+                    continue;
+                }
+                if (onField(line, dus, w, i, i < loggedFields)) {
+                    return;
+                }
+            }
+            w.append();
+            writtenLineCount++;
+        } catch (Exception e) {
+            if (isDeltaOutOfMemory(e)) {
+                if (atomicity != Atomicity.SKIP_ALL && writer.getUncommittedRowCount() > 0) {
+                    // The row only lacks room in this transaction. The commit leaves no rows, so there is one retry.
+                    commitBatch();
+                    appendPartitioned(line, values, valuesLength, i);
+                    return;
+                }
+                writer.rollback();
+                throw (CairoException) e;
+            }
+            logError(line, timestampIndex, dus);
+            if (atomicity == Atomicity.SKIP_ALL) {
+                // No row to cancel here: newRow() rejects the designated timestamp before the
+                // row exists, and onField() cancels the row and rolls back before it throws, so
+                // this rollback is a no-op for it. The rollback also covers an append() failure.
+                writer.rollback();
+                if (e instanceof CairoException ce) {
+                    throw ce;
+                }
+                throw CairoException.nonCritical().put("bad syntax [line=").put(line).put(", col=").put(timestampIndex).put(']');
+            }
+            return;
+        }
+        // The batch commit stays out of the row catch above: its failure concerns every uncommitted
+        // row, which writtenLineCount already counts, so it fails the import in every atomicity
+        // mode, as the final commit does.
+        checkUncommittedRowCount();
+    }
+
     private void checkUncommittedRowCount() {
         if (writer != null && maxUncommittedRows > 0 && writer.getUncommittedRowCount() >= maxUncommittedRows) {
-            if (writer.supportsMultipleWriters()) {
-                try {
-                    writer.commitWithRoleFence(engine, false);
-                } catch (EntryUnavailableException e) {
-                    // TextImportProcessor retries EntryUnavailableException by re-parsing the HTTP chunk;
-                    // rows are already appended into this writer, so fail without retrying to avoid duplicates.
-                    throw CairoException.nonCritical()
-                            .put("table busy during text import [table=").put(tableName)
-                            .put(", reason=").put(e.getFlyweightMessage()).put(']');
-                }
-            } else {
-                writer.ic(o3MaxLag);
+            commitBatch();
+        }
+    }
+
+    private void commitBatch() {
+        if (writer.supportsMultipleWriters()) {
+            try {
+                writer.commitWithRoleFence(engine, false);
+            } catch (EntryUnavailableException e) {
+                // TextImportProcessor retries EntryUnavailableException by re-parsing the HTTP chunk;
+                // rows are already appended into this writer, so fail without retrying to avoid duplicates.
+                throw CairoException.nonCritical()
+                        .put("table busy during text import [table=").put(tableName)
+                        .put(", reason=").put(e.getFlyweightMessage()).put(']');
             }
+            setBatchAdaptive();
+        } else {
+            writer.ic(o3MaxLag);
         }
     }
 
@@ -383,6 +408,11 @@ public class CairoTextWriter implements Closeable, Mutable {
         this.metadata = metadata;
     }
 
+    // Only a Delta table limits the bytes of a transaction. That limit says nothing about the value or row that met it.
+    private boolean isDeltaOutOfMemory(Exception e) {
+        return writer.getTableToken().isDelta() && CairoException.isCairoOomError(e);
+    }
+
     private void logError(long line, int i, DirectUtf8Sequence dus) {
         LogRecord logRecord = LOG.error().$("type syntax [type=").$(ColumnType.nameOf(types.getQuick(i).getType())).$("]\n\t");
         logRecord.$('[').$(line).$(':').$(i).$("] -> ").$(dus).$();
@@ -397,12 +427,18 @@ public class CairoTextWriter implements Closeable, Mutable {
                 .$(']').$();
     }
 
-    private boolean onField(long line, DirectUtf8Sequence dus, TableWriter.Row w, int i) {
+    private boolean onField(long line, DirectUtf8Sequence dus, TableWriter.Row w, int i, boolean isLogged) {
         try {
             final int tableIndex = remapIndex.size() > 0 ? remapIndex.get(i) : i;
             types.getQuick(i).write(w, tableIndex, dus);
-        } catch (Exception ignore) {
-            logError(line, i, dus);
+        } catch (Exception e) {
+            if (isDeltaOutOfMemory(e)) {
+                w.cancel();
+                throw (CairoException) e;
+            }
+            if (!isLogged) {
+                logError(line, i, dus);
+            }
             switch (atomicity) {
                 case Atomicity.SKIP_ALL:
                     w.cancel();
@@ -451,6 +487,11 @@ public class CairoTextWriter implements Closeable, Mutable {
                     .put('\'');
         }
         timestampIndex = idx;
+    }
+
+    // An import that is all or nothing never ends a transaction early.
+    private void setBatchAdaptive() {
+        writer.setBatchAdaptive(atomicity != Atomicity.SKIP_ALL);
     }
 
     void prepareTable(
@@ -546,6 +587,7 @@ public class CairoTextWriter implements Closeable, Mutable {
             }
         }
         columnErrorCounts.seed(writer.getMetadata().getColumnCount(), 0);
+        setBatchAdaptive();
 
         if (timestampIndex != NO_INDEX) {
             if (useCallerTimestampAdapter) {

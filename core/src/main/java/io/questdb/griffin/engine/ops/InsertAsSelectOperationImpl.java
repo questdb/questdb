@@ -396,6 +396,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                             cursor,
                                             copier,
                                             timestampIndex,
+                                            isSoleWriterOwner && isAdaptive,
                                             batchSize,
                                             o3MaxLag,
                                             markIntermediateCommit
