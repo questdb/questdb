@@ -3140,6 +3140,9 @@ public class CairoEngine implements Closeable, WriterSource {
     public @NotNull WalWriter getWalWriterUnsafe(TableToken tableToken) {
         throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        if (!tableToken.isWal()) {
+            throw CairoException.nonCritical().put("table is not WAL enabled [table=").put(tableToken.getTableName()).put(']');
+        }
         if (configuration.isWalApplySuspendedWriteDenied() && isWalApplySuspended(tableToken)) {
             throw CairoException.tableSuspended(tableToken);
         }

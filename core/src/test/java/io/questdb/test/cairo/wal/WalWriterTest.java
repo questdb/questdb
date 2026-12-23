@@ -55,6 +55,7 @@ import io.questdb.cairo.mv.MatViewStateReader;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.vm.api.MemoryCMR;
@@ -7683,21 +7684,122 @@ public class WalWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWalWriterNonWalPrecedenceAndLifecycle() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            // 1. Dropped non-WAL table: verifyTableToken runs before !isWal() and reports tableDoesNotExist.
+            execute("CREATE TABLE t_drop (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            final TableToken droppedToken = engine.verifyTableName("t_drop");
+            execute("DROP TABLE t_drop");
+            assertGetWalWriterThrowsTableDoesNotExist(droppedToken);
+            Assert.assertNull(engine.getTableSequencerAPI().getTxnTrackerIfExists(droppedToken));
+
+            // 2. Non-WAL table dropped and recreated as WAL: stale non-WAL token trips verifyTableToken
+            //    with TableReferenceOutOfDateException, while the fresh WAL token succeeds.
+            execute("CREATE TABLE t_recreate (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            final TableToken staleNonWalToken = engine.verifyTableName("t_recreate");
+            execute("DROP TABLE t_recreate");
+            execute("CREATE TABLE t_recreate (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            final TableToken freshWalToken = engine.verifyTableName("t_recreate");
+            assertGetWalWriterThrowsOutOfDate(staleNonWalToken);
+            try (WalWriter writer = engine.getWalWriter(freshWalToken)) {
+                TableWriter.Row row = writer.newRow(0);
+                row.putInt(0, 7);
+                row.append();
+                writer.commit();
+            }
+            drainWalQueue();
+            assertQuery("SELECT a FROM t_recreate").noLeakCheck().expectSize().returns("a\n7\n");
+
+            // 3. Renamed non-WAL table: fresh token reports the new table name and leaks no SeqTxnTracker;
+            //    old token throws tableDoesNotExist.
+            execute("CREATE TABLE t_rename_old (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            final TableToken oldRenameToken = engine.verifyTableName("t_rename_old");
+            execute("RENAME TABLE t_rename_old TO t_rename_new");
+            final TableToken renamedToken = engine.verifyTableName("t_rename_new");
+            assertGetWalWriterRejectedNonWal(renamedToken, "t_rename_new");
+            Assert.assertNull(engine.getTableSequencerAPI().getTxnTrackerIfExists(renamedToken));
+            assertGetWalWriterThrowsTableDoesNotExist(oldRenameToken);
+            Assert.assertNull(engine.getTableSequencerAPI().getTxnTrackerIfExists(oldRenameToken));
+
+            // 4. WAL table converted to BYPASS WAL and reloaded: stale WAL token throws
+            //    TableReferenceOutOfDateException; fresh non-WAL token is rejected as non-WAL.
+            execute("CREATE TABLE t_conv (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            final TableToken staleWalToken = engine.verifyTableName("t_conv");
+            execute("ALTER TABLE t_conv SET TYPE BYPASS WAL");
+            engine.load();
+            final TableToken convertedToken = engine.verifyTableName("t_conv");
+            Assert.assertFalse(convertedToken.isWal());
+            assertGetWalWriterThrowsOutOfDate(staleWalToken);
+            assertGetWalWriterRejectedNonWal(convertedToken, "t_conv");
+            execute("INSERT INTO t_conv VALUES (99, '2024-01-01T00:00:00.000000Z')");
+            assertQuery("SELECT a FROM t_conv").noLeakCheck().expectSize().returns("a\n99\n");
+
+            // 5. Write-denied disabled: getWalWriter/getWalWriterUnsafe still reject non-WAL tables
+            //    with the non-critical error and install no SeqTxnTracker.
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "false");
+            execute("CREATE TABLE t_no_deny (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            final TableToken noDenyToken = engine.verifyTableName("t_no_deny");
+            assertGetWalWriterRejectedNonWal(noDenyToken, "t_no_deny");
+            Assert.assertNull(engine.getTableSequencerAPI().getTxnTrackerIfExists(noDenyToken));
+            Assert.assertEquals(0, engine.getBusyWalWriterCount());
+        });
+    }
+
+    @Test
+    public void testWalWriterNonWalRejectedWithSuspendedWriteDenied() throws Exception {
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            final String tableName = testName.getMethodName();
+            execute("CREATE TABLE " + tableName + " (a INT, b SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            final TableToken tableToken = engine.verifyTableName(tableName);
+            Assert.assertFalse(tableToken.isWal());
+
+            // Repeated rejections via both getWalWriter and getWalWriterUnsafe must return a
+            // non-critical non-WAL error without installing a SeqTxnTracker or busy WAL writer.
+            assertGetWalWriterRejectedNonWal(tableToken, tableName);
+            assertGetWalWriterRejectedNonWal(tableToken, tableName);
+            Assert.assertNull(engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken));
+            Assert.assertEquals(0, engine.getBusyWalWriterCount());
+
+            // Even if the non-WAL table dirName appears in cairo.wal.apply.suspended.tables,
+            // !tableToken.isWal() must fire before isWalApplySuspended() and install no tracker.
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, tableToken.getDirName());
+            try {
+                assertGetWalWriterRejectedNonWal(tableToken, tableName);
+                Assert.assertNull(engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken));
+            } finally {
+                setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_TABLES, null);
+            }
+
+            // The non-WAL table remains healthy and writable after rejected WAL writer acquires.
+            execute("INSERT INTO " + tableName + " VALUES (42, 'ok', '2024-01-01T00:00:00.000000Z')");
+            assertQuery("SELECT a, b FROM " + tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("a\tb\n42\tok\n");
+            Assert.assertNull(engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken));
+        });
+    }
+
+    @Test
     public void testWalWritersUnknownTable() throws Exception {
         assertMemoryLeak(() -> {
             final String tableName = testName.getMethodName();
-            TableToken tableToken;
             TableModel model = new TableModel(configuration, tableName, PartitionBy.HOUR)
                     .col("a", ColumnType.INT)
                     .col("b", ColumnType.SYMBOL)
                     .timestamp("ts"); // not a WAL table
-            tableToken = createTable(model);
-            try (WalWriter ignored = engine.getWalWriter(tableToken)) {
-                Assert.fail();
-            } catch (CairoException e) {
-                TestUtils.assertContains(e.getFlyweightMessage(), "could not open read-write");
-                TestUtils.assertContains(e.getFlyweightMessage(), tableName);
-            }
+            final TableToken tableToken = createTable(model);
+            assertGetWalWriterRejectedNonWal(tableToken, tableName);
+            Assert.assertNull(engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken));
+            Assert.assertEquals(0, engine.getBusyWalWriterCount());
+
+            execute("INSERT INTO " + tableName + " VALUES (1, 'x', '2024-01-01T00:00:00.000000Z')");
+            assertQuery("SELECT a, b FROM " + tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("a\tb\n1\tx\n");
         });
     }
 
@@ -7728,6 +7830,43 @@ public class WalWriterTest extends AbstractCairoTest {
         final TableWriter.Row row = w.newRow(ts);
         row.putInt(0, v);
         row.append();
+    }
+
+    private static void assertGetWalWriterRejectedNonWal(TableToken tableToken, String expectedTableName) {
+        final String expectedMessage = "table is not WAL enabled [table=" + expectedTableName + ']';
+        for (int i = 0; i < 2; i++) {
+            try (WalWriter ignored = i == 0 ? engine.getWalWriter(tableToken) : engine.getWalWriterUnsafe(tableToken)) {
+                Assert.fail("expected non-WAL rejection for " + expectedTableName);
+            } catch (CairoException e) {
+                Assert.assertFalse("expected non-critical error: " + e.getFlyweightMessage(), e.isCritical());
+                Assert.assertEquals(CairoException.NON_CRITICAL, e.getErrno());
+                Assert.assertFalse("unexpected file-cannot-read error: " + e.getFlyweightMessage(), e.isFileCannotRead());
+                Assert.assertFalse("unexpected table-suspended error: " + e.getFlyweightMessage(), e.isTableSuspended());
+                Assert.assertFalse("unexpected table-dropped error: " + e.getFlyweightMessage(), e.isTableDropped());
+                Assert.assertFalse("unexpected table-does-not-exist error: " + e.getFlyweightMessage(), e.isTableDoesNotExist());
+                TestUtils.assertEquals(expectedMessage, e.getFlyweightMessage());
+            }
+        }
+    }
+
+    private static void assertGetWalWriterThrowsOutOfDate(TableToken tableToken) {
+        for (int i = 0; i < 2; i++) {
+            try (WalWriter ignored = i == 0 ? engine.getWalWriter(tableToken) : engine.getWalWriterUnsafe(tableToken)) {
+                Assert.fail("expected TableReferenceOutOfDateException for " + tableToken.getTableName());
+            } catch (TableReferenceOutOfDateException expected) {
+                // expected
+            }
+        }
+    }
+
+    private static void assertGetWalWriterThrowsTableDoesNotExist(TableToken tableToken) {
+        for (int i = 0; i < 2; i++) {
+            try (WalWriter ignored = i == 0 ? engine.getWalWriter(tableToken) : engine.getWalWriterUnsafe(tableToken)) {
+                Assert.fail("expected table-does-not-exist for " + tableToken.getTableName());
+            } catch (CairoException e) {
+                Assert.assertTrue("expected tableDoesNotExist, got: " + e.getFlyweightMessage(), e.isTableDoesNotExist());
+            }
+        }
     }
 
     // The out-of-order flag that the WAL event of the segment's only transaction carries.
