@@ -74,7 +74,9 @@ public interface StagedTableWriter {
      */
     void acceptAndPublishStagedCommit();
 
-    /** Returns whether the current staged commit crossed sequencer acceptance before any throw. */
+    /**
+     * Returns whether the current staged commit crossed sequencer acceptance before any throw.
+     */
     default boolean hasAcceptedStagedCommit() {
         return false;
     }

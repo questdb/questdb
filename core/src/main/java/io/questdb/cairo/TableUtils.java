@@ -314,6 +314,9 @@ public final class TableUtils {
     public static final int CV_CHECKSUM_TRAILER_SIZE = 2 * Long.BYTES;
     public static final String UPGRADE_FILE_NAME = "_upgrade.d";
     public static final String DELTA_PUBLICATION_WRITE_REASON = "Delta publication";
+    public static final String ILP_HTTP_WRITE_REASON = "ilpHttp";
+    public static final String ILP_TCP_WRITE_REASON = "ilpTcp";
+    public static final String QWP_WRITE_REASON = "qwp";
     public static final String WAL_2_TABLE_RESUME_REASON = "Resume WAL Data Application";
     public static final String WAL_2_TABLE_WRITE_REASON = "WAL Data Application";
     static final int COLUMN_VERSION_FILE_HEADER_SIZE = 40;

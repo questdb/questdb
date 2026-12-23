@@ -666,7 +666,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
             throw EntryUnavailableException.instance("Delta publication");
         }
         // create WAL-oriented TUD and DON'T add it to the global cache
-        final TableWriterAPI writer = engine.getTableWriterAPI(walTableToken, "ilpTcp");
+        final TableWriterAPI writer = engine.getTableWriterAPI(walTableToken, TableUtils.ILP_TCP_WRITE_REASON);
         final TableUpdateDetails tud;
         try {
             writer.setWaitLimit(NO_WAIT);

@@ -536,6 +536,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             }
         }
         if (discardedTableName != null) {
+            // Keep the dropped-table replay signal retryable so the sender re-sends and continues
+            // (matching WAL/WAL), rather than triggering terminal SCHEMA_MISMATCH in rejectCommitError().
+            hasCommittedAnyInLastBatch = false;
             throw CairoException.nonCritical()
                     .put("dropped table discarded buffered rows, cannot acknowledge: ")
                     .put(discardedTableName);
@@ -769,7 +772,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         // Copy table name to heap - needed for WalTableUpdateDetails and cache key
         Utf8String tableNameCopy = Utf8String.newInstance(tableNameUtf8);
 
-        TableWriterAPI walWriter = engine.getTableWriterAPI(tableToken, "qwp");
+        TableWriterAPI walWriter = engine.getTableWriterAPI(tableToken, TableUtils.QWP_WRITE_REASON);
         walWriter.setWaitLimit(waitLimit);
         WalTableUpdateDetails tud = null;
         try {
@@ -1178,6 +1181,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             }
         }
         if (discardedTableName != null) {
+            // Keep the dropped-table replay signal retryable so the sender re-sends and continues
+            // (matching WAL/WAL), rather than triggering terminal SCHEMA_MISMATCH in rejectCommitError().
+            hasCommittedAnyInLastBatch = false;
             throw CairoException.nonCritical()
                     .put("dropped table discarded buffered rows, cannot acknowledge: ")
                     .put(discardedTableName);

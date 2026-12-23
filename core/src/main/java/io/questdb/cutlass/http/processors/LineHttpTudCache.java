@@ -237,7 +237,7 @@ public class LineHttpTudCache implements QuietCloseable {
         // check if table on disk is WAL
         path.of(engine.getConfiguration().getDbRoot());
         Utf8String nameUtf8 = Utf8String.newInstance(parser.getMeasurementName());
-        final TableWriterAPI writer = engine.getTableWriterAPI(tableToken, "ilpHttp");
+        final TableWriterAPI writer = engine.getTableWriterAPI(tableToken, TableUtils.ILP_HTTP_WRITE_REASON);
         writer.setWaitLimit(waitLimit);
         WalTableUpdateDetails tud = new WalTableUpdateDetails(
                 engine,

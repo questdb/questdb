@@ -2455,7 +2455,7 @@ public class FuzzRunner {
         final String symTopIndexType = randomIndexTypeClause(schemaRnd);
         final String symTopInclude = randomIncludeClause(schemaRnd, symTopIndexType, SYM_TOP_INCLUDE_CANDIDATES);
         if (isDelta) {
-            // Delta keeps the indexes declared at creation, but cannot add one later.
+            // Keep this fuzz setup focused on unindexed new symbol columns on Delta tables.
             engine.execute("alter table " + tableName + " add column sym_top symbol", sqlExecutionContext);
         } else if (symTopInclude == null) {
             engine.execute("alter table " + tableName + " add column sym_top symbol index " + symTopIndexType, sqlExecutionContext);
@@ -2679,7 +2679,7 @@ public class FuzzRunner {
                 tail = "BYPASS WAL";
             }
             final String sym2IndexType = randomIndexTypeClause(schemaRnd);
-            // Delta keeps the indexes declared at creation, but cannot add one later.
+            // Skip covering-index CTAS helper on Delta tables in this fuzz setup.
             final String sym2Include = isDelta ? null : randomIncludeClause(schemaRnd, sym2IndexType, SYM2_INCLUDE_CANDIDATES);
             if (txnZeroCoveringIndexTypeName != null && !isDelta) {
                 createTxnZeroCoveredTable(tableName, dataTempTableName, "", tail, isWal, sym2IndexType, sym2Include);

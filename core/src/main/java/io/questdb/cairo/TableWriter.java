@@ -2362,8 +2362,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     .put(", applied=").put(txWriter.getSeqTxn()).put(", txn=").put(seqTxn).put(']');
         }
         // This writer's own grade, as for every other commit here, not the raw global mode.
+        // ADAPTIVE skips per-commit symbol msync (matching syncColumns()); the durable event log
+        // and adaptive epoch fsyncMaterializedState() cover symbol recovery on power loss.
         final int commitMode = effectiveCommitMode;
-        if (commitMode != CommitMode.NOSYNC) {
+        if (CommitMode.appliesColumnSync(commitMode)) {
             for (int i = 0, n = denseSymbolMapWriters.size(); i < n; i++) {
                 denseSymbolMapWriters.getQuick(i).sync(commitMode == CommitMode.ASYNC);
             }
@@ -2376,7 +2378,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         commitTxWriter();
     }
 
-    /** Pre-grows {@code _txn} for a staged Delta publication before sequencer acceptance. */
+    /**
+     * Pre-grows {@code _txn} for a staged Delta publication before sequencer acceptance.
+     */
     public void prepareDeltaTxnCommit() {
         txWriter.ensureFullRecordWriteCapacity(denseSymbolMapWriters.size());
     }
