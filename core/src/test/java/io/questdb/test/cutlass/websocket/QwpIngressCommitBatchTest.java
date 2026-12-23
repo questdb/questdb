@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableModeState;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
@@ -2048,6 +2049,39 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                 clientEncodedFrame(1, "c"),
                 clientEncodedFrame(1, "a", "c", "b"),
                 clientEncodedFrame(1, "b"));
+    }
+
+    /**
+     * b starts to switch to Delta after it joined the batch: a must not commit, or the client's replay duplicates its row.
+     */
+    @Test
+    public void testNoTableCommitsWhenATableOfTheBatchIsSwitchingToDelta() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables("a", "b", "c");
+            final AtomicInteger joins = new AtomicInteger();
+            final SecurityContext switchBWhenCJoins = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeInsert(TableToken tableToken) {
+                    if (tableToken.getTableName().equals("c") && joins.getAndIncrement() == 0) {
+                        engine.getTableNameRegistry().setTableModeState(engine.verifyTableName("b"), new TableModeState.SwitchPending(1));
+                    }
+                }
+            };
+            final ObjList<byte[]> sent = new ObjList<>();
+            try {
+                ingestInOnePass(engine, new QwpIngressUpgradeProcessor(engine, httpConfig), httpConfig, switchBWhenCJoins, false, sent,
+                        clientEncodedFrame(1, "a"), clientEncodedFrame(1, "b"), clientEncodedFrame(1, "c"));
+                Assert.fail("the switch must disconnect the client");
+            } catch (ServerDisconnectException expected) {
+                // the client connects again and sends the batch again
+            }
+            Assert.assertTrue("b must have switched during the pass", joins.get() > 0);
+            engine.getTableNameRegistry().setTableModeState(engine.verifyTableName("b"), TableModeState.WalSegments.INSTANCE);
+            for (String table : new String[]{"a", "b", "c"}) {
+                Assert.assertEquals(table, 0, lastTxn(engine, table));
+            }
+            Assert.assertEquals("nothing is acknowledged", 0, countOkAcks(sent));
+        });
     }
 
     /**

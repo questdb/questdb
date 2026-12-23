@@ -572,15 +572,15 @@ public class DeltaTableAlterTest extends AbstractCairoTest {
     @Test
     public void testRenameTableCopyPreservesDeltaWriteMode() throws Exception {
         assertMemoryLeak(() -> {
-            TableToken walToken = createWalTable();
-            CairoTable walTable;
+            execute("CREATE TABLE x (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY DELTA");
+            TableToken deltaToken = engine.verifyTableName("x");
             try (MetadataCacheReader metadataRO = engine.getMetadataCache().readLock()) {
-                walTable = metadataRO.getTable(walToken);
-                Assert.assertNotNull(walTable);
-                Assert.assertEquals(TableWriteMode.WAL_SEGMENTS, walTable.getWriteMode());
-                TableToken renamed = walToken.renamed("x_renamed");
-                CairoTable copied = new CairoTable(renamed, walTable);
-                Assert.assertEquals(TableWriteMode.WAL_SEGMENTS, copied.getWriteMode());
+                CairoTable deltaTable = metadataRO.getTable(deltaToken);
+                Assert.assertNotNull(deltaTable);
+                Assert.assertEquals(TableWriteMode.DELTA_RUNS, deltaTable.getWriteMode());
+                CairoTable copied = new CairoTable(deltaToken.renamed("x_renamed"), deltaTable);
+                Assert.assertEquals("x_renamed", copied.getTableToken().getTableName());
+                Assert.assertEquals(TableWriteMode.DELTA_RUNS, copied.getWriteMode());
             }
         });
     }

@@ -179,10 +179,11 @@ public class LineHttpTudCache implements QuietCloseable {
             WalTableUpdateDetails tud = tableUpdateDetails.valueAt(key);
             // We only need to check for rename, drop, or completed WAL->Delta switch if there are no
             // uncommitted rows; it's too taxing to check for them for every row.
-            final boolean isStaleWalAfterSwitch = TableModeGate.isStaleWalWriter(engine, tud.getWriter())
-                    && engine.getTableModeState(tud.getTableToken()).isDelta();
             if (!tud.isFirstRow()
-                    || !(tud.isTableRenamed() || engine.isTableDropped(tud.getTableToken()) || isStaleWalAfterSwitch)) {
+                    || !(tud.isTableRenamed()
+                    || engine.isTableDropped(tud.getTableToken())
+                    || (TableModeGate.isStaleWalWriter(engine, tud.getWriter())
+                    && engine.getTableModeState(tud.getTableToken()).isDelta()))) {
                 // The cache lives as long as the TCP connection, but every HTTP request on that
                 // connection authenticates separately, so the identity that created this entry is
                 // not necessarily the identity writing now. Rebind it, otherwise the commit would

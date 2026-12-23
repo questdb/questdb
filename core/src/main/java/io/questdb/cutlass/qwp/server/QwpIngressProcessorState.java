@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableModeGate;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
@@ -2463,11 +2464,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         return isCommitted;
     }
 
-    // The part of commitBatchEntries() under the role-switch read lock: the role check, then each table's
+    // The part of commitBatchEntries() under the role-switch read lock: the role and mode checks, then each table's
     // sequencing, in the order the tables joined.
     private boolean commitBatchEntriesUnderFence(int n) {
         try {
             throwIfReadOnlyUnderFence();
+            // Refuse the whole batch before the first commit if one of its tables is switching to Delta.
+            for (int i = 0; i < n; i++) {
+                TableModeGate.checkWalWriterMode(engine, commitBatchEntries.getQuick(i).writer);
+            }
         } catch (Throwable th) {
             LOG.error().$('[').$(fd).$("] commit batch refused [firstSeq=").$(firstCommitBatchSequence)
                     .$(", lastSeq=").$(lastCommitBatchSequence)

@@ -24,6 +24,7 @@
 
 package io.questdb.cairo;
 
+import io.questdb.std.ObjHashSet;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -36,8 +37,16 @@ public final class TableModeGate {
 
     public static void checkNoSwitchPendingForCheckpoint(CairoEngine engine) {
         if (engine.getTableNameRegistry().hasPendingDeltaTableSwitch()) {
-            throw CairoException.tableModeTransition()
-                    .put("cannot create checkpoint while a Delta table switch is pending");
+            final ObjHashSet<TableToken> tableTokens = new ObjHashSet<>();
+            engine.getTableTokens(tableTokens, false);
+            for (int i = 0, n = tableTokens.size(); i < n; i++) {
+                final TableToken tableToken = tableTokens.get(i);
+                if (engine.getTableModeState(tableToken).isSwitchPending()) {
+                    throw CairoException.tableModeTransition()
+                            .put("cannot create checkpoint while a Delta table switch is pending [table=")
+                            .put(tableToken).put(']');
+                }
+            }
         }
     }
 

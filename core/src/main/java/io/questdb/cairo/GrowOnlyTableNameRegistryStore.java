@@ -71,8 +71,8 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
 
     /**
      * Records a table swap: drops {@code oldToken} and registers {@code newToken} under the same name in one
-     * durable step. Both records are appended and then made durable by one {@code sync}, so a crash cannot
-     * persist the drop without the add. REMOVE is written first so replay folds it before the ADD, matching
+     * durable step. The file length is published once, after both records, so neither a crash nor a failed write can
+     * record the drop without the add. REMOVE is written first so replay folds it before the ADD, matching
      * {@code reloadFromTablesFile}'s same-name repoint order.
      */
     public synchronized void logSwapTable(final TableToken oldToken, final TableToken newToken) {
@@ -80,8 +80,18 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
     }
 
     public synchronized void logSwapTable(final TableToken oldToken, final TableToken newToken, boolean isNewDelta) {
-        writeEntry(oldToken, OPERATION_REMOVE, false);
-        writeEntry(newToken, OPERATION_ADD, isNewDelta);
+        final long appendOffset = tableNameMemory.getAppendOffset();
+        try {
+            appendEntry(oldToken, OPERATION_REMOVE, false);
+            appendEntry(newToken, OPERATION_ADD, isNewDelta);
+        } catch (Throwable th) {
+            // The file length still ends before the first record. Append the next one there.
+            if (tableNameMemory.isOpen()) {
+                tableNameMemory.jumpTo(appendOffset);
+            }
+            throw th;
+        }
+        tableNameMemory.putLong(0L, tableNameMemory.getAppendOffset());
         tableNameMemory.sync(false);
     }
 
@@ -92,11 +102,8 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
         return this;
     }
 
-    protected void writeEntry(TableToken tableToken, int operation) {
-        writeEntry(tableToken, operation, false);
-    }
-
-    protected void writeEntry(TableToken tableToken, int operation, boolean isDelta) {
+    // Appends the record without publishing it: readers stop at the file length.
+    protected void appendEntry(TableToken tableToken, int operation, boolean isDelta) {
         final int tableType =
                 tableToken.isLiveView() ? TABLE_TYPE_LIVE_VIEW
                         : tableToken.isView() ? TABLE_TYPE_VIEW
@@ -118,6 +125,14 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
                 tableNameMemory.putLong(0);
             }
         }
+    }
+
+    protected void writeEntry(TableToken tableToken, int operation) {
+        writeEntry(tableToken, operation, false);
+    }
+
+    protected void writeEntry(TableToken tableToken, int operation, boolean isDelta) {
+        appendEntry(tableToken, operation, isDelta);
         tableNameMemory.putLong(0L, tableNameMemory.getAppendOffset());
     }
 }

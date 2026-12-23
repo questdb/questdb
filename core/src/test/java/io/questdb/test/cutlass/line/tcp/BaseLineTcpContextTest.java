@@ -368,6 +368,10 @@ abstract class BaseLineTcpContextTest extends AbstractCairoTest {
         context.init();
         Assert.assertFalse(context.invalid());
         Assert.assertEquals(FD, context.getFd());
+        startWriters();
+    }
+
+    protected void startWriters() {
         workerPool.start(LOG);
     }
 

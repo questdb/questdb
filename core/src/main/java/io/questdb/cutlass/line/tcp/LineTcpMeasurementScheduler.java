@@ -81,6 +81,8 @@ public class LineTcpMeasurementScheduler implements Closeable {
     static final int CLOSE_TUD_DEFERRED = 1;
     static final int CLOSE_TUD_KEEP = 2;
     static final int CLOSE_TUD_NOW = 0;
+    // Like CLOSE_TUD_NOW, but the table switches to Delta and refused the buffered rows.
+    static final int CLOSE_TUD_REFUSED = 3;
     private static final int DEFAULT_SHARED_JOB_COUNT = 2;
     private static final long DEFERRED_CLOSE_RETRY_DELAY_MS = 25L;
     private static final int MAX_DEFERRED_CLOSING_WAL_TUDS = 256;
@@ -340,17 +342,11 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 }
             } else if (tud.isWriterInError() || tud.getWriter() == null
                     || (tud.isWal() && tud.getWriter().getUncommittedRowCount() == 0
-                    && (tud.isTableRenamed()
-                    || (TableModeGate.isStaleWalWriter(engine, tud.getWriter())
-                    && engine.getTableModeState(tud.getTableToken()).isDelta())))) {
+                    && (tud.isTableRenamed() || TableModeGate.isStaleWalWriter(engine, tud.getWriter())))) {
                 TableUpdateDetails removed = ctx.removeTableUpdateDetails(measurementName);
                 assert tud == removed;
                 removed.close();
                 tud = getTableUpdateDetailsFromSharedArea(securityContext, netIoJob, ctx, parser);
-            } else if (tud.isWal() && TableModeGate.isStaleWalWriter(engine, tud.getWriter())) {
-                tud.setWriterInError();
-                tud.releaseWriter(false);
-                throw TableModeGate.staleWalWriterException(tud.getTableToken());
             }
         } catch (EntryUnavailableException ex) {
             // Table writer is locked or a Delta table switch is in progress.
@@ -412,6 +408,12 @@ public class LineTcpMeasurementScheduler implements Closeable {
             } catch (LineProtocolException ex) {
                 throw refusedLine(measurementName, ex.getFlyweightMessage());
             } catch (Throwable ex) {
+                if (ex instanceof CairoException ce && ce.isTableModeTransition()) {
+                    // The table switches to Delta and refused a new column.
+                    tud.setWriterInError();
+                    tud.releaseWriter(false);
+                    throw ce;
+                }
                 handleWriterException(measurementName, tud, ex);
             }
             return SCHEDULE_OK;
@@ -761,8 +763,12 @@ public class LineTcpMeasurementScheduler implements Closeable {
         if (!tud.getWriter().hasPendingDataToCommit()) {
             return CLOSE_TUD_NOW;
         }
+        final boolean isWalWriter = tud.getWriter().getWriteMode() == TableWriteMode.WAL_SEGMENTS;
         if (tud.tryCommitOnClose()) {
-            return CLOSE_TUD_NOW;
+            // A refused commit frees the writer.
+            return isWalWriter && tud.getWriter() == null && engine.getTableModeState(tud.getTableToken()).isDeltaOrSwitchPending()
+                    ? CLOSE_TUD_REFUSED
+                    : CLOSE_TUD_NOW;
         }
         if (!disconnect) {
             return CLOSE_TUD_KEEP;

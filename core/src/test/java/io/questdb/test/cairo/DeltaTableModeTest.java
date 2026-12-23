@@ -52,6 +52,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.str.LPSZ;
@@ -66,10 +67,14 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 
 public class DeltaTableModeTest extends AbstractCairoTest {
@@ -628,6 +633,36 @@ public class DeltaTableModeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLegacyDeltaWithMissingMetaDoesNotLoseConversionOfAnotherTable() throws Exception {
+        assertMemoryLeak(() -> {
+            TableToken token = createDelta();
+            execute("CREATE TABLE w (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("ALTER TABLE w SET TYPE BYPASS WAL");
+            replaceRegistryFlags(token, 0);
+            java.nio.file.Path meta = java.nio.file.Path.of(root, token.getDirName(), TableUtils.META_FILE_NAME);
+            java.nio.file.Path backup = java.nio.file.Path.of(root, token.getDirName(), "_meta.bak");
+            engine.releaseInactive();
+            engine.closeNameRegistry();
+            Files.move(meta, backup);
+            try {
+                engine.reloadTableNames(null);
+                engine.load();
+                Assert.assertFalse(engine.verifyTableName("w").isWal());
+                Assert.assertFalse(engine.isDeltaTable(token));
+            } finally {
+                Files.move(backup, meta);
+            }
+
+            // The next start does not convert anything: it reads what the previous one saved.
+            engine.releaseInactive();
+            engine.closeNameRegistry();
+            engine.reloadTableNames(null);
+            Assert.assertFalse("the conversion must be saved", engine.verifyTableName("w").isWal());
+            Assert.assertTrue("the legacy entry must stay unverified until _meta is back", engine.isDeltaTable(token));
+        });
+    }
+
+    @Test
     public void testModeStateSurvivesRenameAndDropUntilPurge() throws Exception {
         assertMemoryLeak(() -> {
             TableToken token = createDelta();
@@ -663,16 +698,58 @@ public class DeltaTableModeTest extends AbstractCairoTest {
             execute("CREATE TABLE w (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
             TableToken wal = engine.verifyTableName("w");
             Assert.assertEquals(TableModeState.WalSegments.INSTANCE, engine.getTableModeState(wal));
-            // persistDeltaFlag is a no-op while in-memory state is still WalSegments.
-            engine.getTableNameRegistry().persistDeltaFlag(wal);
-            Assert.assertTrue(engine.reloadTableNames());
-            Assert.assertFalse(engine.isDeltaTable(wal));
-
-            engine.getTableNameRegistry().setTableModeState(wal, TableModeState.DeltaRuns.INSTANCE);
+            // The caller has converted the table on disk, so the flag is written whatever the in-memory state is.
             engine.getTableNameRegistry().persistDeltaFlag(wal);
             Assert.assertTrue(engine.reloadTableNames());
             Assert.assertTrue(engine.isDeltaTable(wal));
             engine.reconcileTableNameRegistryState();
+        });
+    }
+
+    @Test
+    public void testPersistDeltaFlagKeepsTableWhenRegistryFileCannotGrow() throws Exception {
+        final AtomicBoolean isFull = new AtomicBoolean();
+        final AtomicLong lengthAtFailure = new AtomicLong();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean allocate(long fd, long allocatedSize, long size) {
+                if (isFull.get()) {
+                    // What a process that dies here leaves behind.
+                    lengthAtFailure.set(readRegistryLength());
+                    return false;
+                }
+                return super.allocate(fd, allocatedSize, size);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE w (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            TableToken wal = engine.verifyTableName("w");
+            // Reopen the registry file through this facade.
+            engine.closeNameRegistry();
+            engine.reloadTableNames(null);
+            // Every call adds the same two records, so the file fills up at different points of them.
+            final TableNameRegistry registry = engine.getTableNameRegistry();
+            int failures = 0;
+            for (int i = 0; i < 400; i++) {
+                final long length = readRegistryLength();
+                isFull.set(true);
+                try {
+                    registry.persistDeltaFlag(wal);
+                    continue;
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "No space left");
+                    failures++;
+                } finally {
+                    isFull.set(false);
+                }
+                Assert.assertEquals("neither record may be visible at the failure", length, lengthAtFailure.get());
+                Assert.assertEquals("neither record may be visible after the failure", length, readRegistryLength());
+                assertRegistered(wal);
+                // The next records replace the failed ones.
+                registry.persistDeltaFlag(wal);
+                assertRegistered(wal);
+            }
+            Assert.assertTrue("the file had to grow too rarely [failures=" + failures + ']', failures > 3);
         });
     }
 
@@ -914,9 +991,25 @@ public class DeltaTableModeTest extends AbstractCairoTest {
         }
     }
 
+    private static void assertRegistered(TableToken token) {
+        try (TableNameRegistryRO registry = new TableNameRegistryRO(engine, new TableFlagResolverImpl(configuration.getSystemTableNamePrefix().toString()))) {
+            registry.reload();
+            Assert.assertEquals(token, registry.getTableToken(token.getTableName()));
+            Assert.assertFalse(registry.isTableDropped(token));
+        }
+    }
+
     private static TableToken createDelta() throws Exception {
         execute("CREATE TABLE d (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY DELTA");
         return engine.verifyTableName("d");
+    }
+
+    private static long readRegistryLength() {
+        try (RandomAccessFile file = new RandomAccessFile(java.nio.file.Path.of(root, "tables.d.0").toFile(), "r")) {
+            return Long.reverseBytes(file.readLong());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private static long replaceRegistryFlags(TableToken token, long flags) {

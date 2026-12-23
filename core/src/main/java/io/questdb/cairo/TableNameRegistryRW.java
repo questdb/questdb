@@ -120,8 +120,7 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             final TableToken liveToken = item.getToken();
             if (liveToken.getTableId() == tableToken.getTableId()
                     && liveToken.isWal()
-                    && liveToken.getType() == TableToken.Type.TABLE
-                    && getTableModeState(liveToken).isDeltaOrSwitchPending()) {
+                    && liveToken.getType() == TableToken.Type.TABLE) {
                 nameStore.logSwapTable(liveToken, liveToken, true);
             }
         }

@@ -207,7 +207,11 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
     private boolean onRequest(int operation, LineTcpConnectionContext context, IODispatcher<LineTcpConnectionContext> dispatcher) {
         if (operation == IOOperation.HEARTBEAT) {
             context.doMaintenance(millisecondClock.getTicks());
-            dispatcher.registerChannel(context, IOOperation.HEARTBEAT);
+            if (context.isModeTransitionDisconnect()) {
+                dispatcher.disconnect(context, DISCONNECT_REASON_UNKNOWN_OPERATION);
+            } else {
+                dispatcher.registerChannel(context, IOOperation.HEARTBEAT);
+            }
             return false;
         }
         final int res = handleIO(context, dispatcher);

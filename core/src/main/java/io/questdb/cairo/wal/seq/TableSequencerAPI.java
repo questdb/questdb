@@ -250,6 +250,20 @@ public class TableSequencerAPI implements QuietCloseable {
         }
     }
 
+    /**
+     * Returns the txn of the SWITCH in the table's log, or -1 when the log has none. For a table that is not registered
+     * yet: opening its sequencer cannot publish the pending switch, because the registry has no entry for it.
+     */
+    public long getDeltaTableSwitchTxn(TableToken tableToken) {
+        try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.READ)) {
+            try {
+                return sequencer.getDeltaTableSwitchTxn();
+            } finally {
+                sequencer.unlockRead();
+            }
+        }
+    }
+
     public CairoEngine getEngine() {
         return engine;
     }
@@ -452,7 +466,7 @@ public class TableSequencerAPI implements QuietCloseable {
      */
     public long acceptDeltaStructureTxn(TableToken token, long txn, long structureVersion, AlterOperation change,
                                         int walId, int segmentId, int segmentTxn) {
-        return nextStructureTxn(token, structureVersion, change, true, true, walId, segmentId, segmentTxn, txn);
+        return nextStructureTxn(token, structureVersion, change, true, walId, segmentId, segmentTxn, txn);
     }
 
     public void finishDeltaRecovery(TableToken token, long appliedTxn) {
@@ -485,27 +499,8 @@ public class TableSequencerAPI implements QuietCloseable {
         }
     }
 
-    public long nextDeltaStructureTxn(final TableToken tableToken, long structureVersion, AlterOperation alterOp) {
-        return nextStructureTxn(tableToken, structureVersion, alterOp, true);
-    }
-
-    /**
-     * Retains the local schema codec/log while publishing the SCHEMA frame's pack address.
-     */
-    public long nextDeltaStructureTxn(final TableToken tableToken, long structureVersion, AlterOperation alterOp, int walId, int segmentId, int segmentTxn) {
-        return nextStructureTxn(tableToken, structureVersion, alterOp, true, true, walId, segmentId, segmentTxn);
-    }
-
     public long nextStructureTxn(final TableToken tableToken, long structureVersion, AlterOperation alterOp) {
-        return nextStructureTxn(tableToken, structureVersion, alterOp, false);
-    }
-
-    private long nextStructureTxn(final TableToken tableToken, long structureVersion, AlterOperation alterOp, boolean delta) {
-        return nextStructureTxn(tableToken, structureVersion, alterOp, delta, false, -1, -1, -1);
-    }
-
-    private long nextStructureTxn(final TableToken tableToken, long structureVersion, AlterOperation alterOp, boolean delta, boolean isPacked, int walId, int segmentId, int segmentTxn) {
-        return nextStructureTxn(tableToken, structureVersion, alterOp, delta, isPacked, walId, segmentId, segmentTxn, 0);
+        return nextStructureTxn(tableToken, structureVersion, alterOp, false, -1, -1, -1, 0);
     }
 
     private long nextStructureTxn(
@@ -513,7 +508,6 @@ public class TableSequencerAPI implements QuietCloseable {
             long structureVersion,
             AlterOperation alterOp,
             boolean delta,
-            boolean isPacked,
             int walId,
             int segmentId,
             int segmentTxn,
@@ -536,13 +530,9 @@ public class TableSequencerAPI implements QuietCloseable {
                 } else {
                     TableModeGate.checkWalWriteAllowed(engine, tableSequencer.getTableToken(), "WAL schema changes are not supported for Delta tables");
                 }
-                if (reservedTxn != 0) {
-                    txn = tableSequencer.acceptDeltaStructureTxn(reservedTxn, structureVersion, alterOp, walId, segmentId, segmentTxn);
-                } else {
-                    txn = isPacked
-                            ? tableSequencer.nextDeltaStructureTxn(structureVersion, alterOp, walId, segmentId, segmentTxn)
-                            : tableSequencer.nextStructureTxn(structureVersion, alterOp);
-                }
+                txn = reservedTxn != 0
+                        ? tableSequencer.acceptDeltaStructureTxn(reservedTxn, structureVersion, alterOp, walId, segmentId, segmentTxn)
+                        : tableSequencer.nextStructureTxn(structureVersion, alterOp);
             } finally {
                 tableSequencer.unlockWrite();
             }
@@ -739,9 +729,11 @@ public class TableSequencerAPI implements QuietCloseable {
                         || engine.getTableModeState(token).isDelta()) {
                     continue;
                 }
-                if (hasPotentialPendingDeltaSwitch(ff, path, root, token, header)) {
-                    try (TableSequencerImpl sequencer = openSequencerLocked(token, SequencerLockType.WRITE)) {
-                        sequencer.unlockWrite();
+                // The first open of a sequencer restores the switch, so a log that the scan cannot read is safe to
+                // skip. An open sequencer does not read its log again, so it is always reloaded.
+                if (seqRegistry.containsKey(token.getDirName()) || hasPotentialPendingDeltaSwitch(ff, path, root, token, header)) {
+                    try {
+                        reload(token);
                     } catch (CairoException ex) {
                         if (ex.isTableDropped() || ex.isFileCannotRead()) {
                             continue;

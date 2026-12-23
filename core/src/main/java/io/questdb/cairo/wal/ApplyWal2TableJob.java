@@ -1380,45 +1380,27 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         .$(", baseTable=").$safe(currentDefinition.getBaseTableName())
                         .I$();
             } else {
-                boolean appliedDefinition = true;
-                if (info.isBaseTableChange()) {
-                    final String targetBaseName = Chars.toString(info.getBaseTableName());
-                    final TableToken targetBaseToken = engine.getTableTokenIfExists(targetBaseName);
-                    if (targetBaseToken != null && engine.getTableModeState(targetBaseToken).isDeltaOrSwitchPending()) {
-                        appliedDefinition = false;
-                        if (state != null) {
-                            state.recordSkippedColumnMappingDefinition(seqTxn);
-                            state.markAsInvalid("base table is a Delta table");
-                        }
-                        LOG.error().$("skipping materialized view base table change to Delta table [view=").$(viewToken)
-                                .$(", seqTxn=").$(seqTxn)
-                                .$(", baseTable=").$safe(targetBaseName)
-                                .I$();
-                    } else {
-                        writer.setMatViewSql(currentDefinition, targetBaseName, Chars.toString(info.getMatViewSql()), seqTxn);
-                    }
-                } else {
-                    writer.setMatViewSql(currentDefinition, Chars.toString(info.getBaseTableName()), Chars.toString(info.getMatViewSql()), seqTxn);
+                // Installed even when a changed base is, or is becoming, a Delta table: that depends on the node's timing,
+                // and every node must hold the same definition. The base change left the view invalid, and REFRESH ...
+                // RESUME and REFRESH ... FULL refuse a Delta base.
+                writer.setMatViewSql(currentDefinition, Chars.toString(info.getBaseTableName()), Chars.toString(info.getMatViewSql()), seqTxn);
+                if (state != null) {
+                    state.recordAppliedColumnMappingDefinition(seqTxn);
                 }
-                if (appliedDefinition) {
-                    if (state != null) {
-                        state.recordAppliedColumnMappingDefinition(seqTxn);
-                    }
-                    LOG.info().$("applied materialized view definition [view=").$(viewToken)
-                            .$(", seqTxn=").$(seqTxn)
-                            .$(", baseTable=").$safe(info.getBaseTableName())
-                            .$(", baseTableChange=").$(info.isBaseTableChange())
-                            .I$();
-                    // A base column change that applied after the statement validated the SQL can switch a bare name of
-                    // the SQL, and nothing checked the SQL against it yet. The guard checks it before the refreshes that
-                    // wait for the definition wake below.
-                    matViewBareNameGuard.afterDefinitionApplied(
-                            viewToken,
-                            info.getBaseTableName(),
-                            info.getBaseTableId(),
-                            info.getBaseStructureVersion()
-                    );
-                }
+                LOG.info().$("applied materialized view definition [view=").$(viewToken)
+                        .$(", seqTxn=").$(seqTxn)
+                        .$(", baseTable=").$safe(info.getBaseTableName())
+                        .$(", baseTableChange=").$(info.isBaseTableChange())
+                        .I$();
+                // A base column change that applied after the statement validated the SQL can switch a bare name of
+                // the SQL, and nothing checked the SQL against it yet. The guard checks it before the refreshes that
+                // wait for the definition wake below.
+                matViewBareNameGuard.afterDefinitionApplied(
+                        viewToken,
+                        info.getBaseTableName(),
+                        info.getBaseTableId(),
+                        info.getBaseStructureVersion()
+                );
             }
             // The refreshes that deferred on the event, and a FULL that parked on it, can run now. They are woken here,
             // before the rest of the batch, which can fail, or end without the batch end's redelivery.
@@ -2083,6 +2065,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         }
                         writerTxn = writer.getSeqTxn();
                         dirtyWriterTxn = writer.getAppliedSeqTxn();
+                        if (isDelta) {
+                            // Under the writer lock: once another worker finishes the switch, direct Delta commits
+                            // advance writerTxn, and a later update here would move it back.
+                            engine.getTableSequencerAPI().updateWriterTxns(updatedToken, writerTxn, dirtyWriterTxn);
+                        }
                     }
                 } catch (EntryUnavailableException tableBusy) {
                     // Nothing applied this notification, and the queue slot it came on is already consumed.
@@ -2141,11 +2128,16 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     Misc.free(writer);
                 }
                 if (isDelta) {
-                    // Advance writerTxn before finishSwitch admits direct Delta commits, so a
-                    // concurrent Delta commit cannot be regressed by a late updateWriterTxns call.
-                    engine.getTableSequencerAPI().updateWriterTxns(updatedToken, writerTxn, dirtyWriterTxn);
                     if (!engine.isTableDropped(updatedToken)) {
-                        engine.getDeltaTableCoordinator().finishSwitch(updatedToken);
+                        try {
+                            engine.getDeltaTableCoordinator().finishSwitch(updatedToken);
+                        } catch (EntryUnavailableException tableBusy) {
+                            // Not a reason to suspend the table: CheckWalTransactionsJob notifies it again while the
+                            // switch is pending.
+                            LOG.info().$("Delta table switch waits for the table writer [table=").$(updatedToken)
+                                    .$(", reason=").$safe(tableBusy.getReason())
+                                    .I$();
+                        }
                     }
                     if (queueDriven && txnTracker.isIdleEpochRequested()) {
                         engine.notifyWalTxnCommitted(updatedToken);

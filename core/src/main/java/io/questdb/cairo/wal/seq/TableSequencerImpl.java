@@ -461,11 +461,6 @@ public class TableSequencerImpl implements TableSequencer {
         return metadata.getMetadataVersion() == structureVersion;
     }
 
-    public long nextDeltaStructureTxn(long expectedStructureVersion, TableMetadataChange change, int walId, int segmentId, int segmentTxn) {
-        PackTransport.checkAppend(getPackStartTxn(), lastTxn() + 1, walId, segmentId, segmentTxn);
-        return nextStructureTxn(expectedStructureVersion, change, walId, segmentId, segmentTxn);
-    }
-
     @Override
     public long nextStructureTxn(long expectedStructureVersion, TableMetadataChange change) {
         // Activation is at the next txn; restored history must be complete before primary appends resume.
@@ -1049,10 +1044,11 @@ public class TableSequencerImpl implements TableSequencer {
         final boolean isDurableMode = CommitMode.isPowerLossDurable(engine.getConfiguration().getCommitMode());
         final long orphanSweepMark = isDurableMode ? seqTxnTracker.snapshotOrphanSweepMark() : 0;
         try {
+            // Refuse writes before the SWITCH is written. Its syncs take long enough for a multi-table batch to pass
+            // its checks, commit other tables, and then fail on this one.
+            engine.getTableNameRegistry().setTableModeState(tableToken, new TableModeState.SwitchPending(previousTxn + 1));
             final long txn = tableTransactionLog.addDeltaTableSwitchEntry(metadata.getMetadataVersion(), timestamp);
-            // Publish SwitchPending as soon as SWITCH is committed, before the header boundary sync,
-            // so concurrent ingress and DDL see it immediately.
-            engine.getTableNameRegistry().setTableModeState(tableToken, new TableModeState.SwitchPending(txn));
+            assert txn == previousTxn + 1;
             // Persist after the accepted SWITCH: a boundary ahead of an unaccepted control could
             // reinterpret later ordinary WAL writes.
             tableTransactionLog.setPackStartTxn(txn + 1);
@@ -1062,6 +1058,7 @@ public class TableSequencerImpl implements TableSequencer {
             return txn;
         } catch (Throwable th) {
             if (lastTxn() == previousTxn) {
+                engine.getTableNameRegistry().setTableModeState(tableToken, TableModeState.WalSegments.INSTANCE);
                 distressed = true;
             }
             seqTxnTracker.fenceDurableFrontier(th);
@@ -1070,7 +1067,6 @@ public class TableSequencerImpl implements TableSequencer {
             // A header-sync failure can occur after SWITCH has become visible in _txnlog.
             final long currentTxn = lastTxn();
             if (currentTxn > previousTxn) {
-                engine.getTableNameRegistry().setTableModeState(tableToken, new TableModeState.SwitchPending(currentTxn));
                 notifyTxnCommitted(currentTxn);
                 engine.getWalListener().nonDataTxnCommitted(tableToken, currentTxn, timestamp);
             }
@@ -1090,6 +1086,31 @@ public class TableSequencerImpl implements TableSequencer {
             throw CairoException.critical(0).put("unexpected Delta publication fence [table=").put(tableToken).put(", txn=").put(txn).put(']');
         }
         deltaReservedTxn = 0;
+    }
+
+    /**
+     * Returns the txn of the SWITCH in this table's log, or -1 when the log has none. Validates a SWITCH tail, so a
+     * malformed record fails here.
+     */
+    long getDeltaTableSwitchTxn() {
+        final long txn = tableTransactionLog.lastTxn();
+        if (txn > 0 && tableTransactionLog.isDeltaTableSwitchTail()) {
+            try (
+                    TableSequencerCursorHolder holder = new TableSequencerCursorHolder();
+                    TransactionLogCursor cursor = getTransactionLogCursor(txn - 1, holder)
+            ) {
+                if (!cursor.hasNext()) {
+                    throw CairoException.critical(0).put("missing committed sequencer tail");
+                }
+                final int walId = cursor.getWalId();
+                PackTransport.validateRecord(cursor.getTxn(), tableTransactionLog.getPackStartTxn(), walId, cursor.getSegmentId(), cursor.getSegmentTxn());
+                if (walId == WalUtils.DELTA_TABLE_SWITCH_WAL_ID) {
+                    return txn;
+                }
+            }
+        }
+        final long packStartTxn = tableTransactionLog.getPackStartTxn();
+        return packStartTxn > 1 && txn >= packStartTxn - 1 ? packStartTxn - 1 : -1;
     }
 
     long getPackStartTxn() {
@@ -1141,35 +1162,11 @@ public class TableSequencerImpl implements TableSequencer {
     }
 
     private void readDeltaTableSwitch() {
-        final long txn = tableTransactionLog.lastTxn();
-        long switchTxn = -1;
-        // Always validate a SWITCH tail (even on an already-Delta table) so malformed
-        // SWITCH records fail on reopen. Only non-Delta tables restore SwitchPending.
-        if (txn > 0 && tableTransactionLog.isDeltaTableSwitchTail()) {
-            try (
-                    TableSequencerCursorHolder holder = new TableSequencerCursorHolder();
-                    TransactionLogCursor cursor = getTransactionLogCursor(txn - 1, holder)
-            ) {
-                if (!cursor.hasNext()) {
-                    throw CairoException.critical(0).put("missing committed sequencer tail");
-                }
-                final int walId = cursor.getWalId();
-                PackTransport.validateRecord(cursor.getTxn(), tableTransactionLog.getPackStartTxn(), walId, cursor.getSegmentId(), cursor.getSegmentTxn());
-                if (walId == WalUtils.DELTA_TABLE_SWITCH_WAL_ID) {
-                    switchTxn = txn;
-                }
-            }
-        }
-        if (engine.getTableModeState(tableToken).isDelta()) {
-            return;
-        }
-        if (switchTxn < 0) {
-            final long packStartTxn = tableTransactionLog.getPackStartTxn();
-            if (packStartTxn > 1 && txn >= packStartTxn - 1) {
-                switchTxn = packStartTxn - 1;
-            }
-        }
-        if (switchTxn > 0 && !engine.getConfiguration().isReadOnlyInstance()) {
+        // Runs for a Delta table too: it validates the SWITCH tail.
+        final long switchTxn = getDeltaTableSwitchTxn();
+        if (switchTxn > 0
+                && !engine.getTableModeState(tableToken).isDelta()
+                && !engine.getConfiguration().isReadOnlyInstance()) {
             if (tableTransactionLog.getPackStartTxn() == 0) {
                 // SWITCH can survive a crash before its transport header is flushed.
                 // The accepted control fixes the boundary on reopen.

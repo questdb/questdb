@@ -1447,6 +1447,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 tableNameRegistry.reload();
                 new RecoveryCoordinator(this).recover();
                 checkpointAgent.completeRecovery();
+                tableSequencerAPI.recoverPendingDeltaTableSwitches();
             }
         } catch (Throwable th) {
             handleDataSyncFailure(th);
@@ -3769,6 +3770,8 @@ public class CairoEngine implements Closeable, WriterSource {
         // Convert tables to WAL/non-WAL, if necessary.
         final ObjList<TableToken> convertedTables = TableConverter.convertTables(this, tableSequencerAPI, tableFlagResolver, tableNameRegistry);
         tableNameRegistry.reload(convertedTables);
+        // The reload forgets the pending switches that completeInit() restored.
+        tableSequencerAPI.recoverPendingDeltaTableSwitches();
         liveViewStateStore = createLiveViewStateStore();
         matViewStateStore = createMatViewStateStore();
         viewStateStore = new ViewStateStoreImpl(this);

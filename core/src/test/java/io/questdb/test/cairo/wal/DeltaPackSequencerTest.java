@@ -33,6 +33,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.cairo.vm.api.MemoryCMARW;
@@ -1043,8 +1044,7 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
             execute("CREATE TABLE d (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA");
             TableToken token = engine.verifyTableName("d");
             TableSequencerAPI api = engine.getTableSequencerAPI();
-            api.setPackStartTxn(token, 1);
-            Assert.assertThrows(CairoException.class, () -> api.setPackStartTxn(token, 2));
+            Assert.assertEquals(1, api.getPackStartTxn(token));
             long txn = api.reserveDeltaTxn(token, 0, 0);
             CairoException invalidOffset = Assert.assertThrows(CairoException.class,
                     () -> api.acceptDeltaPackTxn(token, txn, 0, 1, 0, 0, 10_000_000_001L, 1, 1, 1));
@@ -1055,29 +1055,32 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
             AlterOperationBuilder builder = new AlterOperationBuilder().ofAddColumn(0, token, token.getTableId());
             builder.ofAddColumn("extra", 0, ColumnType.LONG, 0, false, (byte) 0, 0);
             try (AlterOperation alter = builder.build()) {
-                Assert.assertThrows(CairoException.class, () -> api.nextDeltaStructureTxn(token, 0, alter));
-                for (int[] coordinates : new int[][]{
-                        {DROP_TABLE_WAL_ID, 0, 4},
-                        {DELTA_TABLE_SWITCH_WAL_ID, 0, 4},
-                        {0, 0, 0},
-                        {0, 0, 1},
-                        {0, 0, 2},
-                        {0, 0, 3}
-                }) {
-                    CairoException error = Assert.assertThrows(CairoException.class,
-                            () -> api.nextDeltaStructureTxn(token, 0, alter, coordinates[0], coordinates[1], coordinates[2]));
-                    TestUtils.assertContains(error.getFlyweightMessage(), coordinates[0] < 0
-                            ? "pack transport is not active"
-                            : "invalid local event coordinates");
-                    if (coordinates[0] == 0) {
-                        TestUtils.assertContains(error.getFlyweightMessage(), "offset8=" + coordinates[2]);
+                long schemaTxn = api.reserveDeltaTxn(token, 0, 1);
+                try {
+                    for (int[] coordinates : new int[][]{
+                            {DROP_TABLE_WAL_ID, 0, 4},
+                            {0, 0, 0},
+                            {0, 0, 1},
+                            {0, 0, 2},
+                            {0, 0, 3}
+                    }) {
+                        CairoException error = Assert.assertThrows(CairoException.class,
+                                () -> api.acceptDeltaStructureTxn(token, schemaTxn, 0, alter, coordinates[0], coordinates[1], coordinates[2]));
+                        TestUtils.assertContains(error.getFlyweightMessage(), coordinates[0] < 0
+                                ? "pack transport is not active"
+                                : "invalid local event coordinates");
+                        if (coordinates[0] == 0) {
+                            TestUtils.assertContains(error.getFlyweightMessage(), "offset8=" + coordinates[2]);
+                        }
+                        Assert.assertEquals(1, api.lastTxn(token));
+                        Assert.assertEquals(0, api.getTxnTracker(token).getStructureVersion());
                     }
-                    Assert.assertEquals(1, api.lastTxn(token));
-                    Assert.assertEquals(0, api.getTxnTracker(token).getStructureVersion());
+                    Assert.assertEquals(2, api.acceptDeltaStructureTxn(token, schemaTxn, 0, alter, -1, -1, -1));
+                } finally {
+                    api.finishDeltaTxn(token, schemaTxn);
                 }
-                Assert.assertEquals(2, api.nextDeltaStructureTxn(token, 0, alter, -1, -1, -1));
                 // A stale writer must reload metadata; it cannot publish a second schema change.
-                Assert.assertEquals(TableSequencer.NO_TXN, api.nextDeltaStructureTxn(token, 0, alter, 0, 2, 4));
+                Assert.assertThrows(TableReferenceOutOfDateException.class, () -> api.reserveDeltaTxn(token, 0, 2));
             }
             Assert.assertEquals(1, api.getTxnTracker(token).getStructureVersion());
             Assert.assertTrue(api.releaseAll());

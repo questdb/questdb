@@ -85,6 +85,11 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
 
         @Override
         public void msync(long addr, long len, boolean async) {
+            if (failSwitchWriteOf != null) {
+                modeDuringSwitchWrite = engine.getTableModeState(failSwitchWriteOf);
+                failSwitchWriteOf = null;
+                throw CairoException.critical(0).put("injected switch write failure");
+            }
             if (snapshotSyncArmed) {
                 snapshotSyncArmed = false;
                 failSnapshotSync = false;
@@ -113,8 +118,10 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
     private static String failOpenPath;
     private static boolean failProvider;
     private static boolean failSnapshotSync;
+    private static TableToken failSwitchWriteOf;
     private static String failurePath;
     private static int hookCalls;
+    private static TableModeState modeDuringSwitchWrite;
     private static int skipFdatasyncCount;
     private static boolean snapshotSyncArmed;
     private static long switchCommitPackStartTxn;
@@ -177,7 +184,9 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
         failOpenPath = null;
         failProvider = false;
         failSnapshotSync = false;
+        failSwitchWriteOf = null;
         failurePath = null;
+        modeDuringSwitchWrite = null;
         skipFdatasyncCount = 0;
         snapshotSyncArmed = false;
         switchCommitPackStartTxn = -1;
@@ -206,8 +215,28 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFailedSwitchWriteReturnsTableToWalV1() throws Exception {
+        testFailedSwitchWrite(0);
+    }
+
+    @Test
+    public void testFailedSwitchWriteReturnsTableToWalV2() throws Exception {
+        testFailedSwitchWrite(2);
+    }
+
+    @Test
     public void testInterruptedMetadataSwap() throws Exception {
         testPublicationFailure("_meta.swp");
+    }
+
+    @Test
+    public void testPendingSwitchSurvivesBootV1() throws Exception {
+        testPendingSwitchSurvivesBoot(0);
+    }
+
+    @Test
+    public void testPendingSwitchSurvivesBootV2() throws Exception {
+        testPendingSwitchSurvivesBoot(2);
     }
 
     @Test
@@ -474,6 +503,52 @@ public class DeltaTableSwitchRecoveryTest extends AbstractCairoTest {
             assertCompleted(token, seqTxn);
             Assert.assertEquals("the boundary must be set before the table commits the switch", seqTxn + 1, switchCommitPackStartTxn);
             Assert.assertEquals(seqTxn + 1, engine.getTableSequencerAPI().getPackStartTxn(token));
+        });
+    }
+
+    private void testFailedSwitchWrite(int journalPartSize) throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, journalPartSize);
+            TableToken token = createTable();
+            failSwitchWriteOf = token;
+            CairoException error = Assert.assertThrows(CairoException.class, () -> engine.getDeltaTableCoordinator().beginSwitch(token));
+            TestUtils.assertContains(error.getFlyweightMessage(), "injected switch write failure");
+            Assert.assertEquals("writes must be refused before the SWITCH is durable", new TableModeState.SwitchPending(1), modeDuringSwitchWrite);
+
+            // No SWITCH was accepted, so the table goes on as a WAL table.
+            Assert.assertEquals(TableModeState.WalSegments.INSTANCE, engine.getTableModeState(token));
+            Assert.assertEquals(0, engine.getTableSequencerAPI().lastTxn(token));
+            execute("INSERT INTO x VALUES ('a', '2020-01-01')");
+            drainWalQueue();
+            assertQuery("SELECT sym FROM x").expectSize().returns("sym\na\n");
+            Assert.assertEquals(2, engine.getDeltaTableCoordinator().beginSwitch(token));
+            Assert.assertEquals(new TableModeState.SwitchPending(2), engine.getTableModeState(token));
+        });
+    }
+
+    private void testPendingSwitchSurvivesBoot(int journalPartSize) throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, journalPartSize);
+            TableToken token = createTable();
+            long seqTxn = engine.getDeltaTableCoordinator().beginSwitch(token);
+            dropWalTxnNotifications();
+            Assert.assertTrue(engine.getTableSequencerAPI().releaseAll());
+            engine.closeNameRegistry();
+            engine.reloadTableNames(null);
+            Assert.assertEquals(TableModeState.WalSegments.INSTANCE, engine.getTableModeState(token));
+
+            // completeInit() restores the switch and leaves the sequencer open. Then load() reloads the registry.
+            engine.getTableSequencerAPI().recoverPendingDeltaTableSwitches();
+            Assert.assertEquals(new TableModeState.SwitchPending(seqTxn), engine.getTableModeState(token));
+            engine.load();
+            Assert.assertEquals(new TableModeState.SwitchPending(seqTxn), engine.getTableModeState(token));
+            Assert.assertThrows(CairoException.class, () -> execute("INSERT INTO x VALUES ('a', '2020-01-01')"));
+
+            drainWalQueue();
+            assertCompleted(token, seqTxn);
+            engine.closeNameRegistry();
+            engine.reloadTableNames(null);
+            Assert.assertEquals("tables.d must carry the Delta flag", TableModeState.DeltaRuns.INSTANCE, engine.getTableModeState(token));
         });
     }
 

@@ -318,6 +318,14 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * object-store upload.
      */
     public void commitAll(CommittedTxnConsumer consumer) throws Throwable {
+        // Refuse every table before the first commit if one of them is switching to Delta.
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
+            if (!tud.isDropped() && !tud.isFirstRow()) {
+                TableModeGate.checkWalWriterMode(engine, tud.getWriter());
+            }
+        }
         if (hasMultiTableStagedWriters()) {
             commitAllWithStagedWriters(consumer);
             return;

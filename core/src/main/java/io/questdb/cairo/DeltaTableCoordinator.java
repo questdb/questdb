@@ -84,12 +84,7 @@ public final class DeltaTableCoordinator {
         if (metadata.getTtlHoursOrMonths() != 0) {
             throw CairoException.nonCritical().put("TTL is not supported for Delta tables");
         }
-        if (configuration.getFilesFacade().exists(
-                scratch.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.CONVERT_FILE_NAME).$()
-        )) {
-            throw CairoException.nonCritical().put("table already has a pending type conversion");
-        }
-        if (tx.hasDeltaState() || tx.hasUploadedPartitions()) {
+        if (tx.hasDeltaState()) {
             throw CairoException.nonCritical().put("Delta conversion requires a local table without cold-storage or Delta partition state");
         }
         for (int i = 0, n = tx.getPartitionCount(); i < n; i++) {
@@ -281,6 +276,22 @@ public final class DeltaTableCoordinator {
         runSwitchUnderGate(tableToken, false);
     }
 
+    public void validateTableStructure(TableStructure struct) {
+        if (struct.getWriteMode() != TableWriteMode.DELTA_RUNS) {
+            throw CairoException.nonCritical().put("unsupported table write mode: ").put(struct.getWriteMode());
+        }
+        if (!struct.isWalEnabled() || !PartitionBy.isPartitioned(struct.getPartitionBy()) || struct.getTimestampIndex() < 0) {
+            throw CairoException.nonCritical().put("Delta tables require WAL sequencing, partitioning and a designated timestamp");
+        }
+        if (struct.isView() || struct.isMatView() || struct.isLiveView()) {
+            throw CairoException.nonCritical().put("Delta mode is only supported for regular tables");
+        }
+        if (struct.getTtlHoursOrMonths() != 0) {
+            throw CairoException.nonCritical().put("TTL is not supported for Delta tables");
+        }
+        engine.validateDeltaTableCreation(struct);
+    }
+
     private long runSwitchUnderGate(TableToken tableToken, boolean commitSwitch) {
         final Lock roleLock = engine.getRoleSwitchReadLock();
         roleLock.lock();
@@ -322,22 +333,6 @@ public final class DeltaTableCoordinator {
         }
     }
 
-    public void validateTableStructure(TableStructure struct) {
-        if (struct.getWriteMode() != TableWriteMode.DELTA_RUNS) {
-            throw CairoException.nonCritical().put("unsupported table write mode: ").put(struct.getWriteMode());
-        }
-        if (!struct.isWalEnabled() || !PartitionBy.isPartitioned(struct.getPartitionBy()) || struct.getTimestampIndex() < 0) {
-            throw CairoException.nonCritical().put("Delta tables require WAL sequencing, partitioning and a designated timestamp");
-        }
-        if (struct.isView() || struct.isMatView() || struct.isLiveView()) {
-            throw CairoException.nonCritical().put("Delta mode is only supported for regular tables");
-        }
-        if (struct.getTtlHoursOrMonths() != 0) {
-            throw CairoException.nonCritical().put("TTL is not supported for Delta tables");
-        }
-        engine.validateDeltaTableCreation(struct);
-    }
-
     private TableToken validateSwitchBasic(TableToken tableToken) {
         final TableToken current = engine.verifyTableToken(tableToken);
         if (engine.isReadOnlyMode()) {
@@ -368,6 +363,16 @@ public final class DeltaTableCoordinator {
         final CairoConfiguration configuration = engine.getConfiguration();
         try (TableReader reader = engine.getReader(current); Path path = new Path()) {
             final TxReader tx = reader.getTxFile();
+            // Checked only here: neither may stop a node from applying an accepted SWITCH. The apply clears an upload
+            // mark, and a leftover conversion request never touches a Delta table.
+            if (configuration.getFilesFacade().exists(
+                    path.of(configuration.getDbRoot()).concat(current).concat(WalUtils.CONVERT_FILE_NAME).$()
+            )) {
+                throw CairoException.nonCritical().put("table already has a pending type conversion");
+            }
+            if (tx.hasUploadedPartitions()) {
+                throw CairoException.nonCritical().put("Delta conversion requires a local table without cold-storage or Delta partition state");
+            }
             validateTableLayoutForSwitch(configuration, current, reader.getMetadata(), tx, path);
             outAppliedSeqTxn[0] = tx.getSeqTxn();
             return tx.getColumnStructureVersion();

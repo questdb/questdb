@@ -38,6 +38,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
@@ -171,11 +172,11 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
     }
 
     @Override
-    public void writeEntry(TableToken tableToken, int operation, boolean isDelta) {
+    protected void appendEntry(TableToken tableToken, int operation, boolean isDelta) {
         if (!isLocked()) {
             throw CairoException.critical(0).put("table registry is not locked");
         }
-        super.writeEntry(tableToken, operation, isDelta);
+        super.appendEntry(tableToken, operation, isDelta);
     }
 
     private static boolean isDelta(@Nullable ConcurrentHashMap<TableModeState> dirNameToModeStateMap, TableToken token) {
@@ -249,6 +250,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
             Map<CharSequence, TableToken> nameTableTokenMap,
             Map<CharSequence, ReverseTableMapItem> reverseNameMap,
             @Nullable ConcurrentHashMap<TableModeState> dirNameToModeStateMap,
+            ObjHashSet<TableToken> unverifiedLegacyTokens,
             int lastFileVersion,
             FilesFacade ff,
             Path path
@@ -273,6 +275,10 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
 
             for (TableToken token : nameTableTokenMap.values()) {
                 writeEntry(token, OPERATION_ADD, isDelta(dirNameToModeStateMap, token));
+                if (unverifiedLegacyTokens.contains(token)) {
+                    // Zero flags keep the entry legacy.
+                    tableNameMemory.putLong(tableNameMemory.getAppendOffset() - TABLE_NAME_ENTRY_RESERVED_LONGS * Long.BYTES, 0L);
+                }
             }
 
             tableNameMemory.sync(false);
@@ -681,7 +687,7 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
 
             // Legacy entries (including files compacted by older binaries) have no write mode.
             // Rebuild only live entries after replay: historical DROP records may have no _meta left.
-            boolean hasUnverifiedLegacy = false;
+            final ObjHashSet<TableToken> unverifiedLegacyTokens = new ObjHashSet<>();
             for (int i = 0, n = legacyWalTokens.size(); i < n; i++) {
                 TableToken token = legacyWalTokens.getQuick(i);
                 if (tableNameToTableTokenMap.get(token.getTableName()) == token) {
@@ -690,9 +696,9 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                         tableIdAndFlags = readTableIdAndFlags(path, token.getDirName(), ff);
                     } catch (CairoException e) {
                         // Unreadable or unknown-version _meta on a legacy entry must not take the whole
-                        // server down on upgrade; keep the WAL mode and skip forced compaction so a
+                        // server down on upgrade; keep the WAL mode and leave the entry unverified so a
                         // subsequent reload after _meta repair re-inspects the table.
-                        hasUnverifiedLegacy = true;
+                        unverifiedLegacyTokens.add(token);
                         LOG.advisoryW().$("cannot inspect legacy table metadata during registry reload, keeping WAL token [table=")
                                 .$safe(token.getTableName()).$(", dirName=").$safe(token.getDirName())
                                 .$(", error=").$safe(e.getFlyweightMessage()).I$();
@@ -701,8 +707,8 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                     final int tableId = (int) tableIdAndFlags;
                     if (tableId <= 0) {
                         // Missing, short, or zeroed _meta (e.g. crash during _meta swap or NOSYNC power loss):
-                        // keep the legacy WAL mode and skip forced compaction so next reload re-inspects _meta.
-                        hasUnverifiedLegacy = true;
+                        // keep the legacy WAL mode and leave the entry unverified so next reload re-inspects _meta.
+                        unverifiedLegacyTokens.add(token);
                         LOG.advisoryW().$("missing or unreadable legacy table metadata during registry reload, keeping WAL token [table=")
                                 .$safe(token.getTableName()).$(", dirName=").$safe(token.getDirName()).I$();
                         continue;
@@ -720,11 +726,13 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
 
             if (isLocked()) {
                 final int tableRegistryCompactionThreshold = configuration.getTableRegistryCompactionThreshold();
-                if (!hasUnverifiedLegacy
+                // Only the compaction saves a table's WAL conversion, so an unverified entry must not prevent that one.
+                final boolean isCompactionAllowed = unverifiedLegacyTokens.size() == 0 || (convertedTables != null && convertedTables.size() > 0);
+                if (isCompactionAllowed
                         && ((tableRegistryCompactionThreshold > -1 && tableToCompact > tableRegistryCompactionThreshold) || tableToCompact >= forceCompact)) {
                     path.trimTo(plimit);
                     LOG.info().$("compacting tables file").$();
-                    compactTableNameFile(tableNameToTableTokenMap, dirNameToTableTokenMap, dirNameToModeStateMap, lastFileVersion, ff, path);
+                    compactTableNameFile(tableNameToTableTokenMap, dirNameToTableTokenMap, dirNameToModeStateMap, unverifiedLegacyTokens, lastFileVersion, ff, path);
                 } else {
                     tableNameMemory.jumpTo(currentOffset);
                 }

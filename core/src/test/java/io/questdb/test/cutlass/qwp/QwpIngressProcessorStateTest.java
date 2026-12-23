@@ -30,9 +30,11 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableModeState;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.security.AllowAllSecurityContext;
@@ -1707,6 +1709,35 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                 tud.setIsDropped();
                 appendOneRow(decoder, appender, tud, "dropped_entry", null, true);
                 Assert.assertEquals(0, tud.getWriter().getUncommittedRowCount());
+            }
+        });
+    }
+
+    /**
+     * A table that switches to Delta refuses the whole group, so the client can send all of it again.
+     */
+    @Test
+    public void testCommitAllCommitsNothingWhenATableIsSwitchingToDelta() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[] tables = {"switch_a", "switch_b", "switch_c"};
+            for (String table : tables) {
+                execute("CREATE TABLE " + table + " (ts TIMESTAMP, val INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            }
+            final LineHttpProcessorConfiguration lineConfig = new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            try (QwpTudCache cache = new QwpTudCache(engine, true, true, new DefaultColumnTypes(lineConfig), PartitionBy.DAY)) {
+                for (String table : tables) {
+                    final WalTableUpdateDetails tud = cache.getTableUpdateDetails(
+                            AllowAllSecurityContext.INSTANCE, new Utf8String(table), null, null, tables.length);
+                    Assert.assertNotNull(tud);
+                    tud.getWriter().newRow(1_000_000L).append();
+                }
+                engine.getTableNameRegistry().setTableModeState(engine.verifyTableName("switch_b"), new TableModeState.SwitchPending(1));
+                final CairoException e = Assert.assertThrows(CairoException.class, cache::commitAll);
+                Assert.assertTrue(e.isTableModeTransition());
+                for (String table : tables) {
+                    Assert.assertEquals(table, 0, engine.getTableSequencerAPI().lastTxn(engine.verifyTableName(table)));
+                }
+                engine.getTableNameRegistry().setTableModeState(engine.verifyTableName("switch_b"), TableModeState.WalSegments.INSTANCE);
             }
         });
     }
@@ -9132,6 +9163,8 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                     case "getWalId" -> 1;
                     case "getSegmentId" -> 0;
                     case "getLastSeqTxn" -> 0L;
+                    case "getTableToken" -> tableToken;
+                    case "getWriteMode" -> TableWriteMode.WAL_SEGMENTS;
                     // The interface's role fence dispatches to commit() or ic() below.
                     case "commitWithRoleFence", "tryCommitWithRoleFence" ->
                             InvocationHandler.invokeDefault(proxy, method, args);
