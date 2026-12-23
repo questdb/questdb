@@ -5716,6 +5716,23 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         processPartitionRemoveCandidates();
     }
 
+    /**
+     * Grows the symbol capacities once a Delta commit is published, as the housekeeping of every other commit does.
+     * The rows are committed, so a failure does not reach the caller: it retires this writer, and stops the engine
+     * when a data sync failed.
+     */
+    public void scaleSymbolCapacitiesAfterDeltaCommit() {
+        try {
+            scaleSymbolCapacities();
+        } catch (Throwable th) {
+            distressed = true;
+            LOG.critical().$("Delta transaction is committed, but could not grow a symbol capacity [table=").$(tableToken)
+                    .$(", error=").$(th)
+                    .I$();
+            engine.poisonOnDataSyncFailure(th);
+        }
+    }
+
     @Override
     public void setColumnParquetEncoding(CharSequence columnName, int parquetEncodingConfig) {
         checkDistressed();
