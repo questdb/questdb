@@ -34,6 +34,7 @@ import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.SCSequence;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.WeakSelfReturningObjectPool;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -264,7 +265,7 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
         if (isWriteRefused(forceWalBypass)) {
             throw CairoException.readOnlyAccess();
         }
-        if (!io.questdb.mp.continuation.SuspensionScope.hasAnyRoleSwitchLock()) {
+        if (!SuspensionScope.hasAnyRoleSwitchLock()) {
             writer.awaitPublicationReady();
         }
         return engine.getDeltaTableCoordinator().runUnderRoleFence(

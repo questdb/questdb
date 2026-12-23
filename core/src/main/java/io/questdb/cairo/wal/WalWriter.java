@@ -571,11 +571,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         );
     }
 
-    @Override
-    public long getLastSeqTxn() {
-        return lastSeqTxn;
-    }
-
     /**
      * Commits a cleanup range replacement only when {@code expectedSeqTxn} is still the table's latest
      * sequencer transaction. The WAL event and row data are prepared and synced before the sequencer makes
@@ -646,6 +641,11 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     @Override
+    public long getLastSeqTxn() {
+        return lastSeqTxn;
+    }
+
+    @Override
     public TableRecordMetadata getMetadata() {
         return metadata;
     }
@@ -683,12 +683,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
 
     public void goActive() {
         goActive(Long.MAX_VALUE);
-    }
-
-    @Override
-    public boolean refreshMetadata() {
-        goActive();
-        return true;
     }
 
     public void goActive(long maxStructureVersion) {
@@ -849,6 +843,12 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             lastSegmentTxn = lastSegmentTxnBeforeAppend;
             throw th;
         }
+    }
+
+    @Override
+    public boolean refreshMetadata() {
+        goActive();
+        return true;
     }
 
     public long renameTable(@NotNull CharSequence oldName, String newTableName, SecurityContext securityContext) {

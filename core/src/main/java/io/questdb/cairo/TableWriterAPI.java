@@ -87,11 +87,6 @@ public interface TableWriterAPI extends Closeable {
      */
     long apply(UpdateOperation operation);
 
-    @Override
-    void close();
-
-    void commit();
-
     /**
      * Waits outside a shared role-switch fence for any table-level barrier required before
      * executing a fenced operation (such as waiting for an exclusive table writer before a
@@ -99,6 +94,11 @@ public interface TableWriterAPI extends Closeable {
      */
     default void awaitPublicationReady() {
     }
+
+    @Override
+    void close();
+
+    void commit();
 
     /**
      * Returns whether close-time commit should still flush pending buffered rows after a
@@ -139,55 +139,6 @@ public interface TableWriterAPI extends Closeable {
         } finally {
             lock.unlock();
         }
-    }
-
-    /**
-     * Brings a cached writer's metadata in line with committed table structure changes
-     * when no uncommitted rows are open. Returns true when metadata is up to date.
-     */
-    default boolean refreshMetadata() {
-        return true;
-    }
-
-    /**
-     * Runs any pre-commit validation on user rows in {@code [minTimestamp, maxTimestamp]}
-     * without committing or mutating the writer. No-op for writers without a pre-commit validator.
-     */
-    default void validateUserRows(long minTimestamp, long maxTimestamp) {
-    }
-
-    /**
-     * Returns true when this writer encountered an unrecoverable error and must be discarded
-     * rather than reused.
-     */
-    default boolean isDistressed() {
-        return false;
-    }
-
-    /**
-     * Returns true when committing this writer would currently block on exclusive table writer
-     * contention (for example, a Delta table with an active DDL/index build).
-     */
-    default boolean isCommitContended(CairoEngine engine) {
-        return false;
-    }
-
-    /**
-     * Returns whether one more row may take the uncommitted rows over the writer's byte limit, which they share with
-     * {@code otherBytes} that other writers of the table hold. A commit past the limit fails and loses the rows.
-     */
-    default boolean isUncommittedBytesLimitNear(long otherBytes) {
-        return false;
-    }
-
-    /**
-     * Attempts to commit ingress data while excluding a role change without blocking on
-     * exclusive table writer contention. Returns {@code true} if committed, or {@code false}
-     * if the writer is currently contended and buffered rows were kept intact for retry.
-     */
-    default boolean tryCommitWithRoleFence(CairoEngine engine, boolean withLag) {
-        commitWithRoleFence(engine, withLag);
-        return true;
     }
 
     /**
@@ -277,9 +228,41 @@ public interface TableWriterAPI extends Closeable {
 
     void ic(long o3MaxLag);
 
+    /**
+     * Returns true when committing this writer would currently block on exclusive table writer
+     * contention (for example, a Delta table with an active DDL/index build).
+     */
+    default boolean isCommitContended(CairoEngine engine) {
+        return false;
+    }
+
+    /**
+     * Returns true when this writer encountered an unrecoverable error and must be discarded
+     * rather than reused.
+     */
+    default boolean isDistressed() {
+        return false;
+    }
+
+    /**
+     * Returns whether one more row may take the uncommitted rows over the writer's byte limit, which they share with
+     * {@code otherBytes} that other writers of the table hold. A commit past the limit fails and loses the rows.
+     */
+    default boolean isUncommittedBytesLimitNear(long otherBytes) {
+        return false;
+    }
+
     TableWriter.Row newRow();
 
     TableWriter.Row newRow(long timestamp);
+
+    /**
+     * Brings a cached writer's metadata in line with committed table structure changes
+     * when no uncommitted rows are open. Returns true when metadata is up to date.
+     */
+    default boolean refreshMetadata() {
+        return true;
+    }
 
     void rollback();
 
@@ -328,6 +311,23 @@ public interface TableWriterAPI extends Closeable {
      * {@link CairoEngine#lockReaders(TableToken)} lock is held, i.e. when there are no readers reading from the table.
      */
     void truncateSoft();
+
+    /**
+     * Attempts to commit ingress data while excluding a role change without blocking on
+     * exclusive table writer contention. Returns {@code true} if committed, or {@code false}
+     * if the writer is currently contended and buffered rows were kept intact for retry.
+     */
+    default boolean tryCommitWithRoleFence(CairoEngine engine, boolean withLag) {
+        commitWithRoleFence(engine, withLag);
+        return true;
+    }
+
+    /**
+     * Runs any pre-commit validation on user rows in {@code [minTimestamp, maxTimestamp]}
+     * without committing or mutating the writer. No-op for writers without a pre-commit validator.
+     */
+    default void validateUserRows(long minTimestamp, long maxTimestamp) {
+    }
 
     /**
      * Limits the waits of a writer for a busy table on behalf of the client whose rows it holds.
