@@ -313,10 +313,12 @@ public class AsyncFilter implements QuietCloseable {
     }
 
     /**
-     * Whether the compiled filter filters the frame: there is one, and the frame has neither column tops nor column
-     * type casts, which only the record resolves.
+     * Whether the compiled filter filters the frame: there is one, no filter column has a column top, and the frame has
+     * no column type casts, which only the record resolves.
      */
     private boolean isCompiledFilterApplicable(PageFrameMemory frameMemory) {
-        return compiledFilter != null && !frameMemory.hasColumnTops() && !frameMemory.hasColumnTypeCasts();
+        return compiledFilter != null
+                && !frameMemory.hasColumnTops(filterUsedColumnIndexes)
+                && !frameMemory.hasColumnTypeCasts();
     }
 }

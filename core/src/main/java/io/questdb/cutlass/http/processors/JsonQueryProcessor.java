@@ -24,6 +24,7 @@
 
 package io.questdb.cutlass.http.processors;
 
+import io.questdb.ConsoleActivity;
 import io.questdb.Metrics;
 import io.questdb.TelemetryOrigin;
 import io.questdb.cairo.CairoEngine;
@@ -42,6 +43,7 @@ import io.questdb.cutlass.http.HttpChunkedResponse;
 import io.questdb.cutlass.http.HttpConnectionContext;
 import io.questdb.cutlass.http.HttpConstants;
 import io.questdb.cutlass.http.HttpException;
+import io.questdb.cutlass.http.HttpKeywords;
 import io.questdb.cutlass.http.HttpRequestHandler;
 import io.questdb.cutlass.http.HttpRequestHeader;
 import io.questdb.cutlass.http.HttpRequestProcessor;
@@ -76,6 +78,8 @@ import java.util.concurrent.locks.Lock;
 
 import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_LIMIT;
 import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_QUERY;
+import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_SRC;
+import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_TELEMETRY;
 import static java.net.HttpURLConnection.*;
 
 public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHandler, Closeable {
@@ -180,6 +184,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             // do not set random for a new request to avoid copying random from previous request into next one
             // the only time we need to copy random from the state is when we resume request execution
             sqlExecutionContext.with(context.getSecurityContext(), null, null, context.getFd(), circuitBreaker.of(context.getFd()));
+            sqlExecutionContext.setSessionResourceGroup(state.getResourceGroup());
             sqlExecutionContext.initNow();
             if (state.getStatementTimeout() > 0L) {
                 circuitBreaker.setTimeout(state.getStatementTimeout());
@@ -299,6 +304,8 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
 
         // clear random for a new request to avoid reusing random between requests
         state.setRnd(null);
+
+        recordConsoleDelivery(context.getRequestHeader(), engine.getConsoleActivity());
 
         if (parseUrl(state, configuration.getKeepAliveHeader())) {
             execute0(state);
@@ -441,6 +448,13 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                 .$(", lastRequestBytesSent=").$(context.getLastRequestBytesSent())
                 .$(", nCompletedRequests=").$(context.getNCompletedRequests() + 1)
                 .$(", totalBytesSent=").$(context.getTotalBytesSent()).I$();
+    }
+
+    private static void recordConsoleDelivery(HttpRequestHeader header, ConsoleActivity consoleActivity) {
+        if (HttpKeywords.isDelivered(header.getUrlParam(URL_PARAM_TELEMETRY))
+                && HttpKeywords.isCon(header.getUrlParam(URL_PARAM_SRC))) {
+            consoleActivity.recordDelivery();
+        }
     }
 
     private static void sendConfirmation(
@@ -921,6 +935,13 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
         } catch (SqlException e) {
             state.info().$("invalid variables [msg=").$safe(e.getFlyweightMessage()).I$();
             state.storeVariablesError(e.getPosition(), e.getFlyweightMessage());
+            header(context.getChunkedResponse(), context, keepAliveHeader, HTTP_BAD_REQUEST);
+            state.onResumeError(context.getChunkedResponse());
+            return false;
+        }
+        if (!state.parseResourceGroup(header)) {
+            state.info().$("resource_group is not valid UTF-8").$();
+            state.storeError("resource_group is not valid UTF-8");
             header(context.getChunkedResponse(), context, keepAliveHeader, HTTP_BAD_REQUEST);
             state.onResumeError(context.getChunkedResponse());
             return false;

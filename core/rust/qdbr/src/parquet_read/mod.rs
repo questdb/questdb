@@ -6,6 +6,7 @@ pub mod column_sink;
 pub mod decode;
 pub mod decode_column;
 pub mod decoders;
+mod decompress;
 #[cfg(feature = "jni-exports")]
 pub mod jni;
 pub mod meta;
@@ -33,6 +34,9 @@ pub struct DecodeContext {
     /// Scratch outer-vec for varchar_slice dict-page buffers, hoisted for the same
     /// reason as `varchar_slice_page_bufs_scratch`.
     pub varchar_slice_dict_bufs_scratch: Vec<Vec<u8>>,
+    /// Lazily created ZSTD decompression context reused across the ZSTD pages this context
+    /// decodes. Remains `None` until the first ZSTD page.
+    pub(crate) zstd_dctx: Option<zstd::zstd_safe::DCtx<'static>>,
 }
 
 impl DecodeContext {
@@ -45,6 +49,7 @@ impl DecodeContext {
             varchar_slice_buf_pool: PageBufferPool::default(),
             varchar_slice_page_bufs_scratch: Vec::new(),
             varchar_slice_dict_bufs_scratch: Vec::new(),
+            zstd_dctx: None,
         }
     }
 }
