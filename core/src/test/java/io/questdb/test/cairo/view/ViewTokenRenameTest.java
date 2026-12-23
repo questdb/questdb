@@ -27,9 +27,20 @@ package io.questdb.test.cairo.view;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.cairo.view.ViewGraph;
+import io.questdb.cairo.wal.ViewWalWriter;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8s;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
 
@@ -39,6 +50,174 @@ import static org.junit.Assert.*;
  */
 public class ViewTokenRenameTest extends AbstractViewTest {
     private static final String VIEW_SQL = "SELECT ts, x FROM t";
+
+    @Test
+    public void testBusyRetryFollowsRename() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableToken viewToken = createPendingViewOverNonWalTable();
+            final TableToken baseToken = engine.verifyTableName("t");
+            final long renameMicros = ALTER_MICROS + 1;
+            final long dueMicros = ALTER_MICROS + busyRetryTimeoutMicros();
+            setCurrentMicros(ALTER_MICROS);
+            execute("ALTER TABLE t ADD COLUMN b INT");
+            assertTrue(engine.lockReadersByTableToken(baseToken));
+            try {
+                drainViewQueue();
+                assertPendingCompileBusyRetries(pendingCompileBusyRetry("temp_v", ALTER_MICROS, dueMicros));
+                setCurrentMicros(renameMicros);
+                engine.applyTableRename(viewToken, viewToken.renamed("v"));
+                // the compile of the new name meets the lock too, and joins the retry that has the old one
+                drainViewQueue();
+                assertPendingCompileBusyRetries(pendingCompileBusyRetry("temp_v", renameMicros, dueMicros));
+                assertViewColumns("v", "a:INT");
+            } finally {
+                engine.unlockReaders(baseToken);
+            }
+            setCurrentMicros(dueMicros);
+            drainViewQueue();
+            assertPendingCompileBusyRetries("");
+            assertViewState("v");
+            assertViewColumns("v", "a:INT, b:INT");
+            assertEquals(renameMicros, updateTimestampOf("v"));
+        });
+    }
+
+    @Test
+    public void testBusyRetryOlderThanRenameChangesNothing() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableToken viewToken = createPendingViewOverNonWalTable();
+            final TableToken baseToken = engine.verifyTableName("t");
+            final long renameMicros = ALTER_MICROS + 1;
+            final long dueMicros = ALTER_MICROS + busyRetryTimeoutMicros();
+            setCurrentMicros(ALTER_MICROS);
+            execute("ALTER TABLE t ADD COLUMN b INT");
+            assertTrue(engine.lockReadersByTableToken(baseToken));
+            try {
+                drainViewQueue();
+            } finally {
+                engine.unlockReaders(baseToken);
+            }
+            setCurrentMicros(renameMicros);
+            engine.applyTableRename(viewToken, viewToken.renamed("v"));
+            drainViewQueue();
+            assertPendingCompileBusyRetries(pendingCompileBusyRetry("temp_v", ALTER_MICROS, dueMicros));
+            assertViewColumns("v", "a:INT, b:INT");
+
+            setCurrentMicros(dueMicros);
+            drainViewQueue();
+            assertPendingCompileBusyRetries("");
+            assertViewState("v");
+            assertViewColumns("v", "a:INT, b:INT");
+            assertEquals(renameMicros, updateTimestampOf("v"));
+        });
+    }
+
+    @Test
+    public void testDefinitionAppliedAfterRename() throws Exception {
+        final String newSql = "SELECT ts, x, x AS y FROM t";
+        final AtomicReference<Runnable> onEventFileOpen = new AtomicReference<>();
+        final TestFilesFacadeImpl facade = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                runOnEventFile(name);
+                return super.openRO(name);
+            }
+
+            @Override
+            public long openRONoCache(LPSZ name) {
+                runOnEventFile(name);
+                return super.openRONoCache(name);
+            }
+
+            private void runOnEventFile(LPSZ name) {
+                if (Utf8s.containsAscii(name, "temp_v~") && Utf8s.endsWithAscii(name, "_event")) {
+                    final Runnable runnable = onEventFileOpen.getAndSet(null);
+                    if (runnable != null) {
+                        runnable.run();
+                    }
+                }
+            }
+        };
+        assertMemoryLeak(facade, () -> {
+            createBase();
+            execute("CREATE VIEW v AS (" + VIEW_SQL + ")");
+            execute("CREATE VIEW nv AS (SELECT * FROM v)");
+            drainWalAndViewQueues();
+            final TableToken viewToken = createPendingView();
+            execute("DROP VIEW v");
+            drainWalAndViewQueues();
+
+            final LowerCaseCharSequenceHashSet columns = new LowerCaseCharSequenceHashSet();
+            columns.add("ts");
+            columns.add("x");
+            final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = new LowerCaseCharSequenceObjHashMap<>();
+            dependencies.put("t", columns);
+            try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                writer.replaceViewDefinition(newSql, dependencies, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+            }
+
+            // The rename and its compiles run while the apply job holds the writer, which has the old name.
+            final AtomicReference<String> sqlAfterRename = new AtomicReference<>();
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            onEventFileOpen.set(() -> {
+                final Thread thread = new Thread(() -> {
+                    try {
+                        engine.applyTableRename(viewToken, viewToken.renamed("v"));
+                        drainViewQueue();
+                        sqlAfterRename.set(getViewDefinition("v").getViewSql());
+                    } catch (Throwable th) {
+                        error.set(th);
+                    } finally {
+                        Path.clearThreadLocals();
+                    }
+                }, "view-rename");
+                thread.start();
+                try {
+                    thread.join();
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+            });
+            drainWalQueue();
+            if (error.get() != null) {
+                throw new AssertionError("rename failed", error.get());
+            }
+            assertEquals(VIEW_SQL, sqlAfterRename.get());
+
+            assertRenamed(viewToken, newSql, "ts:TIMESTAMP, x:INT");
+            assertViewDefinitionFile("v", newSql);
+            drainViewQueue();
+            assertRenamed(viewToken, newSql, "ts:TIMESTAMP, x:INT, y:INT");
+            assertViewState("v");
+            assertViewState("nv");
+            assertViewColumns("nv", "ts:TIMESTAMP, x:INT, y:INT");
+        });
+    }
+
+    @Test
+    public void testDropByAnotherNameLeavesNoDependent() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            final TableToken baseToken = engine.verifyTableName("t");
+            final ViewGraph viewGraph = engine.getViewGraph();
+            // the drop has the name from before the rename
+            final TableToken viewToken = createPendingView();
+            engine.applyTableRename(viewToken, viewToken.renamed("v"));
+            assertEquals(1, viewsOver(baseToken).size());
+            viewGraph.removeView(viewToken);
+            assertEquals(0, viewsOver(baseToken).size());
+            viewGraph.removeView(viewToken);
+            assertEquals(0, viewsOver(baseToken).size());
+
+            // the rename has reached the registry, but not the graph
+            final TableToken otherToken = createPendingView();
+            assertEquals(1, viewsOver(baseToken).size());
+            viewGraph.removeView(otherToken.renamed("w"));
+            assertEquals(0, viewsOver(baseToken).size());
+            viewGraph.updateToken(otherToken.renamed("w"));
+            assertEquals(0, viewsOver(baseToken).size());
+        });
+    }
 
     @Test
     public void testRenameBeforeTheViewIsLoadedIsRefused() throws Exception {
@@ -105,14 +284,18 @@ public class ViewTokenRenameTest extends AbstractViewTest {
     }
 
     private static void assertRenamed(TableToken oldToken) {
+        assertRenamed(oldToken, VIEW_SQL, "ts:TIMESTAMP, x:INT");
+    }
+
+    private static void assertRenamed(TableToken oldToken, String expectedSql, String expectedColumns) {
         final TableToken viewToken = engine.verifyTableName("v");
         assertEquals(oldToken.getDirName(), viewToken.getDirName());
         assertNull(engine.getTableTokenIfExists("temp_v"));
-        assertViewDefinition("v", VIEW_SQL, "t");
+        assertViewDefinition("v", expectedSql, "t");
         assertEquals(viewToken, getViewDefinition("v").getViewToken());
         try (TableMetadata metadata = engine.getTableMetadata(viewToken)) {
             assertEquals(viewToken, metadata.getTableToken());
-            assertEquals("ts:TIMESTAMP, x:INT", columnsOf(metadata));
+            assertEquals(expectedColumns, columnsOf(metadata));
         }
         final ObjList<TableToken> views = viewsOver(engine.verifyTableName("t"));
         int count = 0;
@@ -135,6 +318,18 @@ public class ViewTokenRenameTest extends AbstractViewTest {
         execute("CREATE VIEW temp_v AS (" + VIEW_SQL + ")");
         drainWalAndViewQueues();
         return engine.verifyTableName("temp_v");
+    }
+
+    private static TableToken createPendingViewOverNonWalTable() throws Exception {
+        setCurrentMicros(CREATE_MICROS);
+        createTableWithRows("t");
+        execute("CREATE VIEW temp_v AS (SELECT * FROM t)");
+        drainWalAndViewQueues();
+        return engine.verifyTableName("temp_v");
+    }
+
+    private static long updateTimestampOf(String viewName) {
+        return engine.getViewStateStore().getViewState(engine.verifyTableName(viewName)).getUpdateTimestamp();
     }
 
     private static ObjList<TableToken> viewsOver(TableToken tableToken) {

@@ -199,7 +199,8 @@ public class ViewGraph implements Mutable {
             return;
         }
 
-        updateDependencies(viewToken, viewDefinition, REMOVE);
+        // the token of the entries: a rename can have changed it since the caller read its own
+        updateDependencies(viewDefinition.getViewToken(), viewDefinition, REMOVE);
     }
 
     /**
@@ -226,8 +227,14 @@ public class ViewGraph implements Mutable {
         updateDependencies(updatedToken, newDefinition, ADD);
     }
 
-    public synchronized boolean updateView(
-            TableToken viewToken,
+    /**
+     * Replaces the definition of the view.
+     *
+     * @param requestedToken a token of the view; a rename can have changed the name since the caller read it
+     * @return the current token of the view, or null when nothing was updated
+     */
+    public synchronized @Nullable TableToken updateView(
+            TableToken requestedToken,
             @NotNull String viewSql,
             @NotNull LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
             int formatVersion,
@@ -235,16 +242,17 @@ public class ViewGraph implements Mutable {
             BlockFileWriter blockFileWriter,
             Path path
     ) {
-        final ViewDefinition currentDefinition = getViewDefinition(viewToken);
+        final ViewDefinition currentDefinition = getViewDefinition(requestedToken);
         if (currentDefinition == null) {
             // view has been dropped concurrently
-            return false;
+            return null;
         }
         if (seqTxn <= currentDefinition.getSeqTxn()) {
             // view has been updated to a higher txn, or called from primary wal apply job
-            return false;
+            return null;
         }
 
+        final TableToken viewToken = currentDefinition.getViewToken();
         final ViewDefinition newDefinition = new ViewDefinition();
         // A redefinition, by ALTER VIEW or CREATE OR REPLACE VIEW or the WAL replay of one,
         // carries the audit setting over: only CREATE VIEW decides it.
@@ -260,7 +268,7 @@ public class ViewGraph implements Mutable {
 
         updateDependencies(viewToken, currentDefinition, REMOVE);
         updateDependencies(viewToken, newDefinition, ADD);
-        return true;
+        return viewToken;
     }
 
     /**

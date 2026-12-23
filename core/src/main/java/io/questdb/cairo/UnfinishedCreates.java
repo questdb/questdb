@@ -43,7 +43,8 @@ import io.questdb.std.str.Utf8s;
  * <p>
  * An interrupted ALTER TABLE SET TYPE WAL can leave a table full of rows beside a missing log, and a log can be lost.
  * So a directory goes only if the rest of the table is empty too, see {@link TableTransactionLog#isTableEmpty}, and it
- * has no partition and no WAL. Whatever can't be read keeps the directory.
+ * has no partition and no WAL. Whatever can't be read keeps the directory. An empty table whose CREATE returned and
+ * whose log was lost later looks the same and goes too; it already refused every write.
  */
 final class UnfinishedCreates {
     private static final Log LOG = LogFactory.getLog(UnfinishedCreates.class);
@@ -77,8 +78,8 @@ final class UnfinishedCreates {
         final int dirLen = path.size();
         return TableTransactionLog.isCreationUnfinished(ff, path.concat(WalUtils.SEQ_DIR))
                 && TableTransactionLog.isTableEmpty(ff, path.trimTo(dirLen))
-                // Not in the registry: _txn is not there, or another table has the name.
-                && (item != null || isWalInMetadata(ff, path.trimTo(dirLen).concat(TableUtils.META_FILE_NAME)))
+                // Also with a registry entry: a conversion to non-WAL removes the log before it updates the registry.
+                && isWalInMetadata(ff, path.trimTo(dirLen).concat(TableUtils.META_FILE_NAME))
                 && !hasDataDirectory(ff, path, dirLen);
     }
 
@@ -100,12 +101,13 @@ final class UnfinishedCreates {
     }
 
     /**
-     * The registry must be loaded and hold its lock on the database: no other server creates tables there.
+     * The registry must be loaded. Without its lock on the database, as on a read-only instance, nothing goes: another
+     * server can be creating tables there.
      *
      * @return true when it removed a directory, so that the registry must be loaded again
      */
     static boolean remove(CairoConfiguration configuration, TableNameRegistry tableNameRegistry) {
-        if (configuration.isReadOnlyInstance()) {
+        if (!tableNameRegistry.hasRegistryLock()) {
             return false;
         }
         final FilesFacade ff = configuration.getFilesFacade();

@@ -141,22 +141,21 @@ public class ViewCompilerJob implements Job, QuietCloseable {
     private static void compileView(
             CairoEngine engine,
             SqlExecutionContext executionContext,
-            TableToken viewToken,
+            TableToken requestedToken,
             long updateTimestamp,
             ObjList<TableToken> invalidateViewsSink
     ) {
-        final ViewDefinition viewDefinition = engine.getViewGraph().getViewDefinition(viewToken);
+        final ViewDefinition viewDefinition = engine.getViewGraph().getViewDefinition(requestedToken);
         if (viewDefinition == null) {
             // the view could have been dropped concurrently
-            if (!engine.isTableDropped(viewToken)) {
-                LOG.error().$("cannot compile view, missing view definition [token=").$(viewToken).I$();
+            if (!engine.isTableDropped(requestedToken)) {
+                LOG.error().$("cannot compile view, missing view definition [token=").$(requestedToken).I$();
             }
             return;
         }
-        if (!viewDefinition.getViewToken().getTableName().equals(viewToken.getTableName())) {
-            // The view was renamed after the request; the rename asked for a compile under the new name.
-            return;
-        }
+        // The view can have been renamed after the request. updateViewState() skips it when it is older than the rename,
+        // but a busy retry, which keeps its first token, can stand for a newer request.
+        final TableToken viewToken = viewDefinition.getViewToken();
 
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             // view went from invalid to valid state

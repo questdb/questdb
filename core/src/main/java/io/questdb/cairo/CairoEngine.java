@@ -4718,8 +4718,10 @@ public class CairoEngine implements Closeable, WriterSource {
             Path path
     ) {
         path.of(configuration.getDbRoot());
-        if (viewGraph.updateView(viewToken, viewSql, dependencies, formatVersion, seqTxn, blockFileWriter, path)) {
-            viewStateStore.enqueueCompile(viewToken);
+        // under the current name, so that the views that read this one are compiled too
+        final TableToken currentToken = viewGraph.updateView(viewToken, viewSql, dependencies, formatVersion, seqTxn, blockFileWriter, path);
+        if (currentToken != null) {
+            viewStateStore.enqueueCompile(currentToken);
         }
     }
 
@@ -5162,13 +5164,12 @@ public class CairoEngine implements Closeable, WriterSource {
     // off to the caller. The registry commit is the atomic visibility cut:
     // before this returns, concurrent name lookups fail with
     // "table does not exist"; after it returns the table is queryable.
+    // When the commit fails, the locks stay for rollbackDeferredLiveViewCreate:
+    // its clean-up goes by name, and must not meet another CREATE of the name.
     private void commitDeferredTableNameAndRelease(TableToken tableToken) {
-        try {
-            tableNameRegistry.registerName(tableToken);
-        } finally {
-            tableNameRegistry.unlockTableName(tableToken);
-            unlockTableCreate(tableToken);
-        }
+        tableNameRegistry.registerName(tableToken);
+        tableNameRegistry.unlockTableName(tableToken);
+        unlockTableCreate(tableToken);
         enqueueCompileView(tableToken);
     }
 
@@ -6656,7 +6657,8 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     // Takes back what onTableOrViewOrMatViewCreated() recorded for a table whose CREATE fails after it, such as the
-    // owner's permissions: they go by name, and the next table of the name can have another owner.
+    // owner's permissions: they go by name, and the next table of the name can have another owner. As a drop does, it
+    // also takes what an admin granted on the name before the table existed.
     private void revokeCreatedEvent(TableToken tableToken) {
         try {
             getDdlListener(tableToken).onTableOrViewOrMatViewDropped(tableToken);
@@ -6695,7 +6697,7 @@ public class CairoEngine implements Closeable, WriterSource {
             }
         } finally {
             // Both unlocks are safe to call after commitDeferredTableNameAndRelease
-            // already released them: unlockTableName is remove(name, LOCKED_TOKEN),
+            // released them and failed later: unlockTableName is remove(name, LOCKED_TOKEN),
             // unlockTableCreate is remove(name, token) - both no-op when absent.
             try {
                 tableNameRegistry.unlockTableName(tableToken);

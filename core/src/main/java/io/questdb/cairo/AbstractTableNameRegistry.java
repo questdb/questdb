@@ -99,6 +99,11 @@ public abstract class AbstractTableNameRegistry implements TableNameRegistry {
     }
 
     @Override
+    public boolean hasRegistryLock() {
+        return nameStore.isLocked();
+    }
+
+    @Override
     public boolean isTableDropped(TableToken tableToken) {
         if (tableToken.isWal()) {
             return isWalTableDropped(tableToken.getDirName());

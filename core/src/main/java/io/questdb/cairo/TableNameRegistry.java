@@ -118,6 +118,12 @@ public interface TableNameRegistry extends Closeable {
     @Nullable TableToken getTokenByDirName(CharSequence dirName);
 
     /**
+     * Returns true when this registry holds the lock on the database root, so that no other server can register a WAL
+     * table there.
+     */
+    boolean hasRegistryLock();
+
+    /**
      * Checks that table token does not belong to a dropped table.
      *
      * @param tableToken table token to check

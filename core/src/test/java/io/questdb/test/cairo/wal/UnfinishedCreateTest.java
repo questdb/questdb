@@ -38,6 +38,7 @@ import io.questdb.cairo.TableFlagResolver;
 import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.wal.DefaultWalListener;
 import io.questdb.cairo.wal.seq.TableTransactionLog;
@@ -61,6 +62,7 @@ import org.junit.Test;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
@@ -68,6 +70,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 import java.util.zip.CRC32;
 
@@ -367,6 +370,17 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
                 delete(dir, "txn_seq/_txnlog");
                 write(dir, "_convert", new byte[]{1});
             });
+            assertStart("non-WAL metadata", 0, false, dir -> {
+                delete(dir, "txn_seq/_txnlog");
+                final byte[] meta = Files.readAllBytes(new File(dir, "_meta").toPath());
+                Assert.assertEquals(1, meta[(int) TableUtils.META_OFFSET_WAL_ENABLED]);
+                meta[(int) TableUtils.META_OFFSET_WAL_ENABLED] = 0;
+                write(dir, "_meta", meta);
+            });
+            assertStart("missing metadata", 0, false, dir -> {
+                delete(dir, "txn_seq/_txnlog");
+                delete(dir, "_meta");
+            });
             assertStart("partition", 0, false, dir -> {
                 delete(dir, "txn_seq/_txnlog");
                 mkdir(dir, "2024-01-01");
@@ -403,6 +417,43 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
                 Arrays.fill(log, 4, 12, (byte) 0);
                 write(dir, "txn_seq/_txnlog", log);
             });
+        });
+    }
+
+    @Test
+    public void testStartKeepsConvertedTableWithStaleRegistryEntry() throws Exception {
+        assertMemoryLeak(() -> {
+            final File root = temp.newFolder();
+            try (CairoEngine engine = start(configuration(root, TestFilesFacadeImpl.INSTANCE, 0))) {
+                engine.execute(Kind.TABLE.createSql);
+                engine.execute("ALTER TABLE x SET TYPE BYPASS WAL");
+            }
+            // The next start converts the table. A kill right after it removed the request leaves this image.
+            final List<File> images = new ArrayList<>();
+            final FilesFacade facade = new TestFilesFacadeImpl() {
+                @Override
+                public boolean removeQuiet(LPSZ name) {
+                    final boolean isRemoved = super.removeQuiet(name);
+                    if (Utf8s.endsWithAscii(name, "_convert")) {
+                        // the facade has a copy() of its own
+                        images.add(UnfinishedCreateTest.copy(root));
+                    }
+                    return isRemoved;
+                }
+            };
+            start(configuration(root, facade, 0)).close();
+            Assert.assertEquals(1, images.size());
+            final File image = images.get(0);
+            final File dir = tableDirs(image).get(0);
+            Assert.assertFalse(new File(dir, "_convert").exists());
+            Assert.assertFalse(new File(dir, "txn_seq").exists());
+
+            try (CairoEngine engine = start(configuration(image, TestFilesFacadeImpl.INSTANCE, 0))) {
+                Assert.assertTrue(dir.exists());
+                // the registry still has the type from before the conversion
+                Assert.assertTrue(engine.verifyTableName("x").isWal());
+                assertRowCount("killed", 0, engine, "x");
+            }
         });
     }
 
@@ -482,19 +533,33 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
                 engine.execute("INSERT INTO x VALUES (0, 'a', 1)");
                 drain(engine);
             }
-            final File live = tableDirs(root).get(0);
-            final File leftover = new File(root, "x~1000");
-            copy(live.toPath(), leftover.toPath());
-            for (File file : listFiles(leftover)) {
-                if (file.isDirectory()) {
-                    TestUtils.removeTestPath(file.getAbsolutePath());
-                }
-            }
-            write(leftover, "_txn", new byte[0]);
+            final File leftover = createLeftover(root);
 
             try (CairoEngine engine = start(configuration)) {
                 Assert.assertFalse(leftover.exists());
                 assertRowCount("live table", 1, engine, "x");
+            }
+        });
+    }
+
+    @Test
+    public void testStartWithoutTheRegistryLockRemovesNothing() throws Exception {
+        assertMemoryLeak(() -> {
+            final File root = temp.newFolder();
+            final CairoConfiguration configuration = configuration(root, TestFilesFacadeImpl.INSTANCE, 0);
+            Assert.assertTrue(configuration.getAllowTableRegistrySharedWrite());
+            final File leftover;
+            try (CairoEngine engine = start(configuration)) {
+                engine.execute(Kind.TABLE.createSql);
+                // as a CREATE of this engine that is still running
+                leftover = createLeftover(root);
+                try (CairoEngine other = new CairoEngine(configuration)) {
+                    Assert.assertNotNull(other.getTableTokenIfExists("x"));
+                    Assert.assertTrue(leftover.exists());
+                }
+            }
+            try (CairoEngine ignored = new CairoEngine(configuration)) {
+                Assert.assertFalse(leftover.exists());
             }
         });
     }
@@ -638,6 +703,19 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
         assertBaseIntact("setup", engine);
     }
 
+    // what a CREATE that was cut off before the sequencer leaves beside the only table
+    private static File createLeftover(File root) throws IOException {
+        final File leftover = new File(root, "x~1000");
+        copy(tableDirs(root).get(0).toPath(), leftover.toPath());
+        for (File file : listFiles(leftover)) {
+            if (file.isDirectory()) {
+                TestUtils.removeTestPath(file.getAbsolutePath());
+            }
+        }
+        write(leftover, "_txn", new byte[0]);
+        return leftover;
+    }
+
     private static void delete(File dir, String name) throws IOException {
         Files.delete(new File(dir, name).toPath());
     }
@@ -668,6 +746,20 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
             throw new UncheckedIOException(e);
         }
         return sink.toString();
+    }
+
+    private static boolean isInRegistryFile(File root, String dirName) {
+        try {
+            for (File file : listFiles(root)) {
+                if (file.getName().matches("tables\\.d\\.\\d+")
+                        && new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_16LE).contains(dirName)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private static File[] listFiles(File dir) {
@@ -731,9 +823,25 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
         try {
             createBase(engine);
             int failedCount = 0;
+            final AtomicBoolean hasFailedAtTheRegistry = new AtomicBoolean();
             for (int step = 0; ; step++) {
                 final String context = kind + ", partTxnCount=" + partTxnCount + ", step=" + step + ", isRemovalFailing=" + isRemovalFailing;
                 final EventCounter events = new EventCounter();
+                final CairoEngine currentEngine = engine;
+                final AtomicBoolean isNameReleased = new AtomicBoolean();
+                events.onDdlDropped = token -> {
+                    if (facade.isArmed) {
+                        // The listener takes back what goes by name, so no other CREATE may have the name yet.
+                        try (Path path = new Path()) {
+                            if (currentEngine.getTableStatus(path, "x") != TableUtils.TABLE_RESERVED) {
+                                isNameReleased.set(true);
+                            }
+                        }
+                        if (isInRegistryFile(root, token.getDirName())) {
+                            hasFailedAtTheRegistry.set(true);
+                        }
+                    }
+                };
                 engine.setWalListener(events.walListener);
                 engine.setDdlListener(events.ddlListener);
                 boolean isFailed = false;
@@ -754,6 +862,7 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
 
                 if (isFailed) {
                     failedCount++;
+                    Assert.assertFalse(context, isNameReleased.get());
                     Assert.assertNull(context, engine.getTableTokenIfExists("x"));
                     // The listener that ships the WAL must hear of the drop of each table it was told of.
                     Assert.assertTrue(context, events.walDropped >= events.walCreated);
@@ -783,10 +892,18 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
                     assertBaseIntact(context, engine);
                 } else {
                     engine.execute(kind.dropSql);
+                    // The number of steps depends on what the engine has open, so do the same as after a failure.
+                    // Otherwise the next CREATE can skip a step.
+                    if (isRemovalFailing) {
+                        engine.close();
+                        engine = start(configuration);
+                    }
                     drain(engine);
+                    assertBaseIntact(context, engine);
                 }
             }
             Assert.assertTrue(kind + ", failed=" + failedCount, failedCount > 10);
+            Assert.assertTrue(kind.toString(), hasFailedAtTheRegistry.get());
         } finally {
             engine.close();
         }
@@ -833,7 +950,10 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
             @Override
             public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
                 ddlDropped++;
+                onDdlDropped.accept(tableToken);
             }
+        };
+        private Consumer<TableToken> onDdlDropped = token -> {
         };
         private int walCreated;
         private int walDropped;
