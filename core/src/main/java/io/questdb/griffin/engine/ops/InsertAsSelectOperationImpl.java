@@ -71,6 +71,8 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
     private final RecordCursorFactory factory;
     private final InsertSelectMethodImpl insertMethod = new InsertSelectMethodImpl();
     private final boolean isAdaptive;
+    // Whether the copy may read a row of the source a second time
+    private final boolean isRowRepeatable;
     private final long metadataVersion;
     private final long o3MaxLag;
     private final TableToken tableToken;
@@ -86,10 +88,12 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             long metadataVersion,
             int timestampIndex,
             boolean isAdaptive,
+            boolean isRowRepeatable,
             long batchSize,
             long o3MaxLag
     ) {
         this.isAdaptive = isAdaptive;
+        this.isRowRepeatable = isRowRepeatable;
         this.batchSize = batchSize;
         this.copier = copier;
         this.destinationWriterIndexes = destinationWriterIndexes;
@@ -99,6 +103,21 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
         this.metadataVersion = metadataVersion;
         this.factory = cursorFactory;
         this.timestampIndex = timestampIndex;
+    }
+
+    public InsertAsSelectOperationImpl(
+            CairoEngine engine,
+            TableToken tableToken,
+            RecordCursorFactory cursorFactory,
+            RecordToRowCopier copier,
+            IntList destinationWriterIndexes,
+            long metadataVersion,
+            int timestampIndex,
+            boolean isAdaptive,
+            long batchSize,
+            long o3MaxLag
+    ) {
+        this(engine, tableToken, cursorFactory, copier, destinationWriterIndexes, metadataVersion, timestampIndex, isAdaptive, false, batchSize, o3MaxLag);
     }
 
     public InsertAsSelectOperationImpl(
@@ -183,7 +202,8 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                     throw CairoException.nonCritical().put("SQL batch frame exceeds row limit [rows=").put(frameRows).put(']');
                 }
                 for (int lo = 0, hi = (int) frameRows; lo < hi; ) {
-                    context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+                    // A throttled check would count a chunk of up to a whole batch as one row.
+                    context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
                     int count = (int) Math.min(hi - lo, target - pending);
                     while (true) {
                         try {
@@ -201,7 +221,6 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                 }
                                 pending = 0;
                                 writer.setBatchOrdered(ordered);
-                                writer.setBatchAdaptive(true);
                             } else if (count > 1) {
                                 count = (count + 1) >>> 1;
                             } else {
@@ -219,7 +238,6 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                         }
                         pending = 0;
                         writer.setBatchOrdered(ordered);
-                        writer.setBatchAdaptive(isAdaptive);
                     }
                 }
                 if (frameIndex == 1024) {
@@ -353,73 +371,53 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             // A cursor is opened before the copy's rollback scope: a stale plan fails there before it appends,
             // and the rows an earlier statement of the transaction left in the writer must survive its retry.
             try {
-                if (writer.getColumnarRowAppender() != null
+                final boolean isFrameCopy = writer.getColumnarRowAppender() != null
                         && writer.getTableToken().isDelta()
                         && canCopyPageFrames(executionContext, factory)
-                        && haveMatchingBatchTypes(factory.getMetadata(), writer.getMetadata(), destinationWriterIndexes)) {
-                    try (PageFrameCursor cursor = factory.getPageFrameCursor(executionContext, ORDER_ASC)) {
-                        try {
-                            rowCount = copyPageFrames(executionContext, writer, factory, cursor, destinationWriterIndexes,
+                        && haveMatchingBatchTypes(factory.getMetadata(), writer.getMetadata(), destinationWriterIndexes);
+                try (
+                        PageFrameCursor frameCursor = isFrameCopy ? factory.getPageFrameCursor(executionContext, ORDER_ASC) : null;
+                        RecordCursor cursor = isFrameCopy ? null : factory.getCursor(executionContext)
+                ) {
+                    try {
+                        if (isFrameCopy) {
+                            rowCount = copyPageFrames(executionContext, writer, factory, frameCursor, destinationWriterIndexes,
                                     isSoleWriterOwner ? timestampIndex : -1,
                                     isSoleWriterOwner && isAdaptive,
                                     batchSize,
                                     o3MaxLag,
                                     markIntermediateCommit);
-                        } catch (EntryUnavailableException e) {
-                            rollbackFailedCopy();
-                            if (committedIntermediateBatch) {
-                                throw nonRetryableBusyAfterPartialCommit(e);
-                            }
-                            throw e;
-                        } catch (TableReferenceOutOfDateException e) {
-                            rollbackFailedCopy();
-                            if (committedIntermediateBatch) {
-                                throw nonRetryableOutOfDateAfterPartialCommit(e);
-                            }
-                            throw e;
-                        } catch (Throwable e) {
-                            rollbackFailedCopy();
-                            throw e;
+                        } else if (timestampIndex == -1) {
+                            rowCount = SqlCompilerImpl.copyUnordered(executionContext, cursor, writer, copier);
+                        } else {
+                            rowCount = SqlCompilerImpl.copyOrderedBatched(
+                                    executionContext,
+                                    writer,
+                                    factory.getMetadata(),
+                                    cursor,
+                                    copier,
+                                    timestampIndex,
+                                    isSoleWriterOwner && isAdaptive && isRowRepeatable && batchSize > 0,
+                                    batchSize > 0 ? batchSize : Long.MAX_VALUE,
+                                    o3MaxLag,
+                                    markIntermediateCommit
+                            );
                         }
-                    }
-                } else {
-                    try (RecordCursor cursor = factory.getCursor(executionContext)) {
-                        try {
-                            if (timestampIndex == -1) {
-                                rowCount = SqlCompilerImpl.copyUnordered(executionContext, cursor, writer, copier);
-                            } else {
-                                if (batchSize > 0) {
-                                    rowCount = SqlCompilerImpl.copyOrderedBatched(
-                                            executionContext,
-                                            writer,
-                                            factory.getMetadata(),
-                                            cursor,
-                                            copier,
-                                            timestampIndex,
-                                            batchSize,
-                                            o3MaxLag,
-                                            markIntermediateCommit
-                                    );
-                                } else {
-                                    rowCount = SqlCompilerImpl.copyOrderedBatched(executionContext, writer, factory.getMetadata(), cursor, copier, timestampIndex, Long.MAX_VALUE, 0);
-                                }
-                            }
-                        } catch (EntryUnavailableException e) {
-                            rollbackFailedCopy();
-                            if (committedIntermediateBatch) {
-                                throw nonRetryableBusyAfterPartialCommit(e);
-                            }
-                            throw e;
-                        } catch (TableReferenceOutOfDateException e) {
-                            rollbackFailedCopy();
-                            if (committedIntermediateBatch) {
-                                throw nonRetryableOutOfDateAfterPartialCommit(e);
-                            }
-                            throw e;
-                        } catch (Throwable e) {
-                            rollbackFailedCopy();
-                            throw e;
+                    } catch (EntryUnavailableException e) {
+                        rollbackFailedCopy();
+                        if (committedIntermediateBatch) {
+                            throw nonRetryableBusyAfterPartialCommit(e);
                         }
+                        throw e;
+                    } catch (TableReferenceOutOfDateException e) {
+                        rollbackFailedCopy();
+                        if (committedIntermediateBatch) {
+                            throw nonRetryableOutOfDateAfterPartialCommit(e);
+                        }
+                        throw e;
+                    } catch (Throwable e) {
+                        rollbackFailedCopy();
+                        throw e;
                     }
                 }
             } finally {
