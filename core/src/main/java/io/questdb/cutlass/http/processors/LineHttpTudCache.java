@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitFailedException;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.StagedTableWriter;
 import io.questdb.cairo.StagedTableWriterBatch;
@@ -38,6 +39,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.WalWriter;
@@ -61,6 +63,8 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public class LineHttpTudCache implements QuietCloseable {
+    // Clients give up after a few seconds and send the request again, so the server has to answer before that.
+    private static final long MAX_WAIT_NANOS = 3_000_000_000L;
     private final boolean autoCreateNewColumns;
     private final boolean autoCreateNewTables;
     private final MemoryMARW ddlMem = Vm.getCMARWInstance();
@@ -87,6 +91,7 @@ public class LineHttpTudCache implements QuietCloseable {
 
         @Override
         public void commitNonStagedUnderFence() throws Throwable {
+            checkClientConnected();
             if (stagedBatchHasWalWriter) {
                 validatePreCommit();
             }
@@ -96,6 +101,7 @@ public class LineHttpTudCache implements QuietCloseable {
         @Override
         public void onAllStagedDropped() throws Throwable {
             removeDroppedTuds();
+            checkClientConnected();
             validatePreCommit();
             commitLoop();
         }
@@ -104,9 +110,26 @@ public class LineHttpTudCache implements QuietCloseable {
     private final TableStructureAdapter tableStructureAdapter;
     private final LowerCaseUtf8SequenceObjHashMap<WalTableUpdateDetails> tableUpdateDetails = new LowerCaseUtf8SequenceObjHashMap<>();
     private final Telemetry<TelemetryTask> telemetry;
+    private final TableWriterAPI.WaitLimit waitLimit = new TableWriterAPI.WaitLimit() {
+        @Override
+        public long getDeadlineNanos(long writerDeadlineNanos) {
+            final long deadline = System.nanoTime() + MAX_WAIT_NANOS - waitedNanos;
+            return deadline - writerDeadlineNanos < 0 ? deadline : writerDeadlineNanos;
+        }
+
+        @Override
+        public void onWaited(long nanos) {
+            waitedNanos += nanos;
+            checkClientConnected();
+        }
+    };
     private boolean committedAnyInLastBatch = false;
     private boolean distressed = false;
+    // The connection of the current request, or -1.
+    private long fd = -1;
     private boolean stagedBatchHasWalWriter = false;
+    // How long the current request has waited for busy tables.
+    private long waitedNanos;
 
     public LineHttpTudCache(
             CairoEngine engine,
@@ -140,6 +163,8 @@ public class LineHttpTudCache implements QuietCloseable {
         }
         stagedBatch.clear();
         droppedTuds.clear();
+        fd = -1;
+        waitedNanos = 0;
     }
 
     @Override
@@ -208,10 +233,12 @@ public class LineHttpTudCache implements QuietCloseable {
         // check if table on disk is WAL
         path.of(engine.getConfiguration().getDbRoot());
         Utf8String nameUtf8 = Utf8String.newInstance(parser.getMeasurementName());
+        final TableWriterAPI writer = engine.getTableWriterAPI(tableToken, "ilpHttp");
+        writer.setWaitLimit(waitLimit);
         WalTableUpdateDetails tud = new WalTableUpdateDetails(
                 engine,
                 securityContext,
-                engine.getTableWriterAPI(tableToken, "ilpHttp"),
+                writer,
                 defaultColumnTypes,
                 nameUtf8,
                 symbolCachePool,
@@ -228,6 +255,13 @@ public class LineHttpTudCache implements QuietCloseable {
         return committedAnyInLastBatch;
     }
 
+    /**
+     * Starts a request of the connection {@code fd}.
+     */
+    public void of(long fd) {
+        this.fd = fd;
+    }
+
     public void reset() {
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         for (int i = 0, n = keys.size(); i < n; i++) {
@@ -242,6 +276,18 @@ public class LineHttpTudCache implements QuietCloseable {
 
     public void setDistressed() {
         this.distressed = true;
+    }
+
+    // A client that gave up sends its rows again: committing them now would store them twice. A client that only shut
+    // down its sending side looks the same, so a request that did not wait gets no check.
+    private void checkClientConnected() {
+        if (waitedNanos == 0) {
+            return;
+        }
+        final SqlExecutionCircuitBreakerConfiguration configuration = engine.getConfiguration().getCircuitBreakerConfiguration();
+        if (fd != -1 && configuration.checkConnection() && configuration.getNetworkFacade().testConnection(fd, 0, 0)) {
+            throw EntryUnavailableException.instance("client disconnected");
+        }
     }
 
     // Stage all direct Delta writers before committing any table so busy refusals (503) happen

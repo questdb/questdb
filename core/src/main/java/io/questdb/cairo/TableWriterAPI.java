@@ -164,6 +164,14 @@ public interface TableWriterAPI extends Closeable {
     }
 
     /**
+     * Returns whether one more row may take the uncommitted rows over the writer's byte limit, which they share with
+     * {@code otherBytes} that other writers of the table hold. A commit past the limit fails and loses the rows.
+     */
+    default boolean isUncommittedBytesLimitNear(long otherBytes) {
+        return false;
+    }
+
+    /**
      * Attempts to commit ingress data while excluding a role change without blocking on
      * exclusive table writer contention. Returns {@code true} if committed, or {@code false}
      * if the writer is currently contended and buffered rows were kept intact for retry.
@@ -171,6 +179,13 @@ public interface TableWriterAPI extends Closeable {
     default boolean tryCommitWithRoleFence(CairoEngine engine, boolean withLag) {
         commitWithRoleFence(engine, withLag);
         return true;
+    }
+
+    /**
+     * Makes the uncommitted rows go to the same table under its new name. A writer that ties its rows to the table's
+     * name otherwise refuses to commit them.
+     */
+    default void followRename(TableToken renamedToken) {
     }
 
     /**
@@ -225,6 +240,13 @@ public interface TableWriterAPI extends Closeable {
     @NotNull
     TableToken getTableToken();
 
+    /**
+     * Returns the native bytes that the uncommitted rows hold, or 0 for a writer without a byte limit.
+     */
+    default long getUncommittedBytes() {
+        return 0;
+    }
+
     long getUncommittedRowCount();
 
     /**
@@ -269,6 +291,13 @@ public interface TableWriterAPI extends Closeable {
     }
 
     /**
+     * Applies {@code waitLimit} to every later wait for a busy table, until the writer returns to its pool. Null leaves
+     * only the writer's own timeout. Writers that never wait ignore it.
+     */
+    default void setWaitLimit(@Nullable WaitLimit waitLimit) {
+    }
+
+    /**
      * Declares type of behavior of the implementing class.
      *
      * @return true when multiple writers of this type can be used simultaneously against the same table, false otherwise.
@@ -290,4 +319,22 @@ public interface TableWriterAPI extends Closeable {
      * {@link CairoEngine#lockReaders(TableToken)} lock is held, i.e. when there are no readers reading from the table.
      */
     void truncateSoft();
+
+    /**
+     * Limits the waits of a writer for a busy table on behalf of the client whose rows it holds.
+     */
+    @FunctionalInterface
+    interface WaitLimit {
+        /**
+         * Returns the {@link System#nanoTime()} at which a wait that starts now has to end, given the time at which
+         * the writer itself would end it.
+         */
+        long getDeadlineNanos(long writerDeadlineNanos);
+
+        /**
+         * Called after each few milliseconds of waiting, right before the writer tries again. Throws to end the wait.
+         */
+        default void onWaited(long nanos) {
+        }
+    }
 }

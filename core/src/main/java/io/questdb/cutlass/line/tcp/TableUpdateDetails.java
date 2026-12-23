@@ -90,7 +90,7 @@ public class TableUpdateDetails implements Closeable {
     private final long writerTickRowsCountMod;
     protected TableWriterAPI writerAPI;
     private boolean assignedToJob = false;
-    private long deferredCloseDeadlineMillis;
+    private long deferredBytes;
     // Number of rows processed since the last reshuffle, this is an estimate because it is incremented by
     // multiple threads without synchronisation
     private long eventsProcessedSinceReshuffle = 0;
@@ -290,29 +290,55 @@ public class TableUpdateDetails implements Closeable {
         if (writerAPI == null || !commitOnClose || !writerAPI.hasPendingDataToCommit()) {
             return true;
         }
-        if (engine.isReadOnlyMode()) {
-            writerAPI = Misc.free(writerAPI);
-            metadataService = null;
-            return true;
-        }
         try {
+            if (engine.isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
+            }
+            if (tableToken.isDelta()) {
+                // As on WAL tables, the rows of a closed connection belong to the table, whatever its name is now.
+                final TableToken currentToken = engine.getUpdatedTableTokenIfSameTable(tableToken);
+                if (currentToken != null) {
+                    writerAPI.followRename(currentToken);
+                    tableToken = currentToken;
+                }
+            }
             authorizeCommit();
             return writerAPI.tryCommitWithRoleFence(engine, false);
         } catch (EntryUnavailableException retryable) {
             return false;
         } catch (CairoException ex) {
-            if (!ex.isTableDropped() && !ex.isReadOnlyAccessRefusal()) {
+            if (ex.isReadOnlyAccessRefusal()) {
+                if (tableToken.isDelta()) {
+                    dropRows("node is read-only");
+                }
+            } else if (!ex.isTableDropped()) {
                 putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), ex).I$();
+            } else if (tableToken.isDelta()) {
+                final long droppedRows = writerAPI.getUncommittedRowCount();
+                LOG.info().$("dropping uncommitted ILP/TCP rows, the table was dropped [table=").$(tableToken).$(", uncommittedRows=").$(droppedRows).I$();
             }
-            writerAPI = Misc.free(writerAPI);
-            metadataService = null;
-            return true;
         } catch (Throwable ex) {
+            if (tableToken.isDelta() && ex instanceof TableReferenceOutOfDateException) {
+                // Renamed after the lookup above: the next attempt finds the new name.
+                return false;
+            }
             LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex=").$(ex).I$();
-            writerAPI = Misc.free(writerAPI);
-            metadataService = null;
-            return true;
         }
+        releaseWriter(false);
+        return true;
+    }
+
+    /**
+     * Gives up on the uncommitted rows, with a log line, and releases the writer.
+     */
+    void dropRows(CharSequence reason) {
+        final long droppedRows = writerAPI != null ? writerAPI.getUncommittedRowCount() : 0;
+        if (droppedRows > 0) {
+            LOG.error().$("dropping uncommitted ILP/TCP rows [table=").$(tableToken)
+                    .$(", uncommittedRows=").$(droppedRows)
+                    .$(", reason=").$(reason).I$();
+        }
+        releaseWriter(false);
     }
 
     /**
@@ -350,8 +376,11 @@ public class TableUpdateDetails implements Closeable {
         return lastMeasurementMillis;
     }
 
-    long getDeferredCloseDeadlineMillis() {
-        return deferredCloseDeadlineMillis;
+    /**
+     * The bytes that this entry's rows held when its close was deferred.
+     */
+    long getDeferredBytes() {
+        return deferredBytes;
     }
 
     long getNextDeferredCommitMillis() {
@@ -362,8 +391,16 @@ public class TableUpdateDetails implements Closeable {
         return ownSecurityContext;
     }
 
-    void setDeferredCloseDeadlineMillis(long deferredCloseDeadlineMillis) {
-        this.deferredCloseDeadlineMillis = deferredCloseDeadlineMillis;
+    /**
+     * Whether closing this entry has to commit rows. A refused line marks the entry in error, but leaves the rows
+     * before it valid in a Delta writer.
+     */
+    boolean hasRowsToCommitOnClose() {
+        return writerAPI != null && (!writerInError || tableToken.isDelta()) && writerAPI.hasPendingDataToCommit();
+    }
+
+    void setDeferredBytes(long deferredBytes) {
+        this.deferredBytes = deferredBytes;
     }
 
     void setLastMeasurementMillis(long lastMeasurementMillis) {

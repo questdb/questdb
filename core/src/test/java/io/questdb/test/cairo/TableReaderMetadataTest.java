@@ -32,6 +32,7 @@ import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TableWriterMetadata;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.Os;
@@ -342,6 +343,41 @@ public class TableReaderMetadataTest extends AbstractCairoTest {
                 Assert.assertEquals(e.value, metadata.getColumnIndexQuiet(e.key));
             }
         }
+    }
+
+    @Test
+    public void testCopyToWriterMetadataIgnoresReplacedFile() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableToken tableToken = engine.verifyTableName("all");
+            try (
+                    TableReader mapped = engine.getReader(tableToken);
+                    TableReader copied = engine.getReaderAtTxn(mapped, sqlExecutionContext)
+            ) {
+                final long version = mapped.getMetadataVersion();
+                try (TableWriter writer = getWriter(tableToken)) {
+                    writer.addColumn("late", ColumnType.INT, AllowAllSecurityContext.INSTANCE);
+                    writer.removeColumn("int");
+                }
+                for (TableReader reader : new TableReader[]{mapped, copied}) {
+                    try (TableWriterMetadata metadata = new TableWriterMetadata(tableToken)) {
+                        reader.getMetadata().copyTo(metadata);
+                        Assert.assertEquals(version, metadata.getMetadataVersion());
+                        Assert.assertEquals(tableToken.getTableId(), metadata.getTableId());
+                        Assert.assertEquals(13, metadata.getColumnCount());
+                        Assert.assertEquals(0, metadata.getColumnIndexQuiet("int"));
+                        Assert.assertEquals(12, metadata.getColumnIndexQuiet("timestamp"));
+                        Assert.assertEquals(-1, metadata.getColumnIndexQuiet("late"));
+                    }
+                    // The reader still owns its copy.
+                    Assert.assertEquals(0, reader.getMetadata().getColumnIndexQuiet("int"));
+                }
+            }
+            try (TableReader current = engine.getReader(tableToken); TableWriterMetadata metadata = new TableWriterMetadata(tableToken)) {
+                current.getMetadata().copyTo(metadata);
+                Assert.assertEquals(-1, metadata.getColumnIndexQuiet("int"));
+                Assert.assertEquals(13, metadata.getColumnIndexQuiet("late"));
+            }
+        });
     }
 
     @Test

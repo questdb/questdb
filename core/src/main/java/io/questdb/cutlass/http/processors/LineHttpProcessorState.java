@@ -238,6 +238,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
 
     public void of(long fd, byte timestampPrecision, SecurityContext securityContext) {
         this.fd = fd;
+        this.ilpTudCache.of(fd);
         this.securityContext = securityContext;
         this.appender.setTimestampAdapter(timestampPrecision);
     }
