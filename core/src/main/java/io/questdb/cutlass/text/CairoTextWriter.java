@@ -303,7 +303,6 @@ public class CairoTextWriter implements Closeable, Mutable {
                         .put("table busy during text import [table=").put(tableName)
                         .put(", reason=").put(e.getFlyweightMessage()).put(']');
             }
-            setBatchAdaptive();
         } else {
             writer.ic(o3MaxLag);
         }
@@ -489,11 +488,6 @@ public class CairoTextWriter implements Closeable, Mutable {
         timestampIndex = idx;
     }
 
-    // An import that is all or nothing never ends a transaction early.
-    private void setBatchAdaptive() {
-        writer.setBatchAdaptive(atomicity != Atomicity.SKIP_ALL);
-    }
-
     void prepareTable(
             SecurityContext securityContext,
             ObjList<CharSequence> names,
@@ -587,7 +581,8 @@ public class CairoTextWriter implements Closeable, Mutable {
             }
         }
         columnErrorCounts.seed(writer.getMetadata().getColumnCount(), 0);
-        setBatchAdaptive();
+        // An import that is all or nothing never ends a transaction early.
+        writer.setBatchAdaptive(atomicity != Atomicity.SKIP_ALL);
 
         if (timestampIndex != NO_INDEX) {
             if (useCallerTimestampAdapter) {

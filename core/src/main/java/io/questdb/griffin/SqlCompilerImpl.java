@@ -1567,7 +1567,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
-    private static void commitCopyBatch(CairoEngine engine, TableWriterAPI writer, boolean isAdaptive, long o3MaxLag, @Nullable Runnable onIntermediateCommit) {
+    private static void commitCopyBatch(CairoEngine engine, TableWriterAPI writer, long o3MaxLag, @Nullable Runnable onIntermediateCommit) {
         if (writer.supportsMultipleWriters()) {
             // WAL and Delta commits do not retain an O3 lag buffer.
             writer.commitWithRoleFence(engine, false);
@@ -1576,9 +1576,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
         if (onIntermediateCommit != null) {
             onIntermediateCommit.run();
-        }
-        if (isAdaptive) {
-            writer.setBatchAdaptive(true);
         }
     }
 
@@ -1609,7 +1606,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     commitTarget = rowCount + batchSize;
                 }
                 if (++rowCount >= commitTarget) {
-                    commitCopyBatch(context.getCairoEngine(), writer, isAdaptive, o3MaxLag, onIntermediateCommit);
+                    commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1624,7 +1621,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     commitTarget = rowCount + batchSize;
                 }
                 if (++rowCount >= commitTarget) {
-                    commitCopyBatch(context.getCairoEngine(), writer, isAdaptive, o3MaxLag, onIntermediateCommit);
+                    commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1675,7 +1672,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 commitTarget = rowCount + batchSize;
             }
             if (++rowCount >= commitTarget) {
-                commitCopyBatch(context.getCairoEngine(), writer, isAdaptive, o3MaxLag, onIntermediateCommit);
+                commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -1713,7 +1710,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 commitTarget = rowCount + batchSize;
             }
             if (++rowCount >= commitTarget) {
-                commitCopyBatch(context.getCairoEngine(), writer, isAdaptive, o3MaxLag, onIntermediateCommit);
+                commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {

@@ -202,7 +202,6 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                 }
                                 pending = 0;
                                 writer.setBatchOrdered(ordered);
-                                writer.setBatchAdaptive(true);
                             } else if (count > 1) {
                                 count = (count + 1) >>> 1;
                             } else {
@@ -220,7 +219,6 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                         }
                         pending = 0;
                         writer.setBatchOrdered(ordered);
-                        writer.setBatchAdaptive(isAdaptive);
                     }
                 }
                 if (frameIndex == 1024) {
