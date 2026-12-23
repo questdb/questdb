@@ -270,9 +270,7 @@ public class ConvertOperatorImpl implements Closeable {
                     continue;
                 }
                 if (!hasPriorConversion && !isTargetSymbol && isLazyDecodeSupported) {
-                    if (tableWriter.getTxWriter().isPartitionRemote(pi)) {
-                        tableWriter.markParquetPartitionRemoteStale(pi);
-                    }
+                    tableWriter.markParquetPartitionTypeChanged(pi);
                     continue;
                 }
                 int parquetColType = tableWriter.getParquetColumnType(pi, existingColIndex);
@@ -296,9 +294,7 @@ public class ConvertOperatorImpl implements Closeable {
                     invalidatedByPrepass.setQuick(pi, true);
                     hasAnyPartitionConverted = true;
                 } else {
-                    if (tableWriter.getTxWriter().isPartitionRemote(pi)) {
-                        tableWriter.markParquetPartitionRemoteStale(pi);
-                    }
+                    tableWriter.markParquetPartitionTypeChanged(pi);
                     long pts = tableWriter.getPartitionTimestamp(pi);
                     LOG.debug()
                             .$("skipping parquet partition conversion [partition=").$ts(pts)

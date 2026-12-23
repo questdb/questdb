@@ -4887,34 +4887,46 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         this.distressed = true;
     }
 
-    public void markParquetPartitionRemoteStale(int partitionIndex) {
+    /**
+     * Marks a parquet partition whose file keeps its old type under ALTER COLUMN TYPE, to be decoded as the new one.
+     * Its uploaded copy is stale, and it takes the ALTER's seqTxn so that the next upload supersedes every copy of
+     * the old type, another instance's included.
+     */
+    public void markParquetPartitionTypeChanged(int partitionIndex) {
         if (partitionIndex < 0 || partitionIndex >= txWriter.getPartitionCount()) {
             throw CairoException.nonCritical().put("bad partition index ").put(partitionIndex);
         }
         if (!txWriter.isPartitionParquet(partitionIndex)) {
             throw CairoException.nonCritical()
-                    .put("cannot invalidate remote parquet copy, partition is not parquet-format [table=").put(tableToken.getTableName())
+                    .put("cannot mark parquet partition type changed, partition is not parquet-format [table=").put(tableToken.getTableName())
                     .put(", partitionTimestamp=").ts(timestampType, txWriter.getPartitionTimestampByIndex(partitionIndex))
                     .put(']');
         }
         if (txWriter.isPartitionReadOnly(partitionIndex)) {
             throw CairoException.nonCritical()
-                    .put("cannot invalidate remote parquet copy, partition is read-only [table=").put(tableToken.getTableName())
+                    .put("cannot mark parquet partition type changed, partition is read-only [table=").put(tableToken.getTableName())
                     .put(", partitionTimestamp=").ts(timestampType, txWriter.getPartitionTimestampByIndex(partitionIndex))
                     .put(']');
         }
-        if (!txWriter.isPartitionRemote(partitionIndex)) {
-            return;
+        if (txWriter.isPartitionRemote(partitionIndex)) {
+            if (!txWriter.isPartitionParquetGenerated(partitionIndex)) {
+                throw CairoException.nonCritical()
+                        .put("cannot invalidate remotely-served parquet partition [table=").put(tableToken.getTableName())
+                        .put(", partitionTimestamp=").ts(timestampType, txWriter.getPartitionTimestampByIndex(partitionIndex))
+                        .put(']');
+            }
+            txWriter.setPartitionRemote(partitionIndex, false);
+            txWriter.bumpPartitionTableVersion();
         }
-        if (!txWriter.isPartitionParquetGenerated(partitionIndex)) {
-            throw CairoException.nonCritical()
-                    .put("cannot invalidate remotely-served parquet partition [table=").put(tableToken.getTableName())
-                    .put(", partitionTimestamp=").ts(timestampType, txWriter.getPartitionTimestampByIndex(partitionIndex))
-                    .put(']');
+        if (tableToken.isWal()) {
+            other.trimTo(pathSize);
+            setPathForNativePartition(other, timestampType, partitionBy, txWriter.getPartitionTimestampByIndex(partitionIndex), txWriter.getPartitionNameTxn(partitionIndex));
+            try {
+                stampParquetSeqTxn(other.size(), getPartitionParquetFileSize(partitionIndex), txWriter.getSeqTxn());
+            } finally {
+                other.trimTo(pathSize);
+            }
         }
-
-        txWriter.setPartitionRemote(partitionIndex, false);
-        txWriter.bumpPartitionTableVersion();
     }
 
     public void markPartitionDataChanged(int partitionIndex) {
@@ -23556,16 +23568,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
-     * Stamps the {@code _pm} staged at {@link #other}, {@code stagingDirLen} long, with {@code seqTxn}.
+     * Stamps the {@code _pm} of the partition directory at {@link #other}, {@code partitionDirLen} long, with
+     * {@code seqTxn}.
      */
-    private void stampStagedParquetSeqTxn(int stagingDirLen, long seqTxn) {
+    private void stampParquetSeqTxn(int partitionDirLen, long parquetFileSize, long seqTxn) {
+        other.trimTo(partitionDirLen).concat(PARQUET_METADATA_FILE_NAME);
         try {
-            final long parquetFileSize = ff.length(other.trimTo(stagingDirLen).concat(PARQUET_PARTITION_NAME).$());
-            other.trimTo(stagingDirLen).concat(PARQUET_METADATA_FILE_NAME);
             final long parquetMetaFd = ff.openRW(other.$(), CairoConfiguration.O_NONE);
             if (parquetMetaFd < 0) {
                 throw CairoException.critical(ff.errno())
-                        .put("could not open staged parquet metadata [path=").put(other).put(']');
+                        .put("could not open parquet metadata to stamp it [path=").put(other).put(']');
             }
             try {
                 ParquetMetadataWriter.setBaseSeqTxn(Files.toOsFd(parquetMetaFd), parquetFileSize, seqTxn);
@@ -23573,8 +23585,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 ff.close(parquetMetaFd);
             }
         } finally {
-            other.trimTo(stagingDirLen);
+            other.trimTo(partitionDirLen);
         }
+    }
+
+    /**
+     * Stamps the {@code _pm} staged at {@link #other}, {@code stagingDirLen} long, with {@code seqTxn}.
+     */
+    private void stampStagedParquetSeqTxn(int stagingDirLen, long seqTxn) {
+        final long parquetFileSize = ff.length(other.trimTo(stagingDirLen).concat(PARQUET_PARTITION_NAME).$());
+        stampParquetSeqTxn(stagingDirLen, parquetFileSize, seqTxn);
     }
 
     private void swapO3ColumnsExcept(int timestampIndex) {

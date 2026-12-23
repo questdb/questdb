@@ -46,8 +46,11 @@ import io.questdb.griffin.SqlException;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -56,6 +59,7 @@ import org.junit.Test;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * The WAL apply stamps each native partition's last-modifying seqTxn into the _txn parquet-file-size
@@ -64,6 +68,18 @@ import java.nio.file.Paths;
  * to parquet overwrites the slot with the file size.
  */
 public class NativePartitionSeqTxnTest extends AbstractCairoTest {
+
+    @Test
+    public void testChangeColumnTypeLeavesParquetStampOfNonWalTable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01', 1), ('2024-01-02', 2)");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            final long seqTxn = readPmSeqTxn("t", 0);
+            execute("ALTER TABLE t ALTER COLUMN x TYPE DOUBLE");
+            Assert.assertEquals(seqTxn, readPmSeqTxn("t", 0));
+        });
+    }
 
     @Test
     public void testChangeColumnTypeOnRemoteNativePartitionClearsRemote() throws Exception {
@@ -287,6 +303,88 @@ public class NativePartitionSeqTxnTest extends AbstractCairoTest {
                     .returns("ts\tx\n" +
                             "2024-01-01T00:00:00.000000Z\t1\n" +
                             "2024-01-02T00:00:00.000000Z\t2\n");
+        });
+    }
+
+    @Test
+    public void testChangeColumnTypeReplayStampsParquetPartition() throws Exception {
+        // The stamp is durable before the ALTER commits: a failure in between leaves it on a partition that still reads
+        // as the old type, and the replay stamps the same seqTxn.
+        final AtomicBoolean isFailing = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (Utf8s.endsWithAscii(from, TableUtils.META_SWAP_FILE_NAME) && isFailing.compareAndSet(true, false)) {
+                    return -1;
+                }
+                return super.rename(from, to);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01', 1), ('2024-01-02', 2)");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+            final TableToken tt = engine.verifyTableName("t");
+
+            isFailing.set(true);
+            execute("ALTER TABLE t ALTER COLUMN x TYPE DOUBLE");
+            drainWalQueue();
+            final long alterSeqTxn = engine.getTableSequencerAPI().lastTxn(tt);
+            Assert.assertFalse("the failure must be hit", isFailing.get());
+            Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(tt));
+            Assert.assertEquals(alterSeqTxn, readPmSeqTxn("t", 0));
+            assertQuery("SELECT * FROM t").timestamp("ts").expectSize().returns("""
+                    ts\tx
+                    2024-01-01T00:00:00.000000Z\t1
+                    2024-01-02T00:00:00.000000Z\t2
+                    """);
+
+            execute("ALTER TABLE t RESUME WAL");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tt));
+            Assert.assertEquals(alterSeqTxn, readPmSeqTxn("t", 0));
+            assertQuery("SELECT * FROM t").timestamp("ts").expectSize().returns("""
+                    ts\tx
+                    2024-01-01T00:00:00.000000Z\t1.0
+                    2024-01-02T00:00:00.000000Z\t2.0
+                    """);
+        });
+    }
+
+    @Test
+    public void testChangeColumnTypeStampsParquetPartitions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01', 1)");
+            execute("INSERT INTO t VALUES ('2024-01-02', 2), ('2024-01-03', 3)");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+
+            // 1. The first change of a column leaves every parquet partition to lazy decoding.
+            execute("ALTER TABLE t ALTER COLUMN x TYPE LONG");
+            drainWalQueue();
+            final TableToken tt = engine.verifyTableName("t");
+            Assert.assertEquals(engine.getTableSequencerAPI().lastTxn(tt), readPmSeqTxn("t", 0));
+
+            // 2. The next one checks each file: it converts day 1, which holds INT, and leaves day 2, which holds LONG.
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+            drainWalQueue();
+            execute("ALTER TABLE t ALTER COLUMN x TYPE DOUBLE");
+            drainWalQueue();
+            final long alterSeqTxn = engine.getTableSequencerAPI().lastTxn(tt);
+            try (TableReader reader = getReader("t")) {
+                Assert.assertFalse(reader.getTxFile().isPartitionParquet(0));
+                Assert.assertTrue(reader.getTxFile().isPartitionParquet(1));
+                Assert.assertEquals(alterSeqTxn, reader.getTxFile().getNativePartitionSeqTxn(0));
+            }
+            Assert.assertEquals(alterSeqTxn, readPmSeqTxn("t", 1));
+            assertQuery("SELECT * FROM t").timestamp("ts").expectSize().returns("""
+                    ts\tx
+                    2024-01-01T00:00:00.000000Z\t1.0
+                    2024-01-02T00:00:00.000000Z\t2.0
+                    2024-01-03T00:00:00.000000Z\t3.0
+                    """);
         });
     }
 
@@ -662,7 +760,7 @@ public class NativePartitionSeqTxnTest extends AbstractCairoTest {
 
                 CairoException ex = Assert.assertThrows(
                         CairoException.class,
-                        () -> writer.markParquetPartitionRemoteStale(0)
+                        () -> writer.markParquetPartitionTypeChanged(0)
                 );
                 TestUtils.assertContains(ex.getFlyweightMessage(), "cannot invalidate remotely-served parquet partition");
 
