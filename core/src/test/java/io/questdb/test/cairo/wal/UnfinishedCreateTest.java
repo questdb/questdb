@@ -45,6 +45,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
@@ -54,6 +55,7 @@ import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 import java.io.File;
@@ -64,6 +66,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 import java.util.zip.CRC32;
@@ -152,6 +155,60 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFailedCreateInVolumeLeavesNothing() throws Exception {
+        Assume.assumeFalse(Os.isWindows()); // no volumes there
+        assertMemoryLeak(() -> {
+            final StepFacade facade = new StepFacade();
+            final File root = temp.newFolder();
+            final File volume = temp.newFolder();
+            final CairoConfiguration configuration = configuration(root, facade, 0);
+            try (Path path = new Path()) {
+                configuration.getVolumeDefinitions().of("vol->" + volume.getAbsolutePath(), path, root.getAbsolutePath());
+            }
+            try (CairoEngine engine = start(configuration)) {
+                int failedCount = 0;
+                for (int step = 0; ; step++) {
+                    final EventCounter events = new EventCounter();
+                    engine.setWalListener(events.walListener);
+                    boolean isFailed = false;
+                    facade.arm(step, false, null);
+                    try {
+                        engine.execute(Kind.TABLE.createSql + " IN VOLUME vol");
+                    } catch (SqlException | CairoException | CairoError e) {
+                        isFailed = true;
+                    } finally {
+                        facade.disarm();
+                    }
+                    if (!facade.isFaultHit) {
+                        Assert.assertFalse(isFailed);
+                        assertCreated("in volume", engine, Kind.TABLE);
+                        Assert.assertEquals(1, listFiles(volume).length);
+                        break;
+                    }
+                    if (isFailed) {
+                        failedCount++;
+                        Assert.assertNull(engine.getTableTokenIfExists("x"));
+                    } else {
+                        engine.execute(Kind.TABLE.dropSql);
+                    }
+                    drain(engine);
+                    if (events.walDropped > 0) {
+                        // WalPurgeJob deletes the link of a dropped table only.
+                        for (File dir : listFiles(volume)) {
+                            TestUtils.removeTestPath(dir.getAbsolutePath());
+                        }
+                    }
+                    Assert.assertEquals("step=" + step, 0, listFiles(volume).length);
+                    for (String name : Objects.requireNonNull(root.list())) {
+                        Assert.assertFalse("step=" + step + ", left " + name, name.matches("x~\\d+"));
+                    }
+                }
+                Assert.assertTrue("failed=" + failedCount, failedCount > 10);
+            }
+        });
+    }
+
+    @Test
     public void testFailedCreateThatCannotRemoveItsDirectory() throws Exception {
         assertMemoryLeak(() -> {
             for (Kind kind : Kind.values()) {
@@ -233,6 +290,15 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
             assertHoldsNothing("damaged _txn", false, dir);
 
             assertHoldsNothing("a file of the database root", true, new File(root, "_tab_index.d"));
+
+            // as a table that is about to become a WAL table
+            final File nonWalRoot = temp.newFolder();
+            try (CairoEngine engine = start(configuration(nonWalRoot, TestFilesFacadeImpl.INSTANCE, 0))) {
+                engine.execute("CREATE TABLE x (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                assertHoldsNothing("no rows", true, tableDirs(nonWalRoot).get(0));
+                engine.execute("INSERT INTO x VALUES (0)");
+                assertHoldsNothing("rows without a transaction", false, tableDirs(nonWalRoot).get(0));
+            }
         });
     }
 
