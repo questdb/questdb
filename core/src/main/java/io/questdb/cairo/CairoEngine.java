@@ -2419,11 +2419,11 @@ public class CairoEngine implements Closeable, WriterSource {
             TableToken tableToken,
             Throwable createFailure
     ) {
-        final DdlListener ddlListener = getDdlListener(tableToken);
+        final DdlListener startListener = getDdlListener(tableToken);
         final String tableName = tableToken.getTableName();
         boolean isDropStarted = false;
         try {
-            ddlListener.onTableOrViewOrMatViewDropStarted(tableName);
+            startListener.onTableOrViewOrMatViewDropStarted(tableName);
             isDropStarted = true;
         } catch (Throwable th) {
             createFailure.addSuppressed(th);
@@ -2431,14 +2431,16 @@ public class CairoEngine implements Closeable, WriterSource {
         try {
             dropTableOrViewOrMatView(path, tableToken);
             try {
-                ddlListener.onTableOrViewOrMatViewCreateRolledBack(securityContext, tableToken);
+                // Re-fetch the live listener: a role switch can replace the engine's DdlListener
+                // while an unfenced failed CREATE drop is in flight between DropStarted and rollback.
+                getDdlListener(tableToken).onTableOrViewOrMatViewCreateRolledBack(securityContext, tableToken);
             } catch (Throwable th) {
                 createFailure.addSuppressed(th);
             }
         } finally {
             if (isDropStarted) {
                 try {
-                    ddlListener.onTableOrViewOrMatViewDropFinished(tableName);
+                    startListener.onTableOrViewOrMatViewDropFinished(tableName);
                 } catch (Throwable th) {
                     createFailure.addSuppressed(th);
                 }

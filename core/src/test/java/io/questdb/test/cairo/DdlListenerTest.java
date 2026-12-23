@@ -909,6 +909,79 @@ public class DdlListenerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDdlListenerReplacesListenerMidFailedCreate() throws Exception {
+        // When the engine's DDL listener is replaced between onTableOrViewOrMatViewDropStarted() and
+        // onTableOrViewOrMatViewCreateRolledBack() during failed-create cleanup, the rollback notification
+        // must be dispatched to the live listener while DropFinished stays paired with startListener.
+        assertMemoryLeak(() -> {
+            final StringSink calls = new StringSink();
+            final DefaultDdlListener replacementListener = new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewCreateRolledBack(SecurityContext securityContext, TableToken tableToken) {
+                    calls.put("new:rolled back ").put(tableToken.getTableName()).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                    calls.put("new:finished ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                    calls.put("new:started ").put(name).put('\n');
+                }
+            };
+            final DefaultDdlListener startListener = new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewCreateRolledBack(SecurityContext securityContext, TableToken tableToken) {
+                    calls.put("start:rolled back ").put(tableToken.getTableName()).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewCreated(SecurityContext securityContext, TableToken tableToken, int tableKind) {
+                    calls.put("start:created ").put(tableToken.getTableName()).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                    calls.put("start:finished ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                    calls.put("start:started ").put(name).put('\n');
+                    engine.setDdlListener(replacementListener);
+                }
+            };
+
+            for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                calls.clear();
+                engine.setDdlListener(startListener);
+                try {
+                    execute(
+                            "CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3)) "
+                                    + "TIMESTAMP(ts) PARTITION BY DAY " + walMode
+                    );
+                    Assert.fail("expected the copy to fail");
+                } catch (CairoException e) {
+                    assertContains(e.getFlyweightMessage(), "designated timestamp column cannot be NULL");
+                }
+                assertEquals(
+                        """
+                                start:created x
+                                start:started x
+                                new:rolled back x
+                                start:finished x
+                                """,
+                        calls
+                );
+                Assert.assertNull(engine.getTableTokenIfExists("x"));
+                drainWalQueue();
+            }
+        });
+    }
+
+    @Test
     public void testFailedCreateTableAsSelectLeavesTheNameLockOfAnotherCreate() throws Exception {
         // The drop that undoes a CREATE TABLE AS SELECT whose copy fails frees the name, and a CREATE of the name in
         // another session can lock it before the undo ends. The undo leaves that lock alone: the CREATE TABLE AS SELECT
