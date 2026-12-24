@@ -262,8 +262,9 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                 ServerMainMatViewSealedBackfillTest.seal(engine, "2024-08-01");
                 final TableToken viewToken = engine.verifyTableName("v");
                 final MatViewState viewState = engine.getMatViewStateStore().getViewState(viewToken);
-                // the backfills go down from the last bucket below the boundary, 11:00, which only rises from here on,
-                // and from the last bucket before the sealed partition
+                // The slower the refreshes, the more backfills the loop below makes, so no hour depends on their count.
+                // Each backfill goes to one of the 200 hours up to the last bucket below the boundary, 11:00, which
+                // only rises from here on, or of the 200 before the sealed partition. Some share an hour, none a price.
                 final long[] backfillTops = {parseFloorPartialTimestamp("2024-09-10T10:00"), parseFloorPartialTimestamp("2024-07-31T23:00")};
                 final StringSink backfilledRows = new StringSink();
                 int backfillCount = 0;
@@ -282,7 +283,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                     final long deadline = System.currentTimeMillis() + 60_000;
                     do {
                         Assert.assertTrue("the view did not refresh in time [baseTxn=" + baseTxn + ']', System.currentTimeMillis() < deadline);
-                        final long ts = backfillTops[backfillCount % 2] - backfillCount / 2 * HOUR_MICROS;
+                        final long ts = backfillTops[backfillCount % 2] - rnd.nextInt(200) * HOUR_MICROS;
                         try (ExhaustedReaderPool ignored = rnd.nextBoolean() ? new ExhaustedReaderPool(engine, viewToken) : null) {
                             serverMain.execute("INSERT INTO v VALUES ('b', " + backfillCount + ", " + ts + "::TIMESTAMP)");
                         }
