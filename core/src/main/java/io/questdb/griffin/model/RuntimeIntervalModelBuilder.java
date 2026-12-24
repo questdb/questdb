@@ -155,6 +155,37 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     /**
+     * Adds to the empty {@code target} sorted [lo, hi] pairs known before execution that hold every interval of the
+     * model: all of them while {@link #isStatic()}, and those the runtime intervals only narrow otherwise. Adds none
+     * when the static intervals do not bound the model.
+     */
+    public void copyStaticBounds(LongList target) {
+        assert target.size() == 0;
+        final int dynamicCount = dynamicRangeList.size();
+        final int dynamicLo = staticIntervals.size() - dynamicCount * IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+        target.add(staticIntervals, 0, dynamicLo);
+        for (int i = 0; i < dynamicCount; i++) {
+            final int index = dynamicLo + i * IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+            final short operation = IntervalUtils.getEncodedOperation(staticIntervals, index);
+            if (operation == IntervalOperation.UNION) {
+                target.clear();
+            } else if (dynamicRangeList.getQuick(i) == null
+                    && (operation == IntervalOperation.INTERSECT || operation == IntervalOperation.INTERSECT_INTERVALS)) {
+                final int intervalCount = operation == IntervalOperation.INTERSECT ? 1 : IntervalUtils.decodePeriod(staticIntervals, index);
+                final int divider = target.size();
+                for (int k = 0; k < intervalCount; k++) {
+                    final int intervalIndex = index + k * IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+                    target.add(IntervalUtils.decodeIntervalLo(staticIntervals, intervalIndex), IntervalUtils.decodeIntervalHi(staticIntervals, intervalIndex));
+                }
+                if (divider > 0) {
+                    IntervalUtils.intersectInPlace(target, divider);
+                }
+                i += intervalCount - 1;
+            }
+        }
+    }
+
+    /**
      * The accumulated intervals: plain [lo, hi] pairs while {@link #isStatic()}, followed by the encoded
      * dynamic entries otherwise.
      */
@@ -290,6 +321,21 @@ public class RuntimeIntervalModelBuilder implements Mutable {
 
     public boolean isStatic() {
         return dynamicRangeList.size() == 0;
+    }
+
+    /**
+     * Whether the model is {@link #isStatic() static} and each of its intervals is a single timestamp.
+     */
+    public boolean isStaticPoints() {
+        if (!isStatic()) {
+            return false;
+        }
+        for (int i = 0, n = staticIntervals.size(); i < n; i += 2) {
+            if (staticIntervals.getQuick(i) != staticIntervals.getQuick(i + 1)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

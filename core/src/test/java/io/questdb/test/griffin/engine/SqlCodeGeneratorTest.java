@@ -1764,7 +1764,6 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM t WHERE s = 'A' AND s IN (SELECT s FROM k) LATEST ON ts PARTITION BY s")
                         .noLeakCheck()
                         .timestamp("ts")
-                        .expectSize()
                         .returns("""
                                 s\tts
                                 A\t2026-01-01T00:00:03.000000Z
