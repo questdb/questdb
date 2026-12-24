@@ -463,7 +463,7 @@ public class IntervalAnalysisTest extends AbstractCairoTest {
             Assert.assertNotNull(sql, filter);
             final ScanPlan scan = (ScanPlan) filter.inputAt(0);
             final int timestampType = scan.getNativeTimestampType();
-            analysis.analyse(filter.getPredicate(), scan.getNativeTimestampColumnId(), timestampType, 0, harness.getRewriter());
+            analysis.analyse(filter.getPredicate(), scan.getNativeTimestampColumnId(), timestampType, false, 0, harness.getRewriter());
             if (isStatic != null) {
                 Assert.assertEquals(sql, isStatic, analysis.isStatic());
             }

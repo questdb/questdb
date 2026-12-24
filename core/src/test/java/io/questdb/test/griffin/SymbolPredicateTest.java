@@ -56,9 +56,9 @@ public class SymbolPredicateTest extends AbstractCairoTest {
 
     @Test
     public void testEqualityWithExclusionOfAnotherSpelling() throws Exception {
-        // The key extractor reads the right conjunct first, so each query excludes a key before it requires one. A key
-        // that the exclusion names, as text, a CHAR, an integer or the same bind variable, leaves no row; NULL is no
-        // excluded key, as s != NULL keeps the rows that are not NULL, and so is a key the exclusion does not name.
+        // The key extractor reads an equality before an exclusion. A key that the exclusion names, as text, a CHAR, an
+        // integer or the same bind variable, leaves no row; NULL is no excluded key, as s != NULL keeps the rows that
+        // are not NULL, and so is a key the exclusion does not name.
         assertMemoryLeak(() -> {
             createRows();
             execute("INSERT INTO lp_symbol VALUES (87,7,'42','42')");
