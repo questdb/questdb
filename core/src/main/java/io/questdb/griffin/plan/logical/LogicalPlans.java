@@ -142,8 +142,9 @@ public final class LogicalPlans {
 
     public static void collectConjuncts(BoundExpression predicate, ObjList<BoundExpression> sink) {
         if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            collectConjuncts(call.argumentAt(0), sink);
-            collectConjuncts(call.argumentAt(1), sink);
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                collectConjuncts(call.argumentAt(i), sink);
+            }
         } else {
             sink.add(predicate);
         }
@@ -169,7 +170,7 @@ public final class LogicalPlans {
     /**
      * Adds the ids of the input columns the expression reads that the sink does not hold yet, in the order a
      * projection reads them: a call's column arguments before its nested ones, the last argument of three or more
-     * first.
+     * first, but not that of an AND, which reads them as nested ANDs of two conjuncts do.
      */
     public static void collectInputColumnIds(BoundExpression expression, OutputSchema input, IntList sink) {
         if (expression instanceof ColumnExpression column) {
@@ -179,15 +180,16 @@ public final class LogicalPlans {
             }
         } else if (expression instanceof FunctionExpression call) {
             final int count = call.getArgumentCount();
-            for (int i = count < 3 ? count - 1 : count - 2; i >= 0; i--) {
+            final boolean isLastFirst = count >= 3 && !call.isAnd();
+            for (int i = isLastFirst ? count - 2 : count - 1; i >= 0; i--) {
                 if (call.argumentAt(i) instanceof ColumnExpression) {
                     collectInputColumnIds(call.argumentAt(i), input, sink);
                 }
             }
-            if (count >= 3) {
+            if (isLastFirst) {
                 collectInputColumnIds(call.argumentAt(count - 1), input, sink);
             }
-            for (int i = 0, n = count < 3 ? count : count - 1; i < n; i++) {
+            for (int i = 0, n = isLastFirst ? count - 1 : count; i < n; i++) {
                 if (!(call.argumentAt(i) instanceof ColumnExpression)) {
                     collectInputColumnIds(call.argumentAt(i), input, sink);
                 }
