@@ -151,6 +151,7 @@ import io.questdb.test.tools.TestMicroClock;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -247,10 +248,22 @@ public class IODispatcherTest extends AbstractTest {
 
     @Before
     public void setUp() {
+        // The tests wait for a line that CairoEngine logs, which the async log drops while its ring is full.
+        LogFactory.enableGuaranteedLogging(CairoEngine.class);
         super.setUp();
         SharedRandom.RANDOM.set(new Rnd());
         testHttpClient.setKeepConnection(false);
         Metrics.ENABLED.clear();
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(CairoEngine.class);
+        }
     }
 
     @Test
