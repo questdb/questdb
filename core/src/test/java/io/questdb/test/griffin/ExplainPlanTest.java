@@ -6675,7 +6675,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             Async Filter workers: 1
-                              filter: ((s1 like %a and s2 ilike %a and s3 like a% and s4 ilike a%) and s5 like %a% and s6 ilike %a%)
+                              filter: (s1 like %a and s2 ilike %a and s3 like a% and s4 ilike a% and s5 like %a% and s6 ilike %a%)
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: tab

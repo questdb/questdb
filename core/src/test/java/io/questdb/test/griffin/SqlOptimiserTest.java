@@ -3344,7 +3344,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               Join
                                 Master el
                                   Filter
-                                    predicate: and(and(and(and(el.UserId = 19, el.TenantId = 24024), el.EventTypeId = 1), el.CreateDate >= 1451606400000000::TIMESTAMP), el.CreateDate <= 1451642400000000::TIMESTAMP)
+                                    predicate: and(el.UserId = 19, el.TenantId = 24024, el.EventTypeId = 1, el.CreateDate >= 1451606400000000::TIMESTAMP, el.CreateDate <= 1451642400000000::TIMESTAMP)
                                     Scan
                                       table: WorkflowEvent
                                       columns: [CreateDate, Id, TenantId, UserId, EventTypeId]
@@ -7024,7 +7024,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '10:00', null) AS ts]
                                   values: [avg(x) AS avg]
                                   Filter
-                                    predicate: and(and(and(ts >= '2017-12-20'::TIMESTAMP, ts < '2018-01-31'::TIMESTAMP), ts >= '2017-12-20'::TIMESTAMP), ts < '2018-01-31'::TIMESTAMP)
+                                    predicate: and(ts >= '2017-12-20'::TIMESTAMP, ts < '2018-01-31'::TIMESTAMP, ts >= '2017-12-20'::TIMESTAMP, ts < '2018-01-31'::TIMESTAMP)
                                     Scan
                                       table: fromto
                                       columns: [ts, x]
@@ -7200,7 +7200,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                                   keys: [timestamp_floor_utc('5d', ts, '2017-12-20'::TIMESTAMP, '10:00', null) AS ts]
                                   values: [avg(x) AS avg]
                                   Filter
-                                    predicate: and(and(s != '5', ts >= '2017-12-20'::TIMESTAMP), ts < '2018-01-31'::TIMESTAMP)
+                                    predicate: and(s != '5', ts >= '2017-12-20'::TIMESTAMP, ts < '2018-01-31'::TIMESTAMP)
                                     Scan
                                       table: fromto
                                       columns: [ts, x, s]

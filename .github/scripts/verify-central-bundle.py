@@ -94,7 +94,6 @@ def expected_entries(group_id: str, artifact_id: str, version: str) -> set[str]:
         f"{artifact_id}-{version}.jar",
         f"{artifact_id}-{version}-sources.jar",
         f"{artifact_id}-{version}-javadoc.jar",
-        f"{artifact_id}-{version}.zip",
     )
     return {
         directory + artifact + suffix

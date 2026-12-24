@@ -531,8 +531,8 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
             assertQuery(sql)
                     .noLeakCheck()
                     .withPlanContaining(
-                            "filter: ((0<test_close_counter('7')::int and s.v>=s.k+test_close_counter('1')::int"
-                                    + " and s.v<s.k+test_close_counter('8')::int and s.v!=s.k+test_close_counter('5')::int)"
+                            "filter: (0<test_close_counter('7')::int and s.v>=s.k+test_close_counter('1')::int"
+                                    + " and s.v<s.k+test_close_counter('8')::int and s.v!=s.k+test_close_counter('5')::int"
                                     + " and s.id!=s.k+test_close_counter('12')::int and s.v+s.id<s.k+test_close_counter('20')::int)",
                             "Filter filter: (" + keptFilter
                     )

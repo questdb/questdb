@@ -39,6 +39,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.ArgSwappingFunctionFactory;
 import io.questdb.griffin.engine.functions.NegatingFunctionFactory;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
+import io.questdb.griffin.engine.functions.bool.EagerAndFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.InTimestampTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.griffin.engine.functions.eq.ContainsEqIPv4StrFunctionFactory;
@@ -201,6 +202,34 @@ public class NullArgumentValueTest extends AbstractCairoTest {
                         .returns("k\tlk\n1\t1\n");
             }
         });
+    }
+
+    @Test
+    public void testEagerAndDeclaresTheFailureOfEveryArgument() {
+        final FunctionFactory factory = EagerAndFunctionFactory.DESCRIPTOR.getFactory();
+        final int[] states = {NullValue.TRUE, NullValue.FALSE, NullValue.UNKNOWN, NullValue.MAY_FAIL};
+        final ObjList<BoundExpression> args = new ObjList<>();
+        final IntList values = new IntList();
+        for (int first : new int[]{NullValue.TRUE, NullValue.FALSE, NullValue.UNKNOWN}) {
+            for (int second : states) {
+                for (int third : states) {
+                    values.clear();
+                    values.add(first);
+                    values.add(second);
+                    values.add(third);
+                    final int expected;
+                    if (second == NullValue.MAY_FAIL || third == NullValue.MAY_FAIL) {
+                        // it reads the argument whatever the ones before it are
+                        expected = NullValue.MAY_FAIL;
+                    } else if (first == NullValue.FALSE || second == NullValue.FALSE || third == NullValue.FALSE) {
+                        expected = NullValue.FALSE;
+                    } else {
+                        expected = first == NullValue.TRUE && second == NullValue.TRUE && third == NullValue.TRUE ? NullValue.TRUE : NullValue.UNKNOWN;
+                    }
+                    Assert.assertEquals(first + ", " + second + ", " + third, expected, factory.getNullArgumentValue(args, values));
+                }
+            }
+        }
     }
 
     @Test
