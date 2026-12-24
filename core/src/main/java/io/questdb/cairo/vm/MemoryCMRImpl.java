@@ -139,7 +139,8 @@ public class MemoryCMRImpl extends AbstractMemoryCR implements MemoryCMR {
 
     // Single open: read the committed size from the 8-byte header at offset 0,
     // then mmap that many bytes through the same fd. Saves the extra open that a
-    // read-size-then-map sequence costs on the per-partition scan path.
+    // read-size-then-map sequence costs on the per-partition scan path. The fd
+    // stays open until close(), which lets other readers share the mapping.
     public void ofWithSizeFromHeader(FilesFacade ff, LPSZ name, int memoryTag) {
         this.memoryTag = memoryTag;
         this.madviseOpts = -1;

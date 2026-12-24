@@ -2243,14 +2243,17 @@ public class TableReader implements Closeable, SymbolTableSource {
                                         .put("parquet partition file too short [expected=").put(parquetFileSize)
                                         .put(", actual=").put(parquetActualLength).put(", path=").put(path).put(']');
                             }
-                            MemoryCMR parquetMem = parquetPartitions.getQuick(partitionIndex);
+                            final MemoryCMR existing = parquetPartitions.getQuick(partitionIndex);
                             try {
-                                if (parquetMem != null && parquetMem != NullMemoryCMR.INSTANCE) {
-                                    parquetMem.of(ff, path.$(), parquetFileSize, parquetFileSize, MemoryTag.MMAP_TABLE_READER);
+                                // Keep the fd open while the file is mapped, as openOrCreateColumnMemory() does,
+                                // so that readers of the same partition share one mapping.
+                                if (existing != null && existing != NullMemoryCMR.INSTANCE) {
+                                    ((MemoryCMRDetachedImpl) existing).of(ff, path.$(), parquetFileSize, parquetFileSize, MemoryTag.MMAP_TABLE_READER, 0, -1, true);
                                 } else {
-                                    // Don't keep fd around to close/open reconciled parquet partitions instead of mremap'ping them.
-                                    parquetMem = new MemoryCMRDetachedImpl(ff, path.$(), parquetFileSize, MemoryTag.MMAP_TABLE_READER, false);
-                                    parquetPartitions.setQuick(partitionIndex, parquetMem);
+                                    parquetPartitions.setQuick(
+                                            partitionIndex,
+                                            new MemoryCMRDetachedImpl(ff, path.$(), parquetFileSize, MemoryTag.MMAP_TABLE_READER, true)
+                                    );
                                 }
                             } catch (CairoException e) {
                                 if (!isRemoteSource) {
@@ -2504,8 +2507,8 @@ public class TableReader implements Closeable, SymbolTableSource {
                                     closePartition(partitionIndex);
                                 }
                             } else {
-                                // Parquet _pm and data files are mapped with keepFdOpen=false,
-                                // so in-place remap is not possible. Close and re-open on next access.
+                                // An update can append to the parquet _pm and data files in place.
+                                // Close them here, the next access maps them at their new sizes.
                                 closePartition(partitionIndex);
                             }
                         } else {
@@ -2579,8 +2582,8 @@ public class TableReader implements Closeable, SymbolTableSource {
                                     closePartition(partitionIndex);
                                 }
                             } else {
-                                // Parquet _pm and data files are mapped with keepFdOpen=false,
-                                // so in-place remap is not possible. Close and re-open on next access.
+                                // An update can append to the parquet _pm and data files in place.
+                                // Close them here, the next access maps them at their new sizes.
                                 closePartition(partitionIndex);
                             }
                         }
