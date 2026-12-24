@@ -45,6 +45,9 @@ import io.questdb.std.str.Utf8s;
  * So a directory goes only if the rest of the table is empty too, see {@link TableTransactionLog#isTableEmpty}, and it
  * has no partition and no WAL. Whatever can't be read keeps the directory. An empty table whose CREATE returned and
  * whose log was lost later looks the same and goes too; it already refused every write.
+ * <p>
+ * A copy of the database that drops empty directories takes {@code _txn_parts} from a V2 log without transactions.
+ * Such a table stays and gets the directory back, see {@link TableTransactionLog#isPartsDirLost}.
  */
 final class UnfinishedCreates {
     private static final Log LOG = LogFactory.getLog(UnfinishedCreates.class);
@@ -70,14 +73,27 @@ final class UnfinishedCreates {
         }
     }
 
-    private static boolean isUnfinished(FilesFacade ff, Path path, TableNameRegistry tableNameRegistry, CharSequence dirName) {
+    // Repairs a table that lost only the parts directory of its log.
+    private static boolean isUnfinished(
+            CairoConfiguration configuration,
+            Path path,
+            TableNameRegistry tableNameRegistry,
+            CharSequence dirName
+    ) {
         final ReverseTableMapItem item = tableNameRegistry.getReverseMapItemByDirName(dirName);
         if (item != null && (item.isDropped() || !item.getToken().isWal())) {
             return false;
         }
+        final FilesFacade ff = configuration.getFilesFacade();
         final int dirLen = path.size();
-        return TableTransactionLog.isCreationUnfinished(ff, path.concat(WalUtils.SEQ_DIR))
-                && TableTransactionLog.isTableEmpty(ff, path.trimTo(dirLen))
+        if (!TableTransactionLog.isCreationUnfinished(ff, path.concat(WalUtils.SEQ_DIR))) {
+            return false;
+        }
+        if (TableTransactionLog.isPartsDirLost(ff, path)) {
+            restorePartsDir(configuration, path.trimTo(dirLen));
+            return false;
+        }
+        return TableTransactionLog.isTableEmpty(ff, path.trimTo(dirLen))
                 // Also with a registry entry: a conversion to non-WAL removes the log before it updates the registry.
                 && isWalInMetadata(ff, path.trimTo(dirLen).concat(TableUtils.META_FILE_NAME))
                 && !hasDataDirectory(ff, path, dirLen);
@@ -100,9 +116,22 @@ final class UnfinishedCreates {
         }
     }
 
+    private static void restorePartsDir(CairoConfiguration configuration, Path path) {
+        final FilesFacade ff = configuration.getFilesFacade();
+        final int dirLen = path.size();
+        LOG.advisory().$("creating the missing parts directory of a transaction log [path=").$(path).I$();
+        if (ff.mkdir(path.concat(WalUtils.SEQ_DIR).concat(WalUtils.TXNLOG_PARTS_DIR).$(), configuration.getMkDirMode()) != 0) {
+            throw CairoException.critical(ff.errno()).put("could not create directory [path=").put(path).put(']');
+        }
+        // As the creation of the log does.
+        if (CommitMode.isPowerLossDurable(configuration.getCommitMode())) {
+            DurableEpochManifest.fsyncSequencer(configuration, path, dirLen);
+        }
+    }
+
     /**
-     * The registry must be loaded. Without its lock on the database, as on a read-only instance, nothing goes: another
-     * server can be creating tables there.
+     * The registry must be loaded. Without its lock on the database, as on a read-only instance, nothing changes:
+     * another server can be creating tables there.
      *
      * @return true when it removed a directory, so that the registry must be loaded again
      */
@@ -124,11 +153,11 @@ final class UnfinishedCreates {
                     if (ff.isDirOrSoftLinkDirNoDots(path, rootLen, ff.findName(findPtr), ff.findType(findPtr), dirNameSink)) {
                         final String dirName = Utf8s.toString(dirNameSink);
                         try {
-                            if (isUnfinished(ff, path, tableNameRegistry, dirName)) {
+                            if (isUnfinished(configuration, path, tableNameRegistry, dirName)) {
                                 dirNames.add(dirName);
                             }
                         } catch (CairoException e) {
-                            LOG.error().$("could not check for an unfinished table, keeping it [dirName=").$safe(dirName)
+                            LOG.error().$("could not check or repair an unfinished table, keeping it [dirName=").$safe(dirName)
                                     .$(", error=").$((Throwable) e).I$();
                         }
                     }

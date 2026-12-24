@@ -121,7 +121,8 @@ public class TableTransactionLog implements Closeable {
     /**
      * Whether the creation of the log was cut off before the log was complete, so that the CREATE of its table never
      * returned: the log is unwritten ({@link #isUnwritten(FilesFacade, Path)}), or it counts no transaction and lacks
-     * the parts directory its format needs. An I/O error answers false.
+     * the parts directory its format needs, which can also be lost later, see {@link #isPartsDirLost}. An I/O error
+     * answers false.
      *
      * @param tableTxnSeqDir the table's {@code txn_seq} directory; restored on return
      */
@@ -151,6 +152,23 @@ public class TableTransactionLog implements Closeable {
             }
             // The creation makes it last, so beside an unwritten log it names a log that was lost.
             return isMissing(ff, tableTxnSeqDir.trimTo(pathLen).concat(TXNLOG_PARTS_DIR).$());
+        } finally {
+            tableTxnSeqDir.trimTo(pathLen);
+        }
+    }
+
+    /**
+     * Whether a log that {@link #isCreationUnfinished} names was complete once and lost only its parts directory, as in
+     * a copy of the database that drops empty directories: its header is there, and so is the WAL id counter, which the
+     * creation writes after both. An open writes the counter too, so it can also be a creation that was cut off before
+     * the directory and opened since. An I/O error answers true.
+     *
+     * @param tableTxnSeqDir the table's {@code txn_seq} directory; restored on return
+     */
+    public static boolean isPartsDirLost(FilesFacade ff, Path tableTxnSeqDir) {
+        final int pathLen = tableTxnSeqDir.size();
+        try {
+            return !isUnwritten(ff, tableTxnSeqDir) && !isMissing(ff, tableTxnSeqDir.concat(WAL_INDEX_FILE_NAME).$());
         } finally {
             tableTxnSeqDir.trimTo(pathLen);
         }

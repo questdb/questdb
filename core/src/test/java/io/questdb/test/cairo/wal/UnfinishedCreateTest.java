@@ -40,15 +40,18 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TxWriter;
+import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.wal.DefaultWalListener;
 import io.questdb.cairo.wal.seq.TableTransactionLog;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
@@ -67,8 +70,12 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
@@ -421,6 +428,31 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStartCompletesCutOffLogThatWasOpened() throws Exception {
+        // A CREATE that was cut off before the parts directory. An open wrote the WAL id counter and failed, on a version
+        // that did not remove the table.
+        assertMemoryLeak(() -> {
+            final File root = temp.newFolder();
+            final CairoConfiguration configuration = configuration(root, TestFilesFacadeImpl.INSTANCE, 10);
+            try (CairoEngine engine = start(configuration)) {
+                engine.execute(Kind.TABLE.createSql);
+            }
+            final File dir = tableDirs(root).get(0);
+            deleteEmptyPartsDir(dir);
+            delete(dir, "txn_seq/_txnlog.meta.d");
+            delete(dir, "txn_seq/_txnlog.meta.i");
+            try (CairoEngine engine = start(configuration)) {
+                assertRowCount("listed", 0, engine, "x");
+                engine.execute("ALTER TABLE x ADD COLUMN y INT");
+                engine.execute("INSERT INTO x VALUES (0, 'a', 1, 2)");
+                drain(engine);
+                assertQuery("written", engine, "SELECT v, y FROM x", "v\ty\n1\t2\n");
+                engine.execute(Kind.TABLE.dropSql);
+            }
+        });
+    }
+
+    @Test
     public void testStartKeepsConvertedTableWithStaleRegistryEntry() throws Exception {
         assertMemoryLeak(() -> {
             final File root = temp.newFolder();
@@ -507,7 +539,10 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
                 delete(dir, "txn_seq/_wal_index.d");
             });
             assertStart("missing sequencer directory", 0, true, dir -> TestUtils.removeTestPath(new File(dir, "txn_seq").getAbsolutePath()));
-            assertStart("V2 header without parts", 10, true, dir -> TestUtils.removeTestPath(new File(dir, "txn_seq/_txn_parts").getAbsolutePath()));
+            assertStart("V2 header without parts and WAL id counter", 10, true, dir -> {
+                deleteEmptyPartsDir(dir);
+                delete(dir, "txn_seq/_wal_index.d");
+            });
             assertStart("unwritten _txn", 0, true, dir -> {
                 delete(dir, "txn_seq/_txnlog");
                 write(dir, "_txn", new byte[8192]);
@@ -543,6 +578,109 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStartRestoresLostPartsDirectory() throws Exception {
+        // What a copy that drops empty directories leaves of a table without transactions.
+        assertMemoryLeak(() -> {
+            for (int commitMode : new int[]{CommitMode.NOSYNC, CommitMode.ADAPTIVE, CommitMode.SYNC}) {
+                for (Kind kind : Kind.values()) {
+                    if (kind == Kind.TABLE_AS_SELECT) {
+                        continue; // its rows are a transaction
+                    }
+                    final String context = kind + ", commitMode=" + CommitMode.toString(commitMode);
+                    final File root = temp.newFolder();
+                    final FlushRecorder facade = new FlushRecorder();
+                    final CairoConfiguration configuration = configuration(root, facade, 10, false, commitMode);
+                    try (CairoEngine engine = start(configuration)) {
+                        createBase(engine);
+                        engine.execute(kind.createSql);
+                    }
+                    final File dir = tableDirs(root).get(0);
+                    final File parts = new File(dir, "txn_seq/_txn_parts");
+                    deleteEmptyPartsDir(dir);
+
+                    facade.flushed.clear();
+                    try (CairoEngine engine = new CairoEngine(configuration)) {
+                        Assert.assertNotNull(context, engine.getTableTokenIfExists("x"));
+                        Assert.assertTrue(context, parts.isDirectory());
+                        for (File file : new File[]{parts, parts.getParentFile(), dir}) {
+                            Assert.assertEquals(
+                                    context + ", " + file + ", " + facade.flushed,
+                                    commitMode != CommitMode.NOSYNC,
+                                    facade.flushed.contains(file.getAbsolutePath())
+                            );
+                        }
+                    }
+                    try (CairoEngine engine = start(configuration)) {
+                        assertUsable(context, engine, kind);
+                    }
+                    try (CairoEngine engine = start(configuration)) {
+                        assertRowCount(context, kind == Kind.MAT_VIEW ? 3 : 2, engine, "base");
+                        assertQueryRowCount(context, kind == Kind.TABLE ? 1 : 2, engine);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testStartSurvivesFailedRestoreOfPartsDirectory() throws Exception {
+        assertMemoryLeak(() -> {
+            final File root = temp.newFolder();
+            final AtomicBoolean isMkdirFailing = new AtomicBoolean();
+            final AtomicBoolean isFlushFailing = new AtomicBoolean();
+            final long[] partsFd = {-1};
+            final CairoConfiguration configuration = configuration(root, new TestFilesFacadeImpl() {
+                @Override
+                public void fsyncAndClose(long fd) {
+                    if (isFlushFailing.get() && fd == partsFd[0]) {
+                        close(fd);
+                        throw CairoException.critical(ERRNO_NO_SPACE).put("injected fsync failure");
+                    }
+                    super.fsyncAndClose(fd);
+                }
+
+                @Override
+                public long openRONoCache(LPSZ path) {
+                    final long fd = super.openRONoCache(path);
+                    if (Utf8s.containsAscii(path, "_txn_parts")) {
+                        partsFd[0] = fd;
+                    }
+                    return fd;
+                }
+
+                @Override
+                public int mkdir(LPSZ path, int mode) {
+                    return isMkdirFailing.get() && Utf8s.endsWithAscii(path, "_txn_parts") ? -1 : super.mkdir(path, mode);
+                }
+            }, 10, false, CommitMode.ADAPTIVE);
+            try (CairoEngine engine = start(configuration)) {
+                createBase(engine);
+                engine.execute(Kind.VIEW.createSql);
+            }
+            final File dir = tableDirs(root).get(0);
+            final File parts = new File(dir, "txn_seq/_txn_parts");
+            deleteEmptyPartsDir(dir);
+
+            isMkdirFailing.set(true);
+            try (CairoEngine engine = new CairoEngine(configuration)) {
+                Assert.assertNotNull(engine.getTableTokenIfExists("x"));
+                assertRowCount("mkdir failed", 2, engine, "base");
+                Assert.assertFalse(parts.exists());
+            }
+            isMkdirFailing.set(false);
+            isFlushFailing.set(true);
+            try (CairoEngine engine = new CairoEngine(configuration)) {
+                Assert.assertNotNull(engine.getTableTokenIfExists("x"));
+                Assert.assertTrue(parts.isDirectory());
+            }
+            isFlushFailing.set(false);
+            try (CairoEngine engine = start(configuration)) {
+                assertUsable("next start", engine, Kind.VIEW);
+            }
+        });
+    }
+
+    @Test
     public void testStartWithoutTheRegistryLockRemovesNothing() throws Exception {
         assertMemoryLeak(() -> {
             final File root = temp.newFolder();
@@ -560,6 +698,33 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
             }
             try (CairoEngine ignored = new CairoEngine(configuration)) {
                 Assert.assertFalse(leftover.exists());
+            }
+        });
+    }
+
+    @Test
+    public void testStartWithoutTheRegistryLockRestoresNothing() throws Exception {
+        assertMemoryLeak(() -> {
+            final File root = temp.newFolder();
+            final CairoConfiguration configuration = configuration(root, TestFilesFacadeImpl.INSTANCE, 10);
+            final File parts;
+            try (CairoEngine engine = start(configuration)) {
+                engine.execute(Kind.TABLE.createSql);
+                final File dir = tableDirs(root).get(0);
+                parts = new File(dir, "txn_seq/_txn_parts");
+                deleteEmptyPartsDir(dir);
+                try (CairoEngine other = new CairoEngine(configuration)) {
+                    Assert.assertNotNull(other.getTableTokenIfExists("x"));
+                    Assert.assertFalse(parts.exists());
+                }
+            }
+            try (CairoEngine engine = new CairoEngine(configuration(root, TestFilesFacadeImpl.INSTANCE, 10, true))) {
+                Assert.assertNotNull(engine.getTableTokenIfExists("x"));
+                Assert.assertFalse(parts.exists());
+            }
+            try (CairoEngine engine = new CairoEngine(configuration)) {
+                Assert.assertNotNull(engine.getTableTokenIfExists("x"));
+                Assert.assertTrue(parts.isDirectory());
             }
         });
     }
@@ -592,6 +757,18 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
             Assert.assertEquals(context, expected, TableTransactionLog.holdsNothing(ff, path));
             Assert.assertEquals(context, pathLen, path.size());
         }
+    }
+
+    private static void assertQuery(String context, CairoEngine engine, String sql, String expected) throws SqlException {
+        try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
+            final StringSink sink = new StringSink();
+            TestUtils.printSql(engine, executionContext, sql, sink);
+            TestUtils.assertEquals(context, expected, sink);
+        }
+    }
+
+    private static void assertQueryRowCount(String context, long expected, CairoEngine engine) throws SqlException {
+        assertQuery(context, engine, "SELECT count() FROM x", "count\n" + expected + '\n');
     }
 
     private static void assertRowCount(String context, long expected, CairoEngine engine, String tableName) {
@@ -628,6 +805,42 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
         }
     }
 
+    // Writes the first transaction of what has no transaction yet.
+    private static void assertUsable(String context, CairoEngine engine, Kind kind) throws SqlException {
+        switch (kind) {
+            case TABLE -> {
+                assertCreated(context, engine, kind);
+                assertQueryRowCount(context, 1, engine);
+            }
+            case VIEW -> {
+                assertQueryRowCount(context, 2, engine);
+                engine.execute("ALTER VIEW x AS (SELECT ts, v + 1 AS w FROM base)");
+                drainWalAndViewQueues(engine);
+                assertQuery(context, engine, "SELECT w FROM x", "w\n2\n3\n");
+            }
+            case MAT_VIEW -> {
+                engine.execute("REFRESH MATERIALIZED VIEW x FULL");
+                drainWalAndMatViewQueues(engine);
+                assertQueryRowCount(context, 1, engine);
+                engine.execute("INSERT INTO base VALUES (3_600_000_000, 'a', 1)");
+                drainWalAndMatViewQueues(engine);
+                assertQueryRowCount(context, 2, engine);
+            }
+            case LIVE_VIEW -> {
+                try (LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, engine, 1)) {
+                    TestUtils.assertEventually(() -> {
+                        refreshJob.run();
+                        drainWalQueue(engine);
+                        assertQueryRowCount(context, 2, engine);
+                    });
+                } catch (Exception e) {
+                    throw new AssertionError(context, e);
+                }
+            }
+            default -> throw new AssertionError(kind);
+        }
+    }
+
     private static void commitTxn(File dir, long seqTxn, int lagTxnCount) {
         final CairoConfiguration configuration = configuration(dir.getParentFile(), TestFilesFacadeImpl.INSTANCE, 0);
         try (
@@ -650,10 +863,14 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
     }
 
     private static CairoConfiguration configuration(File root, FilesFacade ff, int partTxnCount, boolean isReadOnly) {
+        return configuration(root, ff, partTxnCount, isReadOnly, CommitMode.NOSYNC);
+    }
+
+    private static CairoConfiguration configuration(File root, FilesFacade ff, int partTxnCount, boolean isReadOnly, int commitMode) {
         return new DefaultTestCairoConfiguration(root.getAbsolutePath()) {
             @Override
             public int getCommitMode() {
-                return CommitMode.NOSYNC;
+                return commitMode;
             }
 
             @Override
@@ -718,6 +935,11 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
 
     private static void delete(File dir, String name) throws IOException {
         Files.delete(new File(dir, name).toPath());
+    }
+
+    private static void deleteEmptyPartsDir(File dir) throws IOException {
+        // fails when it holds a part
+        delete(dir, "txn_seq/_txn_parts");
     }
 
     private static void drain(CairoEngine engine) {
@@ -968,6 +1190,26 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
                 walDropped++;
             }
         };
+    }
+
+    private static class FlushRecorder extends TestFilesFacadeImpl {
+        private final Set<String> flushed = new HashSet<>();
+        private final Map<Long, String> opened = new HashMap<>();
+
+        @Override
+        public void fsyncAndClose(long fd) {
+            if (opened.get(fd) instanceof String path) {
+                flushed.add(new File(path).getAbsolutePath());
+            }
+            super.fsyncAndClose(fd);
+        }
+
+        @Override
+        public long openRONoCache(LPSZ path) {
+            final long fd = super.openRONoCache(path);
+            opened.put(fd, Utf8s.stringFromUtf8Bytes(path));
+            return fd;
+        }
     }
 
     /**
