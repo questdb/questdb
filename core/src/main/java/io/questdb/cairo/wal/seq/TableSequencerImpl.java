@@ -700,7 +700,7 @@ public class TableSequencerImpl implements TableSequencer {
 
     // An empty log hands out seqTxns from 1 again, and the table skips the ones it has already applied.
     private void checkLogNotLost() {
-        if (lastTxn() > 0 || (seqTxnTracker.isInitialised() && seqTxnTracker.getWriterTxn() == 0)) {
+        if (lastTxn() > 0 || seqTxnTracker.getWriterTxn() == 0) {
             return;
         }
         final long[] tableTxn = readCommittedTableTxn();

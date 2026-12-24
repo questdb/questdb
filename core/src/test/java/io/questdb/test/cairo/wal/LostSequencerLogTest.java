@@ -49,7 +49,8 @@ import java.nio.file.StandardOpenOption;
  * everything else.
  */
 public class LostSequencerLogTest extends AbstractBootstrapTest {
-    private static final String COPY_ADVICE = "copy the rows into a new table, drop this one and rename the copy, or use SUSPEND WAL and REBASE WAL";
+    private static final String COPY_ADVICE = "copy the rows into a new table, drop this one and rename the copy, "
+            + "or use SUSPEND WAL and REBASE WAL, which needs cairo.wal.apply.suspended.write.denied=true";
     private static final String CREATE_ADVICE = "drop the view and create it again";
     private static final String[] DAMAGED_TABLES = {"t_copy", "t_drop", "t_rebase", "t_type"};
     private static final int ROW_COUNT = 5;

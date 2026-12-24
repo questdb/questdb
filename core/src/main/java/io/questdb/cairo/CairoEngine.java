@@ -2723,7 +2723,8 @@ public class CairoEngine implements Closeable, WriterSource {
     public @Nullable String getLostLogAdvice(TableToken tableToken) {
         return tableToken.isView() || tableToken.isMatView() || tableToken.isLiveView()
                 ? "drop the view and create it again"
-                : "copy the rows into a new table, drop this one and rename the copy, or use SUSPEND WAL and REBASE WAL";
+                : "copy the rows into a new table, drop this one and rename the copy, or use SUSPEND WAL and REBASE WAL, "
+                  + "which needs cairo.wal.apply.suspended.write.denied=true";
     }
 
     public @NotNull MatViewStateStore getMatViewStateStore() {
