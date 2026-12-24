@@ -237,6 +237,9 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
             execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01'");
             drainWalAndMatViewQueues();
             Assert.assertEquals(truncateVersionBefore + 1, getBaseTruncateVersion(baseToken));
+            // Close the pooled base reader, as the pool does once it idles: the next refresh opens a new one,
+            // while the refreshes after DETACH and ATTACH reload the pooled reader.
+            engine.releaseInactive();
             execute("""
                     INSERT INTO base VALUES
                         ('2024-01-04T02:10:00.000000Z', 'A', 100),
@@ -329,27 +332,37 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                     """);
             drainWalQueue();
 
+            // DROP PARTITION moves the truncate version and keeps the data version, TRUNCATE moves both. A reader
+            // that reloads across each and a reader that opens after it both give the symbol map the data version.
+            final long dataVersion;
+            final long truncateVersion;
             try (TableReader reader = getReader("base")) {
-                final long dataVersion = reader.getDataVersion();
-                Assert.assertEquals(dataVersion, ((SymbolMapReaderImpl) reader.getSymbolMapReader(1)).getDataVersion());
+                dataVersion = reader.getDataVersion();
+                truncateVersion = reader.getTxFile().getTruncateVersion();
+                assertBaseSymbolReaderDataVersion(reader, dataVersion);
 
-                // DROP PARTITION reopens the symbol map with a new truncate version and the same data version.
                 execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01'");
                 drainWalQueue();
                 reader.reload();
-                Assert.assertEquals(dataVersion, reader.getDataVersion());
-                Assert.assertEquals(dataVersion, ((SymbolMapReaderImpl) reader.getSymbolMapReader(1)).getDataVersion());
+                Assert.assertEquals(truncateVersion + 1, reader.getTxFile().getTruncateVersion());
+                assertBaseSymbolReaderDataVersion(reader, dataVersion);
+            }
+            engine.releaseInactive();
+            try (TableReader reader = getReader("base")) {
+                Assert.assertEquals(truncateVersion + 1, reader.getTxFile().getTruncateVersion());
+                assertBaseSymbolReaderDataVersion(reader, dataVersion);
 
                 execute("TRUNCATE TABLE base");
                 drainWalQueue();
                 reader.reload();
-                Assert.assertEquals(dataVersion + 1, reader.getDataVersion());
-                Assert.assertEquals(dataVersion + 1, ((SymbolMapReaderImpl) reader.getSymbolMapReader(1)).getDataVersion());
+                Assert.assertEquals(truncateVersion + 2, reader.getTxFile().getTruncateVersion());
+                assertBaseSymbolReaderDataVersion(reader, dataVersion + 1);
             }
-
+            engine.releaseInactive();
             try (TableReader reader = getReader("base")) {
+                Assert.assertEquals(truncateVersion + 2, reader.getTxFile().getTruncateVersion());
+                assertBaseSymbolReaderDataVersion(reader, dataVersion + 1);
                 final SymbolMapReaderImpl tableSymbolReader = (SymbolMapReaderImpl) reader.getSymbolMapReader(1);
-                Assert.assertEquals(reader.getDataVersion(), tableSymbolReader.getDataVersion());
                 Assert.assertEquals(reader.getMetadata().getTableId(), tableSymbolReader.getTableId());
 
                 // A symbol map that no table reader opened has neither a table id nor a data version.
@@ -524,35 +537,37 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
             Assert.assertEquals(4, cache.getMissCount());
             Assert.assertEquals(0, cache.getResetCount());
 
-            // The base data version moves on every TRUNCATE, which resets the cache once: the refresh after it
-            // translates all 4 symbols through their text, and the one after that hits the cache again.
-            final String[] truncates = {"TRUNCATE TABLE base", "TRUNCATE TABLE base KEEP SYMBOL MAPS"};
-            for (int i = 0; i < truncates.length; i++) {
-                cache.resetStats();
-                execute(truncates[i]);
-                drainWalAndMatViewQueues();
-                final int hour = 2 + 2 * i;
-                execute("INSERT INTO base VALUES "
-                        + "('2024-01-01T0" + hour + ":10:00.000000Z', 'D', 100), "
-                        + "('2024-01-01T0" + hour + ":20:00.000000Z', 'C', 200), "
-                        + "('2024-01-01T0" + hour + ":30:00.000000Z', 'B', 300), "
-                        + "('2024-01-01T0" + hour + ":40:00.000000Z', 'A', 400)");
-                drainWalAndMatViewQueues();
-                Assert.assertEquals(truncates[i], 1, cache.getResetCount());
-                Assert.assertEquals(truncates[i], 4, cache.getMissCount());
-                Assert.assertEquals(truncates[i], 0, cache.getHitCount());
+            // TRUNCATE moves the base data version, which resets the cache once: the refresh after it translates all
+            // 4 symbols through their text, and the one after that hits the cache again. A WAL TRUNCATE keeps the
+            // base symbol maps, KEEP SYMBOL MAPS or not, so here the reset only costs time;
+            // testJoinedNonWalLookupTableTruncateResetsCache covers a TRUNCATE that gives the keys other values.
+            cache.resetStats();
+            execute("TRUNCATE TABLE base");
+            drainWalAndMatViewQueues();
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-01T02:10:00.000000Z', 'A', 100),
+                        ('2024-01-01T02:20:00.000000Z', 'B', 200),
+                        ('2024-01-01T02:30:00.000000Z', 'C', 300),
+                        ('2024-01-01T02:40:00.000000Z', 'D', 400)
+                    """);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(1, cache.getResetCount());
+            Assert.assertEquals(4, cache.getMissCount());
+            Assert.assertEquals(0, cache.getHitCount());
 
-                cache.resetStats();
-                execute("INSERT INTO base VALUES "
-                        + "('2024-01-01T0" + (hour + 1) + ":10:00.000000Z', 'A', 1_000), "
-                        + "('2024-01-01T0" + (hour + 1) + ":20:00.000000Z', 'B', 2_000), "
-                        + "('2024-01-01T0" + (hour + 1) + ":30:00.000000Z', 'C', 3_000), "
-                        + "('2024-01-01T0" + (hour + 1) + ":40:00.000000Z', 'D', 4_000)");
-                drainWalAndMatViewQueues();
-                Assert.assertEquals(truncates[i], 0, cache.getResetCount());
-                Assert.assertEquals(truncates[i], 0, cache.getMissCount());
-                Assert.assertEquals(truncates[i], 4, cache.getHitCount());
-            }
+            cache.resetStats();
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-01T03:10:00.000000Z', 'A', 1_000),
+                        ('2024-01-01T03:20:00.000000Z', 'B', 2_000),
+                        ('2024-01-01T03:30:00.000000Z', 'C', 3_000),
+                        ('2024-01-01T03:40:00.000000Z', 'D', 4_000)
+                    """);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(0, cache.getResetCount());
+            Assert.assertEquals(0, cache.getMissCount());
+            Assert.assertEquals(4, cache.getHitCount());
 
             // TRUNCATE removes no view rows.
             assertQuery("SELECT ts, sym, total FROM mv ORDER BY ts, sym").timestamp("ts").expectSize().returns("""
@@ -565,22 +580,14 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                     2024-01-01T01:00:00.000000Z\tB\t20
                     2024-01-01T01:00:00.000000Z\tC\t30
                     2024-01-01T01:00:00.000000Z\tD\t40
-                    2024-01-01T02:00:00.000000Z\tA\t400
-                    2024-01-01T02:00:00.000000Z\tB\t300
-                    2024-01-01T02:00:00.000000Z\tC\t200
-                    2024-01-01T02:00:00.000000Z\tD\t100
+                    2024-01-01T02:00:00.000000Z\tA\t100
+                    2024-01-01T02:00:00.000000Z\tB\t200
+                    2024-01-01T02:00:00.000000Z\tC\t300
+                    2024-01-01T02:00:00.000000Z\tD\t400
                     2024-01-01T03:00:00.000000Z\tA\t1000
                     2024-01-01T03:00:00.000000Z\tB\t2000
                     2024-01-01T03:00:00.000000Z\tC\t3000
                     2024-01-01T03:00:00.000000Z\tD\t4000
-                    2024-01-01T04:00:00.000000Z\tA\t400
-                    2024-01-01T04:00:00.000000Z\tB\t300
-                    2024-01-01T04:00:00.000000Z\tC\t200
-                    2024-01-01T04:00:00.000000Z\tD\t100
-                    2024-01-01T05:00:00.000000Z\tA\t1000
-                    2024-01-01T05:00:00.000000Z\tB\t2000
-                    2024-01-01T05:00:00.000000Z\tC\t3000
-                    2024-01-01T05:00:00.000000Z\tD\t4000
                     """);
         });
     }
@@ -631,12 +638,20 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
             for (int i = 0; i < 3; i++) {
                 final int hour = 2 + i;
                 cache.resetStats();
-                execute("INSERT INTO base VALUES "
-                        + "('2024-01-01T0" + i + ":10:00.000000Z', 'A', 1_000_000), "
-                        + "('2024-01-05T0" + hour + ":10:00.000000Z', 'A', 100), "
-                        + "('2024-01-05T0" + hour + ":20:00.000000Z', 'B', 200), "
-                        + "('2024-01-05T0" + hour + ":30:00.000000Z', 'C', 300), "
-                        + "('2024-01-05T0" + hour + ":40:00.000000Z', 'D', 400)");
+                execute("""
+                        INSERT INTO base VALUES
+                            ('2024-01-01T0%d:10:00.000000Z', 'A', 1_000_000),
+                            ('2024-01-05T0%d:10:00.000000Z', 'A', 100),
+                            ('2024-01-05T0%d:20:00.000000Z', 'B', 200),
+                            ('2024-01-05T0%d:30:00.000000Z', 'C', 300),
+                            ('2024-01-05T0%d:40:00.000000Z', 'D', 400)
+                        """.formatted(i, hour, hour, hour, hour));
+                drainWalQueue();
+                if (i == 1) {
+                    // Close the pooled base reader, as the pool does once it idles: the refresh after this
+                    // eviction opens a new one, while the others reload the pooled reader.
+                    engine.releaseInactive();
+                }
                 drainWalAndMatViewQueues();
                 Assert.assertEquals(truncateVersionBefore + i + 1, getBaseTruncateVersion(baseToken));
                 // The late row stretches the transaction back to 2024-01-01, and the refresh clips that range to
@@ -3457,6 +3472,11 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                     0
                     """);
         });
+    }
+
+    private static void assertBaseSymbolReaderDataVersion(TableReader reader, long expectedDataVersion) {
+        Assert.assertEquals(expectedDataVersion, reader.getDataVersion());
+        Assert.assertEquals(expectedDataVersion, ((SymbolMapReaderImpl) reader.getSymbolMapReader(1)).getDataVersion());
     }
 
     private static void copyAllWithTranslation(
