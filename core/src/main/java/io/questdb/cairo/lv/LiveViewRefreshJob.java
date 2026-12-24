@@ -3264,6 +3264,33 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                         }
                         break;
                     }
+                    if (WalTxnType.isDownstreamType(eventCursor.getType())) {
+                        // A downstream WAL event (such as PARTITION_SEAL) can freeze a partition
+                        // read-only so later DATA commits aimed at it are dropped during apply.
+                        // Wait for apply to process it before draining past it from raw WAL; if
+                        // apply leaves read-only partitions at or above the view's frontier, or
+                        // has already skipped rows in a commit this view has not processed, stop
+                        // here so the next turn routes through the applied-base check.
+                        final SeqTxnTracker baseTracker = engine.getTableSequencerAPI().getTxnTracker(baseToken);
+                        // Check writerTxn BEFORE reading maxReadOnlyPartitionCeil: TableWriter.commitSeqTxn()
+                        // publishes maxReadOnlyPartitionCeil before ApplyWal2TableJob advances writerTxn.
+                        if (baseTracker.getWriterTxn() < txn) {
+                            advanceTo = advanceToBeforeCommit;
+                            if (advanceTo < 0) {
+                                ensureBaseApplied(baseToken, txn);
+                            }
+                            break;
+                        }
+                        // Read maxReadOnlyPartitionCeil BEFORE readOnlySkippedSeqTxn: apply records
+                        // readOnlySkippedSeqTxn before any later commit can clear the last read-only
+                        // partition, so this order preserves the volatile happens-before edge.
+                        final long readOnlyCeil = baseTracker.getMaxReadOnlyPartitionCeil();
+                        if (isReadOnlyCeilAboveFrontier(readOnlyCeil, instance.getLatestSeenTs())
+                                || hasPendingReadOnlySkip(baseTracker, instance.getLastProcessedSeqTxn())) {
+                            advanceTo = advanceToBeforeCommit;
+                            break;
+                        }
+                    }
                     // Non-data commit (schema change / DROP PARTITION / TRUNCATE / TTL) —
                     // walked past, no rewrite to the in-memory tier or LV WAL. Schema
                     // changes that touch referenced columns invalidate via
@@ -4931,6 +4958,151 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         }
         final long nowUs = engine.getConfiguration().getMicrosecondClock().getTicks();
         return nowUs < notBeforeUs && notBeforeUs - nowUs <= REFRESH_RETRY_BACKOFF_MAX_US;
+    }
+
+    private static boolean hasPendingReadOnlySkip(SeqTxnTracker tracker, long lastProcessedSeqTxn) {
+        final long skippedSeqTxn = tracker.getReadOnlySkippedSeqTxn();
+        return skippedSeqTxn != Numbers.LONG_NULL && skippedSeqTxn > lastProcessedSeqTxn;
+    }
+
+    private static boolean isReadOnlyCeilAboveFrontier(long readOnlyCeil, long latestSeenTs) {
+        if (readOnlyCeil == SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE) {
+            return false;
+        }
+        if (readOnlyCeil == SeqTxnTracker.READ_ONLY_PARTITION_CEIL_UNKNOWN) {
+            return true;
+        }
+        return latestSeenTs == Numbers.LONG_NULL || readOnlyCeil == Long.MAX_VALUE || latestSeenTs < readOnlyCeil;
+    }
+
+    private boolean hasPreRestartReadOnlyRisk(
+            LiveViewInstance instance,
+            TableToken baseToken,
+            SeqTxnTracker tracker,
+            long lastProcessedSeqTxn,
+            long knownAppliedSeqTxn
+    ) {
+        if (lastProcessedSeqTxn < 0) {
+            return false;
+        }
+        // Only commits applied before this process started lack in-memory readOnlySkippedSeqTxn tracking.
+        // recordApplied() writes dedupSignalTrackedFromSeqTxn before ApplyWal2TableJob updates writerTxn.
+        final long trackedFrom = tracker.getDedupSignalTrackedFromSeqTxn();
+        if (trackedFrom != Numbers.LONG_NULL && lastProcessedSeqTxn + 1 >= trackedFrom) {
+            return false;
+        }
+        final long appliedSeqTxn;
+        if (tracker.isInitialised()) {
+            appliedSeqTxn = tracker.getWriterTxn();
+        } else if (knownAppliedSeqTxn != Numbers.LONG_NULL) {
+            appliedSeqTxn = knownAppliedSeqTxn;
+        } else {
+            try (TableReader reader = engine.getReader(baseToken)) {
+                appliedSeqTxn = reader.getTxFile().getSeqTxn();
+            } catch (CairoException e) {
+                if (e.isTableDoesNotExist() || e.isTableDropped()) {
+                    return false;
+                }
+                throw e;
+            }
+        }
+        final long preRestartAppliedHi = trackedFrom != Numbers.LONG_NULL
+                ? Math.min(appliedSeqTxn, trackedFrom - 1)
+                : appliedSeqTxn;
+        if (preRestartAppliedHi <= lastProcessedSeqTxn) {
+            return false;
+        }
+        // If a read-only partition ceiling was lowered or cleared in this process (e.g. post-restart
+        // PARTITION_DELTA_SWITCH, DROP PARTITION, TRUNCATE, or FORCE DROP PARTITION), a pre-restart
+        // DATA commit in (lastProcessedSeqTxn, preRestartAppliedHi] may have skipped rows against
+        // that partition before it was cleared. Checked before the per-instance cache because
+        // hasReadOnlyPartitionCeilLowered can flip from false to true after an earlier clean scan.
+        if (tracker.hasReadOnlyPartitionCeilLowered()) {
+            return true;
+        }
+        if (instance.hasCachedPreRestartReadOnlyRisk(lastProcessedSeqTxn, preRestartAppliedHi)) {
+            return instance.isCachedPreRestartReadOnlyRisk();
+        }
+        if (preRestartAppliedHi - lastProcessedSeqTxn > 256) {
+            instance.cachePreRestartReadOnlyRisk(lastProcessedSeqTxn, preRestartAppliedHi, true);
+            return true;
+        }
+        boolean hasRisk = false;
+        try (
+                TransactionLogCursor txnCursor = engine.getTableSequencerAPI().getCursor(baseToken, lastProcessedSeqTxn);
+                WalEventReader eventReader = walEventReader
+        ) {
+            while (txnCursor.hasNext()) {
+                final long txn = txnCursor.getTxn();
+                if (txn > preRestartAppliedHi) {
+                    break;
+                }
+                final int walId = txnCursor.getWalId();
+                final long segmentTxn = txnCursor.getSegmentTxn();
+                if (walId <= 0 || segmentTxn < 0) {
+                    hasRisk = true;
+                    break;
+                }
+                final int segmentId = txnCursor.getSegmentId();
+                walPath.of(engine.getConfiguration().getDbRoot())
+                        .concat(baseToken)
+                        .concat(WAL_NAME_BASE).put(walId).slash().put(segmentId);
+                final WalEventCursor eventCursor = eventReader.of(walPath, walId, segmentId, segmentTxn);
+                if (!WalTxnType.isDataType(eventCursor.getType())) {
+                    hasRisk = true;
+                    break;
+                }
+            }
+        } catch (CairoException e) {
+            if (e.isTableDoesNotExist() || e.isTableDropped()) {
+                return false;
+            }
+            // Fail-safe: e.g. missing/purged raw WAL segment -> route through applied base.
+            hasRisk = true;
+        }
+        instance.cachePreRestartReadOnlyRisk(lastProcessedSeqTxn, preRestartAppliedHi, hasRisk);
+        return hasRisk;
+    }
+
+    private boolean isReadOnlyPartitionBase(LiveViewInstance instance) {
+        final TableToken baseToken = instance.getDefinition().getBaseTableToken();
+        if (baseToken == null) {
+            return false;
+        }
+        final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(baseToken);
+        long ceil = tracker.getMaxReadOnlyPartitionCeil();
+        long knownAppliedSeqTxn = Numbers.LONG_NULL;
+        if (ceil == SeqTxnTracker.READ_ONLY_PARTITION_CEIL_UNKNOWN) {
+            // Cold after restart before any TableWriter has opened this table: inspect _txn once.
+            try (TableReader reader = engine.getReader(baseToken)) {
+                tracker.initMaxReadOnlyPartitionCeil(reader.getTxFile().getMaxReadOnlyPartitionCeil());
+                knownAppliedSeqTxn = reader.getTxFile().getSeqTxn();
+                ceil = tracker.getMaxReadOnlyPartitionCeil();
+            } catch (CairoException e) {
+                if (!e.isTableDoesNotExist() && !e.isTableDropped()) {
+                    throw e;
+                }
+                return false;
+            }
+        }
+        // Fast O(1) check first: if an attached read-only partition already sits at or above
+        // this view's frontier, route through applied base without scanning WAL.
+        if (isReadOnlyCeilAboveFrontier(ceil, instance.getLatestSeenTs())) {
+            return true;
+        }
+        // Check pending read-only skip AFTER reading maxReadOnlyPartitionCeil: if an apply
+        // cleared the last read-only partition (PARTITION_DELTA_SWITCH, DROP PARTITION, TRUNCATE)
+        // after dropping rows at an earlier seqTxn, this view must still route through the
+        // applied-base path until it has processed past that seqTxn.
+        final long lastProcessedSeqTxn = instance.getLastProcessedSeqTxn();
+        if (hasPendingReadOnlySkip(tracker, lastProcessedSeqTxn)) {
+            return true;
+        }
+        // After a restart, in-memory readOnlySkippedSeqTxn starts at LONG_NULL. If pre-restart
+        // applied commits ahead of this view may have skipped rows on a subsequently cleared
+        // read-only partition, route catch-up through the applied base so rows dropped on that
+        // partition cannot be materialized from raw WAL.
+        return hasPreRestartReadOnlyRisk(instance, baseToken, tracker, lastProcessedSeqTxn, knownAppliedSeqTxn);
     }
 
     private boolean isDedupBase(LiveViewInstance instance) {
@@ -20405,16 +20577,31 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     // which ensureLeadEligible rejects one-shot; and a DEDUP base, which
                     // isDedupBase re-derives each cycle (mutable via ALTER). A dedup base
                     // additionally reads the applied (post-dedup) base instead of raw WAL.
-                    final boolean dedupBase = isDedupBase(instance);
                     // A read-only replica reads the applied base (see prefersAppliedBaseRefresh) via the
                     // coupled drainAppliedBase path, exactly like a DEDUP base: no un-flushed in-RAM lead,
                     // the tier stays a subset of disk. So it is never lead-eligible.
                     final boolean appliedBase = prefersAppliedBaseRefresh();
-                    final boolean leadEligible = ensureLeadEligible(instance) && !dedupBase && !appliedBase;
                     final long nowUs = engine.getConfiguration().getMicrosecondClock().getTicks();
                     final long lastFlushUs = instance.getLastFlushTimeUs();
                     final long flushEveryMicros = instance.getDefinition().getFlushEveryMicros();
                     final boolean flushDue = lastFlushUs == Numbers.LONG_NULL || nowUs - lastFlushUs >= flushEveryMicros;
+                    if (!flushDue && seqTxn <= instance.getRefreshedUpToSeqTxn()) {
+                        // Neither lead nor coupled mode has work to do when no new base commit is
+                        // pending and the flush interval has not elapsed; avoid base metadata and
+                        // read-only partition probes on idle ticks.
+                        if (attempted) {
+                            instance.recordRefreshSuccess();
+                        }
+                        return attempted;
+                    }
+                    final boolean dedupBase = isDedupBase(instance);
+                    // A base table with read-only (sealed or soft-linked) partitions can drop rows
+                    // aimed at them during WAL apply, so raw WAL may hold rows the applied table
+                    // discarded. Route it through the same applied-base signal gate as a dedup base.
+                    // Skip on read-only replicas (appliedBase) and dedup bases, which already take
+                    // the applied-base coupled path.
+                    final boolean readOnlyBase = !appliedBase && !dedupBase && isReadOnlyPartitionBase(instance);
+                    final boolean leadEligible = !appliedBase && !dedupBase && !readOnlyBase && ensureLeadEligible(instance);
                     if (leadEligible) {
                         long refreshFrom = instance.getRefreshedUpToSeqTxn();
                         if (seqTxn > refreshFrom) {
@@ -20472,14 +20659,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                 // symmetric refresh. Deliberately bypasses the dedup isRangeProvablyClean
                                 // raw-WAL shortcut: a replica has no settled raw WAL to fast-path against.
                                 drainAppliedBase(instance, lastSeqTxn, seqTxn);
-                            } else if (dedupBase) {
+                            } else if (dedupBase || readOnlyBase) {
                                 if (isRangeProvablyClean(instance.getDefinition().getBaseTableToken(), lastSeqTxn, seqTxn)) {
                                     // The applied base provably equals the raw WAL over this
-                                    // range (nothing deduped / skipped / removed). Take the
-                                    // proven raw-WAL path -- it appends additive same-ts rows without
-                                    // the applied-reader over-trigger, and drainBaseWal's own O3
-                                    // detection still routes a genuine below-frontier late row through
-                                    // o3Replay over the applied base.
+                                    // range (nothing deduped / skipped / read-only-dropped / removed).
+                                    // Take the proven raw-WAL path -- it appends additive same-ts rows
+                                    // without the applied-reader over-trigger, and drainBaseWal's own
+                                    // O3 detection still routes a genuine below-frontier late row
+                                    // through o3Replay over the applied base.
                                     incrementalRefresh(instance, lastSeqTxn, seqTxn, false);
                                     // Coupled invariant: keep refreshedUpTo == lastProcessed (which
                                     // incrementalRefresh, unlike drainAppliedBase, does not set) so a
@@ -20490,11 +20677,14 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                                     instance.setRefreshedUpToSeqTxn(instance.getLastProcessedSeqTxn());
                                     // Coupled invariant: no un-flushed lead on the clean raw-WAL path.
                                     instance.setLeadRowCount(0);
-                                    instance.bumpDedupRawWalCleanCycles();
+                                    if (dedupBase) {
+                                        instance.bumpDedupRawWalCleanCycles();
+                                    }
                                 } else {
-                                    // Cold signal, apply lag, or a divergence (dedup / skip / non-DATA
-                                    // op) in range: read the applied, post-dedup base via a TableReader
-                                    // and route any timestamp-overlap batch through o3Replay.
+                                    // Cold signal, apply lag, or a divergence (dedup / skip /
+                                    // read-only drop / non-DATA op) in range: read the applied base
+                                    // via a TableReader and route any timestamp-overlap batch through
+                                    // o3Replay.
                                     drainAppliedBase(instance, lastSeqTxn, seqTxn);
                                 }
                             } else {

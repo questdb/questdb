@@ -481,16 +481,33 @@ public class WriterPool extends AbstractPool {
             e.ownershipReason = OWNERSHIP_REASON_ASYNC_COMMAND;
             // Writer became available straight after setting items in the queue.
             // Don't leave it unprocessed
+            boolean isDistressed = false;
             try {
                 // Re-read the writer under ownership: a close racing our publish may have
                 // freed the one we captured. Only tick a live writer.
                 TableWriter w = e.writer;
                 if (w != null) {
                     w.tick(true);
+                    // A command the tick ran can leave the writer distressed, as in returnToPool().
+                    isDistressed = w.isDistressed();
                 }
             } finally {
-                e.ownershipReason = OWNERSHIP_REASON_NONE;
-                Unsafe.cas(e, ENTRY_OWNER, thread, UNALLOCATED);
+                if (!isDistressed) {
+                    e.ownershipReason = OWNERSHIP_REASON_NONE;
+                    Unsafe.cas(e, ENTRY_OWNER, thread, UNALLOCATED);
+                }
+            }
+            if (isDistressed) {
+                // Close and evict rather than leave a distressed writer in the pool for the next borrower.
+                // Mark the entry for eviction with a negative owner (matching releaseAll() and returnToPool())
+                // before closing, so concurrent get() and lock() callers retry until eviction finishes instead
+                // of reporting a stale busy reason.
+                e.owner = -thread - 3;
+                try {
+                    closeWriter(thread, e, PoolListener.EV_LOCK_CLOSE, PoolConstants.CR_DISTRESSED);
+                } finally {
+                    evictEntry(e);
+                }
             }
         }
     }
@@ -655,7 +672,8 @@ public class WriterPool extends AbstractPool {
     // claim it once it is out of the map. The entry caches the map key it was inserted under, so this
     // removes it in O(1), even once e.writer has been nulled, and only when the key still maps to this
     // exact entry. Callers reach it from a failed new-entry lock(), a distressed writer close in
-    // returnToPool(), and an orphaned entry whose writer TableWriter.destroy() already freed out of band.
+    // returnToPool() or addCommandToWriterQueue(), and an orphaned entry whose writer
+    // TableWriter.destroy() already freed out of band.
     private void evictEntry(Entry e) {
         entries.remove(e.dirName, e);
     }
@@ -799,7 +817,12 @@ public class WriterPool extends AbstractPool {
                 }
                 // We can apply structure changes with ALTER TABLE and do UPDATE(s) before the writer returned to the pool
                 e.writer.tick(true);
-                e.writer.goPassive();
+                // A command the tick ran can leave the writer distressed too, such as one that failed after closing
+                // the active partition's append columns. Observe it again, or the pool hands the writer out.
+                isDistressed = e.writer.isDistressed();
+                if (!isDistressed) {
+                    e.writer.goPassive();
+                }
             }
         } catch (Throwable ex) {
             // We are here because of a systemic issues of some kind
@@ -811,7 +834,9 @@ public class WriterPool extends AbstractPool {
         if (isDistressed) {
             // Mark the entry for eviction with a negative owner (matching releaseAll()) before
             // closing the writer, so concurrent get() and lock() callers retry until eviction
-            // finishes instead of reporting a stale or spurious busy reason.
+            // finishes instead of reporting a stale or spurious busy reason. Using -thread - 3
+            // also replaces QUEUE_PROCESSING_OWNER (-2), so a command publisher spinning on it
+            // exits instead of waiting forever once the entry leaves the pool.
             e.owner = -thread - 3;
             try {
                 closeWriter(thread, e, PoolListener.EV_LOCK_CLOSE, PoolConstants.CR_DISTRESSED);

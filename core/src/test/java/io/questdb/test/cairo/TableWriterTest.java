@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CairoTable;
 import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnVersionReader;
@@ -38,6 +39,7 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.IndexType;
+import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SymbolMapReader;
@@ -51,17 +53,20 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursor;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.vm.api.MemoryMA;
 import io.questdb.cairo.vm.api.MemoryMARW;
+import io.questdb.cairo.wal.MetadataService;
 import io.questdb.cairo.wal.TableWriterPressureControl;
 import io.questdb.cairo.wal.WalTxnDetails;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.cairo.wal.seq.TableTransactionLogV1;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
 import io.questdb.log.Log;
@@ -70,6 +75,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -127,6 +133,896 @@ public class TableWriterTest extends AbstractCairoTest {
         timestampType = rnd.nextBoolean() ? ColumnType.TIMESTAMP_MICRO : ColumnType.TIMESTAMP_NANO;
         this.timestampDriver = ColumnType.getTimestampDriver(timestampType);
         super.setUp();
+    }
+
+    @Test
+    public void testActivityStampCountsLiveRowsParkedInO3Lag() throws Exception {
+        // A commit with an O3 max lag keeps the newest out-of-order rows in the writer's memory, and a later commit makes
+        // them visible, as ILP over TCP does on a non-WAL table. Live-partition rows parked that way are activity of the
+        // commit that makes them visible, as rows parked in WAL LAG are, also when that commit adds no rows of its own.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO t VALUES (1, '2024-01-01T01:00:00.000000Z'), (2, '2024-01-02T01:00:00.000000Z')");
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                final long icMicros = liveDay + 13 * Micros.HOUR_MICROS;
+                final long commitMicros = liveDay + 14 * Micros.HOUR_MICROS;
+                try (TableWriter writer = getWriter(token)) {
+                    setCurrentMicros(icMicros);
+                    // Older than the max timestamp, so the writer goes O3. The commit keeps the rows within the lag of
+                    // the newest one, the 06:00 row, in memory.
+                    appendRow(writer, "2024-01-02T00:30:00.000000Z", 3);
+                    appendRow(writer, "2024-01-02T05:00:00.000000Z", 4);
+                    appendRow(writer, "2024-01-02T06:00:00.000000Z", 5);
+                    writer.ic(Micros.HOUR_MICROS);
+                    assertActivityStamp(token, icMicros);
+                    assertQuery("t")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    x\tts
+                                    1\t2024-01-01T01:00:00.000000Z
+                                    3\t2024-01-02T00:30:00.000000Z
+                                    2\t2024-01-02T01:00:00.000000Z
+                                    4\t2024-01-02T05:00:00.000000Z
+                                    """);
+
+                    setCurrentMicros(commitMicros);
+                    writer.commit();
+                }
+                assertActivityStamp(token, commitMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-01T01:00:00.000000Z
+                                3\t2024-01-02T00:30:00.000000Z
+                                2\t2024-01-02T01:00:00.000000Z
+                                4\t2024-01-02T05:00:00.000000Z
+                                5\t2024-01-02T06:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testActivityStampCountsLiveRowsParkedInWalLag() throws Exception {
+        // The WAL apply parks a transaction's rows in LAG when a later transaction lands below them, and commits them
+        // with that later transaction. Live-partition rows parked that way are activity of the commit that makes them
+        // visible, also when that commit's own rows only backfill an older partition. The test turns merge-append off,
+        // which the server enables by default, as a merge-append table parks no LAG. Each apply block takes one
+        // transaction: a block holding both would stamp the live write through the block's own rows, without the LAG.
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+        setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO t VALUES (1, '2024-01-01T01:00:00.000000Z'), (2, '2024-01-02T01:00:00.000000Z')");
+                drainWalQueue();
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                final long applyMicros = liveDay + 13 * Micros.HOUR_MICROS;
+                setCurrentMicros(applyMicros);
+                // A row of the live partition: the next transaction lands below it, so its apply leaves it in LAG.
+                execute("INSERT INTO t VALUES (3, '2024-01-02T05:00:00.000000Z')");
+                // A backfill of the older partition: its apply commits the LAG with it, in the same drain.
+                execute("INSERT INTO t VALUES (4, '2024-01-01T05:00:00.000000Z')");
+                // A writer whose last WAL commit is older than the commit latency commits at once instead of parking
+                // LAG. A reopened writer counts from its open, as one applying a steady stream does.
+                engine.releaseAllWriters();
+                drainWalQueue();
+                assertActivityStamp(token, applyMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-01T01:00:00.000000Z
+                                4\t2024-01-01T05:00:00.000000Z
+                                2\t2024-01-02T01:00:00.000000Z
+                                3\t2024-01-02T05:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testActivityStampCountsRowAfterAbandonedRow() throws Exception {
+        // A row left pending, neither appended nor cancelled, is cancelled by the next newRow(). ILP over UDP leaves
+        // one when a value fails to convert. The row after it must still count as activity in the live partition.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            setCurrentMicros(liveDay + 12 * Micros.HOUR_MICROS);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO t VALUES (1, '2024-01-01T01:00:00.000000Z'), (2, '2024-01-02T01:00:00.000000Z')");
+                final TableToken token = engine.verifyTableName("t");
+
+                final long commitMicros = liveDay + 13 * Micros.HOUR_MICROS;
+                setCurrentMicros(commitMicros);
+                try (TableWriter writer = getWriter(token)) {
+                    // Older than the max timestamp, so the writer goes O3 for this commit.
+                    appendRow(writer, "2024-01-01T02:00:00.000000Z", 3);
+                    writer.newRow(MicrosTimestampDriver.floor("2024-01-01T03:00:00.000000Z")).putLong(0, 4);
+                    // The commit's only row in the live partition.
+                    appendRow(writer, "2024-01-02T02:00:00.000000Z", 5);
+                    writer.commit();
+                }
+                try (TableReader reader = engine.getReader(token)) {
+                    Assert.assertEquals(commitMicros, reader.getTxFile().getActivePartitionLastCommitMicros());
+                }
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-01T01:00:00.000000Z
+                                3\t2024-01-01T02:00:00.000000Z
+                                2\t2024-01-02T01:00:00.000000Z
+                                5\t2024-01-02T02:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testActivityStampIgnoresBackfillParkedInO3Lag() throws Exception {
+        // Rows of an older partition that a commit keeps in the O3 lag, and that a later commit makes visible, are a
+        // backfill, not activity of the live range: neither commit moves the stamp.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO t VALUES (1, '2024-01-01T01:00:00.000000Z'), (2, '2024-01-02T01:00:00.000000Z')");
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                try (TableWriter writer = getWriter(token)) {
+                    setCurrentMicros(liveDay + 13 * Micros.HOUR_MICROS);
+                    appendRow(writer, "2024-01-01T00:30:00.000000Z", 3);
+                    appendRow(writer, "2024-01-01T05:00:00.000000Z", 4);
+                    appendRow(writer, "2024-01-01T06:00:00.000000Z", 5);
+                    writer.ic(Micros.HOUR_MICROS);
+                    assertActivityStamp(token, firstCommitMicros);
+                    assertQuery("t")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .expectSize()
+                            .returns("""
+                                    x\tts
+                                    3\t2024-01-01T00:30:00.000000Z
+                                    1\t2024-01-01T01:00:00.000000Z
+                                    4\t2024-01-01T05:00:00.000000Z
+                                    2\t2024-01-02T01:00:00.000000Z
+                                    """);
+
+                    setCurrentMicros(liveDay + 14 * Micros.HOUR_MICROS);
+                    writer.commit();
+                }
+                assertActivityStamp(token, firstCommitMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                3\t2024-01-01T00:30:00.000000Z
+                                1\t2024-01-01T01:00:00.000000Z
+                                4\t2024-01-01T05:00:00.000000Z
+                                5\t2024-01-01T06:00:00.000000Z
+                                2\t2024-01-02T01:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testFastLagCommitSeqTxnUpdatesActivePartitionLastCommitMicros() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, false);
+        node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_BLOCK_SIZE, 1);
+        assertMemoryLeak(() -> {
+            final long t0 = MicrosTimestampDriver.floor("2024-01-01T01:00:00.000000Z");
+            final long t1 = t0 + 2 * Micros.HOUR_MICROS;
+            setCurrentMicros(t0);
+            try {
+                execute("CREATE TABLE t_fast_lag_stamp (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO t_fast_lag_stamp VALUES (1, '2024-01-01T00:01:00.000000Z')");
+                drainWalQueue();
+                final TableToken token = engine.verifyTableName("t_fast_lag_stamp");
+                assertActivityStamp(token, t0);
+
+                // Advance clock past IDLE and enqueue two small in-order WAL transactions into the active partition.
+                setCurrentMicros(t1);
+                execute("INSERT INTO t_fast_lag_stamp VALUES (2, '2024-01-01T00:02:00.000000Z'), (3, '2024-01-01T00:03:00.000000Z'), (4, '2024-01-01T00:04:00.000000Z')");
+                execute("INSERT INTO t_fast_lag_stamp VALUES (5, '2024-01-01T00:05:00.000000Z')");
+
+                // Force ApplyWal2TableJob to exit right after applying seqTxn=2 via fast-lag,
+                // committing seqTxn=2 through writer.commitSeqTxn().
+                final AtomicInteger terminationChecks = new AtomicInteger();
+                try (io.questdb.cairo.wal.ApplyWal2TableJob applyJob = createWalApplyJob()) {
+                    applyJob.run(new io.questdb.mp.Job.WorkerContext() {
+                        @Override
+                        public int carrierId() {
+                            return -1;
+                        }
+
+                        @Override
+                        public boolean isTerminating() {
+                            return terminationChecks.incrementAndGet() >= 2;
+                        }
+                    });
+                }
+
+                try (TableReader reader = engine.getReader(token)) {
+                    Assert.assertEquals("time quota must stop after applying seqTxn=2", 2, reader.getSeqTxn());
+                    Assert.assertEquals(4, reader.size());
+                    Assert.assertEquals("commitSeqTxn() after fast-lag must stamp activePartitionLastCommitMicros",
+                            t1, reader.getTxFile().getActivePartitionLastCommitMicros());
+                }
+
+                // Skipping seqTxn=3 via SUSPEND + RESUME WAL FROM TRANSACTION 4 must preserve the fresh stamp.
+                engine.getTableSequencerAPI().suspendTable(token, io.questdb.cairo.ErrorTag.NONE, "test skip");
+                execute("ALTER TABLE t_fast_lag_stamp RESUME WAL FROM TRANSACTION 4");
+                drainWalQueue();
+                try (TableReader reader = engine.getReader(token)) {
+                    Assert.assertEquals(3, reader.getSeqTxn());
+                    Assert.assertEquals(t1, reader.getTxFile().getActivePartitionLastCommitMicros());
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testRemovePartitionsBatchesIntoSingleCommit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_batch_drop (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t_batch_drop VALUES
+                    (1, '2024-01-01T01:00:00.000000Z'),
+                    (2, '2024-01-02T01:00:00.000000Z'),
+                    (3, '2024-01-03T01:00:00.000000Z'),
+                    (4, '2024-01-04T01:00:00.000000Z'),
+                    (5, '2024-01-05T01:00:00.000000Z')
+                    """);
+            execute("ALTER TABLE t_batch_drop CONVERT PARTITION TO PARQUET LIST '2024-01-02'");
+
+            final TableToken token = engine.verifyTableName("t_batch_drop");
+            final LongList toDrop = new LongList();
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-01"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-02"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-03"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-04"));
+
+            final long txnBefore;
+            try (TableWriter writer = getWriter(token)) {
+                txnBefore = writer.getTxn();
+                Assert.assertEquals(4, writer.removePartitions(toDrop));
+                Assert.assertEquals("all 4 partitions must drop in one _txn commit", txnBefore + 1, writer.getTxn());
+                Assert.assertEquals(1, writer.getPartitionCount());
+                Assert.assertEquals(MicrosTimestampDriver.floor("2024-01-05T01:00:00.000000Z"), writer.getMinTimestamp());
+                Assert.assertEquals(MicrosTimestampDriver.floor("2024-01-05T01:00:00.000000Z"), writer.getMaxTimestamp());
+            }
+
+            engine.getMetadataCache().hydrateTableOnDemand(token);
+            try (MetadataCacheReader ro = engine.getMetadataCache().readLock()) {
+                final CairoTable table = ro.getTable(token);
+                Assert.assertNotNull(table);
+                Assert.assertFalse("MetadataCache must reflect that no parquet partitions remain", table.hasParquetPartitions());
+            }
+
+            // Dropping the last remaining (active) partition empties the table in one commit and leaves it writable.
+            toDrop.clear();
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-05"));
+            try (TableWriter writer = getWriter(token)) {
+                Assert.assertEquals(1, writer.removePartitions(toDrop));
+                Assert.assertEquals(txnBefore + 2, writer.getTxn());
+                Assert.assertEquals(0, writer.getPartitionCount());
+                Assert.assertEquals(0, writer.size());
+            }
+
+            execute("INSERT INTO t_batch_drop VALUES (6, '2024-01-06T01:00:00.000000Z')");
+            assertQuery("t_batch_drop")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            x\tts
+                            6\t2024-01-06T01:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testRemovePartitionsActiveDropPreservesSurvivingNativeCompositeAndParquet() throws Exception {
+        // Covers TableWriter.removePartitions(LongList) when activePartitionDropped && partitionCount > 0
+        // across native (with columnTop > 0, uncommitted row, duplicates, absent timestamps),
+        // multi-piece composite, and local Parquet surviving partitions.
+        assertMemoryLeak(() -> {
+            // 1. Native surviving partition with columnTop > 0, uncommitted row, unsorted/duplicate input.
+            execute("CREATE TABLE t_active_native (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t_active_native VALUES
+                    (1, '2024-01-01T01:00:00.000000Z'),
+                    (2, '2024-01-02T01:00:00.000000Z'),
+                    (3, '2024-01-02T02:00:00.000000Z'),
+                    (4, '2024-01-03T01:00:00.000000Z'),
+                    (5, '2024-01-04T01:00:00.000000Z')
+                    """);
+            execute("ALTER TABLE t_active_native ADD COLUMN y LONG");
+            execute("ALTER TABLE t_active_native ADD COLUMN s VARCHAR");
+            execute("INSERT INTO t_active_native (x, ts, y, s) VALUES (6, '2024-01-04T02:00:00.000000Z', 60, 'p4')");
+
+            final TableToken nativeToken = engine.verifyTableName("t_active_native");
+            final LongList toDrop = new LongList();
+            // Unsorted + duplicate + earlier absent + trailing absent + first + active.
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-04"));
+            toDrop.add(MicrosTimestampDriver.floor("2023-12-31"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-01"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-03"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-04"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-09"));
+
+            try (TableWriter writer = getWriter(nativeToken)) {
+                // Append an uncommitted row into the active partition before dropping it.
+                TableWriter.Row row = writer.newRow(MicrosTimestampDriver.floor("2024-01-04T03:00:00.000000Z"));
+                row.putLong(0, 7);
+                row.putLong(2, 70);
+                row.putVarchar(3, new Utf8String("uncommitted"));
+                row.append();
+
+                final long txnBefore = writer.getTxn();
+                Assert.assertEquals(3, writer.removePartitions(toDrop));
+                // 1 commit for uncommitted row + 1 commit for batched drop.
+                Assert.assertEquals(txnBefore + 2, writer.getTxn());
+                Assert.assertEquals(1, writer.getPartitionCount());
+                Assert.assertEquals(2L, writer.size());
+                Assert.assertEquals(MicrosTimestampDriver.floor("2024-01-02T01:00:00.000000Z"), writer.getMinTimestamp());
+                Assert.assertEquals(MicrosTimestampDriver.floor("2024-01-02T02:00:00.000000Z"), writer.getMaxTimestamp());
+
+                // Reuse the same writer immediately: append to surviving P2, add column, open P5.
+                TableWriter.Row r2 = writer.newRow(MicrosTimestampDriver.floor("2024-01-02T03:00:00.000000Z"));
+                r2.putLong(0, 8);
+                r2.putLong(2, 80);
+                r2.putVarchar(3, new Utf8String("p2_new"));
+                r2.append();
+                writer.commit();
+                writer.addColumn("z", ColumnType.INT, AllowAllSecurityContext.INSTANCE);
+                TableWriter.Row r5 = writer.newRow(MicrosTimestampDriver.floor("2024-01-05T01:00:00.000000Z"));
+                r5.putLong(0, 9);
+                r5.putLong(2, 90);
+                r5.putVarchar(3, new Utf8String("p5"));
+                r5.putInt(4, 900);
+                r5.append();
+                writer.commit();
+            }
+
+            assertQuery("t_active_native")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            x\tts\ty\ts\tz
+                            2\t2024-01-02T01:00:00.000000Z\tnull\t\tnull
+                            3\t2024-01-02T02:00:00.000000Z\tnull\t\tnull
+                            8\t2024-01-02T03:00:00.000000Z\t80\tp2_new\tnull
+                            9\t2024-01-05T01:00:00.000000Z\t90\tp5\t900
+                            """);
+
+            // 2. Local Parquet surviving partition with columnTop > 0: dropping active partition lowers
+            // partitionTimestampHi and keeps the Parquet partition readable and writable via O3.
+            execute("CREATE TABLE t_active_pq (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t_active_pq VALUES
+                    (1, '2024-01-01T01:00:00.000000Z'),
+                    (2, '2024-01-01T02:00:00.000000Z'),
+                    (3, '2024-01-02T01:00:00.000000Z')
+                    """);
+            execute("ALTER TABLE t_active_pq CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            execute("ALTER TABLE t_active_pq ADD COLUMN y LONG");
+            execute("INSERT INTO t_active_pq VALUES (4, '2024-01-02T02:00:00.000000Z', 40)");
+
+            final TableToken pqToken = engine.verifyTableName("t_active_pq");
+            toDrop.clear();
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-02"));
+            try (TableWriter writer = getWriter(pqToken)) {
+                Assert.assertEquals(1, writer.removePartitions(toDrop));
+                Assert.assertEquals(1, writer.getPartitionCount());
+                Assert.assertTrue(writer.getTxWriter().isPartitionParquet(0));
+                Assert.assertEquals(MicrosTimestampDriver.floor("2024-01-01T02:00:00.000000Z"), writer.getMaxTimestamp());
+
+                // Append into a new later day on the same writer (validates partitionTimestampHi was lowered).
+                writer.addColumn("z", ColumnType.INT, AllowAllSecurityContext.INSTANCE);
+                TableWriter.Row r3 = writer.newRow(MicrosTimestampDriver.floor("2024-01-03T01:00:00.000000Z"));
+                r3.putLong(0, 5);
+                r3.putLong(2, 50);
+                r3.putInt(3, 500);
+                r3.append();
+                writer.commit();
+            }
+
+            assertQuery("t_active_pq")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            x\tts\ty\tz
+                            1\t2024-01-01T01:00:00.000000Z\tnull\tnull
+                            2\t2024-01-01T02:00:00.000000Z\tnull\tnull
+                            5\t2024-01-03T01:00:00.000000Z\t50\t500
+                            """);
+
+            // 3. Multi-piece composite surviving partition with columnTop > 0.
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, true);
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1024);
+            execute("CREATE TABLE t_active_comp (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_active_comp SELECT x, timestamp_sequence('2024-01-01T00:00:00', 10_000_000L) FROM long_sequence(1000)");
+            drainWalQueue();
+            execute("INSERT INTO t_active_comp VALUES (9001, '2024-01-01T00:00:05.000000Z'), (9002, '2024-01-02T01:00:00.000000Z')");
+            drainWalQueue();
+            execute("ALTER TABLE t_active_comp ADD COLUMN y LONG");
+            execute("INSERT INTO t_active_comp VALUES (9003, '2024-01-02T02:00:00.000000Z', 30)");
+            drainWalQueue();
+
+            final TableToken compToken = engine.verifyTableName("t_active_comp");
+            toDrop.clear();
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-02"));
+            try (TableWriter writer = getWriter(compToken)) {
+                Assert.assertTrue("fixture: day 1 must be composite", writer.getTxWriter().isPartitionComposite(0));
+                Assert.assertEquals(1, writer.removePartitions(toDrop));
+                Assert.assertEquals(1, writer.getPartitionCount());
+                Assert.assertEquals(1001L, writer.size());
+                Assert.assertEquals(MicrosTimestampDriver.floor("2024-01-01T00:00:00.000000Z") + 999L * 10_000_000L, writer.getMaxTimestamp());
+            }
+
+            // Subsequent WAL insert into surviving composite day 1 and new day 3 must succeed cleanly.
+            execute("INSERT INTO t_active_comp VALUES (9004, '2024-01-01T23:00:00.000000Z', 40), (9005, '2024-01-03T01:00:00.000000Z', 50)");
+            drainWalQueue();
+            assertQuery("SELECT count(), max(y) FROM t_active_comp")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count\tmax
+                            1003\t50
+                            """);
+
+            // Drop the surviving composite partition and active partition together (multi-partition
+            // path) to verify compositePartitionCount decrement and subsequent writes.
+            toDrop.clear();
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-01"));
+            toDrop.add(MicrosTimestampDriver.floor("2024-01-03"));
+            try (TableWriter writer = getWriter(compToken)) {
+                Assert.assertTrue("fixture: day 1 must remain composite", writer.getTxWriter().isPartitionComposite(0));
+                Assert.assertEquals(2, writer.removePartitions(toDrop));
+                Assert.assertEquals(0, writer.getPartitionCount());
+                Assert.assertEquals(0L, writer.size());
+            }
+
+            execute("INSERT INTO t_active_comp VALUES (9006, '2024-01-04T01:00:00.000000Z', 60)");
+            drainWalQueue();
+            assertQuery("SELECT count(), max(y) FROM t_active_comp")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count\tmax
+                            1\t60
+                            """);
+        });
+    }
+
+    @Test
+    public void testRemovePartitionsSinglePassCompactionPrefixAndSparseSubset() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_compact (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            final long baseTs = MicrosTimestampDriver.floor("2024-01-01");
+            // Create 40 hourly partitions, then add column y and insert an O3 row in every partition so
+            // _cv holds per-partition columnTop entries alongside COL_TOP_DEFAULT_PARTITION.
+            try (TableWriter writer = getWriter("t_compact")) {
+                for (int h = 0; h < 40; h++) {
+                    TableWriter.Row r = writer.newRow(baseTs + h * Micros.HOUR_MICROS + 1_000_000L);
+                    r.putLong(0, h);
+                    r.append();
+                }
+                writer.commit();
+                writer.addColumn("y", ColumnType.LONG, AllowAllSecurityContext.INSTANCE);
+                for (int h = 0; h < 40; h++) {
+                    TableWriter.Row r = writer.newRow(baseTs + h * Micros.HOUR_MICROS + 2_000_000L);
+                    r.putLong(0, 1000 + h);
+                    r.putLong(2, 100 + h);
+                    r.append();
+                }
+                writer.commit();
+            }
+
+            final TableToken token = engine.verifyTableName("t_compact");
+            final LongList toDrop = new LongList();
+            // Drop first 20 partitions (prefix) plus every odd partition from 21..37 (sparse), leaving
+            // even partitions 20, 22, ..., 38 plus 39 (11 partitions = 22 rows).
+            for (int h = 0; h < 20; h++) {
+                toDrop.add(baseTs + h * Micros.HOUR_MICROS);
+            }
+            for (int h = 21; h < 39; h += 2) {
+                toDrop.add(baseTs + h * Micros.HOUR_MICROS);
+            }
+
+            try (TableWriter writer = getWriter(token)) {
+                final long txnBefore = writer.getTxn();
+                Assert.assertEquals(29, writer.removePartitions(toDrop));
+                Assert.assertEquals(txnBefore + 1, writer.getTxn());
+                Assert.assertEquals(11, writer.getPartitionCount());
+                Assert.assertEquals(22L, writer.size());
+                Assert.assertEquals(baseTs + 20L * Micros.HOUR_MICROS + 1_000_000L, writer.getMinTimestamp());
+                Assert.assertEquals(baseTs + 39L * Micros.HOUR_MICROS + 2_000_000L, writer.getMaxTimestamp());
+            }
+
+            assertQuery("SELECT count(), count(y), min(y), max(y) FROM t_compact")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count\tcount1\tmin\tmax
+                            22\t11\t120\t139
+                            """);
+        });
+    }
+
+    @Test
+    public void testActivityStampIgnoresReadOnlyLiveDayAboveWritableDay() throws Exception {
+        // Rows aimed at a read-only live day restart nothing, whether it is the newest day or a day ahead of it holds
+        // rows. The floor range check walks down from the live day, which is the newest partition or one that a binary
+        // search finds, and stops at the writable day below the live floor.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO t VALUES
+                            (1, '2024-01-01T01:00:00.000000Z'),
+                            (2, '2024-01-02T01:00:00.000000Z'),
+                            (3, '2024-01-02T10:00:00.000000Z')
+                        """);
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                setCurrentMicros(liveDay + 13 * Micros.HOUR_MICROS);
+                try (TableWriter writer = getWriter(token)) {
+                    writer.getTxWriter().setPartitionReadOnly(1, true);
+                    writer.bumpPartitionTableVersion();
+                    // Older than the max timestamp: the O3 read-only skip drops the row.
+                    appendRow(writer, "2024-01-02T02:00:00.000000Z", 4);
+                    writer.commit();
+                }
+                assertActivityStamp(token, firstCommitMicros);
+
+                // A row dated the next day opens a writable partition in the live range.
+                final long nextDayCommitMicros = liveDay + 14 * Micros.HOUR_MICROS;
+                setCurrentMicros(nextDayCommitMicros);
+                try (TableWriter writer = getWriter(token)) {
+                    appendRow(writer, "2024-01-03T00:00:00.000000Z", 5);
+                    writer.commit();
+                }
+                assertActivityStamp(token, nextDayCommitMicros);
+
+                // The next day's partition starts exactly at the live day's ceiling.
+                setCurrentMicros(liveDay + 15 * Micros.HOUR_MICROS);
+                try (TableWriter writer = getWriter(token)) {
+                    appendRow(writer, "2024-01-02T03:00:00.000000Z", 6);
+                    writer.commit();
+                }
+                assertActivityStamp(token, nextDayCommitMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-01T01:00:00.000000Z
+                                2\t2024-01-02T01:00:00.000000Z
+                                3\t2024-01-02T10:00:00.000000Z
+                                5\t2024-01-03T00:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testActivityStampIgnoresReadOnlyLiveFloorBelowFutureDays() throws Exception {
+        // Future-dated days lie past the live day. A commit finds the days of its floor range by binary search, not by a
+        // walk from the newest day: rows aimed at a read-only live day restart nothing, rows for a writable day between
+        // it and the future days do.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("""
+                        INSERT INTO t VALUES
+                            (1, '2024-01-02T01:00:00.000000Z'),
+                            (2, '2024-01-05T00:00:00.000000Z'),
+                            (3, '2024-01-06T00:00:00.000000Z'),
+                            (4, '2024-01-07T00:00:00.000000Z')
+                        """);
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                setCurrentMicros(liveDay + 13 * Micros.HOUR_MICROS);
+                try (TableWriter writer = getWriter(token)) {
+                    writer.getTxWriter().setPartitionReadOnly(0, true);
+                    writer.bumpPartitionTableVersion();
+                    // The O3 read-only skip drops the row.
+                    appendRow(writer, "2024-01-02T02:00:00.000000Z", 5);
+                    writer.commit();
+                }
+                assertActivityStamp(token, firstCommitMicros);
+
+                final long betweenCommitMicros = liveDay + 14 * Micros.HOUR_MICROS;
+                setCurrentMicros(betweenCommitMicros);
+                try (TableWriter writer = getWriter(token)) {
+                    appendRow(writer, "2024-01-03T00:00:00.000000Z", 6);
+                    writer.commit();
+                }
+                assertActivityStamp(token, betweenCommitMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-02T01:00:00.000000Z
+                                6\t2024-01-03T00:00:00.000000Z
+                                2\t2024-01-05T00:00:00.000000Z
+                                3\t2024-01-06T00:00:00.000000Z
+                                4\t2024-01-07T00:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testActivityStampRestartsOnAttachIntoLiveRange() throws Exception {
+        assertAttachIntoLiveRangeRestartsActivityStamp(false);
+    }
+
+    @Test
+    public void testActivityStampRestartsOnPartitionRepair() throws Exception {
+        // A writer that opens a table whose _txn lists a partition directory that is gone rewrites _txn without its
+        // rows. That changes the live range, so the activity stamp restarts at the repair: a storage policy reads an
+        // unset stamp as a table no commit of this release has touched, idle since the policy job started.
+        assertMemoryLeak(() -> {
+            final long liveHour = MicrosTimestampDriver.floor("2024-01-01T10:00:00.000000Z");
+            setCurrentMicros(liveHour);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+                execute("INSERT INTO t VALUES (1, '2024-01-01T09:30:00.000000Z'), (2, '2024-01-01T10:00:00.000000Z')");
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, liveHour);
+
+                final long lostHour = MicrosTimestampDriver.floor("2024-01-01T09:00:00.000000Z");
+                final long nameTxn;
+                try (TableReader reader = engine.getReader(token)) {
+                    nameTxn = reader.getTxFile().getPartitionNameTxn(reader.getTxFile().getPartitionIndex(lostHour));
+                }
+                engine.releaseAllReaders();
+                engine.releaseAllWriters();
+                try (Path path = new Path().of(configuration.getDbRoot()).concat(token)) {
+                    TableUtils.setPathForNativePartition(path, ColumnType.TIMESTAMP, PartitionBy.HOUR, lostHour, nameTxn);
+                    Assert.assertTrue(configuration.getFilesFacade().rmdir(path));
+                }
+
+                final long repairMicros = liveHour + 5 * Micros.MINUTE_MICROS;
+                setCurrentMicros(repairMicros);
+                try (TableWriter writer = getWriter(token)) {
+                    Assert.assertEquals(repairMicros, writer.getTxWriter().getActivePartitionLastCommitMicros());
+                }
+                assertActivityStamp(token, repairMicros);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testActivityStampRestartsOnRowAtLiveFloor() throws Exception {
+        assertRowAtLiveFloorRestartsActivityStamp(false);
+    }
+
+    @Test
+    public void testActivityStampRestartsOnUpdate() throws Exception {
+        assertUpdateRestartsActivityStamp(false);
+    }
+
+    @Test
+    public void testActivityStampRestartsOnWalAttachIntoLiveRange() throws Exception {
+        assertAttachIntoLiveRangeRestartsActivityStamp(true);
+    }
+
+    @Test
+    public void testActivityStampRestartsOnWalRowAtLiveFloor() throws Exception {
+        assertRowAtLiveFloorRestartsActivityStamp(true);
+    }
+
+    @Test
+    public void testActivityStampRestartsOnWalUpdate() throws Exception {
+        assertUpdateRestartsActivityStamp(true);
+    }
+
+    @Test
+    public void testActivityStampSearchesPartitionsOnlyBelowNewestDay() throws Exception {
+        // A commit into the newest logical partition finds the end of its floor range at the end of the partition list.
+        // Only a commit below a newer partition, here into the live day below a future-dated day, searches the list.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                final TableToken token = engine.verifyTableName("t");
+                try (TableWriter writer = getWriter(token)) {
+                    final long floorRangeSearches = writer.getFloorRangeSearchCount();
+                    appendRow(writer, "2024-01-02T01:00:00.000000Z", 1);
+                    appendRow(writer, "2024-01-07T00:00:00.000000Z", 2);
+                    writer.commit();
+                    assertActivityStamp(token, firstCommitMicros);
+                    Assert.assertEquals(floorRangeSearches, writer.getFloorRangeSearchCount());
+
+                    final long newestDayCommitMicros = firstCommitMicros + Micros.SECOND_MICROS;
+                    setCurrentMicros(newestDayCommitMicros);
+                    appendRow(writer, "2024-01-07T01:00:00.000000Z", 3);
+                    writer.commit();
+                    assertActivityStamp(token, newestDayCommitMicros);
+                    Assert.assertEquals(floorRangeSearches, writer.getFloorRangeSearchCount());
+
+                    final long liveDayCommitMicros = newestDayCommitMicros + Micros.SECOND_MICROS;
+                    setCurrentMicros(liveDayCommitMicros);
+                    appendRow(writer, "2024-01-02T02:00:00.000000Z", 4);
+                    writer.commit();
+                    assertActivityStamp(token, liveDayCommitMicros);
+                    Assert.assertEquals(floorRangeSearches + 1, writer.getFloorRangeSearchCount());
+                }
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-02T01:00:00.000000Z
+                                4\t2024-01-02T02:00:00.000000Z
+                                2\t2024-01-07T00:00:00.000000Z
+                                3\t2024-01-07T01:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testActivityStampStaysInsideTheStampedSecond() throws Exception {
+        // The stamp holds whole seconds, rounded up. A live commit later in the stamped second, or exactly at its end,
+        // leaves it as it is and skips working out the live range; the first commit past it works it out and moves
+        // the stamp to the next second.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommit = liveDay + 12 * Micros.HOUR_MICROS + 200 * Micros.MILLI_MICROS;
+            setCurrentMicros(firstCommit);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO t VALUES (1, '2024-01-01T01:00:00.000000Z'), (2, '2024-01-02T01:00:00.000000Z')");
+                final TableToken token = engine.verifyTableName("t");
+                final long stampedSecond = liveDay + 12 * Micros.HOUR_MICROS + Micros.SECOND_MICROS;
+                assertActivityStamp(token, stampedSecond);
+
+                try (TableWriter writer = getWriter(token)) {
+                    final long liveRangeChecks = writer.getLiveRangeCheckCount();
+                    setCurrentMicros(firstCommit + 300 * Micros.MILLI_MICROS);
+                    appendRow(writer, "2024-01-02T02:00:00.000000Z", 3);
+                    writer.commit();
+                    assertActivityStamp(token, stampedSecond);
+                    Assert.assertEquals(liveRangeChecks, writer.getLiveRangeCheckCount());
+
+                    setCurrentMicros(stampedSecond);
+                    appendRow(writer, "2024-01-02T03:00:00.000000Z", 4);
+                    writer.commit();
+                    assertActivityStamp(token, stampedSecond);
+                    Assert.assertEquals(liveRangeChecks, writer.getLiveRangeCheckCount());
+
+                    setCurrentMicros(stampedSecond + 1);
+                    appendRow(writer, "2024-01-02T04:00:00.000000Z", 5);
+                    writer.commit();
+                    assertActivityStamp(token, stampedSecond + Micros.SECOND_MICROS);
+                    Assert.assertEquals(liveRangeChecks + 1, writer.getLiveRangeCheckCount());
+                }
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    @Test
+    public void testActivityStampWalApplyFoldsOnlyPastTheStampedSecond() throws Exception {
+        // An apply commit folds the max timestamps of the transactions it applies into the activity tracker only when
+        // it falls past the stamped second: the stamp holds whole seconds, so no other commit in that second reads the
+        // tracker.
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommit = liveDay + 12 * Micros.HOUR_MICROS + 200 * Micros.MILLI_MICROS;
+            setCurrentMicros(firstCommit);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO t VALUES (1, '2024-01-02T01:00:00.000000Z')");
+                drainWalQueue();
+                final TableToken token = engine.verifyTableName("t");
+                final long stampedSecond = liveDay + 12 * Micros.HOUR_MICROS + Micros.SECOND_MICROS;
+                assertActivityStamp(token, stampedSecond);
+                final long folds = getWalTxnActivityFoldCount(token);
+
+                // Later in the stamped second, and exactly at its end: the apply commits fold nothing.
+                setCurrentMicros(firstCommit + 300 * Micros.MILLI_MICROS);
+                execute("INSERT INTO t VALUES (2, '2024-01-02T02:00:00.000000Z')");
+                execute("INSERT INTO t VALUES (3, '2024-01-02T03:00:00.000000Z')");
+                drainWalQueue();
+                setCurrentMicros(stampedSecond);
+                execute("INSERT INTO t VALUES (4, '2024-01-02T04:00:00.000000Z')");
+                drainWalQueue();
+                assertActivityStamp(token, stampedSecond);
+                Assert.assertEquals(folds, getWalTxnActivityFoldCount(token));
+
+                // The first apply commit past it folds its transaction and moves the stamp.
+                setCurrentMicros(stampedSecond + 1);
+                execute("INSERT INTO t VALUES (5, '2024-01-02T05:00:00.000000Z')");
+                drainWalQueue();
+                assertActivityStamp(token, stampedSecond + Micros.SECOND_MICROS);
+                Assert.assertEquals(folds + 1, getWalTxnActivityFoldCount(token));
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-02T01:00:00.000000Z
+                                2\t2024-01-02T02:00:00.000000Z
+                                3\t2024-01-02T03:00:00.000000Z
+                                4\t2024-01-02T04:00:00.000000Z
+                                5\t2024-01-02T05:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
     }
 
     @Test
@@ -930,6 +1826,78 @@ public class TableWriterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAppendInRangeOfParquetLastPartition() throws Exception {
+        // Dropping the newest partition leaves a parquet last partition, which has no native append
+        // columns. In-order rows inside its range must go through O3, the row after an O3 commit included,
+        // and so must a row at the last microsecond of the range: the range's upper bound is inclusive.
+        assertMemoryLeak(() -> {
+            final TableToken token = createParquetLastPartitionTable();
+            try (TableWriter writer = getWriter(token)) {
+                appendRow(writer, "2024-01-01T05:00:00.000000Z", 3);
+                writer.commit();
+                appendRow(writer, "2024-01-01T23:59:59.999999Z", 4);
+                writer.commit();
+            }
+            assertParquetLastPartitionRows("""
+                    x\tts
+                    1\t2024-01-01T01:00:00.000000Z
+                    3\t2024-01-01T05:00:00.000000Z
+                    4\t2024-01-01T23:59:59.999999Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testAppendInRangeOfParquetLastPartitionAfterDroppingReadOnlyPartition() throws Exception {
+        // The writer opened a read-only newest partition, then dropped it. The parquet partition left last is writable
+        // and was never opened, so an in-order row aimed at it must merge into it, not be skipped as read-only.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES (1, '2024-01-01T01:00:00.000000Z'), (2, '2024-01-02T01:00:00.000000Z')");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            final TableToken token = engine.verifyTableName("t");
+            final long newestDay = MicrosTimestampDriver.floor("2024-01-02");
+            try (TableWriter writer = getWriter(token)) {
+                writer.getTxWriter().setPartitionReadOnlyByTimestamp(newestDay, true);
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+            }
+            engine.releaseAllWriters();
+            try (TableWriter writer = getWriter(token)) {
+                Assert.assertTrue(writer.removePartition(newestDay));
+                appendRow(writer, "2024-01-01T05:00:00.000000Z", 3);
+                writer.commit();
+            }
+            assertParquetLastPartitionRows("""
+                    x\tts
+                    1\t2024-01-01T01:00:00.000000Z
+                    3\t2024-01-01T05:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
+    public void testAppendInRangeOfReadOnlyParquetLastPartitionIsNoOp() throws Exception {
+        // A read-only parquet last partition takes no rows: an in-order row aimed at it is a no-op.
+        assertMemoryLeak(() -> {
+            final TableToken token = createParquetLastPartitionTable();
+            try (TableWriter writer = getWriter(token)) {
+                writer.getTxWriter().setPartitionReadOnlyByTimestamp(MicrosTimestampDriver.floor("2024-01-01"), true);
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+                final long rowCount = writer.getRowCount();
+                appendRow(writer, "2024-01-01T05:00:00.000000Z", 3);
+                writer.commit();
+                Assert.assertEquals(rowCount, writer.getRowCount());
+            }
+            assertParquetLastPartitionRows("""
+                    x\tts
+                    1\t2024-01-01T01:00:00.000000Z
+                    """);
+        });
+    }
+
+    @Test
     public void testAppendO3() throws Exception {
         int N = 10000;
         create(FF, PartitionBy.NONE, N);
@@ -941,6 +1909,59 @@ public class TableWriterTest extends AbstractCairoTest {
         int N = 10000;
         create(FF, PartitionBy.DAY, N);
         testO3RecordsNewerThanOlder(N, configuration);
+    }
+
+    @Test
+    public void testApplyRollsBackSeqTxnOnNonCairoThrowable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_apply_rollback (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_apply_rollback VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName("t_apply_rollback");
+            try (TableWriter writer = getWriter(token)) {
+                final long committedSeqTxn = writer.getSeqTxn();
+                Assert.assertEquals(1L, committedSeqTxn);
+                final AlterOperation failingOp = new AlterOperation() {
+                    @Override
+                    public long apply(MetadataService svc, boolean contextAllowsAnyStructureChanges) {
+                        throw TableReferenceOutOfDateException.ofPartitionFormatChange(token);
+                    }
+                };
+                try {
+                    writer.apply(failingOp, committedSeqTxn + 1);
+                    Assert.fail("expected TableReferenceOutOfDateException");
+                } catch (TableReferenceOutOfDateException expected) {
+                    // expected
+                }
+                Assert.assertEquals(
+                        "in-memory seqTxn must match on-disk committedSeqTxn after non-CairoException throw",
+                        committedSeqTxn,
+                        writer.getSeqTxn()
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testAutoCancelFirstRowAfterParquetLastPartition() throws Exception {
+        // The first row of the next partition is left pending, so the following newRow() cancels it and
+        // restores the parquet last partition. Its native columns must stay closed.
+        assertMemoryLeak(() -> {
+            final TableToken token = createParquetLastPartitionTable();
+            try (TableWriter writer = getWriter(token)) {
+                writer.newRow(MicrosTimestampDriver.floor("2024-01-02T03:00:00.000000Z")).putLong(0, 9);
+                final TableWriter.Row row = writer.newRow(MicrosTimestampDriver.floor("2024-01-01T05:00:00.000000Z"));
+                assertNoNativeColumnFile(writer, token);
+                row.putLong(0, 3);
+                row.append();
+                writer.commit();
+            }
+            assertParquetLastPartitionRows("""
+                    x\tts
+                    1\t2024-01-01T01:00:00.000000Z
+                    3\t2024-01-01T05:00:00.000000Z
+                    """);
+        });
     }
 
     @Test
@@ -1001,6 +2022,28 @@ public class TableWriterTest extends AbstractCairoTest {
             try (TableWriter writer = newOffPoolWriter(configuration, PRODUCT)) {
                 Assert.assertEquals(N, writer.size());
             }
+        });
+    }
+
+    @Test
+    public void testCancelFirstRowAfterParquetLastPartition() throws Exception {
+        // Cancelling the first row of the next partition restores the parquet last partition. Reopening
+        // its native columns there would put native files next to data.parquet and append to them.
+        assertMemoryLeak(() -> {
+            final TableToken token = createParquetLastPartitionTable();
+            try (TableWriter writer = getWriter(token)) {
+                final TableWriter.Row row = writer.newRow(MicrosTimestampDriver.floor("2024-01-02T03:00:00.000000Z"));
+                row.putLong(0, 9);
+                row.cancel();
+                assertNoNativeColumnFile(writer, token);
+                appendRow(writer, "2024-01-01T05:00:00.000000Z", 3);
+                writer.commit();
+            }
+            assertParquetLastPartitionRows("""
+                    x\tts
+                    1\t2024-01-01T01:00:00.000000Z
+                    3\t2024-01-01T05:00:00.000000Z
+                    """);
         });
     }
 
@@ -2100,6 +3143,26 @@ public class TableWriterTest extends AbstractCairoTest {
             } catch (CairoException ignore) {
             }
         }
+    }
+
+    @Test
+    public void testGetPartitionRowCountAfterWriterReopen() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE partition_rows (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final TableToken tableToken = engine.verifyTableName("partition_rows");
+            try (TableWriter writer = getWriter(tableToken)) {
+                writer.newRow(0).append();
+                writer.newRow(Micros.DAY_MICROS).append();
+                writer.commit();
+            }
+            engine.releaseAllWriters();
+
+            try (TableWriter writer = getWriter(tableToken)) {
+                Assert.assertEquals(1, writer.getPartitionRowCountByPartitionTimestamp(0));
+                Assert.assertEquals(1, writer.getPartitionRowCountByPartitionTimestamp(Micros.DAY_MICROS));
+                Assert.assertEquals(-1, writer.getPartitionRowCountByPartitionTimestamp(2 * Micros.DAY_MICROS));
+            }
+        });
     }
 
     @Test
@@ -3784,12 +4847,49 @@ public class TableWriterTest extends AbstractCairoTest {
         });
     }
 
-    private static long readColumnVersionFileVersion(String tableName) {
-        try (ColumnVersionReader columnVersionReader = new ColumnVersionReader(); Path path = new Path()) {
-            path.of(configuration.getDbRoot()).concat(engine.verifyTableName(tableName)).concat(TableUtils.COLUMN_VERSION_FILE_NAME);
-            columnVersionReader.ofRO(configuration.getFilesFacade(), path.$());
-            return columnVersionReader.readUnsafe();
+    private static void appendRow(TableWriter writer, String timestamp, long x) throws NumericException {
+        final TableWriter.Row row = writer.newRow(MicrosTimestampDriver.floor(timestamp));
+        row.putLong(0, x);
+        row.append();
+    }
+
+    private static void assertActivityStamp(TableToken token, long expectedMicros) {
+        try (TableReader reader = engine.getReader(token)) {
+            Assert.assertEquals(expectedMicros, reader.getTxFile().getActivePartitionLastCommitMicros());
         }
+    }
+
+    // The parquet last partition keeps its native append columns closed: no column file appears next to data.parquet.
+    private static void assertNoNativeColumnFile(TableWriter writer, TableToken token) throws NumericException {
+        try (Path path = new Path()) {
+            path.of(configuration.getDbRoot()).concat(token);
+            TableUtils.setPathForNativePartition(
+                    path,
+                    ColumnType.TIMESTAMP,
+                    PartitionBy.DAY,
+                    MicrosTimestampDriver.floor("2024-01-01"),
+                    writer.getPartitionNameTxn(0)
+            );
+            path.concat("x.d");
+            Assert.assertFalse("a native column file next to data.parquet: " + path, FF.exists(path.$()));
+        }
+    }
+
+    /**
+     * A non-WAL table whose last partition, 2024-01-01, is parquet: converted, then left last by dropping
+     * the newest partition. The pooled writer that ran the drop is the one the caller gets next.
+     */
+    private static TableToken createParquetLastPartitionTable() throws SqlException {
+        execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+        execute("INSERT INTO t VALUES (1, '2024-01-01T01:00:00.000000Z'), (2, '2024-01-02T01:00:00.000000Z')");
+        execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+        execute("ALTER TABLE t DROP PARTITION LIST '2024-01-02'");
+        final TableToken token = engine.verifyTableName("t");
+        try (TableReader reader = engine.getReader(token)) {
+            Assert.assertEquals(1, reader.getPartitionCount());
+            Assert.assertTrue("fixture: the last partition must be parquet", reader.getTxFile().isPartitionParquet(0));
+        }
+        return token;
     }
 
     private static void danglingO3TransactionModifier(TableWriter w, Rnd rnd, long timestamp, long increment) {
@@ -3817,6 +4917,12 @@ public class TableWriterTest extends AbstractCairoTest {
         r.append();
     }
 
+    private static long getWalTxnActivityFoldCount(TableToken token) {
+        try (TableWriter writer = getWriter(token)) {
+            return writer.getWalTxnActivityFoldCount();
+        }
+    }
+
     private static long populateRow(TableWriter writer, Rnd rnd, long ts, long increment) {
         TableWriter.Row r = writer.newRow(ts += increment);
         r.putInt(0, rnd.nextPositiveInt());  // productId
@@ -3830,6 +4936,28 @@ public class TableWriterTest extends AbstractCairoTest {
         r.putLong(8, rnd.nextGeoHashLong(60)); // locationLong
         r.append();
         return ts;
+    }
+
+    private static long readActivityStamp(TableToken token) {
+        try (TableReader reader = engine.getReader(token)) {
+            return reader.getTxFile().getActivePartitionLastCommitMicros();
+        }
+    }
+
+    private static long readColumnVersionFileVersion(String tableName) {
+        try (ColumnVersionReader columnVersionReader = new ColumnVersionReader(); Path path = new Path()) {
+            path.of(configuration.getDbRoot()).concat(engine.verifyTableName(tableName)).concat(TableUtils.COLUMN_VERSION_FILE_NAME);
+            columnVersionReader.ofRO(configuration.getFilesFacade(), path.$());
+            return columnVersionReader.readUnsafe();
+        }
+    }
+
+    private static void renameDetachedToAttachable(TableToken token, String partitionName) {
+        try (Path src = new Path(); Path dst = new Path()) {
+            src.of(configuration.getDbRoot()).concat(token).concat(partitionName).put(TableUtils.DETACHED_DIR_MARKER).$();
+            dst.of(configuration.getDbRoot()).concat(token).concat(partitionName).put(configuration.getAttachPartitionSuffix()).$();
+            Assert.assertEquals(Files.FILES_RENAME_OK, configuration.getFilesFacade().rename(src.$(), dst.$()));
+        }
     }
 
     private long append10KNoSupplier(long ts, Rnd rnd, TableWriter writer) {
@@ -3930,6 +5058,60 @@ public class TableWriterTest extends AbstractCairoTest {
         }
     }
 
+    // An ATTACH puts rows into the table, so one into the live range restarts its IDLE window, as a commit of rows does,
+    // and one below the live floor does not. A future-dated day makes the live day, the one holding the wall clock, a
+    // partition below the newest one, which DETACH takes and ATTACH brings back without moving the newest floor.
+    private void assertAttachIntoLiveRangeRestartsActivityStamp(boolean isWal) throws Exception {
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY" + (isWal ? " WAL" : " BYPASS WAL"));
+                execute("""
+                        INSERT INTO t VALUES
+                            (1, '2024-01-01T01:00:00.000000Z'),
+                            (2, '2024-01-02T01:00:00.000000Z'),
+                            (3, '2024-01-05T00:00:00.000000Z')
+                        """);
+                drainWalQueue();
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                setCurrentMicros(liveDay + 13 * Micros.HOUR_MICROS);
+                execute("ALTER TABLE t DETACH PARTITION LIST '2024-01-01', '2024-01-02'");
+                drainWalQueue();
+                renameDetachedToAttachable(token, "2024-01-01");
+                renameDetachedToAttachable(token, "2024-01-02");
+
+                // Below the live floor: the stamp stays as the DETACH left it.
+                final long stampBeforeAttach = readActivityStamp(token);
+                setCurrentMicros(liveDay + 14 * Micros.HOUR_MICROS);
+                execute("ALTER TABLE t ATTACH PARTITION LIST '2024-01-01'");
+                drainWalQueue();
+                assertActivityStamp(token, stampBeforeAttach);
+
+                final long attachMicros = liveDay + 15 * Micros.HOUR_MICROS;
+                setCurrentMicros(attachMicros);
+                execute("ALTER TABLE t ATTACH PARTITION LIST '2024-01-02'");
+                drainWalQueue();
+                assertActivityStamp(token, attachMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-01T01:00:00.000000Z
+                                2\t2024-01-02T01:00:00.000000Z
+                                3\t2024-01-05T00:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
     private void assertDecimalStr(String value, int precision, int scale, long expected) {
         final String tableName = "decimal1";
         TableModel model = new TableModel(configuration, tableName, PartitionBy.NONE);
@@ -4025,6 +5207,131 @@ public class TableWriterTest extends AbstractCairoTest {
             Misc.free(rowCursor);
         }
         Assert.assertEquals(reader.size(), calculatedRowCount);
+    }
+
+    // Reads the table back through a fresh writer and reader, so the rows come from the files on disk.
+    private void assertParquetLastPartitionRows(String expected) throws Exception {
+        engine.releaseAllWriters();
+        engine.releaseAllReaders();
+        assertQuery("t")
+                .noLeakCheck()
+                .timestamp("ts")
+                .expectSize()
+                .returns(expected);
+        try (TableReader reader = engine.getReader("t")) {
+            Assert.assertTrue("the partition must stay parquet", reader.getTxFile().isPartitionParquet(0));
+        }
+    }
+
+    // The live floor is the start of the partition holding the TTL reference timestamp. A commit whose newest row lies
+    // exactly on it writes the live range, so it restarts the stamp, though the newest partition stays where it was: a
+    // late row at the start of the newest day, and the first live-day row while a future-dated day is the newest.
+    private void assertRowAtLiveFloorRestartsActivityStamp(boolean isWal) throws Exception {
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                final String walClause = isWal ? " WAL" : " BYPASS WAL";
+                execute("CREATE TABLE t_late (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY" + walClause);
+                execute("CREATE TABLE t_future (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY" + walClause);
+                execute("""
+                        INSERT INTO t_late VALUES
+                            (1, '2024-01-01T01:00:00.000000Z'),
+                            (2, '2024-01-02T05:00:00.000000Z')
+                        """);
+                execute("""
+                        INSERT INTO t_future VALUES
+                            (1, '2024-01-01T01:00:00.000000Z'),
+                            (2, '2024-01-05T00:00:00.000000Z')
+                        """);
+                drainWalQueue();
+                final TableToken lateToken = engine.verifyTableName("t_late");
+                final TableToken futureToken = engine.verifyTableName("t_future");
+                assertActivityStamp(lateToken, firstCommitMicros);
+                assertActivityStamp(futureToken, firstCommitMicros);
+
+                final long floorCommitMicros = liveDay + 13 * Micros.HOUR_MICROS;
+                setCurrentMicros(floorCommitMicros);
+                execute("INSERT INTO t_late VALUES (3, '2024-01-02T00:00:00.000000Z')");
+                execute("INSERT INTO t_future VALUES (3, '2024-01-02T00:00:00.000000Z')");
+                drainWalQueue();
+                assertActivityStamp(lateToken, floorCommitMicros);
+                assertActivityStamp(futureToken, floorCommitMicros);
+                assertQuery("t_late")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-01T01:00:00.000000Z
+                                3\t2024-01-02T00:00:00.000000Z
+                                2\t2024-01-02T05:00:00.000000Z
+                                """);
+                assertQuery("t_future")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                1\t2024-01-01T01:00:00.000000Z
+                                3\t2024-01-02T00:00:00.000000Z
+                                2\t2024-01-05T00:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
+    }
+
+    // An UPDATE rewrites rows in place, so one that rewrites rows of the live range restarts its IDLE window, as a commit
+    // of new rows does. One that rewrites only rows below the live floor, or matches no row, leaves the stamp alone.
+    private void assertUpdateRestartsActivityStamp(boolean isWal) throws Exception {
+        assertMemoryLeak(() -> {
+            final long liveDay = MicrosTimestampDriver.floor("2024-01-02");
+            final long firstCommitMicros = liveDay + 12 * Micros.HOUR_MICROS;
+            setCurrentMicros(firstCommitMicros);
+            try {
+                execute("CREATE TABLE t (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY" + (isWal ? " WAL" : " BYPASS WAL"));
+                execute("""
+                        INSERT INTO t VALUES
+                            (1, '2024-01-01T01:00:00.000000Z'),
+                            (2, '2024-01-02T01:00:00.000000Z')
+                        """);
+                drainWalQueue();
+                final TableToken token = engine.verifyTableName("t");
+                assertActivityStamp(token, firstCommitMicros);
+
+                // Below the live floor: the stamp stays.
+                setCurrentMicros(liveDay + 13 * Micros.HOUR_MICROS);
+                execute("UPDATE t SET x = 10 WHERE ts = '2024-01-01T01:00:00.000000Z'");
+                drainWalQueue();
+                assertActivityStamp(token, firstCommitMicros);
+
+                final long updateMicros = liveDay + 14 * Micros.HOUR_MICROS;
+                setCurrentMicros(updateMicros);
+                execute("UPDATE t SET x = 20 WHERE ts = '2024-01-02T01:00:00.000000Z'");
+                drainWalQueue();
+                assertActivityStamp(token, updateMicros);
+
+                // No row of the live day matches, so nothing is rewritten.
+                setCurrentMicros(liveDay + 15 * Micros.HOUR_MICROS);
+                execute("UPDATE t SET x = 30 WHERE ts = '2024-01-02T02:00:00.000000Z'");
+                drainWalQueue();
+                assertActivityStamp(token, updateMicros);
+                assertQuery("t")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .returns("""
+                                x\tts
+                                10\t2024-01-01T01:00:00.000000Z
+                                20\t2024-01-02T01:00:00.000000Z
+                                """);
+            } finally {
+                setCurrentMicros(-1);
+            }
+        });
     }
 
     private void create(FilesFacade ff, int partitionBy, int N) {

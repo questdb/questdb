@@ -58,6 +58,7 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.TxnCorruptionUtils;
 import io.questdb.test.cairo.fuzz.O3ParquetPathCounts;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
@@ -416,6 +417,62 @@ public class ParquetPartitionCompactionTest extends AbstractCairoTest {
     @Test
     public void testSwapCommitsAroundAnOpenTransactionThatMissesThePartition() throws Exception {
         assertSwapAroundOpenTransaction(true);
+    }
+
+    /**
+     * A release that predates the conversion licence keeps the licence bit when it writes a partition's rows, so the
+     * load of a record it published drops every licence. The first record a writer publishes after it opens such a
+     * record can be a swap around an open transaction, which copies the entries it does not swap from the committed
+     * record. The copy must drop their licences too: the swap marks its record as one this release published, under
+     * which a copied licence would hold again.
+     */
+    @Test
+    public void testSwapCommittedAroundAnOpenTransactionDropsLicencesAnOlderReleaseWrote() throws Exception {
+        setUpSmallRowGroupsNoAutoRewrite();
+        node1.setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_CHECK_INTERVAL, "-1");
+
+        assertMemoryLeak(() -> {
+            createTableWithDeadRowGroupBytes("ol", false);
+            final TableToken tableToken = engine.verifyTableName("ol");
+            try (TableWriter writer = engine.getWriter(tableToken, "licence")) {
+                // The newest partition, 2020-01-02, which the swap of 2020-01-01 below does not touch.
+                writer.getTxWriter().setPartitionConversionLicensed(1, true);
+                writer.bumpPartitionTableVersion();
+            }
+            engine.releaseAllReaders();
+            try (TableReader reader = engine.getReader(tableToken)) {
+                Assert.assertTrue("the fixture must license the newest partition", reader.getTxFile().isPartitionConversionLicensed(1));
+            }
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            TxnCorruptionUtils.unmarkLiveAreaActivePartitionStamp(engine, "ol");
+            final long nameTxnBefore = parquetPartitionNameTxn(tableToken);
+            final String stagingDir = stagingDir(tableToken);
+
+            try (TableWriter ownerWriter = engine.getWriter(tableToken, "owner")) {
+                appendRow(ownerWriter, "2020-01-02T01:00:00.000000Z", 201, "k2");
+                appendRow(ownerWriter, "2020-01-02T00:30:00.000000Z", 203, "k2");
+                Assert.assertTrue(ownerWriter.inTransaction());
+
+                Assert.assertTrue(engine.getPartitionCompactionRequestQueue().tryRequest(tableToken, DAY_2020_01_01));
+                runSweepOnAnotherThread();
+                Assert.assertTrue("the busy writer must have been handed a queued swap", dirExists(stagingDir));
+                ownerWriter.tick();
+                Assert.assertTrue("the swap must leave the transaction open", ownerWriter.inTransaction());
+                Assert.assertNotEquals("the swap did not land", nameTxnBefore, parquetPartitionNameTxn(tableToken));
+
+                engine.releaseAllReaders();
+                try (TableReader reader = engine.getReader(tableToken)) {
+                    Assert.assertFalse("the swap must not bring the licence back", reader.getTxFile().isPartitionConversionLicensed(1));
+                }
+                ownerWriter.rollback();
+            }
+            engine.releaseAllReaders();
+            try (TableReader reader = engine.getReader(tableToken)) {
+                Assert.assertFalse(reader.getTxFile().isPartitionConversionLicensed(1));
+            }
+            assertDataIntact("ol");
+        });
     }
 
     @Test

@@ -707,6 +707,12 @@ public class LiveViewInstance implements QuietCloseable {
     // invalidate path parks on the instance monitor when a checkpoint freeze
     // is active, and the agent's startCheckpoint cannot complete its latch
     // handshake while the worker holds the refresh latch.
+    // Cached result of LiveViewRefreshJob.hasPreRestartReadOnlyRisk for the last checked
+    // (lastProcessedSeqTxn, preRestartAppliedHi) pair so idle or rate-limited ticks do not
+    // rescan pre-restart WAL segments. Accessed only under the refresh latch.
+    private boolean isPreRestartReadOnlyRiskCached;
+    private long preRestartReadOnlyRiskAppliedHi = Numbers.LONG_NULL;
+    private long preRestartReadOnlyRiskLastProcessedSeqTxn = Numbers.LONG_NULL;
     private String pendingInvalidationReason;
     // LV-WRITER space, not base space: the live-view writer's own seqTxn of an
     // out-of-order repair's REPLACE_RANGE block that committed but whose inline
@@ -1209,6 +1215,12 @@ public class LiveViewInstance implements QuietCloseable {
         o3ResumeReplayRows += n;
         // Assertion-only, and never evaluated under -da. See armCheckpointRepairPublish().
         assert armCheckpointRepairPublish();
+    }
+
+    public void cachePreRestartReadOnlyRisk(long lastProcessedSeqTxn, long preRestartAppliedHi, boolean hasRisk) {
+        this.preRestartReadOnlyRiskLastProcessedSeqTxn = lastProcessedSeqTxn;
+        this.preRestartReadOnlyRiskAppliedHi = preRestartAppliedHi;
+        this.isPreRestartReadOnlyRiskCached = hasRisk;
     }
 
     /**
@@ -2158,6 +2170,11 @@ public class LiveViewInstance implements QuietCloseable {
         stateReader.setSeedTargetSeqTxn(source.getSeedTargetSeqTxn());
     }
 
+    public boolean hasCachedPreRestartReadOnlyRisk(long lastProcessedSeqTxn, long preRestartAppliedHi) {
+        return preRestartReadOnlyRiskLastProcessedSeqTxn == lastProcessedSeqTxn
+                && preRestartReadOnlyRiskAppliedHi == preRestartAppliedHi;
+    }
+
     /**
      * @return {@code true} while a deferred invalidation reason is stashed (set
      * by the head-checkpoint restore path when it cannot recover a consistent
@@ -2206,6 +2223,10 @@ public class LiveViewInstance implements QuietCloseable {
         return baseMatchTruncateVersion != Numbers.LONG_NULL
                 && attachTruncateVersion <= baseMatchTruncateVersion
                 && floorTs >= baseMatchFloorTs;
+    }
+
+    public boolean isCachedPreRestartReadOnlyRisk() {
+        return isPreRestartReadOnlyRiskCached;
     }
 
     /**

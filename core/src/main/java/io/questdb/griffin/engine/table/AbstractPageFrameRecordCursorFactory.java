@@ -102,6 +102,11 @@ abstract class AbstractPageFrameRecordCursorFactory extends AbstractRecordCursor
     }
 
     @Override
+    public long getMaxReachableTimestamp() {
+        return partitionFrameCursorFactory.getMaxReachableTimestamp();
+    }
+
+    @Override
     public TableToken getTableToken() {
         return partitionFrameCursorFactory.getTableToken();
     }

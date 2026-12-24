@@ -130,6 +130,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     // commit's applied state diverges from its raw WAL stream (dedup / skip / non-DATA op).
     // Read once by applyOutstandingWalTransactions right after processWalCommit returns.
     private boolean lastCommitDiverged;
+    private boolean lastCommitReadOnlySkipped;
     private long lastAttemptSeqTxn;
     private long lastCommittedRows;
     // The union of the base ranges, inclusive, that the ATTACH PARTITION and UPDATE operations of the current apply
@@ -708,6 +709,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                     // [seqTxn, appliedSeqTxn] and whether it diverged from raw WAL.
                                     // These seqTxns are committed at this point, so a later apply
                                     // failure in the batch cannot un-apply them (see design 2A.5).
+                                    // Record the read-only skip monotonically BEFORE any later commit
+                                    // can clear the last read-only partition on SeqTxnTracker, so live
+                                    // views that have not yet refreshed past this seqTxn still route
+                                    // through the applied-base path.
+                                    if (lastCommitReadOnlySkipped) {
+                                        seqTxnTracker.recordReadOnlySkipped(writer.getAppliedSeqTxn());
+                                    }
                                     seqTxnTracker.recordApplied(seqTxn, writer.getAppliedSeqTxn(), lastCommitDiverged);
                                 }
 
@@ -1009,6 +1017,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         // view/mat-view maintenance) removes or replaces applied rows the raw WAL append would
         // keep, so it diverges. The DATA branch refines this to the precise skip/dedup outcome.
         lastCommitDiverged = true;
+        lastCommitReadOnlySkipped = false;
 
         switch (walTxnType) {
             case DATA:
@@ -1093,12 +1102,18 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // Decrement pending WAL row count and track dedup after successful processing
                 final long dedupRowsRemoved = writer.getDedupRowsRemovedSinceLastCommit();
                 engine.getRecentWriteTracker().recordWalProcessed(writer.getTableToken(), lastCommittedSeqTxn, pendingRowsProcessed, dedupRowsRemoved);
-                // Dedup-base signal: a DATA batch matches its raw WAL stream only if it skipped
-                // nothing (a skipped DATA commit's rows never materialise), deduped nothing
-                // (a dedup replaced/removed a row the raw append would keep) and expired nothing
-                // (the commit's own housekeeping runs enforceTtl, which drops whole partitions
-                // the raw stream still carries). Any of the three diverges.
-                lastCommitDiverged = skipped || dedupRowsRemoved > 0 || writer.hasTtlEvictedPartitionsSinceLastCommit();
+                // Applied-base divergence signal: a DATA batch matches its raw WAL stream only
+                // if it skipped nothing (a skipped DATA commit's rows never materialise),
+                // deduped nothing (a dedup replaced/removed a row the raw append would keep),
+                // expired nothing (housekeeping's enforceTtl drops whole partitions the raw
+                // stream still carries), and discarded no rows for a read-only (sealed)
+                // partition. Any of the four diverges.
+                lastCommitDiverged = skipped
+                        || dedupRowsRemoved > 0
+                        || writer.hasTtlEvictedPartitionsSinceLastCommit()
+                        || writer.hasReadOnlySkippedRowsSinceLastCommit();
+                lastCommitReadOnlySkipped = writer.hasReadOnlySkippedRowsSinceLastCommit()
+                        || (skipped && writer.getTxWriter().hasReadOnlyPartitions());
 
                 if (writer.getTableToken().isMatView()) {
                     final TableToken token = writer.getTableToken();

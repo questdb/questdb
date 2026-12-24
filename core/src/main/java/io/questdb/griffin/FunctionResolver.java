@@ -188,6 +188,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     private final FunctionFactoryCache functionFactoryCache;
     private final Long256Impl long256Sink = new Long256Impl();
     private boolean isCursorFunctionInstantiated;
+    private boolean isSubqueryInstantiated;
     private FunctionResolver equalityResolver;
     private int executionRequirementPosition = -1;
     private RequirementFact firstNonDeterministicCall;
@@ -592,6 +593,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         firstNonDeterministicCall = null;
         nonDeterministicCallIndex = -1;
         isCursorFunctionInstantiated = false;
+        isSubqueryInstantiated = false;
         equalityArgs.clear();
         equalityPositions.clear();
         equalityResolution.clear();
@@ -1482,8 +1484,16 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * not "a function factory was called", and this keeps the two construction paths on the same
      * side of it.
      */
+    public boolean isSubqueryInstantiated() {
+        return isSubqueryInstantiated;
+    }
+
     public void markCursorFunctionInstantiated() {
         isCursorFunctionInstantiated = true;
+    }
+
+    public void markSubqueryInstantiated() {
+        isSubqueryInstantiated = true;
     }
 
     /**
@@ -1522,6 +1532,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
 
     public void resetCursorFunctionInstantiated() {
         isCursorFunctionInstantiated = false;
+        isSubqueryInstantiated = false;
     }
 
     /**

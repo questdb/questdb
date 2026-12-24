@@ -68,6 +68,7 @@ public abstract class AbstractIntervalPartitionFrameCursor implements PartitionF
     private int initialPartitionHi;
     private int initialPartitionLo;
     private boolean isFrameCountUpperBoundComputed;
+    private long maxIntervalTimestamp = Long.MAX_VALUE;
     private @Nullable MemoryTracker memoryTracker;
     private LongList normalizedIntervals;
 
@@ -82,6 +83,7 @@ public abstract class AbstractIntervalPartitionFrameCursor implements PartitionF
 
     @Override
     public void close() {
+        maxIntervalTimestamp = Long.MAX_VALUE;
         Misc.free(timestampFinder);
         Misc.free(parquetTimestampFinder);
         Misc.free(parquetDecoder);
@@ -120,6 +122,10 @@ public abstract class AbstractIntervalPartitionFrameCursor implements PartitionF
     @Override
     public LongList getIntervals() {
         return intervals;
+    }
+
+    public long getMaxIntervalTimestamp() {
+        return maxIntervalTimestamp;
     }
 
     @Override
@@ -190,7 +196,10 @@ public abstract class AbstractIntervalPartitionFrameCursor implements PartitionF
         if (timestampFinder != null) {
             timestampFinder.clear();
         }
+        maxIntervalTimestamp = Long.MAX_VALUE;
         this.intervals = normalizeIntervals(intervalModel.calculateIntervals(sqlExecutionContext));
+        final int intervalSize = this.intervals.size();
+        maxIntervalTimestamp = intervalSize > 0 ? this.intervals.getQuick(intervalSize - 1) : Long.MIN_VALUE;
         calculateRanges(reader, intervals);
         this.reader = reader;
         return this;

@@ -307,6 +307,7 @@ public final class FunctionInstantiator implements Mutable {
      * generates, also when a worker clone generates it.
      */
     public RecordCursorFactory generateSubquery(CursorExpression cursor, SqlExecutionContext executionContext) throws SqlException {
+        resolver.markSubqueryInstantiated();
         final int cloneDepth = workerCloneDepth;
         workerCloneDepth = 0;
         try {
@@ -953,6 +954,7 @@ public final class FunctionInstantiator implements Mutable {
     }
 
     Function instantiateSubquery(CursorExpression cursor, OutputSchema scope, SqlExecutionContext executionContext) throws SqlException {
+        resolver.markSubqueryInstantiated();
         final int parked = parkedSubqueries.indexOf(cursor, scope);
         if (parked >= 0) {
             return parkedSubqueries.remove(parked);
