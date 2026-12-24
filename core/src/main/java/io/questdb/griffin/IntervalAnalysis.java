@@ -75,11 +75,14 @@ public final class IntervalAnalysis implements Mutable {
     /**
      * Analyses the predicate over the designated timestamp; raises the error extraction raises for the predicate.
      *
-     * @param depth the generation depth of the scan's query level, which caps sub-query bound speculation
+     * @param hasParquetPartitions whether the table has Parquet partitions, whose pages a long list of timestamps reads
+     *                             many times
+     * @param depth                the generation depth of the scan's query level, which caps sub-query bound speculation
      */
-    public void analyse(BoundExpression predicate, int timestampColumnId, int timestampType, int depth, BoundExpressionRewriter rewriter) throws SqlException {
+    public void analyse(BoundExpression predicate, int timestampColumnId, int timestampType, boolean hasParquetPartitions, int depth,
+                        BoundExpressionRewriter rewriter) throws SqlException {
         bounds.clear();
-        residual = extractor.analyse(predicate, timestampColumnId, timestampType, depth, bounds, rewriter);
+        residual = extractor.analyse(predicate, timestampColumnId, timestampType, hasParquetPartitions, depth, bounds, rewriter);
     }
 
     @Override
@@ -87,6 +90,14 @@ public final class IntervalAnalysis implements Mutable {
         bounds.clear();
         residual = null;
         extractor.clear();
+    }
+
+    /**
+     * Adds to the empty {@code target} the intervals known before execution that bound the analysed ones, see
+     * {@link RuntimeIntervalModelBuilder#copyStaticBounds}.
+     */
+    public void copyStaticBounds(LongList target) {
+        extractor.getIntervals().copyStaticBounds(target);
     }
 
     /**
@@ -136,6 +147,13 @@ public final class IntervalAnalysis implements Mutable {
      */
     public boolean isStatic() {
         return extractor.getIntervals().isStatic();
+    }
+
+    /**
+     * Whether the intervals are known before execution and each is a single timestamp.
+     */
+    public boolean isStaticPoints() {
+        return extractor.getIntervals().isStaticPoints();
     }
 
     /**
