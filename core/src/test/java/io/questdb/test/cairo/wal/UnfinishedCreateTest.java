@@ -417,12 +417,29 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
                 removeDataDirs(dir);
                 write(dir, "_txn", new byte[0]);
             });
-            assertStart("V2 header without parts beside rows", 10, false, false, true, dir -> {
+            final DirChange loseTransactions = dir -> {
                 TestUtils.removeTestPath(new File(dir, "txn_seq/_txn_parts").getAbsolutePath());
                 removeDataDirs(dir);
                 final byte[] log = Files.readAllBytes(new File(dir, "txn_seq/_txnlog").toPath());
                 Arrays.fill(log, 4, 12, (byte) 0);
                 write(dir, "txn_seq/_txnlog", log);
+            };
+            assertStart("V2 header without parts beside rows", 10, false, false, true, loseTransactions);
+            assertStart("V2 header without parts and WAL id counter beside rows", 10, false, false, true, dir -> {
+                loseTransactions.apply(dir);
+                delete(dir, "txn_seq/_wal_index.d");
+            });
+            assertStart("V2 header without parts, transaction in the lag", 10, false, dir -> {
+                deleteEmptyPartsDir(dir);
+                commitTxn(dir, 0, 1);
+            });
+            assertStart("V2 header without parts and _txn", 10, false, dir -> {
+                deleteEmptyPartsDir(dir);
+                delete(dir, "_txn");
+            });
+            assertStart("V2 header without parts, unwritten _txn", 10, false, dir -> {
+                deleteEmptyPartsDir(dir);
+                write(dir, "_txn", new byte[0]);
             });
         });
     }
@@ -623,6 +640,33 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStartRestoresLostPartsDirectoryOfConvertedTable() throws Exception {
+        assertMemoryLeak(() -> {
+            final File root = temp.newFolder();
+            final CairoConfiguration configuration = configuration(root, TestFilesFacadeImpl.INSTANCE, 10);
+            try (CairoEngine engine = start(configuration)) {
+                engine.execute("CREATE TABLE x (ts TIMESTAMP, sym SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                engine.execute("INSERT INTO x VALUES (0, 'a', 1)");
+                engine.execute("ALTER TABLE x SET TYPE WAL");
+            }
+            try (CairoEngine engine = start(configuration)) {
+                Assert.assertTrue(engine.verifyTableName("x").isWal());
+            }
+            final File parts;
+            try (Stream<java.nio.file.Path> paths = Files.walk(root.toPath())) {
+                parts = paths.filter(path -> path.endsWith("_txn_parts")).findFirst().orElseThrow().toFile();
+            }
+            Files.delete(parts.toPath());
+            try (CairoEngine engine = start(configuration)) {
+                Assert.assertTrue(parts.isDirectory());
+                engine.execute("INSERT INTO x VALUES (1, 'b', 2)");
+                drain(engine);
+                assertQuery("converted", engine, "SELECT v FROM x", "v\n1\n2\n");
+            }
+        });
+    }
+
+    @Test
     public void testStartSurvivesFailedRestoreOfPartsDirectory() throws Exception {
         assertMemoryLeak(() -> {
             final File root = temp.newFolder();
@@ -632,7 +676,7 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
             final CairoConfiguration configuration = configuration(root, new TestFilesFacadeImpl() {
                 @Override
                 public void fsyncAndClose(long fd) {
-                    if (isFlushFailing.get() && fd == partsFd[0]) {
+                    if (fd == partsFd[0] && isFlushFailing.compareAndSet(true, false)) {
                         close(fd);
                         throw CairoException.critical(ERRNO_NO_SPACE).put("injected fsync failure");
                     }
@@ -672,8 +716,8 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
             try (CairoEngine engine = new CairoEngine(configuration)) {
                 Assert.assertNotNull(engine.getTableTokenIfExists("x"));
                 Assert.assertTrue(parts.isDirectory());
+                Assert.assertFalse("no flush failed", isFlushFailing.get());
             }
-            isFlushFailing.set(false);
             try (CairoEngine engine = start(configuration)) {
                 assertUsable("next start", engine, Kind.VIEW);
             }
@@ -799,9 +843,14 @@ public class UnfinishedCreateTest extends AbstractCairoTest {
         }
         final File dir = tableDirs(root).get(0);
         change.apply(dir);
+        final File parts = new File(dir, "txn_seq/_txn_parts");
+        final boolean hasParts = parts.exists();
         try (CairoEngine engine = new CairoEngine(configuration(root, TestFilesFacadeImpl.INSTANCE, partTxnCount, isReadOnly))) {
             Assert.assertEquals(context, !isRemoved, dir.exists());
-            Assert.assertEquals(context, !isRemoved, engine.getTableTokenIfExists("x") != null);
+            // damage stays visible
+            Assert.assertEquals(context, !isRemoved && hasParts, parts.exists());
+            // without _txn it is no table
+            Assert.assertEquals(context, !isRemoved && new File(dir, "_txn").exists(), engine.getTableTokenIfExists("x") != null);
         }
     }
 

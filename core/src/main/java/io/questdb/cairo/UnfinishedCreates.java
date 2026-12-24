@@ -47,7 +47,8 @@ import io.questdb.std.str.Utf8s;
  * whose log was lost later looks the same and goes too; it already refused every write.
  * <p>
  * A copy of the database that drops empty directories takes {@code _txn_parts} from a V2 log without transactions.
- * Such a table stays and gets the directory back, see {@link TableTransactionLog#isPartsDirLost}.
+ * Such a table stays, see {@link TableTransactionLog#isPartsDirLost}, and gets the directory back unless {@code _txn}
+ * is missing, damaged or shows that the log had transactions.
  */
 final class UnfinishedCreates {
     private static final Log LOG = LogFactory.getLog(UnfinishedCreates.class);
@@ -90,7 +91,10 @@ final class UnfinishedCreates {
             return false;
         }
         if (TableTransactionLog.isPartsDirLost(ff, path)) {
-            restorePartsDir(configuration, path.trimTo(dirLen));
+            // Otherwise the log lost transactions. As an empty log it would let WalPurgeJob delete their WAL.
+            if (TableTransactionLog.hasNoAppliedTransactions(ff, path.trimTo(dirLen))) {
+                restorePartsDir(configuration, path);
+            }
             return false;
         }
         return TableTransactionLog.isTableEmpty(ff, path.trimTo(dirLen))

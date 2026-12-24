@@ -101,6 +101,22 @@ public class TableTransactionLog implements Closeable {
     }
 
     /**
+     * Whether {@code _txn} shows seqTxn 0 and no transaction in the lag. The table can have rows from before it became a
+     * WAL table. A {@code _txn} that is missing, unwritten, damaged or can't be read answers false.
+     *
+     * @param tableDir the table's directory; restored on return
+     */
+    public static boolean hasNoAppliedTransactions(FilesFacade ff, Path tableDir) {
+        final int pathLen = tableDir.size();
+        try {
+            final LPSZ txnPath = tableDir.concat(TableUtils.TXN_FILE_NAME).$();
+            return !isTxnUnwritten(ff, txnPath) && hasNoAppliedTransactions(ff, txnPath, true);
+        } finally {
+            tableDir.trimTo(pathLen);
+        }
+    }
+
+    /**
      * Whether the table holds nothing: its log is unwritten ({@link #isUnwritten(FilesFacade, Path)}), so is the rest
      * of it ({@link #isTableEmpty(FilesFacade, Path)}), and it has no {@code wal<N>} directory. An unwritten log beside
      * data is a log that was lost, and rows that were committed but not applied are only in the WAL.
@@ -188,25 +204,7 @@ public class TableTransactionLog implements Closeable {
                 return false;
             }
             final LPSZ txnPath = tableDir.trimTo(pathLen).concat(TableUtils.TXN_FILE_NAME).$();
-            // A CREATE sizes the file before it writes it.
-            if (isMissing(ff, txnPath) || TableUtils.isZeroFilled(ff, txnPath, Long.MAX_VALUE)) {
-                return true;
-            }
-            try (TxReader txReader = new TxReader(ff)) {
-                // None of the values below depends on the partitioning or the timestamp type.
-                txReader.ofRO(txnPath, ColumnType.TIMESTAMP, PartitionBy.NONE);
-                return txReader.unsafeLoadAll()
-                        && !txReader.unsafeIsLiveAreaTorn()
-                        // A header without an offset leads to its own zeros, not to a record.
-                        && txReader.getBaseOffset() >= TableUtils.TX_BASE_HEADER_SIZE
-                        && txReader.getSeqTxn() == 0
-                        && txReader.getRowCount() == 0
-                        && txReader.getLagRowCount() == 0
-                        // The apply job can leave the first transactions in the lag, and seqTxn at 0.
-                        && txReader.getLagTxnCount() == 0;
-            } catch (CairoException | CairoError e) {
-                return false;
-            }
+            return isTxnUnwritten(ff, txnPath) || hasNoAppliedTransactions(ff, txnPath, false);
         } finally {
             tableDir.trimTo(pathLen);
         }
@@ -369,6 +367,23 @@ public class TableTransactionLog implements Closeable {
         return formatVersion;
     }
 
+    private static boolean hasNoAppliedTransactions(FilesFacade ff, LPSZ txnPath, boolean canHaveRows) {
+        try (TxReader txReader = new TxReader(ff)) {
+            // None of the values below depends on the partitioning or the timestamp type.
+            txReader.ofRO(txnPath, ColumnType.TIMESTAMP, PartitionBy.NONE);
+            return txReader.unsafeLoadAll()
+                    && !txReader.unsafeIsLiveAreaTorn()
+                    // A header without an offset leads to its own zeros, not to a record.
+                    && txReader.getBaseOffset() >= TableUtils.TX_BASE_HEADER_SIZE
+                    && txReader.getSeqTxn() == 0
+                    // The apply job can leave the first transactions in the lag, and seqTxn at 0.
+                    && txReader.getLagTxnCount() == 0
+                    && (canHaveRows || (txReader.getRowCount() == 0 && txReader.getLagRowCount() == 0));
+        } catch (CairoException | CairoError e) {
+            return false;
+        }
+    }
+
     // An I/O error answers true.
     private static boolean hasWal(FilesFacade ff, Path tableDir) {
         final int pathLen = tableDir.size();
@@ -400,6 +415,11 @@ public class TableTransactionLog implements Closeable {
 
     private static boolean isMissingErrno(int errno) {
         return Files.isErrnoFileDoesNotExist(errno) || (!Os.isWindows() && errno == CairoException.ERRNO_NOT_A_DIRECTORY);
+    }
+
+    // A CREATE sizes the file before it writes it.
+    private static boolean isTxnUnwritten(FilesFacade ff, LPSZ txnPath) {
+        return isMissing(ff, txnPath) || TableUtils.isZeroFilled(ff, txnPath, Long.MAX_VALUE);
     }
 
     private static boolean isWalName(long pUtf8NameZ) {
