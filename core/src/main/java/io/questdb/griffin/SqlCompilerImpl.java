@@ -1524,7 +1524,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 copier.copy(context, record, row);
                 row.append();
                 if (++rowCount >= commitTarget) {
-                    writer.ic(o3MaxLag);
+                    context.getCairoEngine().commitCopiedRows(writer, true, o3MaxLag);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1538,7 +1538,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 copier.copy(context, record, row);
                 row.append();
                 if (++rowCount >= commitTarget) {
-                    writer.ic(o3MaxLag);
+                    context.getCairoEngine().commitCopiedRows(writer, true, o3MaxLag);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1586,7 +1586,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             copier.copy(context, record, row);
             row.append();
             if (++rowCount >= commitTarget) {
-                writer.ic(o3MaxLag);
+                context.getCairoEngine().commitCopiedRows(writer, true, o3MaxLag);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -1621,7 +1621,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             copier.copy(context, record, row);
             row.append();
             if (++rowCount >= commitTarget) {
-                writer.ic(o3MaxLag);
+                context.getCairoEngine().commitCopiedRows(writer, true, o3MaxLag);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -6776,7 +6776,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         } else {
             rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, Long.MAX_VALUE, o3MaxLag, reporter, configuration.getParquetExportCopyReportFrequencyLines());
         }
-        writer.commit();
+        engine.commitCopiedRows(writer, false, o3MaxLag);
         return rowCount;
     }
 

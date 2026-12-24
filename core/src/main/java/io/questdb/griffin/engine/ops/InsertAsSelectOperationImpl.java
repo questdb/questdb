@@ -151,11 +151,12 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             // pg-wire PGPipelineEntry.commit. The HTTP /exec path checks ReadOnlyStatementGate
             // before compiling, but that gate read is check-then-act: the writer is acquired while
             // the node is still PRIMARY, and the SELECT pump (which can run arbitrarily long) appends
-            // every row into the writer's in-memory buffer; only this commit() externalizes them.
+            // the rows into the writer's in-memory buffer. This commit() externalizes the rows after the
+            // last full batch; CairoEngine.commitCopiedRows() commits each batch under the same fence.
             // A PRIMARY->REPLICA flip anywhere across that whole pump window would otherwise append a
             // local txn on the already-demoting node and acknowledge an HTTP 200 for a write no
-            // uploader will ever replicate. Because the pump only buffers and commit() is the sole
-            // externalization point, the in-lock re-check here closes the entire SELECT-pump window;
+            // uploader will ever replicate. Because the pump only buffers between these commits,
+            // their in-lock re-checks close the entire SELECT-pump window;
             // no writer-generation barrier is needed.
             if (engine.isReadOnlyMode()) {
                 writer.rollback();

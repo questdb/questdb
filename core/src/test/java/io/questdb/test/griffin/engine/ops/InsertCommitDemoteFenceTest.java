@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.EntryUnavailableException;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
@@ -38,6 +39,9 @@ import io.questdb.cairo.sql.InsertMethod;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableRecordMetadata;
+import io.questdb.cairo.wal.DefaultWalListener;
+import io.questdb.cutlass.text.Atomicity;
+import io.questdb.cutlass.text.TextLoader;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.ops.AbstractOperation;
 import io.questdb.griffin.engine.ops.InsertAsSelectOperationImpl;
@@ -50,14 +54,18 @@ import io.questdb.mp.continuation.FiberRuntimeState;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.SuspensionScope;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.lang.reflect.Proxy;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -74,8 +82,9 @@ import java.util.concurrent.locks.LockSupport;
  * <p>
  * The /exec path checks ReadOnlyStatementGate before compiling, but that gate read is check-then-act:
  * the writer is acquired while the node is still PRIMARY, the rows are appended into its in-memory
- * buffer (the SELECT pump for INSERT ... SELECT can run arbitrarily long), and only InsertMethod.commit()
- * externalizes them.
+ * buffer (the SELECT pump for INSERT ... SELECT can run arbitrarily long), and InsertMethod.commit()
+ * externalizes them. INSERT ... SELECT, CREATE TABLE AS SELECT and text import also commit full batches
+ * while they copy, through CairoEngine.commitCopiedRows(), which holds the same lock for each commit.
  * <p>
  * RED state (before the fix): commit() called writer.commit() unconditionally; a flip between the gate
  * read and commit() acknowledged an unreplicated write. The tests assert writer.commit() is NOT called
@@ -85,6 +94,7 @@ import java.util.concurrent.locks.LockSupport;
  * the commit; writer.commit() is never called and the buffered rows are rolled back.
  */
 public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
+    private static final String CTAS = "CREATE BATCH 2 TABLE t AS (SELECT x::TIMESTAMP ts, x id FROM long_sequence(%d)) TIMESTAMP(ts) PARTITION BY DAY WAL";
 
     /**
      * On a PRIMARY node the async-enqueue fallback stays reachable for a non-WAL table whose TableWriter
@@ -160,6 +170,127 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals("a WAL UPDATE must not queue a writer command", 0, publishedCommands.get());
                 Assert.assertEquals(0, readOnlyEngine.getRoleSwitchReadLockCount());
+            }
+        });
+    }
+
+    /**
+     * A caller that runs a whole CREATE TABLE AS SELECT under the role-switch read lock, as /exec and pg-wire do, was
+     * admitted with all its batches. A managed demote closes writes before it waits for that lock: the statement
+     * must still finish, or a part of it would stay.
+     */
+    @Test
+    public void testCopiedRowsCommitUnderHeldLock() throws Exception {
+        assertMemoryLeak(() -> {
+            try (FlippingEngine flippingEngine = new FlippingEngine(temp.newFolder().getAbsolutePath())) {
+                final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(flippingEngine);
+                flippingEngine.isFlipArmed = true;
+                final Lock lock = flippingEngine.getRoleSwitchReadLock();
+                lock.lock();
+                try {
+                    flippingEngine.execute(String.format(CTAS, 5), context);
+                } finally {
+                    lock.unlock();
+                }
+                Assert.assertTrue(flippingEngine.isReadOnly);
+                Assert.assertEquals(3, flippingEngine.getTableSequencerAPI().lastTxn(flippingEngine.verifyTableName("t")));
+                assertIds(flippingEngine, context, 5);
+            }
+        });
+    }
+
+    /**
+     * Every batch and the last commit check the role under the role-switch read lock, and release it: a demote
+     * waits for one commit, not for the statement.
+     */
+    @Test
+    public void testCopiedRowsHoldLockForOneCommit() throws Exception {
+        assertMemoryLeak(() -> {
+            for (CopyStatement statement : CopyStatement.ALL) {
+                try (FlippingEngine flippingEngine = new FlippingEngine(temp.newFolder().getAbsolutePath())) {
+                    final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(flippingEngine);
+                    statement.create(flippingEngine, context);
+                    statement.run(flippingEngine, context, 5);
+                    // two batches and the last commit
+                    Assert.assertEquals(statement.name, 3, flippingEngine.commitCount);
+                    Assert.assertEquals(statement.name, 3, flippingEngine.fencedCommitCount);
+                    Assert.assertEquals(statement.name, 0, flippingEngine.getRoleSwitchReadLockCount());
+                    assertIds(flippingEngine, context, 5);
+                }
+            }
+        });
+    }
+
+    /**
+     * A replica fills non-WAL tables to export parquet, so rows copied into such a table commit on a read-only node.
+     */
+    @Test
+    public void testCopiedRowsOfNonWalTableCommitOnReadOnlyNode() throws Exception {
+        assertMemoryLeak(() -> {
+            try (FlippingEngine flippingEngine = new FlippingEngine(temp.newFolder().getAbsolutePath())) {
+                final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(flippingEngine);
+                flippingEngine.isReadOnly = true;
+                flippingEngine.execute(String.format(CTAS, 5).replace(" WAL", " BYPASS WAL"), context);
+                assertIds(flippingEngine, context, 5);
+            }
+        });
+    }
+
+    /**
+     * The role flips right after a statement or an import has committed its first batch. That batch stays, and
+     * neither a later batch nor the last commit adds a transaction.
+     */
+    @Test
+    public void testCopiedRowsRefusedAfterFlipBetweenBatches() throws Exception {
+        assertMemoryLeak(() -> {
+            for (CopyStatement statement : CopyStatement.ALL) {
+                // 5 rows: the second batch is refused; 3 rows: the last commit is.
+                for (int rowCount : new int[]{5, 3}) {
+                    final String message = statement.name + ", rows=" + rowCount;
+                    try (FlippingEngine flippingEngine = new FlippingEngine(temp.newFolder().getAbsolutePath())) {
+                        final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(flippingEngine);
+                        statement.create(flippingEngine, context);
+                        flippingEngine.isFlipArmed = true;
+                        try {
+                            statement.run(flippingEngine, context, rowCount);
+                            Assert.fail(message + ": rows committed after the flip");
+                        } catch (CairoException e) {
+                            assertReadOnlyRefusal(e);
+                        }
+                        Assert.assertEquals(message, 1, flippingEngine.commitCount);
+                        Assert.assertEquals(message, 0, flippingEngine.getRoleSwitchReadLockCount());
+                        Assert.assertEquals(message, 0, flippingEngine.getBusyWalWriterCount());
+                        if (statement.isCreate) {
+                            // The failed create removes its table, where the engine lets it.
+                            Assert.assertNull(message, flippingEngine.getTableTokenIfExists("t"));
+                        } else {
+                            Assert.assertEquals(message, 1, flippingEngine.getTableSequencerAPI().lastTxn(flippingEngine.verifyTableName("t")));
+                            assertIds(flippingEngine, context, 2);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * The flip follows the batch that has stored the last row. Nothing is left to commit, so a create and an import
+     * report the success that they are.
+     */
+    @Test
+    public void testCopiedRowsSucceedWhenFlipFollowsLastRow() throws Exception {
+        assertMemoryLeak(() -> {
+            for (CopyStatement statement : CopyStatement.ALL) {
+                if (statement.isCreate || statement.isImport) {
+                    try (FlippingEngine flippingEngine = new FlippingEngine(temp.newFolder().getAbsolutePath())) {
+                        final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(flippingEngine);
+                        statement.create(flippingEngine, context);
+                        flippingEngine.isFlipArmed = true;
+                        statement.run(flippingEngine, context, 2);
+                        Assert.assertTrue(statement.name, flippingEngine.isReadOnly);
+                        assertIds(flippingEngine, context, 2);
+                    }
+                }
             }
         });
     }
@@ -1013,6 +1144,17 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
         });
     }
 
+    private void assertIds(FlippingEngine engine, SqlExecutionContext context, int rowCount) throws Exception {
+        // The WAL apply of a replica writes too, but the base engine has no replica: open it again.
+        engine.isReadOnly = false;
+        TestUtils.drainWalQueue(engine);
+        final StringBuilder expected = new StringBuilder("id\n");
+        for (int id = 1; id <= rowCount; id++) {
+            expected.append(id).append('\n');
+        }
+        assertQuery("SELECT id FROM t").withEngine(engine).withContext(context).noLeakCheck().expectSize().returns(expected);
+    }
+
     private static void assertReadOnlyRefusal(CairoException e) {
         Assert.assertTrue("exception must be an authorization error", e.isAuthorizationError());
         Assert.assertTrue(
@@ -1268,5 +1410,93 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                 return true;
             }
         };
+    }
+
+    /**
+     * A statement or an import that copies rows (x::TIMESTAMP, x) into the WAL table t, two rows per batch.
+     */
+    private static class CopyStatement {
+        private static final List<CopyStatement> ALL = List.of(
+                new CopyStatement("timestamp", "TIMESTAMP", "INSERT BATCH 2 INTO t SELECT x::TIMESTAMP, x FROM long_sequence(%d)", false),
+                new CopyStatement("converted timestamp", "TIMESTAMP_NS", "INSERT BATCH 2 INTO t SELECT x::TIMESTAMP, x FROM long_sequence(%d)", false),
+                new CopyStatement("string", "TIMESTAMP", "INSERT BATCH 2 INTO t SELECT x::TIMESTAMP::STRING, x FROM long_sequence(%d)", false),
+                new CopyStatement("varchar", "TIMESTAMP", "INSERT BATCH 2 INTO t SELECT x::TIMESTAMP::VARCHAR, x FROM long_sequence(%d)", false),
+                new CopyStatement("create", null, CTAS, false),
+                new CopyStatement("import", "TIMESTAMP", null, true)
+        );
+        private final boolean isCreate;
+        private final boolean isImport;
+        private final String name;
+        private final String sql;
+        private final String timestampType;
+
+        private CopyStatement(String name, String timestampType, String sql, boolean isImport) {
+            this.name = name;
+            this.timestampType = timestampType;
+            this.sql = sql;
+            this.isImport = isImport;
+            this.isCreate = timestampType == null;
+        }
+
+        private void create(CairoEngine engine, SqlExecutionContext context) throws Exception {
+            if (!isCreate) {
+                engine.execute("CREATE TABLE t (ts " + timestampType + ", id LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
+            }
+        }
+
+        private void run(CairoEngine engine, SqlExecutionContext context, int rowCount) throws Exception {
+            if (!isImport) {
+                engine.execute(String.format(sql, rowCount), context);
+                return;
+            }
+            final StringBuilder csv = new StringBuilder("ts,id\n");
+            for (int id = 1; id <= rowCount; id++) {
+                csv.append("1970-01-01T00:00:00.00000").append(id).append("Z,").append(id).append('\n');
+            }
+            final long lo = TestUtils.toMemory(csv);
+            try (TextLoader loader = new TextLoader(engine)) {
+                loader.configureDestination(new Utf8String("t"), false, Atomicity.SKIP_ALL, PartitionBy.DAY, null, null);
+                loader.setState(TextLoader.ANALYZE_STRUCTURE);
+                loader.setForceHeaders(true);
+                loader.setMaxUncommittedRows(2);
+                loader.parse(lo, lo + csv.length(), context.getSecurityContext());
+                loader.wrapUp();
+            } finally {
+                Unsafe.free(lo, csv.length(), MemoryTag.NATIVE_DEFAULT);
+            }
+        }
+    }
+
+    /**
+     * Counts the data transactions that WAL tables commit. When armed, the node turns read-only right after the first
+     * one, while its commit still runs, as a managed demote closes writes.
+     */
+    private static class FlippingEngine extends CairoEngine {
+        private int commitCount;
+        private int fencedCommitCount;
+        private boolean isCheckedUnderLock;
+        private boolean isFlipArmed;
+        private boolean isReadOnly;
+
+        private FlippingEngine(String root) {
+            super(new DefaultCairoConfiguration(root));
+            setWalListener(new DefaultWalListener() {
+                @Override
+                public void dataTxnCommitted(TableToken tableToken, long txn, long timestamp, int walId, int segmentId, int segmentTxn) {
+                    commitCount++;
+                    if (isCheckedUnderLock && getRoleSwitchReadLockCount() == 1) {
+                        fencedCommitCount++;
+                    }
+                    isCheckedUnderLock = false;
+                    isReadOnly |= isFlipArmed;
+                }
+            });
+        }
+
+        @Override
+        public boolean isReadOnlyMode() {
+            isCheckedUnderLock = getRoleSwitchReadLockCount() == 1;
+            return isReadOnly;
+        }
     }
 }

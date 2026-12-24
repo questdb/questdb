@@ -53,6 +53,7 @@ import io.questdb.cairo.lv.NoOpLiveViewStateStore;
 import io.questdb.cairo.mig.EngineMigration;
 import io.questdb.cairo.mv.DependentViewGraph;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
+import io.questdb.cairo.mv.MatViewCommitFence;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewRefreshTask;
 import io.questdb.cairo.mv.MatViewState;
@@ -164,6 +165,7 @@ import io.questdb.mp.SCSequence;
 import io.questdb.mp.Sequence;
 import io.questdb.mp.SimpleWaitingLock;
 import io.questdb.mp.continuation.FiberCancellationSignal;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.mp.continuation.TimerShards;
 import io.questdb.preferences.SettingsStore;
 import io.questdb.std.BoolList;
@@ -1582,6 +1584,33 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     public void closeNameRegistry() {
         tableNameRegistry.close();
+    }
+
+    /**
+     * Commits rows that a running statement or import has copied: one of its batches, or its last commit. A WAL commit
+     * takes the role-switch fence, for this commit only: a demote waits for the commit, not for the statement, and the
+     * next commit is refused with a read-only error. Batches committed before stay.
+     *
+     * @param isBatch whether more rows can follow, which makes a non-WAL table commit with {@code o3MaxLag}
+     */
+    public void commitCopiedRows(TableWriterAPI writer, boolean isBatch, long o3MaxLag) {
+        // Rows of a non-WAL table are not replicated, and a replica fills such tables to export parquet. Without rows,
+        // the last commit writes no transaction, and all rows are stored. A caller that holds the lock was admitted with
+        // its whole statement, also when a managed demote has closed writes since.
+        if (!writer.getTableToken().isWal() || writer.getUncommittedRowCount() == 0 || SuspensionScope.hasAnyRoleSwitchLock()) {
+            if (isBatch) {
+                writer.ic(o3MaxLag);
+            } else {
+                writer.commit();
+            }
+            return;
+        }
+        final Lock lock = MatViewCommitFence.acquire(this);
+        try {
+            writer.commit();
+        } finally {
+            lock.unlock();
+        }
     }
 
     /**
