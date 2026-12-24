@@ -41,10 +41,12 @@ import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.std.Files;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.NativeMemoryBudget;
 import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -189,6 +191,188 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBasePartitionDropDetachAndAttachKeepCacheWarm() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 4);
+
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-01T00:10:00.000000Z', 'A', 1),
+                        ('2024-01-02T00:10:00.000000Z', 'B', 2),
+                        ('2024-01-03T00:10:00.000000Z', 'C', 3),
+                        ('2024-01-04T00:10:00.000000Z', 'D', 4)
+                    """);
+            drainWalQueue();
+
+            execute("""
+                    CREATE MATERIALIZED VIEW mv AS (
+                        SELECT ts, sym, sum(v) AS total
+                        FROM base
+                        SAMPLE BY 1h
+                    ) PARTITION BY DAY
+                    """);
+            drainWalAndMatViewQueues();
+            engine.releaseInactive();
+
+            // Warm cache: base keys 0..3 -> A..D.
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-04T01:10:00.000000Z', 'A', 10),
+                        ('2024-01-04T01:20:00.000000Z', 'B', 20),
+                        ('2024-01-04T01:30:00.000000Z', 'C', 30),
+                        ('2024-01-04T01:40:00.000000Z', 'D', 40)
+                    """);
+            drainWalAndMatViewQueues();
+            final MatViewSymbolTranslationCache cache = getCache("mv");
+            Assert.assertEquals(4, cache.getMissCount());
+            Assert.assertEquals(0, cache.getResetCount());
+            Assert.assertEquals(4, cache.getCachedSymbolCount(1));
+
+            // DROP, DETACH and ATTACH PARTITION each move the base truncate version, yet keep every base
+            // symbol key: the refresh after each must translate all 4 symbols from the warm cache.
+            final TableToken baseToken = engine.verifyTableName("base");
+            final long truncateVersionBefore = getBaseTruncateVersion(baseToken);
+            cache.resetStats();
+            execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01'");
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(truncateVersionBefore + 1, getBaseTruncateVersion(baseToken));
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-04T02:10:00.000000Z', 'A', 100),
+                        ('2024-01-04T02:20:00.000000Z', 'B', 200),
+                        ('2024-01-04T02:30:00.000000Z', 'C', 300),
+                        ('2024-01-04T02:40:00.000000Z', 'D', 400)
+                    """);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(0, cache.getResetCount());
+            Assert.assertEquals(0, cache.getMissCount());
+            Assert.assertEquals(4, cache.getHitCount());
+
+            cache.resetStats();
+            execute("ALTER TABLE base DETACH PARTITION LIST '2024-01-02'");
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(truncateVersionBefore + 2, getBaseTruncateVersion(baseToken));
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-04T03:10:00.000000Z', 'A', 1_000),
+                        ('2024-01-04T03:20:00.000000Z', 'B', 2_000),
+                        ('2024-01-04T03:30:00.000000Z', 'C', 3_000),
+                        ('2024-01-04T03:40:00.000000Z', 'D', 4_000)
+                    """);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(0, cache.getResetCount());
+            Assert.assertEquals(0, cache.getMissCount());
+            Assert.assertEquals(4, cache.getHitCount());
+
+            try (Path detached = new Path(); Path attachable = new Path()) {
+                detached.of(configuration.getDbRoot()).concat(baseToken).concat("2024-01-02").put(TableUtils.DETACHED_DIR_MARKER).$();
+                attachable.of(configuration.getDbRoot()).concat(baseToken).concat("2024-01-02").put(configuration.getAttachPartitionSuffix()).$();
+                Assert.assertEquals(0, Files.rename(detached.$(), attachable.$()));
+            }
+            cache.resetStats();
+            execute("ALTER TABLE base ATTACH PARTITION LIST '2024-01-02'");
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(truncateVersionBefore + 3, getBaseTruncateVersion(baseToken));
+            // The refresh of the attached range translates its single row, B, from the cache.
+            Assert.assertEquals(0, cache.getResetCount());
+            Assert.assertEquals(0, cache.getMissCount());
+            Assert.assertEquals(1, cache.getHitCount());
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-04T04:10:00.000000Z', 'A', 10_000),
+                        ('2024-01-04T04:20:00.000000Z', 'B', 20_000),
+                        ('2024-01-04T04:30:00.000000Z', 'C', 30_000),
+                        ('2024-01-04T04:40:00.000000Z', 'D', 40_000)
+                    """);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals(0, cache.getResetCount());
+            Assert.assertEquals(0, cache.getMissCount());
+            Assert.assertEquals(5, cache.getHitCount());
+
+            // Neither DROP nor DETACH PARTITION removes the view's rows.
+            assertQuery("SELECT ts, sym, total FROM mv ORDER BY ts, sym").timestamp("ts").expectSize().returns("""
+                    ts\tsym\ttotal
+                    2024-01-01T00:00:00.000000Z\tA\t1
+                    2024-01-02T00:00:00.000000Z\tB\t2
+                    2024-01-03T00:00:00.000000Z\tC\t3
+                    2024-01-04T00:00:00.000000Z\tD\t4
+                    2024-01-04T01:00:00.000000Z\tA\t10
+                    2024-01-04T01:00:00.000000Z\tB\t20
+                    2024-01-04T01:00:00.000000Z\tC\t30
+                    2024-01-04T01:00:00.000000Z\tD\t40
+                    2024-01-04T02:00:00.000000Z\tA\t100
+                    2024-01-04T02:00:00.000000Z\tB\t200
+                    2024-01-04T02:00:00.000000Z\tC\t300
+                    2024-01-04T02:00:00.000000Z\tD\t400
+                    2024-01-04T03:00:00.000000Z\tA\t1000
+                    2024-01-04T03:00:00.000000Z\tB\t2000
+                    2024-01-04T03:00:00.000000Z\tC\t3000
+                    2024-01-04T03:00:00.000000Z\tD\t4000
+                    2024-01-04T04:00:00.000000Z\tA\t10000
+                    2024-01-04T04:00:00.000000Z\tB\t20000
+                    2024-01-04T04:00:00.000000Z\tC\t30000
+                    2024-01-04T04:00:00.000000Z\tD\t40000
+                    """);
+        });
+    }
+
+    @Test
+    public void testBaseSymbolReaderDataVersionMovesOnTruncateOnly() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-01T00:10:00.000000Z', 'A', 1),
+                        ('2024-01-02T00:10:00.000000Z', 'B', 2),
+                        ('2024-01-03T00:10:00.000000Z', 'C', 3)
+                    """);
+            drainWalQueue();
+
+            try (TableReader reader = getReader("base")) {
+                final long dataVersion = reader.getDataVersion();
+                Assert.assertEquals(dataVersion, ((SymbolMapReaderImpl) reader.getSymbolMapReader(1)).getDataVersion());
+
+                // DROP PARTITION reopens the symbol map with a new truncate version and the same data version.
+                execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01'");
+                drainWalQueue();
+                reader.reload();
+                Assert.assertEquals(dataVersion, reader.getDataVersion());
+                Assert.assertEquals(dataVersion, ((SymbolMapReaderImpl) reader.getSymbolMapReader(1)).getDataVersion());
+
+                execute("TRUNCATE TABLE base");
+                drainWalQueue();
+                reader.reload();
+                Assert.assertEquals(dataVersion + 1, reader.getDataVersion());
+                Assert.assertEquals(dataVersion + 1, ((SymbolMapReaderImpl) reader.getSymbolMapReader(1)).getDataVersion());
+            }
+
+            try (TableReader reader = getReader("base")) {
+                final SymbolMapReaderImpl tableSymbolReader = (SymbolMapReaderImpl) reader.getSymbolMapReader(1);
+                Assert.assertEquals(reader.getDataVersion(), tableSymbolReader.getDataVersion());
+                Assert.assertEquals(reader.getMetadata().getTableId(), tableSymbolReader.getTableId());
+
+                // A symbol map that no table reader opened has neither a table id nor a data version.
+                try (
+                        SymbolMapReaderImpl standaloneReader = new SymbolMapReaderImpl(
+                                configuration,
+                                tableSymbolReader.getTableDir(),
+                                "sym",
+                                tableSymbolReader.getColumnNameTxn(),
+                                tableSymbolReader.getSymbolCount(),
+                                null,
+                                0
+                        )
+                ) {
+                    Assert.assertEquals(-1, standaloneReader.getDataVersion());
+                    Assert.assertEquals(-1, standaloneReader.getTableId());
+                    Assert.assertEquals("C", standaloneReader.valueOf(2).toString());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testBaseTableChangeSymbolCapacityResetsCache() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 4);
@@ -298,6 +482,197 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
                     2024-01-01T00:00:00.000000Z\t\t20
                     2024-01-01T01:00:00.000000Z\tNEW_X\t100
                     2024-01-01T01:00:00.000000Z\tNEW_Y\t200
+                    """);
+        });
+    }
+
+    @Test
+    public void testBaseTruncateResetsCache() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 4);
+
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-01T00:10:00.000000Z', 'A', 1),
+                        ('2024-01-01T00:20:00.000000Z', 'B', 2),
+                        ('2024-01-01T00:30:00.000000Z', 'C', 3),
+                        ('2024-01-01T00:40:00.000000Z', 'D', 4)
+                    """);
+            drainWalQueue();
+
+            execute("""
+                    CREATE MATERIALIZED VIEW mv AS (
+                        SELECT ts, sym, sum(v) AS total
+                        FROM base
+                        SAMPLE BY 1h
+                    ) PARTITION BY DAY
+                    """);
+            drainWalAndMatViewQueues();
+            engine.releaseInactive();
+
+            // Warm cache: base keys 0..3 -> A..D.
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-01T01:10:00.000000Z', 'A', 10),
+                        ('2024-01-01T01:20:00.000000Z', 'B', 20),
+                        ('2024-01-01T01:30:00.000000Z', 'C', 30),
+                        ('2024-01-01T01:40:00.000000Z', 'D', 40)
+                    """);
+            drainWalAndMatViewQueues();
+            final MatViewSymbolTranslationCache cache = getCache("mv");
+            Assert.assertEquals(4, cache.getMissCount());
+            Assert.assertEquals(0, cache.getResetCount());
+
+            // The base data version moves on every TRUNCATE, which resets the cache once: the refresh after it
+            // translates all 4 symbols through their text, and the one after that hits the cache again.
+            final String[] truncates = {"TRUNCATE TABLE base", "TRUNCATE TABLE base KEEP SYMBOL MAPS"};
+            for (int i = 0; i < truncates.length; i++) {
+                cache.resetStats();
+                execute(truncates[i]);
+                drainWalAndMatViewQueues();
+                final int hour = 2 + 2 * i;
+                execute("INSERT INTO base VALUES "
+                        + "('2024-01-01T0" + hour + ":10:00.000000Z', 'D', 100), "
+                        + "('2024-01-01T0" + hour + ":20:00.000000Z', 'C', 200), "
+                        + "('2024-01-01T0" + hour + ":30:00.000000Z', 'B', 300), "
+                        + "('2024-01-01T0" + hour + ":40:00.000000Z', 'A', 400)");
+                drainWalAndMatViewQueues();
+                Assert.assertEquals(truncates[i], 1, cache.getResetCount());
+                Assert.assertEquals(truncates[i], 4, cache.getMissCount());
+                Assert.assertEquals(truncates[i], 0, cache.getHitCount());
+
+                cache.resetStats();
+                execute("INSERT INTO base VALUES "
+                        + "('2024-01-01T0" + (hour + 1) + ":10:00.000000Z', 'A', 1_000), "
+                        + "('2024-01-01T0" + (hour + 1) + ":20:00.000000Z', 'B', 2_000), "
+                        + "('2024-01-01T0" + (hour + 1) + ":30:00.000000Z', 'C', 3_000), "
+                        + "('2024-01-01T0" + (hour + 1) + ":40:00.000000Z', 'D', 4_000)");
+                drainWalAndMatViewQueues();
+                Assert.assertEquals(truncates[i], 0, cache.getResetCount());
+                Assert.assertEquals(truncates[i], 0, cache.getMissCount());
+                Assert.assertEquals(truncates[i], 4, cache.getHitCount());
+            }
+
+            // TRUNCATE removes no view rows.
+            assertQuery("SELECT ts, sym, total FROM mv ORDER BY ts, sym").timestamp("ts").expectSize().returns("""
+                    ts\tsym\ttotal
+                    2024-01-01T00:00:00.000000Z\tA\t1
+                    2024-01-01T00:00:00.000000Z\tB\t2
+                    2024-01-01T00:00:00.000000Z\tC\t3
+                    2024-01-01T00:00:00.000000Z\tD\t4
+                    2024-01-01T01:00:00.000000Z\tA\t10
+                    2024-01-01T01:00:00.000000Z\tB\t20
+                    2024-01-01T01:00:00.000000Z\tC\t30
+                    2024-01-01T01:00:00.000000Z\tD\t40
+                    2024-01-01T02:00:00.000000Z\tA\t400
+                    2024-01-01T02:00:00.000000Z\tB\t300
+                    2024-01-01T02:00:00.000000Z\tC\t200
+                    2024-01-01T02:00:00.000000Z\tD\t100
+                    2024-01-01T03:00:00.000000Z\tA\t1000
+                    2024-01-01T03:00:00.000000Z\tB\t2000
+                    2024-01-01T03:00:00.000000Z\tC\t3000
+                    2024-01-01T03:00:00.000000Z\tD\t4000
+                    2024-01-01T04:00:00.000000Z\tA\t400
+                    2024-01-01T04:00:00.000000Z\tB\t300
+                    2024-01-01T04:00:00.000000Z\tC\t200
+                    2024-01-01T04:00:00.000000Z\tD\t100
+                    2024-01-01T05:00:00.000000Z\tA\t1000
+                    2024-01-01T05:00:00.000000Z\tB\t2000
+                    2024-01-01T05:00:00.000000Z\tC\t3000
+                    2024-01-01T05:00:00.000000Z\tD\t4000
+                    """);
+        });
+    }
+
+    @Test
+    public void testBaseTtlEvictionKeepsCacheWarm() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 4);
+
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY TTL 2 DAYS WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-05T00:10:00.000000Z', 'A', 1),
+                        ('2024-01-05T00:20:00.000000Z', 'B', 2),
+                        ('2024-01-05T00:30:00.000000Z', 'C', 3),
+                        ('2024-01-05T00:40:00.000000Z', 'D', 4)
+                    """);
+            drainWalQueue();
+
+            execute("""
+                    CREATE MATERIALIZED VIEW mv AS (
+                        SELECT ts, sym, sum(v) AS total
+                        FROM base
+                        SAMPLE BY 1h
+                    ) PARTITION BY DAY
+                    """);
+            drainWalAndMatViewQueues();
+            engine.releaseInactive();
+
+            // Warm cache: base keys 0..3 -> A..D.
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-05T01:10:00.000000Z', 'A', 10),
+                        ('2024-01-05T01:20:00.000000Z', 'B', 20),
+                        ('2024-01-05T01:30:00.000000Z', 'C', 30),
+                        ('2024-01-05T01:40:00.000000Z', 'D', 40)
+                    """);
+            drainWalAndMatViewQueues();
+            final MatViewSymbolTranslationCache cache = getCache("mv");
+            Assert.assertEquals(4, cache.getMissCount());
+            Assert.assertEquals(0, cache.getResetCount());
+
+            // Each batch carries a late row older than the TTL: its commit creates the row's partition and TTL
+            // evicts it at once, which moves the base truncate version. The base symbol keys stay, so every
+            // refresh translates every row from the warm cache.
+            final TableToken baseToken = engine.verifyTableName("base");
+            final long truncateVersionBefore = getBaseTruncateVersion(baseToken);
+            for (int i = 0; i < 3; i++) {
+                final int hour = 2 + i;
+                cache.resetStats();
+                execute("INSERT INTO base VALUES "
+                        + "('2024-01-01T0" + i + ":10:00.000000Z', 'A', 1_000_000), "
+                        + "('2024-01-05T0" + hour + ":10:00.000000Z', 'A', 100), "
+                        + "('2024-01-05T0" + hour + ":20:00.000000Z', 'B', 200), "
+                        + "('2024-01-05T0" + hour + ":30:00.000000Z', 'C', 300), "
+                        + "('2024-01-05T0" + hour + ":40:00.000000Z', 'D', 400)");
+                drainWalAndMatViewQueues();
+                Assert.assertEquals(truncateVersionBefore + i + 1, getBaseTruncateVersion(baseToken));
+                // The late row stretches the transaction back to 2024-01-01, and the refresh clips that range to
+                // the remaining partition: it recomputes buckets 00:00 to the new hour of 2024-01-05, each with
+                // the same 4 symbols.
+                Assert.assertEquals(0, cache.getResetCount());
+                Assert.assertEquals(0, cache.getMissCount());
+                Assert.assertEquals(4L * (hour + 1), cache.getHitCount());
+            }
+
+            assertQuery("SELECT count() FROM base WHERE ts < '2024-01-05'").expectSize().noRandomAccess().returns("""
+                    count
+                    0
+                    """);
+            assertQuery("SELECT ts, sym, total FROM mv ORDER BY ts, sym").timestamp("ts").expectSize().returns("""
+                    ts\tsym\ttotal
+                    2024-01-05T00:00:00.000000Z\tA\t1
+                    2024-01-05T00:00:00.000000Z\tB\t2
+                    2024-01-05T00:00:00.000000Z\tC\t3
+                    2024-01-05T00:00:00.000000Z\tD\t4
+                    2024-01-05T01:00:00.000000Z\tA\t10
+                    2024-01-05T01:00:00.000000Z\tB\t20
+                    2024-01-05T01:00:00.000000Z\tC\t30
+                    2024-01-05T01:00:00.000000Z\tD\t40
+                    2024-01-05T02:00:00.000000Z\tA\t100
+                    2024-01-05T02:00:00.000000Z\tB\t200
+                    2024-01-05T02:00:00.000000Z\tC\t300
+                    2024-01-05T02:00:00.000000Z\tD\t400
+                    2024-01-05T03:00:00.000000Z\tA\t100
+                    2024-01-05T03:00:00.000000Z\tB\t200
+                    2024-01-05T03:00:00.000000Z\tC\t300
+                    2024-01-05T03:00:00.000000Z\tD\t400
+                    2024-01-05T04:00:00.000000Z\tA\t100
+                    2024-01-05T04:00:00.000000Z\tB\t200
+                    2024-01-05T04:00:00.000000Z\tC\t300
+                    2024-01-05T04:00:00.000000Z\tD\t400
                     """);
         });
     }
@@ -3105,6 +3480,12 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
             if (isPrepared) {
                 MatViewColumnMapping.resetSymbolTranslation(copier);
             }
+        }
+    }
+
+    private static long getBaseTruncateVersion(TableToken baseToken) {
+        try (TableReader reader = engine.getReader(baseToken)) {
+            return reader.getTxFile().getTruncateVersion();
         }
     }
 

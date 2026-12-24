@@ -60,8 +60,10 @@ import org.jetbrains.annotations.TestOnly;
  * {@link Hash#hashInt64(int)} to match {@code StreamGroupByMap}'s shard iteration order.
  * Keys map base symbol IDs to committed view symbol IDs strictly below the writer's
  * {@code initialSymbolCount} watermark. Any base or view dictionary identity change
- * (different table id, table dir, column name, column name txn, truncate version, or
- * shrunken base symbol count) clears and reinitializes that column's cache.
+ * (different table id, table dir, column name, column name txn, base data version, or
+ * shrunken base symbol count) clears and reinitializes that column's cache. TRUNCATE moves
+ * the base data version, while DROP, DETACH and ATTACH PARTITION and TTL eviction, which
+ * keep every base symbol key, leave it and the cache as they are.
  * <p>
  * Native allocations are view-lived (not charged to per-refresh {@code MemoryTracker}),
  * start lazily on first insert, grow in place via {@link Unsafe#realloc} driven by a
@@ -290,8 +292,8 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         private final StringSink viewColumnName = new StringSink();
         private long allocatedBytes;
         private long baseColumnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
+        private long baseDataVersion = -1;
         private int baseTableId = -1;
-        private long baseTruncateVersion = -1;
         private int bucketMask;
         private int bucketShift;
         private int effectiveMaxBuckets;
@@ -378,7 +380,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             final Utf8Sequence currentBaseDir = baseReader.getTableDir();
             final CharSequence currentBaseCol = baseReader.getColumnName();
             final long currentBaseTxn = baseReader.getColumnNameTxn();
-            final long currentBaseTrunc = baseReader.getTruncateVersion();
+            final long currentBaseDataVersion = baseReader.getDataVersion();
             final int currentBaseCount = baseReader.getSymbolCount();
 
             final CharSequence currentViewCol = walWriter.getMetadata().getColumnName(viewWriterColIndex);
@@ -388,7 +390,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                     && !isBudgetCapChanged
                     && baseTableId == currentBaseTableId
                     && baseColumnNameTxn == currentBaseTxn
-                    && baseTruncateVersion == currentBaseTrunc
+                    && baseDataVersion == currentBaseDataVersion
                     && viewSymbolTableNameTxn == currentViewTxn
                     && currentBaseCount > maxCachedBaseKey
                     && Utf8s.equals(baseTableDir, currentBaseDir)
@@ -414,7 +416,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             baseColumnName.clear();
             baseColumnName.put(currentBaseCol);
             baseColumnNameTxn = currentBaseTxn;
-            baseTruncateVersion = currentBaseTrunc;
+            baseDataVersion = currentBaseDataVersion;
 
             viewColumnName.clear();
             viewColumnName.put(currentViewCol);

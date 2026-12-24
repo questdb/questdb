@@ -100,6 +100,7 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
     private boolean cached;
     private long columnNameTxn;
     private CairoConfiguration configuration;
+    private long dataVersion = -1;
     private int maxHash;
     private long maxOffset;
     private boolean nullValue;
@@ -137,7 +138,7 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             @Nullable SymbolMapCachePool cachePool,
             long truncateVersion
     ) {
-        of(configuration, pathToTableDir, columnName, columnNameTxn, symbolCount, cachePool, truncateVersion, -1);
+        of(configuration, pathToTableDir, columnName, columnNameTxn, symbolCount, cachePool, truncateVersion, -1, -1);
     }
 
     public SymbolMapReaderImpl(
@@ -148,9 +149,10 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             int symbolCount,
             @Nullable SymbolMapCachePool cachePool,
             long truncateVersion,
+            long dataVersion,
             int tableId
     ) {
-        of(configuration, pathToTableDir, columnName, columnNameTxn, symbolCount, cachePool, truncateVersion, tableId);
+        of(configuration, pathToTableDir, columnName, columnNameTxn, symbolCount, cachePool, truncateVersion, dataVersion, tableId);
     }
 
     /**
@@ -246,6 +248,17 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
         return columnNameTxn;
     }
 
+    /**
+     * Returns the data version of the table whose reader opened this symbol map, or -1 when no table reader
+     * opened it. Every TRUNCATE moves it, KEEP SYMBOL MAPS or not, while DROP, DETACH and ATTACH PARTITION and
+     * TTL eviction leave it as it is. Only a TRUNCATE can give an existing key another value without a new
+     * column name txn, so the keys of one table directory, column name and column name txn keep their values
+     * for as long as the data version stays.
+     */
+    public long getDataVersion() {
+        return dataVersion;
+    }
+
     @Override
     public int getSymbolCapacity() {
         return symbolCapacity;
@@ -277,10 +290,6 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
 
     public int getTableId() {
         return tableId;
-    }
-
-    public long getTruncateVersion() {
-        return truncateVersion;
     }
 
     @TestOnly
@@ -360,7 +369,7 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             @Nullable SymbolMapCachePool cachePool,
             long truncateVersion
     ) {
-        of(configuration, pathToTableDir, columnName, columnNameTxn, symbolCount, cachePool, truncateVersion, -1);
+        of(configuration, pathToTableDir, columnName, columnNameTxn, symbolCount, cachePool, truncateVersion, -1, -1);
     }
 
     public void of(
@@ -371,6 +380,7 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
             int symbolCount,
             @Nullable SymbolMapCachePool cachePool,
             long truncateVersion,
+            long dataVersion,
             int tableId
     ) {
         releaseCache();
@@ -381,6 +391,7 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
         this.columnNameSink.put(columnName);
         this.columnNameTxn = columnNameTxn;
         this.symbolCount = symbolCount;
+        this.dataVersion = dataVersion;
         this.tableId = tableId;
         this.truncateVersion = truncateVersion;
         this.maxOffset = SymbolMapWriter.keyToOffset(symbolCount);

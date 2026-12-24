@@ -2066,6 +2066,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                 txFile.getSymbolValueCount(symbolColumnIndex),
                 symbolMapCachePool,
                 txFile.getTruncateVersion(),
+                txFile.getDataVersion(),
                 tableToken.getTableId()
         );
     }
@@ -2659,6 +2660,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                             symbolCount,
                             symbolMapCachePool,
                             txFile.getTruncateVersion(),
+                            txFile.getDataVersion(),
                             tableToken.getTableId()
                     );
                 }
@@ -2960,6 +2962,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                         0,
                         symbolMapCachePool,
                         txFile.getTruncateVersion(),
+                        txFile.getDataVersion(),
                         tableToken.getTableId()
                 );
             } else {
@@ -2973,6 +2976,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                             0,
                             symbolMapCachePool,
                             txFile.getTruncateVersion(),
+                            txFile.getDataVersion(),
                             tableToken.getTableId()
                     );
                 }
