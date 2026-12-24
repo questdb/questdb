@@ -1573,6 +1573,26 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Commits a client's rows unless the node refuses writes. The rows of a WAL table get their sequencer txn here,
+     * and a demote stops the upload of new txns, so a commit after the demote would leave a txn that only this node
+     * has. The read-only check and the commit therefore share one hold of the role-switch read lock, which excludes
+     * the role flip: either the commit completes on a primary, or it is refused.
+     * <p>
+     * A statement that commits more than once must commit every time through here or {@link #icFenced}, since the
+     * role can change between two commits.
+     *
+     * @throws CairoException a read-only refusal, after rolling the writer back
+     */
+    public void commitFenced(TableWriterAPI writer) {
+        final Lock lock = lockForCommit(writer);
+        try {
+            writer.commit();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
      * Runs the post-restore engine initialization that historically lived inside the constructor.
      * MUST be called after
      * BackupRestoreEnvelope.start() reaches READY when the orchestrator boots the engine envelope.
@@ -3381,6 +3401,20 @@ public class CairoEngine implements Closeable, WriterSource {
         Runnable callback = recentWriteTrackerHydrationCallback;
         if (callback != null) {
             callback.run();
+        }
+    }
+
+    /**
+     * The intermediate commit of {@link #commitFenced}, see {@link TableWriterAPI#ic(long)}.
+     *
+     * @throws CairoException a read-only refusal, after rolling the writer back
+     */
+    public void icFenced(TableWriterAPI writer, long o3MaxLag) {
+        final Lock lock = lockForCommit(writer);
+        try {
+            writer.ic(o3MaxLag);
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -6095,6 +6129,27 @@ public class CairoEngine implements Closeable, WriterSource {
             }
             Os.sleep(sleepMillis);
             sleepMillis = Math.min(sleepMillis * 2, LOCK_ALL_RETRY_MAX_SLEEP_MILLIS);
+        }
+    }
+
+    // Returns the role-switch read lock, held, with the node writable. On a read-only node it rolls the writer back
+    // and throws. The check ahead of the lock refuses without waiting for a role switch to finish.
+    private Lock lockForCommit(TableWriterAPI writer) {
+        if (isReadOnlyMode()) {
+            writer.rollback();
+            throw CairoException.readOnlyAccess();
+        }
+        final Lock lock = getRoleSwitchReadLock();
+        lock.lock();
+        try {
+            if (isReadOnlyMode()) {
+                writer.rollback();
+                throw CairoException.readOnlyAccess();
+            }
+            return lock;
+        } catch (Throwable th) {
+            lock.unlock();
+            throw th;
         }
     }
 
