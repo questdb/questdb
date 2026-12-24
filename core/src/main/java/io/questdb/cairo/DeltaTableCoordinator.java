@@ -29,7 +29,6 @@ import io.questdb.cairo.wal.seq.WalTxnFiberWait;
 import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.mp.SCSequence;
@@ -39,8 +38,8 @@ import org.jetbrains.annotations.Nullable;
 import java.util.concurrent.locks.Lock;
 
 /**
- * Coordinates Delta table creation validation, view-base refusal, rename sequencing, and
- * role-fenced DDL/publication retries on behalf of {@link CairoEngine}.
+ * Coordinates Delta table creation validation, view-base refusal, and role-fenced
+ * DDL/publication retries on behalf of {@link CairoEngine}.
  */
 public final class DeltaTableCoordinator {
     private final CairoEngine engine;
@@ -125,24 +124,12 @@ public final class DeltaTableCoordinator {
         );
     }
 
-    // A Delta table sequences its rename through its own writer, like any other structural change.
-    public long renameTable(TableToken fromTableToken, String toTableName, SecurityContext securityContext) {
-        try (
-                TableWriterAPI writer = engine.getTableWriterAPI(fromTableToken, "rename");
-                AlterOperation operation = new AlterOperation()
-        ) {
-            operation.ofRenameTable(fromTableToken, toTableName);
-            operation.withSecurityContext(securityContext);
-            return writer.apply(operation, true);
-        }
-    }
-
     /**
      * Executes {@code action} under {@link CairoEngine#getRoleSwitchReadLock()}. When this is the
      * outermost role-switch read-lock holder and {@code action} signals {@link #publicationRetry()},
      * unlocks the fence, announces any waiting command target, runs {@code onRetry} (or waits for
      * publication release when {@code onRetry} is null) outside the lock, and retries until
-     * {@code cairo.writer.async.command.max.timeout}. Nested callers let the signal propagate to
+     * {@code cairo.writer.alter.max.wait.timeout}. Nested callers let the signal propagate to
      * the outermost holder so waits never run with any role-switch read lock held.
      */
     public <T, E extends Throwable> T runUnderRoleFence(

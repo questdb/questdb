@@ -4269,28 +4269,24 @@ public class CairoEngine implements Closeable, WriterSource {
         TableToken toTableToken;
         if (fromTableToken != null) {
             if (fromTableToken.isWal()) {
+                if (isDeltaTable(fromTableToken)) {
+                    throw CairoException.nonCritical()
+                            .put("cannot rename Delta table [table=").put(fromTableName)
+                            .put(']');
+                }
                 String toTableNameStr = Chars.toString(toTableName);
                 toTableToken = tableNameRegistry.addTableAlias(toTableNameStr, fromTableToken);
                 if (toTableToken != null) {
                     boolean renamed = false;
                     try {
-                        if (isDeltaTable(fromTableToken)) {
-                            final long seqTxn = deltaTableCoordinator.renameTable(fromTableToken, toTableNameStr, securityContext);
-                            LOG.info().$("renaming Delta table [from='").$safe(fromTableName)
+                        try (WalWriter walWriter = getWalWriter(fromTableToken)) {
+                            long seqTxn = walWriter.renameTable(fromTableName, toTableNameStr, securityContext);
+                            LOG.info().$("renaming table [from='").$safe(fromTableName)
                                     .$("', to='").$safe(toTableName)
+                                    .$("', wal=").$(walWriter.getWalId())
                                     .$("', seqTxn=").$(seqTxn)
                                     .I$();
                             renamed = true;
-                        } else {
-                            try (WalWriter walWriter = getWalWriter(fromTableToken)) {
-                                long seqTxn = walWriter.renameTable(fromTableName, toTableNameStr, securityContext);
-                                LOG.info().$("renaming table [from='").$safe(fromTableName)
-                                        .$("', to='").$safe(toTableName)
-                                        .$("', wal=").$(walWriter.getWalId())
-                                        .$("', seqTxn=").$(seqTxn)
-                                        .I$();
-                                renamed = true;
-                            }
                         }
                         TableUtils.overwriteTableNameFile(
                                 fromPath.of(configuration.getDbRoot()).concat(toTableToken),

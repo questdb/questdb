@@ -242,7 +242,7 @@ public class TableUpdateDetails implements Closeable {
     }
 
     public void commit(boolean withLag) throws CommitFailedException {
-        commit(withLag, true, false);
+        commit(withLag, true);
     }
 
     /**
@@ -258,10 +258,10 @@ public class TableUpdateDetails implements Closeable {
     }
 
     boolean tryCommit(boolean withLag) throws CommitFailedException {
-        return commit(withLag, false, false);
+        return commit(withLag, false);
     }
 
-    private boolean commit(boolean withLag, boolean waitOnContention, boolean isRenameFollowed) throws CommitFailedException {
+    private boolean commit(boolean withLag, boolean waitOnContention) throws CommitFailedException {
         if (writerAPI.getUncommittedRowCount() > 0) {
             if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();
@@ -278,19 +278,11 @@ public class TableUpdateDetails implements Closeable {
                 if (ex.isReadOnlyAccessRefusal()) {
                     throw ex;
                 }
-                if (isRenameFollowed && isRenameInProgress(ex)) {
-                    return false;
-                }
                 if (!ex.isTableDropped()) {
                     handleCommitException(ex);
                 }
                 throw CommitFailedException.instance(ex, ex.isTableDropped());
             } catch (Throwable ex) {
-                if (isRenameFollowed && ex instanceof TableReferenceOutOfDateException) {
-                    // Renamed after the caller followed the last rename. The next attempt uses the new name.
-                    followRename();
-                    return false;
-                }
                 handleCommitException(ex);
                 throw CommitFailedException.instance(ex, false);
             }
@@ -308,13 +300,11 @@ public class TableUpdateDetails implements Closeable {
         if (writerAPI.isCommitContended(engine)) {
             return false;
         }
-        followRename();
-        if (!commit(false, false, true)) {
+        if (!commit(false, false)) {
             // The connection's next commit by time finds out when the table is free.
             nextCommitTime = millisecondClock.getTicks() + LineTcpMeasurementScheduler.DEFERRED_CLOSE_RETRY_DELAY_MS;
             return false;
         }
-        // A commit that found the table renamed marks the entry in error; the retry of the line then replaces it.
         return !writerInError;
     }
 
@@ -332,9 +322,6 @@ public class TableUpdateDetails implements Closeable {
             if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();
             }
-            if (tableToken.isDelta()) {
-                followRename();
-            }
             authorizeCommit();
             return writerAPI.tryCommitWithRoleFence(engine, false);
         } catch (EntryUnavailableException retryable) {
@@ -343,9 +330,6 @@ public class TableUpdateDetails implements Closeable {
             }
             putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), retryable).I$();
         } catch (CairoException ex) {
-            if (tableToken.isDelta() && isRenameInProgress(ex)) {
-                return false;
-            }
             if (ex.isReadOnlyAccessRefusal()) {
                 if (tableToken.isDelta()) {
                     dropRows("node is read-only");
@@ -357,10 +341,6 @@ public class TableUpdateDetails implements Closeable {
                 LOG.info().$("dropping uncommitted ILP/TCP rows, the table was dropped [table=").$(tableToken).$(", uncommittedRows=").$(droppedRows).I$();
             }
         } catch (Throwable ex) {
-            if (tableToken.isDelta() && ex instanceof TableReferenceOutOfDateException) {
-                // Renamed after the lookup above: the next attempt finds the new name.
-                return false;
-            }
             LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex=").$(ex).I$();
         }
         releaseWriter(false);
@@ -521,11 +501,7 @@ public class TableUpdateDetails implements Closeable {
     public boolean isTableRenamed() {
         var currentTableToken = writerAPI.getTableToken();
         var newTableToken = engine.getUpdatedTableToken(currentTableToken);
-        // After a Delta writer followed a rename, only the sender still uses the old name.
-        return newTableToken != currentTableToken
-                || (commitOnClose && tableToken.isDelta()
-                && !Utf8s.equalsIgnoreCaseAscii(currentTableToken.getTableName(), tableNameUtf8)
-                && engine.getTableTokenIfExists(Utf8s.toString(tableNameUtf8)) != currentTableToken);
+        return newTableToken != currentTableToken;
     }
 
     public boolean isWal() {
@@ -614,17 +590,6 @@ public class TableUpdateDetails implements Closeable {
         return record.$(ex);
     }
 
-    /**
-     * As on WAL tables, the rows that wait in a Delta writer belong to the table, whatever its name is now.
-     */
-    private void followRename() {
-        final TableToken currentToken = engine.getUpdatedTableTokenIfSameTable(tableToken);
-        if (currentToken != null) {
-            writerAPI.followRename(currentToken);
-            tableToken = currentToken;
-        }
-    }
-
     private void handleCommitException(Throwable ex) {
         setWriterInError();
         putCommitFailure(LOG.error().$("could not commit [table=").$(tableToken).$(", e="), ex).I$();
@@ -633,16 +598,6 @@ public class TableUpdateDetails implements Closeable {
         } catch (Throwable th) {
             LOG.error().$("could not perform emergency rollback [table=").$(tableToken).$(", e=").$(th).I$();
         }
-    }
-
-    /**
-     * A RENAME reserves the old name before it registers the new one, so a commit in between finds no table under the
-     * old name. The next attempt finds the new name. The rows of a dropped table are not tried again.
-     */
-    private boolean isRenameInProgress(CairoException ex) {
-        return ex.isTableDoesNotExist()
-                && !engine.isTableDropped(tableToken)
-                && engine.getUpdatedTableTokenIfSameTable(tableToken) != null;
     }
 
     public long commitIfIntervalElapsed(long wallClockMillis) throws CommitFailedException {

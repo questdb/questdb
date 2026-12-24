@@ -662,9 +662,6 @@ public class LineTcpMeasurementScheduler implements Closeable {
         } finally {
             tableUpdateDetailsLock.writeLock().unlock();
         }
-        if (walTableToken.isDelta() && !ctx.tryCloseRenamedEntries(walTableToken)) {
-            throw EntryUnavailableException.instance("Delta publication");
-        }
         // create WAL-oriented TUD and DON'T add it to the global cache
         final TableWriterAPI writer = engine.getTableWriterAPI(walTableToken, TableUtils.ILP_TCP_WRITE_REASON);
         final TableUpdateDetails tud;
@@ -690,9 +687,10 @@ public class LineTcpMeasurementScheduler implements Closeable {
     }
 
     /**
-     * Whether the table can take one more line. Newer rows of a table with DEDUP keys must not commit before the rows
-     * of a closed connection, which would then replace them. The buffered rows of a table share its byte limit. At the
-     * row limit the append would commit, and wait for a table that another operation holds.
+     * Whether the table can take one more line. The buffered rows of a table share its byte limit,
+     * including rows held by closed connections waiting for a busy table. At the row limit the
+     * append would commit, and wait for a table that another operation holds. ILP/TCP does not
+     * guarantee commit order across separate connections to a DEDUP Delta table.
      */
     private boolean canAppendToDelta(TableUpdateDetails tud) throws CommitFailedException {
         final TableWriterAPI writer = tud.getWriter();
@@ -702,18 +700,13 @@ public class LineTcpMeasurementScheduler implements Closeable {
         long deferredBytes = 0;
         if (deferredClosingCount > 0) {
             final int tableId = tud.getTableToken().getTableId();
-            boolean isDeferred = false;
             synchronized (deferredClosingLock) {
                 for (int i = 0, n = deferredClosingWalTuds.size(); i < n; i++) {
                     final TableUpdateDetails deferred = deferredClosingWalTuds.getQuick(i);
                     if (deferred.getTableToken().getTableId() == tableId) {
-                        isDeferred = true;
                         deferredBytes += deferred.getDeferredBytes();
                     }
                 }
-            }
-            if (isDeferred && TableUtils.hasDedupKeys(writer.getMetadata())) {
-                return false;
             }
         }
         if ((deferredBytes == 0 && writer.getUncommittedRowCount() == 0) || !writer.isUncommittedBytesLimitNear(deferredBytes)) {

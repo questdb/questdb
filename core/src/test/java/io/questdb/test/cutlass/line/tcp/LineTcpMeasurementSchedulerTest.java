@@ -114,8 +114,7 @@ public class LineTcpMeasurementSchedulerTest extends AbstractCairoTest {
                     return nowMillis::get;
                 }
             };
-            @SuppressWarnings("unchecked")
-            final IODispatcher<LineTcpConnectionContext> busyDispatcher = (IODispatcher<LineTcpConnectionContext>) Proxy.newProxyInstance(
+            @SuppressWarnings("unchecked") final IODispatcher<LineTcpConnectionContext> busyDispatcher = (IODispatcher<LineTcpConnectionContext>) Proxy.newProxyInstance(
                     IODispatcher.class.getClassLoader(),
                     new Class<?>[]{IODispatcher.class},
                     (proxy, method, args) -> switch (method.getName()) {

@@ -28,7 +28,6 @@ import io.questdb.Metrics;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
-import io.questdb.cairo.TableToken;
 import io.questdb.cairo.security.DenyAllSecurityContext;
 import io.questdb.cairo.security.PrincipalContext;
 import io.questdb.cairo.security.SecurityContextFactory;
@@ -501,27 +500,6 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
 
     void setTableBusyRetryAfterMillis(long tableBusyRetryAfterMillis) {
         this.tableBusyRetryAfterMillis = tableBusyRetryAfterMillis;
-    }
-
-    /**
-     * Commits the rows that the sender sent under an old name of the table. They must not commit after the rows under
-     * the new name, which they would replace in a table with DEDUP keys. Returns false when another operation holds the
-     * table.
-     */
-    boolean tryCloseRenamedEntries(TableToken tableToken) {
-        final ObjList<Utf8String> keys = tableUpdateDetailsUtf8.keys();
-        for (int n = keys.size() - 1; n >= 0; n--) {
-            final Utf8String tableNameUtf8 = keys.getQuick(n);
-            final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
-            if (tud.getTableToken().getTableId() == tableToken.getTableId() && tud.getWriter() != null && tud.isTableRenamed()) {
-                if (scheduler.prepareWalTudForClose(tud, false) == LineTcpMeasurementScheduler.CLOSE_TUD_KEEP) {
-                    return false;
-                }
-                tableUpdateDetailsUtf8.remove(tableNameUtf8);
-                tud.close();
-            }
-        }
-        return true;
     }
 
     public enum IOContextResult {
