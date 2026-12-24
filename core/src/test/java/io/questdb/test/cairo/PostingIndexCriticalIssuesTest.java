@@ -9936,6 +9936,66 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testRollbackAfterFailedO3SortKeepsNextCommitIndexed() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String indexType : new String[]{"BITMAP", "POSTING"}) {
+                final String table = "o3_sort_fail_" + indexType;
+                createRollbackTable(table, indexType);
+                final TableWriter pooled;
+                try (TableWriter writer = TestUtils.getWriter(engine, table)) {
+                    pooled = writer;
+                    // Enough late rows for the commit to allocate a sort buffer
+                    for (int i = 0; i < 700; i++) {
+                        appendO3LagRow(writer, "2024-01-01T10:00:30.000000Z", "a", 1_000 + i, null);
+                    }
+                    final long limit = Unsafe.getRssMemLimit();
+                    Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 256 * 1024);
+                    try {
+                        writer.commit();
+                        Assert.fail("the commit must fail");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.getFlyweightMessage().toString(), e.isOutOfMemory());
+                    } finally {
+                        Unsafe.setRssMemLimit(limit);
+                    }
+                    Assert.assertFalse("nothing left to roll back", writer.inTransaction());
+                }
+                assertNextCommitIndexed(table, pooled, false);
+            }
+        });
+    }
+
+    /**
+     * The lag holds all rows of the first batch, so its commit writes nothing. The INSERT then fails, and the pool
+     * rolls the writer back.
+     */
+    @Test
+    public void testRollbackAfterO3LagCommitOfNothingKeepsNextCommitIndexed() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String indexType : new String[]{"BITMAP", "POSTING"}) {
+                for (boolean isNextPartition : new boolean[]{false, true}) {
+                    final String table = "o3_lag_nothing_" + indexType + '_' + isNextPartition;
+                    createRollbackTable(table, indexType);
+                    final TableWriter pooled;
+                    try (TableWriter writer = TestUtils.getWriter(engine, table)) {
+                        pooled = writer;
+                    }
+                    try {
+                        execute("INSERT BATCH 2 o3MaxLag 10m INTO " + table + """
+                                 SELECT CASE WHEN x < 3 THEN ('2024-01-01T10:00:30'::TIMESTAMP + x)::TIMESTAMP END, 'a'::SYMBOL, 90 + x
+                                FROM long_sequence(3)
+                                """);
+                        Assert.fail("the INSERT must fail");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "designated timestamp column cannot be NULL");
+                    }
+                    assertNextCommitIndexed(table, pooled, isNextPartition);
+                }
+            }
+        });
+    }
+
     /**
      * {@code rollbackConditionally(0)} routes to {@code truncate()}, whose
      * path-based branch rewrites the .pk header pages ({@code initKeyMemory})
@@ -13734,6 +13794,19 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         }
     }
 
+    // The failed rows are gone, and the pooled writer's next commit, in order, is in the index
+    private void assertNextCommitIndexed(String table, TableWriter pooled, boolean isNextPartition) throws Exception {
+        assertSymbolRows(table, "s", "a", "1");
+        assertSymbolRows(table, "s", "b", "2");
+        execute("INSERT INTO " + table + " VALUES ('2024-01-01T10:02:00', 'a', 3), ('2024-01-01T10:03:00', 'b', 4)"
+                + (isNextPartition ? ", ('2024-01-02T00:01:00', 'a', 5), ('2024-01-02T00:02:00', 'b', 6)" : ""));
+        assertSymbolRows(table, "s", "a", isNextPartition ? "1,3,5" : "1,3");
+        assertSymbolRows(table, "s", "b", isNextPartition ? "2,4,6" : "2,4");
+        try (TableWriter writer = TestUtils.getWriter(engine, table)) {
+            Assert.assertSame("the pool must not have replaced the writer", pooled, writer);
+        }
+    }
+
     private void assertO3LagRowsBeforeBatch(String table) throws Exception {
         assertSymbolRows(table, "s", "a", "1,10");
         assertSymbolRows(table, "s", "b", "3,2,11");
@@ -13985,6 +14058,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             writer.commit();
         }
         execute("ALTER TABLE " + table + " ADD COLUMN s2 SYMBOL INDEX TYPE " + (indexType.startsWith("BITMAP") ? "BITMAP" : "POSTING"));
+    }
+
+    private void createRollbackTable(String table, String indexType) throws Exception {
+        execute("CREATE TABLE " + table + " (ts TIMESTAMP, s SYMBOL INDEX TYPE " + indexType + ", v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+        execute("INSERT INTO " + table + " VALUES ('2024-01-01T10:00:00', 'a', 1), ('2024-01-01T10:01:00', 'b', 2)");
     }
 
     /**
