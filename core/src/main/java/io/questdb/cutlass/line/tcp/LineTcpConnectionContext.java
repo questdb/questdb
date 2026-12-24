@@ -141,6 +141,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         disconnecting = false;
         disconnectStartMillis = 0;
         goodMeasurement = true;
+        final long closeDeadlineNanos = scheduler.getCloseDeadlineNanos();
         tableBusyRetryAfterMillis = 0;
         lastTableBusyLogMillis = 0;
         ObjList<Utf8String> keys = tableUpdateDetailsUtf8.keys();
@@ -148,7 +149,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             final Utf8String tableNameUtf8 = keys.get(n);
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
             tableUpdateDetailsUtf8.remove(tableNameUtf8);
-            tud.close();
+            tud.close(closeDeadlineNanos);
         }
     }
 

@@ -199,8 +199,12 @@ public class TableUpdateDetails implements Closeable {
 
     @Override
     public void close() {
+        close(0L);
+    }
+
+    public void close(long shutdownDeadlineNanos) {
         synchronized (this) {
-            closeNoLock();
+            closeNoLock(shutdownDeadlineNanos);
         }
     }
 
@@ -212,6 +216,10 @@ public class TableUpdateDetails implements Closeable {
     }
 
     public void closeNoLock() {
+        closeNoLock(0L);
+    }
+
+    public void closeNoLock(long shutdownDeadlineNanos) {
         if (writerThreadId != Integer.MIN_VALUE) {
             LOG.info().$("closing table writer [tableName=").$(tableToken).$(']').$();
             closeLocals();
@@ -221,9 +229,13 @@ public class TableUpdateDetails implements Closeable {
                         if (!engine.isReadOnlyMode()) {
                             if (tableToken.isDelta()) {
                                 followRename();
-                                final long shutdownDeadline = System.nanoTime() + 2_000_000_000L;
-                                writerAPI.setWaitLimit(writerDeadlineNanos ->
-                                        shutdownDeadline - writerDeadlineNanos < 0 ? shutdownDeadline : writerDeadlineNanos);
+                                final long deadline = shutdownDeadlineNanos != 0L
+                                        ? shutdownDeadlineNanos
+                                        : (engine.isClosing() ? System.nanoTime() + 2_000_000_000L : 0L);
+                                if (deadline != 0L) {
+                                    writerAPI.setWaitLimit(writerDeadlineNanos ->
+                                            deadline - writerDeadlineNanos < 0 ? deadline : writerDeadlineNanos);
+                                }
                             }
                             authorizeCommit();
                             writerAPI.commitWithRoleFence(engine, false);

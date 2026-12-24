@@ -107,6 +107,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
     // hence one appender per network IO worker, indexed by the worker id
     private final ObjList<LineWalAppender> walAppenders;
     private final long writerIdleTimeout;
+    private volatile long closeDeadlineNanos;
 
     /**
      * @param dispatchers one dispatcher per worker group of {@code sharedPoolNetwork}, or null for
@@ -237,7 +238,16 @@ public class LineTcpMeasurementScheduler implements Closeable {
 
     @Override
     public void close() {
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        if (deadline == 0L) {
+            deadline = 1L;
+        }
+        closeDeadlineNanos = deadline;
         CairoException.rethrowCleanupFailure(closeResources(null));
+    }
+
+    long getCloseDeadlineNanos() {
+        return closeDeadlineNanos;
     }
 
     public boolean doMaintenance(

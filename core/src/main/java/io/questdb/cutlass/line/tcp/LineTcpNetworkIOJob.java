@@ -93,7 +93,7 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
             dispatcher.disconnect(busyContext, DISCONNECT_REASON_RETRY_FAILED);
             busyContext = null;
         }
-        for (int i = deferredContexts.size() - 1; i >= 0; i--) {
+        for (int i = 0, n = deferredContexts.size(); i < n; i++) {
             dispatcher.disconnect(deferredContexts.getQuick(i), DISCONNECT_REASON_RETRY_FAILED);
         }
         deferredContexts.clear();
@@ -145,21 +145,23 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
 
         if (deferredContexts.size() > 0) {
             final long now = millisecondClock.getTicks();
-            for (int i = deferredContexts.size() - 1; i >= 0; i--) {
+            for (int i = 0; i < deferredContexts.size(); ) {
                 final LineTcpConnectionContext deferred = deferredContexts.getQuick(i);
                 if (now >= deferred.getTableBusyRetryAfterMillis()) {
                     final int res = handleIO(deferred, dispatcher);
                     if (res == IO_DONE) {
                         deferredContexts.remove(i);
                         busy = true;
-                    } else if (res == IO_QUEUE_FULL) {
+                        continue;
+                    }
+                    if (res == IO_QUEUE_FULL) {
                         deferredContexts.remove(i);
                         busyContext = deferred;
                         return true;
-                    } else {
-                        deferred.setTableBusyRetryAfterMillis(now + TABLE_BUSY_RETRY_DELAY_MS);
                     }
+                    deferred.setTableBusyRetryAfterMillis(now + TABLE_BUSY_RETRY_DELAY_MS);
                 }
+                i++;
             }
         }
 

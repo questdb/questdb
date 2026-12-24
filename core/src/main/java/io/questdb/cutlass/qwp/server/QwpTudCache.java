@@ -292,6 +292,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         }
         stagedBatch.clear();
         droppedTuds.clear();
+        acknowledgeStagedCommits();
         hasCommittedAnyInLastBatch = false;
         hasCommittedMatViewRows = false;
     }
@@ -382,7 +383,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         for (int i = 0, n = keys.size(); i < n; i++) {
             final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
-            if (tud.getWriter() instanceof StagedTableWriter staged && staged.hasAcceptedStagedCommit()) {
+            if (tud.getWriter() instanceof StagedTableWriter staged
+                    && (staged.hasAcceptedStagedCommit()
+                    || staged.getStagedCommitCount() > tud.getLastReportedStagedCommitCount())) {
                 return true;
             }
         }
@@ -554,6 +557,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     .put("dropped table discarded buffered rows, cannot acknowledge: ")
                     .put(discardedTableName);
         }
+        acknowledgeStagedCommits();
         hasCommittedAnyInLastBatch = false;
         return hasUncommittedRows;
     }
@@ -1162,7 +1166,18 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     .put("dropped table discarded buffered rows, cannot acknowledge: ")
                     .put(discardedTableName);
         }
+        acknowledgeStagedCommits();
         hasCommittedAnyInLastBatch = false;
+    }
+
+    private void acknowledgeStagedCommits() {
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
+            if (tud.getWriter() instanceof StagedTableWriter staged) {
+                tud.setLastReportedStagedCommitCount(staged.getStagedCommitCount());
+            }
+        }
     }
 
     private @Nullable Utf8Sequence commitAllSinglePass0(
