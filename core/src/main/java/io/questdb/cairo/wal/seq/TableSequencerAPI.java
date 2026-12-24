@@ -139,7 +139,7 @@ public class TableSequencerAPI implements QuietCloseable {
                             // Never wait while holding roleSwitchReadLock: a staging Delta commit holds
                             // deltaReservedTxn and needs roleSwitchReadLock to accept, which would form
                             // a 3-way deadlock with a pending role-switch writer. Release the fence first.
-                            throw DeltaTableCoordinator.publicationRetry();
+                            throw DeltaTableCoordinator.publicationRetry(sequencer.getTableToken());
                         }
                         if (System.nanoTime() < deadlineNanos) {
                             waitForDeltaPublication = true;

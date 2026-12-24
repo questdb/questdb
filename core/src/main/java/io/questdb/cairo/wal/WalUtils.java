@@ -141,6 +141,16 @@ public class WalUtils {
         }
     }
 
+    public static void checkWalId(int walId, TableToken tableToken, long seqTxn) {
+        if (walId == 0 || walId < MIN_WAL_ID) {
+            throw CairoException.critical(0)
+                    .put("unsupported sequencer transaction kind [table=").put(tableToken)
+                    .put(", seqTxn=").put(seqTxn)
+                    .put(", walId=").put(walId)
+                    .put(']');
+        }
+    }
+
     /**
      * Builds a complete rebased table in the staging directory {@code dstDir} for
      * {@code ALTER TABLE ... REBASE WAL}: clones the source table's data (hard-links the immutable

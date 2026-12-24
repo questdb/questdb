@@ -174,8 +174,9 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
             deferredCloseRetryAfterMillis = millis + TABLE_BUSY_RETRY_DELAY_MS;
         }
         if (millis > maintenanceJobDeadline) {
-            busy = scheduler.doMaintenance(tableUpdateDetailsUtf8, workerId, millis) || busy;
-            if (!busy) {
+            if (scheduler.doMaintenance(tableUpdateDetailsUtf8, workerId, millis)) {
+                busy = true;
+            } else {
                 maintenanceJobDeadline = millis + maintenanceInterval;
             }
         }

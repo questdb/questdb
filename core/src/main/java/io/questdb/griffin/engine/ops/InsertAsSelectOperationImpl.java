@@ -144,13 +144,17 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
         final boolean ordered = timestampIndex >= 0 && metadata.getTimestampIndex() == timestampIndex
                 && factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_FORWARD
                 && factory.hasTableScanTimestamp();
-        final boolean isAdaptive = isAdaptiveBatching && batchSize > 0;
+        final boolean isFreshTransaction = writer.getUncommittedRowCount() == 0;
+        final boolean isAdaptive = isAdaptiveBatching && batchSize > 0 && isFreshTransaction;
         // A source ordering guarantee applies only when this starts a fresh transaction.
-        if (writer.getUncommittedRowCount() == 0) {
+        if (isFreshTransaction) {
             writer.setBatchOrdered(ordered);
             writer.setBatchAdaptive(isAdaptive);
         }
-        final long target = batchSize > 0 ? batchSize : Long.MAX_VALUE;
+        final long maxTarget = batchSize > 0 ? batchSize : Long.MAX_VALUE;
+        long target = maxTarget;
+        int cleanCommits = 0;
+        boolean isClimbing = false;
         long rows = 0;
         long pending = 0;
         try (
@@ -191,10 +195,18 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                 if (onIntermediateCommit != null) {
                                     onIntermediateCommit.run();
                                 }
+                                if (pending > 0) {
+                                    target = Math.min(target, Math.max(pending, count));
+                                    cleanCommits = 0;
+                                    isClimbing = false;
+                                }
                                 pending = 0;
                                 writer.setBatchOrdered(ordered);
                             } else if (count > 1) {
                                 count = (count + 1) >>> 1;
+                                target = Math.min(target, count);
+                                cleanCommits = 0;
+                                isClimbing = false;
                             } else {
                                 throw e;
                             }
@@ -203,13 +215,18 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                     lo += count;
                     rows += count;
                     pending += count;
-                    if (pending == target) {
+                    if (pending >= target) {
                         writer.commitWithRoleFence(context.getCairoEngine(), false);
                         if (onIntermediateCommit != null) {
                             onIntermediateCommit.run();
                         }
                         pending = 0;
                         writer.setBatchOrdered(ordered);
+                        if (isAdaptive && target < maxTarget && (isClimbing || ++cleanCommits == 16)) {
+                            target = target >= maxTarget - target ? maxTarget : target * 2;
+                            cleanCommits = 0;
+                            isClimbing = true;
+                        }
                     }
                 }
                 if (frameIndex == 1024) {

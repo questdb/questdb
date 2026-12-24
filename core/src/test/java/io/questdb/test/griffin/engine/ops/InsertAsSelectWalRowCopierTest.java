@@ -25,16 +25,24 @@
 package io.questdb.test.griffin.engine.ops;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnarRowAppender;
 import io.questdb.cairo.EntryUnavailableException;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.pool.WriterSource;
 import io.questdb.cairo.sql.InsertMethod;
 import io.questdb.cairo.sql.InsertOperation;
+import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.engine.ops.InsertAsSelectOperationImpl;
+import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -44,6 +52,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongUnaryOperator;
 
 public class InsertAsSelectWalRowCopierTest extends AbstractCairoTest {
 
@@ -94,6 +103,48 @@ public class InsertAsSelectWalRowCopierTest extends AbstractCairoTest {
             assertBusyAfterPartialCommit("INSERT BATCH 4 INTO dst_mid SELECT x, ts FROM src", 1, true);
             // 2. Busy during final commit() after one intermediate batch must throw non-retryable CairoException.
             assertBusyAfterPartialCommit("INSERT BATCH 8 INTO dst_final SELECT x, ts FROM src", 1, false);
+        });
+    }
+
+    @Test
+    public void testCopyPageFramesAdaptiveTargetSizing() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Steady-state wide frame: remembers fitted chunk size instead of re-halving every commit.
+            execute("CREATE TABLE pf_steady AS (SELECT timestamp_sequence('2024-01-01', 1_000_000) ts, x FROM long_sequence(1000)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final AdaptiveCopyStats steady = runAdaptiveCopy("pf_steady", 1_000_000, 60, 0, x -> 1);
+            Assert.assertEquals(1000, steady.copiedRows);
+            Assert.assertEquals(1000L * 1001L / 2L, steady.copiedSum);
+            Assert.assertTrue("every chunk count must be positive", steady.minCount >= 1);
+            Assert.assertTrue("expected target reuse (attempts=" + steady.attempts + ")", steady.attempts <= 40);
+            Assert.assertTrue(steady.sawSetBatchAdaptive);
+
+            // 2. Small leading partition + large OOMing partition: never produces negative count or collapses target to 5.
+            execute("CREATE TABLE pf_two_parts (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO pf_two_parts SELECT timestamp_sequence('2024-01-01', 1_000_000), x FROM long_sequence(5)");
+            execute("INSERT INTO pf_two_parts SELECT timestamp_sequence('2024-01-02', 1_000_000), x + 5 FROM long_sequence(1000)");
+            final AdaptiveCopyStats twoParts = runAdaptiveCopy("pf_two_parts", 1_000_000, 500, 0, x -> 1);
+            Assert.assertEquals(1005, twoParts.copiedRows);
+            Assert.assertEquals(1005L * 1006L / 2L, twoParts.copiedSum);
+            Assert.assertTrue("every chunk count must be positive", twoParts.minCount >= 1);
+            Assert.assertTrue("small leading frame must not collapse target (commits=" + twoParts.commits + ")", twoParts.commits <= 6);
+
+            // 3. Single wide-row spike followed by normal rows: slow-start climb avoids commit explosion.
+            execute("CREATE TABLE pf_spike AS (SELECT timestamp_sequence('2024-01-01', 1_000_000) ts, x FROM long_sequence(1025)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final AdaptiveCopyStats spike = runAdaptiveCopy("pf_spike", 1_000_000, 600, 0, x -> x == 1 ? 600 : 1);
+            Assert.assertEquals(1025, spike.copiedRows);
+            Assert.assertEquals(1025L * 1026L / 2L, spike.copiedSum);
+            Assert.assertTrue("slow-start must recover without exploding commits (commits=" + spike.commits + ")", spike.commits <= 35);
+
+            // 4. Open transaction (uncommittedRowCount > 0 on entry): disables adaptive mode and does not commit caller rows.
+            execute("CREATE TABLE pf_open AS (SELECT timestamp_sequence('2024-01-01', 1_000_000) ts, x FROM long_sequence(20)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final AdaptiveCopyStats openStats = new AdaptiveCopyStats();
+            final CairoException openEx = Assert.assertThrows(
+                    CairoException.class,
+                    () -> runAdaptiveCopy("pf_open", 1_000_000, 10, 3, x -> 1, openStats)
+            );
+            Assert.assertTrue(openEx.isOutOfMemory());
+            Assert.assertFalse("non-fresh transaction must not enable adaptive mode", openStats.sawSetBatchAdaptive);
+            Assert.assertEquals("open transaction must not commit caller's prior rows on OOM", 0, openStats.commits);
         });
     }
 
@@ -266,5 +317,134 @@ public class InsertAsSelectWalRowCopierTest extends AbstractCairoTest {
                     }
                 }
         );
+    }
+
+    private AdaptiveCopyStats runAdaptiveCopy(
+            String sourceTable,
+            long batchSize,
+            long budget,
+            long initialUncommittedRows,
+            LongUnaryOperator rowCost
+    ) throws Exception {
+        final AdaptiveCopyStats stats = new AdaptiveCopyStats();
+        runAdaptiveCopy(sourceTable, batchSize, budget, initialUncommittedRows, rowCost, stats);
+        return stats;
+    }
+
+    private void runAdaptiveCopy(
+            String sourceTable,
+            long batchSize,
+            long budget,
+            long initialUncommittedRows,
+            LongUnaryOperator rowCost,
+            AdaptiveCopyStats stats
+    ) throws Exception {
+        final long[] uncommittedRows = {initialUncommittedRows};
+        final long[] uncommittedCost = {0};
+        final long[] stagedRows = {0};
+        final long[] stagedCost = {0};
+        final long[] stagedSum = {0};
+
+        final ColumnarRowAppender appender = (ColumnarRowAppender) Proxy.newProxyInstance(
+                ColumnarRowAppender.class.getClassLoader(),
+                new Class[]{ColumnarRowAppender.class},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "beginColumnarWrite":
+                            final int rowCount = (Integer) args[0];
+                            stats.attempts++;
+                            stats.minCount = Math.min(stats.minCount, rowCount);
+                            stagedRows[0] = rowCount;
+                            stagedCost[0] = 0;
+                            stagedSum[0] = 0;
+                            return null;
+                        case "putNativeColumn":
+                            final int colIdx = (Integer) args[0];
+                            final long dataAddr = (Long) args[1];
+                            final int rows = (Integer) args[5];
+                            if (colIdx == 1) {
+                                for (int i = 0; i < rows; i++) {
+                                    final long val = Unsafe.getLong(dataAddr + (long) i * Long.BYTES);
+                                    stagedSum[0] += val;
+                                    stagedCost[0] += rowCost.applyAsLong(val);
+                                }
+                            }
+                            return null;
+                        case "endColumnarWrite":
+                            if (uncommittedCost[0] + stagedCost[0] > budget) {
+                                throw CairoException.nonCritical().setOutOfMemory(true).put("simulated adaptive budget exceeded");
+                            }
+                            uncommittedCost[0] += stagedCost[0];
+                            uncommittedRows[0] += stagedRows[0];
+                            stats.copiedSum += stagedSum[0];
+                            stagedRows[0] = 0;
+                            stagedCost[0] = 0;
+                            stagedSum[0] = 0;
+                            return null;
+                        case "cancelColumnarWrite":
+                            stagedRows[0] = 0;
+                            stagedCost[0] = 0;
+                            stagedSum[0] = 0;
+                            return null;
+                        default:
+                            throw new UnsupportedOperationException(method.getName());
+                    }
+                }
+        );
+
+        try (TableReader reader = engine.getReader(sourceTable);
+             SqlCompiler compiler = engine.getSqlCompiler()) {
+            final TableRecordMetadata targetMeta = reader.getMetadata();
+            final TableWriterAPI writer = (TableWriterAPI) Proxy.newProxyInstance(
+                    TableWriterAPI.class.getClassLoader(),
+                    new Class[]{TableWriterAPI.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "getUncommittedRowCount" -> uncommittedRows[0];
+                        case "setBatchOrdered" -> null;
+                        case "setBatchAdaptive" -> {
+                            stats.sawSetBatchAdaptive = true;
+                            yield null;
+                        }
+                        case "getColumnarRowAppender" -> appender;
+                        case "getMetadata" -> targetMeta;
+                        case "commitWithRoleFence" -> {
+                            stats.commits++;
+                            uncommittedRows[0] = 0;
+                            uncommittedCost[0] = 0;
+                            yield null;
+                        }
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    }
+            );
+            final IntList writerIndexes = new IntList();
+            for (int i = 0, n = targetMeta.getColumnCount(); i < n; i++) {
+                writerIndexes.add(targetMeta.getColumnMetadata(i).getOriginalWriterIndex());
+            }
+            final CompiledQuery cq = compiler.compile("SELECT ts, x FROM " + sourceTable, sqlExecutionContext);
+            try (RecordCursorFactory factory = cq.getRecordCursorFactory();
+                 PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, RecordCursorFactory.SCAN_DIRECTION_FORWARD)) {
+                stats.copiedRows = InsertAsSelectOperationImpl.copyPageFrames(
+                        sqlExecutionContext,
+                        writer,
+                        factory,
+                        cursor,
+                        writerIndexes,
+                        targetMeta.getTimestampIndex(),
+                        true,
+                        batchSize,
+                        -1,
+                        null
+                );
+            }
+        }
+    }
+
+    private static final class AdaptiveCopyStats {
+        int attempts;
+        int commits;
+        long copiedRows;
+        long copiedSum;
+        int minCount = Integer.MAX_VALUE;
+        boolean sawSetBatchAdaptive;
     }
 }

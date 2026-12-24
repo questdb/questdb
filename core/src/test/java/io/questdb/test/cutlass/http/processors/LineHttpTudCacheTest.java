@@ -501,6 +501,52 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRenameAfterPartialCommitReturns409() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE b (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tokenA = engine.verifyTableName("a");
+            final AtomicInteger renamed = new AtomicInteger();
+            try (WalWriter writerA = engine.getWalWriter(tokenA)) {
+                writerA.setPreCommitValidator((txnType, dedupMode, txnMinTs, txnMaxTs) -> {
+                    if (renamed.compareAndSet(0, 1)) {
+                        try {
+                            execute("RENAME TABLE b TO b_renamed");
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                });
+            }
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            try (LineHttpProcessorState state = new LineHttpProcessorState(1024, 1024, engine, lineConfig)) {
+                state.of(1, CommonUtils.TIMESTAMP_UNIT_MICROS, AllowAllSecurityContext.INSTANCE);
+                final String payload = "a x=1i " + micros("2024-09-10T00:00")
+                        + "\nb x=2i " + micros("2024-09-10T00:00") + "\n";
+                final long lo = TestUtils.toMemory(payload);
+                try {
+                    state.parse(lo, lo + payload.length());
+                    state.onMessageComplete();
+                } finally {
+                    Unsafe.free(lo, payload.length(), MemoryTag.NATIVE_DEFAULT);
+                }
+                Assert.assertTrue(state.isOk());
+                state.commit();
+                Assert.assertEquals(1, renamed.get());
+                Assert.assertEquals(409, state.getHttpResponseCode());
+            } finally {
+                try (WalWriter cleanup = engine.getWalWriter(tokenA)) {
+                    cleanup.setPreCommitValidator(null);
+                }
+            }
+            drainWalQueue();
+            assertRowCount("a", 1);
+            assertRowCount("b_renamed", 0);
+        });
+    }
+
+    @Test
     public void testResetAndDistressedClearReleaseFreedEntries() throws Exception {
         // Only writer closes that succeed: when a free throws, reset() and clear() stop at
         // that entry and do not clear the table map.

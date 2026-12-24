@@ -6859,6 +6859,10 @@ public class CairoEngine implements Closeable, WriterSource {
         return token;
     }
 
+    protected @Nullable Object announceDeltaCommand(TableToken tableToken) {
+        return null;
+    }
+
     /**
      * Role gate for REBASE WAL. OSS has no replica concept, so the {@code INTO} (replica) variant is
      * rejected here; the enterprise engine overrides this to require a read-only replica for the
@@ -6868,6 +6872,10 @@ public class CairoEngine implements Closeable, WriterSource {
         if (replicaVariant) {
             throw CairoException.nonCritical().put("REBASE WAL INTO is only supported on a read-only replica");
         }
+    }
+
+    protected boolean awaitDeltaPublicationReady(TableToken tableToken, long deadlineNanos) {
+        return false;
     }
 
     protected void clearDdlListener() {
@@ -6984,6 +6992,9 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     protected void reapLiveView(@Transient Path path, TableToken tableToken) {
         dropTableOrViewOrMatView(path, tableToken);
+    }
+
+    protected void withdrawDeltaCommand(@Nullable Object commandHandle) {
     }
 
 }

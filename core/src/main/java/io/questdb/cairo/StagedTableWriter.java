@@ -48,6 +48,15 @@ public interface StagedTableWriter {
     boolean tryAcquireStagedPublication();
 
     /**
+     * Non-blocking attempt to acquire exclusive publication ownership; when
+     * {@code bypassWaitingCommands} is {@code true}, the commit does not yield behind waiting
+     * DDL commands (used by mixed non-WAL + Delta transactions that already hold a non-WAL writer).
+     */
+    default boolean tryAcquireStagedPublication(boolean bypassWaitingCommands) {
+        return tryAcquireStagedPublication();
+    }
+
+    /**
      * Releases an acquired (but not yet staged) exclusive publication handle without discarding
      * the prepared transaction.
      */
@@ -60,6 +69,15 @@ public interface StagedTableWriter {
      * {@link CairoException} when the engine becomes read-only.
      */
     void awaitStagedPublicationRetry(long deadlineNanos);
+
+    /**
+     * Waits outside all exclusive writers and role locks for contention or Run pressure to clear;
+     * when {@code bypassWaitingCommands} is {@code true}, parks only for an active writer or Run
+     * pressure without yielding behind waiting DDL commands.
+     */
+    default void awaitStagedPublicationRetry(long deadlineNanos, boolean bypassWaitingCommands) {
+        awaitStagedPublicationRetry(deadlineNanos);
+    }
 
     /**
      * Stages the prepared transaction under the held exclusive writer (outside the role-switch

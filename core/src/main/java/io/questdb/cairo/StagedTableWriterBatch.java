@@ -25,7 +25,6 @@
 package io.questdb.cairo;
 
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
-import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -106,7 +105,7 @@ public final class StagedTableWriterBatch<T> {
             CairoEngine engine,
             boolean ignoreDropped,
             @Nullable ObjList<T> droppedSink,
-            boolean pinCarrierThread,
+            boolean bypassWaitingCommands,
             CommitCallback<T> callback
     ) throws Throwable {
         final boolean hadStaged = count > 0;
@@ -114,7 +113,7 @@ public final class StagedTableWriterBatch<T> {
         try {
             if (hadStaged) {
                 sortAndCheckDuplicates();
-                acquireAndStage(engine, ignoreDropped, droppedSink, pinCarrierThread, callback);
+                acquireAndStage(engine, ignoreDropped, droppedSink, bypassWaitingCommands, callback);
                 if (count == 0) {
                     callback.onAllStagedDropped();
                     return;
@@ -201,6 +200,7 @@ public final class StagedTableWriterBatch<T> {
             CairoEngine engine,
             boolean ignoreDropped,
             @Nullable ObjList<T> droppedSink,
+            boolean bypassWaitingCommands,
             CommitCallback<T> callback
     ) {
         final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
@@ -216,7 +216,7 @@ public final class StagedTableWriterBatch<T> {
                 final StagedTableWriter dw = entries.getQuick(i).writer;
                 final boolean acquired;
                 try {
-                    acquired = dw.tryAcquireStagedPublication();
+                    acquired = dw.tryAcquireStagedPublication(bypassWaitingCommands);
                 } catch (CairoException ex) {
                     if (ignoreDropped && ex.isTableDropped()) {
                         for (int j = acquiredCount - 1; j >= 0; j--) {
@@ -245,7 +245,7 @@ public final class StagedTableWriterBatch<T> {
                 entries.getQuick(i).writer.releaseAcquiredStagedPublication();
             }
             try {
-                blocker.awaitStagedPublicationRetry(deadline);
+                blocker.awaitStagedPublicationRetry(deadline, bypassWaitingCommands);
             } catch (CairoException ex) {
                 if (ignoreDropped && ex.isTableDropped()) {
                     final int idx = indexOfWriter(blocker);
@@ -268,22 +268,10 @@ public final class StagedTableWriterBatch<T> {
             CairoEngine engine,
             boolean ignoreDropped,
             @Nullable ObjList<T> droppedSink,
-            boolean pinCarrierThread,
+            boolean bypassWaitingCommands,
             CommitCallback<T> callback
     ) {
-        if (pinCarrierThread) {
-            // WriterPool checks owning OS thread id on close; prevent carrier migration while a non-WAL
-            // TableWriter is parked alongside staged writers.
-            final SuspensionScope.CarrierScope scope = SuspensionScope.scope();
-            final SuspensionScope.Mode previousMode = SuspensionScope.enterBlocking(scope);
-            try {
-                acquireAll(engine, ignoreDropped, droppedSink, callback);
-            } finally {
-                SuspensionScope.restoreMode(scope, previousMode);
-            }
-        } else {
-            acquireAll(engine, ignoreDropped, droppedSink, callback);
-        }
+        acquireAll(engine, ignoreDropped, droppedSink, bypassWaitingCommands, callback);
         for (int i = 0; i < count; ) {
             if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();

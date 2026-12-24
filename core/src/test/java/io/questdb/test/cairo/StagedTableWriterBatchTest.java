@@ -76,6 +76,23 @@ public class StagedTableWriterBatchTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBypassWaitingCommandsForwardsFlagWithoutBlockingCarrier() throws Throwable {
+        final Writer writer = new Writer(1, Fail.BUSY_ONCE);
+        batch.addPrepared(writer, new TableToken("t1", "t1~1", null, 1, true, false, false), "t1");
+        final SuspensionScope.CarrierScope scope = SuspensionScope.scope();
+        final SuspensionScope.Mode previous = SuspensionScope.enter(SuspensionScope.Mode.FIBER);
+        try {
+            batch.execute(engine, false, null, true, callback);
+        } finally {
+            SuspensionScope.restoreMode(scope, previous);
+        }
+        Assert.assertTrue(writer.sawAcquireBypass);
+        Assert.assertTrue(writer.sawWaitBypass);
+        Assert.assertTrue("mixed commit must not switch carrier to blocking mode", writer.fiberModeDuringWait);
+        Assert.assertEquals("acquire1;wait1;acquire1;stage1;wal;accept1;finish1;", log.toString());
+    }
+
+    @Test
     public void testDropAbortsTheBatchUnlessIgnored() {
         add(1, Fail.NONE);
         add(2, Fail.STAGE);
@@ -169,7 +186,10 @@ public class StagedTableWriterBatchTest extends AbstractCairoTest {
         private final Fail fail;
         private final int id;
         private boolean accepted;
+        private boolean fiberModeDuringWait;
         private boolean isBusy;
+        private boolean sawAcquireBypass;
+        private boolean sawWaitBypass;
 
         private Writer(int id, Fail fail) {
             this.id = id;
@@ -190,6 +210,13 @@ public class StagedTableWriterBatchTest extends AbstractCairoTest {
 
         @Override
         public void awaitStagedPublicationRetry(long deadlineNanos) {
+            awaitStagedPublicationRetry(deadlineNanos, false);
+        }
+
+        @Override
+        public void awaitStagedPublicationRetry(long deadlineNanos, boolean bypassWaitingCommands) {
+            sawWaitBypass = bypassWaitingCommands;
+            fiberModeDuringWait = SuspensionScope.isFiberMode();
             step("wait", Fail.WAIT);
             isBusy = false;
         }
@@ -221,6 +248,12 @@ public class StagedTableWriterBatchTest extends AbstractCairoTest {
 
         @Override
         public boolean tryAcquireStagedPublication() {
+            return tryAcquireStagedPublication(false);
+        }
+
+        @Override
+        public boolean tryAcquireStagedPublication(boolean bypassWaitingCommands) {
+            sawAcquireBypass = bypassWaitingCommands;
             step("acquire", Fail.ACQUIRE);
             return !isBusy;
         }

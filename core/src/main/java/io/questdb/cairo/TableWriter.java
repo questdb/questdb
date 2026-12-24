@@ -7032,10 +7032,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
-    /**
-     * Builds the index of every Delta partition's catalog at {@code seqTxn}, before {@code _meta} names it, so a
-     * reader that sees the index finds it in every partition.
-     */
     private void addColumnToMeta(
             CharSequence columnName,
             int columnType,

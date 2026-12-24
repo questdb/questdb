@@ -59,16 +59,28 @@ public final class DeltaTableCoordinator {
     }
 
     public static boolean isPublicationRetry(Throwable th) {
-        return th == PublicationRetry.INSTANCE;
+        return th instanceof PublicationRetry;
     }
 
     /**
      * Signal thrown when a Delta publication or DDL barrier must wait for contention or Run
      * pressure while holding {@link CairoEngine#getRoleSwitchReadLock()}. Caught by the outermost
-     * {@link #runUnderRoleFence} holder so the read lock is never held across waits.
+     * {@link #runUnderRoleFence} holder so the read lock is released across waits (except for
+     * {@code ADD INDEX} builds over compacted bases, which hold the read lock while remaining
+     * interruptible by a role switch).
      */
     public static RuntimeException publicationRetry() {
-        return PublicationRetry.INSTANCE;
+        return PublicationRetry.ANONYMOUS;
+    }
+
+    /**
+     * Signal thrown when a Delta command must wait for {@code targetToken}'s active writer or
+     * publication outside {@link CairoEngine#getRoleSwitchReadLock()}. The outermost
+     * {@link #runUnderRoleFence} holder announces the waiting command on {@code targetToken} so
+     * new commits yield until the command completes.
+     */
+    public static RuntimeException publicationRetry(TableToken targetToken) {
+        return new PublicationRetry(targetToken);
     }
 
     /**
@@ -98,37 +110,19 @@ public final class DeltaTableCoordinator {
                 && create.getSelectText() != null) {
             return op.execute(sqlExecutionContext, eventSubSequence);
         }
-        final boolean outerRoleLockHeld = SuspensionScope.hasAnyRoleSwitchLock();
-        final Lock lock = engine.getRoleSwitchReadLock();
-        final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
-        while (true) {
-            lock.lock();
-            boolean retry = false;
-            try {
-                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-                // lock around the REPLICA flag publish. op.execute() runs inside the read hold so the flip
-                // cannot interleave (its write acquire waits), while other commits share the read side.
-                if (engine.isReadOnlyMode()
-                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
-                    throw CairoException.readOnlyAccess();
-                }
-                return op.execute(sqlExecutionContext, eventSubSequence);
-            } catch (Throwable th) {
-                if (!outerRoleLockHeld && isPublicationRetry(th)) {
-                    retry = true;
-                } else {
-                    throw th;
-                }
-            } finally {
-                lock.unlock();
-            }
-            if (retry) {
-                if (System.nanoTime() - deadline >= 0) {
-                    throw EntryUnavailableException.instance("Delta publication");
-                }
-                WalTxnFiberWait.sleepOrPark(engine, 10);
-            }
-        }
+        return runUnderRoleFence(
+                () -> {
+                    // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
+                    // lock around the REPLICA flag publish. op.execute() runs inside the read hold so the flip
+                    // cannot interleave (its write acquire waits), while other commits share the read side.
+                    if (engine.isReadOnlyMode()
+                            && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
+                        throw CairoException.readOnlyAccess();
+                    }
+                    return op.execute(sqlExecutionContext, eventSubSequence);
+                },
+                null
+        );
     }
 
     // A Delta table sequences its rename through its own writer, like any other structural change.
@@ -146,36 +140,61 @@ public final class DeltaTableCoordinator {
     /**
      * Executes {@code action} under {@link CairoEngine#getRoleSwitchReadLock()}. When this is the
      * outermost role-switch read-lock holder and {@code action} signals {@link #publicationRetry()},
-     * unlocks the fence, runs {@code onRetry} outside the lock, and retries until
+     * unlocks the fence, announces any waiting command target, runs {@code onRetry} (or waits for
+     * publication release when {@code onRetry} is null) outside the lock, and retries until
      * {@code cairo.writer.async.command.max.timeout}. Nested callers let the signal propagate to
      * the outermost holder so waits never run with any role-switch read lock held.
      */
     public <T, E extends Throwable> T runUnderRoleFence(
             RoleFenceAction<T, E> action,
-            Runnable onRetry
+            @Nullable Runnable onRetry
     ) throws E {
         final boolean outerRoleLockHeld = SuspensionScope.hasAnyRoleSwitchLock();
         final Lock lock = engine.getRoleSwitchReadLock();
         final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
-        while (true) {
-            lock.lock();
-            boolean retry = false;
-            try {
-                return action.run();
-            } catch (Throwable th) {
-                if (!outerRoleLockHeld && isPublicationRetry(th)) {
-                    retry = true;
-                } else {
-                    throw th;
+        int announcedTableId = -1;
+        Object announcedHandle = null;
+        try {
+            while (true) {
+                lock.lock();
+                PublicationRetry retry = null;
+                try {
+                    return action.run();
+                } catch (Throwable th) {
+                    if (!outerRoleLockHeld && th instanceof PublicationRetry pr) {
+                        retry = pr;
+                    } else {
+                        throw th;
+                    }
+                } finally {
+                    lock.unlock();
                 }
-            } finally {
-                lock.unlock();
-            }
-            if (retry) {
                 if (System.nanoTime() - deadline >= 0) {
                     throw EntryUnavailableException.instance("Delta publication");
                 }
-                onRetry.run();
+                final TableToken targetToken = retry.targetToken;
+                if (targetToken != null) {
+                    if (announcedHandle != null && announcedTableId != targetToken.getTableId()) {
+                        engine.withdrawDeltaCommand(announcedHandle);
+                        announcedHandle = null;
+                        announcedTableId = -1;
+                    }
+                    if (announcedHandle == null) {
+                        announcedHandle = engine.announceDeltaCommand(targetToken);
+                        if (announcedHandle != null) {
+                            announcedTableId = targetToken.getTableId();
+                        }
+                    }
+                }
+                if (onRetry != null) {
+                    onRetry.run();
+                } else if (targetToken == null || !engine.awaitDeltaPublicationReady(targetToken, deadline)) {
+                    WalTxnFiberWait.sleepOrPark(engine, 10);
+                }
+            }
+        } finally {
+            if (announcedHandle != null) {
+                engine.withdrawDeltaCommand(announcedHandle);
             }
         }
     }
@@ -202,10 +221,12 @@ public final class DeltaTableCoordinator {
     }
 
     private static final class PublicationRetry extends RuntimeException {
-        private static final PublicationRetry INSTANCE = new PublicationRetry();
+        private static final PublicationRetry ANONYMOUS = new PublicationRetry(null);
+        private final @Nullable TableToken targetToken;
 
-        private PublicationRetry() {
+        private PublicationRetry(@Nullable TableToken targetToken) {
             super(null, null, false, false);
+            this.targetToken = targetToken;
         }
     }
 }

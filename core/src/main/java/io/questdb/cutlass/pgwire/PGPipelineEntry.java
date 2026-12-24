@@ -48,7 +48,6 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.WalWriter;
-import io.questdb.cairo.wal.seq.WalTxnFiberWait;
 import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
@@ -1672,7 +1671,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         engine.execute(sqlText, sqlExecutionContext);
                         return null;
                     },
-                    () -> WalTxnFiberWait.sleepOrPark(engine, 10)
+                    null
             );
         } finally {
             engine.getMetrics().pgWireMetrics().markComplete();

@@ -553,7 +553,6 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     while (!isTerminating && ((finishedAll = microClock.getTicks() <= timeLimit) || firstRun) && transactionLogCursor.hasNext()) {
                         firstRun = false;
                         final int walId = transactionLogCursor.getWalId();
-                        WalUtils.checkWalId(walId);
                         final int segmentId = transactionLogCursor.getSegmentId();
                         final long segmentTxn = transactionLogCursor.getSegmentTxn();
                         final long commitTimestamp = transactionLogCursor.getCommitTimestamp();
@@ -566,6 +565,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                     .put("unexpected sequencer transaction, expected ").put(writer.getAppliedSeqTxn() + 1)
                                     .put(" but was ").put(seqTxn);
                         }
+                        WalUtils.checkWalId(walId, tableToken, seqTxn);
 
                         switch (walId) {
                             case METADATA_WALID:

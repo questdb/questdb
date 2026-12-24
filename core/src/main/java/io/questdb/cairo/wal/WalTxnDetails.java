@@ -135,12 +135,12 @@ public class WalTxnDetails implements QuietCloseable {
         long max = Long.MIN_VALUE, min = Long.MAX_VALUE;
         int txn = 0;
         for (; txn < txnCount && transactionLogCursor.hasNext(); txn++) {
-            // Validate before packing: unknown control kinds must not become zero-row barriers.
+            // An unknown control kind is a zero-row barrier here so intact transactions before it apply first;
+            // the apply loop validates walId once the record reaches the head of the queue.
             int walId = transactionLogCursor.getWalId();
             if (transactionLogCursor.isPacked()) {
                 throw CairoException.nonCritical().put("event pack replay is not enabled");
             }
-            checkWalId(walId);
             long long1 = Numbers.encodeLowHighInts(transactionLogCursor.getSegmentId(), walId - MIN_WAL_ID);
             max = Math.max(max, long1);
             min = Math.min(min, long1);

@@ -130,6 +130,31 @@ public class CreateTableDedupTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAlterTableDedupEnableRejectsArrayKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE arr_wal (ts TIMESTAMP, arr DOUBLE[], v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            assertException(
+                    "ALTER TABLE arr_wal DEDUP ENABLE UPSERT KEYS(ts, arr)",
+                    49,
+                    "deduplicate key column cannot be of ARRAY type [column=arr]"
+            );
+            final TableToken token = engine.verifyTableName("arr_wal");
+            final AlterOperationBuilder builder = new AlterOperationBuilder();
+            builder.ofDedupEnable(1, token, TableUtils.DEDUP_MODE_UPSERT);
+            builder.setDedupKeyFlag(0);
+            builder.setDedupKeyFlag(1);
+            try (TableWriter writer = getWriter(token);
+                 AlterOperation op = builder.build()) {
+                final CairoException ex = Assert.assertThrows(
+                        CairoException.class,
+                        () -> op.validateDedupEnable(writer.getMetadata())
+                );
+                TestUtils.assertContains(ex.getFlyweightMessage(), "deduplicate key column cannot be of ARRAY type [table=arr_wal, column=arr]");
+            }
+        });
+    }
+
+    @Test
     public void testAlterTableDedupSkipAndBack() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
