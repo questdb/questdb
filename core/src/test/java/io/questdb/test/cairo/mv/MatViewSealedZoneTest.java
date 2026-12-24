@@ -1319,17 +1319,96 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFullRefreshKeepingSealedPartitionCatchesUpWithBase() throws Exception {
+        // The MANUAL view has not taken the base's last two rows: one lies on the day before the view's first day, the
+        // other on the day after its last day. The view's 2024-01-02 is sealed, so a full refresh does not truncate the
+        // view. The refresh covers the base's range as well as the view's own, so the view gets both rows.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH MANUAL");
+            drainWalAndMatViewQueues();
+            seal("price_1h", "2024-01-02");
+            execute("INSERT INTO base VALUES ('z', 0.5, '2023-12-31T00:10:00.000000Z'), ('e', 5.0, '2024-01-05T00:10:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertViewRows("price_1h", FOUR_DAYS);
+            assertAppliedTruncates("price_1h", 0, 0, () -> {
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainWalAndMatViewQueues();
+            });
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2023-12-31T00:00:00.000000Z\tz\t0.5
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    2024-01-05T00:00:00.000000Z\te\t5.0
+                    """);
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2023-12-31\tfalse
+                    2024-01-01\tfalse
+                    2024-01-02\ttrue
+                    2024-01-03\tfalse
+                    2024-01-04\tfalse
+                    2024-01-05\tfalse
+                    """);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testFullRefreshKeepsSealedLastPartition() throws Exception {
+        // The view's last partition is its only read-only one. A full refresh finds it there too and does not truncate
+        // the view: of the two days that the base dropped, it keeps the sealed one and removes the other.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            seal("price_1h", "2024-01-04");
+            execute("ALTER TABLE base DROP PARTITION LIST '2024-01-03', '2024-01-04'");
+            drainWalAndMatViewQueues();
+            assertViewRows("price_1h", FOUR_DAYS);
+            assertAppliedTruncates("price_1h", 0, 0, () -> {
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainWalAndMatViewQueues();
+            });
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-01\tfalse
+                    2024-01-02\tfalse
+                    2024-01-04\ttrue
+                    """);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
+        });
+    }
+
+    @Test
     public void testFullRefreshKeepsSealedPartition() throws Exception {
-        // The base drops the days 2024-01-01 and 2024-01-02, and the view keeps their rows. The view's 2024-01-01 is
-        // sealed. A full refresh does not truncate the view: it keeps the sealed day, recomputes the rest from the
-        // base, and removes the rows of 2024-01-02, which the base no longer holds, as the truncate would.
+        // The base drops the days 2024-01-01, 2024-01-02 and 2024-01-05, its first two and its last, and the view keeps
+        // their rows. The view's 2024-01-01 is sealed. A full refresh does not truncate the view: it keeps the sealed
+        // day, recomputes the rest from the base, and removes the rows of 2024-01-02 and 2024-01-05, which the base no
+        // longer holds, as the truncate would. Once a TRUNCATE has emptied the base, the next full refresh removes all
+        // rows but those of the sealed day.
         assertMemoryLeak(() -> assertFullRefreshKeepsSealedPartition(null));
+    }
+
+    @Test
+    public void testFullRefreshKeepsSealedPartitionOfPeriodView() throws Exception {
+        // A full refresh of a period view, whose five days are all complete periods, does not truncate it either.
+        assertMemoryLeak(() -> assertFullRefreshKeepsSealedPartition("SET REFRESH IMMEDIATE PERIOD (LENGTH 1d)"));
     }
 
     @Test
     public void testFullRefreshKeepsSealedPartitionWithRefreshLimit() throws Exception {
         // REFRESH LIMIT keeps a full refresh from truncating the view, and the sealed partition stays as without it.
-        assertMemoryLeak(() -> assertFullRefreshKeepsSealedPartition("30 DAYS"));
+        assertMemoryLeak(() -> assertFullRefreshKeepsSealedPartition("SET REFRESH LIMIT 30 DAYS"));
     }
 
     @Test
@@ -1337,7 +1416,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         // cairo.mat.view.refresh.limit.wall.clock.enabled makes a full refresh of a view with REFRESH LIMIT truncate
         // the view, but not one with a read-only partition.
         setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
-        assertMemoryLeak(() -> assertFullRefreshKeepsSealedPartition("30 DAYS"));
+        assertMemoryLeak(() -> assertFullRefreshKeepsSealedPartition("SET REFRESH LIMIT 30 DAYS"));
     }
 
     @Test
@@ -1845,6 +1924,44 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 assertViewValid(view);
                 assertViewCaughtUp(view);
             }
+        });
+    }
+
+    @Test
+    public void testIncrementalRefreshEndingAtEdgeOfSealedPartition() throws Exception {
+        // Two late batches end exactly at an edge of the sealed 2024-01-02. The bucket that starts where the day ends
+        // sits in the writable 2024-01-03, and the refresh writes it. The bucket that starts where the day starts sits
+        // in the sealed day, and the refresh leaves it out.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            seal("price_1h", "2024-01-02");
+            long viewTxns = walTxnCount("price_1h");
+            execute("INSERT INTO base VALUES ('b', 22.0, '2024-01-02T00:20:00.000000Z'), ('x', 30.0, '2024-01-03T00:00:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertViewTxns("price_1h", viewTxns, """
+                    minTimestamp\tmaxTimestamp\trowCount
+                    \t\tnull
+                    2024-01-03T00:00:00.000000Z\t2024-01-03T00:00:00.000000Z\t2
+                    """);
+
+            viewTxns = walTxnCount("price_1h");
+            execute("INSERT INTO base VALUES ('a', 11.0, '2024-01-01T00:20:00.000000Z'), ('x', 20.0, '2024-01-02T00:00:00.000000Z')");
+            drainWalAndMatViewQueues();
+            assertViewTxns("price_1h", viewTxns, """
+                    minTimestamp\tmaxTimestamp\trowCount
+                    \t\tnull
+                    2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:00.000000Z\t1
+                    """);
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t11.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-03T00:00:00.000000Z\tx\t30.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
         });
     }
 
@@ -3982,15 +4099,19 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         assertViewValid("price_1h");
     }
 
-    private void assertFullRefreshKeepsSealedPartition(String refreshLimit) throws Exception {
-        currentMicros = parseFloorPartialTimestamp("2024-01-05T00:00:00.000000Z");
+    // Runs the view's ALTER, if any, and then two full refreshes, see testFullRefreshKeepsSealedPartition(). At the
+    // first one, the view's newest row lies past the end of the base, five hours into its day, so that only a refresh
+    // up to the row itself removes it.
+    private void assertFullRefreshKeepsSealedPartition(@Nullable String alter) throws Exception {
+        currentMicros = parseFloorPartialTimestamp("2024-01-06T00:00:00.000000Z");
         createBaseAndView();
-        if (refreshLimit != null) {
-            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT " + refreshLimit);
-            drainWalAndMatViewQueues();
+        execute("INSERT INTO base VALUES ('e', 5.0, '2024-01-05T05:10:00.000000Z')");
+        if (alter != null) {
+            execute("ALTER MATERIALIZED VIEW price_1h " + alter);
         }
+        drainWalAndMatViewQueues();
         seal("price_1h", "2024-01-01");
-        execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01', '2024-01-02'");
+        execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01', '2024-01-02', '2024-01-05'");
         execute("INSERT INTO base VALUES ('c', 33.0, '2024-01-03T00:20:00.000000Z')");
         drainWalAndMatViewQueues();
         assertViewRows("price_1h", """
@@ -3999,6 +4120,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 2024-01-02T00:00:00.000000Z\tb\t2.0
                 2024-01-03T00:00:00.000000Z\tc\t33.0
                 2024-01-04T00:00:00.000000Z\td\t4.0
+                2024-01-05T05:00:00.000000Z\te\t5.0
                 """);
 
         // a truncate would leave the same rows: it keeps the sealed day, and the refresh writes the others again
@@ -4006,17 +4128,37 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             execute("REFRESH MATERIALIZED VIEW price_1h FULL");
             drainWalAndMatViewQueues();
         });
-        assertViewRows("price_1h", """
+        final String rebuiltRows = """
                 ts\tsym\tprice
                 2024-01-01T00:00:00.000000Z\ta\t1.0
                 2024-01-03T00:00:00.000000Z\tc\t33.0
                 2024-01-04T00:00:00.000000Z\td\t4.0
-                """);
+                """;
+        assertViewRows("price_1h", rebuiltRows);
         assertPartitions("price_1h", """
                 name\treadOnly
                 2024-01-01\ttrue
                 2024-01-03\tfalse
                 2024-01-04\tfalse
+                """);
+        assertViewValid("price_1h");
+        assertViewCaughtUp("price_1h");
+
+        // the TRUNCATE of the base leaves the view's rows in place, so it is the full refresh that removes them
+        execute("TRUNCATE TABLE base");
+        drainWalAndMatViewQueues();
+        assertViewRows("price_1h", rebuiltRows);
+        assertAppliedTruncates("price_1h", 0, 0, () -> {
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+        });
+        assertViewRows("price_1h", """
+                ts\tsym\tprice
+                2024-01-01T00:00:00.000000Z\ta\t1.0
+                """);
+        assertPartitions("price_1h", """
+                name\treadOnly
+                2024-01-01\ttrue
                 """);
         assertViewValid("price_1h");
         assertViewCaughtUp("price_1h");
