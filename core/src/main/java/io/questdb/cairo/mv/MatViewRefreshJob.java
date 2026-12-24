@@ -3718,6 +3718,15 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                                 authRefusedMarker = pendingMarker;
                                 return;
                             }
+                            if (ex.getErrno() == CairoException.SEQUENCER_LOG_LOST) {
+                                // The view's WAL takes no writes until the view is created again, so it is invalid in
+                                // memory only. A marker left pending would queue this task for ever.
+                                LOG.error().$("could not persist materialized view invalidation [view=").$(viewToken)
+                                        .$(", reason=").$safe(pendingInvalidationReason).$(", ex=").$((Throwable) ex).I$();
+                                viewState.markAsInvalid(pendingInvalidationReason);
+                                viewState.clearPendingInvalidationReason();
+                                return;
+                            }
                             if (!handleErrorRetryRefresh(ex, viewToken, null, null)) {
                                 throw ex;
                             }

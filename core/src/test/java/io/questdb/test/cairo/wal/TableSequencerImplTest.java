@@ -578,6 +578,32 @@ public class TableSequencerImplTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReloadFailureDoesNotOutlastItsCause() throws Exception {
+        final AtomicBoolean isLogOpenFailing = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRWExisting(LPSZ name) {
+                return isLogOpenFailing.get() && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME) ? -1 : super.openRWExisting(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES (1, 1)");
+            final TableToken tableToken = engine.verifyTableName("t");
+
+            isLogOpenFailing.set(true);
+            Assert.assertThrows(CairoException.class, () -> engine.getTableSequencerAPI().reload(tableToken));
+            isLogOpenFailing.set(false);
+
+            // The closed log is not used again.
+            Assert.assertEquals(1, engine.getTableSequencerAPI().lastTxn(tableToken));
+            execute("INSERT INTO t VALUES (2, 2)");
+            drainWalQueue();
+            assertQuery("SELECT x FROM t").noLeakCheck().expectSize().returns("x\n1\n2\n");
+        });
+    }
+
+    @Test
     public void testReloadRebuildsSequencerMetaAheadOfTxnLogV1() throws Exception {
         testReloadRebuildsSequencerMetaAheadOfTxnLog();
     }

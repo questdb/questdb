@@ -2716,6 +2716,16 @@ public class CairoEngine implements Closeable, WriterSource {
         return localDurabilityPolicyVersion.get();
     }
 
+    /**
+     * What to do with an object that has applied transactions but lost its sequencer log, for the error that refuses it
+     * a WAL writer. Null lets the writer go on.
+     */
+    public @Nullable String getLostLogAdvice(TableToken tableToken) {
+        return tableToken.isView() || tableToken.isMatView() || tableToken.isLiveView()
+                ? "drop the view and create it again"
+                : "copy the rows into a new table, drop this one and rename the copy, or use SUSPEND WAL and REBASE WAL";
+    }
+
     public @NotNull MatViewStateStore getMatViewStateStore() {
         return matViewStateStore;
     }

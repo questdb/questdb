@@ -2660,6 +2660,27 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testInvalidationOfViewWithLostLogDoesNotRepeat() throws Exception {
+        // A power loss in NOSYNC can leave zeros. The view's WAL then refuses the write of the invalid state.
+        assertMemoryLeak(() -> {
+            final MatViewFixture fixture = createAutoPriceViewFixture();
+            drainWalAndMatViewQueues();
+            engine.releaseAllWalWriters();
+            engine.getTableSequencerAPI().releaseAll();
+            final java.nio.file.Path log = java.nio.file.Paths.get(
+                    configuration.getDbRoot(), fixture.viewToken().getDirName(), WalUtils.SEQ_DIR, WalUtils.TXNLOG_FILE_NAME);
+            java.nio.file.Files.write(log, new byte[(int) java.nio.file.Files.size(log)]);
+
+            execute("RENAME TABLE base_price TO base_price2");
+            drainWalAndMatViewQueues();
+
+            Assert.assertTrue(fixture.state().isInvalid());
+            Assert.assertEquals("base table is dropped or renamed", fixture.state().getInvalidationReasonForReport());
+            Assert.assertFalse(fixture.state().hasPendingInvalidationReason());
+        });
+    }
+
+    @Test
     public void testInvalidateSuspendedBetweenGateAndAcquireRetainsMarker() throws Exception {
         assertMemoryLeak(() -> {
             final MatViewFixture fixture = createAutoPriceViewFixture();
