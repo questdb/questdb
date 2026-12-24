@@ -55,6 +55,8 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.NotNull;
 
+import java.util.concurrent.locks.Lock;
+
 public class LineHttpTudCache implements QuietCloseable {
     private final boolean autoCreateNewColumns;
     private final boolean autoCreateNewTables;
@@ -249,7 +251,12 @@ public class LineHttpTudCache implements QuietCloseable {
                     throw parseException.of("decimal columns must be created manually", columnName);
                 }
             }
-            tableToken = engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+            final Lock lock = engine.acquireWriteFence();
+            try {
+                tableToken = engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+            } finally {
+                lock.unlock();
+            }
         }
         // A mat view with a REFRESH LIMIT accepts direct backfill into its frozen zone,
         // so it is the one non-TABLE kind this gate lets through.

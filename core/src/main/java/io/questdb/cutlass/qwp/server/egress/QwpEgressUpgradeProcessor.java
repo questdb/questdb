@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.sql.InsertOperation;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.OperationFuture;
@@ -93,6 +94,8 @@ import io.questdb.std.Zstd;
 import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.TestOnly;
+
+import java.util.concurrent.locks.Lock;
 
 /**
  * HTTP request processor for the QWP egress endpoint at {@code /read/v1}.
@@ -1257,12 +1260,35 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 }
                 break;
             }
-            case CompiledQuery.DROP:
             case CompiledQuery.CREATE_TABLE:
-            case CompiledQuery.CREATE_TABLE_AS_SELECT:
             case CompiledQuery.CREATE_MAT_VIEW:
             case CompiledQuery.CREATE_LIVE_VIEW:
             case CompiledQuery.CREATE_VIEW: {
+                try (Operation op = cq.getOperation()) {
+                    final OperationFuture fut;
+                    final Lock lock = engine.isReadOnlyMode() && isNameTaken(op) ? null : engine.acquireWriteFence();
+                    try {
+                        fut = op.execute(sqlCtx, state.getEventSubSequence());
+                    } finally {
+                        if (lock != null) {
+                            lock.unlock();
+                        }
+                    }
+                    try (fut) {
+                        awaitOperation(fut);
+                    }
+                }
+                break;
+            }
+            case CompiledQuery.CREATE_TABLE_AS_SELECT:
+                // No fence around the statement, or a demote would wait for the whole copy. The create of the table and
+                // each commit into a WAL table take their own.
+                if (engine.isReadOnlyMode() && !isNameTaken(cq.getOperation())) {
+                    Misc.free(cq.getOperation());
+                    throw CairoException.readOnlyAccess();
+                }
+                // fall through
+            case CompiledQuery.DROP: {
                 try (
                         Operation op = cq.getOperation();
                         OperationFuture fut = op.execute(sqlCtx, state.getEventSubSequence())
@@ -1293,6 +1319,15 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             }
         }
         sendExecDone(context, state, requestId, type, rowsAffected);
+    }
+
+    /**
+     * Whether the name that the CREATE statement asks for is taken. The statement then changes nothing, so a replica
+     * runs it: IF NOT EXISTS succeeds, any other form fails with its own error. False for a live view, whose create is
+     * authorized before it looks at the name.
+     */
+    private boolean isNameTaken(Operation op) {
+        return op instanceof TableStructure struct && engine.getTableTokenIfExists(struct.getTableName()) != null;
     }
 
     private void finalizeHandshake(HttpConnectionContext context, QwpEgressProcessorState state) {

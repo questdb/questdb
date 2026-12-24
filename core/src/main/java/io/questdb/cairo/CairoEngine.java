@@ -1587,6 +1587,22 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Takes the role-switch fence for a client's write that a replica must not store: a commit, a new table or a new
+     * column. Until the caller unlocks the returned lock, a demote waits for the write.
+     *
+     * @throws CairoException a read-only refusal when the node is, or just became, read-only
+     */
+    public Lock acquireWriteFence() {
+        // A caller that holds the lock was admitted with its whole statement, also when a managed demote has closed
+        // writes since.
+        if (SuspensionScope.hasAnyRoleSwitchLock()) {
+            roleSwitchReadLock.lock();
+            return roleSwitchReadLock;
+        }
+        return MatViewCommitFence.acquire(this);
+    }
+
+    /**
      * Commits rows that a running statement or import has copied: one of its batches, or its last commit. A WAL commit
      * takes the role-switch fence, for this commit only: a demote waits for the commit, not for the statement, and the
      * next commit is refused with a read-only error. Batches committed before stay.
@@ -1595,9 +1611,8 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     public void commitCopiedRows(TableWriterAPI writer, boolean isBatch, long o3MaxLag) {
         // Rows of a non-WAL table are not replicated, and a replica fills such tables to export parquet. Without rows,
-        // the last commit writes no transaction, and all rows are stored. A caller that holds the lock was admitted with
-        // its whole statement, also when a managed demote has closed writes since.
-        if (!writer.getTableToken().isWal() || writer.getUncommittedRowCount() == 0 || SuspensionScope.hasAnyRoleSwitchLock()) {
+        // the last commit writes no transaction, and all rows are stored.
+        if (!writer.getTableToken().isWal() || writer.getUncommittedRowCount() == 0) {
             if (isBatch) {
                 writer.ic(o3MaxLag);
             } else {
@@ -1605,7 +1620,7 @@ public class CairoEngine implements Closeable, WriterSource {
             }
             return;
         }
-        final Lock lock = MatViewCommitFence.acquire(this);
+        final Lock lock = acquireWriteFence();
         try {
             writer.commit();
         } finally {

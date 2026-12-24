@@ -353,15 +353,20 @@ public class LineUdpParserImpl implements LineUdpParser, Closeable {
             final CharSequence value = cache.get(columnValues.getQuick(i));
             columnNameType.setQuick(2 * i + 1, LineUdpParserSupport.getNewColumnType(value, valueType, defaultFloatColumnType));
         }
-        tableToken = engine.createTable(
-                AllowAllSecurityContext.INSTANCE,
-                ddlMem,
-                path,
-                true,
-                tableStructureAdapter.of(cache),
-                false,
-                TableUtils.TABLE_KIND_REGULAR_TABLE
-        );
+        final Lock lock = engine.acquireWriteFence();
+        try {
+            tableToken = engine.createTable(
+                    AllowAllSecurityContext.INSTANCE,
+                    ddlMem,
+                    path,
+                    true,
+                    tableStructureAdapter.of(cache),
+                    false,
+                    TableUtils.TABLE_KIND_REGULAR_TABLE
+            );
+        } finally {
+            lock.unlock();
+        }
         // The adapter always creates a non-WAL table, but createTable() is IF NOT EXISTS: if another
         // path created the table as WAL in the meantime, this is that table's token.
         if (tableToken.isWal()) {

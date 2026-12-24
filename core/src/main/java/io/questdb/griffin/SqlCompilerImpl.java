@@ -7148,6 +7148,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         final SuspensionScope.Mode previousMode = keepLock ? SuspensionScope.enterBlocking(suspensionScope) : null;
                         try {
                             final CreateTableResult result;
+                            // A replica creates temporary tables to export parquet.
+                            final Lock lock = createTableOp.getTableKind() != TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT
+                                    ? engine.acquireWriteFence() : null;
                             try {
                                 result = engine.createTable(
                                         executionContext.getSecurityContext(),
@@ -7161,6 +7164,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 );
                             } catch (EntryUnavailableException e) {
                                 throw createTableUnavailableError(createTableOp, e);
+                            } finally {
+                                if (lock != null) {
+                                    lock.unlock();
+                                }
                             }
 
                             final TableToken tableToken = result.tableToken();

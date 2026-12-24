@@ -186,7 +186,7 @@ public class LineWalAppender implements QuietCloseable {
                                             .put(columnNameUtf16)
                                             .put(']');
                                 }
-                                writer.addColumn(columnNameUtf16, newColumnType, securityContext);
+                                tud.addColumn(columnNameUtf16, newColumnType, securityContext);
                                 columnWriterIndex = metadata.getWriterIndex(metadata.getColumnIndexQuiet(columnNameUtf16));
                                 // Add the column to metadata cache too
                                 ld.addColumn(columnNameUtf16, columnWriterIndex, newColumnType);

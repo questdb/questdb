@@ -390,6 +390,8 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
      */
     @Test
     public void testNonStatementWriteIngressClassified() {
+        // New tables, and new columns of WAL tables, take the role-switch fence on every one of these paths
+        // (CairoEngine.acquireWriteFence).
         Map<String, String> ingress = new LinkedHashMap<>();
         ingress.put(
                 "ILP-TCP",

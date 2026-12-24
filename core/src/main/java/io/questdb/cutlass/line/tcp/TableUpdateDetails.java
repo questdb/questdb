@@ -176,6 +176,19 @@ public class TableUpdateDetails implements Closeable {
         this.tableNameUtf8 = tableNameUtf8;
     }
 
+    /**
+     * Adds a column to this entry's WAL table. The table's log takes the column at once, so a replica refuses it as it
+     * refuses a commit.
+     */
+    public void addColumn(CharSequence columnName, int columnType, SecurityContext securityContext) {
+        final Lock lock = engine.acquireWriteFence();
+        try {
+            writerAPI.addColumn(columnName, columnType, securityContext);
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public void addReference(int workerId) {
         if (!isWal()) {
             networkIOOwnerCount++;

@@ -27,25 +27,42 @@ package io.questdb.test.griffin.engine.ops;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.pool.WriterSource;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AsyncWriterCommand;
 import io.questdb.cairo.sql.InsertMethod;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.wal.DefaultWalListener;
+import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
+import io.questdb.cutlass.http.processors.LineHttpProcessorConfiguration;
+import io.questdb.cutlass.http.processors.LineHttpTudCache;
+import io.questdb.cutlass.line.tcp.DefaultColumnTypes;
+import io.questdb.cutlass.line.tcp.LineTcpParser;
+import io.questdb.cutlass.line.tcp.SymbolCache;
+import io.questdb.cutlass.line.tcp.WalTableUpdateDetails;
+import io.questdb.cutlass.line.udp.DefaultLineUdpReceiverConfiguration;
+import io.questdb.cutlass.line.udp.LineUdpLexer;
+import io.questdb.cutlass.line.udp.LineUdpParserImpl;
+import io.questdb.cutlass.qwp.server.QwpTudCache;
 import io.questdb.cutlass.text.Atomicity;
 import io.questdb.cutlass.text.TextLoader;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.ops.AbstractOperation;
+import io.questdb.griffin.engine.ops.CreateTableOperationImpl;
 import io.questdb.griffin.engine.ops.InsertAsSelectOperationImpl;
 import io.questdb.griffin.engine.ops.InsertOperationImpl;
+import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.OperationDispatcher;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.mp.SCSequence;
@@ -56,8 +73,11 @@ import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.Unsafe;
+import io.questdb.std.WeakClosableObjectPool;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -65,6 +85,8 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -182,19 +204,23 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
     @Test
     public void testCopiedRowsCommitUnderHeldLock() throws Exception {
         assertMemoryLeak(() -> {
-            try (FlippingEngine flippingEngine = new FlippingEngine(temp.newFolder().getAbsolutePath())) {
-                final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(flippingEngine);
-                flippingEngine.isFlipArmed = true;
-                final Lock lock = flippingEngine.getRoleSwitchReadLock();
-                lock.lock();
-                try {
-                    flippingEngine.execute(String.format(CTAS, 5), context);
-                } finally {
-                    lock.unlock();
+            // The flip comes after the first batch, or before the statement creates its table.
+            for (boolean isFlippedBeforeCreate : new boolean[]{false, true}) {
+                try (FlippingEngine flippingEngine = new FlippingEngine(temp.newFolder().getAbsolutePath())) {
+                    final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(flippingEngine);
+                    final Lock lock = flippingEngine.getRoleSwitchReadLock();
+                    lock.lock();
+                    try {
+                        flippingEngine.isFlipArmed = true;
+                        flippingEngine.isReadOnly = isFlippedBeforeCreate;
+                        flippingEngine.execute(String.format(CTAS, 5), context);
+                    } finally {
+                        lock.unlock();
+                    }
+                    Assert.assertTrue(flippingEngine.isReadOnly);
+                    Assert.assertEquals(3, flippingEngine.getTableSequencerAPI().lastTxn(flippingEngine.verifyTableName("t")));
+                    assertIds(flippingEngine, context, 5);
                 }
-                Assert.assertTrue(flippingEngine.isReadOnly);
-                Assert.assertEquals(3, flippingEngine.getTableSequencerAPI().lastTxn(flippingEngine.verifyTableName("t")));
-                assertIds(flippingEngine, context, 5);
             }
         });
     }
@@ -222,7 +248,8 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
     }
 
     /**
-     * A replica fills non-WAL tables to export parquet, so rows copied into such a table commit on a read-only node.
+     * A replica fills a temporary non-WAL table to export parquet, so the create of one, and the commits of the rows
+     * copied into it, pass on a read-only node.
      */
     @Test
     public void testCopiedRowsOfNonWalTableCommitOnReadOnlyNode() throws Exception {
@@ -230,7 +257,15 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
             try (FlippingEngine flippingEngine = new FlippingEngine(temp.newFolder().getAbsolutePath())) {
                 final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(flippingEngine);
                 flippingEngine.isReadOnly = true;
-                flippingEngine.execute(String.format(CTAS, 5).replace(" WAL", " BYPASS WAL"), context);
+                try (
+                        SqlCompiler compiler = flippingEngine.getSqlCompiler();
+                        Operation op = compiler.compile(String.format(CTAS, 5).replace(" WAL", " BYPASS WAL"), context).getOperation()
+                ) {
+                    ((CreateTableOperationImpl) op).setTableKind(TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT);
+                    try (OperationFuture future = op.execute(context, null)) {
+                        future.await();
+                    }
+                }
                 assertIds(flippingEngine, context, 5);
             }
         });
@@ -497,6 +532,92 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals("writer.commit() must not be called on a read-only node", 0, commitCalled.get());
                 Assert.assertTrue("buffered rows must be rolled back", rollbackCalled.get() >= 1);
+            }
+        });
+    }
+
+    /**
+     * A client's write creates its table, or adds a column to one, before it takes a writer or commits. On a node that
+     * became a replica both must be refused as the rows are, and leave nothing: the primary doesn't know the table, and
+     * its name and its log would differ from the primary's.
+     */
+    @Test
+    public void testNewTablesAndColumnsRefusedOnReadOnlyNode() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjObjHashMap<String, TableCreator> creators = new ObjObjHashMap<>();
+            creators.put("import, WAL", (engine, _) -> importInto(engine, true, false));
+            creators.put("import, non-WAL", (engine, _) -> importInto(engine, false, false));
+            creators.put("create as select, WAL", (engine, context) -> engine.execute(String.format(CTAS, 1), context));
+            creators.put("create as select, non-WAL", (engine, context) -> engine.execute(String.format(CTAS, 1).replace(" WAL", " BYPASS WAL"), context));
+            creators.put("ILP over HTTP", (engine, _) -> writeOverIlpHttp(engine));
+            creators.put("ILP over UDP", (engine, _) -> writeOverIlpUdp(engine));
+            creators.put("QWP", (engine, _) -> {
+                try (QwpTudCache cache = newQwpTudCache(engine)) {
+                    cache.getTableUpdateDetails(AllowAllSecurityContext.INSTANCE, new Utf8String("t"), new ObjList<>(), null, 10);
+                }
+            });
+            for (ObjObjHashMap.Entry<String, TableCreator> creator : creators) {
+                for (boolean isReadOnly : new boolean[]{true, false}) {
+                    try (FlippingEngine flippingEngine = new FlippingEngine(temp.newFolder().getAbsolutePath())) {
+                        final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(flippingEngine);
+                        flippingEngine.isReadOnly = isReadOnly;
+                        try {
+                            creator.value.create(flippingEngine, context);
+                            // the UDP receiver has no peer to answer
+                            Assert.assertTrue(creator.key, !isReadOnly || creator.key.equals("ILP over UDP"));
+                        } catch (CairoException e) {
+                            Assert.assertTrue(creator.key, isReadOnly);
+                            assertReadOnlyRefusal(e);
+                        }
+                        Assert.assertEquals(creator.key, 0, flippingEngine.getRoleSwitchReadLockCount());
+                        Assert.assertEquals(creator.key + ", creates without the lock", 0, flippingEngine.unfencedChangeCount);
+                        final ObjHashSet<TableToken> tokens = new ObjHashSet<>();
+                        flippingEngine.getTableTokens(tokens, false);
+                        Assert.assertEquals(creator.key + ", tables", isReadOnly ? 0 : 1, tokens.size());
+                        try (var files = Files.list(Path.of(flippingEngine.getConfiguration().getDbRoot()))) {
+                            Assert.assertEquals(creator.key + ", directories", isReadOnly ? 0 : 1, files.filter(f -> f.getFileName().toString().startsWith("t~") || f.getFileName().toString().equals("t")).count());
+                        }
+                    }
+                }
+            }
+
+            // An import that replaces a table must not drop it either.
+            for (boolean isWal : new boolean[]{false, true}) {
+                try (FlippingEngine flippingEngine = new FlippingEngine(temp.newFolder().getAbsolutePath())) {
+                    final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(flippingEngine);
+                    importInto(flippingEngine, isWal, false);
+                    final TableToken token = flippingEngine.verifyTableName("t");
+                    flippingEngine.isReadOnly = true;
+                    try {
+                        importInto(flippingEngine, isWal, true);
+                        Assert.fail("the import replaced a table of a read-only node");
+                    } catch (CairoException e) {
+                        assertReadOnlyRefusal(e);
+                    }
+                    Assert.assertEquals(token, flippingEngine.verifyTableName("t"));
+                    assertIds(flippingEngine, context, 1);
+                }
+            }
+
+            try (FlippingEngine flippingEngine = new FlippingEngine(temp.newFolder().getAbsolutePath())) {
+                flippingEngine.execute("CREATE TABLE t (ts TIMESTAMP, id LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", TestUtils.createSqlExecutionCtx(flippingEngine));
+                try (QwpTudCache cache = newQwpTudCache(flippingEngine)) {
+                    final WalTableUpdateDetails details = cache.getTableUpdateDetails(AllowAllSecurityContext.INSTANCE, new Utf8String("t"), null, null, 10);
+                    flippingEngine.isReadOnly = true;
+                    try {
+                        details.addColumn("c", ColumnType.LONG, AllowAllSecurityContext.INSTANCE);
+                        Assert.fail("the table of a read-only node got a column");
+                    } catch (CairoException e) {
+                        assertReadOnlyRefusal(e);
+                    }
+                    final TableToken token = flippingEngine.verifyTableName("t");
+                    Assert.assertEquals(0, flippingEngine.getTableSequencerAPI().lastTxn(token));
+                    flippingEngine.isReadOnly = false;
+                    flippingEngine.unfencedChangeCount = 0;
+                    details.addColumn("c", ColumnType.LONG, AllowAllSecurityContext.INSTANCE);
+                    Assert.assertEquals(0, flippingEngine.unfencedChangeCount);
+                    Assert.assertEquals(1, flippingEngine.getTableSequencerAPI().lastTxn(token));
+                }
             }
         });
     }
@@ -1284,6 +1405,71 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
         );
     }
 
+    private static void importInto(CairoEngine engine, boolean isWal, boolean isOverwrite) throws Exception {
+        final String csv = "ts,id\n1970-01-01T00:00:00.000001Z,1\n";
+        final long lo = TestUtils.toMemory(csv);
+        try (TextLoader loader = new TextLoader(engine)) {
+            loader.configureDestination(
+                    new Utf8String("t"),
+                    isOverwrite,
+                    Atomicity.SKIP_ALL,
+                    isWal ? PartitionBy.DAY : PartitionBy.NONE,
+                    isWal ? new Utf8String("ts") : null,
+                    null
+            );
+            loader.setState(TextLoader.ANALYZE_STRUCTURE);
+            loader.setForceHeaders(true);
+            loader.parse(lo, lo + csv.length(), AllowAllSecurityContext.INSTANCE);
+            loader.wrapUp();
+        } finally {
+            Unsafe.free(lo, csv.length(), MemoryTag.NATIVE_DEFAULT);
+        }
+        Assert.assertEquals(isWal, engine.verifyTableName("t").isWal());
+    }
+
+    private static QwpTudCache newQwpTudCache(CairoEngine engine) {
+        return new QwpTudCache(engine, true, true, new DefaultColumnTypes(newLineConfiguration(engine)), PartitionBy.DAY);
+    }
+
+    private static LineHttpProcessorConfiguration newLineConfiguration(CairoEngine engine) {
+        return new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(engine.getConfiguration());
+    }
+
+    private static void writeOverIlpHttp(CairoEngine engine) throws Exception {
+        final LineHttpProcessorConfiguration lineConfig = newLineConfiguration(engine);
+        final String line = "t id=1i 1000\n";
+        final long lo = TestUtils.toMemory(line);
+        try (
+                LineTcpParser parser = new LineTcpParser();
+                WeakClosableObjectPool<SymbolCache> symbolCachePool = new WeakClosableObjectPool<>(
+                        () -> new SymbolCache(lineConfig.getMicrosecondClock(), lineConfig.getSymbolCacheWaitUsBeforeReload()),
+                        5
+                );
+                LineHttpTudCache cache = new LineHttpTudCache(engine, true, true, new DefaultColumnTypes(lineConfig), PartitionBy.DAY)
+        ) {
+            Assert.assertEquals(LineTcpParser.ParseResult.MEASUREMENT_COMPLETE, parser.of(lo).parseMeasurement(lo + line.length()));
+            cache.getTableUpdateDetails(AllowAllSecurityContext.INSTANCE, parser, symbolCachePool);
+        } finally {
+            Unsafe.free(lo, line.length(), MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    private static void writeOverIlpUdp(CairoEngine engine) {
+        final String line = "t id=1i 1000\n";
+        final long lo = TestUtils.toMemory(line);
+        try (
+                LineUdpParserImpl parser = new LineUdpParserImpl(engine, new DefaultLineUdpReceiverConfiguration());
+                LineUdpLexer lexer = new LineUdpLexer(4096)
+        ) {
+            lexer.withParser(parser);
+            lexer.parse(lo, lo + line.length());
+            lexer.parseLast();
+            parser.commitAll();
+        } finally {
+            Unsafe.free(lo, line.length(), MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
     private static void failFiberTask() {
         throw new IllegalStateException("role-switch read lock blocks suspension");
     }
@@ -1412,6 +1598,11 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
         };
     }
 
+    @FunctionalInterface
+    private interface TableCreator {
+        void create(CairoEngine engine, SqlExecutionContext context) throws Exception;
+    }
+
     /**
      * A statement or an import that copies rows (x::TIMESTAMP, x) into the WAL table t, two rows per batch.
      */
@@ -1468,7 +1659,8 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
     }
 
     /**
-     * Counts the data transactions that WAL tables commit. When armed, the node turns read-only right after the first
+     * Counts the data transactions that WAL tables commit, and the creates and schema changes of WAL tables that run
+     * without the role-switch lock. When armed, the node turns read-only right after the first
      * one, while its commit still runs, as a managed demote closes writes.
      */
     private static class FlippingEngine extends CairoEngine {
@@ -1477,9 +1669,15 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
         private boolean isCheckedUnderLock;
         private boolean isFlipArmed;
         private boolean isReadOnly;
+        private int unfencedChangeCount;
 
         private FlippingEngine(String root) {
-            super(new DefaultCairoConfiguration(root));
+            super(new DefaultCairoConfiguration(root) {
+                @Override
+                public boolean getWalEnabledDefault() {
+                    return true;
+                }
+            });
             setWalListener(new DefaultWalListener() {
                 @Override
                 public void dataTxnCommitted(TableToken tableToken, long txn, long timestamp, int walId, int segmentId, int segmentTxn) {
@@ -1489,6 +1687,22 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                     }
                     isCheckedUnderLock = false;
                     isReadOnly |= isFlipArmed;
+                }
+
+                @Override
+                public void nonDataTxnCommitted(TableToken tableToken, long txn, long timestamp) {
+                    checkFence();
+                }
+
+                @Override
+                public void tableCreated(TableToken tableToken, long timestamp) {
+                    checkFence();
+                }
+
+                private void checkFence() {
+                    if (getRoleSwitchReadLockCount() == 0) {
+                        unfencedChangeCount++;
+                    }
                 }
             });
         }

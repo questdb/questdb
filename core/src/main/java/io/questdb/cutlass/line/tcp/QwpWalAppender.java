@@ -273,7 +273,7 @@ public class QwpWalAppender implements QuietCloseable {
             throw CairoException.readOnlyAccess();
         }
         try {
-            writer.addColumn(columnName, columnType, securityContext);
+            tud.addColumn(columnName, columnType, securityContext);
         } catch (CairoException e) {
             final int columnIndex = metadata.getColumnIndexQuiet(columnName);
             if (columnIndex < 0) {

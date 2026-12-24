@@ -68,6 +68,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 import java.util.Arrays;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 
 public class LineTcpMeasurementScheduler implements Closeable {
@@ -560,7 +561,12 @@ public class LineTcpMeasurementScheduler implements Closeable {
                                         .put(']');
                             }
                         }
-                        engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+                        final Lock lock = engine.acquireWriteFence();
+                        try {
+                            engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+                        } finally {
+                            lock.unlock();
+                        }
                     }
                     // by the time we get here, the table should exist on disk
                     // check the global idle cache - TUD can be there

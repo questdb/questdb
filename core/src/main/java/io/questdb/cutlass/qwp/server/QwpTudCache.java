@@ -72,6 +72,8 @@ import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.concurrent.locks.Lock;
+
 /**
  * Cache for table update details in QWP v1 processing. It is also the schema cache of
  * the connection's block cursor: each table's last schema parse lives on the table's
@@ -1202,7 +1204,12 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 if (managedSession != null && !managedSession.isWriteAdmitted()) {
                     throw CairoException.readOnlyAccess();
                 }
-                tableToken = engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+                final Lock lock = engine.acquireWriteFence();
+                try {
+                    tableToken = engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+                } finally {
+                    lock.unlock();
+                }
             }
         }
         // A mat view with a REFRESH LIMIT accepts direct backfill into its frozen zone,
