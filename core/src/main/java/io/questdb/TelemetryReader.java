@@ -133,24 +133,27 @@ public final class TelemetryReader implements QuietCloseable {
         final String walTable = "\"" + systemTableNamePrefix + TelemetryWalTask.TABLE_NAME + "\"";
         // Put the SAMPLE BY subquery on the left of CROSS JOIN so long_sequence(3) rewinds in memory
         // instead of re-scanning the WAL telemetry table three times per cycle.
+        // The collector takes lastUpdated from the last row, which may be a WAL summary rather than a raw event.
         return """
-                SELECT created::long, (x * 1000)::short, case x when 1 then rowsK when 2 then requests else latencyMax end FROM (
-                    (
-                        SELECT
-                            created,
-                            case when r > 32_767 or r < 0 then 32_767::short else r::short end AS rowsK,
-                            case when c > 32_767 or c < 0 then 32_767::short else c::short end AS requests,
-                            case when l > 32_767 then 32_767::short when l < 0 then 0::short else l::short end AS latencyMax
-                        FROM (
-                            SELECT created, ceil(sum(rowCount) / 1000.0) AS r, count() AS c, max(latency) / 1000.0 AS l
-                            FROM %1$s WHERE created >= $1 AND created < $2 AND rowCount > 0 SAMPLE BY 1h ALIGN TO CALENDAR
-                        )
-                    ) CROSS JOIN long_sequence(3)
-                )
-                UNION ALL
-                SELECT created::long, event, origin FROM (
-                    SELECT created, event, origin FROM %2$s WHERE created >= $1 AND created < $2 LIMIT -10_000
-                )
+                SELECT * FROM (
+                    SELECT created::long, (x * 1000)::short, case x when 1 then rowsK when 2 then requests else latencyMax end FROM (
+                        (
+                            SELECT
+                                created,
+                                case when r > 32_767 or r < 0 then 32_767::short else r::short end AS rowsK,
+                                case when c > 32_767 or c < 0 then 32_767::short else c::short end AS requests,
+                                case when l > 32_767 then 32_767::short when l < 0 then 0::short else l::short end AS latencyMax
+                            FROM (
+                                SELECT created, ceil(sum(rowCount) / 1000.0) AS r, count() AS c, max(latency) / 1000.0 AS l
+                                FROM %1$s WHERE created >= $1 AND created < $2 AND rowCount > 0 SAMPLE BY 1h ALIGN TO CALENDAR
+                            )
+                        ) CROSS JOIN long_sequence(3)
+                    )
+                    UNION ALL
+                    SELECT created::long, event, origin FROM (
+                        SELECT created, event, origin FROM %2$s WHERE created >= $1 AND created < $2 LIMIT -10_000
+                    )
+                ) ORDER BY 1 ASC
                 """.formatted(walTable, TelemetryTask.TABLE_NAME);
     }
 
