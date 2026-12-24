@@ -82,6 +82,7 @@ import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -192,6 +193,9 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     @Override
     @Before
     public void setUp() {
+        // The tests count INFO lines of TableWriter. The async log drops such a line while its ring is full, and a count
+        // of 0 would then miss a truncate that applied.
+        LogFactory.enableGuaranteedLogging(TableWriter.class);
         sealableViewName = null;
         beforePartitionEventCommit.set(null);
         beforeTableReaderOpened.set(null);
@@ -201,6 +205,16 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         // wal_transactions() reports the timestamp range and the row count of a transaction only from the chunked
         // sequencer log
         setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 100);
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(TableWriter.class);
+        }
     }
 
     @Test
@@ -1346,6 +1360,48 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFullRefreshOfSealableViewWithWallClockRefreshLimitDoesNotTruncate() throws Exception {
+        // cairo.mat.view.refresh.limit.wall.clock.enabled makes a full refresh of a view with REFRESH LIMIT truncate
+        // the view, but not once the engine calls the view sealable, although it has no read-only partition yet. The
+        // refresh's replace commits then remove the row of the day its base dropped, as the truncate would, so only the
+        // count tells the two apart.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-05T00:00:00.000000Z");
+            createBaseAndView();
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 30 DAYS");
+            drainWalAndMatViewQueues();
+            assertAppliedTruncates("price_1h", 0, 1, () -> {
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainWalAndMatViewQueues();
+            });
+
+            sealableViewName = "price_1h";
+            execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01'");
+            drainWalAndMatViewQueues();
+            assertViewRows("price_1h", FOUR_DAYS);
+            assertAppliedTruncates("price_1h", 0, 0, () -> {
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainWalAndMatViewQueues();
+            });
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-02\tfalse
+                    2024-01-03\tfalse
+                    2024-01-04\tfalse
+                    """);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
+        });
+    }
+
+    @Test
     public void testFullRefreshOfViewWithoutSealedPartitionTruncates() throws Exception {
         // Neither a read-only partition nor the engine stop a full refresh from truncating the view: the view loses
         // the rows of the days its base dropped.
@@ -1543,8 +1599,8 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         // A full refresh does not depend on the view's reader pool, which queries over the view can exhaust. Of a view
         // that its first build found without a read-only partition, it needs no reader of the view, truncates and
         // rebuilds, see testRefreshLooksAgainAfterBusyViewReader() for one that asks for a reader and meets a busy one.
-        // Of a view with a read-only partition, it meets the busy reader, keeps the sealed day, rebuilds the rest and
-        // removes the rows of the day its base dropped.
+        // Of a view with a read-only partition, it meets the busy reader and does not truncate: it keeps the sealed
+        // day, rebuilds the rest and removes the rows of the day its base dropped.
         assertMemoryLeak(() -> {
             createBaseAndView();
             execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01'");
@@ -1570,9 +1626,11 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             drainWalQueue();
             execute("REFRESH MATERIALIZED VIEW price_1h FULL");
             failViewReaders();
-            drainMatViewQueue(engine);
-            viewReaderFailure.set(null);
-            drainWalQueue();
+            assertAppliedTruncates("price_1h", 0, 0, () -> {
+                drainMatViewQueue(engine);
+                viewReaderFailure.set(null);
+                drainWalQueue();
+            });
             assertViewRows("price_1h", """
                     ts\tsym\tprice
                     2024-01-03T00:00:00.000000Z\tc\t3.0
@@ -1610,7 +1668,8 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         // A full refresh of a view that the engine does not call sealable reads the view's read-only partitions before
         // it decides whether to truncate. When it cannot read the view's _txn there, the refresh fails before it writes
         // anything: the view keeps every row, the sealed day and the rows of the day its base dropped, and turns
-        // invalid with the failure as the reason. The next full refresh keeps the sealed day and rebuilds the rest.
+        // invalid with the failure as the reason. The next full refresh does not truncate the invalid view either: it
+        // keeps the sealed day and rebuilds the rest.
         final UnreadableViewTxnFacade ff = new UnreadableViewTxnFacade();
         assertMemoryLeak(ff, () -> {
             createBaseAndView();
@@ -1648,8 +1707,10 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 TestUtils.assertContains(cursor.getRecord().getStrA(1), ff.viewTxnFile);
             }
 
-            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
-            drainWalAndMatViewQueues();
+            assertAppliedTruncates("price_1h", 0, 0, () -> {
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainWalAndMatViewQueues();
+            });
             assertViewRows("price_1h", """
                     ts\tsym\tprice
                     2024-01-01T00:00:00.000000Z\ta\t1.0
@@ -3902,8 +3963,11 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 2024-01-04T00:00:00.000000Z\td\t4.0
                 """);
 
-        execute("REFRESH MATERIALIZED VIEW price_1h FULL");
-        drainWalAndMatViewQueues();
+        // a truncate would leave the same rows: it keeps the sealed day, and the refresh writes the others again
+        assertAppliedTruncates("price_1h", 0, 0, () -> {
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+        });
         assertViewRows("price_1h", """
                 ts\tsym\tprice
                 2024-01-01T00:00:00.000000Z\ta\t1.0
