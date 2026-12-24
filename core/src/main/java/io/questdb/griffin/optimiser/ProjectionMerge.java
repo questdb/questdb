@@ -149,7 +149,12 @@ final class ProjectionMerge implements OptimiserPass {
 
     private static boolean hasUnequatedOuterColumn(BoundExpression predicate) {
         if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            return hasUnequatedOuterColumn(call.argumentAt(0)) || hasUnequatedOuterColumn(call.argumentAt(1));
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (hasUnequatedOuterColumn(call.argumentAt(i))) {
+                    return true;
+                }
+            }
+            return false;
         }
         return LogicalPlans.hasOuterColumn(predicate) && equatedColumn(predicate) == null;
     }
@@ -174,7 +179,12 @@ final class ProjectionMerge implements OptimiserPass {
 
     private static boolean isKeyedOnComputedValue(BoundExpression predicate, ProjectPlan project) {
         if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            return isKeyedOnComputedValue(call.argumentAt(0), project) || isKeyedOnComputedValue(call.argumentAt(1), project);
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (isKeyedOnComputedValue(call.argumentAt(i), project)) {
+                    return true;
+                }
+            }
+            return false;
         }
         final ColumnExpression column = equatedColumn(predicate);
         final int index = column != null ? project.getOutput().getColumnIndexById(column.getColumnId()) : -1;

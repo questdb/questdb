@@ -290,20 +290,27 @@ final class JoinOrderSolver implements Mutable {
         final ObjList<JoinEquality> keys = dependency.getKeys();
         for (int i = 0, n = keys.size(); i < n; i++) {
             final JoinEquality key = keys.getQuick(i);
-            final int master = key.getOtherSource(source);
             if (key.isImplied()) {
+                final int master = key.getOtherSource(source);
                 input.addKey(key.getColumnId(master), key.getColumnId(source), key.getName(master), key.getName(source),
                         key.getPosition(source));
                 if (key.getReplacedKey() != null) {
                     replacedKeys.add(key.getReplacedKey());
                 }
-            } else {
-                final int position = key.getPosition(source);
-                final BoundExpression equality = context.bindEquality(key.getColumnId(master), key.getColumnId(source),
-                        join.getOutput(), position);
-                input.setOnResidual(input.getOnResidual() == null ? equality
-                        : context.getRewriter().combineConjunction(equality, input.getOnResidual(), position));
             }
+        }
+        BoundExpression equalities = null;
+        for (int i = keys.size() - 1; i > -1; i--) {
+            final JoinEquality key = keys.getQuick(i);
+            if (!key.isImplied()) {
+                final int position = key.getPosition(source);
+                final BoundExpression equality = context.bindEquality(key.getColumnId(key.getOtherSource(source)), key.getColumnId(source),
+                        join.getOutput(), position);
+                equalities = context.getRewriter().combineConjunction(equalities, equality, position);
+            }
+        }
+        if (equalities != null) {
+            input.setOnResidual(context.getRewriter().combineConjunction(equalities, input.getOnResidual(), equalities.getPosition()));
         }
         context.nullExtendByOnResidual(input);
     }
