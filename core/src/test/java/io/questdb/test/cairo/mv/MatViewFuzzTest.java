@@ -703,13 +703,14 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             final int tableCount = 1 + rnd.nextInt(3);
 
             final AtomicBoolean stop = new AtomicBoolean();
+            final AtomicInteger errorCounter = new AtomicInteger();
             final ObjList<Thread> refreshJobs = new ObjList<>();
 
             final ObjList<ObjList<FuzzTransaction>> fuzzTransactions = new ObjList<>();
             final ObjList<String> viewSqls = new ObjList<>();
 
             try {
-                refreshJobs.add(startRefreshJob(0, stop, rnd));
+                refreshJobs.add(startRefreshJob(0, stop, errorCounter, rnd));
 
                 for (int i = 0; i < tableCount; i++) {
                     final String tableNameBase = testTableName + "_" + i;
@@ -726,6 +727,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             } finally {
                 stopAndJoinJobs(stop, refreshJobs);
             }
+            Assert.assertEquals("a refresh job failed, see the log", 0, errorCounter.get());
 
             drainWalQueue();
             fuzzer.checkNoSuspendedTables();
@@ -4663,6 +4665,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
 
     private void runMvFuzz(Rnd rnd, String testTableName, int tableCount, boolean expectValidMatViews) throws Exception {
         final AtomicBoolean stop = new AtomicBoolean();
+        final AtomicInteger errorCounter = new AtomicInteger();
         final ObjList<Thread> refreshJobs = new ObjList<>();
         final int refreshJobCount = 1 + rnd.nextInt(4);
 
@@ -4672,7 +4675,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
 
         try {
             for (int i = 0; i < refreshJobCount; i++) {
-                refreshJobs.add(startRefreshJob(i, stop, rnd));
+                refreshJobs.add(startRefreshJob(i, stop, errorCounter, rnd));
             }
 
             for (int i = 0; i < tableCount; i++) {
@@ -4691,6 +4694,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         } finally {
             stopAndJoinJobs(stop, refreshJobs);
         }
+        Assert.assertEquals("a refresh job failed, see the log", 0, errorCounter.get());
 
         drainWalQueue();
         fuzzer.checkNoSuspendedTables();
@@ -4954,7 +4958,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         setProperty(PropertyKey.DEBUG_MAT_VIEW_REFRESH_MISSING_WAL_FILES_FATAL, String.valueOf(rnd.nextBoolean()));
     }
 
-    private Thread startRefreshJob(int workerId, AtomicBoolean stop, Rnd outsideRnd) {
+    // Counts a failure of the thread in errorCounter, which the caller asserts to be 0: the test thread refreshes the
+    // views as well, so their rows do not show that a refresh job died.
+    private Thread startRefreshJob(int workerId, AtomicBoolean stop, AtomicInteger errorCounter, Rnd outsideRnd) {
         final Rnd rnd = new Rnd(outsideRnd.nextLong(), outsideRnd.nextLong());
         final Thread th = new Thread(
                 () -> {
@@ -4974,6 +4980,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                         }
                     } catch (Throwable throwable) {
                         LOG.error().$("Refresh job failed: ").$(throwable).$();
+                        errorCounter.incrementAndGet();
                     } finally {
                         Path.clearThreadLocals();
                         Misc.free(O3PartitionJob.THREAD_LOCAL_CLEANER);
@@ -5080,11 +5087,12 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             }
 
             AtomicBoolean stop = new AtomicBoolean();
+            final AtomicInteger errorCounter = new AtomicInteger();
             ObjList<Thread> refreshJobs = new ObjList<>();
             final BaseRowsReplay baseRowsReplay = new BaseRowsReplay(fuzzer, baseTableName);
 
             try {
-                refreshJobs.add(startRefreshJob(0, stop, rnd));
+                refreshJobs.add(startRefreshJob(0, stop, errorCounter, rnd));
 
                 setFuzzParams(rnd, 0, 0);
 
@@ -5140,6 +5148,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             } finally {
                 stopAndJoinJobs(stop, refreshJobs);
             }
+            Assert.assertEquals("a refresh job failed, see the log", 0, errorCounter.get());
 
             drainWalQueue();
 
