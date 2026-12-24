@@ -2770,6 +2770,47 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSealAppliedWhileBackfillLooksRefusesNext() throws Exception {
+        // 2024-01-02 is sealed, so the check of a row of 2024-01-04 looks at the view's partitions. While it holds the
+        // view's reader, the WAL apply on another thread applies a seal of 2024-01-04. What the check found speaks for
+        // the transaction its reader is at, not for the seal after it. So the row lands in the view's WAL, whose apply
+        // skips it, and the check of the same row in the next INSERT looks again and refuses it.
+        assertMemoryLeak(() -> {
+            createBackfillablePassthroughView();
+            seal("v", "2024-01-02");
+            appendSeal("v", "2024-01-04");
+            final long row = ts("2024-01-04T05:00:00");
+            final Backfills backfills = new Backfills();
+            onViewReaderOpened.set(() -> applyWalAsync().join());
+            assertViewReaderOpens(1, () -> backfills.assertAccepted(row));
+            assertPartitions("v", """
+                    name\treadOnly
+                    2024-01-01\tfalse
+                    2024-01-02\ttrue
+                    2024-01-03\tfalse
+                    2024-01-04\ttrue
+                    2024-01-05\tfalse
+                    2024-01-06\tfalse
+                    2024-01-07\tfalse
+                    2024-01-20\tfalse
+                    """);
+            drainWalQueue();
+
+            assertViewReaderOpens(1, () -> backfills.assertRefused(ts("2024-01-04T00:00:00"), row));
+            assertWalApplied("v");
+            // the row of the base alone
+            assertQuery("SELECT sym, price, ts FROM v WHERE ts IN '2024-01-04'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns(replaceTs("""
+                            sym\tprice\tts
+                            a\t4.0\t2024-01-04T00:10:00.000000Z
+                            """));
+            assertViewValid("v");
+        });
+    }
+
+    @Test
     public void testSealAppliedWhileRefreshLooksIsLeftOutNext() throws Exception {
         // A seal of 2024-01-01 made the refreshes look for read-only partitions, and a drop removed the partition
         // since. The refresh finds none, and while it holds the view's reader, the WAL apply on another thread applies

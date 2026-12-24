@@ -78,6 +78,7 @@ import java.sql.Statement;
 import java.time.temporal.ChronoUnit;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -113,6 +114,8 @@ public class ServerMainMatViewSealedBackfillTest extends AbstractBootstrapTest {
             + "minRowTs=2024-09-09T05:00:00.000000Z, maxRowTs=2024-09-09T17:00:00.000000Z, partitionTs=2024-09-09T00:00:00.000000Z]";
     // the pooled readers of a table at the server's default settings, 10 segments of 32
     private static final int READER_POOL_CAPACITY = 320;
+    // What the apply of the next seal waits for right before its commit, or null, see applySeal().
+    private static final AtomicReference<CountDownLatch> beforeSealCommit = new AtomicReference<>();
     // How often an INSERT of the thread that started the server found no free reader of a view, see SealingEngine.
     private static final AtomicInteger busyViewReaders = new AtomicInteger();
     // How often the server's threads asked for a reader of a view, see SealingEngine.
@@ -211,7 +214,8 @@ public class ServerMainMatViewSealedBackfillTest extends AbstractBootstrapTest {
         // Oracle: an INSERT into an hour without a sequenced seal lands, and the view holds its row once, whatever
         // seals later. One into an hour whose seal applied before the INSERT started is refused. While a seal waits to
         // be applied, the INSERT either lands or is refused, but the view never holds its row, as the seal applies
-        // first.
+        // first. Every other seal commits only after an INSERT into its hour has landed, whose check found the hour
+        // writable. The next INSERT into the hour, once the seal has applied, is refused all the same.
         final Rnd rnd = TestUtils.generateRandom(LOG);
         final int steps = 100 * Integer.getInteger("questdb.fuzz.matview.backfill.rounds", 3);
         final int hourCount = steps / 4;
@@ -248,11 +252,24 @@ public class ServerMainMatViewSealedBackfillTest extends AbstractBootstrapTest {
                         while (sealSeqTxns[hour] > 0) {
                             hour = (hour + 1) % frozenHourCount;
                         }
-                        sealSeqTxns[hour] = appendSeal(engine, firstHour + hour * Micros.HOUR_MICROS);
-                        // every other INSERT meets a seal that has applied, without free readers and with them in turn
+                        final long hourTs = firstHour + hour * Micros.HOUR_MICROS;
                         if (sealCount % 2 == 0) {
+                            final CountDownLatch isBackfilled = new CountDownLatch(1);
+                            beforeSealCommit.set(isBackfilled);
+                            try {
+                                sealSeqTxns[hour] = appendSeal(engine, hourTs);
+                                Assert.assertFalse(
+                                        "refused, though the seal of the hour waits for its commit [i=" + i + ", hour=" + hour + ", isPoolFull=" + isPoolFull + ']',
+                                        isBackfillRefused(serverMain, viewToken, isPoolFull, steps + i, hourTs)
+                                );
+                            } finally {
+                                isBackfilled.countDown();
+                            }
+                            // this step's INSERT meets a seal that has applied, without free readers and with them in turn
                             awaitApplied(engine, "v");
                             isPoolFull = sealCount % 4 == 0;
+                        } else {
+                            sealSeqTxns[hour] = appendSeal(engine, hourTs);
                         }
                         sealCount++;
                     } else if (rnd.nextInt(8) == 0) {
@@ -263,18 +280,7 @@ public class ServerMainMatViewSealedBackfillTest extends AbstractBootstrapTest {
                     final long ts = firstHour + hour * Micros.HOUR_MICROS + rnd.nextInt(60) * Micros.MINUTE_MICROS;
                     final long sealSeqTxn = sealSeqTxns[hour];
                     final boolean isSealApplied = sealSeqTxn > 0 && viewTxnTracker.getWriterTxn() >= sealSeqTxn;
-                    boolean isRefused = false;
-                    try (ExhaustedReaderPool ignored = isPoolFull ? new ExhaustedReaderPool(engine, viewToken) : null) {
-                        serverMain.execute("insert into v values ('s', " + i + ", " + ts + "::timestamp)");
-                    } catch (CairoException e) {
-                        final String rowTs = Micros.toUSecString(ts);
-                        TestUtils.assertEquals(
-                                "backfill rows fall into a read-only partition of materialized view [view=v, minRowTs=" + rowTs + ", maxRowTs=" + rowTs
-                                        + ", partitionTs=" + Micros.toUSecString(firstHour + hour * Micros.HOUR_MICROS) + ']',
-                                e.getFlyweightMessage()
-                        );
-                        isRefused = true;
-                    }
+                    final boolean isRefused = isBackfillRefused(serverMain, viewToken, isPoolFull, i, ts);
                     final String step = "[i=" + i + ", hour=" + hour + ", sealSeqTxn=" + sealSeqTxn + ", isPoolFull=" + isPoolFull + ']';
                     if (sealSeqTxn == 0) {
                         Assert.assertFalse("refused, though no seal of the hour is sequenced " + step, isRefused);
@@ -581,6 +587,10 @@ public class ServerMainMatViewSealedBackfillTest extends AbstractBootstrapTest {
         final TxWriter txWriter = writer.getTxWriter();
         txWriter.setPartitionReadOnlyByTimestamp(partitionTimestamp, true);
         txWriter.bumpPartitionTableVersion();
+        final CountDownLatch beforeCommit = beforeSealCommit.getAndSet(null);
+        if (beforeCommit != null) {
+            Assert.assertTrue("timed out before the commit of a seal", TestUtils.unchecked(() -> beforeCommit.await(60, TimeUnit.SECONDS)));
+        }
         writer.commitSeqTxn(seqTxn);
         return 0;
     }
@@ -1034,6 +1044,23 @@ public class ServerMainMatViewSealedBackfillTest extends AbstractBootstrapTest {
                 socket.setSoTimeout(60_000);
                 return new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
             }
+        }
+    }
+
+    // Backfills view v, which has a partition for each hour, with one row, while queries hold every pooled reader of the
+    // view if isPoolFull. Returns whether the view refused the row for the read-only partition of its hour.
+    private static boolean isBackfillRefused(TestServerMain serverMain, TableToken viewToken, boolean isPoolFull, int price, long ts) {
+        try (ExhaustedReaderPool ignored = isPoolFull ? new ExhaustedReaderPool(serverMain.getEngine(), viewToken) : null) {
+            serverMain.execute("insert into v values ('s', " + price + ", " + ts + "::timestamp)");
+            return false;
+        } catch (CairoException e) {
+            final String rowTs = Micros.toUSecString(ts);
+            TestUtils.assertEquals(
+                    "backfill rows fall into a read-only partition of materialized view [view=v, minRowTs=" + rowTs + ", maxRowTs=" + rowTs
+                            + ", partitionTs=" + Micros.toUSecString(ts - ts % Micros.HOUR_MICROS) + ']',
+                    e.getFlyweightMessage()
+            );
+            return true;
         }
     }
 
