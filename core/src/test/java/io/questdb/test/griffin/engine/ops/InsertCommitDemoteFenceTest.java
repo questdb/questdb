@@ -29,6 +29,8 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.EntryUnavailableException;
+import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
@@ -42,6 +44,7 @@ import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.ops.AbstractOperation;
+import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.engine.ops.InsertAsSelectOperationImpl;
 import io.questdb.griffin.engine.ops.InsertOperationImpl;
 import io.questdb.griffin.engine.ops.OperationDispatcher;
@@ -190,6 +193,37 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
     }
 
     /**
+     * The commit runs while the role-switch read lock is held, and the lock is free afterwards, also when the
+     * commit fails. The read-only checks alone cannot exclude a role flip between the check and the commit.
+     */
+    @Test
+    public void testCommitsHoldRoleSwitchReadLock() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicInteger commitCalled = new AtomicInteger();
+            final AtomicInteger rollbackCalled = new AtomicInteger();
+            try (CairoEngine primaryEngine = buildPrimaryEngine()) {
+                final TableToken token = new TableToken("fenced", "fenced~1", null, 1, false, false, false);
+                final TableWriterAPI writer = fakeWriter(primaryEngine, token, commitCalled, rollbackCalled);
+                primaryEngine.commitFenced(writer);
+                Assert.assertEquals(1, commitCalled.get());
+                Assert.assertEquals(0, primaryEngine.getRoleSwitchReadLockCount());
+
+                primaryEngine.icFenced(writer, 0);
+                Assert.assertEquals(2, commitCalled.get());
+                Assert.assertEquals(0, primaryEngine.getRoleSwitchReadLockCount());
+                Assert.assertEquals(0, rollbackCalled.get());
+
+                // neither commit() nor ic() is stubbed on this writer, so both throw
+                final TableWriterAPI failingWriter = noOpWriter();
+                Assert.assertThrows(UnsupportedOperationException.class, () -> primaryEngine.commitFenced(failingWriter));
+                Assert.assertEquals(0, primaryEngine.getRoleSwitchReadLockCount());
+                Assert.assertThrows(UnsupportedOperationException.class, () -> primaryEngine.icFenced(failingWriter, 0));
+                Assert.assertEquals(0, primaryEngine.getRoleSwitchReadLockCount());
+            }
+        });
+    }
+
+    /**
      * The OperationDispatcher fence (WAL UPDATE/ALTER over pg-wire and /exec): a flip that lands after
      * the eager getTableWriterAPI gate passes but before the inline apply() must be caught by the
      * in-lock re-check, so the operation is NOT externalized (apply() never runs). The eager gate
@@ -308,7 +342,7 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
             AtomicInteger rollbackCalled = new AtomicInteger(0);
             try (CairoEngine flipEngine = buildFlipAfterFirstCallEngine()) {
                 TableToken token = new TableToken("ias_flip", "ias_flip~1", null, 1, false, false, false);
-                TableWriterAPI writer = fakeWriter(token, commitCalled, rollbackCalled);
+                TableWriterAPI writer = fakeWriter(flipEngine, token, commitCalled, rollbackCalled);
                 InsertAsSelectOperationImpl op = new InsertAsSelectOperationImpl(
                         flipEngine, token, fakeFactory(), null, 7L, -1, 0, 0
                 );
@@ -342,7 +376,7 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
             AtomicInteger rollbackCalled = new AtomicInteger(0);
             try (CairoEngine primaryEngine = buildPrimaryEngine()) {
                 TableToken token = new TableToken("ias_ok", "ias_ok~1", null, 1, false, false, false);
-                TableWriterAPI writer = fakeWriter(token, commitCalled, rollbackCalled);
+                TableWriterAPI writer = fakeWriter(primaryEngine, token, commitCalled, rollbackCalled);
                 InsertAsSelectOperationImpl op = new InsertAsSelectOperationImpl(
                         primaryEngine, token, fakeFactory(), null, 7L, -1, 0, 0
                 );
@@ -370,7 +404,7 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
             AtomicInteger rollbackCalled = new AtomicInteger(0);
             try (CairoEngine flipEngine = buildFlipAfterFirstCallEngine()) {
                 TableToken token = new TableToken("ins_flip", "ins_flip~1", null, 1, false, false, false);
-                TableWriterAPI writer = fakeWriter(token, commitCalled, rollbackCalled);
+                TableWriterAPI writer = fakeWriter(flipEngine, token, commitCalled, rollbackCalled);
                 InsertOperationImpl op = new InsertOperationImpl(flipEngine, token, 7L);
                 try {
                     SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(flipEngine);
@@ -402,7 +436,7 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
             AtomicInteger rollbackCalled = new AtomicInteger(0);
             try (CairoEngine readOnlyEngine = buildReadOnlyEngine()) {
                 TableToken token = new TableToken("ins_ro", "ins_ro~1", null, 1, false, false, false);
-                TableWriterAPI writer = fakeWriter(token, commitCalled, rollbackCalled);
+                TableWriterAPI writer = fakeWriter(readOnlyEngine, token, commitCalled, rollbackCalled);
                 InsertOperationImpl op = new InsertOperationImpl(readOnlyEngine, token, 7L);
                 try {
                     SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(readOnlyEngine);
@@ -419,6 +453,49 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                 }
                 Assert.assertEquals("writer.commit() must not be called on a read-only node", 0, commitCalled.get());
                 Assert.assertTrue("buffered rows must be rolled back", rollbackCalled.get() >= 1);
+            }
+        });
+    }
+
+    /**
+     * A read-only replica may export to Parquet, and an export that needs a temporary table fills it with
+     * batch commits. The fence of the client's inserts must not refuse them.
+     */
+    @Test
+    public void testParquetExportFillsTempTableOnReadOnlyReplica() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean isReadOnly = new AtomicBoolean();
+            final CairoConfiguration cfg = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath()) {
+                @Override
+                public long getParquetExportBatchSize() {
+                    return 2;
+                }
+            };
+            try (
+                    CairoEngine replicaEngine = new CairoEngine(cfg) {
+                        @Override
+                        public boolean isReadOnlyMode() {
+                            return isReadOnly.get();
+                        }
+                    }
+            ) {
+                final SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(replicaEngine);
+                replicaEngine.execute("CREATE TABLE src AS (SELECT x, x::TIMESTAMP ts FROM long_sequence(5)) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                isReadOnly.set(true);
+                final String tempTable = cfg.getParquetExportTableNamePrefix() + "1";
+                try (
+                        CreateTableOperation op = replicaEngine.getCopyExportContext().validateAndCreateParquetExportTableOp(
+                                ctx, "SELECT ts, x FROM src", PartitionBy.DAY, tempTable, "", 0, null, 0
+                        );
+                        OperationFuture future = op.execute(ctx, null)
+                ) {
+                    future.await();
+                }
+                try (TableReader reader = replicaEngine.getReader(tempTable)) {
+                    Assert.assertEquals(5, reader.size());
+                    // two batches of two rows, then the last row
+                    Assert.assertEquals(3, reader.getTxn());
+                }
             }
         });
     }
@@ -1074,6 +1151,15 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
         );
     }
 
+    private static void assertRoleSwitchExcluded(CairoEngine engine) {
+        Assert.assertEquals("a commit must hold the role-switch read lock", 1, engine.getRoleSwitchReadLockCount());
+        final Lock writeLock = engine.getRoleSwitchWriteLock();
+        if (writeLock.tryLock()) {
+            writeLock.unlock();
+            Assert.fail("a role switch must wait for the commit");
+        }
+    }
+
     private static void awaitThreadWaiting(Thread thread) {
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (System.nanoTime() < deadline) {
@@ -1132,15 +1218,17 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
     }
 
     /**
-     * A TableWriterAPI proxy that records commit()/rollback() calls and satisfies createMethod's
-     * metadata-version and table-name match checks (so the method is built without recompilation).
+     * A TableWriterAPI proxy that records commit()/ic()/rollback() calls and satisfies createMethod's
+     * metadata-version and table-name match checks (so the method is built without recompilation). Every
+     * commit asserts that it runs under the role-switch read lock, so that no role flip can overlap it.
      */
-    private static TableWriterAPI fakeWriter(TableToken token, AtomicInteger commitCalled, AtomicInteger rollbackCalled) {
+    private static TableWriterAPI fakeWriter(CairoEngine engine, TableToken token, AtomicInteger commitCalled, AtomicInteger rollbackCalled) {
         return (TableWriterAPI) Proxy.newProxyInstance(
                 TableWriterAPI.class.getClassLoader(),
                 new Class[]{TableWriterAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "commit" -> {
+                    case "commit", "ic" -> {
+                        assertRoleSwitchExcluded(engine);
                         commitCalled.incrementAndGet();
                         yield null;
                     }

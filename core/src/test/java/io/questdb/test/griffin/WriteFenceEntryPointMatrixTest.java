@@ -240,6 +240,15 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
     @Test
     public void testFenceMethodsExist() throws Exception {
         Assert.assertNotNull(
+                "CairoEngine.commitFenced must exist for the INSERT, INSERT_AS_SELECT and /imp FENCED cells",
+                CairoEngine.class.getDeclaredMethod("commitFenced", TableWriterAPI.class)
+        );
+        Assert.assertNotNull(
+                "CairoEngine.icFenced must exist for the batch commits of the INSERT_AS_SELECT and /imp FENCED"
+                        + " cells",
+                CairoEngine.class.getDeclaredMethod("icFenced", TableWriterAPI.class, long.class)
+        );
+        Assert.assertNotNull(
                 "JsonQueryProcessor.executeDdlFenced must exist for the /exec DDL FENCED cells",
                 JsonQueryProcessor.class.getDeclaredMethod(
                         "executeDdlFenced",
@@ -316,11 +325,11 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
         // catch-all across all three channels. FENCED -- engine-fenced, not gate-fenced; the four DROP
         // shapes and the multi-table DROP ALL loop are pinned in testDropSubRoutesShareTheEngineFence.
         http.put("DROP", FENCED);
-        // INSERT / INSERT_AS_SELECT route to executeInsert; the InsertOperation re-checks read-only in
-        // its own execute() (the in-op fence), and externalizes only through a pooled writer the drain
-        // counts. ACQUIRE_GATED.
-        http.put("INSERT", ACQUIRE_GATED);
-        http.put("INSERT_AS_SELECT", ACQUIRE_GATED);
+        // INSERT / INSERT_AS_SELECT route to executeInsert. Every commit, those of INSERT ... SELECT batches
+        // included, goes through CairoEngine.commitFenced / icFenced, which hold the role-switch read lock
+        // around an in-lock re-check and the commit. FENCED.
+        http.put("INSERT", FENCED);
+        http.put("INSERT_AS_SELECT", FENCED);
         // UPDATE routes to executeUpdate -> cq.execute() -> OperationDispatcher.execute, which holds the
         // role-switch read lock with an in-lock isReadOnlyMode() re-check around the inline apply() that
         // externalizes the operation (mints the WAL sequencer txn). For a WAL table the writer is the
@@ -498,10 +507,11 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
         // future enable/disable route that skips the fence reds the matrix (see the /exec note above).
         put(pg, "ALTER_STORAGE_POLICY", FENCED);
         put(pg, "REFRESH_MAT_VIEW", ACQUIRE_GATED);
-        // INSERT / INSERT_AS_SELECT -> msgExecuteInsert: the in-op InsertOperation fence + a pooled
-        // writer the drain counts. ACQUIRE_GATED.
-        put(pg, "INSERT", ACQUIRE_GATED);
-        put(pg, "INSERT_AS_SELECT", ACQUIRE_GATED);
+        // INSERT / INSERT_AS_SELECT -> msgExecuteInsert: the statement commits through CairoEngine.commitFenced /
+        // icFenced, and a writer parked by an open transaction commits in PGPipelineEntry.commit(), which holds
+        // the same lock around its re-check. FENCED.
+        put(pg, "INSERT", FENCED);
+        put(pg, "INSERT_AS_SELECT", FENCED);
         // UPDATE -> msgExecuteUpdate, ALTER -> msgExecuteDDL: both funnel through
         // OperationDispatcher.execute, which fences the inline apply() under the role-switch read lock
         // with an in-lock isReadOnlyMode() re-check (the same dispatcher fence the /exec UPDATE/ALTER

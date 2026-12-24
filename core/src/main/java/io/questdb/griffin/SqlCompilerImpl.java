@@ -367,8 +367,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     /**
      * @param isFenced whether a batch commit refuses on a node that turned read-only. False for CREATE TABLE AS
-     *                 SELECT: it runs under the role-switch read lock as a whole, or fills the temporary table of an
-     *                 export, which a read-only replica may do.
+     *                 SELECT: HTTP /exec and PGWire hold the role-switch read lock around the whole statement, and
+     *                 a read-only replica may fill the temporary table of an export.
      * @return number of copied rows
      */
     public static long copyOrderedBatched(
