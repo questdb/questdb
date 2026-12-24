@@ -545,6 +545,46 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCopyStaticBounds() throws Exception {
+        final RuntimeIntervalModelBuilder builder = newFailingBuilder();
+        assertStaticBounds(builder);
+        builder.intersect(10, 20);
+        assertStaticBounds(builder, 10, 20);
+        // the runtime timestamp narrows the static interval
+        builder.intersectRuntimeTimestamp(new CloseCountingFunction(), 0);
+        assertStaticBounds(builder, 10, 20);
+        builder.intersect(15, 30);
+        assertStaticBounds(builder, 15, 20);
+        builder.subtractInterval(16, 17);
+        assertStaticBounds(builder, 15, 20);
+        builder.subtractEquals(new CloseCountingFunction(), 0);
+        assertStaticBounds(builder, 15, 20);
+        // the union adds an interval that is not known yet
+        builder.unionRuntimeTimestamp(new CloseCountingFunction(), 0);
+        assertStaticBounds(builder);
+        builder.intersect(5, 50);
+        assertStaticBounds(builder, 5, 50);
+        builder.intersectIntervals(new LongList(new long[]{0, 6, 20, 30, 45, 60}));
+        assertStaticBounds(builder, 5, 6, 20, 30, 45, 50);
+        builder.intersect(12L, new CloseCountingFunction(), (short) 0, 0);
+        assertStaticBounds(builder, 5, 6, 20, 30, 45, 50);
+        builder.intersectIntervals(new LongList(new long[]{6, 25, 46, 47}));
+        assertStaticBounds(builder, 6, 6, 20, 25, 46, 47);
+        builder.union(100, 200);
+        assertStaticBounds(builder);
+        builder.freeAndClear();
+
+        builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, new DefaultCairoConfiguration("."));
+        builder.intersectRuntimeTimestamp(new CloseCountingFunction(), 0);
+        assertStaticBounds(builder);
+        applySearch(builder, IntervalOperation.INTERSECT, "2024-01-01", 0);
+        assertStaticBounds(builder, 1_704_067_200_000_000L, 1_704_153_599_999_999L);
+        builder.intersectEmpty();
+        assertStaticBounds(builder);
+        builder.freeAndClear();
+    }
+
+    @Test
     public void testCursorFunctionReservationFailureIsAtomic() {
         ReservationFailingBuilder builder = newFailingBuilder();
         ThrowingCloseCursorFunction function = new ThrowingCloseCursorFunction("close");
@@ -1336,12 +1376,12 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         final IntervalExtractor extractor = new IntervalExtractor(configuration);
         RuntimeException failure = null;
         try {
-            extractor.extract(timestampBetween(lo, hi), TIMESTAMP_COLUMN_ID, input, bounds, null, 0, sqlExecutionContext);
+            extractor.extract(timestampBetween(lo, hi), TIMESTAMP_COLUMN_ID, input, false, bounds, null, 0, sqlExecutionContext);
         } catch (RuntimeException e) {
             failure = e;
         }
         Assert.assertNotNull("expected the extraction to fail", failure);
-        Assert.assertNull(extractor.extract(timestampBetween(timestampConstant(10), timestampConstant(20)), TIMESTAMP_COLUMN_ID, input, bounds, null, 0, sqlExecutionContext));
+        Assert.assertNull(extractor.extract(timestampBetween(timestampConstant(10), timestampConstant(20)), TIMESTAMP_COLUMN_ID, input, false, bounds, null, 0, sqlExecutionContext));
         final LongList intervals = extractor.getStaticIntervals();
         Assert.assertEquals(2, intervals.size());
         Assert.assertEquals(10, intervals.getQuick(0));
@@ -1412,6 +1452,12 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
                 }
             }
         }
+    }
+
+    private static void assertStaticBounds(RuntimeIntervalModelBuilder builder, long... expected) {
+        final LongList bounds = new LongList();
+        builder.copyStaticBounds(bounds);
+        Assert.assertEquals(new LongList(expected), bounds);
     }
 
     private static ReservationFailingBuilder newFailingBuilder() {

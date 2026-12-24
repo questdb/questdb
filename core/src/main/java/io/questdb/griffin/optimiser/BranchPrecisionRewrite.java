@@ -29,6 +29,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.TimestampPrecisionUse;
+import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -219,7 +220,8 @@ final class BranchPrecisionRewrite {
     /**
      * The expression over the branch's column: the column itself, a copy of a part that reads no column, or a call
      * bound again over its rebuilt arguments, which wait on {@link OptimiserContext#getCallArguments} until the last of
-     * them is rebuilt, as rebuilding one binds the calls beneath it above them.
+     * them is rebuilt, as rebuilding one binds the calls beneath it above them. No name binds an AND of more than two
+     * conjuncts or a guarded filter, so the rewriter joins their rebuilt arguments.
      */
     private BoundExpression rebuild(BoundExpression expression, OutputSchema output) throws SqlException {
         if (expression instanceof ColumnExpression column) {
@@ -227,6 +229,19 @@ final class BranchPrecisionRewrite {
         }
         if (!(expression instanceof FunctionExpression call) || !LogicalPlans.readsColumn(call, columnId)) {
             return context.getRewriter().copy(expression);
+        }
+        if (call.isAnd()) {
+            BoundExpression conjunction = null;
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                conjunction = context.getRewriter().combineConjunction(conjunction, rebuild(call.argumentAt(i), output), call.getPosition());
+            }
+            return conjunction;
+        }
+        if (GuardedFilterFunctionFactory.isGuardedFilter(call)) {
+            return context.getRewriter().newGuardedFilter(
+                    context.getRewriter().copy(GuardedFilterFunctionFactory.guardOf(call)),
+                    rebuild(GuardedFilterFunctionFactory.filterOf(call), output)
+            );
         }
         final ObjList<BoundExpression> arguments = context.getCallArguments();
         final int base = arguments.size();
