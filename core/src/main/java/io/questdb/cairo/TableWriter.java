@@ -5021,6 +5021,23 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return row;
     }
 
+    /**
+     * Corrects the {@code _cv} column tops of a Delta partition, in memory, for the parquet base a repair put under
+     * its catalog. The caller commits them.
+     *
+     * @param metadataFileName the metadata file of the base, {@code _pm} or {@code _pm.b}
+     * @return true when a column top changed
+     */
+    public boolean normalizeDeltaBaseColumnTops(int partitionIndex, CharSequence metadataFileName, long baseRowCount, long parquetFileSize) {
+        final long partitionTimestamp = txWriter.getPartitionTimestampByIndex(partitionIndex);
+        setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, txWriter.getPartitionNameTxn(partitionIndex));
+        try {
+            return normalizeParquetColumnTops(partitionTimestamp, baseRowCount, path.size(), metadataFileName, parquetFileSize, false);
+        } finally {
+            path.trimTo(pathSize);
+        }
+    }
+
     public void notifyPartitionAppend(long partitionTimestamp, long partitionNameTxn, long fromRow) {
         engine.getPartitionOverwriteControl().notifyPartitionMutates(tableToken, timestampType, partitionTimestamp, partitionNameTxn, fromRow);
     }
@@ -5182,6 +5199,34 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
+     * Builds the index files of a staged parquet partition directory from the data.parquet in it, before
+     * {@link #replacePartitionSlot} publishes the directory.
+     */
+    public void rebuildStagedParquetIndexes(long partitionTimestamp, long partitionNameTxn, long partitionRowCount, long parquetFileSize) {
+        assert !inTransaction();
+        setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
+        final int partitionDirLen = path.size();
+        try {
+            normalizeParquetColumnTops(partitionTimestamp, partitionRowCount, partitionDirLen, PARQUET_METADATA_FILE_NAME, parquetFileSize, false);
+            reindexColumnIndexes.clear();
+            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                if (ColumnType.isSymbol(metadata.getColumnType(i)) && IndexType.isIndexed(metadata.getColumnIndexType(i))) {
+                    // An absent or row-less column has no index files, see linkPartitionIndexFiles()
+                    final long columnTop = columnVersionWriter.getColumnTop(partitionTimestamp, i);
+                    if (columnTop != -1 && columnTop < partitionRowCount) {
+                        reindexColumnIndexes.add(i);
+                    }
+                }
+            }
+            rebuildParquetRewriteIndexes(partitionTimestamp, partitionNameTxn, parquetFileSize, partitionRowCount, partitionDirLen, reindexColumnIndexes);
+        } finally {
+            // replacePartitionSlot() computes the same column tops again, and commits them
+            columnVersionWriter.readUnsafe();
+            path.trimTo(pathSize);
+        }
+    }
+
+    /**
      * Moves a parquet partition to a new directory version named after the current txn, for DROP INDEX and RENAME
      * COLUMN when they supersede a column version at or above the txn, see {@link #isForeignParquetColumnVersion}:
      * the version leaves with the old directory, whose purge waits for its readers. Repairs stale column tops as ADD
@@ -5204,6 +5249,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     partitionTimestamp,
                     txWriter.getPartitionSize(partitionIndex),
                     path.size(),
+                    PARQUET_METADATA_FILE_NAME,
                     txWriter.getPartitionParquetFileSize(partitionIndex),
                     true
             );
@@ -5608,7 +5654,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (isParquet) {
             setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, newNameTxn);
             try {
-                isColumnTopsChanged = normalizeParquetColumnTops(partitionTimestamp, rowCount, path.size(), parquetSizeOrSeqTxn, false);
+                isColumnTopsChanged = normalizeParquetColumnTops(partitionTimestamp, rowCount, path.size(), PARQUET_METADATA_FILE_NAME, parquetSizeOrSeqTxn, false);
             } catch (Throwable th) {
                 columnVersionWriter.readUnsafe();
                 throw th;
@@ -12188,7 +12234,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         final int srcDirLen = path.size();
         final boolean topsChanged;
         try {
-            topsChanged = normalizeParquetColumnTops(partitionTimestamp, partitionSize, srcDirLen, parquetFileSize, false);
+            topsChanged = normalizeParquetColumnTops(partitionTimestamp, partitionSize, srcDirLen, PARQUET_METADATA_FILE_NAME, parquetFileSize, false);
         } finally {
             // back at the table root before the early return below: the writer reuses path
             path.trimTo(pathSize);
@@ -12250,7 +12296,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     }
                 }
                 if (reindexColumnIndexes.size() > 0) {
-                    rebuildParquetRewriteIndexes(partitionTimestamp, newPartitionNameTxn, parquetFileSize, dstDirLen, reindexColumnIndexes);
+                    rebuildParquetRewriteIndexes(partitionTimestamp, newPartitionNameTxn, parquetFileSize, partitionSize, dstDirLen, reindexColumnIndexes);
                 }
                 // The index files are the last write into the new directory; the commit that names it comes next
                 fsyncConvertedPartitionDir(partitionTimestamp);
@@ -13256,7 +13302,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             long timestamp,
             RowGroupBuffers rowGroupBuffers,
             boolean allowDestructiveRecovery,
-            long partitionNameTxn
+            long partitionNameTxn,
+            long partitionSize
     ) {
         final ParquetMetaFileReader parquetMetadata = parquetDecoder.metadata();
 
@@ -13275,7 +13322,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // false -- a committed .pk is preserved (createIndexFiles' non-destructive
         // branch returns early on ff.exists, never resetting it).
         createIndexFiles(columnName, columnNameTxn, indexValueBlockSize, indexType, plen, true, allowDestructiveRecovery);
-        final long partitionSize = txWriter.getPartitionRowCountByTimestamp(timestamp);
         final long columnTop = columnVersionWriter.getColumnTop(timestamp, columnIndex);
 
         // Invariant: on a parquet partition the indexed SYMBOL's columnTop is
@@ -13442,7 +13488,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     timestamp,
                     rowGroupBuffers,
                     true,
-                    txWriter.getPartitionNameTxnByPartitionTimestamp(timestamp)
+                    txWriter.getPartitionNameTxnByPartitionTimestamp(timestamp),
+                    txWriter.getPartitionRowCountByTimestamp(timestamp)
             );
         } finally {
             // Release the decoder's native state before tearing down the mmaps it
@@ -14862,7 +14909,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
-     * Normalises the {@code _cv} column tops of a parquet partition, in memory, for the columns the file carries.
+     * Normalises the {@code _cv} column tops of a parquet partition, in memory.
      * <ul>
      *     <li>Stale tops: QuestDB 9.3.4 - 10.0.1 merged O3 rows into parquet partitions in place, zeroing every
      *     parquet-level column top but not the ones in {@code _cv}, so values sit below a {@code _cv} top. Once any
@@ -14870,13 +14917,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      *     <li>Otherwise the tops match the file and stay, except a partial one (between 0 and the row count) of a
      *     type with a NULL sentinel, which goes to 0 as the native-to-parquet conversion does: its top rows hold
      *     NULLs. BOOLEAN, BYTE, SHORT and CHAR keep it: their top is the only record that those rows are NULL.</li>
+     *     <li>A column with a top that the file does not carry has no rows in it: its top goes to the row count. A
+     *     repair installs such a file when the column is newer than the base.</li>
      * </ul>
      *
      * @param staleOnly change nothing unless the tops are stale
      * @return true when a column top changed
      */
-    private boolean normalizeParquetColumnTops(long partitionTimestamp, long partitionRowCount, int partitionDirLen, long parquetFileSize, boolean staleOnly) {
-        openParquetMetadataOrThrow(path, partitionDirLen, parquetFileSize);
+    private boolean normalizeParquetColumnTops(
+            long partitionTimestamp,
+            long partitionRowCount,
+            int partitionDirLen,
+            CharSequence metadataFileName,
+            long parquetFileSize,
+            boolean staleOnly
+    ) {
+        openParquetMetadataOrThrow(path, partitionDirLen, metadataFileName, parquetFileSize);
         try {
             final int columnCount = metadata.getColumnCount();
             boolean stale = false;
@@ -14901,10 +14957,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             boolean changed = false;
             for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
                 final int columnType = metadata.getColumnType(columnIndex);
-                if (columnType <= 0 || findParquetColumnIndex(parquetMetaReader, columnIndex) < 0) {
+                if (columnType <= 0) {
                     continue;
                 }
                 final long columnTop = columnVersionWriter.getColumnTop(partitionTimestamp, columnIndex);
+                if (findParquetColumnIndex(parquetMetaReader, columnIndex) < 0) {
+                    if (!staleOnly && columnTop >= 0 && columnTop != partitionRowCount) {
+                        columnVersionWriter.upsertColumnTop(partitionTimestamp, columnIndex, partitionRowCount);
+                        changed = true;
+                    }
+                    continue;
+                }
                 final boolean isPartialTop = columnTop > 0 && columnTop < partitionRowCount;
                 if (columnTop != 0 && (stale || (isPartialTop && !ColumnType.isNoNullSentinelFixedType(columnType)))) {
                     LOG.info().$("zeroing parquet column top [table=").$(tableToken)
@@ -16350,16 +16413,20 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    private void openParquetMetadataOrThrow(Path path, int partitionDirLen, long parquetFileSize) {
+        openParquetMetadataOrThrow(path, partitionDirLen, PARQUET_METADATA_FILE_NAME, parquetFileSize);
+    }
+
     /**
-     * Mmaps the _pm file at {@code path.trimTo(partitionDirLen) + PARQUET_METADATA_FILE_NAME}
+     * Mmaps the _pm file at {@code path.trimTo(partitionDirLen) + metadataFileName}
      * and initializes {@link #parquetMetaReader}. Throws if the _pm file is missing
      * or its tail footer does not match {@code parquetFileSize}.
      * <p>
      * On failure the reader is left clear and any partial mmap is released, so the
      * caller must only munmap on success.
      */
-    private void openParquetMetadataOrThrow(Path path, int partitionDirLen, long parquetFileSize) {
-        path.trimTo(partitionDirLen).concat(PARQUET_METADATA_FILE_NAME).$();
+    private void openParquetMetadataOrThrow(Path path, int partitionDirLen, CharSequence metadataFileName, long parquetFileSize) {
+        path.trimTo(partitionDirLen).concat(metadataFileName).$();
         try {
             ParquetMetaFileReader.openAndMapRO(ff, path.$(), parquetMetaReader);
             if (parquetMetaReader.getAddr() == 0) {
@@ -16578,7 +16645,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         final int partitionDirLen = path.size();
         final boolean topsChanged;
         try {
-            topsChanged = normalizeParquetColumnTops(partitionTimestamp, partitionRowCount, partitionDirLen, parquetFileSize, staleOnly);
+            topsChanged = normalizeParquetColumnTops(partitionTimestamp, partitionRowCount, partitionDirLen, PARQUET_METADATA_FILE_NAME, parquetFileSize, staleOnly);
         } finally {
             path.trimTo(pathSize);
         }
@@ -17860,7 +17927,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                                 partitionTimestamp,
                                 rowGroupBuffers,
                                 false,
-                                partitionNameTxn
+                                partitionNameTxn,
+                                txWriter.getPartitionRowCountByTimestamp(partitionTimestamp)
                         );
                     } finally {
                         // Drain the rebuild's seal-purge outbox (the .pv/.pc its
@@ -20178,6 +20246,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             long partitionTimestamp,
             long partitionNameTxn,
             long parquetFileSize,
+            long partitionSize,
             int partitionDirLen,
             IntList columnIndexes
     ) {
@@ -20222,7 +20291,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                             partitionTimestamp,
                             parquetRewriteRowGroupBuffers,
                             true,
-                            partitionNameTxn
+                            partitionNameTxn,
+                            partitionSize
                     );
                     // The commit that names the new directory follows, and nothing else flushes these files: a
                     // closed index writer leaves them to the kernel's writeback. Under ADAPTIVE the save point
@@ -25043,7 +25113,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 throw CairoException.critical(ff.errno()).put("could not link parquet partition file [path=").put(path).put(']');
             }
             if (columnIndexes.size() > 0) {
-                rebuildParquetRewriteIndexes(partitionTimestamp, newPartitionNameTxn, parquetFileSize, newPartitionDirLen, columnIndexes);
+                rebuildParquetRewriteIndexes(partitionTimestamp, newPartitionNameTxn, parquetFileSize, txWriter.getPartitionSize(partitionIndex), newPartitionDirLen, columnIndexes);
             }
             // The index files are the last write into the new directory; the commit that names it comes next
             fsyncConvertedPartitionDir(partitionTimestamp);
