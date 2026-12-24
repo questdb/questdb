@@ -961,6 +961,13 @@ public class O3PartitionPurgeTest extends AbstractCairoTest {
                         execute("INSERT INTO tbl VALUES ('2026-01-02T00:00:01', 3)");
                     }
                     engine.releaseInactive();
+                    if (i == 0) {
+                        // a loaded machine can keep the purge thread off the CPU for the whole loop
+                        TestUtils.assertEventually(() -> Assert.assertTrue(
+                                "purge thread did not reach the table",
+                                totalPurgeOps.get() > 0 || purgeError.get() != null
+                        ));
+                    }
                     execute("DROP TABLE tbl");
                 }
             } finally {
