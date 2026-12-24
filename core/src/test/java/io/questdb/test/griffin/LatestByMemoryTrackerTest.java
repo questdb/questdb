@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.CompiledQuery;
@@ -336,25 +337,34 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                     final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
                     final RecordCursorFactory inner = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
 
-                    // Measure live tracker usage with recordAtRows installed (2,000 winning rows
-                    // out of 40,000 -> sparse enough to keep recordAtRows = 16 KiB alongside rows = 16 KiB).
-                    final long usedWithRecordAtRows;
+                    // Trigger buildRows() via calculateSize() without decoding Pass-2 Parquet frames
+                    // so ownerPool holds 0 cached row-filtered frame bytes; the tracker drop on
+                    // setRecordAtRows(null) then isolates recordAtRows (~16 KiB) alone.
+                    final PageFrameMemoryPool ownerPool = atom.getFilterContext().getOwnerMemoryPool();
+                    final RecordCursor.Counter sizeCounter = new RecordCursor.Counter();
                     try (LimitedMemoryTracker generous = new LimitedMemoryTracker(64 * 1024 * 1024L)) {
                         ctx.setMemoryTracker(generous);
                         try (RecordCursor cursor = inner.getCursor(ctx)) {
-                            Assert.assertEquals(2_000L, cursor.size() >= 0 ? cursor.size() : countCursor(cursor));
-                            // Calling setRecordAtRows(null) frees recordAtRows immediately; the
-                            // tracker drop proves recordAtRows was charged to generous.
+                            cursor.calculateSize(ctx.getCircuitBreaker(), sizeCounter);
+                            Assert.assertEquals(2_000L, sizeCounter.get());
+                            Assert.assertEquals(
+                                    "ownerPool must not cache Pass-2 frame buffers before emission",
+                                    0L,
+                                    ownerPool.getCachedBytes()
+                            );
+                            // Calling setRecordAtRows(null) frees recordAtRows immediately; with 0 cached
+                            // frame buffers, the tracker drop proves recordAtRows itself was charged.
                             final long usedBeforeClear = generous.getUsed();
                             cursor.setRecordAtRows(null);
                             final long usedAfterClear = generous.getUsed();
-                            usedWithRecordAtRows = usedBeforeClear - usedAfterClear;
+                            final long recordAtRowsBytes = usedBeforeClear - usedAfterClear;
                             Assert.assertTrue(
                                     "expected recordAtRows bytes to be charged to MemoryTracker [before="
                                             + usedBeforeClear + ", after=" + usedAfterClear + "]",
-                                    usedWithRecordAtRows >= 2_000L * Long.BYTES
+                                    recordAtRowsBytes >= 2_000L * Long.BYTES
                             );
-                            Assert.assertNotNull(atom);
+                            cursor.toTop();
+                            Assert.assertEquals(2_000L, countCursor(cursor));
                         } finally {
                             ctx.setMemoryTracker(null);
                         }

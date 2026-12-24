@@ -79,11 +79,11 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
     private PageFrameMemoryPool frameMemoryPool;
     private UnorderedPageFrameSequence<AsyncLatestByAtom> frameSequence;
     private boolean hasRewound;
+    private boolean isLocalFramesRetained;
     private boolean isOpen;
     private boolean isOwnRecordAtRowsActive;
     private boolean isParallelExecutionEnabled;
     private boolean isRowsBuilt;
-    private boolean isSingleFrameRetained;
     private ParquetDecodeHint parquetDecodeHint = ParquetDecodeHint.MONOTONIC;
     private PageFrameMemoryRecord recordA;
     private PageFrameMemoryRecord recordB;
@@ -201,7 +201,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             frameMemoryPool.unbindAll();
             if (source == null) {
                 isOwnRecordAtRowsActive = false;
-                isSingleFrameRetained = false;
+                isLocalFramesRetained = false;
                 frameMemoryPool.setRecordAtRows(null);
             } else if (isOwnRecordAtRowsActive
                     && !hasRewound
@@ -210,11 +210,11 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                     && rc.size() == rows.size()) {
                 // The parent kept every row emitted on a single pass (e.g. unbounded ORDER BY):
                 // warm row-filtered buffers and recordAtSlices already match the exact row set.
-            } else if (isOwnRecordAtRowsActive || isSingleFrameRetained) {
+            } else if (isOwnRecordAtRowsActive || isLocalFramesRetained) {
                 // Every cached buffer already holds a superset of this cursor's emitted rows,
                 // so keep warm Phase-1 buffers while narrowing recordAtSlices for cache misses.
                 isOwnRecordAtRowsActive = false;
-                isSingleFrameRetained = false;
+                isLocalFramesRetained = false;
                 frameMemoryPool.narrowRecordAtRows(source);
             } else {
                 frameMemoryPool.setRecordAtRows(source);
@@ -243,6 +243,16 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         hasRewound = true;
     }
 
+    private static boolean hasAnyColdDeltaFrame(PageFrameAddressCache addressCache, int frameCount) {
+        for (int i = 0; i < frameCount; i++) {
+            final long state = addressCache.getPartitionFrameState(i);
+            if (state != 0 && PartitionFrameState.requiresMaterialization(state, addressCache.getParquetRowGroup(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isCoveredByFullPass(IntHashSet passColumns, PageFrameAddressCache addressCache) {
         final int columnCount = addressCache.getColumnCount();
         final int passCount = passColumns.size();
@@ -269,11 +279,12 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
     }
 
     /**
-     * Scans a single frame or a small exact multi-frame scan locally on the owner thread in backward order,
-     * avoiding worker-pool initialization, queue dispatch, per-row value writes, and the O(K log K) sort.
+     * Scans a single frame, a small multi-frame scan, or up to {@link ParquetDecodeHint#MONOTONIC}'s
+     * cached-buffer window of inexact frames locally on the owner thread in backward order, avoiding
+     * worker-pool initialization, queue dispatch, per-row value writes, and the O(K log K) sort.
      *
-     * @return {@code true} when frame 0 was decoded with full projection and retained in {@link #frameMemoryPool}
-     * so {@link #hasNext()} reads it directly without a second decode
+     * @return {@code true} when decoded frames were retained with full projection in {@link #frameMemoryPool}
+     * so {@link #hasNext()} reads them directly without a second decode
      */
     private boolean buildLocalFrames(
             AsyncLatestByAtom atom,
@@ -288,28 +299,39 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         final boolean hasFilter = filterCtx.getFilter(-1) != null;
 
         final boolean isSingleFrame = frameCount == 1;
+        final boolean isWithinMonotonicCache = frameCount <= ParquetDecodeHint.MONOTONIC.getMaxCachedBuffers();
         final boolean isExact0 = isSingleFrame && addressCache.isFrameRowCountExact(0);
         final boolean isParquetFrame0 = isSingleFrame && addressCache.getFrameFormat(0) == PartitionFormat.PARQUET;
         final boolean isColdDelta0 = isSingleFrame
                 && addressCache.getPartitionFrameState(0) != 0
                 && PartitionFrameState.requiresMaterialization(addressCache.getPartitionFrameState(0), addressCache.getParquetRowGroup(0));
-        final boolean isAllColsInPass1 = isSingleFrame
+        final boolean isAllColsInPass1 = isWithinMonotonicCache
                 && isCoveredByFullPass(hasFilter ? atom.getScanColumnIndexes() : atom.getKeyColumnIndexes(), addressCache);
-        // Retain the decoded frame when Pass 1 already covers the projection (or an extra fixed-width
-        // column like ts), when the frame is inexact (row-filtered decode is ineligible), or when the
-        // frame requires Cold Delta materialization (avoiding a second delta merge pass).
-        final boolean isRetained = isSingleFrame
+        final boolean hasAnyColdDelta = !isSingleFrame
+                && isWithinMonotonicCache
+                && hasAnyColdDeltaFrame(addressCache, frameCount);
+        // Retain full-projection decoded frames within MONOTONIC's 4-buffer cache when Pass 1 already
+        // covers the projection (or an extra fixed-width column like ts), when frames are inexact
+        // (row-filtered decode is ineligible), when frames require Cold Delta materialization
+        // (avoiding a second delta merge pass), or on small multi-frame local scans (<= 512 rows)
+        // outside OOM fallback so hasNext() avoids decoding every frame a second time.
+        final boolean isRetained = isWithinMonotonicCache
                 && addressCache.hasDecodedFrames()
-                && (isAllColsInPass1 || !isExact0 || isColdDelta0);
+                && (isSingleFrame
+                ? (isAllColsInPass1 || !isExact0 || isColdDelta0)
+                : (!isOomFallback && (isAllColsInPass1
+                || addressCache.hasInexactFrames()
+                || hasAnyColdDelta
+                || (maxRows >= 0 && maxRows <= LOCAL_SCAN_ROW_THRESHOLD))));
         final boolean isLateMat0 = isSingleFrame
                 && !isRetained
                 && hasFilter
                 && filterCtx.shouldUseLateMaterialization(-1, isParquetFrame0, false);
 
         frameMemoryPool.setMemoryTracker(frameSequence.getMemoryTracker());
-        // Use MONOTONIC during a multi-frame key scan so partial-column Parquet frames do not
-        // accumulate in a SCATTERED cache before releaseDecodedFrameBuffers().
-        frameMemoryPool.of(addressCache, isSingleFrame ? parquetDecodeHint : ParquetDecodeHint.MONOTONIC);
+        // Use MONOTONIC during an unretained multi-frame key scan so partial-column Parquet frames do
+        // not accumulate in a SCATTERED cache before releaseDecodedFrameBuffers().
+        frameMemoryPool.of(addressCache, isRetained ? parquetDecodeHint : ParquetDecodeHint.MONOTONIC);
 
         boolean isCompleted = false;
         boolean isBufferRetained = isRetained;
@@ -417,12 +439,12 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                 shardingCtx.resetPresizeState();
             }
             if (isCompleted && isBufferRetained && rows.size() > 0) {
-                // Keep the full-projection decoded frame warm for hasNext(), dropping only pins.
+                // Keep the full-projection decoded frames warm for hasNext(), dropping only pins.
                 recordA.clear();
                 frameMemoryPool.unbindAll();
             } else {
                 frameMemoryPool.releaseDecodedFrameBuffers();
-                if (isCompleted && !isSingleFrame && parquetDecodeHint != ParquetDecodeHint.MONOTONIC) {
+                if (isCompleted && !isRetained && parquetDecodeHint != ParquetDecodeHint.MONOTONIC) {
                     frameMemoryPool.setParquetDecodeHint(parquetDecodeHint);
                 }
             }
@@ -446,20 +468,20 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         final PageFrameAddressCache addressCache = frameSequence.getPageFrameAddressCache();
         final boolean hasInexactFrames = addressCache.hasInexactFrames();
         final int shardingThreshold = configuration.getGroupByShardingThreshold();
-        long totalRows = 0;
-        if (!hasInexactFrames) {
-            for (int i = 0; i < frameCount; i++) {
-                totalRows += addressCache.getFrameSize(i);
-            }
+        // getFrameSize() is exact for exact frames and an upper bound for inexact frames
+        // (e.g. Cold Delta DEDUP), so summing it bounds the total decoded row count in both cases.
+        long maxTotalRows = 0;
+        for (int i = 0; i < frameCount; i++) {
+            maxTotalRows += addressCache.getFrameSize(i);
         }
-        final long maxRows = hasInexactFrames ? -1L : totalRows;
         if (!isParallelExecutionEnabled
                 || frameCount == 1
-                || (!hasInexactFrames && totalRows <= Math.min(LOCAL_SCAN_ROW_THRESHOLD, shardingThreshold))) {
-            finishLocalBuild(atom, shardingCtx, frameCount, maxRows, false);
+                || maxTotalRows <= Math.min(LOCAL_SCAN_ROW_THRESHOLD, shardingThreshold)
+                || (hasInexactFrames && frameCount <= ParquetDecodeHint.MONOTONIC.getMaxCachedBuffers())) {
+            finishLocalBuild(atom, shardingCtx, frameCount, maxTotalRows, false);
             return;
         }
-        if (!hasInexactFrames && totalRows <= shardingThreshold) {
+        if (maxTotalRows <= shardingThreshold) {
             // Total input rows cannot exceed the sharding threshold, so suppress a stale shardedHint
             // carried over from an earlier high-cardinality execution on this cached factory.
             atom.disableSharding();
@@ -528,7 +550,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
                 // matching serial LATEST ON's memory footprint before failing with OOM.
                 circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
                 rows.clear();
-                finishLocalBuild(atom, shardingCtx, frameCount, maxRows, true);
+                finishLocalBuild(atom, shardingCtx, frameCount, maxTotalRows, true);
                 return;
             }
             throw th;
@@ -587,7 +609,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
             }
         }
         if (isRetained) {
-            isSingleFrameRetained = true;
+            isLocalFramesRetained = true;
         } else if (rows.size() > 0) {
             frameMemoryPool.setRecordAtRows(this);
             isOwnRecordAtRowsActive = true;
@@ -629,9 +651,9 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         parquetDecodeHint = ParquetDecodeHint.MONOTONIC;
         rowIndex = 0;
         hasRewound = false;
+        isLocalFramesRetained = false;
         isOwnRecordAtRowsActive = false;
         isParallelExecutionEnabled = executionContext.isParallelLatestByEnabled();
         isRowsBuilt = false;
-        isSingleFrameRetained = false;
     }
 }

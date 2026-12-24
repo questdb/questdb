@@ -217,6 +217,10 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
         return progressState;
     }
 
+    public boolean hasOwnerPresizeStats() {
+        return lastOwnerStats.mergedSize > 0 || lastOwnerStats.mergedHeapSize > 0;
+    }
+
     public boolean isSharded() {
         return sharded;
     }
@@ -521,10 +525,6 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
 
     int getShardingThreshold() {
         return configuration.getGroupByShardingThreshold();
-    }
-
-    boolean hasOwnerPresizeStats() {
-        return lastOwnerStats.mergedSize > 0 || lastOwnerStats.mergedHeapSize > 0;
     }
 
     boolean hasShardedFragments() {

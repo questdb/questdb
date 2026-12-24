@@ -276,7 +276,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         countScratchCache = Misc.free(countScratchCache);
         Misc.free(decodeColumns);
         nullColumnAddresses = Misc.free(nullColumnAddresses);
-        recordAtRows = Misc.free(recordAtRows);
+        closeRecordAtRows();
         recordAtSlices.clear();
         releaseCoveringBuffers();
         sortedTieGroup.setMemoryTracker(null);
@@ -1226,7 +1226,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         countScratchCache = Misc.free(countScratchCache);
         hasFullProjectionMap = false;
         recordAtSlices.clear();
-        recordAtRows = Misc.free(recordAtRows);
+        closeRecordAtRows();
         isKnownDecodedBytesRecordingEnabled = false;
         lastDecodedFrameBytes = null;
     }
@@ -1330,7 +1330,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         activeDecoder = null;
         countRowGroupBuffers = Misc.free(countRowGroupBuffers);
         countScratchCache = Misc.free(countScratchCache);
-        recordAtRows = Misc.free(recordAtRows);
+        closeRecordAtRows();
         recordAtSlices.clear();
         addressCache = null;
         sortedTieGroup.setMemoryTracker(null);
@@ -1372,7 +1372,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 countRowGroupBuffers.setMemoryTracker(memoryTracker);
             }
             if (recordAtRows != null) {
-                recordAtRows = Misc.free(recordAtRows);
+                recordAtRows.close();
+                recordAtRows.setMemoryTracker(memoryTracker);
                 recordAtSlices.clear();
             }
         }
@@ -1631,6 +1632,13 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     private void clearLastDecodedFrameBytes() {
         if (lastDecodedFrameBytes != null && lastDecodedFrameBytes.size() > 0) {
             lastDecodedFrameBytes.clear();
+        }
+    }
+
+    private void closeRecordAtRows() {
+        if (recordAtRows != null) {
+            recordAtRows.close();
+            recordAtRows.setMemoryTracker(null);
         }
     }
 
@@ -2063,7 +2071,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     private void installRecordAtRows(@Nullable RecordCursor.RowIdSource source) {
         recordAtSlices.clear();
         if (source == null || !addressCache.hasDecodedFrames()) {
-            recordAtRows = Misc.free(recordAtRows);
+            closeRecordAtRows();
             return;
         }
         if (recordAtRows == null) {
@@ -2076,7 +2084,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         source.copyParquetRowIdsTo(recordAtRows, addressCache);
         final long kept = recordAtRows.size();
         if (kept == 0 || kept > Integer.MAX_VALUE) {
-            recordAtRows = Misc.free(recordAtRows);
+            closeRecordAtRows();
             return;
         }
         // First pass: per-frame declared-row counts plus a sortedness probe. When no
@@ -2101,7 +2109,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             }
         }
         if (!hasEligibleFrame) {
-            recordAtRows = Misc.free(recordAtRows);
+            closeRecordAtRows();
             return;
         }
         clearLastDecodedFrameBytes();

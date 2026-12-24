@@ -73,10 +73,10 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
     // Cap per-query map fragments so high-core hosts (16-64 cores) do not replicate recurring keys
     // across dozens of 256-shard maps or bloat shard merge fan-in.
     public static final int MAX_WORKERS = 8;
-    // Defer eager sharding on a filtered worker when a cached factory carries a stale shardedHint
-    // until the worker accumulates at least this many matching rows, avoiding 256-shard allocation
-    // on selective filtered runs.
-    private static final long EAGER_SHARD_ROW_THRESHOLD = 1024;
+    // Defer eager sharding on a worker when a cached factory carries a stale shardedHint until
+    // the worker's unsharded map actually observes this many distinct keys, avoiding 256-shard
+    // allocation on high-to-low cardinality transitions or selective filtered runs.
+    private static final long EAGER_SHARD_KEY_THRESHOLD = 1024;
     private static final UnorderedPageFrameReducer FILTER_AND_LATEST_BY = AsyncLatestByRecordCursorFactory::filterAndLatestBy;
     private static final UnorderedPageFrameReducer LATEST_BY = AsyncLatestByRecordCursorFactory::latestBy;
     // Check whether sharding should engage mid-frame so workers shard in parallel instead of
@@ -250,21 +250,14 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
 
             final GroupByMapFragment fragment = atom.getFragment(slotId);
             final RecordSink mapSink = atom.getMapSink(slotId);
-            final long eagerShardThreshold = Math.min(EAGER_SHARD_ROW_THRESHOLD, atom.getShardingThreshold());
-            if (atom.isSharded()
-                    && fragment.isNotSharded()
-                    && rows.size() + fragment.getMap().size() >= eagerShardThreshold) {
-                fragment.shard();
-            }
+            final long eagerShardKeyThreshold = Math.min(EAGER_SHARD_KEY_THRESHOLD, atom.getShardingThreshold());
             final long baseRowId = Rows.toRowID(frameIndex, 0);
             if (fragment.isNotSharded()) {
-                updateFilteredNonSharded(record, rows, baseRowId, fragment, mapSink, atom);
+                updateFilteredNonSharded(record, rows, baseRowId, fragment, mapSink, atom, eagerShardKeyThreshold);
             } else {
                 updateFilteredSharded(record, rows, 0, baseRowId, fragment, mapSink);
             }
-            if (atom.maybeEnableSharding(fragment)
-                    && fragment.isNotSharded()
-                    && fragment.getMap().size() >= eagerShardThreshold) {
+            if (fragment.isNotSharded() && shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
                 fragment.shard();
             }
         } catch (Throwable th) {
@@ -307,16 +300,14 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
 
             final GroupByMapFragment fragment = atom.getFragment(slotId);
             final RecordSink mapSink = atom.getMapSink(slotId);
-            if (atom.isSharded()) {
-                fragment.shard();
-            }
+            final long eagerShardKeyThreshold = Math.min(EAGER_SHARD_KEY_THRESHOLD, atom.getShardingThreshold());
             final long baseRowId = Rows.toRowID(frameIndex, 0);
             if (fragment.isNotSharded()) {
-                updateNonSharded(record, frameRowCount, baseRowId, fragment, mapSink, atom);
+                updateNonSharded(record, frameRowCount, baseRowId, fragment, mapSink, atom, eagerShardKeyThreshold);
             } else {
                 updateSharded(record, 0, frameRowCount, baseRowId, fragment, mapSink);
             }
-            if (atom.maybeEnableSharding(fragment) && fragment.isNotSharded()) {
+            if (fragment.isNotSharded() && shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
                 fragment.shard();
             }
         } catch (Throwable th) {
@@ -351,6 +342,17 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
+    private static boolean shouldShardFragment(
+            AsyncLatestByAtom atom,
+            GroupByMapFragment fragment,
+            long eagerShardKeyThreshold
+    ) {
+        if (atom.isSharded()) {
+            return fragment.getMap().size() >= eagerShardKeyThreshold;
+        }
+        return atom.maybeEnableSharding(fragment);
+    }
+
     private static void update(MapValue value, PageFrameMemoryRecord record, long rowId) {
         if (value.isNew()) {
             LatestByRowIdUpdater.INSTANCE.updateNew(value, record, rowId);
@@ -365,7 +367,8 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             long baseRowId,
             GroupByMapFragment fragment,
             RecordSink mapSink,
-            AsyncLatestByAtom atom
+            AsyncLatestByAtom atom,
+            long eagerShardKeyThreshold
     ) {
         final Map map = fragment.reopenMap();
         for (long p = 0, n = rows.size(); p < n; p++) {
@@ -374,7 +377,7 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             final MapKey key = map.withKey();
             mapSink.copy(record, key);
             update(key.createValue(), record, baseRowId + r);
-            if ((p & SHARD_CHECK_MASK) == SHARD_CHECK_MASK && atom.maybeEnableSharding(fragment)) {
+            if ((p & SHARD_CHECK_MASK) == SHARD_CHECK_MASK && shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
                 fragment.shard();
                 updateFilteredSharded(record, rows, p + 1, baseRowId, fragment, mapSink);
                 return;
@@ -405,7 +408,8 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             long baseRowId,
             GroupByMapFragment fragment,
             RecordSink mapSink,
-            AsyncLatestByAtom atom
+            AsyncLatestByAtom atom,
+            long eagerShardKeyThreshold
     ) {
         final Map map = fragment.reopenMap();
         for (long r = 0; r < frameRowCount; r++) {
@@ -413,7 +417,7 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             final MapKey key = map.withKey();
             mapSink.copy(record, key);
             update(key.createValue(), record, baseRowId + r);
-            if ((r & SHARD_CHECK_MASK) == SHARD_CHECK_MASK && atom.maybeEnableSharding(fragment)) {
+            if ((r & SHARD_CHECK_MASK) == SHARD_CHECK_MASK && shouldShardFragment(atom, fragment, eagerShardKeyThreshold)) {
                 fragment.shard();
                 updateSharded(record, r + 1, frameRowCount, baseRowId, fragment, mapSink);
                 return;

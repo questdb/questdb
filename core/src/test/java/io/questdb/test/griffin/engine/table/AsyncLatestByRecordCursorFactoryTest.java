@@ -176,6 +176,10 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                     + " timestamp_sequence('2024-01-05', 1_000_000L) FROM long_sequence(150)");
             execute("INSERT INTO tab_d2 SELECT 't' || x, x,"
                     + " timestamp_sequence('2024-01-06', 1_000_000L) FROM long_sequence(150)");
+            // Day 7: 200 distinct long STRING keys (minCap < 200 < 4,000) to exercise proportional
+            // heap scaling in GroupByMapFragment.reopenMap(long maxKeyCount).
+            execute("INSERT INTO tab_d2 SELECT '" + bigPad + "_d7_' || x, x,"
+                    + " timestamp_sequence('2024-01-07', 1_000_000L) FROM long_sequence(200)");
 
             withPool(ctx -> {
                 final BindVariableServiceImpl bvs = new BindVariableServiceImpl(configuration);
@@ -185,6 +189,7 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                 final String query = "SELECT k, v, ts FROM tab_d2 WHERE ts >= :lo AND ts < :hi LATEST ON ts PARTITION BY k";
                 try (RecordCursorFactory factory = select(query, ctx)) {
                     assertAsync(factory, query);
+                    final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
                     final RecordCursorFactory inner = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
 
                     // Run 1: single frame with 4,000 long STRING keys under generous limit.
@@ -201,6 +206,29 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                             ctx.setMemoryTracker(null);
                         }
                         Assert.assertEquals(0L, generous.getUsed());
+                    }
+
+                    // Run 1b: single frame with 200 long STRING keys (minCap=64 < 200 < 4,000) under tight
+                    // 140 KiB limit -> exercises proportional heap scaling without OOM retry (presize stats retained).
+                    bvs.setTimestamp("lo", MicrosFormatUtils.parseTimestamp("2024-01-07T00:00:00.000000Z"));
+                    bvs.setTimestamp("hi", MicrosFormatUtils.parseTimestamp("2024-01-08T00:00:00.000000Z"));
+                    try (LimitedMemoryTracker tight = new LimitedMemoryTracker(140 * 1024L)) {
+                        ctx.setMemoryTracker(tight);
+                        try (RecordCursor cursor = inner.getCursor(ctx)) {
+                            long count = 0;
+                            while (cursor.hasNext()) {
+                                count++;
+                            }
+                            Assert.assertEquals(200L, count);
+                            Assert.assertTrue("tracker must observe live cursor allocations", tight.getUsed() > 0L);
+                        } finally {
+                            ctx.setMemoryTracker(null);
+                        }
+                        Assert.assertEquals(0L, tight.getUsed());
+                        Assert.assertTrue(
+                                "proportional heap scaling should succeed without OOM-retry presize reset",
+                                atom.getShardingContext().hasOwnerPresizeStats()
+                        );
                     }
 
                     // Run 2: single frame with 5 rows under tight 256 KiB limit -> capped by totalRows, no OOM.
@@ -1173,6 +1201,74 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReusedShardedFactoryLowCardinalityDoesNotShard() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 32 * 1024);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1_000);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_card (v VARCHAR, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // Days 1-2: 20,000 distinct keys across 2 partitions -> shards and arms shardedHint.
+            execute("INSERT INTO tab_card SELECT ('hi_' || (x % 20_000))::VARCHAR, x,"
+                    + " timestamp_sequence('2024-01-01', 1_000_000L) FROM long_sequence(20_000)");
+            execute("INSERT INTO tab_card SELECT ('hi_' || (x % 20_000))::VARCHAR, x + 20_000,"
+                    + " timestamp_sequence('2024-01-02', 1_000_000L) FROM long_sequence(20_000)");
+            // Days 3-6: 40,000 rows (> shardingThreshold) across 4 partitions, but only 10 distinct keys.
+            for (int day = 3; day <= 6; day++) {
+                execute("INSERT INTO tab_card SELECT ('lo_' || (x % 10))::VARCHAR, x,"
+                        + " timestamp_sequence('2024-01-0" + day + "', 1_000_000L) FROM long_sequence(10_000)");
+            }
+
+            withPool(ctx -> {
+                final BindVariableServiceImpl bvs = new BindVariableServiceImpl(configuration);
+                ctx.with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), bvs, null);
+                final Sequence mergePubSeq = engine.getMessageBus().getGroupByMergeShardPubSeq();
+
+                for (String query : new String[]{
+                        "SELECT * FROM tab_card WHERE ts >= :lo AND ts < :hi LATEST ON ts PARTITION BY v",
+                        "SELECT * FROM tab_card WHERE ts >= :lo AND ts < :hi AND x >= 0 LATEST ON ts PARTITION BY v"
+                }) {
+                    bvs.setTimestamp("lo", MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z"));
+                    bvs.setTimestamp("hi", MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z"));
+                    try (RecordCursorFactory factory = select(query, ctx)) {
+                        assertAsync(factory, query);
+                        final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+                        final RecordCursorFactory inner = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
+
+                        // Run 1: high-cardinality multi-frame sets shardedHint = true.
+                        long mergeBefore = mergePubSeq.current();
+                        assertFactoryMatchesSerial(factory, ctx, query);
+                        Assert.assertTrue("run 1 should merge shards for " + query, mergePubSeq.current() > mergeBefore);
+
+                        // Run 2: 40,000 rows across 4 partitions with only 10 distinct keys. Workers must
+                        // gate eager sharding on distinct key count rather than raw row count, so no shards
+                        // open, 0 merge tasks dispatch, and the query stays well under 512 KiB.
+                        bvs.setTimestamp("lo", MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z"));
+                        bvs.setTimestamp("hi", MicrosFormatUtils.parseTimestamp("2024-01-07T00:00:00.000000Z"));
+                        mergeBefore = mergePubSeq.current();
+                        try (LimitedMemoryTracker tight = new LimitedMemoryTracker(512 * 1024L)) {
+                            ctx.setMemoryTracker(tight);
+                            try (RecordCursor cursor = inner.getCursor(ctx)) {
+                                Assert.assertTrue("run 2 should inherit shardedHint", atom.isSharded());
+                                long count = 0;
+                                while (cursor.hasNext()) {
+                                    count++;
+                                }
+                                Assert.assertEquals(10L, count);
+                                Assert.assertFalse("run 2 must disable sharding when no worker sharded", atom.isSharded());
+                            } finally {
+                                ctx.setMemoryTracker(null);
+                            }
+                            Assert.assertEquals(0L, tight.getUsed());
+                        }
+                        Assert.assertEquals("low-cardinality run 2 must not dispatch shard merges for " + query,
+                                mergeBefore, mergePubSeq.current());
+                        assertFactoryMatchesSerial(factory, ctx, query);
+                    }
+                }
+            });
+        });
+    }
+
+    @Test
     public void testReusedShardedFactoryZeroMatchMultiFrame() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 32 * 1024);
         setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1_000);
@@ -1698,6 +1794,43 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                     Assert.assertEquals(1_000L, count);
                     Assert.assertEquals("expected key decode + remaining-column decode only", 2L, decodeAfterFirst);
                     Assert.assertEquals("hasNext() must read warm buffer without re-decoding", decodeAfterFirst, ownerPool.getDecodeCount());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSmallMultiFrameParquetDecodesOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_sm_pq (k VARCHAR, x LONG, payload STRING, ts TIMESTAMP)"
+                    + " TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int day = 1; day <= 3; day++) {
+                execute("INSERT INTO tab_sm_pq SELECT ('p" + day + "_k' || (x % 10))::VARCHAR, x, 'payload_' || x,"
+                        + " timestamp_sequence('2024-01-0" + day + "', 1_000_000L) FROM long_sequence(100)");
+            }
+            drainWalQueue();
+            execute("ALTER TABLE tab_sm_pq CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            drainWalQueue();
+
+            for (String query : new String[]{
+                    "SELECT k, ts FROM tab_sm_pq LATEST ON ts PARTITION BY k",
+                    "SELECT * FROM tab_sm_pq LATEST ON ts PARTITION BY k",
+                    "SELECT * FROM tab_sm_pq WHERE x % 2 = 0 LATEST ON ts PARTITION BY k",
+                    "SELECT * FROM tab_sm_pq LATEST ON ts PARTITION BY k ORDER BY x DESC, k"
+            }) {
+                assertParallelMatchesSerial(sqlExecutionContext, query, false, false);
+                try (RecordCursorFactory factory = select(query)) {
+                    final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+                    final PageFrameMemoryPool ownerPool = atom.getFilterContext().getOwnerMemoryPool();
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        long count = 0;
+                        while (cursor.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertTrue(count > 0);
+                        Assert.assertEquals("expected one decode per small Parquet frame for " + query,
+                                3L, ownerPool.getDecodeCount());
+                    }
                 }
             }
         });
