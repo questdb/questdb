@@ -1832,7 +1832,8 @@ public final class SqlBinder implements Mutable {
             }
             predicate = bindPredicate(where, sourcePlan, source, executionContext);
             if (predicate instanceof ConstantExpression constant && constant.getLongValue() != 0
-                    && constant.getAdministrativeFact() == null && !constant.hasFoldedSubqueries()) {
+                    && constant.getAdministrativeFact() == null && !constant.hasFoldedSubqueries()
+                    && !constant.hasInAllFoldedColumns()) {
                 predicate = null;
             }
         }

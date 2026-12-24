@@ -228,13 +228,21 @@ public final class SqlOptimiser implements Mutable {
     public LogicalPlan optimise(LogicalPlan root, boolean isTimestampRequired, SqlExecutionContext executionContext) throws SqlException {
         clearPasses();
         context.of(executionContext, isTimestampRequired);
+        final BoundExpressionRewriter rewriter = context.getRewriter();
         final PlanVerifier activeVerifier = verifier();
         if (activeVerifier != null) {
             reachStage(activeVerifier, root, PlanStage.BOUND, BINDING);
         }
         LogicalPlan plan = root;
         for (int i = 0, n = passes.size(); i < n; i++) {
-            plan = apply(activeVerifier, passes.getQuick(i), plan);
+            final OptimiserPass pass = passes.getQuick(i);
+            if (pass instanceof ColumnPruning && rewriter.isPreservingViewSubqueries()) {
+                rewriter.harvestAndMarkInAllColumns(plan);
+            }
+            plan = apply(activeVerifier, pass, plan);
+        }
+        if (rewriter.isPreservingViewSubqueries()) {
+            rewriter.harvestAndMarkInAllColumns(plan);
         }
         return plan;
     }

@@ -28,6 +28,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FilterPlan;
@@ -44,6 +45,7 @@ import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 
@@ -254,6 +256,47 @@ final class JoinOrdering implements OptimiserPass {
         return false;
     }
 
+    private int inAllConstantTarget(
+            JoinPlan join,
+            JoinGraph graph,
+            int constantIndex,
+            boolean hasBarriers,
+            ConstantExpression constant,
+            int defaultTarget
+    ) {
+        final IntList foldedColumns = constant.getInAllFoldedColumns();
+        if (foldedColumns == null || foldedColumns.size() == 0) {
+            return defaultTarget;
+        }
+        int target = -1;
+        for (int i = 0, n = foldedColumns.size(); i < n; i++) {
+            final int source = LogicalPlans.joinColumnSource(join, foldedColumns.getQuick(i));
+            if (source >= 0) {
+                target = Math.max(target, orderedPosition(join, source));
+            }
+        }
+        if (target < 0) {
+            return defaultTarget;
+        }
+        if (hasBarriers) {
+            final ObjList<JoinInput> ordered = join.getOrderedInputs();
+            final int origin = orderedPosition(join, graph.getConstantFilterOrigin(constantIndex));
+            if (origin >= 0) {
+                if (!isTemporalAnchor(ordered, target, origin)) {
+                    target = Math.max(target, origin);
+                }
+            } else {
+                final int last = ordered.size() - 1;
+                for (int k = target + 1; k <= last; k++) {
+                    if (ordered.getQuick(k).getJoinType().isMasterNulling()) {
+                        target = k;
+                    }
+                }
+            }
+        }
+        return Math.min(target, defaultTarget);
+    }
+
     /**
      * True when the plan requires the designated timestamp of its input at {@code inputIndex}, an index of a join's
      * {@link LogicalPlans#orderedSteps}, given whether its own consumer requires the plan's: {@code isTimestampRequired}.
@@ -358,12 +401,32 @@ final class JoinOrdering implements OptimiserPass {
         for (int i = 0, n = constantFilters.size(); i < n; i++) {
             final BoundExpression constantFilter = constantFilters.getQuick(i);
             final int target = constantFilterTarget(ordered, hasBarriers, orderedPosition(join, graph.getConstantFilterOrigin(i)), last, constantFilter);
+            if (constantFilter instanceof ConstantExpression constant && constant.hasInAllFoldedColumns()) {
+                final int inAllTarget = inAllConstantTarget(join, graph, i, hasBarriers, constant, target);
+                if (inAllTarget < target) {
+                    if (constant.getLongValue() != 0 && constant.getAdministrativeFact() == null && !constant.hasFoldedSubqueries()) {
+                        placed.setQuick(inAllTarget, context.getRewriter().combineConstantFilter(placed.getQuick(inAllTarget), constant, constant.getPosition()));
+                        continue;
+                    }
+                    final ConstantExpression carrier = context.getRewriter().newInAllCarrier(constant);
+                    placed.setQuick(inAllTarget, context.getRewriter().combineConstantFilter(placed.getQuick(inAllTarget), carrier, carrier.getPosition()));
+                }
+            }
             placed.setQuick(target, context.getRewriter().combineConstantFilter(placed.getQuick(target), constantFilter, constantFilter.getPosition()));
         }
         for (int i = 0; i <= last; i++) {
+            final JoinInput input = ordered.getQuick(i);
+            if (input.isKeyed()
+                    && input.getOnResidual() instanceof ConstantExpression constant
+                    && constant.isInAllFolded()
+                    && constant.getLongValue() != 0
+                    && constant.getAdministrativeFact() == null
+                    && !constant.hasFoldedSubqueries()
+                    && !constant.hasInAllFoldedColumns()) {
+                input.setOnResidual(null);
+            }
             final BoundExpression predicate = placed.getQuick(i);
             if (predicate != null) {
-                final JoinInput input = ordered.getQuick(i);
                 if (i == 0) {
                     final FilterPlan filter = filters.next().of(input.getInput(), predicate, predicate.getPosition());
                     input.setInput(filter);

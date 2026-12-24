@@ -1036,6 +1036,125 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testChainedComputedProjectionsInAllFoldedColumnsDoNotGrowExponentially() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE in_all_chain_t (a LONG, b LONG, k SYMBOL)");
+            // 12 chained computed projections, each referencing its inputs 4 times; without deduplication
+            // pushing the IN ALL-folded TRUE carrier down would expand inAllFoldedColumns to 4^12 entries.
+            String inner = "SELECT a, b, k FROM in_all_chain_t";
+            for (int i = 0; i < 12; i++) {
+                inner = "SELECT a + a + a + a AS a, b + b + b + b AS b, k FROM (" + inner + ")";
+            }
+            final String viewSql = "CREATE VIEW v_in_all_chain AS (DECLARE OVERRIDABLE @b := ALL SELECT a FROM ("
+                    + inner
+                    + ") WHERE (b IN @b OR k = 'k1') AND a > 0)";
+
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()
+            ) {
+                compiler.execute(op, sqlExecutionContext);
+                compiler.clear();
+                final int exprCap = compiler.getMaxExpressionInAllFoldedColumnsCapacity();
+                final int rewriterCap = compiler.getRewriterInAllFoldedColumnIdsCapacity();
+                Assert.assertTrue(
+                        "deduplicated inAllFoldedColumns capacity must stay small, got " + exprCap,
+                        exprCap <= 32
+                );
+                Assert.assertTrue(
+                        "rewriter inAllFoldedColumnIds capacity must stay small, got " + rewriterCap,
+                        rewriterCap <= 64
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testInAllFoldedColumnsCopyDoesNotPinOversizedCapacity() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE in_all_copy_t (a LONG, b LONG)");
+            final int terms = OutputSchema.MAX_RETAINED_CAPACITY + 100;
+            final StringSink viewSql = new StringSink();
+            viewSql.put("CREATE VIEW v_in_all_copy AS (DECLARE OVERRIDABLE @x := ALL SELECT a FROM in_all_copy_t WHERE a > 0 AND (");
+            for (int i = 0; i < terms; i++) {
+                if (i > 0) {
+                    viewSql.put(" + ");
+                }
+                viewSql.put('a');
+            }
+            viewSql.put(" > 0 OR b IN @x))");
+
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()
+            ) {
+                compiler.execute(op, sqlExecutionContext);
+                compiler.clear();
+                final int maxCapacity = compiler.getMaxExpressionInAllFoldedColumnsCapacity();
+                Assert.assertTrue(
+                        "pooled BoundExpression inAllFoldedColumns must trim to <= MAX_RETAINED_CAPACITY, got " + maxCapacity,
+                        maxCapacity <= OutputSchema.MAX_RETAINED_CAPACITY
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testWideInAllFoldedRewriterReturnsRoom() throws Exception {
+        assertMemoryLeak(() -> {
+            final int colCount = OutputSchema.MAX_RETAINED_CAPACITY + 88;
+            final StringSink create = new StringSink();
+            create.put("CREATE TABLE in_all_wide (");
+            for (int i = 0; i < colCount; i++) {
+                if (i > 0) {
+                    create.put(", ");
+                }
+                create.put('c').put(i).put(" INT");
+            }
+            create.put(')');
+            execute(create);
+
+            final StringSink viewSql = new StringSink();
+            viewSql.put("CREATE VIEW v_in_all_wide AS (DECLARE OVERRIDABLE @a := ALL SELECT c0 FROM (SELECT * FROM in_all_wide WHERE ");
+            for (int i = 1; i < colCount; i++) {
+                if (i > 1) {
+                    viewSql.put(" + ");
+                }
+                viewSql.put('c').put(i);
+            }
+            viewSql.put(" > 0) WHERE c0 NOT IN @a)");
+
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()
+            ) {
+                final int floor = compiler.getRewriterInAllFoldedColumnIdsCapacity();
+                final int authColsFloor = compiler.getViewDefinitionReadsAuthorizedColumnsCapacity();
+                final int authSetFloor = compiler.getViewDefinitionReadsAuthorizedColumnSetCapacity();
+                compiler.execute(op, sqlExecutionContext);
+                final int peak = compiler.getRewriterInAllFoldedColumnIdsCapacity();
+                final int authColsPeak = compiler.getViewDefinitionReadsAuthorizedColumnsCapacity();
+                final int authSetPeak = compiler.getViewDefinitionReadsAuthorizedColumnSetCapacity();
+                Assert.assertTrue("expected peak > MAX_RETAINED_CAPACITY, got " + peak, peak > OutputSchema.MAX_RETAINED_CAPACITY);
+                Assert.assertTrue("expected authColsPeak > MAX_RETAINED_CAPACITY, got " + authColsPeak, authColsPeak > OutputSchema.MAX_RETAINED_CAPACITY);
+                Assert.assertTrue("expected authSetPeak > MAX_RETAINED_CAPACITY, got " + authSetPeak, authSetPeak > OutputSchema.MAX_RETAINED_CAPACITY);
+                for (int i = 0; i < RetainedCapacity.WINDOW_USES - 1; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                Assert.assertEquals(peak, compiler.getRewriterInAllFoldedColumnIdsCapacity());
+                Assert.assertEquals(authColsPeak, compiler.getViewDefinitionReadsAuthorizedColumnsCapacity());
+                Assert.assertEquals(authSetPeak, compiler.getViewDefinitionReadsAuthorizedColumnSetCapacity());
+                for (int i = 0; i < RetainedCapacity.USES_TO_FLOOR; i++) {
+                    compileAndClose(compiler, "SELECT 1");
+                }
+                Assert.assertEquals(floor, compiler.getRewriterInAllFoldedColumnIdsCapacity());
+                Assert.assertEquals(authColsFloor, compiler.getViewDefinitionReadsAuthorizedColumnsCapacity());
+                Assert.assertEquals(authSetFloor, compiler.getViewDefinitionReadsAuthorizedColumnSetCapacity());
+            }
+        });
+    }
+
+    @Test
     public void testWideNullRejectingFilterReturnsRoom() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE nr_a (x LONG)");

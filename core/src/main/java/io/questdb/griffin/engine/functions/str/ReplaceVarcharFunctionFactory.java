@@ -59,20 +59,24 @@ public class ReplaceVarcharFunctionFactory implements FallibleFunctionFactory {
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) {
-        if (args.getQuick(2) instanceof ConstantExpression replaceWith && replaceWith.getUtf8() == null) {
-            return bindContext.nullConstant(ColumnType.VARCHAR, position);
+        final BoundExpression arg0 = args.getQuick(0);
+        final BoundExpression arg1 = args.getQuick(1);
+        final BoundExpression arg2 = args.getQuick(2);
+        final boolean isNull2 = arg2 instanceof ConstantExpression c && c.getUtf8() == null;
+        final boolean isNull1 = arg1 instanceof ConstantExpression c && c.getUtf8() == null;
+        final boolean isNull0 = arg0 instanceof ConstantExpression c && c.getUtf8() == null;
+        if (isNull2 || isNull1 || isNull0) {
+            final boolean isPlainNull = isNull2 && !((ConstantExpression) arg2).isInAllFolded()
+                    || isNull1 && !((ConstantExpression) arg1).isInAllFolded()
+                    || isNull0 && !((ConstantExpression) arg0).isInAllFolded();
+            final ConstantExpression result = bindContext.nullConstant(ColumnType.VARCHAR, position);
+            return isPlainNull ? result : result.markInAllFolded();
         }
-        if (args.getQuick(1) instanceof ConstantExpression lookFor) {
-            final Utf8Sequence lf = lookFor.getUtf8();
-            if (lf == null) {
-                return bindContext.nullConstant(ColumnType.VARCHAR, position);
+        if (arg1 instanceof ConstantExpression lookFor && lookFor.getUtf8().size() == 0) {
+            if (lookFor.isInAllFolded() || lookFor.hasInAllFoldedColumns()) {
+                bindContext.markInAllFoldedDecision();
             }
-            if (lf.size() == 0) {
-                return args.getQuick(0);
-            }
-        }
-        if (args.getQuick(0) instanceof ConstantExpression value && value.getUtf8() == null) {
-            return bindContext.nullConstant(ColumnType.VARCHAR, position);
+            return arg0;
         }
         return null;
     }
@@ -96,6 +100,11 @@ public class ReplaceVarcharFunctionFactory implements FallibleFunctionFactory {
     @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isInAllFoldedManaged() {
+        return true;
     }
 
     @Override

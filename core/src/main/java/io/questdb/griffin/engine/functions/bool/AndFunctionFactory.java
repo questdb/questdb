@@ -95,21 +95,35 @@ public class AndFunctionFactory implements FunctionFactory {
         final BoundExpression left = args.getQuick(0);
         final BoundExpression right = args.getQuick(1);
         if (left instanceof ConstantExpression leftConst) {
-            return leftConst.getBooleanValue() ? right : bindContext.nextConstant().ofBoolean(false, position);
+            if (leftConst.getBooleanValue()) {
+                if (leftConst.isInAllFolded() && right instanceof ConstantExpression rightConst && !rightConst.isInAllFolded()) {
+                    return rightConst.getBooleanValue()
+                            ? bindContext.nextConstant().ofBoolean(true, position).markInAllFolded()
+                            : right;
+                }
+                if (leftConst.hasInAllFoldedColumns()
+                        && !(right instanceof ConstantExpression rightConst && !rightConst.getBooleanValue() && !rightConst.isInAllFolded())) {
+                    bindContext.markInAllFoldedDecision();
+                }
+                return right;
+            }
+            if (right instanceof ConstantExpression rightConst && !rightConst.getBooleanValue() && !rightConst.isInAllFolded()) {
+                return bindContext.nextConstant().ofBoolean(false, position);
+            }
+            final ConstantExpression result = bindContext.nextConstant().ofBoolean(false, position);
+            return leftConst.isInAllFolded() ? result.markInAllFolded() : result;
         }
         if (right instanceof ConstantExpression rightConst) {
-            return rightConst.getBooleanValue() ? left : bindContext.nextConstant().ofBoolean(false, position);
+            if (rightConst.getBooleanValue()) {
+                if (rightConst.hasInAllFoldedColumns()) {
+                    bindContext.markInAllFoldedDecision();
+                }
+                return left;
+            }
+            final ConstantExpression result = bindContext.nextConstant().ofBoolean(false, position);
+            return rightConst.isInAllFolded() ? result.markInAllFolded() : result;
         }
         return null;
-    }
-
-    @Override
-    public int getResultType(IntList argTypes) {
-        int type = argTypes.getQuick(0);
-        for (int i = 1, n = argTypes.size(); i < n; i++) {
-            type = ResultTypes.booleanConnective(type, argTypes.getQuick(i));
-        }
-        return type;
     }
 
     /**
@@ -125,8 +139,22 @@ public class AndFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        int type = argTypes.getQuick(0);
+        for (int i = 1, n = argTypes.size(); i < n; i++) {
+            type = ResultTypes.booleanConnective(type, argTypes.getQuick(i));
+        }
+        return type;
+    }
+
+    @Override
     public String getSignature() {
         return "and(TT)";
+    }
+
+    @Override
+    public boolean isInAllFoldedManaged() {
+        return true;
     }
 
     @Override

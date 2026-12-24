@@ -36,12 +36,15 @@ import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.EagerAndFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.GuardedFilterFunctionFactory;
 import io.questdb.std.BitSet;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import io.questdb.std.RetainedRoom;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Rewrites bound expression trees into new descriptions over already-selected overloads: column remapping and
@@ -116,7 +119,70 @@ public final class BoundExpressionRewriter implements Mutable {
     private final ExpressionVisitor foldedSubqueryCollector = this::collectFoldedSubquery;
     // the conjuncts other than the one removeConjunct() drops
     private final ConjunctTest otherConjuncts = this::isOtherConjunct;
+    private final IntList inAllFoldedColumnIds = new IntList();
+    private final RetainedRoom inAllFoldedColumnIdsRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final IntList inAllRemapScratch = new IntList();
+    private final RetainedRoom inAllRemapScratchRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final IntList retainedDroppedInAll = new IntList();
+    private final RetainedRoom retainedDroppedInAllRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final ExpressionVisitor retainedDroppedInAllCollector = expression -> {
+        final IntList cols = expression.getInAllFoldedColumns();
+        if (cols != null && cols.size() > 0) {
+            retainedDroppedInAll.addAll(cols);
+        }
+        return TreeWalk.CONTINUE;
+    };
+    private final ExpressionVisitor inAllColumnCollector = this::collectInAllColumn;
+    private final ExpressionVisitor inAllHarvester = expression -> {
+        final IntList cols = expression.getInAllFoldedColumns();
+        if (cols != null && cols.size() > 0) {
+            inAllFoldedColumnIds.addAll(cols);
+            expression.clearInAllFoldedColumns();
+        }
+        return TreeWalk.CONTINUE;
+    };
+    private final PlanExpressionVisitor inAllHarvestExpressionVisitor = new PlanExpressionVisitor() {
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            expression.walk(inAllHarvester);
+            return expression;
+        }
+    };
+    private final PlanVisitor inAllHarvestPlanVisitor = plan -> {
+        plan.visitReads(inAllHarvestExpressionVisitor);
+        return TreeWalk.CONTINUE;
+    };
+    private final IntHashSet inAllIds = new IntHashSet();
+    private final RetainedRoom inAllIdsRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final IntHashSet matchedInAllIds = new IntHashSet();
+    private final RetainedRoom matchedInAllIdsRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final ExpressionVisitor inAllExpressionVisitor = expression -> {
+        final int columnId = referencedColumnId(expression);
+        if (columnId > -1) {
+            inAllIds.add(columnId);
+        }
+        return TreeWalk.CONTINUE;
+    };
+    private final PlanExpressionVisitor inAllReadCollector = new PlanExpressionVisitor() {
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            inAllIds.add(columnId);
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            expression.walk(inAllExpressionVisitor);
+            return expression;
+        }
+    };
     private BoundExpression foldedSubqueryTarget;
+    private BoundExpression inAllFoldedColumnTarget;
     // Records expression sub-queries dropped by false-conjunction folds onto the resulting ConstantExpression during a
     // view definition compile so surviving WHERE clauses lend their columns while pruned expressions still drop them.
     // clear() leaves this unchanged; the caller that sets it resets it.
@@ -176,19 +242,47 @@ public final class BoundExpressionRewriter implements Mutable {
 
     @Override
     public void clear() {
+        reset();
         rewriteArguments.clear();
-        columnRemap.of(null);
-        projectionRemap.of(null, false);
-        projectionSubstitution.of(null);
-        remappedCopy.of(null);
-        rewrittenArguments.of(null, null, false);
-        substitution.of(null, null);
-        substitutedColumnId.clear();
-        substitutedValue.clear();
-        foldedSubqueryTarget = null;
-        guardedFilterProbe.clear();
-        isReplacementPlaced = false;
-        removedConjunct = null;
+        inAllFoldedColumnIdsRoom.clearAndTrim(inAllFoldedColumnIds);
+        inAllRemapScratchRoom.clearAndTrim(inAllRemapScratch);
+        retainedDroppedInAllRoom.clearAndTrim(retainedDroppedInAll);
+        inAllIdsRoom.clearAndTrim(inAllIds);
+        matchedInAllIdsRoom.clearAndTrim(matchedInAllIds);
+    }
+
+    @TestOnly
+    public int getInAllFoldedColumnIdsCapacity() {
+        return inAllFoldedColumnIds.capacity();
+    }
+
+    /**
+     * Harvests {@code IN ALL}-folded column ids attached to surviving expressions in {@code plan} and marks every
+     * pending id on the scans of {@code plan}. Column ids that do not belong to any node in {@code plan} (outer-scope
+     * references harvested inside a correlated sub-query) remain queued for the enclosing query level.
+     */
+    public void harvestAndMarkInAllColumns(LogicalPlan plan) {
+        if (isPreservingViewSubqueries) {
+            plan.walkTopDown(inAllHarvestPlanVisitor);
+        }
+        final int count = inAllFoldedColumnIds.size();
+        if (count == 0) {
+            return;
+        }
+        inAllIds.clear();
+        for (int i = 0; i < count; i++) {
+            inAllIds.add(inAllFoldedColumnIds.getQuick(i));
+        }
+        matchedInAllIds.clear();
+        markInAllReads(plan);
+        int write = 0;
+        for (int i = 0; i < count; i++) {
+            final int id = inAllFoldedColumnIds.getQuick(i);
+            if (!matchedInAllIds.contains(id)) {
+                inAllFoldedColumnIds.setQuick(write++, id);
+            }
+        }
+        inAllFoldedColumnIds.setPos(write);
     }
 
     /**
@@ -240,15 +334,29 @@ public final class BoundExpressionRewriter implements Mutable {
     public BoundExpression combineConstantFilter(BoundExpression filter, BoundExpression constantFilter, int position) throws SqlException {
         if (constantFilter instanceof ConstantExpression constant) {
             if (constant.getLongValue() == 0) {
+                final boolean isInAll = constant.isInAllFolded()
+                        && !(filter instanceof ConstantExpression filterConst
+                        && filterConst.getLongValue() == 0
+                        && !filterConst.isInAllFolded());
+                final boolean isCollectingInAll = isPreservingViewSubqueries && isInAll && filter != null;
                 final RequirementFact fact = firstAdministrative(filter, constant);
                 final boolean hasSubqueries = hasTrackedSubqueries(filter) || hasTrackedSubqueries(constant);
-                if (!hasSubqueries && (fact == null || fact == constant.getAdministrativeFact())) {
+                if (!hasSubqueries && !isCollectingInAll && isInAll == constant.isInAllFolded()
+                        && (isInAll || !constant.hasInAllFoldedColumns())
+                        && (fact == null || fact == constant.getAdministrativeFact())) {
                     return constant.markLiteral();
                 }
                 final ConstantExpression result = constants.next()
                         .ofBoolean(false, constant.getPosition())
                         .markLiteral()
                         .withAdministrativeFact(fact);
+                if (isInAll) {
+                    result.markInAllFolded();
+                    if (isPreservingViewSubqueries) {
+                        collectInAllColumnsOnto(result, filter);
+                        collectInAllColumnsOnto(result, constant);
+                    }
+                }
                 if (hasSubqueries) {
                     collectSubqueriesOnto(result, filter);
                     collectSubqueriesOnto(result, constant);
@@ -256,14 +364,25 @@ public final class BoundExpressionRewriter implements Mutable {
                 return result;
             }
             if (constant.getAdministrativeFact() == null) {
-                if (!constant.hasFoldedSubqueries()) {
+                if (!constant.hasFoldedSubqueries() && !constant.hasInAllFoldedColumns()) {
                     return filter;
                 }
                 if (filter == null) {
                     return constant;
                 }
+                if (filter instanceof ConstantExpression filterConst
+                        && filterConst.getLongValue() == 0
+                        && !filterConst.isInAllFolded()) {
+                    if (!constant.hasFoldedSubqueries()) {
+                        return filter;
+                    }
+                    final BoundExpression result = copy(filter);
+                    result.copyFoldedSubqueriesFrom(constant);
+                    return result;
+                }
                 final BoundExpression result = copy(filter);
                 result.copyFoldedSubqueriesFrom(constant);
+                result.copyInAllFoldedColumnsFrom(constant);
                 return result;
             }
         }
@@ -405,6 +524,17 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
+     * An {@code IN ALL}-folded {@code TRUE} constant carrying the folded column ids attached to {@code source}.
+     */
+    public ConstantExpression newInAllCarrier(BoundExpression source) {
+        final ConstantExpression carrier = constants.next()
+                .ofBoolean(true, source.getPosition())
+                .markInAllFolded();
+        carrier.copyInAllFoldedColumnsFrom(source);
+        return carrier;
+    }
+
+    /**
      * A copy of the expression over the row whose every column is NULL, as the row a join NULL-extends: each column read as the
      * value a NULL record holds for its type, see {@link ConstantExpression#ofNullOfType}.
      */
@@ -420,6 +550,21 @@ public final class BoundExpressionRewriter implements Mutable {
      */
     public FunctionExpression overNullRow(FunctionExpression call, ObjList<BoundExpression> arguments) {
         return call.isAnd() ? (FunctionExpression) replaceConjuncts(call, arguments) : substituted(call, arguments);
+    }
+
+    /**
+     * Copies any {@code IN ALL}-folded column ids attached to discarded {@code AND} wrapper nodes of {@code source}
+     * onto {@code target} during a view definition compile, unless {@code target} is an unconditional {@code FALSE}.
+     */
+    public BoundExpression preserveAndInAllFoldedColumns(@Nullable BoundExpression source, @Nullable BoundExpression target) {
+        if (!isPreservingViewSubqueries || source == null || target == null
+                || target instanceof ConstantExpression constant && constant.getLongValue() == 0 && !constant.isInAllFolded()
+                || !hasAndInAllFoldedColumns(source)) {
+            return target;
+        }
+        final BoundExpression result = copy(target);
+        collectAndInAllFoldedColumns(source, result);
+        return result;
     }
 
     /**
@@ -465,7 +610,7 @@ public final class BoundExpressionRewriter implements Mutable {
     /**
      * The conjunction of what a rewrite left of the conjuncts that {@link LogicalPlans#collectConjuncts} lists for the
      * AND {@code original}, a null element for each it dropped, at the position of the original and with the sub-queries
-     * folded into it; null when nothing is left. The caller keeps the list.
+     * and {@code IN ALL}-folded columns folded into it; null when nothing is left. The caller keeps the list.
      */
     public BoundExpression replaceConjuncts(FunctionExpression original, ObjList<BoundExpression> conjuncts) {
         assert original.isAnd();
@@ -473,13 +618,48 @@ public final class BoundExpressionRewriter implements Mutable {
         for (int i = 0, n = conjuncts.size(); i < n; i++) {
             conjunction = conjunction(original.getOverload(), conjunction, conjuncts.getQuick(i), original.getPosition());
         }
-        if (conjunction != null && hasFoldedSubqueriesOfAnds(original)) {
-            if (conjuncts.indexOf(conjunction) > -1) {
-                conjunction = copy(conjunction);
+        if (conjunction != null) {
+            final boolean copySubqueries = hasFoldedSubqueriesOfAnds(original);
+            final boolean copyInAll = !(conjunction instanceof ConstantExpression c && c.getLongValue() == 0 && !c.isInAllFolded())
+                    && hasAndInAllFoldedColumns(original);
+            if (copySubqueries || copyInAll) {
+                if (conjuncts.indexOf(conjunction) > -1) {
+                    conjunction = copy(conjunction);
+                }
+                if (copySubqueries) {
+                    copyFoldedSubqueriesOfAnds(original, conjunction);
+                }
+                if (copyInAll) {
+                    collectAndInAllFoldedColumns(original, conjunction);
+                }
             }
-            copyFoldedSubqueriesOfAnds(original, conjunction);
         }
         return conjunction;
+    }
+
+    /**
+     * Resets transient rewrite state between expressions of a statement without advancing retention windows.
+     */
+    public void reset() {
+        rewriteArguments.rewind(0);
+        columnRemap.of(null);
+        projectionRemap.of(null, false);
+        projectionSubstitution.of(null);
+        remappedCopy.of(null);
+        rewrittenArguments.of(null, null, false);
+        substitution.of(null, null);
+        substitutedColumnId.clear();
+        substitutedValue.clear();
+        inAllFoldedColumnIds.clear();
+        inAllRemapScratch.clear();
+        retainedDroppedInAll.clear();
+        inAllIds.clear();
+        matchedInAllIds.clear();
+        foldedSubqueryTarget = null;
+        inAllFoldedColumnTarget = null;
+        guardedFilterProbe.clear();
+        isReplacementPlaced = false;
+        removedConjunct = null;
     }
 
     /**
@@ -504,6 +684,43 @@ public final class BoundExpressionRewriter implements Mutable {
             return isChanged ? replaceConjuncts(call, retained) : call;
         } finally {
             rewriteArguments.rewind(mark);
+        }
+    }
+
+    /**
+     * As {@link #retainConjuncts}, but during a view definition compile preserves any {@code IN ALL}-folded column
+     * dependencies attached to dropped conjuncts onto the surviving predicate (or onto an {@code IN ALL}-folded
+     * {@code TRUE} constant when no conjunct survives).
+     */
+    public BoundExpression retainConjunctsPreservingInAll(BoundExpression predicate, ConjunctTest test) throws SqlException {
+        if (!isPreservingViewSubqueries || predicate == null) {
+            return retainConjuncts(predicate, test);
+        }
+        final int base = retainedDroppedInAll.size();
+        try {
+            final BoundExpression retained = retainConjunctsPreservingInAll0(predicate, test);
+            if (retainedDroppedInAll.size() == base) {
+                return retained;
+            }
+            if (retained == null) {
+                final ConstantExpression carrier = constants.next()
+                        .ofBoolean(true, predicate.getPosition())
+                        .markInAllFolded();
+                for (int i = base, n = retainedDroppedInAll.size(); i < n; i++) {
+                    carrier.addInAllFoldedColumn(retainedDroppedInAll.getQuick(i));
+                }
+                return carrier;
+            }
+            if (retained instanceof ConstantExpression c && c.getLongValue() == 0 && !c.isInAllFolded()) {
+                return retained;
+            }
+            final BoundExpression target = copy(retained);
+            for (int i = base, n = retainedDroppedInAll.size(); i < n; i++) {
+                target.addInAllFoldedColumn(retainedDroppedInAll.getQuick(i));
+            }
+            return target;
+        } finally {
+            retainedDroppedInAll.setPos(base);
         }
     }
 
@@ -665,6 +882,14 @@ public final class BoundExpressionRewriter implements Mutable {
             }
         }
         return false;
+    }
+
+    private static int referencedColumnId(BoundExpression expression) {
+        return switch (expression) {
+            case ColumnExpression column -> column.getColumnId();
+            case OuterColumnExpression outer -> outer.getColumnId();
+            default -> -1;
+        };
     }
 
     /**
@@ -885,8 +1110,65 @@ public final class BoundExpressionRewriter implements Mutable {
         };
         if (copy != leaf) {
             copy.copyFoldedSubqueriesFrom(leaf);
+            copy.copyInAllFoldedColumnsFrom(leaf);
         }
         return copy;
+    }
+
+    private static void collectAndInAllFoldedColumns(BoundExpression expression, BoundExpression target) {
+        if (expression instanceof FunctionExpression call && call.isAnd()) {
+            target.copyInAllFoldedColumnsFrom(call);
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                collectAndInAllFoldedColumns(call.argumentAt(i), target);
+            }
+        }
+    }
+
+    private static void collectAndInAllFoldedColumnsTo(BoundExpression expression, IntList sink) {
+        if (expression instanceof FunctionExpression call && call.isAnd()) {
+            final IntList cols = call.getInAllFoldedColumns();
+            if (cols != null && cols.size() > 0) {
+                sink.addAll(cols);
+            }
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                collectAndInAllFoldedColumnsTo(call.argumentAt(i), sink);
+            }
+        }
+    }
+
+    private static boolean hasAndInAllFoldedColumns(BoundExpression expression) {
+        if (expression instanceof FunctionExpression call && call.isAnd()) {
+            if (call.hasInAllFoldedColumns()) {
+                return true;
+            }
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (hasAndInAllFoldedColumns(call.argumentAt(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private TreeWalk collectInAllColumn(BoundExpression expression) {
+        final int columnId = referencedColumnId(expression);
+        if (columnId > -1) {
+            inAllFoldedColumnTarget.addInAllFoldedColumn(columnId);
+        }
+        inAllFoldedColumnTarget.copyInAllFoldedColumnsFrom(expression);
+        return TreeWalk.CONTINUE;
+    }
+
+    private void collectInAllColumnsOnto(BoundExpression target, @Nullable BoundExpression source) {
+        if (source == null) {
+            return;
+        }
+        inAllFoldedColumnTarget = target;
+        try {
+            source.walk(inAllColumnCollector);
+        } finally {
+            inAllFoldedColumnTarget = null;
+        }
     }
 
     private TreeWalk collectFoldedSubquery(BoundExpression expression) {
@@ -916,16 +1198,58 @@ public final class BoundExpressionRewriter implements Mutable {
             BoundExpression right,
             int position
     ) {
+        final BoundExpression other = constant == left ? right : left;
+        final boolean isInAll = constant.isInAllFolded()
+                && !(other instanceof ConstantExpression otherConst
+                && otherConst.getLongValue() == 0
+                && !otherConst.isInAllFolded());
+        final boolean isCollectingInAll = isPreservingViewSubqueries && isInAll;
         final boolean hasSubqueries = hasTrackedSubqueries(left) || hasTrackedSubqueries(right);
-        if (!hasSubqueries && constant.getDataType() == ColumnType.BOOLEAN && (fact == null || fact == constant.getAdministrativeFact())) {
+        if (!hasSubqueries && !isCollectingInAll && isInAll == constant.isInAllFolded()
+                && (isInAll || !constant.hasInAllFoldedColumns())
+                && constant.getDataType() == ColumnType.BOOLEAN
+                && (fact == null || fact == constant.getAdministrativeFact())) {
             return constant;
         }
         final ConstantExpression result = constants.next().ofBoolean(false, position).withAdministrativeFact(fact);
+        if (isInAll) {
+            result.markInAllFolded();
+            if (isPreservingViewSubqueries) {
+                collectInAllColumnsOnto(result, left);
+                collectInAllColumnsOnto(result, right);
+            }
+        }
         if (hasSubqueries) {
             collectSubqueriesOnto(result, left);
             collectSubqueriesOnto(result, right);
         }
         return result;
+    }
+
+    private void markInAllReads(LogicalPlan plan) {
+        final OutputSchema output = plan.getOutput();
+        if (plan instanceof ScanPlan scan) {
+            for (int i = output.getColumnCount() - 1; i >= 0; i--) {
+                final int id = output.getColumnId(i);
+                if (inAllIds.contains(id)) {
+                    matchedInAllIds.add(id);
+                }
+            }
+            scan.markInAllColumns(inAllIds);
+            return;
+        }
+        for (int i = output.getColumnCount() - 1; i >= 0; i--) {
+            final int id = output.getColumnId(i);
+            if (inAllIds.contains(id)) {
+                matchedInAllIds.add(id);
+                plan.visitOutputReads(i, inAllReadCollector);
+            }
+        }
+        // Visit inputs in reverse order so LATERAL/UNNEST inputs expand their outer-column
+        // references into inAllIds before earlier inputs' ScanPlans are marked.
+        for (int i = plan.inputCount() - 1; i >= 0; i--) {
+            markInAllReads(plan.inputAt(i));
+        }
     }
 
     private boolean hasTrackedSubqueries(@Nullable BoundExpression expression) {
@@ -950,12 +1274,57 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     private BoundExpression trueConjunction(ConstantExpression constant, BoundExpression other) {
-        if (!constant.hasFoldedSubqueries()) {
+        final boolean isPropagateInAll = constant.isInAllFolded()
+                && other instanceof ConstantExpression otherConst
+                && !otherConst.isInAllFolded();
+        if (!constant.hasFoldedSubqueries() && !constant.hasInAllFoldedColumns() && !isPropagateInAll) {
             return other;
         }
         final BoundExpression result = copy(other);
-        result.copyFoldedSubqueriesFrom(constant);
+        if (constant.hasFoldedSubqueries()) {
+            result.copyFoldedSubqueriesFrom(constant);
+        }
+        if (constant.hasInAllFoldedColumns()) {
+            result.copyInAllFoldedColumnsFrom(constant);
+        }
+        if (isPropagateInAll) {
+            ((ConstantExpression) result).markInAllFolded();
+        }
         return result;
+    }
+
+    private BoundExpression retainConjunctsPreservingInAll0(BoundExpression predicate, ConjunctTest test) throws SqlException {
+        if (!(predicate instanceof FunctionExpression call) || !call.isAnd()) {
+            if (predicate == null || test.test(predicate)) {
+                return predicate;
+            }
+            predicate.walk(retainedDroppedInAllCollector);
+            return null;
+        }
+        final int mark = rewriteArguments.getPos();
+        try {
+            final ObjList<BoundExpression> retained = rewriteArguments.next();
+            LogicalPlans.collectConjuncts(call, retained);
+            boolean isChanged = false;
+            for (int i = 0, n = retained.size(); i < n; i++) {
+                final BoundExpression conjunct = retained.getQuick(i);
+                if (!test.test(conjunct)) {
+                    conjunct.walk(retainedDroppedInAllCollector);
+                    retained.setQuick(i, null);
+                    isChanged = true;
+                }
+            }
+            if (!isChanged) {
+                return call;
+            }
+            final BoundExpression result = replaceConjuncts(call, retained);
+            if (result == null) {
+                collectAndInAllFoldedColumnsTo(call, retainedDroppedInAll);
+            }
+            return result;
+        } finally {
+            rewriteArguments.rewind(mark);
+        }
     }
 
     /**
@@ -967,23 +1336,55 @@ public final class BoundExpressionRewriter implements Mutable {
      */
     private BoundExpression map(BoundExpression expression, ExpressionMap rule, boolean isCopying) {
         if (!(expression instanceof FunctionExpression call)) {
-            return rule.mapLeaf(expression);
+            final BoundExpression mapped = rule.mapLeaf(expression);
+            if (mapped == expression && rule.hasRemappedInAllColumn(expression)) {
+                final BoundExpression copied = copyLeaf(expression);
+                if (copied == expression) {
+                    // CursorExpression stays shared by identity (see copyLeaf), so snapshot its
+                    // in-ALL folded column ids before clearing and remapping them in place.
+                    final int base = inAllRemapScratch.size();
+                    try {
+                        inAllRemapScratch.addAll(expression.getInAllFoldedColumns());
+                        expression.clearInAllFoldedColumns();
+                        rule.copyRemappedInAllColumns(inAllRemapScratch, base, inAllRemapScratch.size(), expression);
+                    } finally {
+                        inAllRemapScratch.setPos(base);
+                    }
+                    return expression;
+                }
+                copied.clearInAllFoldedColumns();
+                rule.copyRemappedInAllColumns(expression, copied);
+                return copied;
+            }
+            return mapped;
         }
         final BoundExpression replacement = rule.replaceCall(call);
         if (replacement != null) {
+            if (call.hasInAllFoldedColumns()) {
+                final BoundExpression target = replacement == call ? copy(replacement) : replacement;
+                rule.copyRemappedInAllColumns(call, target);
+                return target;
+            }
             return replacement;
         }
         final int mark = rewriteArguments.getPos();
         try {
             final ObjList<BoundExpression> arguments = rewriteArguments.next();
-            boolean isChanged = isCopying;
+            boolean isChanged = isCopying || rule.hasRemappedInAllColumn(call);
             for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
                 final BoundExpression argument = call.argumentAt(i);
                 final BoundExpression mapped = map(argument, rule, isCopying);
                 arguments.add(mapped);
                 isChanged |= mapped != argument;
             }
-            return isChanged ? rule.mapCall(call, arguments) : call;
+            if (!isChanged) {
+                return call;
+            }
+            final BoundExpression mapped = rule.mapCall(call, arguments);
+            if (call.hasInAllFoldedColumns()) {
+                rule.copyRemappedInAllColumns(call, mapped);
+            }
+            return mapped;
         } finally {
             rewriteArguments.rewind(mark);
         }
@@ -1061,6 +1462,23 @@ public final class BoundExpressionRewriter implements Mutable {
      */
     private abstract class ExpressionMap {
 
+        final void copyRemappedInAllColumns(BoundExpression source, BoundExpression target) {
+            final IntList ids = source.getInAllFoldedColumns();
+            if (ids != null) {
+                copyRemappedInAllColumns(ids, 0, ids.size(), target);
+            }
+        }
+
+        void copyRemappedInAllColumns(IntList ids, int from, int to, BoundExpression target) {
+            for (int i = from; i < to; i++) {
+                target.addInAllFoldedColumn(ids.getQuick(i));
+            }
+        }
+
+        boolean hasRemappedInAllColumn(BoundExpression expression) {
+            return false;
+        }
+
         BoundExpression mapCall(FunctionExpression call, ObjList<BoundExpression> arguments) {
             return rewrite(call, arguments, call.getFunctionFlags());
         }
@@ -1081,6 +1499,29 @@ public final class BoundExpressionRewriter implements Mutable {
         private IntIntHashMap columnIds;
 
         @Override
+        void copyRemappedInAllColumns(IntList ids, int from, int to, BoundExpression target) {
+            for (int i = from; i < to; i++) {
+                final int id = ids.getQuick(i);
+                final int mapped = columnIds.get(id);
+                target.addInAllFoldedColumn(mapped >= 0 ? mapped : id);
+            }
+        }
+
+        @Override
+        boolean hasRemappedInAllColumn(BoundExpression expression) {
+            final IntList ids = expression.getInAllFoldedColumns();
+            if (ids == null) {
+                return false;
+            }
+            for (int i = 0, n = ids.size(); i < n; i++) {
+                if (columnIds.get(ids.getQuick(i)) >= 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
         BoundExpression mapLeaf(BoundExpression leaf) {
             if (leaf instanceof ColumnExpression column) {
                 final int columnId = columnIds.get(column.getColumnId());
@@ -1089,6 +1530,7 @@ public final class BoundExpressionRewriter implements Mutable {
                 }
                 final ColumnExpression mapped = columns.next().of(columnId, column.getDataType(), column.getPosition(), column.isDirectReference(), column.isCast());
                 mapped.copyFoldedSubqueriesFrom(column);
+                copyRemappedInAllColumns(column, mapped);
                 return mapped;
             }
             if (leaf instanceof OuterColumnExpression outer) {
@@ -1098,6 +1540,7 @@ public final class BoundExpressionRewriter implements Mutable {
                 }
                 final ColumnExpression mapped = columns.next().of(columnId, outer.getDataType(), outer.getPosition());
                 mapped.copyFoldedSubqueriesFrom(outer);
+                copyRemappedInAllColumns(outer, mapped);
                 return mapped;
             }
             return leaf;
@@ -1115,20 +1558,60 @@ public final class BoundExpressionRewriter implements Mutable {
         private ProjectPlan projection;
 
         @Override
+        void copyRemappedInAllColumns(IntList ids, int from, int to, BoundExpression target) {
+            final OutputSchema output = projection.getOutput();
+            for (int i = from; i < to; i++) {
+                final int id = ids.getQuick(i);
+                final int index = output.getColumnIndexById(id);
+                if (index >= 0) {
+                    collectInAllColumnsOnto(target, projection.getExpressions().getQuick(index));
+                } else {
+                    target.addInAllFoldedColumn(id);
+                }
+            }
+        }
+
+        @Override
+        boolean hasRemappedInAllColumn(BoundExpression expression) {
+            final IntList ids = expression.getInAllFoldedColumns();
+            if (ids == null) {
+                return false;
+            }
+            final OutputSchema output = projection.getOutput();
+            for (int i = 0, n = ids.size(); i < n; i++) {
+                if (output.getColumnIndexById(ids.getQuick(i)) >= 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
         BoundExpression mapLeaf(BoundExpression leaf) {
             if (!(leaf instanceof ColumnExpression column)) {
-                return isMoving ? leaf : copyLeaf(leaf);
+                if (isMoving) {
+                    return leaf;
+                }
+                final BoundExpression copy = copyLeaf(leaf);
+                if (copy != leaf && leaf.hasInAllFoldedColumns()) {
+                    copy.clearInAllFoldedColumns();
+                    copyRemappedInAllColumns(leaf, copy);
+                }
+                return copy;
             }
             final ColumnExpression input = projectionColumn(projection, column.getColumnId(), column.getDataType());
             final boolean isDirectReference = column.isDirectReference() && input.isDirectReference();
             final boolean isCast = column.isCast() || input.isCast();
-            if (isMoving && !input.hasFoldedSubqueries() && input.getColumnId() == column.getColumnId()
+            if (isMoving && !input.hasFoldedSubqueries() && !input.hasInAllFoldedColumns() && !hasRemappedInAllColumn(column)
+                    && input.getColumnId() == column.getColumnId()
                     && isDirectReference == column.isDirectReference() && isCast == column.isCast()) {
                 return column;
             }
             final ColumnExpression mapped = columns.next().of(input.getColumnId(), column.getDataType(), column.getPosition(), isDirectReference, isCast);
             mapped.copyFoldedSubqueriesFrom(column);
             mapped.copyFoldedSubqueriesFrom(input);
+            copyRemappedInAllColumns(column, mapped);
+            mapped.copyInAllFoldedColumnsFrom(input);
             return mapped;
         }
 
@@ -1142,6 +1625,35 @@ public final class BoundExpressionRewriter implements Mutable {
     // Replaces each column with its own copy of the expression the projection computes for it.
     private final class ProjectionSubstitution extends ExpressionMap {
         private ProjectPlan projection;
+
+        @Override
+        void copyRemappedInAllColumns(IntList ids, int from, int to, BoundExpression target) {
+            final OutputSchema output = projection.getOutput();
+            for (int i = from; i < to; i++) {
+                final int id = ids.getQuick(i);
+                final int index = output.getColumnIndexById(id);
+                if (index >= 0) {
+                    collectInAllColumnsOnto(target, projection.getExpressions().getQuick(index));
+                } else {
+                    target.addInAllFoldedColumn(id);
+                }
+            }
+        }
+
+        @Override
+        boolean hasRemappedInAllColumn(BoundExpression expression) {
+            final IntList ids = expression.getInAllFoldedColumns();
+            if (ids == null) {
+                return false;
+            }
+            final OutputSchema output = projection.getOutput();
+            for (int i = 0, n = ids.size(); i < n; i++) {
+                if (output.getColumnIndexById(ids.getQuick(i)) >= 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         @Override
         BoundExpression mapCall(FunctionExpression call, ObjList<BoundExpression> arguments) {
@@ -1160,10 +1672,13 @@ public final class BoundExpressionRewriter implements Mutable {
                         column.isDirectReference() && projectedColumn.isDirectReference(), column.isCast() || projectedColumn.isCast());
                 mapped.copyFoldedSubqueriesFrom(column);
                 mapped.copyFoldedSubqueriesFrom(projectedColumn);
+                copyRemappedInAllColumns(column, mapped);
+                mapped.copyInAllFoldedColumnsFrom(projectedColumn);
                 return mapped;
             }
             final FunctionExpression mapped = ((FunctionExpression) copy(projected)).markProjectedOffset();
             mapped.copyFoldedSubqueriesFrom(column);
+            copyRemappedInAllColumns(column, mapped);
             return mapped;
         }
 
@@ -1178,9 +1693,37 @@ public final class BoundExpressionRewriter implements Mutable {
         private IntIntHashMap columnIds;
 
         @Override
+        void copyRemappedInAllColumns(IntList ids, int from, int to, BoundExpression target) {
+            for (int i = from; i < to; i++) {
+                final int id = ids.getQuick(i);
+                final int mapped = columnIds.get(id);
+                target.addInAllFoldedColumn(mapped >= 0 ? mapped : id);
+            }
+        }
+
+        @Override
+        boolean hasRemappedInAllColumn(BoundExpression expression) {
+            final IntList ids = expression.getInAllFoldedColumns();
+            if (ids == null) {
+                return false;
+            }
+            for (int i = 0, n = ids.size(); i < n; i++) {
+                if (columnIds.get(ids.getQuick(i)) >= 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
         BoundExpression mapLeaf(BoundExpression leaf) {
             if (!(leaf instanceof ColumnExpression column)) {
-                return copyLeaf(leaf);
+                final BoundExpression copy = copyLeaf(leaf);
+                if (copy != leaf && leaf.hasInAllFoldedColumns()) {
+                    copy.clearInAllFoldedColumns();
+                    copyRemappedInAllColumns(leaf, copy);
+                }
+                return copy;
             }
             final int columnId = columnIds.get(column.getColumnId());
             if (columnId < 0) {
@@ -1188,6 +1731,7 @@ public final class BoundExpressionRewriter implements Mutable {
             }
             final ColumnExpression mapped = columns.next().of(columnId, column.getDataType(), column.getPosition(), column.isDirectReference(), column.isCast());
             mapped.copyFoldedSubqueriesFrom(column);
+            copyRemappedInAllColumns(column, mapped);
             return mapped;
         }
 
@@ -1243,6 +1787,33 @@ public final class BoundExpressionRewriter implements Mutable {
         private ObjList<BoundExpression> replacements;
 
         @Override
+        void copyRemappedInAllColumns(IntList ids, int from, int to, BoundExpression target) {
+            for (int i = from; i < to; i++) {
+                final int id = ids.getQuick(i);
+                final int index = columnIds.indexOf(id, 0, columnIds.size());
+                if (index >= 0) {
+                    collectInAllColumnsOnto(target, replacements.getQuick(index));
+                } else {
+                    target.addInAllFoldedColumn(id);
+                }
+            }
+        }
+
+        @Override
+        boolean hasRemappedInAllColumn(BoundExpression expression) {
+            final IntList ids = expression.getInAllFoldedColumns();
+            if (ids == null) {
+                return false;
+            }
+            for (int i = 0, n = ids.size(); i < n; i++) {
+                if (columnIds.indexOf(ids.getQuick(i), 0, columnIds.size()) >= 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
         BoundExpression mapCall(FunctionExpression call, ObjList<BoundExpression> arguments) {
             return substituted(call, arguments);
         }
@@ -1257,9 +1828,10 @@ public final class BoundExpressionRewriter implements Mutable {
                 return leaf;
             }
             final BoundExpression replacement = replacements.getQuick(index);
-            if (isReplacementPlaced || column.hasFoldedSubqueries()) {
+            if (isReplacementPlaced || column.hasFoldedSubqueries() || column.hasInAllFoldedColumns()) {
                 final BoundExpression copied = copy(replacement);
                 copied.copyFoldedSubqueriesFrom(column);
+                copyRemappedInAllColumns(column, copied);
                 return copied;
             }
             isReplacementPlaced = true;

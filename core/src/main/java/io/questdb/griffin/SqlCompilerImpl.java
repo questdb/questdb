@@ -1146,6 +1146,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getMaxExpressionInAllFoldedColumnsCapacity() {
+        return planner.getMaxExpressionInAllFoldedColumnsCapacity();
+    }
+
+    @TestOnly
     public int getPlanTableColumnCapacity() {
         return planner.getPlanTableColumnCapacity();
     }
@@ -1153,6 +1158,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     @TestOnly
     public int getReferencedColumnsCapacity() {
         return planner.getReferencedColumnsCapacity();
+    }
+
+    @TestOnly
+    public int getRewriterInAllFoldedColumnIdsCapacity() {
+        return planner.getRewriterInAllFoldedColumnIdsCapacity();
+    }
+
+    @TestOnly
+    public int getViewDefinitionReadsAuthorizedColumnSetCapacity() {
+        return planner.getViewDefinitionReadsAuthorizedColumnSetCapacity();
+    }
+
+    @TestOnly
+    public int getViewDefinitionReadsAuthorizedColumnsCapacity() {
+        return planner.getViewDefinitionReadsAuthorizedColumnsCapacity();
     }
 
     /**

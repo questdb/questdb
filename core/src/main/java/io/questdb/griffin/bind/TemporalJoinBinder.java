@@ -957,7 +957,9 @@ final class TemporalJoinBinder implements Mutable {
             }
             if (predicate != null
                     && (LogicalPlans.constantTruth(predicate) != 1
-                    || RequirementFact.firstAdministrative(predicate) != null)) {
+                    || RequirementFact.firstAdministrative(predicate) != null
+                    || predicate.hasFoldedSubqueries()
+                    || predicate.hasInAllFoldedColumns())) {
                 plan.replaceInput(plan.getSlaves().size(), ctx.planNodes.filters.next().of(slave, predicate, predicate.getPosition()));
             }
             final ObjList<ExpressionNode> shorthand = occurrence.getJoinColumns();
@@ -1047,7 +1049,8 @@ final class TemporalJoinBinder implements Mutable {
             if (predicate instanceof ConstantExpression constant
                     && constant.getLongValue() == 0
                     && constant.getAdministrativeFact() == null
-                    && !constant.hasFoldedSubqueries()) {
+                    && !constant.hasFoldedSubqueries()
+                    && !constant.hasInAllFoldedColumns()) {
                 isEmpty = true;
             } else {
                 predicate = ctx.combineConjunction(

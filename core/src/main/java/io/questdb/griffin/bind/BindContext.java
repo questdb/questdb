@@ -520,7 +520,14 @@ final class BindContext implements Mutable {
      * stay within the thread stack: up to {@link #MAX_PREDICATE_CHAIN} predicates chain, and more split in halves.
      */
     @Nullable ExpressionNode combinePredicates(ObjList<ExpressionNode> predicates, int precedence) {
-        return predicates.size() == 0 ? null : combinePredicates(predicates, 0, predicates.size(), precedence);
+        return combinePredicates(predicates, 0, predicates.size(), precedence);
+    }
+
+    /**
+     * {@link #combinePredicates(ObjList, int)} over the slice {@code [lo, hi)}.
+     */
+    @Nullable ExpressionNode combinePredicates(ObjList<ExpressionNode> predicates, int lo, int hi, int precedence) {
+        return lo >= hi ? null : combinePredicates0(predicates, lo, hi, precedence);
     }
 
     void copyTimestampScope(OutputSchema output) {
@@ -1142,11 +1149,11 @@ final class BindContext implements Mutable {
         return -1;
     }
 
-    private ExpressionNode combinePredicates(ObjList<ExpressionNode> predicates, int lo, int hi, int precedence) {
+    private ExpressionNode combinePredicates0(ObjList<ExpressionNode> predicates, int lo, int hi, int precedence) {
         if (hi - lo > MAX_PREDICATE_CHAIN) {
             final int mid = (lo + hi) >>> 1;
-            final ExpressionNode left = combinePredicates(predicates, lo, mid, precedence);
-            final ExpressionNode right = combinePredicates(predicates, mid, hi, precedence);
+            final ExpressionNode left = combinePredicates0(predicates, lo, mid, precedence);
+            final ExpressionNode right = combinePredicates0(predicates, mid, hi, precedence);
             return binaryNode(ExpressionNode.OPERATION, "and", precedence, left, right, right.position);
         }
         ExpressionNode chain = predicates.getQuick(lo);

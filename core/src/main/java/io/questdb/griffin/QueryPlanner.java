@@ -85,6 +85,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     private final CairoConfiguration configuration;
     private final OutputSchema emptySchema = new OutputSchema();
     private final BoundExpressionRewriter expressionRewriter;
+    private final Mutable expressionRewriterReset;
     private final OutputSchema expressionScope = new OutputSchema();
     private final FunctionInstantiator functionInstantiator;
     private final Mutable functionInstantiatorReset;
@@ -152,6 +153,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             this.planNodePools = new PlanNodePools(configuration);
             this.updateTarget = new UpdateTarget(temporaries.names);
             this.expressionRewriter = newExpressionRewriter(functionParser);
+            this.expressionRewriterReset = expressionRewriter::reset;
             this.functionInstantiator = newFunctionInstantiator(functionParser);
             this.functionInstantiatorReset = functionInstantiator::reset;
             this.functionSources = new TableFunctionSources(functionResolver, functionInstantiator, planNodePools);
@@ -218,6 +220,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         Throwable failure = clearPlan(null, true);
         expressionScope.clearAndTrim();
         nonDeterministicCalls.clear();
+        viewDefinitionReads.clear();
         failure = Misc.clearBestEffort(failure, scopes);
         failure = clearBinding(failure);
         failure = Misc.clearBestEffort(failure, optimiser);
@@ -525,6 +528,11 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     }
 
     @TestOnly
+    int getMaxExpressionInAllFoldedColumnsCapacity() {
+        return planNodePools.getMaxExpressionInAllFoldedColumnsCapacity();
+    }
+
+    @TestOnly
     int getPlanTableColumnCapacity() {
         return planTables.getMaxTableColumnCapacity();
     }
@@ -537,6 +545,21 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
     @TestOnly
     int getReferencedColumnsCapacity() {
         return binder.getReferencedColumnsCapacity();
+    }
+
+    @TestOnly
+    int getRewriterInAllFoldedColumnIdsCapacity() {
+        return expressionRewriter.getInAllFoldedColumnIdsCapacity();
+    }
+
+    @TestOnly
+    int getViewDefinitionReadsAuthorizedColumnSetCapacity() {
+        return viewDefinitionReads.getAuthorizedColumnSetCapacity();
+    }
+
+    @TestOnly
+    int getViewDefinitionReadsAuthorizedColumnsCapacity() {
+        return viewDefinitionReads.getAuthorizedColumnsCapacity();
     }
 
     @TestOnly
@@ -810,7 +833,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             functionInstantiator.reset();
         } finally {
             binder.resetExpressions();
-            expressionRewriter.clear();
+            expressionRewriter.reset();
         }
     }
 
@@ -834,7 +857,7 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }
-        failure = Misc.clearBestEffort(failure, expressionRewriter);
+        failure = Misc.clearBestEffort(failure, expressionRewriterReset);
         try {
             planNodePools.resetExpressions();
         } catch (Throwable th) {

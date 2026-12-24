@@ -172,6 +172,19 @@ public final class PlanNodePools implements Mutable {
         clearExpressions(true);
     }
 
+    @TestOnly
+    public int getMaxExpressionInAllFoldedColumnsCapacity() {
+        int max = 0;
+        max = maxInAllFoldedColumnsCapacity(columns, max);
+        max = maxInAllFoldedColumnsCapacity(constants, max);
+        max = maxInAllFoldedColumnsCapacity(cursors, max);
+        max = maxInAllFoldedColumnsCapacity(functions, max);
+        max = maxInAllFoldedColumnsCapacity(outerColumns, max);
+        max = maxInAllFoldedColumnsCapacity(parameters, max);
+        max = maxInAllFoldedColumnsCapacity(types, max);
+        return max;
+    }
+
     /**
      * Recycles all plan nodes and expressions without ending the statement's retention window.
      */
@@ -184,6 +197,17 @@ public final class PlanNodePools implements Mutable {
      */
     public void resetExpressions() {
         clearExpressions(false);
+    }
+
+    private static int maxInAllFoldedColumnsCapacity(ObjectPool<? extends BoundExpression> pool, int currentMax) {
+        int max = currentMax;
+        for (int i = 0, n = pool.getCapacity(); i < n; i++) {
+            final IntList cols = pool.peekQuick(i).getInAllFoldedColumns();
+            if (cols != null) {
+                max = Math.max(max, cols.capacity());
+            }
+        }
+        return max;
     }
 
     private static void releasePool(ObjectPool<?> pool, boolean isEndOfStatement) {
@@ -346,6 +370,9 @@ public final class PlanNodePools implements Mutable {
         }
         if (expr.hasFoldedSubqueries()) {
             throw new AssertionError(PlanFacts.CLEARED_FACT + ": " + typeName + ".foldedSubqueries");
+        }
+        if (expr.hasInAllFoldedColumns()) {
+            throw new AssertionError(PlanFacts.CLEARED_FACT + ": " + typeName + ".inAllFoldedColumns");
         }
     }
 

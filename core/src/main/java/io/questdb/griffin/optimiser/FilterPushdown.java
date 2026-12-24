@@ -1132,7 +1132,16 @@ final class FilterPushdown implements OptimiserPass {
         final BoundExpression onResidual = step.getOnResidual();
         if (!step.getJoinType().isOuter() && onResidual != null) {
             final BoundExpressionRewriter rewriter = context.getRewriter();
-            step.setPostJoinFilter(rewriter.combineConjunction(rewriter.retainConjuncts(onResidual, INFALLIBLE_CONJUNCTS), step.getPostJoinFilter(), step.getPosition()));
+            final BoundExpression infallible = rewriter.retainConjuncts(onResidual, INFALLIBLE_CONJUNCTS);
+            final BoundExpression effectiveInfallible = step.getPostJoinFilter() == null
+                    && infallible instanceof ConstantExpression constant
+                    && constant.isInAllFolded()
+                    && constant.getLongValue() != 0
+                    && constant.getAdministrativeFact() == null
+                    && !constant.hasFoldedSubqueries()
+                    && !constant.hasInAllFoldedColumns()
+                    ? null : infallible;
+            step.setPostJoinFilter(rewriter.combineConjunction(effectiveInfallible, step.getPostJoinFilter(), step.getPosition()));
             step.setOnResidual(rewriter.retainConjuncts(onResidual, FALLIBLE_CONJUNCTS));
         }
     }
@@ -1234,7 +1243,7 @@ final class FilterPushdown implements OptimiserPass {
         hoistPosition = position;
         isHoistFallibleKept = isFallibleKept;
         try {
-            return context.getRewriter().retainConjuncts(splitGuardedConjunctions(predicate, hoistTargets, false), unhoistedJoinConjuncts);
+            return context.getRewriter().retainConjunctsPreservingInAll(splitGuardedConjunctions(predicate, hoistTargets, false), unhoistedJoinConjuncts);
         } finally {
             hoistJoin = null;
         }
@@ -1405,7 +1414,7 @@ final class FilterPushdown implements OptimiserPass {
         keyedJoin = join;
         keyedPosition = position;
         try {
-            return context.getRewriter().retainConjuncts(predicate, unkeyedStepConjuncts);
+            return context.getRewriter().retainConjunctsPreservingInAll(predicate, unkeyedStepConjuncts);
         } finally {
             keyedJoin = null;
         }
@@ -1517,13 +1526,15 @@ final class FilterPushdown implements OptimiserPass {
         if (isSubsampleKeepFilter(inner) || isUnstable(inner.getPredicate()) || isUnstable(filter.getPredicate())) {
             return false;
         }
+        final BoundExpression outerPredicate = filter.getPredicate();
         tmpExpressions.clear();
-        LogicalPlans.collectConjuncts(filter.getPredicate(), tmpExpressions);
+        LogicalPlans.collectConjuncts(outerPredicate, tmpExpressions);
         BoundExpression combined = inner.getPredicate();
         for (int i = 0, n = tmpExpressions.size(); i < n; i++) {
             combined = context.getRewriter().combineConjunction(combined, tmpExpressions.getQuick(i), filter.getPosition());
         }
         tmpExpressions.clear();
+        combined = context.getRewriter().preserveAndInAllFoldedColumns(outerPredicate, combined);
         filter.of(inner.getChild(), combined, filter.getPosition());
         filter.deriveOutput();
         return true;
@@ -1939,7 +1950,7 @@ final class FilterPushdown implements OptimiserPass {
         pushedSetOperation = operation;
         pushedSetTimestampIndex = timestampIndex;
         try {
-            return context.getRewriter().retainConjuncts(splitGuardedConjunctions(predicate, setTargets, true), unpushedSetConjuncts);
+            return context.getRewriter().retainConjunctsPreservingInAll(splitGuardedConjunctions(predicate, setTargets, true), unpushedSetConjuncts);
         } finally {
             pushedSetOperation = outerOperation;
             pushedSetTimestampIndex = outerTimestampIndex;
@@ -2110,7 +2121,7 @@ final class FilterPushdown implements OptimiserPass {
         substitutedJoin = join;
         substitutedPosition = position;
         try {
-            return context.getRewriter().retainConjuncts(splitGuardedConjunctions(predicate, substitutionTargets, false), unsubstitutedJoinConjuncts);
+            return context.getRewriter().retainConjunctsPreservingInAll(splitGuardedConjunctions(predicate, substitutionTargets, false), unsubstitutedJoinConjuncts);
         } finally {
             substitutedJoin = previousJoin;
             substitutedPosition = previousPosition;
@@ -2393,6 +2404,12 @@ final class FilterPushdown implements OptimiserPass {
                 final BoundExpression part = guardedParts.getQuick(p);
                 split = rewriter.combineConjunction(split, rewriter.newGuardedFilter(split == null ? guard : rewriter.copy(guard), part),
                         part.getPosition());
+            }
+            split = rewriter.preserveAndInAllFoldedColumns(GuardedFilterFunctionFactory.filterOf((FunctionExpression) conjunct), split);
+            if (conjunct.hasInAllFoldedColumns() && split != null
+                    && !(split instanceof ConstantExpression constant && constant.getLongValue() == 0 && !constant.isInAllFolded())) {
+                split = rewriter.copy(split);
+                split.copyInAllFoldedColumnsFrom(conjunct);
             }
             return split;
         } finally {

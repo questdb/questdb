@@ -112,6 +112,18 @@ public class SqlKeywordsTest {
     }
 
     @Test
+    public void testIsInAllFunction() {
+        // the name the parser writes, and a copy of it with the same characters
+        Assert.assertTrue(isInAllFunction(IN_ALL_FUNC_NAME));
+        Assert.assertTrue(isInAllFunction(new StringBuilder("in").append(":all")));
+        Assert.assertFalse(isInAllFunction(null));
+        Assert.assertFalse(isInAllFunction("in"));
+        Assert.assertFalse(isInAllFunction("all"));
+        Assert.assertFalse(isInAllFunction("in:al"));
+        Assert.assertFalse(isInAllFunction("<>all"));
+    }
+
+    @Test
     public void testIsMaxUncommittedRowsParamIsCaseInsensitive() {
         Assert.assertTrue(isMaxUncommittedRowsKeyword("MaxUncommittedRows"));
         Assert.assertTrue(isMaxUncommittedRowsKeyword("maxuncommittedrows"));
@@ -281,6 +293,7 @@ public class SqlKeywordsTest {
         specialCases.put("isClockFunctionKeyword", "now");
         specialCases.put("isNowNsKeyword", "now_ns");
         specialCases.put("isSystimestampNsKeyword", "systimestamp_ns");
+        specialCases.put("isInAllFunction", IN_ALL_FUNC_NAME);
 
         excludedCases.add("isPublicKeyword");
     }

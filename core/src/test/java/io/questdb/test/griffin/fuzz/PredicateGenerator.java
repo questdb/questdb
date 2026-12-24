@@ -189,8 +189,22 @@ public final class PredicateGenerator {
         exprGen.generateOfKind(kind).appendSql(sink, ctx);
         // NOT IN compiles down a different branch of the JIT filter serializer
         // than IN, so both spellings are worth emitting.
-        sink.put(rnd.nextInt(3) == 0 ? " NOT IN (" : " IN (");
-        int n = 1 + rnd.nextInt(3);
+        sink.put(rnd.nextInt(3) == 0 ? " NOT IN " : " IN ");
+        // IN ALL holds for every value, NOT IN ALL for none. Binding folds
+        // them out of the filter through AND, OR and NOT, before the passes that
+        // plan around the filter, so every shape the fuzzer builds has to plan
+        // and run what the fold leaves of its filter.
+        int n = rnd.nextInt(12);
+        if (n == 0) {
+            sink.put("ALL");
+            return;
+        }
+        if (n == 1) {
+            sink.put("(ALL)");
+            return;
+        }
+        sink.put('(');
+        n = 1 + (n % 3);
         for (int i = 0; i < n; i++) {
             if (i > 0) {
                 sink.put(", ");

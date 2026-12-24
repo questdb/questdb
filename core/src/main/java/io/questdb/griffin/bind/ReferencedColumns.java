@@ -36,6 +36,7 @@ import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.Mutable;
 import io.questdb.std.RetainedRoom;
@@ -69,6 +70,28 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
             return expression;
         }
     };
+    private final IntHashSet inAllIds = new IntHashSet();
+    private final RetainedRoom inAllIdsRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
+    private final ExpressionVisitor inAllExpressionVisitor = expression -> {
+        final int columnId = referencedColumnId(expression);
+        if (columnId > -1) {
+            inAllIds.add(columnId);
+        }
+        return TreeWalk.CONTINUE;
+    };
+    private final PlanExpressionVisitor inAllReadCollector = new PlanExpressionVisitor() {
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            inAllIds.add(columnId);
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            expression.walk(inAllExpressionVisitor);
+            return expression;
+        }
+    };
     private final PlanVisitor passedReads = this::passReferences;
     private final IntIntHashMap positions = new IntIntHashMap();
     private final RetainedRoom positionsRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
@@ -80,6 +103,7 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
     public void clear() {
         reset();
         positionsRoom.clearAndTrim(positions);
+        inAllIdsRoom.clearAndTrim(inAllIds);
     }
 
     @TestOnly
@@ -89,6 +113,7 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
 
     void reset() {
         positions.clear();
+        inAllIds.clear();
         passedPosition = 0;
     }
 
@@ -139,6 +164,24 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
         return TreeWalk.CONTINUE;
     }
 
+    private void markInAllReads(LogicalPlan plan) {
+        if (plan instanceof ScanPlan scan) {
+            scan.markInAllColumns(inAllIds);
+            return;
+        }
+        final OutputSchema output = plan.getOutput();
+        for (int i = output.getColumnCount() - 1; i >= 0; i--) {
+            if (inAllIds.contains(output.getColumnId(i))) {
+                plan.visitOutputReads(i, inAllReadCollector);
+            }
+        }
+        // Visit inputs in reverse order so LATERAL/UNNEST inputs expand their outer-column
+        // references into inAllIds before earlier inputs' ScanPlans are marked.
+        for (int i = plan.inputCount() - 1; i >= 0; i--) {
+            markInAllReads(plan.inputAt(i));
+        }
+    }
+
     private TreeWalk passReferences(LogicalPlan plan) {
         if (plan instanceof ProjectPlan project && project.isImplied() || plan instanceof SetOperationPlan) {
             final OutputSchema output = plan.getOutput();
@@ -172,5 +215,13 @@ final class ReferencedColumns implements ExpressionVisitor, PlanExpressionVisito
         plan.walkTopDown(statedReads);
         plan.walkTopDown(passedReads);
         plan.walkTopDown(scans);
+        final int inAllCount = binder.getInAllFoldedColumnCount();
+        if (inAllCount > 0) {
+            inAllIds.clear();
+            for (int i = 0; i < inAllCount; i++) {
+                inAllIds.add(binder.getInAllFoldedColumnId(i));
+            }
+            markInAllReads(plan);
+        }
     }
 }

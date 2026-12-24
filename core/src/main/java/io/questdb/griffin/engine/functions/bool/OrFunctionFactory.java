@@ -57,10 +57,33 @@ public class OrFunctionFactory implements FunctionFactory {
         final BoundExpression left = args.getQuick(0);
         final BoundExpression right = args.getQuick(1);
         if (left instanceof ConstantExpression leftConst) {
-            return leftConst.getBooleanValue() ? bindContext.nextConstant().ofBoolean(true, position) : right;
+            if (leftConst.getBooleanValue()) {
+                if (right instanceof ConstantExpression rightConst && rightConst.getBooleanValue() && !rightConst.isInAllFolded()) {
+                    return bindContext.nextConstant().ofBoolean(true, position);
+                }
+                final ConstantExpression result = bindContext.nextConstant().ofBoolean(true, position);
+                return leftConst.isInAllFolded() ? result.markInAllFolded() : result;
+            }
+            if (leftConst.isInAllFolded() && right instanceof ConstantExpression rightConst && !rightConst.isInAllFolded()) {
+                return rightConst.getBooleanValue()
+                        ? right
+                        : bindContext.nextConstant().ofBoolean(false, position).markInAllFolded();
+            }
+            if (leftConst.hasInAllFoldedColumns()
+                    && !(right instanceof ConstantExpression rightConst && rightConst.getBooleanValue() && !rightConst.isInAllFolded())) {
+                bindContext.markInAllFoldedDecision();
+            }
+            return right;
         }
         if (right instanceof ConstantExpression rightConst) {
-            return rightConst.getBooleanValue() ? bindContext.nextConstant().ofBoolean(true, position) : left;
+            if (rightConst.getBooleanValue()) {
+                final ConstantExpression result = bindContext.nextConstant().ofBoolean(true, position);
+                return rightConst.isInAllFolded() ? result.markInAllFolded() : result;
+            }
+            if (rightConst.hasInAllFoldedColumns()) {
+                bindContext.markInAllFoldedDecision();
+            }
+            return left;
         }
         return null;
     }
@@ -81,6 +104,11 @@ public class OrFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "or(TT)";
+    }
+
+    @Override
+    public boolean isInAllFoldedManaged() {
+        return true;
     }
 
     @Override

@@ -279,7 +279,10 @@ final class DecorrelationContext implements Mutable {
     }
 
     static boolean isTrue(BoundExpression condition) {
-        return condition == null || condition instanceof ConstantExpression constant && constant.getLongValue() != 0;
+        return condition == null || condition instanceof ConstantExpression constant
+                && constant.getLongValue() != 0
+                && !constant.hasInAllFoldedColumns()
+                && !constant.hasFoldedSubqueries();
     }
 
     static int pairIndex(IntList pairs, int key) {

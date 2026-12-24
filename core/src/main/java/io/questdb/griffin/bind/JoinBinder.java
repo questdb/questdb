@@ -33,9 +33,11 @@ import io.questdb.griffin.OperatorExpression;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlHints;
+import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.JoinDependency;
 import io.questdb.griffin.plan.logical.JoinEquality;
@@ -96,6 +98,8 @@ final class JoinBinder implements Mutable {
     private final ObjList<JoinKind> reducedTypes = new ObjList<>();
     // the conjuncts of the conjunction being built, see BindContext.combinePredicates()
     private final ObjList<ExpressionNode> tmpConjuncts = new ObjList<>();
+    // stacked conjuncts kept by filterInAllTrueJoinConjuncts(), re-entrant across nested join bindings
+    private final ObjList<ExpressionNode> inAllJoinConjuncts = new ObjList<>();
     private int equalityLeftIndex = -1;
     private int equalityRightIndex = -1;
     private ExpressionNode firstForwardJoinReference;
@@ -168,6 +172,7 @@ final class JoinBinder implements Mutable {
         rejectedTerms = null;
         selectedTerms = null;
         tmpConjuncts.clear();
+        inAllJoinConjuncts.clear();
     }
 
     void setOuterJoinReduction(@Nullable OuterJoinReduction outerJoinReduction) {
@@ -206,6 +211,25 @@ final class JoinBinder implements Mutable {
             }
         }
         return true;
+    }
+
+    private static boolean containsInAll(ExpressionNode node) {
+        if (node == null) {
+            return false;
+        }
+        if (isInAllCall(node)) {
+            return true;
+        }
+        for (int i = 0, n = node.operandCount(); i < n; i++) {
+            if (containsInAll(node.operandAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isInAllCall(ExpressionNode node) {
+        return node.type == ExpressionNode.FUNCTION && SqlKeywords.isInAllFunction(node.token);
     }
 
     private static ExpressionNode findUnnestColumn(ExpressionNode node, int position) {
@@ -831,20 +855,26 @@ final class JoinBinder implements Mutable {
         if (onFilter != null) {
             final JoinKind joinType = slave.getJoinType();
             if (joinType == JoinKind.SPLICE) {
-                throw spliceResidualError(onFilter, join);
+                final ExpressionNode unsupported = filterInAllTrueJoinConjuncts(onFilter, join, source, executionContext);
+                if (unsupported != null) {
+                    throw spliceResidualError(unsupported, join);
+                }
             } else if (joinType == JoinKind.ASOF || joinType == JoinKind.LT) {
-                if (hasPrecedingMasterNullingJoin(join, slave)) {
-                    throw SqlException.$(slave.getPosition(), "left side of time series join has no timestamp");
+                final ExpressionNode remaining = filterInAllTrueJoinConjuncts(onFilter, join, source, executionContext);
+                if (remaining != null) {
+                    if (hasPrecedingMasterNullingJoin(join, slave)) {
+                        throw SqlException.$(slave.getPosition(), "left side of time series join has no timestamp");
+                    }
+                    tmpConjuncts.clear();
+                    collectNonOuterKeys(remaining, join, slave);
+                    if (tmpConjuncts.size() > 0) {
+                        throw unsupportedConjunctsError(joinType == JoinKind.ASOF ? "ASOF" : "LT");
+                    }
+                    final BoundExpression outerKeys = bindJoinConjunct(remaining, remaining, hasKeyConjuncts, join, source, input, input, executionContext);
+                    filteredTemporalSteps.add(input);
+                    filteredTemporalInputs.add(slave.getInput());
+                    slave.setInput(ctx.planNodes.filters.next().of(slave.getInput(), outerKeys, outerKeys.getPosition()));
                 }
-                tmpConjuncts.clear();
-                collectNonOuterKeys(onFilter, join, slave);
-                if (tmpConjuncts.size() > 0) {
-                    throw unsupportedConjunctsError(joinType == JoinKind.ASOF ? "ASOF" : "LT");
-                }
-                final BoundExpression outerKeys = bindJoinConjunct(onFilter, onFilter, hasKeyConjuncts, join, source, input, input, executionContext);
-                filteredTemporalSteps.add(input);
-                filteredTemporalInputs.add(slave.getInput());
-                slave.setInput(ctx.planNodes.filters.next().of(slave.getInput(), outerKeys, outerKeys.getPosition()));
             } else {
                 validateOuterJoinColumns(onFilter, join.getOutput());
                 residual = bindJoinConjunct(onFilter, onFilter, hasKeyConjuncts, join, source, -1, input, executionContext);
@@ -888,7 +918,12 @@ final class JoinBinder implements Mutable {
                 final BoundExpression conjunct = bindJoinConjunct(residual, conjunction, false, join, source, scopeInput, origin, executionContext);
                 if (LogicalPlans.constantTruth(conjunct) < 0) {
                     graph.addResidual(conjunct, origin);
-                } else {
+                } else if (!(conjunct instanceof ConstantExpression constant
+                        && constant.isInAllFolded()
+                        && constant.getLongValue() != 0
+                        && constant.getAdministrativeFact() == null
+                        && !constant.hasFoldedSubqueries()
+                        && !constant.hasInAllFoldedColumns())) {
                     graph.addConstantFilter(conjunct, origin);
                 }
             }
@@ -1190,7 +1225,7 @@ final class JoinBinder implements Mutable {
         for (int i = origin + 1, n = join.getInputs().size(); i < n; i++) {
             if (join.getInputs().getQuick(i).getJoinType().isMasterNulling()) {
                 if (i <= last || join.getInputs().getQuick(last).getJoinType().isBarrier()) {
-                    throw forwardJoinReference(findForwardJoinReference(expression, join, origin));
+                    throw forwardJoinReference(findForwardJoinReference(expression, join, origin, false));
                 }
                 target = last;
                 break;
@@ -1237,7 +1272,7 @@ final class JoinBinder implements Mutable {
      * rows, as it does a WHERE conjunct; a key on the LEFT input still orders the INNER or CROSS input after it.
      */
     private void collectJoinDependencies(ExpressionNode expression, JoinPlan join, int origin, boolean isDeferred) {
-        if (expression == null) {
+        if (expression == null || !ctx.isViewDefinitionCompile && isInAllCall(expression)) {
             return;
         }
         final int source = expression.type == ExpressionNode.LITERAL ? joinReferenceSource(expression, join) : -1;
@@ -1325,7 +1360,13 @@ final class JoinBinder implements Mutable {
             if (slave.getJoinType() == JoinKind.SPLICE) {
                 validateSpliceOn(onCriteria, join, slave);
             }
-            final ExpressionNode forwardReference = findForwardJoinReference(onCriteria, join, i);
+            final boolean isStrictBarrier = isBarrier && slave.getJoinType() != JoinKind.LEFT_OUTER;
+            final ExpressionNode forwardReference = findForwardJoinReference(
+                    onCriteria,
+                    join,
+                    i,
+                    !ctx.isViewDefinitionCompile && !isStrictBarrier
+            );
             final boolean hasForwardReference = forwardReference != null;
             final boolean isDeferred = !isBarrier && hasForwardReference;
             final boolean isNonEquiNullingJoin = nonEquiNullingJoinInputs.contains(i);
@@ -1505,8 +1546,8 @@ final class JoinBinder implements Mutable {
         return joinFilterInput(conjunction, join, lastInput) == filterInput ? 1 : 0;
     }
 
-    private ExpressionNode findForwardJoinReference(ExpressionNode expression, JoinPlan join, int origin) {
-        if (expression == null) {
+    private ExpressionNode findForwardJoinReference(ExpressionNode expression, JoinPlan join, int origin, boolean isSkippingInAll) {
+        if (expression == null || isSkippingInAll && isInAllCall(expression)) {
             return null;
         }
         if (expression.type == ExpressionNode.LITERAL) {
@@ -1514,7 +1555,7 @@ final class JoinBinder implements Mutable {
         }
         ExpressionNode reference = null;
         for (int i = 0, n = expression.operandCount(); reference == null && i < n; i++) {
-            reference = findForwardJoinReference(expression.operandAt(i), join, origin);
+            reference = findForwardJoinReference(expression.operandAt(i), join, origin, isSkippingInAll);
         }
         return reference;
     }
@@ -1986,6 +2027,47 @@ final class JoinBinder implements Mutable {
             for (int i = expression.args.size() - 1; i > 0; i--) {
                 validateSpliceOnSourceColumns(expression.args.getQuick(i), source);
             }
+        }
+    }
+
+    private void collectNonInAllTrueJoinConjuncts(
+            ExpressionNode expression,
+            JoinPlan join,
+            QueryModel source,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (expression.isAnd()) {
+            collectNonInAllTrueJoinConjuncts(expression.lhs, join, source, executionContext);
+            collectNonInAllTrueJoinConjuncts(expression.rhs, join, source, executionContext);
+            return;
+        }
+        if (containsInAll(expression)) {
+            final BoundExpression bound = ctx.functionBinder.bind(expression, join.getOutput(), sourceAlias(source), executionContext);
+            if (bound instanceof ConstantExpression constant
+                    && constant.isInAllFolded()
+                    && constant.getLongValue() != 0
+                    && (!executionContext.isViewMetadataSubquery() || constant.getAdministrativeFact() == null)) {
+                return;
+            }
+        }
+        inAllJoinConjuncts.add(expression);
+    }
+
+    private @Nullable ExpressionNode filterInAllTrueJoinConjuncts(
+            ExpressionNode expression,
+            JoinPlan join,
+            QueryModel source,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (ctx.isViewDefinitionCompile && ctx.valueSubqueryDepth == 0 || !containsInAll(expression)) {
+            return expression;
+        }
+        final int base = inAllJoinConjuncts.size();
+        try {
+            collectNonInAllTrueJoinConjuncts(expression, join, source, executionContext);
+            return ctx.combinePredicates(inAllJoinConjuncts, base, inAllJoinConjuncts.size(), andPrecedence());
+        } finally {
+            inAllJoinConjuncts.setPos(base);
         }
     }
 

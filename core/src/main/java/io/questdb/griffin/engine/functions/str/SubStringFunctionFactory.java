@@ -59,10 +59,15 @@ public class SubStringFunctionFactory implements FunctionFactory {
         final BoundExpression strArg = args.getQuick(0);
         final BoundExpression startArg = args.getQuick(1);
         final BoundExpression lenArg = args.getQuick(2);
-        if (strArg instanceof ConstantExpression s && s.isNull()
-                || startArg instanceof ConstantExpression st && st.getInt() == Numbers.INT_NULL
-                || lenArg instanceof ConstantExpression l && l.getInt() == Numbers.INT_NULL) {
-            return bindContext.nullConstant(ColumnType.STRING, position);
+        final boolean isNullStr = strArg instanceof ConstantExpression s && s.isNull();
+        final boolean isNullStart = startArg instanceof ConstantExpression st && st.getInt() == Numbers.INT_NULL;
+        final boolean isNullLen = lenArg instanceof ConstantExpression l && l.getInt() == Numbers.INT_NULL;
+        if (isNullStr || isNullStart || isNullLen) {
+            final boolean isPlainNull = isNullStr && !((ConstantExpression) strArg).isInAllFolded()
+                    || isNullStart && !((ConstantExpression) startArg).isInAllFolded()
+                    || isNullLen && !((ConstantExpression) lenArg).isInAllFolded();
+            final ConstantExpression result = bindContext.nullConstant(ColumnType.STRING, position);
+            return isPlainNull ? result : result.markInAllFolded();
         }
         if (lenArg instanceof ConstantExpression l) {
             final int len = l.getInt();
@@ -70,7 +75,8 @@ public class SubStringFunctionFactory implements FunctionFactory {
                 throw SqlException.$(position, "negative substring length is not allowed");
             }
             if (len == 0) {
-                return bindContext.nextConstant().ofString("", position);
+                final ConstantExpression empty = bindContext.nextConstant().ofString("", position);
+                return l.isInAllFolded() ? empty.markInAllFolded() : empty;
             }
         }
         return null;
@@ -92,6 +98,11 @@ public class SubStringFunctionFactory implements FunctionFactory {
     @Override
     public boolean isFallible(@Transient ObjList<BoundExpression> args) {
         return !(args.getQuick(2) instanceof ConstantExpression);
+    }
+
+    @Override
+    public boolean isInAllFoldedManaged() {
+        return true;
     }
 
     @Override

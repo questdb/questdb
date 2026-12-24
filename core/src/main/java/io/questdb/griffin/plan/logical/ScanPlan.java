@@ -28,6 +28,8 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.TableRowCountProbe;
 import io.questdb.cairo.view.ViewRead;
+import io.questdb.std.BitSet;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -56,6 +58,7 @@ public final class ScanPlan extends LeafPlan {
     private final LongList authorizedColumns = new LongList();
     private final IntList authorizedOrigins = new IntList();
     private final ObjList<BoundExpression> excludedKeys = new ObjList<>();
+    private final IntList inAllColumnIndexes = new IntList();
     private final IntList indexedColumnIds = new IntList();
     private final ObjList<BoundExpression> indexKeys = new ObjList<>();
     private final LongList joinIntervals = new LongList();
@@ -74,6 +77,7 @@ public final class ScanPlan extends LeafPlan {
     private boolean hasDelta;
     private boolean hasParquetPartitions;
     private int hints;
+    private BitSet inAllColumnSet;
     private int indexColumnId = -1;
     private SortDirection indexDirection = SortDirection.ASCENDING;
     private IndexOrder indexOrder = IndexOrder.NONE;
@@ -109,12 +113,30 @@ public final class ScanPlan extends LeafPlan {
     private ViewRead viewRead;
     private FunctionExpression within;
 
+    /**
+     * Copies {@code sourceIndexes} into this scan's {@code IN ALL}-folded columns while keeping its deduplication
+     * bitset synchronized.
+     */
+    public void addInAllColumnIndexes(IntList sourceIndexes) {
+        for (int i = 0, n = sourceIndexes.size(); i < n; i++) {
+            addInAllColumnIndex(sourceIndexes.getQuick(i));
+        }
+    }
+
     @Override
     public void clear() {
         super.clear();
         authorizedColumnIndexes.clear();
         authorizedColumns.clear();
         authorizedOrigins.clear();
+        if (inAllColumnIndexes.size() > 0) {
+            inAllColumnIndexes.clearAndTrim(OutputSchema.MAX_RETAINED_CAPACITY);
+            if (inAllColumnSet.capacity() > OutputSchema.MAX_RETAINED_CAPACITY) {
+                inAllColumnSet.resetCapacity();
+            } else {
+                inAllColumnSet.clear();
+            }
+        }
         indexedColumnIds.clear();
         referencedColumnIndexes.clear();
         referencedColumnNames.clear();
@@ -295,6 +317,10 @@ public final class ScanPlan extends LeafPlan {
     public SortDirection getIndexDirection() {
         checkAccessPath("ScanPlan.indexDirection");
         return indexDirection;
+    }
+
+    public IntList getInAllColumnIndexes() {
+        return inAllColumnIndexes;
     }
 
     public IntList getIndexedColumnIds() {
@@ -720,6 +746,19 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
+     * Records on this scan the table column indexes dropped by folding {@code IN ALL} predicates during a view
+     * definition compile, so {@link io.questdb.griffin.ViewDefinitionReads} authorizes and lends them.
+     */
+    public void markInAllColumns(IntHashSet inAllIds) {
+        final OutputSchema output = getOutput();
+        for (int i = 0, n = output.getColumnCount(); i < n; i++) {
+            if (inAllIds.contains(output.getColumnId(i))) {
+                addInAllColumnIndex(sourceColumnIndexes.getQuick(i));
+            }
+        }
+    }
+
+    /**
      * Records the columns of the scan the query references, with the text position of their first reference; the
      * binder calls it once the query is bound, before any pass prunes them. A scan that reads a table through a view
      * records none: the view's own text references its columns, and the view's permission covers them.
@@ -951,6 +990,7 @@ public final class ScanPlan extends LeafPlan {
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
+        visitor.facts("inAllColumnIndexes", inAllColumnIndexes);
         visitor.columnIds("indexedColumnIds", indexedColumnIds);
         visitor.facts("referencedColumnIndexes", referencedColumnIndexes);
         visitor.facts("referencedColumnNames", referencedColumnNames);
@@ -1009,6 +1049,15 @@ public final class ScanPlan extends LeafPlan {
         keySubquery = (CursorExpression) PlanReads.expression(keySubquery, visitor);
         keyPattern = (FunctionExpression) PlanReads.expression(keyPattern, visitor);
         within = (FunctionExpression) PlanReads.expression(within, visitor);
+    }
+
+    private void addInAllColumnIndex(int sourceIndex) {
+        if (inAllColumnSet == null) {
+            inAllColumnSet = new BitSet(OutputSchema.MAX_RETAINED_CAPACITY);
+        }
+        if (!inAllColumnSet.getAndSet(sourceIndex)) {
+            inAllColumnIndexes.add(sourceIndex);
+        }
     }
 
     /**

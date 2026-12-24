@@ -40,6 +40,7 @@ import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -293,6 +294,7 @@ public class FunctionListFunctionFactory implements FunctionFactory {
         excludeSet.add("<=");
         excludeSet.add("<>");
         excludeSet.add("<>all");
+        excludeSet.add(SqlKeywords.IN_ALL_FUNC_NAME);
         excludeSet.add("=");
         excludeSet.add(">");
         excludeSet.add(">=");
