@@ -1338,8 +1338,10 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      */
     private boolean isCreateNoOp(Operation op) {
         return switch (op) {
-            case CreateLiveViewOperation lv -> lv.isIgnoreIfExists() && hasObject(lv.getViewName(), TableToken.Type.LIVE_VIEW);
-            case CreateMatViewOperation mv -> mv.ignoreIfExists() && hasObject(mv.getTableName(), TableToken.Type.MAT_VIEW);
+            case CreateLiveViewOperation lv ->
+                    lv.isIgnoreIfExists() && hasObject(lv.getViewName(), TableToken.Type.LIVE_VIEW);
+            case CreateMatViewOperation mv ->
+                    mv.ignoreIfExists() && hasObject(mv.getTableName(), TableToken.Type.MAT_VIEW);
             case CreateTableOperation t -> t.ignoreIfExists() && hasObject(t.getTableName(), TableToken.Type.TABLE);
             case CreateViewOperation v -> v.ignoreIfExists() && hasObject(v.getTableName(), TableToken.Type.VIEW);
             default -> false;
