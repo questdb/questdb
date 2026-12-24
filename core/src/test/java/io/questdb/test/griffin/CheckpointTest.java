@@ -5598,6 +5598,62 @@ public class CheckpointTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCheckpointPreservesDroppedPreferencesUntilNextSave() throws Exception {
+        assertMemoryLeak(() -> {
+            File dir1 = temp.newFolder("server1_dropped_prefs");
+            File dir2 = temp.newFolder("server2_dropped_prefs");
+
+            // Save 3 preferences under default limits
+            try (TestServerMain server1 = startServerMain(dir1.getAbsolutePath())) {
+                SettingsStore settingsStore = server1.getEngine().getSettingsStore();
+                try (DirectUtf8Sink preferencesJson = new DirectUtf8Sink(128)) {
+                    preferencesJson.put("{\"instance_name\":\"My Test Instance\",\"instance_type\":\"production\",\"extra\":\"value\"}");
+                    settingsStore.save(preferencesJson, SettingsStore.Mode.OVERWRITE, 0L);
+                }
+                Assert.assertEquals(1, settingsStore.getVersion());
+            }
+
+            // Restart under a lower entry limit so startup drops "extra", then checkpoint without saving
+            try (TestServerMain server1 = startServerMain(
+                    dir1.getAbsolutePath(),
+                    PropertyKey.CAIRO_PREFERENCES_MAX_ENTRIES.getEnvVarName(),
+                    "2"
+            )) {
+                SettingsStore settingsStore = server1.getEngine().getSettingsStore();
+                Assert.assertEquals(1, settingsStore.getVersion());
+                settingsStore.observe(prefs -> {
+                    Assert.assertEquals("My Test Instance", prefs.get("instance_name").toString());
+                    Assert.assertEquals("production", prefs.get("instance_type").toString());
+                    Assert.assertNull(prefs.get("extra"));
+                });
+
+                server1.execute("CHECKPOINT CREATE");
+                copyDirectory(dir1, dir2);
+                server1.execute("CHECKPOINT RELEASE");
+            }
+
+            // Remove the live preferences store in dir2 so server2 can only load them from the checkpoint
+            try (Path livePrefsPath = new Path().of(dir2.getAbsolutePath()).concat("db").concat(SettingsStore.PREFERENCES_FILE_NAME)) {
+                Assert.assertTrue(Files.remove(livePrefsPath.$()));
+            }
+
+            // Restore the checkpoint under default limits: all 3 preferences must survive
+            try (Path triggerPath = new Path().of(dir2.getAbsolutePath()).concat(TableUtils.RESTORE_FROM_CHECKPOINT_TRIGGER_FILE_NAME)) {
+                Files.touch(triggerPath.$());
+            }
+            try (TestServerMain server2 = startServerMain(dir2.getAbsolutePath())) {
+                SettingsStore settingsStore = server2.getEngine().getSettingsStore();
+                Assert.assertEquals(1, settingsStore.getVersion());
+                settingsStore.observe(prefs -> {
+                    Assert.assertEquals("My Test Instance", prefs.get("instance_name").toString());
+                    Assert.assertEquals("production", prefs.get("instance_type").toString());
+                    Assert.assertEquals("value", prefs.get("extra").toString());
+                });
+            }
+        });
+    }
+
+    @Test
     public void testCheckpointRestoresRenamedWalTableName() throws Exception {
         final String snapshotId = "id1";
         final String restartedId = "id2";

@@ -322,6 +322,11 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(CairoConfiguration.O_NONE, configuration.getCairoConfiguration().getWriterFileOpenOpts());
         Assert.assertTrue(configuration.getCairoConfiguration().isIOURingEnabled());
         Assert.assertEquals(64, configuration.getCairoConfiguration().getPreferencesStringPoolCapacity());
+        // the server and the embedded default limit the preferences alike
+        Assert.assertEquals(64, configuration.getCairoConfiguration().getPreferencesMaxEntries());
+        Assert.assertEquals(64, new DefaultCairoConfiguration(root).getPreferencesMaxEntries());
+        Assert.assertEquals(65_536, configuration.getCairoConfiguration().getPreferencesMaxSize());
+        Assert.assertEquals(65_536, new DefaultCairoConfiguration(root).getPreferencesMaxSize());
 
         // cannot assert for exact number as it is platform dependant
         Assert.assertTrue(configuration.getCairoConfiguration().getSqlCompilerPoolCapacity() > 0);
@@ -2662,6 +2667,56 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testPreferencesLimits() throws Exception {
+        final Properties properties = new Properties();
+        // the smallest values, they allow only the empty preferences, {}
+        properties.setProperty(PropertyKey.CAIRO_PREFERENCES_MAX_ENTRIES.getPropertyPath(), "0");
+        properties.setProperty(PropertyKey.CAIRO_PREFERENCES_MAX_SIZE.getPropertyPath(), "2");
+        CairoConfiguration configuration = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(0, configuration.getPreferencesMaxEntries());
+        Assert.assertEquals(2, configuration.getPreferencesMaxSize());
+
+        // the largest values
+        properties.setProperty(PropertyKey.CAIRO_PREFERENCES_MAX_ENTRIES.getPropertyPath(), Integer.toString(Integer.MAX_VALUE));
+        properties.setProperty(PropertyKey.CAIRO_PREFERENCES_MAX_SIZE.getPropertyPath(), Integer.toString(Integer.MAX_VALUE));
+        configuration = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(Integer.MAX_VALUE, configuration.getPreferencesMaxEntries());
+        Assert.assertEquals(Integer.MAX_VALUE, configuration.getPreferencesMaxSize());
+
+        // the size takes a unit
+        properties.setProperty(PropertyKey.CAIRO_PREFERENCES_MAX_SIZE.getPropertyPath(), "1m");
+        Assert.assertEquals(1024 * 1024, newPropServerConfiguration(properties).getCairoConfiguration().getPreferencesMaxSize());
+    }
+
+    @Test
+    public void testPreferencesLimitsRejectInvalidValues() throws Exception {
+        final String entriesNegative = "cairo.preferences.max.entries must not be negative";
+        assertPreferencesLimitRejected(PropertyKey.CAIRO_PREFERENCES_MAX_ENTRIES, "-1", entriesNegative);
+        assertPreferencesLimitRejected(PropertyKey.CAIRO_PREFERENCES_MAX_ENTRIES, Integer.toString(Integer.MIN_VALUE), entriesNegative);
+        assertPreferencesLimitRejected(
+                PropertyKey.CAIRO_PREFERENCES_MAX_ENTRIES,
+                "many",
+                "invalid configuration value [key=cairo.preferences.max.entries, value=many]"
+        );
+
+        final String sizeTooSmall = "cairo.preferences.max.size must be at least 2, the size of the empty preferences {}";
+        assertPreferencesLimitRejected(PropertyKey.CAIRO_PREFERENCES_MAX_SIZE, "1", sizeTooSmall);
+        assertPreferencesLimitRejected(PropertyKey.CAIRO_PREFERENCES_MAX_SIZE, "0", sizeTooSmall);
+        assertPreferencesLimitRejected(PropertyKey.CAIRO_PREFERENCES_MAX_SIZE, "-1k", sizeTooSmall);
+        assertPreferencesLimitRejected(
+                PropertyKey.CAIRO_PREFERENCES_MAX_SIZE,
+                "big",
+                "invalid configuration value [key=cairo.preferences.max.size, value=big]"
+        );
+        // one past the largest int
+        assertPreferencesLimitRejected(
+                PropertyKey.CAIRO_PREFERENCES_MAX_SIZE,
+                "2G",
+                "invalid configuration value [key=cairo.preferences.max.size, value=2G]"
+        );
+    }
+
+    @Test
     public void testQwpBrowserAllowedOrigins() throws Exception {
         Properties properties = new Properties();
         PropServerConfiguration configuration = newPropServerConfiguration(properties);
@@ -4097,6 +4152,17 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(configuration.getFiberMaxLiveCount(), configuration.getFiberRetainedCount());
     }
 
+    private void assertPreferencesLimitRejected(PropertyKey key, String value, String expectedMessage) throws Exception {
+        final Properties properties = new Properties();
+        properties.setProperty(key.getPropertyPath(), value);
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail("expected ServerConfigurationException for " + key.getPropertyPath() + '=' + value);
+        } catch (ServerConfigurationException e) {
+            Assert.assertEquals(expectedMessage, e.getMessage());
+        }
+    }
+
     private void assertTimestampTimezone(
             String expected,
             String timezone,
@@ -4161,6 +4227,9 @@ public class PropServerConfigurationTest {
 
     private void testSetAllFromFile(CairoConfiguration configuration) {
         final FilesFacade ff = configuration.getFilesFacade();
+
+        Assert.assertEquals(12, configuration.getPreferencesMaxEntries());
+        Assert.assertEquals(3072, configuration.getPreferencesMaxSize());
 
         Assert.assertFalse(configuration.getCircuitBreakerConfiguration().isEnabled());
         Assert.assertEquals(500, configuration.getCircuitBreakerConfiguration().getCircuitBreakerThrottle());

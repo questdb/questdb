@@ -1,5 +1,6 @@
 package io.questdb.preferences;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.file.AppendableBlock;
@@ -22,25 +23,34 @@ import org.jetbrains.annotations.TestOnly;
 import java.io.Closeable;
 import java.io.IOException;
 
+import static io.questdb.PropServerConfiguration.JsonPropertyValueFormatter.integer;
 import static io.questdb.PropServerConfiguration.JsonPropertyValueFormatter.str;
 
 public class SettingsStore implements Closeable {
     public static final String PREFERENCES_FILE_NAME = "_preferences~store";
+    private static final String PREFERENCES_VERSION = "preferences.version";
     private final BlockFileReader blockFileReader;
     private final BlockFileWriter blockFileWriter;
     private final CairoConfiguration configuration;
+    private final int maxEntries;
+    private final int maxSize;
     private final CharSequenceObjHashMap<CharSequence> parserMap;
     private final Path path = new Path();
-    private final PreferencesMap preferencesMap;
     private final PreferencesParser preferencesParser;
     private final int rootLen;
     private PreferencesUpdateListener listener;
+    private PreferencesMap preferencesMap;
+    // a save builds the new preferences here, and swaps the maps once they are on disk
+    private PreferencesMap stagedPreferencesMap;
     private long version = 0L;
 
     public SettingsStore(CairoConfiguration configuration) {
         this.configuration = configuration;
+        maxEntries = configuration.getPreferencesMaxEntries();
+        maxSize = configuration.getPreferencesMaxSize();
 
         preferencesMap = new PreferencesMap(configuration);
+        stagedPreferencesMap = new PreferencesMap(configuration);
         parserMap = new CharSequenceObjHashMap<>();
         preferencesParser = new PreferencesParser(configuration, parserMap);
 
@@ -72,7 +82,12 @@ public class SettingsStore implements Closeable {
         settings.putAscii('}');
     }
 
-    public long getVersion() {
+    public synchronized void exportVersionAndPreferences(Utf8StringSink settings) {
+        integer(PREFERENCES_VERSION, version, settings);
+        exportPreferences(settings);
+    }
+
+    public synchronized long getVersion() {
         return version;
     }
 
@@ -88,15 +103,27 @@ public class SettingsStore implements Closeable {
      * For testing purposes only.
      */
     @TestOnly
-    public void observe(@NotNull PreferencesUpdateListener listener) {
+    public synchronized void observe(@NotNull PreferencesUpdateListener listener) {
         listener.update(preferencesMap);
     }
 
     /**
      * Writes the current preferences to a specified destination path.
      * Used for checkpoint creation to capture preferences in a consistent state.
+     * When startup dropped entries beyond the limits and no save has replaced the store
+     * yet, copies the untouched on-disk file so checkpoints do not lose them before a save.
      */
     public synchronized void persistTo(LPSZ destinationPath, FilesFacade ff, int commitMode) {
+        if (preferencesMap.hasDroppedEntries()) {
+            final LPSZ sourcePath = preferencesFilePath();
+            if (ff.copy(sourcePath, destinationPath) < 0) {
+                throw CairoException.critical(ff.errno())
+                        .put("could not copy preferences store [from=").put(sourcePath)
+                        .put(", to=").put(destinationPath)
+                        .put(']');
+            }
+            return;
+        }
         try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
             writer.of(destinationPath);
             final AppendableBlock block = writer.append();
@@ -105,7 +132,7 @@ public class SettingsStore implements Closeable {
         }
     }
 
-    public void registerListener(@NotNull PreferencesUpdateListener listener) {
+    public synchronized void registerListener(@NotNull PreferencesUpdateListener listener) {
         this.listener = listener;
 
         // call the listener with current state,
@@ -128,19 +155,43 @@ public class SettingsStore implements Closeable {
                     .put(']');
         }
 
-        switch (mode) {
-            case OVERWRITE:
-                overwrite();
-                break;
-            case MERGE:
-                merge();
-                break;
-            default:
-                throw CairoException.nonCritical().put("Invalid mode [mode=").put(mode.name()).put(']');
+        if (mode == Mode.MERGE) {
+            stagedPreferencesMap.copyFrom(preferencesMap);
+        } else {
+            stagedPreferencesMap.clear();
         }
+        stagedPreferencesMap.putAll(parserMap);
+        checkLimits(stagedPreferencesMap);
+        // when this fails, the preferences and their version stay as they were, and the next save
+        // replaces whatever reached the file
+        persist(stagedPreferencesMap, version + 1);
+
+        final PreferencesMap savedPreferencesMap = stagedPreferencesMap;
+        stagedPreferencesMap = preferencesMap;
+        preferencesMap = savedPreferencesMap;
+        version++;
 
         if (listener != null) {
             listener.update(preferencesMap);
+        }
+    }
+
+    // Throws when the map exceeds the limits. A save checks the staged preferences before it writes
+    // them, so a rejected save changes neither the current preferences nor the file.
+    private void checkLimits(PreferencesMap map) {
+        final int entryCount = map.size();
+        if (entryCount > maxEntries) {
+            throw CairoException.nonCritical()
+                    .put("too many preferences [entries=").put(entryCount)
+                    .put(", maxEntries=").put(maxEntries)
+                    .put("] (raise ").put(PropertyKey.CAIRO_PREFERENCES_MAX_ENTRIES.getPropertyPath()).put(')');
+        }
+        final long size = PreferencesMap.documentSize(entryCount, map.keyValueSize());
+        if (size > maxSize) {
+            throw CairoException.nonCritical()
+                    .put("preferences are too large [size=").put(size)
+                    .put(", maxSize=").put(maxSize)
+                    .put("] (raise ").put(PropertyKey.CAIRO_PREFERENCES_MAX_SIZE.getPropertyPath()).put(')');
         }
     }
 
@@ -148,25 +199,15 @@ public class SettingsStore implements Closeable {
         map.clear();
         try (BlockFileReader reader = blockFileReader) {
             reader.of(preferencesPath);
-            version = map.readFromBlock(reader.getCursor());
+            version = map.readFromBlock(reader.getCursor(), maxEntries, maxSize);
         }
     }
 
-    private void merge() {
-        preferencesMap.putAll(parserMap);
-        persist(preferencesMap);
-    }
-
-    private void overwrite() {
-        preferencesMap.clear();
-        merge();
-    }
-
-    private void persist(PreferencesMap map) {
+    private void persist(PreferencesMap map, long newVersion) {
         try (BlockFileWriter writer = blockFileWriter) {
             writer.of(preferencesFilePath());
             final AppendableBlock block = writer.append();
-            map.writeToBlock(block, ++version);
+            map.writeToBlock(block, newVersion);
             writer.commit();
         }
     }

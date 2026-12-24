@@ -1150,6 +1150,16 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public int getPreferencesMaxEntries() {
+        return getDelegate().getPreferencesMaxEntries();
+    }
+
+    @Override
+    public int getPreferencesMaxSize() {
+        return getDelegate().getPreferencesMaxSize();
+    }
+
+    @Override
     public int getPreferencesStringPoolCapacity() {
         return getDelegate().getPreferencesStringPoolCapacity();
     }

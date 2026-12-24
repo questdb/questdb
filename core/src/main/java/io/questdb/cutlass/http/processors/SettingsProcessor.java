@@ -24,6 +24,7 @@
 
 package io.questdb.cutlass.http.processors;
 
+import io.questdb.PropertyKey;
 import io.questdb.ServerConfiguration;
 import io.questdb.Telemetry;
 import io.questdb.TelemetryEvent;
@@ -52,7 +53,6 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.tasks.TelemetryTask;
 
-import static io.questdb.PropServerConfiguration.JsonPropertyValueFormatter.integer;
 import static java.net.HttpURLConnection.*;
 
 public class SettingsProcessor implements HttpRequestHandler {
@@ -62,10 +62,10 @@ public class SettingsProcessor implements HttpRequestHandler {
     // which is LV, has to be the same between processor instances
     private static final LocalValue<Utf8StringSink> LV_GET_SINK = new LocalValue<>();
     private static final LocalValue<SettingsProcessorState> LV_POST_STATE = new LocalValue<>();
-    private static final String PREFERENCES_VERSION = "preferences.version";
     private static final Utf8String URL_PARAM_VERSION = new Utf8String("version");
     private final GetProcessor getProcessor = new GetProcessor();
     private final PostPutProcessor postPutProcessor = new PostPutProcessor();
+    private final int preferencesMaxSize;
     private final byte requiredAuthTypeForUpdate;
     private final ServerConfiguration serverConfiguration;
     private final SettingsStore settingsStore;
@@ -75,6 +75,9 @@ public class SettingsProcessor implements HttpRequestHandler {
         this.serverConfiguration = serverConfiguration;
         this.settingsStore = engine.getSettingsStore();
         this.telemetry = engine.getTelemetry();
+        // the largest request body the endpoint buffers: the compact JSON document of any
+        // preferences within the size limit fits in it
+        this.preferencesMaxSize = engine.getConfiguration().getPreferencesMaxSize();
         requiredAuthTypeForUpdate = serverConfiguration.getHttpServerConfiguration().getJsonQueryProcessorConfiguration().getRequiredAuthType();
     }
 
@@ -110,8 +113,7 @@ public class SettingsProcessor implements HttpRequestHandler {
             settings.clear();
             settings.putAscii('{');
             serverConfiguration.exportConfiguration(settings);
-            integer(PREFERENCES_VERSION, settingsStore.getVersion(), settings);
-            settingsStore.exportPreferences(settings);
+            settingsStore.exportVersionAndPreferences(settings);
             settings.putAscii('}');
 
             context.simpleResponse().sendStatusJsonContent(HTTP_OK, settings, false);
@@ -135,8 +137,7 @@ public class SettingsProcessor implements HttpRequestHandler {
         @Override
         public void onChunk(long lo, long hi) throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
             if (hi > lo) {
-                final DirectUtf8Sink utf8Sink = transientState.getUtf8Sink();
-                utf8Sink.putNonAscii(lo, hi);
+                transientState.putContent(lo, hi);
             }
         }
 
@@ -145,7 +146,7 @@ public class SettingsProcessor implements HttpRequestHandler {
             transientState = LV_POST_STATE.get(context);
             if (transientState == null) {
                 LOG.debug().$("new settings state").$();
-                LV_POST_STATE.set(context, transientState = new SettingsProcessorState(serverConfiguration.getHttpServerConfiguration().getRecvBufferSize()));
+                LV_POST_STATE.set(context, transientState = new SettingsProcessorState(serverConfiguration.getHttpServerConfiguration().getRecvBufferSize(), preferencesMaxSize));
             }
             transientState.clear();
         }
@@ -154,6 +155,10 @@ public class SettingsProcessor implements HttpRequestHandler {
         public void onRequestComplete(HttpConnectionContext context) throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
             try {
                 context.getSecurityContext().authorizeSettings();
+                if (transientState.isContentTooLarge()) {
+                    sendContentTooLarge(context);
+                    return;
+                }
 
                 final SettingsStore.Mode mode = SettingsStore.Mode.of(context.getRequestHeader().getMethod());
                 final long version = parseVersion(context.getRequestHeader().getUrlParam(URL_PARAM_VERSION));
@@ -177,6 +182,7 @@ public class SettingsProcessor implements HttpRequestHandler {
 
         @Override
         public void resumeSend(HttpConnectionContext context) throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
+            transientState = LV_POST_STATE.get(context);
             transientState.send(context);
         }
 
@@ -187,6 +193,19 @@ public class SettingsProcessor implements HttpRequestHandler {
                 LOG.error().$("could not parse version, numeric value expected [version='").$(version).$('\'').I$();
                 throw CairoException.nonCritical().put("Invalid version, numeric value expected [version='").put(version).put("']");
             }
+        }
+
+        private void sendContentTooLarge(HttpConnectionContext context) throws PeerDisconnectedException, PeerIsSlowToReadException {
+            final long contentSize = transientState.getContentSize();
+            LOG.error().$("could not save preferences, the request is too large [size=").$(contentSize)
+                    .$(", maxSize=").$(preferencesMaxSize).I$();
+            transientState.clear();
+            transientState.setStatusCode(HTTP_ENTITY_TOO_LARGE);
+            transientState.getUtf8Sink()
+                    .putAscii("{\"error\":\"preferences request is too large [size=").put(contentSize)
+                    .putAscii(", maxSize=").put(preferencesMaxSize)
+                    .putAscii("] (raise ").putAscii(PropertyKey.CAIRO_PREFERENCES_MAX_SIZE.getPropertyPath()).putAscii(")\"}");
+            transientState.send(context);
         }
 
         private void sendErr(HttpConnectionContext context, Throwable e) throws PeerDisconnectedException, PeerIsSlowToReadException {
