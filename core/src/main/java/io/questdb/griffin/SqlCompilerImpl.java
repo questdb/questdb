@@ -33,6 +33,7 @@ import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CreateTableResult;
+import io.questdb.cairo.DdlListener;
 import io.questdb.cairo.DefaultLifecycleManager;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.EntryUnavailableException;
@@ -804,6 +805,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      * {@code DROP ALL} is a special case: it fires {@link io.questdb.cairo.DdlListener#onTableOrViewOrMatViewDropped}
      * per successfully dropped entity inside {@code executeDropAllTables}, so its return value
      * only indicates whether at least one entity was dropped rather than gating a single callback.
+     * The drop of a live view, by {@code DROP LIVE VIEW} or {@code DROP ALL}, fires the callbacks inside
+     * {@link io.questdb.cairo.CairoEngine#dropLiveView}.
      */
     @Override
     public boolean execute(final Operation op, SqlExecutionContext executionContext) throws SqlException {
@@ -7191,8 +7194,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                         LOG.error().$("could not create table as select [message=").$safe(e instanceof FlyweightMessageContainer
                                                 ? ((FlyweightMessageContainer) e).getFlyweightMessage() : e.getMessage()).I$();
                                     }
-                                    engine.dropTableOrViewOrMatView(path, tableToken);
-                                    engine.unlockTableName(tableToken);
+                                    // createTable() registered the name before the copy, so the name needs no unlock
+                                    engine.dropTableOrViewOrMatViewOfFailedCreate(executionContext.getSecurityContext(), path, tableToken, e);
                                     throw e;
                                 }
                                 createTableOp.updateOperationFutureTableToken(tableToken);
@@ -7433,14 +7436,25 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         // A live view carries state the generic drop does not know about:
                         // the registry entry, the dependents graph edge and the durable
                         // _lv.drop sentinel. It also has to fence the refresh worker before
-                        // the table teardown. dropLiveView does all of that and calls
-                        // dropTableOrViewOrMatView itself.
+                        // the table teardown. dropLiveView does all of that, calls
+                        // dropTableOrViewOrMatView itself, and tells the DDL listener of the
+                        // drop once the refresh worker is fenced, see
+                        // DdlListener.onTableOrViewOrMatViewDropStarted().
                         engine.dropLiveView(tableName, securityContext);
+                        hasDroppedAny = true;
                     } else {
-                        engine.dropTableOrViewOrMatView(path, tableToken);
+                        final DdlListener startListener = engine.getDdlListener(tableName);
+                        startListener.onTableOrViewOrMatViewDropStarted(tableName);
+                        try {
+                            engine.dropTableOrViewOrMatView(path, tableToken);
+                            hasDroppedAny = true;
+                            // Re-fetch the live listener: a role switch can replace the engine's DdlListener
+                            // while an unfenced DROP ALL is in flight between DropStarted and drop completion.
+                            op.onTableOrViewOrMatViewDropped(engine.getDdlListener(tableName), tableToken);
+                        } finally {
+                            startListener.onTableOrViewOrMatViewDropFinished(tableName);
+                        }
                     }
-                    hasDroppedAny = true;
-                    op.onTableOrViewOrMatViewDropped(engine.getDdlListener(tableName), tableToken);
                 } catch (Exception e) {
                     LOG.error().$("Error while dropping table, view or materialized view [").$safe(tableName).$(", error=").$(e).I$();
                     dropAllTablesFailures.put(tableName, e.getMessage());

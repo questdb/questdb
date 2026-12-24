@@ -334,6 +334,55 @@ public class QwpEgressDdlExecTest extends AbstractQwpBootstrapTest {
     }
 
     @Test
+    public void testReadOnlyServerRefusesCreateAndDrop() throws Exception {
+        // CREATE and DROP over QWP egress must be gated by ReadOnlyStatementGate on a read-only server,
+        // matching HTTP /exec and pg-wire.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startFragmented()) {
+                serverMain.execute("CREATE TABLE ro_tab(x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                serverMain.awaitTable("ro_tab");
+            }
+            try (final TestServerMain ignored = startFragmented(
+                    PropertyKey.READ_ONLY_INSTANCE.getEnvVarName(), "true"
+            )) {
+                try (QwpQueryClient client = QwpQueryClient.fromConfig(
+                        "ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+                    client.connect();
+                    for (String sql : new String[]{
+                            "DROP TABLE ro_tab",
+                            "CREATE TABLE ro_new(x LONG)"
+                    }) {
+                        final AtomicReference<String> errorMsg = new AtomicReference<>();
+                        client.execute(sql, new QwpColumnBatchHandler() {
+                            @Override
+                            public void onBatch(QwpColumnBatch batch) {
+                                Assert.fail("unexpected batch for " + sql);
+                            }
+
+                            @Override
+                            public void onEnd(long totalRows) {
+                                Assert.fail("unexpected end for " + sql);
+                            }
+
+                            @Override
+                            public void onError(byte status, String message) {
+                                errorMsg.set(message);
+                            }
+
+                            @Override
+                            public void onExecDone(short opType, long rowsAffected) {
+                                Assert.fail("read-only server must refuse: " + sql);
+                            }
+                        });
+                        Assert.assertNotNull("expected read-only error for " + sql, errorMsg.get());
+                        TestUtils.assertContains(errorMsg.get(), "read-only");
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRenameTable() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain serverMain = startFragmented()) {

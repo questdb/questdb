@@ -2134,7 +2134,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     // twice is safe - the underlying mapping is guarded on its page address, so
                     // the try-with-resources close below is a no-op.
                     blockFileWriter.close();
-                    rollbackDeferredLiveViewCreate(path, liveViewToken);
+                    rollbackDeferredLiveViewCreate(executionContext.getSecurityContext(), path, liveViewToken, t);
                 } catch (Throwable rollbackErr) {
                     LiveViewEvent.PARTIAL_CREATE_ROLLBACK_FAILED.error(LOG).$("could not roll back partially-created live view [view=").$(liveViewToken)
                             .$(", error=").$(rollbackErr).I$();
@@ -2170,7 +2170,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
             }
         } catch (CairoException e) {
-            dropTableOrViewOrMatView(path, matViewToken);
+            dropTableOrViewOrMatViewOfFailedCreate(securityContext, path, matViewToken, e);
             throw e;
         }
         return result;
@@ -2239,7 +2239,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 viewStateStore.createViewState(viewDefinition, metadata);
             }
         } catch (CairoException e) {
-            dropTableOrViewOrMatView(path, viewToken);
+            dropTableOrViewOrMatViewOfFailedCreate(securityContext, path, viewToken, e);
             throw e;
         }
         return result;
@@ -2310,49 +2310,24 @@ public class CairoEngine implements Closeable, WriterSource {
             instance.markDroppedAndAwaitCheckpoint();
             instance.fenceRefresh();
         }
-        if (instance != null) {
-            liveViewCheckpointPurgeState.reset(instance.getLifecycleIdentity());
+        if (token == null) {
+            dropFencedLiveView(name, null, instance);
+            return;
         }
-        if (instance != null) {
-            instance.clearCheckpointTimelineOwnership();
-        }
-        // Role-agnostic, like every other write to _checkpoints/: the timeline this drop
-        // retires is one THIS node sealed over its own durable output, so whichever role
-        // the node holds when the drop lands is the role that owns the files.
-        if (token != null) {
-            try (Path checkpointsDir = new Path()) {
-                checkpointsDir.of(configuration.getDbRoot())
-                        .concat(token)
-                        .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
-                if (!LiveViewCheckpointLifecycle.retireTimeline(
-                        configuration,
-                        checkpointsDir,
-                        null,
-                        true
-                )) {
-                    LiveViewEvent.DROPPED_VIEW_TIMELINE_RETIRE_FAILED.error(LOG).$("could not retire dropped live view checkpoint timeline [view=").$(token).I$();
-                }
-            }
-        }
-        // Now unregister: the instance is quiesced (or was never present), so a checkpoint that
-        // observes it gone races nothing.
-        liveViewRegistry.removeView(name);
-        if (instance != null) {
-            // A definition-less load-failure stub was never added to the dependents
-            // graph (its base table could not be resolved), so skip that cleanup for it.
-            if (!instance.isStub()) {
-                // Drop the LV from the dependents graph too so a multi-LV chain's
-                // snapshot ordering does not still see the dropped view.
-                dependentViewGraph.removeLiveView(instance.getLiveViewToken(), instance.getDefinition().getBaseTableName());
-            }
-            // Immediate free; bails if a reader holds the lock, leaving the free to
-            // the refresh finally hook or cursor close.
-            instance.tryCloseIfDropped();
-        }
-        if (token != null) {
-            try (Path path = new Path()) {
-                dropTableOrViewOrMatView(path, token);
-            }
+        // The DDL listener hears of the drop around the teardown, which frees the name, as GenericDropOperation
+        // tells it of the other DROP statements, see DdlListener.onTableOrViewOrMatViewDropStarted(). Only now that
+        // the refresh worker is fenced: a listener can take the role-switch read lock at the start of the pair and
+        // keep it to the end, and a refresh turn commits under that lock, which it takes afresh, behind a pending role
+        // switch. Waiting for the turn under it would make the drop, the turn and the role switch wait for each other.
+        final DdlListener startListener = getDdlListener(token);
+        startListener.onTableOrViewOrMatViewDropStarted(name);
+        try {
+            dropFencedLiveView(name, token, instance);
+            // Re-fetch the live listener: a role switch can replace the engine's DdlListener
+            // while an unfenced DROP LIVE VIEW is in flight between DropStarted and drop completion.
+            getDdlListener(token).onTableOrViewOrMatViewDropped(token);
+        } finally {
+            startListener.onTableOrViewOrMatViewDropFinished(name);
         }
     }
 
@@ -2417,6 +2392,59 @@ public class CairoEngine implements Closeable, WriterSource {
             }
             throw CairoException.nonCritical().put("could not lock '").put(tableToken)
                     .put("' [reason='").put(lockedReason).put("']");
+        }
+    }
+
+    /**
+     * Drops the table, view or materialized view that a {@code CREATE} statement has created, when the statement fails
+     * after that: {@code CREATE TABLE AS SELECT} when the copy of its rows fails, and {@code CREATE VIEW} or
+     * {@code CREATE MATERIALIZED VIEW} when the engine refuses to register the view. It tells the DDL listener the
+     * creation is rolled back, between the pair of calls {@code GenericDropOperation} makes around a {@code DROP}
+     * statement: the listener heard of the creation, and one that keeps state by name would otherwise keep the state the
+     * creation added for the next object of the name. The drop frees the name, and the pair of calls lets the listener
+     * hold back such an object until it has taken that state back, see {@link DdlListener}.
+     * <p>
+     * A failure of the listener is added to createFailure, which the caller throws: the object is dropped all the same.
+     * The name needs no unlock: the creation registered it, which ends its lock, so once the drop frees the name, a lock
+     * of it can only be that of a {@code CREATE} in another session.
+     *
+     * @param securityContext the security context of the creation
+     * @param path            scratch path
+     * @param tableToken      the token of the object the statement created
+     * @param createFailure   the failure of the statement, which the caller throws
+     */
+    public void dropTableOrViewOrMatViewOfFailedCreate(
+            SecurityContext securityContext,
+            @Transient Path path,
+            TableToken tableToken,
+            Throwable createFailure
+    ) {
+        final DdlListener startListener = getDdlListener(tableToken);
+        final String tableName = tableToken.getTableName();
+        boolean isDropStarted = false;
+        try {
+            startListener.onTableOrViewOrMatViewDropStarted(tableName);
+            isDropStarted = true;
+        } catch (Throwable th) {
+            createFailure.addSuppressed(th);
+        }
+        try {
+            dropTableOrViewOrMatViewForFailedCreate(path, tableToken, !isDropStarted);
+            try {
+                // Re-fetch the live listener: a role switch can replace the engine's DdlListener
+                // while an unfenced failed CREATE drop is in flight between DropStarted and rollback.
+                getDdlListener(tableToken).onTableOrViewOrMatViewCreateRolledBack(securityContext, tableToken);
+            } catch (Throwable th) {
+                createFailure.addSuppressed(th);
+            }
+        } finally {
+            if (isDropStarted) {
+                try {
+                    startListener.onTableOrViewOrMatViewDropFinished(tableName);
+                } catch (Throwable th) {
+                    createFailure.addSuppressed(th);
+                }
+            }
         }
     }
 
@@ -5395,6 +5423,54 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    // Tears down the live view that dropLiveView() has marked dropped, and whose refresh worker it has fenced.
+    private void dropFencedLiveView(CharSequence name, @Nullable TableToken token, @Nullable LiveViewInstance instance) {
+        if (instance != null) {
+            liveViewCheckpointPurgeState.reset(instance.getLifecycleIdentity());
+        }
+        if (instance != null) {
+            instance.clearCheckpointTimelineOwnership();
+        }
+        // Role-agnostic, like every other write to _checkpoints/: the timeline this drop
+        // retires is one THIS node sealed over its own durable output, so whichever role
+        // the node holds when the drop lands is the role that owns the files.
+        if (token != null) {
+            try (Path checkpointsDir = new Path()) {
+                checkpointsDir.of(configuration.getDbRoot())
+                        .concat(token)
+                        .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
+                if (!LiveViewCheckpointLifecycle.retireTimeline(
+                        configuration,
+                        checkpointsDir,
+                        null,
+                        true
+                )) {
+                    LiveViewEvent.DROPPED_VIEW_TIMELINE_RETIRE_FAILED.error(LOG).$("could not retire dropped live view checkpoint timeline [view=").$(token).I$();
+                }
+            }
+        }
+        // Now unregister: the instance is quiesced (or was never present), so a checkpoint that
+        // observes it gone races nothing.
+        liveViewRegistry.removeView(name);
+        if (instance != null) {
+            // A definition-less load-failure stub was never added to the dependents
+            // graph (its base table could not be resolved), so skip that cleanup for it.
+            if (!instance.isStub()) {
+                // Drop the LV from the dependents graph too so a multi-LV chain's
+                // snapshot ordering does not still see the dropped view.
+                dependentViewGraph.removeLiveView(instance.getLiveViewToken(), instance.getDefinition().getBaseTableName());
+            }
+            // Immediate free; bails if a reader holds the lock, leaving the free to
+            // the refresh finally hook or cursor close.
+            instance.tryCloseIfDropped();
+        }
+        if (token != null) {
+            try (Path path = new Path()) {
+                dropTableOrViewOrMatView(path, token);
+            }
+        }
+    }
+
     private @NotNull ViewMetadata getViewMetadata(TableToken tableToken) {
         final ViewState state = viewStateStore.getViewState(tableToken);
         if (state == null) {
@@ -6147,7 +6223,8 @@ public class CairoEngine implements Closeable, WriterSource {
             struct.onCreated(this, tableToken);
         } catch (Throwable th) {
             try {
-                ddlListener.onTableOrViewOrMatViewDropped(tableToken);
+                // the caller undoes the creation, which has not registered the name yet
+                ddlListener.onTableOrViewOrMatViewCreateRolledBack(securityContext, tableToken);
             } catch (Throwable rollbackEx) {
                 th.addSuppressed(rollbackEx);
             }
@@ -6624,10 +6701,17 @@ public class CairoEngine implements Closeable, WriterSource {
     // createTableOrViewOrMatViewUnsecure(deferRegisterName=true) and
     // commitDeferredTableNameAndRelease. dropTableOrViewOrMatView cannot run
     // yet because the token is not committed to the registry, so this method
-    // drops the sequencer entry, removes the on-disk directory, and releases
-    // the per-token name and create locks. All steps swallow failures and log,
-    // because the caller's outer throw carries the original cause.
-    private void rollbackDeferredLiveViewCreate(Path path, TableToken tableToken) {
+    // drops the sequencer entry, removes the on-disk directory, tells the DDL
+    // listener that the creation is rolled back while the name is still locked,
+    // and releases the per-token name and create locks. All steps swallow
+    // failures (logging fs/sequencer errors and attaching listener failures to
+    // createFailure), because the caller's outer throw carries the original cause.
+    private void rollbackDeferredLiveViewCreate(
+            SecurityContext securityContext,
+            Path path,
+            TableToken tableToken,
+            Throwable createFailure
+    ) {
         try {
             try {
                 tableSequencerAPI.dropTable(tableToken, true);
@@ -6645,6 +6729,13 @@ public class CairoEngine implements Closeable, WriterSource {
             } catch (Throwable th) {
                 LiveViewEvent.PARTIAL_CREATE_CLEANUP_FAILED.error(LOG).$("could not clean up partial live view fs [view=").$(tableToken)
                         .$(", err=").$(th).I$();
+            }
+            try {
+                // The name is still locked until the finally block below unlocks it, so no concurrent
+                // CREATE can take the name before the listener undoes the creation.
+                getDdlListener(tableToken).onTableOrViewOrMatViewCreateRolledBack(securityContext, tableToken);
+            } catch (Throwable th) {
+                createFailure.addSuppressed(th);
             }
         } finally {
             // Both unlocks are safe to call after commitDeferredTableNameAndRelease
@@ -6792,6 +6883,20 @@ public class CairoEngine implements Closeable, WriterSource {
 
     protected @NotNull ViewGraph createViewGraph() {
         return new ViewGraph();
+    }
+
+    /**
+     * Drops a table, view, or materialized view created by a statement that failed before returning it.
+     * Subclasses override this when {@code isFenceAlreadyAttempted} is {@code true} (meaning
+     * {@link DdlListener#onTableOrViewOrMatViewDropStarted(CharSequence)} already ran and threw, e.g. on
+     * thread interruption) so the cleanup drop does not re-attempt the same blocking fence and abort cleanup.
+     */
+    protected void dropTableOrViewOrMatViewForFailedCreate(
+            @Transient Path path,
+            TableToken tableToken,
+            boolean isFenceAlreadyAttempted
+    ) {
+        dropTableOrViewOrMatView(path, tableToken);
     }
 
     /**
