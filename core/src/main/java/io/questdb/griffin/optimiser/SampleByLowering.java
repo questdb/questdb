@@ -131,18 +131,17 @@ final class SampleByLowering implements OptimiserPass {
     }
 
     /**
-     * True when a GROUP BY over the bucket, and the fill over it, stream: the GROUP BY may stream, see
-     * {@link OperatorPlanning#isStreamable}, its bucket ascends with the timestamp, which local days need not, and the
-     * fill has no keys, which it would find by reading all groups first. False for first() and last() alone without a
-     * fill, whose values the cursor may read from a symbol index.
+     * True when a GROUP BY over the bucket replaces the cursor: the SAMPLE BY has no other key and runs once, see
+     * {@link OptimiserContext#isUnkeyedSampleByReadOnce}, and the GROUP BY and the fill over it stream, see
+     * {@link OperatorPlanning#isStreamable}, over a bucket that ascends with the timestamp, which local days need not.
+     * False for first() and last() alone without a fill, whose values the cursor may read from a symbol index.
      */
     private boolean isStreamed(SampleByPlan sample) {
-        final boolean hasFill = sample.hasSampleByFill();
-        final ObjList<BoundExpression> keys = sample.getGroupingExpressions();
-        if (hasFill && keys.size() > 1 || !OperatorPlanning.isStreamable(sample, sample.getChild(), context)
-                || LogicalPlans.orderSourceIndex(sample.getChild(), keys.getQuick(sample.getBucketKeyIndex())) < 0) {
+        if (!context.isUnkeyedSampleByReadOnce(sample) || !OperatorPlanning.isStreamable(sample, sample.getChild(), context)
+                || LogicalPlans.orderSourceIndex(sample.getChild(), sample.getGroupingExpressions().getQuick(sample.getBucketKeyIndex())) < 0) {
             return false;
         }
+        final boolean hasFill = sample.hasSampleByFill();
         boolean isFirstLast = !hasFill;
         final ObjList<FunctionExpression> aggregates = sample.getAggregates();
         for (int i = 0, n = aggregates.size(); i < n; i++) {

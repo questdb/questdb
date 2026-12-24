@@ -32,6 +32,8 @@ import io.questdb.cairo.security.ReadOnlySecurityContext;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.jit.JitUtil;
@@ -464,6 +466,27 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
             for (String query : queries) {
                 assertSqlCursors(query.formatted("filled_rows"), query.formatted("filled"));
             }
+        });
+    }
+
+    @Test
+    public void testLatestOnOverKeyedSampleByCopiesNoRows() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            createXlonPlainView();
+            final String latest = "SELECT * FROM (SELECT ts, client, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h) LATEST ON ts PARTITION BY client";
+            assertQuery(latest).noLeakCheck().assertsPlanContaining("Sample By\n");
+            assertQuery(latest).noLeakCheck().assertsPlanNotContaining("Materialize", "Group By");
+            assertQuery("SELECT * FROM (" + latest + ") ORDER BY client")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .inferTimestamp()
+                    .sizeMayVary()
+                    .returns("""
+                            ts\tclient\ts
+                            2026-12-09T10:00:00.000000Z\tCL0\t100
+                            2026-12-09T09:00:00.000000Z\tCL1\t30
+                            """);
         });
     }
 
@@ -953,8 +976,6 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
             };
             final String[] streamed = {
                     "SELECT ts, sum(qty) s FROM %s SAMPLE BY 1h",
-                    "SELECT ts, sym, sum(qty) s FROM %s SAMPLE BY 1h",
-                    "SELECT ts, lower(sym) k, sum(qty) s FROM %s SAMPLE BY 1h",
                     "SELECT ts, first(px) o, max(px) h, last(px) c FROM %s SAMPLE BY 1h",
                     "SELECT ts, sum(qty) s FROM %s SAMPLE BY 1h FROM '2026-12-09' TO '2026-12-10'",
                     "SELECT ts, sum(qty) s FROM %s SAMPLE BY 1h FILL(NULL)",
@@ -962,15 +983,15 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                     "SELECT ts, last(qty) l FROM %s SAMPLE BY 1h FILL(0)"
             };
             final String[] sampled = {
+                    "SELECT ts, sym, sum(qty) s FROM %s SAMPLE BY 1h",
+                    "SELECT ts, lower(sym) k, sum(qty) s FROM %s SAMPLE BY 1h",
                     "SELECT ts, sym, sum(qty) s FROM %s SAMPLE BY 1h FILL(NULL)",
-                    "SELECT ts, lower(sym) k, sum(qty) s FROM %s SAMPLE BY 1h FILL(PREV)",
                     "SELECT ts, first(px) f, last(px) l FROM %s SAMPLE BY 1h",
                     "SELECT ts, sum(qty) s, count_distinct(sym) c FROM %s SAMPLE BY 1h",
                     "SELECT ts, twap(px, ts) t FROM %s SAMPLE BY 1h",
                     "SELECT ts, string_agg(sym::STRING, ',') a FROM %s SAMPLE BY 1h",
                     "SELECT ts, sum(qty) s FROM %s SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Europe/London'",
                     "SELECT ts, sum(qty * rnd_double()) s FROM %s SAMPLE BY 1h",
-                    "SELECT ts, rnd_int() k, sum(qty) s FROM %s SAMPLE BY 1h",
                     "SELECT ts, sum(qty) s FROM (SELECT * FROM %s WHERE ts <= systimestamp()) SAMPLE BY 1h",
                     "SELECT ts, sum(qty) s FROM (SELECT * FROM %s WHERE rnd_double() >= 0) SAMPLE BY 1h"
             };
@@ -1029,14 +1050,11 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT event_ts, account, sum(volume) s FROM xlon SAMPLE BY 1h ORDER BY event_ts, account")
                     .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
                     .timestamp("event_ts")
-                    .withPlanContaining(
-                            "Async Stream Group By workers: 1",
-                            "keys: [event_ts,account]",
-                            "values: [sum(last_qty)]",
-                            "filter: venue='XLON'"
-                    )
-                    .withPlanNotContaining("SelectedRecord")
+                    .withPlanContaining("Sample By\n", "keys: [event_ts,account]", "filter: venue='XLON'")
+                    .withPlanNotContaining("Group By")
                     .returns("""
                             event_ts\taccount\ts
                             2026-12-08T10:00:00.000000Z\tCL0\t100
@@ -1048,27 +1066,172 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSampleByReadAgainByLateralStreams() throws Exception {
+    public void testSampleByReadTwiceMatchesItself() throws Exception {
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(4);
+            executeWithPool(pool, (engine, compiler, ctx) -> {
+                // Adding up the days of a month in the opposite order changes the last digit of its sum, also per symbol.
+                // January sums to 660000001.2, February to 990000001.8 and March to 770000001.4. B leads February.
+                execute(compiler, "CREATE TABLE fills (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, oid LONG) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                execute(compiler, """
+                        INSERT INTO fills VALUES
+                        ('2026-01-05T01:00:00Z', 'A', 100000000.1, 1, 1), ('2026-01-05T02:00:00Z', 'B', 10000000.1, 1, 2),
+                        ('2026-01-06T01:00:00Z', 'A', 100000000.1, 1, 3), ('2026-01-06T02:00:00Z', 'B', 10000000.1, 1, 4),
+                        ('2026-01-07T01:00:00Z', 'A', 400000000.4, 1, 5), ('2026-01-07T02:00:00Z', 'B', 40000000.4, 1, 6),
+                        ('2026-02-05T01:00:00Z', 'A', 10000000.1, 1, 7), ('2026-02-05T02:00:00Z', 'B', 100000000.1, 1, 8),
+                        ('2026-02-06T01:00:00Z', 'A', 50000000.5, 1, 9), ('2026-02-06T02:00:00Z', 'B', 500000000.5, 1, 10),
+                        ('2026-02-07T01:00:00Z', 'A', 30000000.3, 1, 11), ('2026-02-07T02:00:00Z', 'B', 300000000.3, 1, 12),
+                        ('2026-03-05T01:00:00Z', 'A', 100000000.1, 1, 13), ('2026-03-05T02:00:00Z', 'B', 10000000.1, 1, 14),
+                        ('2026-03-06T01:00:00Z', 'A', 400000000.4, 1, 15), ('2026-03-06T02:00:00Z', 'B', 40000000.4, 1, 16),
+                        ('2026-03-07T01:00:00Z', 'A', 200000000.2, 1, 17), ('2026-03-07T02:00:00Z', 'B', 20000000.2, 1, 18)
+                        """, ctx);
+                execute(compiler, "CREATE TABLE levels (id INT, y DOUBLE)", ctx);
+                execute(compiler, "INSERT INTO levels VALUES (1, 700000000.0), (2, 800000000.0), (3, 1000000000.0)", ctx);
+                execute(compiler, "CREATE VIEW fills_view AS (SELECT ts, sym, px, qty, oid FROM fills WHERE px > 0)", ctx);
+                execute(compiler, "CREATE VIEW monthly AS (SELECT ts, sum(px) s FROM fills_view SAMPLE BY 1M)", ctx);
+                final String sums = "WITH m AS (SELECT ts, sum(px) s FROM fills_view SAMPLE BY 1M) ";
+                final String join = "SELECT a.ts, b.ts ts2 FROM m a JOIN m b ON (s) ORDER BY a.ts DESC";
+                final String months = """
+                        ts\tts2
+                        2026-03-01T00:00:00.000000Z\t2026-03-01T00:00:00.000000Z
+                        2026-02-01T00:00:00.000000Z\t2026-02-01T00:00:00.000000Z
+                        2026-01-01T00:00:00.000000Z\t2026-01-01T00:00:00.000000Z
+                        """;
+                final String[][] queries = {
+                        {sums + join, months},
+                        {"SELECT a.ts, b.ts ts2 FROM monthly a JOIN monthly b ON (s) ORDER BY a.ts DESC", months},
+                        // every row of a month has the same qty, so any oid of the month ties
+                        {"WITH m AS (SELECT ts, arg_max(oid, qty) s FROM fills_view SAMPLE BY 1M) " + join, months},
+                        {
+                                sums + "SELECT ts FROM (SELECT ts, s FROM m WHERE s = (SELECT max(s) FROM m) ORDER BY ts DESC)",
+                                """
+                                ts
+                                2026-02-01T00:00:00.000000Z
+                                """
+                        },
+                        {
+                                "WITH m AS (SELECT ts, sym, sum(px) s FROM fills_view SAMPLE BY 1M) "
+                                        + "SELECT a.ts, a.sym FROM m a JOIN (SELECT ts, max(s) top FROM m) b ON a.ts = b.ts AND a.s = b.top ORDER BY a.ts DESC",
+                                """
+                                ts\tsym
+                                2026-03-01T00:00:00.000000Z\tA
+                                2026-02-01T00:00:00.000000Z\tB
+                                2026-01-01T00:00:00.000000Z\tA
+                                """
+                        },
+                        {
+                                sums + "SELECT ts FROM (SELECT * FROM (SELECT ts, s FROM m ORDER BY ts DESC LIMIT 2) UNION SELECT ts, s FROM m) ORDER BY ts",
+                                """
+                                ts
+                                2026-01-01T00:00:00.000000Z
+                                2026-02-01T00:00:00.000000Z
+                                2026-03-01T00:00:00.000000Z
+                                """
+                        },
+                        {
+                                sums + "SELECT ts FROM (SELECT * FROM (SELECT ts, s FROM m ORDER BY ts DESC LIMIT 2) EXCEPT SELECT ts, s FROM m) ORDER BY ts",
+                                "ts\n"
+                        },
+                        {
+                                sums + "SELECT m.ts, l.c FROM m CROSS JOIN LATERAL (SELECT count() c FROM levels WHERE levels.y > m.s) l ORDER BY m.ts DESC",
+                                """
+                                ts\tc
+                                2026-03-01T00:00:00.000000Z\t2
+                                2026-02-01T00:00:00.000000Z\t1
+                                2026-01-01T00:00:00.000000Z\t3
+                                """
+                        },
+                        // the comma binds looser than RIGHT JOIN, so each month pairs with every level
+                        {
+                                sums + "SELECT m.ts, id, CASE WHEN v > 0 THEN 1 ELSE 0 END c "
+                                        + "FROM m, UNNEST(ARRAY[m.s]) a(v) RIGHT JOIN levels ON levels.y > v ORDER BY m.ts DESC, id",
+                                """
+                                ts\tid\tc
+                                2026-03-01T00:00:00.000000Z\t1\t0
+                                2026-03-01T00:00:00.000000Z\t2\t1
+                                2026-03-01T00:00:00.000000Z\t3\t1
+                                2026-02-01T00:00:00.000000Z\t1\t0
+                                2026-02-01T00:00:00.000000Z\t2\t0
+                                2026-02-01T00:00:00.000000Z\t3\t1
+                                2026-01-01T00:00:00.000000Z\t1\t1
+                                2026-01-01T00:00:00.000000Z\t2\t1
+                                2026-01-01T00:00:00.000000Z\t3\t1
+                                """
+                        },
+                        // binding runs the IN list, before it binds the source that must return the same sums
+                        {
+                                "SELECT * FROM monthly PIVOT (count() FOR s IN (SELECT s FROM monthly ORDER BY ts DESC))",
+                                """
+                                7.700000014000001E8\t9.900000018E8\t6.600000011999999E8
+                                1\t1\t1
+                                """
+                        }
+                };
+                for (String[] query : queries) {
+                    assertQuery(query[0])
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .inferTimestamp()
+                            .sizeMayVary()
+                            .withEngine(engine)
+                            .withContext(ctx)
+                            .withPlanContaining("Sample By\n")
+                            .withPlanNotContaining("Stream Group By workers")
+                            .returns(query[1]);
+                }
+                // with its own TIMESTAMP clause the SAMPLE BY is a GROUP BY, a serial one over the projection that drops qty
+                assertQuery("WITH m AS (SELECT ts, sum(px) s FROM (SELECT ts, px FROM fills WHERE qty > 0) TIMESTAMP(ts) SAMPLE BY 1M) " + join)
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .inferTimestamp()
+                        .sizeMayVary()
+                        .withEngine(engine)
+                        .withContext(ctx)
+                        .withPlanNotContaining("Sample By\n", "Group By workers")
+                        .returns(months);
+            });
+        });
+    }
+
+    @Test
+    public void testSampleByReadTwicePlans() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
             createXlonPlainView();
-            // the LATERAL body reads the distinct sums of the SAMPLE BY as well
-            assertQuery("""
-                    SELECT m.ts, m.s, l.c
-                    FROM (SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h) m
-                    CROSS JOIN LATERAL (SELECT count() c FROM trades WHERE last_qty > m.s) l
-                    ORDER BY m.ts""")
-                    .noLeakCheck()
-                    .inferRandomAccess()
-                    .sizeMayVary()
-                    .timestamp("ts")
-                    .withPlanContaining("Async Stream Group By workers: 1")
-                    .returns("""
-                            ts\ts\tc
-                            2026-12-08T10:00:00.000000Z\t100\t1
-                            2026-12-09T09:00:00.000000Z\t40\t4
-                            2026-12-09T10:00:00.000000Z\t100\t1
-                            """);
+            execute("CREATE VIEW chix_plain AS (SELECT ts, client, last_qty FROM trades WHERE venue = 'CHIX')");
+            final String hourly = "SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h";
+            final String[] queries = {
+                    "SELECT a.ts, a.s, b.s s2 FROM (" + hourly + ") a JOIN (SELECT ts, sum(last_qty) s FROM chix_plain SAMPLE BY 1h) b ON (ts)",
+                    "SELECT ts, sum(s) s FROM (" + hourly + ") SAMPLE BY 1d",
+                    "SELECT ts, sum(CASE WHEN client IN (SELECT client FROM (SELECT ts, client, sum(last_qty) s FROM chix_plain SAMPLE BY 1h)) "
+                            + "THEN last_qty ELSE 0 END) s FROM xlon_plain SAMPLE BY 1h",
+                    "SELECT * FROM (" + hourly + ") PIVOT (count() FOR s IN (SELECT DISTINCT s FROM (" + hourly + ")))"
+            };
+            final String unknownColumn = "SELECT nope FROM (" + hourly + ") a JOIN (" + hourly + ") b ON (ts)";
+            // each evaluates one SAMPLE BY over a view: beside one on a table by name, a PIVOT IN list and a comma group without one
+            final String[] single = {
+                    "SELECT a.ts, a.s, b.s s2 FROM (" + hourly + ") a JOIN (SELECT ts, sum(last_qty) s FROM trades SAMPLE BY 1h) b ON (ts)",
+                    "SELECT * FROM (" + hourly + ") PIVOT (count() FOR s IN (SELECT DISTINCT last_qty FROM trades))",
+                    "SELECT m.ts, v FROM (" + hourly + ") m, UNNEST(ARRAY[1.0]) a(v) JOIN trades ON trades.last_px > v"
+            };
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (String query : queries) {
+                    assertQuery(query).noLeakCheck().withCompiler(compiler).assertsPlanContaining("Sample By\n");
+                    assertQuery(query).noLeakCheck().withCompiler(compiler).assertsPlanNotContaining("Async Stream Group By");
+                    assertQuery(hourly).noLeakCheck().withCompiler(compiler).assertsPlanContaining("Async Stream Group By");
+                }
+                try {
+                    compiler.compile(unknownColumn, sqlExecutionContext);
+                    Assert.fail();
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "Invalid column: nope");
+                }
+                assertQuery(hourly).noLeakCheck().withCompiler(compiler).assertsPlanContaining("Async Stream Group By");
+                for (String query : single) {
+                    assertQuery(query).noLeakCheck().withCompiler(compiler).assertsPlanContaining("Async Stream Group By");
+                    assertQuery(query).noLeakCheck().withCompiler(compiler).assertsPlanNotContaining("Sample By\n");
+                }
+            }
         });
     }
 
@@ -1170,6 +1333,16 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2026-12-08T10:00:00.000000Z\tA\t1\t4
                             2026-12-08T11:00:00.000000Z\tA\t5\t5
                             """);
+            assertQuery("SELECT ts, first(sym) k, first(px) f, last(px) l FROM (SELECT ts, sym, px FROM ticks WHERE sym = 'A') SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("SampleByFirstLast")
+                    .returns("""
+                            ts\tk\tf\tl
+                            2026-12-08T10:00:00.000000Z\tA\t1\t4
+                            2026-12-08T11:00:00.000000Z\tA\t5\t5
+                            """);
         });
     }
 
@@ -1199,6 +1372,77 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2\t2026-12-09T09:00:00.000000Z\t40
                             2\t2026-12-09T09:30:00.000000Z\tnull
                             """);
+        });
+    }
+
+    @Test
+    public void testSampleByWithKeysThatIsGroupByStaysSerial() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            createXlonView();
+            createXlonPlainView();
+            final String[][] queries = {
+                    {
+                            "SELECT ts, client, sum(last_qty) s FROM (SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON') TIMESTAMP(ts) SAMPLE BY 1h ORDER BY ts, client",
+                            """
+                            ts\tclient\ts
+                            2026-12-08T10:00:00.000000Z\tCL0\t100
+                            2026-12-09T09:00:00.000000Z\tCL0\t10
+                            2026-12-09T09:00:00.000000Z\tCL1\t30
+                            2026-12-09T10:00:00.000000Z\tCL0\t100
+                            """
+                    },
+                    {
+                            "SELECT event_ts, account, sum(volume) s FROM xlon SAMPLE BY 1h ROLLUP(account) ORDER BY event_ts, account",
+                            """
+                            event_ts\taccount\ts
+                            2026-12-08T10:00:00.000000Z\t\t100
+                            2026-12-08T10:00:00.000000Z\tCL0\t100
+                            2026-12-09T09:00:00.000000Z\t\t40
+                            2026-12-09T09:00:00.000000Z\tCL0\t10
+                            2026-12-09T09:00:00.000000Z\tCL1\t30
+                            2026-12-09T10:00:00.000000Z\t\t100
+                            2026-12-09T10:00:00.000000Z\tCL0\t100
+                            """
+                    },
+                    // no renaming, but a sub-query in an aggregate: only CL1 traded at 2.5
+                    {
+                            "SELECT ts, client, sum(CASE WHEN client IN (SELECT client FROM trades WHERE last_px = 2.5) THEN last_qty ELSE 0 END) s "
+                                    + "FROM xlon_plain SAMPLE BY 1h ROLLUP(client) ORDER BY ts, client",
+                            """
+                            ts\tclient\ts
+                            2026-12-08T10:00:00.000000Z\t\t0
+                            2026-12-08T10:00:00.000000Z\tCL0\t0
+                            2026-12-09T09:00:00.000000Z\t\t30
+                            2026-12-09T09:00:00.000000Z\tCL0\t0
+                            2026-12-09T09:00:00.000000Z\tCL1\t30
+                            2026-12-09T10:00:00.000000Z\t\t0
+                            2026-12-09T10:00:00.000000Z\tCL0\t0
+                            """
+                    },
+                    // no sampler steps through this stride, so the SAMPLE BY groups by its bucket, here by a sub-query as well
+                    {
+                            "SELECT ts, CASE WHEN client IN (SELECT client FROM trades WHERE last_px = 2.5) THEN 'x' ELSE 'y' END k, sum(last_qty) s "
+                                    + "FROM xlon_plain SAMPLE BY 1500n ORDER BY ts, k",
+                            """
+                            ts\tk\ts
+                            2026-12-08T10:00:00.000000Z\ty\t100
+                            2026-12-09T09:00:00.000000Z\ty\t10
+                            2026-12-09T09:10:00.000000Z\tx\t30
+                            2026-12-09T10:00:00.000000Z\ty\t40
+                            2026-12-09T10:07:00.000000Z\ty\t60
+                            """
+                    }
+            };
+            for (String[] query : queries) {
+                assertQuery(query[0])
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .inferTimestamp()
+                        .sizeMayVary()
+                        .withPlanNotContaining("Sample By\n", "Group By workers")
+                        .returns(query[1]);
+            }
         });
     }
 

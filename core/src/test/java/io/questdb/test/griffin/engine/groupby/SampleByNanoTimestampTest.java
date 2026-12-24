@@ -18605,7 +18605,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
     }
 
     // Asserts a negative FILL value on both SAMPLE BY paths with the same rows: the table alone takes the GROUP BY
-    // path, and the ordered sub-query keeps the statement on the SAMPLE BY cursor.
+    // path, and the sub-query keeps the statement on the SAMPLE BY cursor: a filtered one with a key k, and one that
+    // also orders its rows without a key.
     private void assertSampleByFillNegative(String select, String sampleBy, String expected) throws Exception {
         assertQuery(select + " FROM t" + sampleBy)
                 .noLeakCheck()
@@ -18614,7 +18615,8 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                 .sizeMayVary()
                 .withPlanContaining("Sample By Fill\n")
                 .returns(expected);
-        assertSampleByCursorFrom(select + " FROM (SELECT * FROM t WHERE i > 0 ORDER BY ts)" + sampleBy, "fill: value\n", expected);
+        final String order = select.startsWith("SELECT ts, k,") ? "" : " ORDER BY ts";
+        assertSampleByCursorFrom(select + " FROM (SELECT * FROM t WHERE i > 0" + order + ")" + sampleBy, "fill: value\n", expected);
     }
 
     private void assertSampleByFlavours(String expected, String sql) throws Exception {

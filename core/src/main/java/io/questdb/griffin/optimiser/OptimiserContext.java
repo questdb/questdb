@@ -40,6 +40,7 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.LogicalPlan;
@@ -275,6 +276,16 @@ final class OptimiserContext implements Mutable {
      */
     boolean isTimestampRequired() {
         return isTimestampRequired;
+    }
+
+    /**
+     * Whether the SAMPLE BY over a sub-query has no key beside its bucket and is the only evaluation of such a SAMPLE BY
+     * in the statement, see {@link PlanNodePools#getSampleByReadCount()}. Only then may the optimiser turn it into a
+     * parallel GROUP BY, which emits the keys of a bucket in no order. Two such reads may also merge their page frames
+     * in different orders, which changes the last digits of a DOUBLE sum and the row that arg_max() picks from a tie.
+     */
+    boolean isUnkeyedSampleByReadOnce(GroupingPlan sampleBy) {
+        return sampleBy.getGroupingExpressions().size() == 1 && planNodes.getSampleByReadCount() == 1;
     }
 
     /**

@@ -165,6 +165,20 @@ final class ProjectionMerge implements OptimiserPass {
     }
 
     /**
+     * True when the column projection gives a column of its input another name.
+     */
+    private static boolean isRenaming(ProjectPlan project) {
+        final OutputSchema input = project.getChild().getOutput();
+        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
+            final int columnId = ((ColumnExpression) project.getExpressions().getQuick(i)).getColumnId();
+            if (!Chars.equals(project.getOutput().getColumnName(i), input.getColumnName(input.getColumnIndexById(columnId)))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * The sort orders a column projection of grouped rows by columns the projection passes through
      * unchanged, so it can order the grouped rows instead and let a column projection above it merge
      * with this one.
@@ -254,24 +268,28 @@ final class ProjectionMerge implements OptimiserPass {
     }
 
     /**
-     * An aggregate reads the input of a column projection beneath it directly.
+     * An aggregate reads the input of a column projection beneath it directly. A SAMPLE BY over a sub-query that must
+     * not become parallel, see {@link OptimiserContext#isUnkeyedSampleByReadOnce}, keeps a projection that declares the
+     * timestamp or renames a column, or over which it evaluates a sub-query: its aggregate stays serial there.
      */
     private void absorbColumnProject(AggregatePlan aggregate) {
-        final ProjectPlan inner = absorbableProject(aggregate.getChild(), true);
+        final boolean isSerialSampleBy = aggregate.hasSampleBySubQueryInput() && !context.isUnkeyedSampleByReadOnce(aggregate);
+        final ProjectPlan inner = absorbableProject(aggregate.getChild(), !isSerialSampleBy);
         // The binder never groups by one column twice, and grouping sets roll each of two such keys up alone.
-        if (inner == null || LogicalPlans.hasRepeatedColumn(inner, tmpIds)) {
+        if (inner == null || LogicalPlans.hasRepeatedColumn(inner, tmpIds) || isSerialSampleBy && isRenaming(inner)) {
             return;
         }
         final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();
         final ObjList<FunctionExpression> calls = aggregate.getAggregates();
         // A sub-query binds in a scope of its own, so it reads no column of the projection.
+        final int rejectedReads = isSerialSampleBy ? ~LogicalPlans.READS_OUTPUT_COLUMN : LogicalPlans.READS_OTHER_COLUMN;
         for (int i = 0, n = keys.size(); i < n; i++) {
-            if ((LogicalPlans.columnReads(keys.getQuick(i), inner.getOutput()) & LogicalPlans.READS_OTHER_COLUMN) != 0) {
+            if ((LogicalPlans.columnReads(keys.getQuick(i), inner.getOutput()) & rejectedReads) != 0) {
                 return;
             }
         }
         for (int i = 0, n = calls.size(); i < n; i++) {
-            if ((LogicalPlans.columnReads(calls.getQuick(i), inner.getOutput()) & LogicalPlans.READS_OTHER_COLUMN) != 0) {
+            if ((LogicalPlans.columnReads(calls.getQuick(i), inner.getOutput()) & rejectedReads) != 0) {
                 return;
             }
         }

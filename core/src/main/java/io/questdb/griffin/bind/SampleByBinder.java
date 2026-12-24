@@ -57,6 +57,7 @@ import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -450,14 +451,12 @@ final class SampleByBinder {
     }
 
     /**
-     * True when the SAMPLE BY reads a table, see {@link GroupingPlan#hasSampleByTableInput()}. A sub-query in a LATERAL
-     * body never counts: decorrelation may key the grouping by outer columns, and such a grouping cannot stream.
+     * True when the SAMPLE BY reads a table, see {@link GroupingPlan#hasSampleByTableInput()}.
      */
     private boolean isPlainTableRead(QueryModel source, LogicalPlan input) {
         if (source.getTableNameExpr() == null) {
             // input is the source below LATEST ON, which emits its rows in no timestamp order over a sub-query
-            final ScanPlan scan = source.getLatestBy().size() > 0 || ctx.scope().hasOuterScopes()
-                    ? null : LogicalPlans.passThroughScan(input, tmpColumnIds);
+            final ScanPlan scan = source.getLatestBy().size() > 0 ? null : LogicalPlans.passThroughScan(input, tmpColumnIds);
             return scan != null && !scan.isExpiringRead();
         }
         return LogicalPlans.expiringScan(input instanceof JoinPlan join ? join.getInputs().getQuick(0).getInput() : input) == null;
@@ -616,7 +615,8 @@ final class SampleByBinder {
 
     /**
      * Records on {@code sampleBy} the facts of the SAMPLE BY of {@code source} and of its input from which the
-     * optimiser picks the operator, see {@link GroupingPlan#isSampleByCursorRequired()}.
+     * optimiser picks the operator, see {@link GroupingPlan#isSampleByCursorRequired()}, and counts a SAMPLE BY over a
+     * sub-query, see {@link PlanNodePools#getSampleByReadCount()}.
      */
     private void setSampleByFacts(
             QueryModel source, LogicalPlan sourcePlan, GroupingPlan sampleBy, boolean isCursorRequired, int timestampType
@@ -625,7 +625,10 @@ final class SampleByBinder {
         sampleBy.setSampleByDesignatedInput(sourcePlan.getOutput().getTimestampColumnId() >= 0);
         sampleBy.setSampleByFill(hasFill(source));
         sampleBy.setSampleByRange(source.getSampleByFrom() != null || source.getSampleByTo() != null);
-        sampleBy.setSampleBySubQueryInput(source.getTableNameExpr() == null);
+        if (source.getTableNameExpr() == null) {
+            sampleBy.setSampleBySubQueryInput(true);
+            ctx.planNodes.addSampleByRead();
+        }
         sampleBy.setSampleBySteppableStride(TimestampSamplerFactory.isSteppableStride(timestampType, sampleBy.getStride(), sampleBy.getPeriodUnit()));
         sampleBy.setSampleByTableInput(isPlainTableRead(source, sourcePlan));
         sampleBy.setSampleByTimestampDeclaration(source.getTimestamp() != null);

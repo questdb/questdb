@@ -130,7 +130,7 @@ public class SampleByTest extends AbstractCairoTest {
     // 03:00 CEST becomes 02:00 CET. Before it: S3 101.0 at 22:09Z, S4 102.0 at 22:46Z, S0 103.0 at
     // 23:23Z, S1 104.0 at 00:00Z and S2 105.0 at 00:37Z. After it: S3 106.0 at 01:14Z (02:14 CET),
     // S4 100.0 at 01:51Z (02:51 CET), S0 101.0 at 02:28Z and S1 102.0 at 03:05Z. Key k groups S1 and S3
-    // as A and the other symbols as B. The computed columns keep SAMPLE BY on its cursors, which split the
+    // as A and the other symbols as B. The sub-query keeps SAMPLE BY on its cursors, which split the
     // repeated hour into the UTC buckets at 00:00Z and 01:00Z, as the GROUP BY path does.
     private static final String DST_FALL_BACK_ROWS = """
             (
@@ -5858,13 +5858,14 @@ public class SampleByTest extends AbstractCairoTest {
                         ('a', 4.0, '2024-01-01T19:00:00.000000Z'),
                         ('b', 8.0, '2024-01-01T20:00:00.000000Z')
                     """);
-            // The ordered sub-query keeps the queries on the SAMPLE BY cursors, one per fill mode, keyed and
-            // not keyed. Both keys have a row in both buckets, so every fill mode returns the same rows.
+            // The sub-query, ordered where there is no key, keeps the queries on the SAMPLE BY cursors, one per
+            // fill mode, keyed and not keyed. Both keys have a row in both buckets, so every fill mode returns
+            // the same rows.
             for (String zone : new String[]{"+05:30", "Asia/Kolkata"}) {
                 for (String fill : new String[]{"", " FILL(PREV)", " FILL(NULL)", " FILL(42)"}) {
                     final String sampleBy = " SAMPLE BY 1d" + fill + " ALIGN TO CALENDAR TIME ZONE '" + zone + "'";
                     for (String limit : new String[]{"", " LIMIT 10"}) {
-                        assertQuery("SELECT ts, sym, sum(price) FROM (SELECT ts, sym, price FROM trades ORDER BY ts)" + sampleBy + limit)
+                        assertQuery("SELECT ts, sym, sum(price) FROM (SELECT ts, sym, price FROM trades)" + sampleBy + limit)
                                 .noLeakCheck()
                                 .timestamp("ts")
                                 .noRandomAccess()
@@ -6634,7 +6635,7 @@ public class SampleByTest extends AbstractCairoTest {
                     """);
             // A same-type cast of the bucket designates the timestamp of the SAMPLE BY output whatever its source, so
             // the outer SAMPLE BY buckets the hours into days.
-            for (String source : new String[]{"t", "(SELECT * FROM t)", "(SELECT * FROM t ORDER BY ts)"}) {
+            for (String source : new String[]{"t", "(SELECT * FROM t)"}) {
                 for (String fill : new String[]{"", " FILL(NULL)"}) {
                     assertQuery("SELECT ts2, sum(c) s FROM (SELECT ts::TIMESTAMP ts2, count() c FROM " + source + " SAMPLE BY 1h" + fill + ") SAMPLE BY 1d")
                             .noLeakCheck()
@@ -7770,7 +7771,7 @@ public class SampleByTest extends AbstractCairoTest {
                     ('2024-10-27T01:50:00.000000Z', 'B', 8),
                     ('2024-10-27T05:00:00.000000Z', 'B', 4)
                     """);
-            assertQuery("SELECT ts, sym, sum(v), first(v), last(v), count() FROM (SELECT * FROM fa1 ORDER BY ts) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+            assertQuery("SELECT ts, sym, sum(v), first(v), last(v), count() FROM (SELECT * FROM fa1) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -7804,7 +7805,7 @@ public class SampleByTest extends AbstractCairoTest {
                     ('2024-10-27T01:20:00.000000Z', 'B', 8),
                     ('2024-10-27T05:00:00.000000Z', 'B', 4)
                     """);
-            assertQuery("SELECT ts, sym, sum(v), first(v), last(v), count() FROM (SELECT * FROM fa2 ORDER BY ts) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+            assertQuery("SELECT ts, sym, sum(v), first(v), last(v), count() FROM (SELECT * FROM fa2) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -10947,7 +10948,7 @@ public class SampleByTest extends AbstractCairoTest {
             final String[] strides = {"1h", "30m", "15m", "1d", "1d WITH OFFSET '02:00'"};
             final String[] fills = {"", " FILL(NULL)", " FILL(PREV)", " FILL(0)"};
             final String[] sources = {
-                    "(SELECT * FROM dst%s ORDER BY ts)",
+                    "(SELECT * FROM dst%s%s)",
                     "(SELECT * FROM dst%s LIMIT 1_000)",
                     "(SELECT * FROM dst_view%s)",
                     "s"
@@ -10978,7 +10979,7 @@ public class SampleByTest extends AbstractCairoTest {
                                 continue;
                             }
                             final String with = source.equals("s") ? "WITH s AS (SELECT * FROM dst" + range + ") " : "";
-                            assertQuery(with + "SELECT * FROM (" + projection + String.format(source, range) + sampleBy + fill + alignment + ")" + order)
+                            assertQuery(with + "SELECT * FROM (" + projection + String.format(source, range, keys.isEmpty() ? " ORDER BY ts" : "") + sampleBy + fill + alignment + ")" + order)
                                     .noLeakCheck()
                                     .inferTimestamp()
                                     .inferRandomAccess()
@@ -15442,7 +15443,7 @@ public class SampleByTest extends AbstractCairoTest {
                         ('2021-03-28T04:00:00.000000Z', 'a', 7.0)
                     """);
             final String berlinNotKeyed = "SELECT ts, count() c, sum(v) s FROM (SELECT ts, sym, v FROM berlin WHERE v > 0 ORDER BY ts) SAMPLE BY 40m";
-            final String berlinKeyed = "SELECT ts, sym, count() c, sum(v) s FROM (SELECT ts, sym, v FROM berlin WHERE v > 0 ORDER BY ts) SAMPLE BY 40m";
+            final String berlinKeyed = "SELECT ts, sym, count() c, sum(v) s FROM (SELECT ts, sym, v FROM berlin WHERE v > 0) SAMPLE BY 40m";
             final String berlin = " ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'";
             assertSampleByCursorDst(
                     berlinNotKeyed + berlin,
@@ -15676,7 +15677,7 @@ public class SampleByTest extends AbstractCairoTest {
                         ('2021-03-28T03:30:00.000000Z', 'A', 8.0)
                     """);
             final String newYork = " ALIGN TO CALENDAR TIME ZONE 'America/New_York'";
-            final String fallBackKeyed = "SELECT ts, sym, count() c, sum(v) s FROM (SELECT ts, sym, v FROM fall_back WHERE v > 0 ORDER BY ts) SAMPLE BY 2h";
+            final String fallBackKeyed = "SELECT ts, sym, count() c, sum(v) s FROM (SELECT ts, sym, v FROM fall_back WHERE v > 0) SAMPLE BY 2h";
             final String fallBackRows = """
                     ts\tsym\tc\ts
                     2021-11-07T01:00:00.000000Z\tA\t1\t1.0
@@ -28236,7 +28237,7 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     private static String keyedSampleByReuseSql(String fill) {
-        return "SELECT sym, sum(price) FROM (SELECT sym, price FROM trades" + (fill.isEmpty() ? " ORDER BY ts" : "") + ") SAMPLE BY 1h" + fill;
+        return "SELECT sym, sum(price) FROM (SELECT sym, price FROM trades) SAMPLE BY 1h" + fill;
     }
 
     private static String sampleByPushdownPlan(String fill, String align, boolean hasDesignatedTimestamp) {
@@ -28338,8 +28339,7 @@ public class SampleByTest extends AbstractCairoTest {
             String planFill,
             String expected
     ) throws Exception {
-        // Over a sub-query a keyed fill runs on the keyed SAMPLE BY cursor that owns the map. Without a fill the
-        // sub-query orders its rows, or the SAMPLE BY would become a GROUP BY that streams.
+        // The key keeps a SAMPLE BY over a sub-query on the keyed SAMPLE BY cursor that owns the map.
         assertMemoryLeak(() -> {
             createKeyedSampleByReuseTable(keyType, timestampType);
             final String sql = keyedSampleByReuseSql(fill);
@@ -28463,7 +28463,8 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     // Asserts a negative FILL value on both SAMPLE BY paths with the same rows: the table alone takes the GROUP BY
-    // path, and the ordered sub-query keeps the statement on the SAMPLE BY cursor.
+    // path, and the sub-query keeps the statement on the SAMPLE BY cursor: a filtered one with a key k, and one that
+    // also orders its rows without a key.
     private void assertSampleByFillNegative(String select, String sampleBy, String expected) throws Exception {
         assertQuery(select + " FROM t" + sampleBy)
                 .noLeakCheck()
@@ -28472,7 +28473,8 @@ public class SampleByTest extends AbstractCairoTest {
                 .sizeMayVary()
                 .withPlanContaining("Sample By Fill\n")
                 .returns(expected);
-        assertSampleByCursorFrom(select + " FROM (SELECT * FROM t WHERE i > 0 ORDER BY ts)" + sampleBy, "fill: value\n", expected);
+        final String order = select.startsWith("SELECT ts, k,") ? "" : " ORDER BY ts";
+        assertSampleByCursorFrom(select + " FROM (SELECT * FROM t WHERE i > 0" + order + ")" + sampleBy, "fill: value\n", expected);
     }
 
     private void assertScalarSubQueryBound(String sql, String expected) throws Exception {
