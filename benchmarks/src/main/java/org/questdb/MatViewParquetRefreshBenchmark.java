@@ -86,9 +86,10 @@ import java.util.stream.Stream;
  * view's own refreshes fill the partition, {@value #ROW_GROUP_BUCKETS} buckets each: smaller in-order commits leave the
  * same row groups. Only LATE_AFTER_FULL_REFRESH fills it at once, which leaves a quarter of them, four times larger.
  * <p>
- * The extra time hardly depends on the rows of the commit, so the ratio between the formats falls as commits grow. Every
- * refresh here makes one commit. One whose base rows lie in separate stretches of buckets commits each stretch on its own
- * and takes the extra time as many times.
+ * The extra time hardly depends on the rows of a commit that stays in one row group, as all commits here do, so the ratio
+ * between the formats falls as commits grow. Every refresh here covers one base commit and makes one view commit. A refresh
+ * over late base commits into separate buckets makes a view commit for each stretch of buckets and takes the extra time as
+ * many times. The rows of one base commit count as one stretch, from the first bucket to the last.
  * <p>
  * The averages include the commits that rewrite a Parquet file to drop its dead bytes. They leave out the native
  * compaction of late rows, which comes once these outnumber the partition's rows, after more commits than a trial has.
@@ -191,6 +192,12 @@ public class MatViewParquetRefreshBenchmark {
             check(
                     queryLong("SELECT count() FROM table_partitions('mv') WHERE " + (isParquet() ? "NOT " : "") + "isParquet") == 0,
                     "the view has partitions of the other format"
+            );
+            // INDEX (sym) takes its type from cairo.default.symbol.index.type
+            check(
+                    queryLong("SELECT count() FROM table_columns('mv') WHERE \"column\" = 'sym' AND indexed = " + isIndexed
+                            + " AND indexType = '" + (isIndexed ? "BITMAP" : "") + '\'') == 1,
+                    "the view's symbol column should have " + (isIndexed ? "a BITMAP index" : "no index")
             );
             startState = partitionState();
             final long rows = (long) buckets * SYMBOLS;
