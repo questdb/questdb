@@ -603,6 +603,32 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * True when a stream GROUP BY may aggregate the rows of the grouping: stream GROUP BY is enabled, the input yields
+     * the same rows on every evaluation, every aggregate keeps its whole state in its map value, see
+     * {@link BoundExpression#SELF_CONTAINED_STATE}, and every expression is stable within the execution.
+     */
+    static boolean isStreamable(GroupingPlan grouping, LogicalPlan base, OptimiserContext context) {
+        final SqlExecutionContext executionContext = context.getExecutionContext();
+        final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
+        final ObjList<FunctionExpression> aggregates = grouping.getAggregates();
+        if (!executionContext.isStreamGroupByEnabled() || !LogicalPlans.isResultStable(base, context.isParallelGroupByEnabled(), null)) {
+            return false;
+        }
+        for (int i = 0, n = aggregates.size(); i < n; i++) {
+            final int flags = aggregates.getQuick(i).getFunctionFlags();
+            if ((flags & BoundExpression.SELF_CONTAINED_STATE) == 0 || (flags & BoundExpression.STABLE_WITHIN_EXECUTION) == 0) {
+                return false;
+            }
+        }
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            if (!LogicalPlans.isStableWithinExecution(keys.getQuick(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * True when the window function evaluates in one pass over rows its input delivers in the window's order.
      */
     static boolean isStreamedWindow(WindowSpec spec, FunctionExpression function) {
@@ -877,32 +903,6 @@ final class OperatorPlanning implements Mutable {
         return sort.isRowIdRead() && !RowCopyPlanning.isRandomAccess(input)
                 && PhysicalProperties.isRandomAccessLostToStream(input) != PhysicalProperties.Capability.YES
                 && !(isPageFrameSource(input) && isParallelFrameReader(sort.getRowIdFrameReader()));
-    }
-
-    /**
-     * True when a stream GROUP BY may aggregate the rows of the grouping: stream GROUP BY is enabled, the input yields
-     * the same rows on every evaluation, every aggregate keeps its whole state in its map value, see
-     * {@link BoundExpression#SELF_CONTAINED_STATE}, and every expression is stable within the execution.
-     */
-    private boolean isStreamable(GroupingPlan grouping, LogicalPlan base) {
-        final SqlExecutionContext executionContext = context.getExecutionContext();
-        final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
-        final ObjList<FunctionExpression> aggregates = grouping.getAggregates();
-        if (!executionContext.isStreamGroupByEnabled() || !LogicalPlans.isResultStable(base, context.isParallelGroupByEnabled(), null)) {
-            return false;
-        }
-        for (int i = 0, n = aggregates.size(); i < n; i++) {
-            final int flags = aggregates.getQuick(i).getFunctionFlags();
-            if ((flags & BoundExpression.SELF_CONTAINED_STATE) == 0 || (flags & BoundExpression.STABLE_WITHIN_EXECUTION) == 0) {
-                return false;
-            }
-        }
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            if (!LogicalPlans.isStableWithinExecution(keys.getQuick(i))) {
-                return false;
-            }
-        }
-        return true;
     }
 
     /**
@@ -1369,9 +1369,10 @@ final class OperatorPlanning implements Mutable {
     /**
      * Decides whether the GROUP BY streams, see {@link AggregatePlan#getStreamKeyIndex()}, and records it. A GROUP BY
      * keeps its map when its consumer bounds a sort by one LONG column, or a TIMESTAMP column other than the stream
-     * key, by a top-K count: the long top-K of the map scans the map in place. It keeps its map too when the order of its
-     * key relies on a hash join that would hash its master, or choose at execution, if no consumer read that order, see
-     * {@link JoinOperatorPlanning#isBuildSideKept}: hashing the larger input costs more than streaming saves. A stream
+     * key, by a top-K count: the long top-K of the map scans the map in place. A SAMPLE BY over a sub-query streams
+     * there too, as it is a GROUP BY only to stream, see {@link SampleByLowering}. A GROUP BY keeps its map too when the
+     * order of its key relies on a hash join that would hash its master, or choose at execution, if no consumer read that
+     * order, see {@link JoinOperatorPlanning#isBuildSideKept}: hashing the larger input costs more than streaming saves. A stream
      * GROUP BY scans its input backward for a consumer that requests the key descending, which only the parallel one can,
      * and pins the steps the order of its key relies on, see {@link OrderProof#pin}, for as long as the row counts of
      * their tables keep the choice, see {@link JoinOperatorPlanning#keepBuildSides}. A consumer that reads its rows again
@@ -1384,7 +1385,8 @@ final class OperatorPlanning implements Mutable {
         final int requestedColumnId = aggregate.getRequestedOrderColumnId();
         final int topKColumnId = aggregate.getRequestedTopKColumnId();
         final LimitPlan topK = aggregate.getRequestedTopK();
-        if (keyIndex < 0 || topK != null && isTopKCount(topK.getLo(), topK.getHi()) && isLongTopKColumn(aggregate.getOutput(), topKColumnId)
+        final boolean isStreamedSubQuery = aggregate.hasSampleBySubQueryInput() && aggregate.hasSampleByTableInput();
+        if (keyIndex < 0 || !isStreamedSubQuery && topK != null && isTopKCount(topK.getLo(), topK.getHi()) && isLongTopKColumn(aggregate.getOutput(), topKColumnId)
                 && (topKColumnId != keyColumnId || aggregate.getOutput().getColumnType(keyIndex) == ColumnType.LONG)
                 || !joinPlanning.isBuildSideKept(proof, false)) {
             proof.drop();
@@ -1446,7 +1448,7 @@ final class OperatorPlanning implements Mutable {
      */
     private AggregatePlan.Algorithm preAggregation(SampleByPlan sample, LogicalPlan base, OrderProof proof) throws SqlException {
         final BoundExpression bucket = sample.getBucket();
-        if (bucket == null || !LogicalPlans.isStableWithinExecution(bucket) || !isStreamable(sample, base)
+        if (bucket == null || !LogicalPlans.isStableWithinExecution(bucket) || !isStreamable(sample, base, context)
                 || !PhysicalProperties.isAscendingKey(sample, bucket, false, proof)) {
             return null;
         }
@@ -1519,7 +1521,7 @@ final class OperatorPlanning implements Mutable {
         final AggregatePlan.Algorithm algorithm = aggregate.getAlgorithm();
         final boolean isParallel = algorithm.isParallel();
         if (aggregate.getGroupingExpressions().size() == 0 || aggregate.hasGroupingSets()
-                || aggregate.hasSharedConsumers() || !isParallel && algorithm != AggregatePlan.Algorithm.SERIAL || !isStreamable(aggregate, base)) {
+                || aggregate.hasSharedConsumers() || !isParallel && algorithm != AggregatePlan.Algorithm.SERIAL || !isStreamable(aggregate, base, context)) {
             return -1;
         }
         final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();

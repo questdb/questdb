@@ -122,15 +122,6 @@ final class SampleByBinder {
         return source.getNestedModel() != null ? source.getNestedModel().getModelPosition() : source.getModelPosition();
     }
 
-    private static boolean isPlainTableRead(QueryModel source, LogicalPlan input, IntHashSet tmpColumnIds) {
-        if (source.getTableNameExpr() == null) {
-            // input is the source below LATEST ON, which emits its rows in no timestamp order over a sub-query
-            final ScanPlan scan = source.getLatestBy().size() > 0 ? null : LogicalPlans.passThroughScan(input, tmpColumnIds);
-            return scan != null && !scan.isExpiringRead();
-        }
-        return LogicalPlans.expiringScan(input instanceof JoinPlan join ? join.getInputs().getQuick(0).getInput() : input) == null;
-    }
-
     private static boolean hasLinearFill(QueryModel source) {
         final ObjList<ExpressionNode> fill = source.getSampleByFill();
         for (int i = 0, n = fill.size(); i < n; i++) {
@@ -230,23 +221,6 @@ final class SampleByBinder {
         final int unitIndex = TimestampSamplerFactory.periodUnitIndex(period.token);
         grouping.setPeriod(period.token, TimestampSamplerFactory.parsePeriodStride(period.token, period.position), period.position,
                 period.token.charAt(unitIndex), period.position + unitIndex);
-    }
-
-    /**
-     * Records on {@code sampleBy} the facts of the SAMPLE BY of {@code source} and of its input from which the
-     * optimiser picks the operator, see {@link GroupingPlan#isSampleByCursorRequired()}.
-     */
-    private static void setSampleByFacts(
-            QueryModel source, LogicalPlan sourcePlan, GroupingPlan sampleBy, boolean isCursorRequired, int timestampType, IntHashSet tmpColumnIds
-    ) {
-        sampleBy.setSampleByCursorRequired(isCursorRequired);
-        sampleBy.setSampleByDesignatedInput(sourcePlan.getOutput().getTimestampColumnId() >= 0);
-        sampleBy.setSampleByFill(hasFill(source));
-        sampleBy.setSampleByRange(source.getSampleByFrom() != null || source.getSampleByTo() != null);
-        sampleBy.setSampleBySubQueryInput(source.getTableNameExpr() == null);
-        sampleBy.setSampleBySteppableStride(TimestampSamplerFactory.isSteppableStride(timestampType, sampleBy.getStride(), sampleBy.getPeriodUnit()));
-        sampleBy.setSampleByTableInput(isPlainTableRead(source, sourcePlan, tmpColumnIds));
-        sampleBy.setSampleByTimestampDeclaration(source.getTimestamp() != null);
     }
 
     private static SqlException fillTypeMismatch(int position, int fillType, int targetType) {
@@ -476,6 +450,20 @@ final class SampleByBinder {
     }
 
     /**
+     * True when the SAMPLE BY reads a table, see {@link GroupingPlan#hasSampleByTableInput()}. A sub-query in a LATERAL
+     * body never counts: decorrelation may key the grouping by outer columns, and such a grouping cannot stream.
+     */
+    private boolean isPlainTableRead(QueryModel source, LogicalPlan input) {
+        if (source.getTableNameExpr() == null) {
+            // input is the source below LATEST ON, which emits its rows in no timestamp order over a sub-query
+            final ScanPlan scan = source.getLatestBy().size() > 0 || ctx.scope().hasOuterScopes()
+                    ? null : LogicalPlans.passThroughScan(input, tmpColumnIds);
+            return scan != null && !scan.isExpiringRead();
+        }
+        return LogicalPlans.expiringScan(input instanceof JoinPlan join ? join.getInputs().getQuick(0).getInput() : input) == null;
+    }
+
+    /**
      * Scalar sub-query bounds bind as runtime-constant timestamps on every SAMPLE BY path: the bucket, the cursor,
      * the fill and the range filter.
      */
@@ -624,6 +612,23 @@ final class SampleByBinder {
      */
     private BoundExpression sampleByZone(QueryModel source, GroupingPlan sampleBy) {
         return sampleByTimezone(source) == null ? null : sampleBy.getTimezone();
+    }
+
+    /**
+     * Records on {@code sampleBy} the facts of the SAMPLE BY of {@code source} and of its input from which the
+     * optimiser picks the operator, see {@link GroupingPlan#isSampleByCursorRequired()}.
+     */
+    private void setSampleByFacts(
+            QueryModel source, LogicalPlan sourcePlan, GroupingPlan sampleBy, boolean isCursorRequired, int timestampType
+    ) {
+        sampleBy.setSampleByCursorRequired(isCursorRequired);
+        sampleBy.setSampleByDesignatedInput(sourcePlan.getOutput().getTimestampColumnId() >= 0);
+        sampleBy.setSampleByFill(hasFill(source));
+        sampleBy.setSampleByRange(source.getSampleByFrom() != null || source.getSampleByTo() != null);
+        sampleBy.setSampleBySubQueryInput(source.getTableNameExpr() == null);
+        sampleBy.setSampleBySteppableStride(TimestampSamplerFactory.isSteppableStride(timestampType, sampleBy.getStride(), sampleBy.getPeriodUnit()));
+        sampleBy.setSampleByTableInput(isPlainTableRead(source, sourcePlan));
+        sampleBy.setSampleByTimestampDeclaration(source.getTimestamp() != null);
     }
 
     private int subsampleTimestamp(LogicalPlan plan) {
@@ -1164,7 +1169,7 @@ final class SampleByBinder {
                 sample.setBucket(bindLinearBucket(source, input, executionContext));
             }
         }
-        setSampleByFacts(source, sourcePlan, sampleBy, isCursorRequired, timestampType, tmpColumnIds);
+        setSampleByFacts(source, sourcePlan, sampleBy, isCursorRequired, timestampType);
         return bucket;
     }
 

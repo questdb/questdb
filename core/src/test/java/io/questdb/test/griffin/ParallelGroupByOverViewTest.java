@@ -29,13 +29,18 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.security.ReadOnlySecurityContext;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -54,6 +59,28 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
         // JIT does not support ARM, and the plans must read the same there
         setProperty(PropertyKey.CAIRO_SQL_JIT_MODE, SqlJitMode.toString(SqlJitMode.JIT_MODE_DISABLED));
         AbstractCairoTest.setUpStatic();
+    }
+
+    @Test
+    public void testBucketFilterAboveFill() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            createXlonPlainView();
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT ts, sum(last_qty) s FROM xlon_plain WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(NULL)
+                    ) WHERE ts >= '2026-12-09T09:30'""")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .timestamp("ts")
+                    .withPlanContaining("Async Stream Group By workers: 1")
+                    .returns("""
+                            ts\ts
+                            2026-12-09T09:30:00.000000Z\tnull
+                            2026-12-09T10:00:00.000000Z\t100
+                            """);
+        });
     }
 
     @Test
@@ -304,6 +331,28 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2026-12-09T09:30:00.000000Z\tnull
                             2026-12-09T10:00:00.000000Z\t100
                             """);
+            // over a declared timestamp only a fill or a range takes the cursor, so this GROUP BY need not stream
+            assertQuery("SELECT ts, count_distinct(client) c FROM " + source + " SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .timestamp("ts")
+                    .withPlanContaining("Async Group By workers: 1")
+                    .returns("""
+                            ts\tc
+                            2026-12-08T10:00:00.000000Z\t1
+                            2026-12-09T09:00:00.000000Z\t2
+                            2026-12-09T10:00:00.000000Z\t1
+                            """);
+            assertSampleByCursor(
+                    "SELECT ts, count_distinct(client) c FROM " + source + " WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(NULL)",
+                    """
+                            ts\tc
+                            2026-12-09T09:00:00.000000Z\t2
+                            2026-12-09T09:30:00.000000Z\tnull
+                            2026-12-09T10:00:00.000000Z\t1
+                            """
+            );
             assertQuery("SELECT ts, last_qty * 2 doubled FROM " + source + " WHERE last_qty > 50")
                     .noLeakCheck()
                     .timestamp("ts")
@@ -353,6 +402,68 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2026-12-09T09:00:00.000000Z\t3
                             2026-12-09T10:00:00.000000Z\t4
                             """);
+        });
+    }
+
+    @Test
+    public void testKeyedFillHoldsOneBucketInMemory() throws Exception {
+        assertMemoryLeak(() -> {
+            // 200 hours of 1,000 accounts, one row each
+            execute("""
+                    CREATE TABLE positions AS (
+                        SELECT timestamp_sequence('2026-01-01', 3_600_000L) ts, x % 1_000 account, x qty FROM long_sequence(200_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY""");
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2 * 1024 * 1024L);
+            final String[] queries = {
+                    "SELECT ts, account, sum(qty) s FROM %s SAMPLE BY 1h FILL(PREV)",
+                    "SELECT ts, account, count_distinct(qty) c FROM %s SAMPLE BY 1h"
+            };
+            for (String query : queries) {
+                Assert.assertEquals(query, 200_000, countRows(query.formatted("(SELECT ts, account, qty FROM positions WHERE qty > 0)")));
+                // the table by name holds every group, which shows that the limit is low enough
+                try {
+                    countRows(query.formatted("positions WHERE qty > 0"));
+                    Assert.fail(query);
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testKeyFilterAboveKeyedFill() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            createXlonPlainView();
+            final String subQuery = "(SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON')";
+            final String[][] sources = {{"", "xlon_plain"}, {"", subQuery}, {"WITH x AS " + subQuery + " ", "x"}};
+            // CL1 trades in the first bucket only
+            final String[][] fills = {{"NULL", "null"}, {"PREV", "30"}, {"0", "0"}};
+            for (String[] source : sources) {
+                for (String[] fill : fills) {
+                    assertSampleByCursor(
+                            source[0] + "SELECT * FROM (SELECT ts, client, sum(last_qty) s FROM " + source[1]
+                                    + " WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(" + fill[0] + ")) WHERE client = 'CL1'",
+                            "ts\tclient\ts\n"
+                                    + "2026-12-09T09:00:00.000000Z\tCL1\t30\n"
+                                    + "2026-12-09T09:30:00.000000Z\tCL1\t" + fill[1] + "\n"
+                                    + "2026-12-09T10:00:00.000000Z\tCL1\t" + fill[1] + "\n"
+                    );
+                }
+            }
+            // a filter over the view returns what it returns over the view's stored rows
+            execute("CREATE VIEW filled AS (SELECT ts, client, sum(last_qty) s FROM xlon_plain WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(NULL))");
+            execute("CREATE TABLE filled_rows AS (SELECT * FROM filled)");
+            final String[] queries = {
+                    "SELECT * FROM %s WHERE client IN ('CL1', 'CL2')",
+                    "SELECT * FROM %s WHERE client = 'CL1' AND ts >= '2026-12-09T09:30'",
+                    "SELECT count() c, avg(s) a FROM %s WHERE client = 'CL1'",
+                    "SELECT * FROM (SELECT * FROM %s PIVOT (sum(s) FOR client IN ('CL1') GROUP BY ts)) ORDER BY ts"
+            };
+            for (String query : queries) {
+                assertSqlCursors(query.formatted("filled_rows"), query.formatted("filled"));
+            }
         });
     }
 
@@ -576,6 +687,93 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByClientStopsEarly() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE hours (ts TIMESTAMP, client SYMBOL, qty LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO hours SELECT timestamp_sequence('2026-01-01', 3_600_000_000L), 'CL' || (x % 4), x FROM long_sequence(24_000)");
+            final String[] queries = {
+                    "SELECT ts, count_distinct(client) c FROM (SELECT ts, client FROM hours WHERE test_latched_counter()) SAMPLE BY 1h",
+                    "SELECT ts, sum(qty) s FROM (SELECT ts, qty FROM hours WHERE test_latched_counter()) SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Europe/London'"
+            };
+            for (String query : queries) {
+                TestLatchedCounterFunctionFactory.reset(null);
+                try (
+                        RecordCursorFactory factory = select(query);
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertTrue(cursor.hasNext());
+                }
+                final int count = TestLatchedCounterFunctionFactory.getCount();
+                Assert.assertTrue(query + " read " + count + " rows", count > 0 && count < 24_000);
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByCursorWhereGroupByCannotStream() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            createXlonPlainView();
+            final String sampleBy = "SELECT ts, count_distinct(client) c FROM xlon_plain SAMPLE BY 1h";
+            final String firstTwo = """
+                    ts\tc
+                    2026-12-08T10:00:00.000000Z\t1
+                    2026-12-09T09:00:00.000000Z\t2
+                    """;
+            final String all = firstTwo + "2026-12-09T10:00:00.000000Z\t1\n";
+            assertSampleByCursor(sampleBy, all);
+            assertSampleByCursor(sampleBy + " LIMIT 2", firstTwo);
+            assertSampleByCursor("SELECT * FROM (" + sampleBy + ") LIMIT 2", firstTwo);
+            assertSampleByCursor(sampleBy + " ORDER BY ts LIMIT 2", firstTwo);
+            assertSampleByCursor(
+                    "SELECT * FROM (" + sampleBy + ") WHERE c > 1 LIMIT 1",
+                    """
+                            ts\tc
+                            2026-12-09T09:00:00.000000Z\t2
+                            """
+            );
+            assertSampleByCursor(
+                    "SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Europe/London' LIMIT 1",
+                    """
+                            ts\ts
+                            2026-12-08T00:00:00.000000Z\t100
+                            """
+            );
+            assertQuery("SELECT * FROM (" + sampleBy + " UNION ALL " + sampleBy + ") LIMIT 4")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withPlanContaining("Sample By\n")
+                    .withPlanNotContaining("Group By")
+                    .returns(all + "2026-12-08T10:00:00.000000Z\t1\n");
+            assertQuery(sampleBy + " ORDER BY c DESC LIMIT 1")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withPlanContaining("Sample By\n")
+                    .withPlanNotContaining("Group By")
+                    .returns("""
+                            ts\tc
+                            2026-12-09T09:00:00.000000Z\t2
+                            """);
+            assertQuery(sampleBy + " ORDER BY ts DESC LIMIT 2")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .timestampDesc("ts")
+                    .withPlanContaining("Sample By\n")
+                    .withPlanNotContaining("Group By")
+                    .returns("""
+                            ts\tc
+                            2026-12-09T10:00:00.000000Z\t1
+                            2026-12-09T09:00:00.000000Z\t2
+                            """);
+            assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h LIMIT 2").noLeakCheck().assertsPlanContaining("Async Stream Group By");
+        });
+    }
+
+    @Test
     public void testSampleByDashboardChart() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
@@ -625,10 +823,31 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByFillPrevOverUuidKeepsTheCursor() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (ts TIMESTAMP, id UUID) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO orders VALUES
+                    ('2026-12-09T09:00:00Z', '11111111-1111-1111-1111-111111111111'),
+                    ('2026-12-09T11:00:00Z', '22222222-2222-2222-2222-222222222222')
+                    """);
+            assertSampleByCursor(
+                    "SELECT ts, last(id) l FROM (SELECT ts, id FROM orders) SAMPLE BY 1h FILL(PREV)",
+                    """
+                            ts\tl
+                            2026-12-09T09:00:00.000000Z\t11111111-1111-1111-1111-111111111111
+                            2026-12-09T10:00:00.000000Z\t11111111-1111-1111-1111-111111111111
+                            2026-12-09T11:00:00.000000Z\t22222222-2222-2222-2222-222222222222
+                            """
+            );
+        });
+    }
+
+    @Test
     public void testSampleByFillRangeAndTimeZone() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
-            execute("CREATE VIEW xlon_plain AS (SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON')");
+            createXlonPlainView();
             final String[][] fills = {{"NULL", "null", "null"}, {"PREV", "prev", "40"}, {"0", "value", "0"}};
             for (String[] fill : fills) {
                 assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(" + fill[0] + ")")
@@ -664,28 +883,111 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2026-12-09T09:00:00.000000Z\t40
                             2026-12-09T10:00:00.000000Z\t100
                             """);
-            // Tokyo days start at 15:00 UTC
-            assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Asia/Tokyo'")
+            assertQuery("SELECT ts, last(last_qty) l FROM xlon_plain WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(PREV)")
                     .noLeakCheck()
-                    .expectSize()
+                    .inferRandomAccess()
+                    .sizeMayVary()
                     .timestamp("ts")
-                    .withPlan("""
-                            Encode sort light
-                              keys: [ts]
-                                Async Group By workers: 1
-                                  keys: [ts]
-                                  keyFunctions: [timestamp_floor_utc('1d',ts,null,'00:00','Asia/Tokyo')]
-                                  values: [sum(last_qty)]
-                                  filter: venue='XLON'
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: trades
-                            """)
+                    .withPlanContaining("Async Stream Group By workers: 1")
                     .returns("""
+                            ts\tl
+                            2026-12-09T09:00:00.000000Z\t30
+                            2026-12-09T09:30:00.000000Z\t30
+                            2026-12-09T10:00:00.000000Z\t60
+                            """);
+            // Tokyo days start at 15:00 UTC
+            assertSampleByCursor(
+                    "SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Asia/Tokyo'",
+                    """
                             ts\ts
                             2026-12-07T15:00:00.000000Z\t100
                             2026-12-08T15:00:00.000000Z\t140
+                            """
+            );
+        });
+    }
+
+    @Test
+    public void testSampleByOverLiveViewKeepsTheCursor() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            execute("""
+                    CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM BEGINNING AS
+                    SELECT ts, v, sum(v) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) s FROM base""");
+            final String query = "SELECT ts, sum(v) s FROM (SELECT ts, v FROM lv) SAMPLE BY 1h";
+            assertQuery(query).noLeakCheck().assertsPlanContaining("Sample By\n");
+            assertQuery(query).noLeakCheck().assertsPlanNotContaining("Group By");
+        });
+    }
+
+    @Test
+    public void testSampleByOverTableByName() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            assertQuery("""
+                    SELECT * FROM (
+                        SELECT ts, client, sum(last_qty) s FROM trades WHERE venue = 'XLON' AND ts IN '2026-12-09' SAMPLE BY 30m FILL(NULL)
+                    ) WHERE client = 'CL1'""")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .timestamp("ts")
+                    .withPlanContaining("Async Stream Group By workers: 1", "filter: (venue='XLON' and client='CL1')")
+                    .returns("""
+                            ts\tclient\ts
+                            2026-12-09T09:00:00.000000Z\tCL1\t30
                             """);
+            assertQuery("SELECT ts, count_distinct(client) c FROM trades SAMPLE BY 1h").noLeakCheck().assertsPlanContaining("Async Group By");
+        });
+    }
+
+    @Test
+    public void testSampleByOverViewStreamsOrKeepsTheCursor() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ticks (ts TIMESTAMP, sym SYMBOL INDEX, px DOUBLE, qty LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ticks VALUES ('2026-12-09T09:00:00Z', 'A', 1.0, 1), ('2026-12-09T10:00:00Z', 'B', 2.0, 2)");
+            final String[] sources = {
+                    "(SELECT ts, sym, px, qty FROM ticks WHERE qty > 0)",
+                    "(SELECT ts, sym, px, qty FROM ticks WHERE sym IN ('A', 'B'))"
+            };
+            final String[] streamed = {
+                    "SELECT ts, sum(qty) s FROM %s SAMPLE BY 1h",
+                    "SELECT ts, sym, sum(qty) s FROM %s SAMPLE BY 1h",
+                    "SELECT ts, lower(sym) k, sum(qty) s FROM %s SAMPLE BY 1h",
+                    "SELECT ts, first(px) o, max(px) h, last(px) c FROM %s SAMPLE BY 1h",
+                    "SELECT ts, sum(qty) s FROM %s SAMPLE BY 1h FROM '2026-12-09' TO '2026-12-10'",
+                    "SELECT ts, sum(qty) s FROM %s SAMPLE BY 1h FILL(NULL)",
+                    "SELECT ts, 'x' k, sum(qty) s FROM %s SAMPLE BY 1h FILL(PREV)",
+                    "SELECT ts, last(qty) l FROM %s SAMPLE BY 1h FILL(0)"
+            };
+            final String[] sampled = {
+                    "SELECT ts, sym, sum(qty) s FROM %s SAMPLE BY 1h FILL(NULL)",
+                    "SELECT ts, lower(sym) k, sum(qty) s FROM %s SAMPLE BY 1h FILL(PREV)",
+                    "SELECT ts, first(px) f, last(px) l FROM %s SAMPLE BY 1h",
+                    "SELECT ts, sum(qty) s, count_distinct(sym) c FROM %s SAMPLE BY 1h",
+                    "SELECT ts, twap(px, ts) t FROM %s SAMPLE BY 1h",
+                    "SELECT ts, string_agg(sym::STRING, ',') a FROM %s SAMPLE BY 1h",
+                    "SELECT ts, sum(qty) s FROM %s SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Europe/London'",
+                    "SELECT ts, sum(qty * rnd_double()) s FROM %s SAMPLE BY 1h",
+                    "SELECT ts, rnd_int() k, sum(qty) s FROM %s SAMPLE BY 1h",
+                    "SELECT ts, sum(qty) s FROM (SELECT * FROM %s WHERE ts <= systimestamp()) SAMPLE BY 1h",
+                    "SELECT ts, sum(qty) s FROM (SELECT * FROM %s WHERE rnd_double() >= 0) SAMPLE BY 1h"
+            };
+            for (String source : sources) {
+                for (boolean isParallel : new boolean[]{true, false}) {
+                    for (boolean isStreamEnabled : new boolean[]{true, false}) {
+                        sqlExecutionContext.setParallelGroupByEnabled(isParallel);
+                        sqlExecutionContext.setStreamGroupByEnabled(isStreamEnabled);
+                        for (String query : streamed) {
+                            assertStreamOrCursor(query.formatted(source), isStreamEnabled);
+                        }
+                        for (String query : sampled) {
+                            assertStreamOrCursor(query.formatted(source), false);
+                        }
+                    }
+                }
+            }
         });
     }
 
@@ -694,7 +996,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTrades();
             createXlonView();
-            execute("CREATE VIEW xlon_plain AS (SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON')");
+            createXlonPlainView();
             final String plan = """
                     Async Stream Group By workers: 1
                       keys: [ts]
@@ -746,10 +1048,35 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByReadAgainByLateralStreams() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            createXlonPlainView();
+            // the LATERAL body reads the distinct sums of the SAMPLE BY as well
+            assertQuery("""
+                    SELECT m.ts, m.s, l.c
+                    FROM (SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h) m
+                    CROSS JOIN LATERAL (SELECT count() c FROM trades WHERE last_qty > m.s) l
+                    ORDER BY m.ts""")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .timestamp("ts")
+                    .withPlanContaining("Async Stream Group By workers: 1")
+                    .returns("""
+                            ts\ts\tc
+                            2026-12-08T10:00:00.000000Z\t100\t1
+                            2026-12-09T09:00:00.000000Z\t40\t4
+                            2026-12-09T10:00:00.000000Z\t100\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleByShapesThatKeepTheCursor() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
-            execute("CREATE VIEW xlon_plain AS (SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON')");
+            createXlonPlainView();
             execute("CREATE VIEW xlon_ids AS (SELECT ts, exec_id FROM trades WHERE venue = 'XLON')");
             assertQuery("SELECT ts, sum(q) s FROM trades JOIN (SELECT exec_id, last_qty q FROM trades) ON (exec_id) SAMPLE BY 1d")
                     .noLeakCheck()
@@ -847,31 +1174,49 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSampleByLimitStopsTheCursorWhereGroupByCannotStream() throws Exception {
+    public void testSampleByInLateralBodyKeepsTheCursor() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
-            execute("CREATE VIEW xlon_plain AS (SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON')");
-            final String sampleBy = "SELECT ts, count_distinct(client) c FROM xlon_plain SAMPLE BY 1h";
-            final String firstTwo = """
-                    ts\tc
-                    2026-12-08T10:00:00.000000Z\t1
-                    2026-12-09T09:00:00.000000Z\t2
-                    """;
-            assertSampleByCursor(sampleBy + " LIMIT 2", firstTwo);
-            assertSampleByCursor("SELECT * FROM (" + sampleBy + ") LIMIT 2", firstTwo);
-            assertSampleByCursor(sampleBy + " ORDER BY ts LIMIT 2", firstTwo);
-            assertSampleByCursor(
-                    "SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1d ALIGN TO CALENDAR TIME ZONE 'Europe/London' LIMIT 1",
-                    """
+            createXlonPlainView();
+            execute("CREATE TABLE sizes (n LONG)");
+            execute("INSERT INTO sizes VALUES (1), (2)");
+            // the LIMIT keys the buckets by its outer column
+            assertQuery("""
+                    SELECT o.n, l.ts, l.s
+                    FROM sizes o
+                    JOIN LATERAL (
+                        SELECT ts, sum(last_qty) s FROM xlon_plain WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(NULL) LIMIT o.n
+                    ) l
+                    ORDER BY o.n, l.ts""")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withPlanContaining("Sample By\n")
+                    .withPlanNotContaining("timestamp_floor_utc")
+                    .returns("""
+                            n\tts\ts
+                            1\t2026-12-09T09:00:00.000000Z\t40
+                            2\t2026-12-09T09:00:00.000000Z\t40
+                            2\t2026-12-09T09:30:00.000000Z\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByOrderedByAggregateStreams() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            createXlonPlainView();
+            assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain WHERE ts IN '2026-12-09' SAMPLE BY 30m ORDER BY s DESC LIMIT 1")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withPlanContaining("Async Stream Group By workers: 1")
+                    .withPlanNotContaining("Long Top K")
+                    .returns("""
                             ts\ts
-                            2026-12-08T00:00:00.000000Z\t100
-                            """
-            );
-            // no early stop to keep: all buckets, or an order that reads them all
-            assertQuery(sampleBy).noLeakCheck().assertsPlanContaining("Async Group By");
-            assertQuery(sampleBy + " ORDER BY c DESC LIMIT 2").noLeakCheck().assertsPlanContaining("Async Group By");
-            assertQuery(sampleBy + " ORDER BY ts DESC LIMIT 2").noLeakCheck().assertsPlanContaining("Async Group By");
-            assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h LIMIT 2").noLeakCheck().assertsPlanContaining("Async Stream Group By");
+                            2026-12-09T10:00:00.000000Z\t100
+                            """);
         });
     }
 
@@ -1046,6 +1391,24 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                 .returns(expected);
     }
 
+    private void assertStreamOrCursor(String sql, boolean isStream) throws Exception {
+        assertQuery(sql).noLeakCheck().assertsPlanContaining(isStream ? "Stream Group By" : "Sample By\n");
+        assertQuery(sql).noLeakCheck().assertsPlanNotContaining("Async Group By", "GroupBy", isStream ? "Sample By\n" : "Stream Group By");
+    }
+
+    private long countRows(String sql) throws Exception {
+        try (
+                RecordCursorFactory factory = select(sql);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            long count = 0;
+            while (cursor.hasNext()) {
+                count++;
+            }
+            return count;
+        }
+    }
+
     private void createTrades() throws Exception {
         setCurrentMicros(NOW_MICROS);
         execute("""
@@ -1079,6 +1442,10 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                       AND ('*' IN @clients OR client IN @clients)
                       AND ('*' IN @venues OR venue IN @venues)
                 )""");
+    }
+
+    private void createXlonPlainView() throws Exception {
+        execute("CREATE VIEW xlon_plain AS (SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON')");
     }
 
     private void createXlonView() throws Exception {

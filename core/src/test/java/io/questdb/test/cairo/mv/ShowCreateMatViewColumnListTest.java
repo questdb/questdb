@@ -187,7 +187,7 @@ public class ShowCreateMatViewColumnListTest extends AbstractCairoTest {
             insertBaseRows();
             final String twoSql = "SELECT ts, ts AS ts2, price FROM base";
             final String floorSql = "SELECT timestamp_floor('1h', ts) AS ts, sym, last(price) AS price FROM base";
-            // SAMPLE BY over a subquery stays SAMPLE BY, which designates ts and keeps day a key
+            // SAMPLE BY of last() alone over a subquery stays SAMPLE BY, which designates ts and keeps day a key
             final String sampledSql = "SELECT ts, timestamp_floor('1d', ts) AS day, sym, last(price) AS price FROM (SELECT * FROM base) SAMPLE BY 1h";
             execute("CREATE MATERIALIZED VIEW second AS (" + twoSql + ") TIMESTAMP(ts2) PARTITION BY DAY");
             execute("CREATE MATERIALIZED VIEW first AS (" + twoSql + ") PARTITION BY DAY");

@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.optimiser;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
@@ -34,17 +35,15 @@ import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
-import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.PlanStage;
-import io.questdb.griffin.plan.logical.PlanVisitor;
+import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
-import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
@@ -53,17 +52,17 @@ import io.questdb.std.ObjList;
 /**
  * Picks the operator that computes each SAMPLE BY, which the binder binds as a {@link SampleByPlan} grouped by its
  * bucket, below a sort by the bucket where the query states no order, see {@link SortPlan#isSampleByBucketOrder()}.
- * {@link #isCursor} picks from the facts the binder records. A GROUP BY over the bucket takes the grouping as an
- * {@link AggregatePlan}, which floors the timestamp into the bucket and emits its groups in no order. The SAMPLE BY
- * cursor buckets the rows itself as its input emits them in timestamp order: it groups by the timestamp in place of
- * the bucket and designates it, reads its keys as columns of a projection below it, which a join input always gets,
- * and needs no sort above it. Column pruning drops its bucket key where its query level reads no bucket, see
- * {@link GroupingPlan#isSampleByBucketRead()}.
+ * {@link #isCursor} picks from the facts the binder records, once this pass has cleared
+ * {@link GroupingPlan#hasSampleByTableInput()} over a sub-query that {@link #isStreamed} turns down. A GROUP BY over the
+ * bucket takes the grouping as an {@link AggregatePlan}, which floors the timestamp into the bucket and emits its groups
+ * in no order. The SAMPLE BY cursor buckets the rows itself as its input emits them in timestamp order: it groups by the
+ * timestamp in place of the bucket and designates it, reads its keys as columns of a projection below it, which a join
+ * input always gets, and needs no sort above it. Column pruning drops its bucket key where its query level reads no
+ * bucket, see {@link GroupingPlan#isSampleByBucketRead()}.
  */
 final class SampleByLowering implements OptimiserPass {
     private final CharacterStore characterStore;
     private final OptimiserContext context;
-    private final PlanVisitor limitVisitor = SampleByLowering::keepLimitedCursor;
     private final PlanRewriter lowerer = this::lower;
     private final PlanNodePools planNodes;
     private final UniqueColumnNames takenNames;
@@ -84,7 +83,6 @@ final class SampleByLowering implements OptimiserPass {
 
     @Override
     public LogicalPlan apply(LogicalPlan plan) throws SqlException {
-        plan.walkTopDown(limitVisitor);
         return plan.rewriteBottomUp(lowerer);
     }
 
@@ -122,66 +120,6 @@ final class SampleByLowering implements OptimiserPass {
     }
 
     /**
-     * True when the cursor may read the values of the SAMPLE BY from a symbol index: first() and last() alone, unfilled.
-     */
-    private static boolean isFirstLast(SampleByPlan sample) {
-        final ObjList<FunctionExpression> aggregates = sample.getAggregates();
-        for (int i = 0, n = aggregates.size(); i < n; i++) {
-            final FunctionFactory.PartialMerge merge = aggregates.getQuick(i).getPartialMerge();
-            if (merge != FunctionFactory.PartialMerge.FIRST && merge != FunctionFactory.PartialMerge.LAST) {
-                return false;
-            }
-        }
-        return !sample.hasSampleByFill();
-    }
-
-    /**
-     * True when a GROUP BY over the bucket may emit its first groups before it reads all rows: every aggregate keeps its
-     * state in the group's map value and the bucket ascends with the timestamp, which local days need not.
-     */
-    private static boolean isStreamed(SampleByPlan sample) {
-        final ObjList<FunctionExpression> aggregates = sample.getAggregates();
-        for (int i = 0, n = aggregates.size(); i < n; i++) {
-            if ((aggregates.getQuick(i).getFunctionFlags() & BoundExpression.SELF_CONTAINED_STATE) == 0) {
-                return false;
-            }
-        }
-        return LogicalPlans.orderSourceIndex(sample.getChild(), sample.getGroupingExpressions().getQuick(sample.getBucketKeyIndex())) >= 0;
-    }
-
-    /**
-     * Keeps the cursor for a SAMPLE BY over a sub-query under a LIMIT in the order of the buckets, where the cursor
-     * stops at the LIMIT and a GROUP BY would read all rows.
-     */
-    private static TreeWalk keepLimitedCursor(LogicalPlan plan) {
-        if (!(plan instanceof LimitPlan limit)) {
-            return TreeWalk.CONTINUE;
-        }
-        LogicalPlan input = limit.getChild();
-        int orderColumnId = -1;
-        while (input instanceof ProjectPlan || input instanceof FillPlan || input instanceof SortPlan) {
-            if (input instanceof SortPlan sort && !sort.isSampleByBucketOrder()) {
-                if (sort.getDirections().getQuick(0) != SortDirection.ASCENDING) {
-                    return TreeWalk.CONTINUE;
-                }
-                orderColumnId = sort.getColumnIds().getQuick(0);
-            } else if (input instanceof ProjectPlan project && orderColumnId >= 0) {
-                final ColumnExpression column = LogicalPlans.passedColumn(project, orderColumnId);
-                if (column == null) {
-                    return TreeWalk.CONTINUE;
-                }
-                orderColumnId = column.getColumnId();
-            }
-            input = input.inputAt(0);
-        }
-        if (input instanceof SampleByPlan sample && sample.hasSampleBySubQueryInput() && !isStreamed(sample)
-                && (orderColumnId < 0 || orderColumnId == sample.getOutput().getColumnId(sample.getBucketKeyIndex()))) {
-            sample.setSampleByTableInput(false);
-        }
-        return TreeWalk.CONTINUE;
-    }
-
-    /**
      * The grouping a sort by the SAMPLE BY bucket orders, under the projection and the fill between them.
      */
     private static LogicalPlan sampledGrouping(SortPlan sort) {
@@ -192,10 +130,37 @@ final class SampleByLowering implements OptimiserPass {
         return plan;
     }
 
+    /**
+     * True when a GROUP BY over the bucket, and the fill over it, stream: the GROUP BY may stream, see
+     * {@link OperatorPlanning#isStreamable}, its bucket ascends with the timestamp, which local days need not, and the
+     * fill has no keys, which it would find by reading all groups first. False for first() and last() alone without a
+     * fill, whose values the cursor may read from a symbol index.
+     */
+    private boolean isStreamed(SampleByPlan sample) {
+        final boolean hasFill = sample.hasSampleByFill();
+        final ObjList<BoundExpression> keys = sample.getGroupingExpressions();
+        if (hasFill && keys.size() > 1 || !OperatorPlanning.isStreamable(sample, sample.getChild(), context)
+                || LogicalPlans.orderSourceIndex(sample.getChild(), keys.getQuick(sample.getBucketKeyIndex())) < 0) {
+            return false;
+        }
+        boolean isFirstLast = !hasFill;
+        final ObjList<FunctionExpression> aggregates = sample.getAggregates();
+        for (int i = 0, n = aggregates.size(); i < n; i++) {
+            final FunctionExpression aggregate = aggregates.getQuick(i);
+            // FILL(PREV) reads such a value back from a copy of all groups; the check covers the other fills too
+            if (hasFill && !PlanToFactoryRules.isPrevSlotEligible(ColumnType.tagOf(aggregate.getDataType()))) {
+                return false;
+            }
+            final FunctionFactory.PartialMerge merge = aggregate.getPartialMerge();
+            isFirstLast &= merge == FunctionFactory.PartialMerge.FIRST || merge == FunctionFactory.PartialMerge.LAST;
+        }
+        return !isFirstLast;
+    }
+
     private LogicalPlan lower(LogicalPlan plan) {
         return switch (plan) {
             case SampleByPlan sample -> {
-                if (sample.hasSampleBySubQueryInput() && isFirstLast(sample)) {
+                if (sample.hasSampleBySubQueryInput() && !isStreamed(sample)) {
                     sample.setSampleByTableInput(false);
                 }
                 yield isCursor(sample) ? lowerToCursor(sample) : lowerToAggregate(sample);
