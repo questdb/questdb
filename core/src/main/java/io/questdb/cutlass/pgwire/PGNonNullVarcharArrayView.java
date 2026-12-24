@@ -55,6 +55,7 @@ public final class PGNonNullVarcharArrayView extends ArrayView implements FlatAr
         this.flatView = this;
     }
 
+    // public for testing
     public void addDimLen(int dimLen) {
         // compute the new length first; on overflow multiplyExact throws and shape stays consistent
         int newLen = Math.multiplyExact(flatViewLength, dimLen);
@@ -118,6 +119,8 @@ public final class PGNonNullVarcharArrayView extends ArrayView implements FlatAr
     /**
      * Sets memory pointers and builds element offset index for O(1) random access.
      * Must be called after shape was set up via {@link #addDimLen(int)}.
+     * <p>
+     * Public for testing.
      */
     public void setPtrAndBuildOffsetIndex(long lo, long hi, PGPipelineEntry pipelineEntry)
             throws PGMessageProcessingException {

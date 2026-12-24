@@ -36,6 +36,8 @@ import io.questdb.std.Unsafe;
 /**
  * A view into a binary encoded array received from PGWire clients. The view is backed directly by the memory arena that
  * holds data received along with BIND messages.
+ * <p>
+ * Public for testing.
  */
 public final class PGNonNullBinaryArrayView extends MutableArray implements FlatArrayView, Mutable {
     private long hi;
@@ -47,6 +49,7 @@ public final class PGNonNullBinaryArrayView extends MutableArray implements Flat
         this.flatView = this;
     }
 
+    // public for testing
     public void addDimLen(int dimLen) {
         // compute the new length first; on overflow multiplyExact throws and shape stays consistent
         int newLen = Math.multiplyExact(flatViewLength, dimLen);
@@ -103,6 +106,7 @@ public final class PGNonNullBinaryArrayView extends MutableArray implements Flat
      * </ol>
      * <p>After this method is called, the view is ready to be used to access array elements.</p>
      * <strong>Important:</strong> This method may be called only after shape was set up by the caller via {@link #addDimLen(int)}.
+     * <p>Public for testing.</p>
      *
      * @param lo            Start address of the binary array data in memory
      * @param hi            End address of the binary array data in memory (exclusive)

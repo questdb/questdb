@@ -42,17 +42,6 @@ public class HttpKeywords {
                 && (tok.byteAt(4) | 32) == 't';
     }
 
-    public static boolean isChunked(@Nullable Utf8Sequence tok) {
-        return tok != null && tok.size() == 7
-                && (tok.byteAt(0) | 32) == 'c'
-                && (tok.byteAt(1) | 32) == 'h'
-                && (tok.byteAt(2) | 32) == 'u'
-                && (tok.byteAt(3) | 32) == 'n'
-                && (tok.byteAt(4) | 32) == 'k'
-                && (tok.byteAt(5) | 32) == 'e'
-                && (tok.byteAt(6) | 32) == 'd';
-    }
-
     public static boolean isClose(@Nullable Utf8Sequence tok) {
         return tok != null && tok.size() == 5
                 && (tok.byteAt(0) | 32) == 'c'

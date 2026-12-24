@@ -1402,8 +1402,8 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                 isConnectionCloseRequested = true;
                 responseSink.setConnectionCloseRequested(true);
                 if (!socket.supportsTls()) {
-                    // Discard already-buffered request body bytes in one non-blocking read so
-                    // closing the socket after sending 400/501 emits FIN rather than TCP RST.
+                    // Drain bytes the client already sent, so the close after the 400/501 is less
+                    // likely to send a TCP RST; bytes this one read leaves unread can still cause one.
                     socket.recv(recvBuffer, recvBufferSize);
                 }
                 try {
