@@ -107,7 +107,7 @@ public class OrFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean managesInAllFolded() {
+    public boolean isInAllFoldedManaged() {
         return true;
     }
 

@@ -578,7 +578,7 @@ final class DecorrelationDomains implements Mutable {
     BoundExpression moveDomainConjuncts(BoundExpression predicate, JoinInput domainStep) throws SqlException {
         this.domainStep = domainStep;
         try {
-            return context.getRewriter().retainConjuncts(predicate, nonDomainConjuncts);
+            return context.getRewriter().retainConjunctsPreservingInAll(predicate, nonDomainConjuncts);
         } finally {
             this.domainStep = null;
         }

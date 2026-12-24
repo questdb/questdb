@@ -78,7 +78,7 @@ public class NotFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean managesInAllFolded() {
+    public boolean isInAllFoldedManaged() {
         return true;
     }
 

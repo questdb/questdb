@@ -116,16 +116,6 @@ public class AndFunctionFactory implements FunctionFactory {
         return null;
     }
 
-    @Override
-    public int getResultType(IntList argTypes) {
-        return ResultTypes.booleanConnective(argTypes.getQuick(0), argTypes.getQuick(1));
-    }
-
-    @Override
-    public boolean managesInAllFolded() {
-        return true;
-    }
-
     /**
      * The conjunction of the arguments, see {@link NullValue#and}.
      */
@@ -135,8 +125,18 @@ public class AndFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public int getResultType(IntList argTypes) {
+        return ResultTypes.booleanConnective(argTypes.getQuick(0), argTypes.getQuick(1));
+    }
+
+    @Override
     public String getSignature() {
         return "and(TT)";
+    }
+
+    @Override
+    public boolean isInAllFoldedManaged() {
+        return true;
     }
 
     @Override

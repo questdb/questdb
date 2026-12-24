@@ -944,7 +944,7 @@ final class Decorrelation implements OptimiserPass {
         liftBase = base;
         if (filter != null) {
             hasLiftedConjunct = false;
-            final BoundExpression remaining = context.getRewriter().retainConjuncts(filter.getPredicate(), bodyConjuncts);
+            final BoundExpression remaining = context.getRewriter().retainConjunctsPreservingInAll(filter.getPredicate(), bodyConjuncts);
             filter.of(filter.getChild(), remaining != null ? remaining : planNodes.constants.next().ofBoolean(true, filter.getPosition()), filter.getPosition());
         }
         if (source instanceof JoinPlan join) {
@@ -953,7 +953,7 @@ final class Decorrelation implements OptimiserPass {
                 final JoinInput input = join.getInputs().getQuick(i);
                 if (LogicalPlans.orderedSteps(join).indexOf(input) >= lastMasterNulling) {
                     hasLiftedConjunct = false;
-                    input.setPostJoinFilter(context.getRewriter().retainConjuncts(input.getPostJoinFilter(), bodyConjuncts));
+                    input.setPostJoinFilter(context.getRewriter().retainConjunctsPreservingInAll(input.getPostJoinFilter(), bodyConjuncts));
                 }
             }
         }

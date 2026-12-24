@@ -62,13 +62,13 @@ public class ReplaceVarcharFunctionFactory implements FallibleFunctionFactory {
         final BoundExpression arg0 = args.getQuick(0);
         final BoundExpression arg1 = args.getQuick(1);
         final BoundExpression arg2 = args.getQuick(2);
-        final boolean null2 = arg2 instanceof ConstantExpression c && c.getUtf8() == null;
-        final boolean null1 = arg1 instanceof ConstantExpression c && c.getUtf8() == null;
-        final boolean null0 = arg0 instanceof ConstantExpression c && c.getUtf8() == null;
-        if (null2 || null1 || null0) {
-            final boolean isPlainNull = null2 && !((ConstantExpression) arg2).isInAllFolded()
-                    || null1 && !((ConstantExpression) arg1).isInAllFolded()
-                    || null0 && !((ConstantExpression) arg0).isInAllFolded();
+        final boolean isNull2 = arg2 instanceof ConstantExpression c && c.getUtf8() == null;
+        final boolean isNull1 = arg1 instanceof ConstantExpression c && c.getUtf8() == null;
+        final boolean isNull0 = arg0 instanceof ConstantExpression c && c.getUtf8() == null;
+        if (isNull2 || isNull1 || isNull0) {
+            final boolean isPlainNull = isNull2 && !((ConstantExpression) arg2).isInAllFolded()
+                    || isNull1 && !((ConstantExpression) arg1).isInAllFolded()
+                    || isNull0 && !((ConstantExpression) arg0).isInAllFolded();
             final ConstantExpression result = bindContext.nullConstant(ColumnType.VARCHAR, position);
             return isPlainNull ? result : result.markInAllFolded();
         }
@@ -103,7 +103,7 @@ public class ReplaceVarcharFunctionFactory implements FallibleFunctionFactory {
     }
 
     @Override
-    public boolean managesInAllFolded() {
+    public boolean isInAllFoldedManaged() {
         return true;
     }
 

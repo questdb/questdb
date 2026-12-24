@@ -59,13 +59,13 @@ public class SubStringFunctionFactory implements FunctionFactory {
         final BoundExpression strArg = args.getQuick(0);
         final BoundExpression startArg = args.getQuick(1);
         final BoundExpression lenArg = args.getQuick(2);
-        final boolean nullStr = strArg instanceof ConstantExpression s && s.isNull();
-        final boolean nullStart = startArg instanceof ConstantExpression st && st.getInt() == Numbers.INT_NULL;
-        final boolean nullLen = lenArg instanceof ConstantExpression l && l.getInt() == Numbers.INT_NULL;
-        if (nullStr || nullStart || nullLen) {
-            final boolean isPlainNull = nullStr && !((ConstantExpression) strArg).isInAllFolded()
-                    || nullStart && !((ConstantExpression) startArg).isInAllFolded()
-                    || nullLen && !((ConstantExpression) lenArg).isInAllFolded();
+        final boolean isNullStr = strArg instanceof ConstantExpression s && s.isNull();
+        final boolean isNullStart = startArg instanceof ConstantExpression st && st.getInt() == Numbers.INT_NULL;
+        final boolean isNullLen = lenArg instanceof ConstantExpression l && l.getInt() == Numbers.INT_NULL;
+        if (isNullStr || isNullStart || isNullLen) {
+            final boolean isPlainNull = isNullStr && !((ConstantExpression) strArg).isInAllFolded()
+                    || isNullStart && !((ConstantExpression) startArg).isInAllFolded()
+                    || isNullLen && !((ConstantExpression) lenArg).isInAllFolded();
             final ConstantExpression result = bindContext.nullConstant(ColumnType.STRING, position);
             return isPlainNull ? result : result.markInAllFolded();
         }
@@ -101,7 +101,7 @@ public class SubStringFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean managesInAllFolded() {
+    public boolean isInAllFoldedManaged() {
         return true;
     }
 

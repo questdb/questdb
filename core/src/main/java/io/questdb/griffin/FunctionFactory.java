@@ -138,6 +138,15 @@ public interface FunctionFactory {
     }
 
     /**
+     * Returns true when {@link #bindCall} explicitly manages {@link ConstantExpression#isInAllFolded()} on any new
+     * constant it returns, rather than having the binder propagate {@code IN ALL} status whenever any argument contains
+     * an {@code IN ALL}-folded constant.
+     */
+    default boolean isInAllFoldedManaged() {
+        return false;
+    }
+
+    /**
      * Returns true when the function built by this factory is non-deterministic.
      */
     default boolean isNonDeterministic() {
@@ -164,15 +173,6 @@ public interface FunctionFactory {
      */
     default boolean isStableWithinExecution() {
         return !isNonDeterministic() || isRuntimeConstant();
-    }
-
-    /**
-     * Returns true when {@link #bindCall} explicitly manages {@link ConstantExpression#isInAllFolded()} on any new
-     * constant it returns, rather than having the binder propagate {@code IN ALL} status whenever any argument contains
-     * an {@code IN ALL}-folded constant.
-     */
-    default boolean managesInAllFolded() {
-        return false;
     }
 
     /**

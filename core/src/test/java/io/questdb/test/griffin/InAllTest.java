@@ -1452,6 +1452,100 @@ public class InAllTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateViewPreservesImplicitDesignatedTimestampWithInAll() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ts_left (ts TIMESTAMP, k SYMBOL, flag BOOLEAN, s STRING, b LONG, a LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE ts_right (ts TIMESTAMP, k SYMBOL, c LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO ts_left VALUES
+                        ('2024-01-01T00:00:01.000000Z', 'k1', true, 's1', 1, 10),
+                        ('2024-01-01T00:00:02.000000Z', 'k2', false, 's2', 2, 20)""");
+            execute("""
+                    INSERT INTO ts_right VALUES
+                        ('2024-01-01T00:00:01.000000Z', 'k1', 100),
+                        ('2024-01-01T00:00:02.000000Z', 'k2', 200)""");
+            drainWalQueue();
+
+            // (flag AND (b IN ALL OR a > 0)) folds to ColumnExpression(flag) carrying inAllFoldedColumns,
+            // while omitting ts from the subquery's explicit SELECT list. BindContext.retainImplicitTimestamp
+            // must still retain the implicit designated timestamp so ASOF, LT, SPLICE, and SAMPLE BY compile
+            // and execute cleanly inside CREATE VIEW.
+            final String sub = "(SELECT k, (flag AND (b IN ALL OR a > 0)) AS f, replace(s, CASE WHEN b IN @b THEN '' ELSE 'z' END, cast(a AS STRING)) AS s FROM ts_left)";
+            execute("CREATE VIEW v_asof_ts AS (DECLARE OVERRIDABLE @b := ALL SELECT l.k, l.f, l.s, r.c FROM " + sub + " l ASOF JOIN ts_right r ON (k))");
+            execute("CREATE VIEW v_lt_ts AS (DECLARE OVERRIDABLE @b := ALL SELECT l.k, l.f, l.s, r.c FROM " + sub + " l LT JOIN ts_right r ON (k))");
+            execute("CREATE VIEW v_splice_ts AS (DECLARE OVERRIDABLE @b := ALL SELECT l.k, l.f, l.s, r.c FROM " + sub + " l SPLICE JOIN ts_right r ON (k))");
+            execute("CREATE VIEW v_sample_ts AS (DECLARE OVERRIDABLE @b := ALL SELECT k, count() AS cnt FROM " + sub + " SAMPLE BY 1s)");
+            drainWalAndViewQueues();
+
+            assertQuery("SELECT * FROM v_asof_ts").noLeakCheck().noRandomAccess().expectSize().returns("""
+                    k\tf\ts\tc
+                    k1\ttrue\ts1\t100
+                    k2\tfalse\ts2\t200
+                    """);
+            assertQuery("SELECT * FROM v_lt_ts").noLeakCheck().noRandomAccess().expectSize().returns("""
+                    k\tf\ts\tc
+                    k1\ttrue\ts1\tnull
+                    k2\tfalse\ts2\tnull
+                    """);
+            assertQuery("SELECT * FROM v_splice_ts").noLeakCheck().noRandomAccess().returns("""
+                    k\tf\ts\tc
+                    k1\ttrue\ts1\t100
+                    k2\tfalse\ts2\t200
+                    """);
+            assertQuery("SELECT * FROM v_sample_ts").noLeakCheck().noRandomAccess().returns("""
+                    k\tcnt
+                    k1\t1
+                    k2\t1
+                    """);
+        });
+    }
+
+    @Test
+    public void testInAllWithConstantSlotFactories() throws Exception {
+        assertMemoryLeak(() -> {
+            createT();
+            // Constant-slot factories (!~(Ss), !~(Øs), timestamp_shuffle(nn), make_geohash(DDi))
+            // must not throw ClassCastException when FunctionBinder probes IN ALL-folded arguments
+            // during CREATE VIEW compilation.
+            execute("""
+                    CREATE VIEW v_const_slot_not_match_str AS (
+                        DECLARE OVERRIDABLE @s := ALL
+                        SELECT x FROM t WHERE cast(s AS STRING) !~ (CASE WHEN s IN @s THEN 'a' ELSE 'b' END) OR x = 1
+                    )""");
+            execute("""
+                    CREATE VIEW v_const_slot_not_match_varchar AS (
+                        DECLARE OVERRIDABLE @s := ALL
+                        SELECT x FROM t WHERE cast(s AS VARCHAR) !~ (CASE WHEN s IN @s THEN 'a' ELSE 'b' END) OR x = 1
+                    )""");
+            execute("""
+                    CREATE VIEW v_const_slot_ts_shuffle AS (
+                        DECLARE OVERRIDABLE @s := ALL
+                        SELECT x, timestamp_shuffle(
+                            CASE WHEN s IN @s THEN '2024-01-01T00:00:00.000000Z'::TIMESTAMP ELSE '2024-01-01T00:00:01.000000Z'::TIMESTAMP END,
+                            '2024-01-01T00:00:02.000000Z'::TIMESTAMP
+                        ) IS NOT NULL AS ok FROM t
+                    )""");
+            execute("""
+                    CREATE VIEW v_const_slot_geohash AS (
+                        DECLARE OVERRIDABLE @s := ALL
+                        SELECT x, make_geohash(0.0, 0.0, CASE WHEN s IN @s THEN 5 ELSE 10 END) IS NOT NULL AS ok FROM t
+                    )""");
+            drainWalAndViewQueues();
+
+            assertSqlCursors("SELECT x FROM t WHERE cast(s AS STRING) !~ 'a' OR x = 1", "SELECT * FROM v_const_slot_not_match_str");
+            assertSqlCursors("SELECT x FROM t WHERE cast(s AS VARCHAR) !~ 'a' OR x = 1", "SELECT * FROM v_const_slot_not_match_varchar");
+            assertQuery("SELECT count() FROM v_const_slot_ts_shuffle WHERE ok").noLeakCheck().noRandomAccess().expectSize().returns("""
+                    count
+                    4
+                    """);
+            assertQuery("SELECT count() FROM v_const_slot_geohash WHERE ok").noLeakCheck().noRandomAccess().expectSize().returns("""
+                    count
+                    4
+                    """);
+        });
+    }
+
+    @Test
     public void testViewWithFixedAll() throws Exception {
         assertMemoryLeak(() -> {
             createT();

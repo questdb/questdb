@@ -1499,8 +1499,8 @@ final class JoinBinder implements Mutable {
         return joinFilterInput(conjunction, join, lastInput) == filterInput ? 1 : 0;
     }
 
-    private ExpressionNode findForwardJoinReference(ExpressionNode expression, JoinPlan join, int origin, boolean skipInAll) {
-        if (expression == null || skipInAll && isInAllCall(expression)) {
+    private ExpressionNode findForwardJoinReference(ExpressionNode expression, JoinPlan join, int origin, boolean isSkippingInAll) {
+        if (expression == null || isSkippingInAll && isInAllCall(expression)) {
             return null;
         }
         if (expression.type == ExpressionNode.LITERAL) {
@@ -1508,7 +1508,7 @@ final class JoinBinder implements Mutable {
         }
         ExpressionNode reference = null;
         for (int i = 0, n = expression.operandCount(); reference == null && i < n; i++) {
-            reference = findForwardJoinReference(expression.operandAt(i), join, origin, skipInAll);
+            reference = findForwardJoinReference(expression.operandAt(i), join, origin, isSkippingInAll);
         }
         return reference;
     }

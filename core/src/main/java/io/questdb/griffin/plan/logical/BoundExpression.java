@@ -162,7 +162,9 @@ public abstract sealed class BoundExpression implements Mutable
         if (inAllFoldedColumns == null) {
             inAllFoldedColumns = new IntList(2);
         }
-        inAllFoldedColumns.add(columnId);
+        if (inAllFoldedColumns.indexOf(columnId, 0, inAllFoldedColumns.size()) < 0) {
+            inAllFoldedColumns.add(columnId);
+        }
     }
 
     @Override
@@ -196,8 +198,12 @@ public abstract sealed class BoundExpression implements Mutable
         if (source != null && source.size() > 0) {
             if (inAllFoldedColumns == null) {
                 inAllFoldedColumns = new IntList(Math.min(source.size(), OutputSchema.MAX_RETAINED_CAPACITY));
+                inAllFoldedColumns.addAll(source);
+            } else {
+                for (int i = 0, n = source.size(); i < n; i++) {
+                    addInAllFoldedColumn(source.getQuick(i));
+                }
             }
-            inAllFoldedColumns.addAll(source);
         }
     }
 

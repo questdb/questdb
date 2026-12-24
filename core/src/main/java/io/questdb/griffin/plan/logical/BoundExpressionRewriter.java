@@ -334,10 +334,10 @@ public final class BoundExpressionRewriter implements Mutable {
                         && !(filter instanceof ConstantExpression filterConst
                         && filterConst.getLongValue() == 0
                         && !filterConst.isInAllFolded());
-                final boolean collectInAll = isPreservingViewSubqueries && isInAll && filter != null;
+                final boolean isCollectingInAll = isPreservingViewSubqueries && isInAll && filter != null;
                 final RequirementFact fact = firstAdministrative(filter, constant);
                 final boolean hasSubqueries = hasTrackedSubqueries(filter) || hasTrackedSubqueries(constant);
-                if (!hasSubqueries && !collectInAll && isInAll == constant.isInAllFolded()
+                if (!hasSubqueries && !isCollectingInAll && isInAll == constant.isInAllFolded()
                         && (isInAll || !constant.hasInAllFoldedColumns())
                         && (fact == null || fact == constant.getAdministrativeFact())) {
                     return constant.markLiteral();
@@ -518,6 +518,17 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     /**
+     * An {@code IN ALL}-folded {@code TRUE} constant carrying the folded column ids attached to {@code source}.
+     */
+    public ConstantExpression newInAllCarrier(BoundExpression source) {
+        final ConstantExpression carrier = constants.next()
+                .ofBoolean(true, source.getPosition())
+                .markInAllFolded();
+        carrier.copyInAllFoldedColumnsFrom(source);
+        return carrier;
+    }
+
+    /**
      * A copy of the expression over the row whose every column is NULL, as the row a join NULL-extends: each column read as the
      * value a NULL record holds for its type, see {@link ConstantExpression#ofNullOfType}.
      */
@@ -531,6 +542,21 @@ public final class BoundExpressionRewriter implements Mutable {
      */
     public FunctionExpression overNullRow(FunctionExpression call, ObjList<BoundExpression> arguments) {
         return substituted(call, arguments);
+    }
+
+    /**
+     * Copies any {@code IN ALL}-folded column ids attached to discarded {@code AND} wrapper nodes of {@code source}
+     * onto {@code target} during a view definition compile, unless {@code target} is an unconditional {@code FALSE}.
+     */
+    public BoundExpression preserveAndInAllFoldedColumns(@Nullable BoundExpression source, @Nullable BoundExpression target) {
+        if (!isPreservingViewSubqueries || source == null || target == null
+                || target instanceof ConstantExpression constant && constant.getLongValue() == 0 && !constant.isInAllFolded()
+                || !hasAndInAllFoldedColumns(source)) {
+            return target;
+        }
+        final BoundExpression result = copy(target);
+        collectAndInAllFoldedColumns(source, result);
+        return result;
     }
 
     /**
@@ -1029,6 +1055,23 @@ public final class BoundExpressionRewriter implements Mutable {
         return copy;
     }
 
+    private static void collectAndInAllFoldedColumns(BoundExpression expression, BoundExpression target) {
+        if (expression instanceof FunctionExpression call && call.isAnd()) {
+            target.copyInAllFoldedColumnsFrom(call);
+            collectAndInAllFoldedColumns(call.argumentAt(0), target);
+            collectAndInAllFoldedColumns(call.argumentAt(1), target);
+        }
+    }
+
+    private static boolean hasAndInAllFoldedColumns(BoundExpression expression) {
+        if (expression instanceof FunctionExpression call && call.isAnd()) {
+            return call.hasInAllFoldedColumns()
+                    || hasAndInAllFoldedColumns(call.argumentAt(0))
+                    || hasAndInAllFoldedColumns(call.argumentAt(1));
+        }
+        return false;
+    }
+
     private TreeWalk collectInAllColumn(BoundExpression expression) {
         final int columnId = referencedColumnId(expression);
         if (columnId > -1) {
@@ -1082,9 +1125,9 @@ public final class BoundExpressionRewriter implements Mutable {
                 && !(other instanceof ConstantExpression otherConst
                 && otherConst.getLongValue() == 0
                 && !otherConst.isInAllFolded());
-        final boolean collectInAll = isPreservingViewSubqueries && isInAll;
+        final boolean isCollectingInAll = isPreservingViewSubqueries && isInAll;
         final boolean hasSubqueries = hasTrackedSubqueries(left) || hasTrackedSubqueries(right);
-        if (!hasSubqueries && !collectInAll && isInAll == constant.isInAllFolded()
+        if (!hasSubqueries && !isCollectingInAll && isInAll == constant.isInAllFolded()
                 && (isInAll || !constant.hasInAllFoldedColumns())
                 && constant.getDataType() == ColumnType.BOOLEAN
                 && (fact == null || fact == constant.getAdministrativeFact())) {

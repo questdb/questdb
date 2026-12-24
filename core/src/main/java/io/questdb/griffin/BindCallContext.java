@@ -65,6 +65,14 @@ public interface BindCallContext {
     }
 
     /**
+     * Marks that a new {@code IN ALL}-folded constant returned from {@link FunctionFactory#bindCall} changes value
+     * when {@code IN ALL} is overridden (so enclosing predicates must treat the constant as {@code IN ALL}-folded),
+     * while the call's own un-folded sibling arguments stay dead and must not be lent by the binder.
+     */
+    default void markInAllFoldedValueOnly() {
+    }
+
+    /**
      * Returns a pooled {@link ConstantExpression} for a simplified or folded result.
      */
     ConstantExpression nextConstant();

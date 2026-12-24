@@ -198,6 +198,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     private int frameCount;
     private BoundExpression inAllFoldedColumnTarget;
     private boolean isBindCallInAllFolded;
+    private boolean isBindCallInAllValueOnly;
     private boolean isCallResolving;
     private boolean isInAllFoldedFound;
     private boolean isPolicyBinding;
@@ -593,6 +594,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         inAllFoldedColumnTarget = null;
         inAllProbeArguments.clear();
         isBindCallInAllFolded = false;
+        isBindCallInAllValueOnly = false;
         resolution.clear();
         isPolicyBinding = false;
         boundSubqueries.clear();
@@ -790,6 +792,11 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     @Override
     public void markInAllFoldedDecision() {
         isBindCallInAllFolded = true;
+    }
+
+    @Override
+    public void markInAllFoldedValueOnly() {
+        isBindCallInAllValueOnly = true;
     }
 
     @Override
@@ -1204,6 +1211,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             CairoConfiguration config
     ) throws SqlException {
         isBindCallInAllFolded = false;
+        isBindCallInAllValueOnly = false;
         try {
             return factory.bindCall(position, args, argPositions, config, this);
         } catch (SqlException | ImplicitCastException e) {
@@ -1872,8 +1880,8 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         if (isTrackingViewSubqueries && simplified instanceof ConstantExpression constant) {
             if (constant.isInAllFolded()) {
                 isInAllFold = true;
-            } else if (!factory.managesInAllFolded()
-                    && isBindCallFoldDependentOnInAll(factory, position, callPos, config, constant)) {
+            } else if (!factory.isInAllFoldedManaged()
+                    && isBindCallFoldDependentOnInAll(overload, position, callPos, config, constant)) {
                 constant.markInAllFolded();
                 isInAllFold = true;
             }
@@ -1888,7 +1896,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
         final BoundExpression result = simplified instanceof ConstantExpression constant
                 ? markSource(constant, describeCall(overload, name, constant.getDataType(), constant.getFunctionFlags(), position))
                 : simplified;
-        if (isInAllFold && !isDirectInAll) {
+        if (isInAllFold && !isDirectInAll && !isBindCallInAllValueOnly) {
             collectDroppedInAllColumns(result, null);
         }
         if (isTrackingViewSubqueries) {
@@ -1898,17 +1906,22 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     }
 
     private boolean isBindCallFoldDependentOnInAll(
-            FunctionFactory factory,
+            FunctionFactoryDescriptor overload,
             int position,
             @Nullable IntList callPos,
             CairoConfiguration config,
             ConstantExpression constant
     ) {
+        final int sigArgCount = overload.getSigArgCount();
         boolean hasInAllArg = false;
         for (int i = 0, n = arguments.size(); i < n; i++) {
             if (hasInAllFolded(arguments.getQuick(i))) {
+                // Factories whose signature requires a constant in this slot may cast the
+                // argument to ConstantExpression, so we cannot probe with a column stand-in.
+                if (i < sigArgCount && FunctionFactoryDescriptor.isConstant(overload.getArgTypeWithFlags(i))) {
+                    return true;
+                }
                 hasInAllArg = true;
-                break;
             }
         }
         if (!hasInAllArg) {
@@ -1924,7 +1937,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
                     inAllProbeArguments.add(arg);
                 }
             }
-            final BoundExpression probe = factory.bindCall(position, inAllProbeArguments, callPos, config, inAllProbeBindContext);
+            final BoundExpression probe = overload.getFactory().bindCall(position, inAllProbeArguments, callPos, config, inAllProbeBindContext);
             return !(probe instanceof ConstantExpression probeConst && constant.isSameValue(probeConst));
         } catch (SqlException | ImplicitCastException e) {
             return true;
@@ -2166,7 +2179,7 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     private BoundExpression returnCastArgument(BoundExpression argument, int position) {
         // No runtime cast is needed, but diagnostics must retain the CAST's
         // source position without mutating the already captured argument.
-        return switch (argument) {
+        final BoundExpression result = switch (argument) {
             case ColumnExpression column ->
                     ctx.planNodes.columns.next().of(column.getColumnId(), column.getDataType(), position, false, true);
             case OuterColumnExpression outer -> ctx.planNodes.outerColumns.next().of(
@@ -2180,6 +2193,11 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
             case ConstantExpression constant -> copyConstant(constant, position);
             default -> argument;
         };
+        if (result != argument && !(argument instanceof ConstantExpression)) {
+            result.copyFoldedSubqueriesFrom(argument);
+            result.copyInAllFoldedColumnsFrom(argument);
+        }
+        return result;
     }
 
     /**

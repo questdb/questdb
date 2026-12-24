@@ -138,7 +138,7 @@ public class CoalesceFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean managesInAllFolded() {
+    public boolean isInAllFoldedManaged() {
         return true;
     }
 

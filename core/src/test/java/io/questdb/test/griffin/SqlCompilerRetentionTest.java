@@ -1036,6 +1036,40 @@ public class SqlCompilerRetentionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testChainedComputedProjectionsInAllFoldedColumnsDoNotGrowExponentially() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE in_all_chain_t (a LONG, b LONG, k SYMBOL)");
+            // 12 chained computed projections, each referencing its inputs 4 times; without deduplication
+            // pushing the IN ALL-folded TRUE carrier down would expand inAllFoldedColumns to 4^12 entries.
+            String inner = "SELECT a, b, k FROM in_all_chain_t";
+            for (int i = 0; i < 12; i++) {
+                inner = "SELECT a + a + a + a AS a, b + b + b + b AS b, k FROM (" + inner + ")";
+            }
+            final String viewSql = "CREATE VIEW v_in_all_chain AS (DECLARE OVERRIDABLE @b := ALL SELECT a FROM ("
+                    + inner
+                    + ") WHERE (b IN @b OR k = 'k1') AND a > 0)";
+
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    var op = compiler.compile(viewSql, sqlExecutionContext).getOperation()
+            ) {
+                compiler.execute(op, sqlExecutionContext);
+                compiler.clear();
+                final int exprCap = compiler.getMaxExpressionInAllFoldedColumnsCapacity();
+                final int rewriterCap = compiler.getRewriterInAllFoldedColumnIdsCapacity();
+                Assert.assertTrue(
+                        "deduplicated inAllFoldedColumns capacity must stay small, got " + exprCap,
+                        exprCap <= 32
+                );
+                Assert.assertTrue(
+                        "rewriter inAllFoldedColumnIds capacity must stay small, got " + rewriterCap,
+                        rewriterCap <= 64
+                );
+            }
+        });
+    }
+
+    @Test
     public void testInAllFoldedColumnsCopyDoesNotPinOversizedCapacity() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE in_all_copy_t (a LONG, b LONG)");
