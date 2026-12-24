@@ -646,51 +646,15 @@ public class BlockFileTest extends AbstractCairoTest {
 
     @Test
     public void testCommitFsyncAndMsyncBarriers() throws Exception {
-        final BarrierRecordingFilesFacade trackFf = new BarrierRecordingFilesFacade();
-        assertMemoryLeak(trackFf, () -> {
-            try (Path path = getDefinitionFilePath()) {
-                FilesFacade ff = configuration.getFilesFacade();
-                trackFf.watchFile(path.toString());
+        testCommitFsyncAndMsyncBarriers(new BarrierRecordingFilesFacade());
+    }
 
-                final long initialFileSize;
-                final long grownFileSize;
-                try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
-                    writer.of(path.$());
-                    initialFileSize = ff.length(path.$());
-
-                    // Commit 1 (v0 -> v1): initial commit on a newly created block file.
-                    commitMsgA1(writer.append(), 1);
-                    trackFf.startCommitWatch();
-                    writer.commit();
-                    trackFf.stopCommitWatch();
-                    assertCommitBarriers(trackFf, commitMode, 0, 1, initialFileSize, true);
-
-                    // Commit 2 (v1 -> v2): grow past the initial mapping so mremap runs before the barriers.
-                    final int numLongs = (int) (ff.getPageSize() / Long.BYTES) + 64;
-                    commitLongsMsgAppendAPI(writer.append(), numLongs);
-                    trackFf.startCommitWatch();
-                    writer.commit();
-                    trackFf.stopCommitWatch();
-
-                    grownFileSize = ff.length(path.$());
-                    Assert.assertTrue("commit 2 must grow the block file past its initial mapping", grownFileSize > initialFileSize);
-                    Assert.assertTrue("commit 2 must trigger mremap on the grown block file", trackFf.getRemapCount() > 0);
-                    assertCommitBarriers(trackFf, commitMode, 1, 2, grownFileSize, true);
-                }
-
-                // Commit 3 (v2 -> v3): reopen the writer and reuse region A at offset 0 without growing.
-                try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
-                    writer.of(path.$());
-                    commitMsgA1(writer.append(), 3);
-                    trackFf.startCommitWatch();
-                    writer.commit();
-                    trackFf.stopCommitWatch();
-
-                    Assert.assertEquals(0, writer.getRegionOffset(3));
-                    assertCommitBarriers(trackFf, commitMode, 2, 3, grownFileSize, false);
-                }
-
-                readAllBlocks(path, 1, 3);
+    @Test
+    public void testCommitFsyncAndMsyncBarriersOnWindows() throws Exception {
+        testCommitFsyncAndMsyncBarriers(new BarrierRecordingFilesFacade() {
+            @Override
+            public boolean isRestrictedFileSystem() {
+                return true;
             }
         });
     }
@@ -824,7 +788,18 @@ public class BlockFileTest extends AbstractCairoTest {
         }
 
         Assert.assertEquals("mode " + CommitMode.toString(mode) + " must call msync twice per commit", 2, trackFf.getMsyncCount());
-        if (expectFsync) {
+        if (trackFf.isRestrictedFileSystem()) {
+            // Windows msync does not reach the device: each barrier needs its own fsync, the file grown or not.
+            Assert.assertEquals(
+                    Arrays.asList(
+                            "msync(sync)@v" + prevVersion,
+                            "fsync@v" + prevVersion,
+                            "msync(sync)@v" + nextVersion,
+                            "fsync@v" + nextVersion
+                    ),
+                    trackFf.getEvents()
+            );
+        } else if (expectFsync) {
             Assert.assertEquals("mode " + CommitMode.toString(mode) + " must call fsync once on create/grow", 1, trackFf.getFsyncCount());
             Assert.assertEquals(
                     Arrays.asList(
@@ -1162,6 +1137,55 @@ public class BlockFileTest extends AbstractCairoTest {
             Assert.assertEquals("World", str.toString());
             offset += Vm.getStorageLength(str);
         }
+    }
+
+    private void testCommitFsyncAndMsyncBarriers(BarrierRecordingFilesFacade trackFf) throws Exception {
+        assertMemoryLeak(trackFf, () -> {
+            try (Path path = getDefinitionFilePath()) {
+                FilesFacade ff = configuration.getFilesFacade();
+                trackFf.watchFile(path.toString());
+
+                final long initialFileSize;
+                final long grownFileSize;
+                try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
+                    writer.of(path.$());
+                    initialFileSize = ff.length(path.$());
+
+                    // Commit 1 (v0 -> v1): initial commit on a newly created block file.
+                    commitMsgA1(writer.append(), 1);
+                    trackFf.startCommitWatch();
+                    writer.commit();
+                    trackFf.stopCommitWatch();
+                    assertCommitBarriers(trackFf, commitMode, 0, 1, initialFileSize, true);
+
+                    // Commit 2 (v1 -> v2): grow past the initial mapping so mremap runs before the barriers.
+                    final int numLongs = (int) (ff.getPageSize() / Long.BYTES) + 64;
+                    commitLongsMsgAppendAPI(writer.append(), numLongs);
+                    trackFf.startCommitWatch();
+                    writer.commit();
+                    trackFf.stopCommitWatch();
+
+                    grownFileSize = ff.length(path.$());
+                    Assert.assertTrue("commit 2 must grow the block file past its initial mapping", grownFileSize > initialFileSize);
+                    Assert.assertTrue("commit 2 must trigger mremap on the grown block file", trackFf.getRemapCount() > 0);
+                    assertCommitBarriers(trackFf, commitMode, 1, 2, grownFileSize, true);
+                }
+
+                // Commit 3 (v2 -> v3): reopen the writer and reuse region A at offset 0 without growing.
+                try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
+                    writer.of(path.$());
+                    commitMsgA1(writer.append(), 3);
+                    trackFf.startCommitWatch();
+                    writer.commit();
+                    trackFf.stopCommitWatch();
+
+                    Assert.assertEquals(0, writer.getRegionOffset(3));
+                    assertCommitBarriers(trackFf, commitMode, 2, 3, grownFileSize, false);
+                }
+
+                readAllBlocks(path, 1, 3);
+            }
+        });
     }
 
     /**

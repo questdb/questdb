@@ -630,14 +630,17 @@ public class TableSequencerAPI implements QuietCloseable {
             return;
         }
         // The skip mints a transaction on a primary and stays local on a replica. A demote waits for the lock, so a
-        // demoted node cannot write to a log that belongs to the new primary.
+        // demoted node cannot write to a log that belongs to the new primary. While a switch is in progress, the node
+        // reads as a replica but may end as a primary, whose replicas would never learn of a local skip.
         final boolean isReadOnly = engine.isReadOnlyMode();
         final Lock lock = engine.getRoleSwitchReadLock();
         lock.lock();
         try {
-            if (engine.isReadOnlyMode() != isReadOnly) {
+            if (engine.isRoleSwitchInProgress() || engine.isReadOnlyMode() != isReadOnly) {
                 throw CairoException.readOnlyAccess();
             }
+            // A role switch since the statement was checked may have frozen the table.
+            engine.checkTableWritable(tableToken);
             engine.fireRoleSwitchMintObserver();
             resumeTable0(tableToken, resumeFromTxn);
         } finally {
@@ -653,34 +656,41 @@ public class TableSequencerAPI implements QuietCloseable {
      */
     public void resumeTableIfSkipRecorded(TableToken tableToken) {
         final SeqTxnTracker tracker = getTxnTracker(tableToken);
-        final long scannedTxn = tracker.getSkipScanSeqTxn();
-        if (scannedTxn == Long.MAX_VALUE || !tracker.isSuspended() || engine.isWalApplySuspended(tableToken)) {
-            return;
-        }
-        final long writerTxn = tracker.getWriterTxn();
-        boolean hasSkip = false;
-        long maxTxn;
-        try (TransactionLogCursor cursor = getCursor(tableToken, scannedTxn)) {
-            maxTxn = cursor.getMaxTxn();
-            for (long txn = scannedTxn; txn < maxTxn && cursor.hasNext(); txn++) {
-                hasSkip |= cursor.getWalId() == WalUtils.SKIP_WAL_ID && WalSkips.getSkipTo(cursor) > writerTxn;
+        while (true) {
+            final long scannedTxn = tracker.getSkipScanSeqTxn();
+            if (scannedTxn == Long.MAX_VALUE || !tracker.isSuspended() || engine.isWalApplySuspended(tableToken)) {
+                return;
             }
-        }
-        try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
-            try {
-                // The table can have been resumed, and suspended for another reason, since the check above.
-                if (tracker.getSkipScanSeqTxn() != scannedTxn || !tracker.isSuspended()) {
+            final long writerTxn = tracker.getWriterTxn();
+            boolean hasSkip = false;
+            long maxTxn;
+            try (TransactionLogCursor cursor = getCursor(tableToken, scannedTxn)) {
+                maxTxn = cursor.getMaxTxn();
+                for (long txn = scannedTxn; txn < maxTxn && cursor.hasNext(); txn++) {
+                    hasSkip |= cursor.getWalId() == WalUtils.SKIP_WAL_ID && WalSkips.getSkipTo(cursor) > writerTxn;
+                }
+            }
+            try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
+                try {
+                    if (tracker.getSkipScanSeqTxn() != scannedTxn) {
+                        // Another call read a part of the log, or the table was resumed and failed again. No later call
+                        // has to come for the records after the new position.
+                        continue;
+                    }
+                    if (!tracker.isSuspended()) {
+                        return;
+                    }
+                    tracker.setSkipScanSeqTxn(Math.max(scannedTxn, maxTxn));
+                    if (hasSkip && !engine.isWalApplySuspended(tableToken)) {
+                        LOG.info().$("resuming table, its failed transaction was skipped [table=").$(tableToken).I$();
+                        // Without the notification first, as resumeTable() has it: the apply job may take it at once.
+                        tracker.setUnsuspended();
+                        engine.notifyWalTxnCommitted(tableToken);
+                    }
                     return;
+                } finally {
+                    sequencer.unlockWrite();
                 }
-                tracker.setSkipScanSeqTxn(Math.max(scannedTxn, maxTxn));
-                if (hasSkip && !engine.isWalApplySuspended(tableToken)) {
-                    LOG.info().$("resuming table, its failed transaction was skipped [table=").$(tableToken).I$();
-                    // Without the notification first, as resumeTable() has it: the apply job may take it at once.
-                    tracker.setUnsuspended();
-                    engine.notifyWalTxnCommitted(tableToken);
-                }
-            } finally {
-                sequencer.unlockWrite();
             }
         }
     }

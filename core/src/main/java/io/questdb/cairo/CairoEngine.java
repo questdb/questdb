@@ -3684,6 +3684,14 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Whether an in-place role switch has started and not settled: {@link #isReadOnlyMode()} then answers for a role
+     * the node may not keep. Changes only under the role-switch write lock. The base engine never switches roles.
+     */
+    public boolean isRoleSwitchInProgress() {
+        return false;
+    }
+
+    /**
      * Returns true when the calling execution holds the role-switch read lock while a role switch, such as a demote,
      * waits for the write lock. The role switch cannot proceed until that read hold goes away, and every fenced commit
      * that starts meanwhile waits behind it, so a statement that waits under the read lock for something another thread

@@ -34,6 +34,7 @@ import io.questdb.cairo.wal.WalSkips;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8s;
@@ -68,6 +69,7 @@ import java.util.stream.Stream;
 @RunWith(Parameterized.class)
 public class WalSkipRecordTest extends AbstractCairoTest {
     private static final AtomicBoolean isReplica = new AtomicBoolean();
+    private static final AtomicBoolean isRoleSwitchInProgress = new AtomicBoolean();
     private final String commitMode;
     private final int seqPartTxnCount;
 
@@ -89,6 +91,11 @@ public class WalSkipRecordTest extends AbstractCairoTest {
             public boolean isReadOnlyMode() {
                 return isReplica.get() || super.isReadOnlyMode();
             }
+
+            @Override
+            public boolean isRoleSwitchInProgress() {
+                return isRoleSwitchInProgress.get();
+            }
         };
         AbstractCairoTest.setUpStatic();
     }
@@ -96,6 +103,7 @@ public class WalSkipRecordTest extends AbstractCairoTest {
     @Override
     public void setUp() {
         isReplica.set(false);
+        isRoleSwitchInProgress.set(false);
         super.setUp();
         setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, seqPartTxnCount);
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, commitMode);
@@ -286,6 +294,43 @@ public class WalSkipRecordTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRecordFoundWhileSuspendedAfterScanMoved() throws Exception {
+        final AtomicReference<Runnable> onLogOpen = new AtomicReference<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final Runnable action = onLogOpen.get();
+                if (action != null && Utf8s.containsAscii(name, WalUtils.SEQ_DIR)) {
+                    onLogOpen.set(null);
+                    action.run();
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            final TableToken token = createTable();
+            insert(1);
+            insert(2);
+            final DataFiles empty = new DataFiles(token);
+            suspend(token);
+            execute("ALTER TABLE t RESUME WAL FROM TXN 2");
+            empty.restore();
+
+            final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(token);
+            tracker.initTxns(0, 3, false);
+            suspend(token);
+            tracker.setSkipScanSeqTxn(1);
+            // While this call reads the log, another one finishes that read it when it had two transactions.
+            onLogOpen.set(() -> tracker.setSkipScanSeqTxn(2));
+            engine.getTableSequencerAPI().resumeTableIfSkipRecorded(token);
+            Assert.assertNull("the log was read", onLogOpen.get());
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+            drainWalQueue();
+            assertIds(2);
+        });
+    }
+
+    @Test
     public void testRecordIsDurableBeforeSkip() throws Exception {
         setProperty(PropertyKey.CAIRO_COMMIT_MODE, "adaptive");
         // Longer than the test: only the resume itself flushes the log.
@@ -403,6 +448,39 @@ public class WalSkipRecordTest extends AbstractCairoTest {
             Assert.assertTrue(String.valueOf(error.get()), error.get() instanceof CairoException e && e.isReadOnlyAccessRefusal());
             Assert.assertEquals(2, engine.getTableSequencerAPI().lastTxn(token));
             Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(token));
+        });
+    }
+
+    @Test
+    public void testResumeDuringRoleSwitchIsRefused() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableToken token = createTable();
+            insert(1);
+            insert(2);
+            suspend(token);
+            // A demote or a promote that has not settled: the node is read-only, and may end as a primary.
+            isReplica.set(true);
+            isRoleSwitchInProgress.set(true);
+            try {
+                execute("ALTER TABLE t RESUME WAL FROM TXN 2");
+                Assert.fail();
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isReadOnlyAccessRefusal());
+            }
+            Assert.assertEquals(2, engine.getTableSequencerAPI().lastTxn(token));
+            Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(token));
+            // A plain RESUME WAL skips nothing.
+            execute("ALTER TABLE t RESUME WAL");
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(token));
+
+            // Settled as the primary it was: the skip is recorded.
+            suspend(token);
+            isReplica.set(false);
+            isRoleSwitchInProgress.set(false);
+            execute("ALTER TABLE t RESUME WAL FROM TXN 2");
+            assertRecords(token, 3, 1, 1);
+            drainWalQueue();
+            assertIds(2);
         });
     }
 
