@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Before;
 import org.junit.Test;
@@ -37,6 +38,79 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
         super.setUp();
         setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MIN_ROWS, 1);
         setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MAX_ROWS, 2);
+    }
+
+    @Test
+    public void testBoundTimestampsNarrowSlaveScanByStaticRange() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO master VALUES
+                        ('a', '2024-01-01T00:00:00.000000Z'),
+                        ('a', '2024-01-01T12:00:00.000000Z'),
+                        ('a', '2024-01-02T12:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO slave VALUES
+                        ('a', 1.0, '2023-12-31T22:59:59.999999Z'),
+                        ('a', 2.0, '2023-12-31T23:00:00.000000Z'),
+                        ('a', 4.0, '2024-01-01T11:30:00.000000Z'),
+                        ('a', 8.0, '2024-01-01T12:00:00.000000Z'),
+                        ('a', 16.0, '2024-01-02T11:30:00.000000Z')
+                    """);
+            final String day = "m.ts IN '2024-01-01'";
+            // the window starts an hour before a row of the master and ends at the row
+            final String dayBounds = "intervals: [(\"2023-12-31T23:00:00.000000Z\",\"2024-01-01T23:59:59.999999Z\")]";
+            final String[] narrowed = {
+                    "(m.ts = $1 OR m.ts = $2) AND " + day,
+                    day + " AND (m.ts = $1 OR m.ts = $2)",
+                    "m.ts IN ($1, $2) AND m.ts >= '2024-01-01' AND m.ts < '2024-01-02'",
+                    "m.ts >= $1 AND m.ts <= $2 AND " + day,
+            };
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
+                for (String on : new String[]{"", " ON (m.sym = s.sym)"}) {
+                    final String query = "SELECT m.ts, sum(s.val) agg FROM master m WINDOW JOIN slave s" + on
+                            + " RANGE BETWEEN 1 HOUR PRECEDING AND 0 HOUR FOLLOWING EXCLUDE PREVAILING WHERE ";
+                    for (String predicate : narrowed) {
+                        bindVariableService.clear();
+                        bindVariableService.setTimestamp(0, MicrosTimestampDriver.floor("2024-01-01T00:00:00.000000Z"));
+                        bindVariableService.setTimestamp(1, MicrosTimestampDriver.floor("2024-01-01T12:00:00.000000Z"));
+                        assertQuery(query + predicate + " ORDER BY m.ts")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .timestamp("ts")
+                                .withPlanContaining("Interval forward scan on: slave\n", dayBounds)
+                                .returns("""
+                                        ts\tagg
+                                        2024-01-01T00:00:00.000000Z\t2.0
+                                        2024-01-01T12:00:00.000000Z\t12.0
+                                        """);
+                    }
+                    // a bound row outside of the static range is no row of the master's scan
+                    bindVariableService.setTimestamp(1, MicrosTimestampDriver.floor("2024-01-02T12:00:00.000000Z"));
+                    assertQuery(query + narrowed[0] + " ORDER BY m.ts")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .returns("ts\tagg\n2024-01-01T00:00:00.000000Z\t2.0\n");
+                    // no static range bounds the master
+                    for (String predicate : new String[]{"(m.ts = $1 OR m.ts = $2)", "(m.ts = $1 AND " + day + " OR m.ts = $2)"}) {
+                        assertQuery(query + predicate + " ORDER BY m.ts")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .timestamp("ts")
+                                .withPlanNotContaining("Interval forward scan on: slave")
+                                .returns("""
+                                        ts\tagg
+                                        2024-01-01T00:00:00.000000Z\t2.0
+                                        2024-01-02T12:00:00.000000Z\t16.0
+                                        """);
+                    }
+                }
+            }
+        });
     }
 
     @Test

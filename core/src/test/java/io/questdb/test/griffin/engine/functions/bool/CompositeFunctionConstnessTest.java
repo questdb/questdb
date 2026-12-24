@@ -38,6 +38,7 @@ import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
+import io.questdb.griffin.engine.functions.bool.EagerAndFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.OrFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.IntList;
@@ -100,6 +101,88 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
         Assert.assertSame(rcLeaf, invokeBinary(factory, args, positions, rcLeaf, BooleanConstant.TRUE));
         Assert.assertSame(BooleanConstant.FALSE, invokeBinary(factory, args, positions, BooleanConstant.FALSE, new StubBooleanFunction(false, true, true)));
         Assert.assertSame(BooleanConstant.FALSE, invokeBinary(factory, args, positions, new StubBooleanFunction(false, true, true), BooleanConstant.FALSE));
+    }
+
+    @Test
+    public void testAndOfManyConjuncts() {
+        final AndFunctionFactory factory = new AndFunctionFactory();
+        final String kinds = "FTftr";
+        for (int arity = 3; arity <= 9; arity++) {
+            // every shape of up to 6 conjuncts and as many of each longer list, with each kind at each position
+            final int step = arity < 7 ? 1 : (int) Math.pow(kinds.length(), arity - 6) + 1;
+            for (int code = 0, n = (int) Math.pow(kinds.length(), arity); code < n; code += step) {
+                // F and T are constants, f and t values read from a row, and r a runtime constant that is true
+                final StringBuilder sb = new StringBuilder();
+                for (int i = 0, rest = code; i < arity; i++, rest /= kinds.length()) {
+                    sb.append(kinds.charAt(rest % kinds.length()));
+                }
+                final String shape = sb.toString();
+                final String variables = shape.replace("T", "");
+                final IntList reads = new IntList();
+                final int[] closeCounts = new int[arity];
+                final Function and = factory.newInstance(0, recordingArgs(shape, reads, closeCounts), null, configuration, sqlExecutionContext);
+                if (shape.indexOf('F') > -1) {
+                    Assert.assertSame(shape, BooleanConstant.FALSE, and);
+                } else if (variables.isEmpty()) {
+                    Assert.assertSame(shape, BooleanConstant.TRUE, and);
+                } else {
+                    Assert.assertFalse(shape, and.isConstant());
+                    Assert.assertEquals(shape, variables.replace("r", "").isEmpty(), and.isRuntimeConstant());
+                    Assert.assertEquals(shape, variables.length() * Function.COMPLEXITY_COLUMN, and.getComplexity());
+                    if (variables.length() > 1) {
+                        Assert.assertEquals(shape, Function.COMPLEXITY_NONE, and.getOwnComplexity());
+                    }
+                    Assert.assertEquals(shape, variables.indexOf('f') < 0, and.getBool(null));
+                    // reads the conjuncts in order up to the first that is false
+                    final int firstFalse = shape.indexOf('f');
+                    final String read = (firstFalse < 0 ? shape : shape.substring(0, firstFalse + 1)).replace("T", "");
+                    Assert.assertEquals(shape, read.length(), reads.size());
+                    for (int i = 0, position = -1; i < reads.size(); i++) {
+                        do {
+                            position++;
+                        } while (shape.charAt(position) == 'T');
+                        Assert.assertEquals(shape, position, reads.getQuick(i));
+                    }
+                    Misc.free(and);
+                }
+                for (int i = 0; i < arity; i++) {
+                    Assert.assertEquals(shape + ", argument=" + i, 1, closeCounts[i]);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testAndOfNestedConjunctions() {
+        final AndFunctionFactory factory = new AndFunctionFactory();
+        // nested conjunctions of each size join the conjuncts around them
+        for (int nestedSize : new int[]{2, 3, 4, 5, 6, 14, 15, 30}) {
+            for (int falseAt = -1; falseAt < nestedSize + 2; falseAt++) {
+                final StringBuilder shape = new StringBuilder("t".repeat(nestedSize + 2));
+                if (falseAt > -1) {
+                    shape.setCharAt(falseAt, 'f');
+                }
+                final IntList reads = new IntList();
+                final int[] closeCounts = new int[shape.length()];
+                final ObjList<Function> leaves = recordingArgs(shape.toString(), reads, closeCounts);
+                final ObjList<Function> nested = new ObjList<>();
+                nested.addAll(leaves, 1, nestedSize + 1);
+                final ObjList<Function> args = new ObjList<>();
+                args.add(leaves.getQuick(0));
+                args.add(factory.newInstance(0, nested, null, configuration, sqlExecutionContext));
+                args.add(leaves.getLast());
+                final Function and = factory.newInstance(0, args, null, configuration, sqlExecutionContext);
+                final ObjList<Function> conjuncts = new ObjList<>();
+                AndFunctionFactory.collectConjuncts(and, conjuncts);
+                Assert.assertEquals(leaves, conjuncts);
+                Assert.assertEquals(falseAt < 0, and.getBool(null));
+                Assert.assertEquals(falseAt < 0 ? shape.length() : falseAt + 1, reads.size());
+                Misc.free(and);
+                for (int closeCount : closeCounts) {
+                    Assert.assertEquals(1, closeCount);
+                }
+            }
+        }
     }
 
     @Test
@@ -226,6 +309,31 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
                 mixed.add(i == falsePos ? raFalse : raTrue);
             }
             Assert.assertFalse("falsePos=" + falsePos, new StubMultiArgBooleanFunctionA(mixed).supportsRandomAccess());
+        }
+    }
+
+    @Test
+    public void testEagerAndReadsEveryConjunct() throws Exception {
+        for (int arity = 2; arity <= 6; arity++) {
+            for (int falseMask = 0; falseMask < 1 << arity; falseMask++) {
+                final StringBuilder shape = new StringBuilder();
+                for (int i = 0; i < arity; i++) {
+                    shape.append((falseMask & 1 << i) != 0 ? 'f' : 't');
+                }
+                final IntList reads = new IntList();
+                final int[] closeCounts = new int[arity];
+                final Function and = EagerAndFunctionFactory.DESCRIPTOR.getFactory().newInstance(
+                        0, recordingArgs(shape.toString(), reads, closeCounts), null, configuration, sqlExecutionContext);
+                Assert.assertEquals(falseMask == 0, and.getBool(null));
+                Assert.assertEquals(arity, reads.size());
+                for (int i = 0; i < arity; i++) {
+                    Assert.assertEquals(i, reads.getQuick(i));
+                }
+                Misc.free(and);
+                for (int closeCount : closeCounts) {
+                    Assert.assertEquals(1, closeCount);
+                }
+            }
         }
     }
 
@@ -510,6 +618,34 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
                 Assert.assertEquals("mask=" + mask, 0, leftCalls[0]);
             }
         }
+    }
+
+    /**
+     * A function for each letter of the shape: F and T are constants, f and t are neither constant nor runtime constant,
+     * and r is a runtime constant that is true. Each records its index in {@code reads} when read, and counts in
+     * {@code closeCounts} how many times it was closed.
+     */
+    private static ObjList<Function> recordingArgs(String shape, IntList reads, int[] closeCounts) {
+        final ObjList<Function> args = new ObjList<>();
+        for (int i = 0, n = shape.length(); i < n; i++) {
+            final int index = i;
+            final char kind = shape.charAt(i);
+            args.add(new StubBooleanFunction(Character.isUpperCase(kind), kind == 'r', kind != 'F' && kind != 'f') {
+                @Override
+                public void close() {
+                    closeCounts[index]++;
+                }
+
+                @Override
+                public boolean getBool(Record rec) {
+                    if (!isConstant()) {
+                        reads.add(index);
+                    }
+                    return super.getBool(rec);
+                }
+            });
+        }
+        return args;
     }
 
     private Function invokeBinary(
