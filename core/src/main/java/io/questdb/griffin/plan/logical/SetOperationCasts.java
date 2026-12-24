@@ -199,7 +199,7 @@ public final class SetOperationCasts {
 
         if (tagA == INTERVAL || tagB == INTERVAL) {
             if (tagA == INTERVAL && tagB == INTERVAL) {
-                return getUnionIntervalType(typeA, typeB);
+                return Math.max(typeA, typeB);
             }
             if (tagA == INTERVAL && tagB == NULL) {
                 return typeA;
@@ -302,24 +302,6 @@ public final class SetOperationCasts {
         if (!isSupportedCast(fromTag, fromType, toTag, toType)) {
             throw SqlException.unsupportedCast(position, column, fromType, toType);
         }
-    }
-
-    /**
-     * Returns the type of a set operation's column whose branches are the INTERVAL types {@code typeA} and
-     * {@code typeB}. Timestamp intervals of different precision widen to the nanosecond one, as TIMESTAMP does, and the
-     * generator converts the bounds of the microsecond branch. A raw {@code lo:hi} range has no time unit, so it and a
-     * timestamp interval meet as text, which each branch renders in its own type.
-     */
-    private static int getUnionIntervalType(int typeA, int typeB) {
-        if (typeA == typeB) {
-            return typeA;
-        }
-        if (typeA == INTERVAL_RAW || typeB == INTERVAL_RAW) {
-            return STRING;
-        }
-        assert (typeA == INTERVAL_TIMESTAMP_MICRO || typeA == INTERVAL_TIMESTAMP_NANO)
-                && (typeB == INTERVAL_TIMESTAMP_MICRO || typeB == INTERVAL_TIMESTAMP_NANO);
-        return INTERVAL_TIMESTAMP_NANO;
     }
 
     private static int getWideningType(LogicalPlan branch, int index) {

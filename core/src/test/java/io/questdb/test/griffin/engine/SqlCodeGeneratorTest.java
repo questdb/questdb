@@ -8926,9 +8926,9 @@ public class SqlCodeGeneratorTest extends AbstractCairoTest {
                 {nano, nano, nano},
                 // timestamp intervals widen to nanoseconds, as TIMESTAMP does
                 {micro, nano, nano},
-                // a raw lo:hi range has no time unit, so it meets a timestamp interval as text
-                {raw, micro, ColumnType.STRING},
-                {raw, nano, ColumnType.STRING},
+                // a raw lo:hi range has no time unit: validateCast() rejects its cast to this type
+                {raw, micro, micro},
+                {raw, nano, nano},
                 {raw, ColumnType.NULL, raw},
                 {micro, ColumnType.NULL, micro},
                 {nano, ColumnType.NULL, nano},

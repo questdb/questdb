@@ -2361,27 +2361,24 @@ public class UnionAllCastTest extends AbstractCairoTest {
 
     @Test
     public void testIntervalRawIntervalTimestamp() throws Exception {
-        // a raw lo:hi range has no time unit: it and a timestamp interval meet as text,
-        // each rendered in its own type
-        assertQuery("""
-                select i, typeOf(i) t from (
-                  select 1:3 i
-                  union all
-                  select interval('2024-01-01T00:00:00.000001Z'::timestamp, '2024-01-02T00:00:00.000002Z'::timestamp) i
-                  union all
-                  select interval('2024-01-03T00:00:00.000000003Z'::timestamp_ns, '2024-01-04T00:00:00.000000004Z'::timestamp_ns) i
-                  union all
-                  select 5:7 i
-                )""")
-                .expectSize()
-                .noRandomAccess()
-                .returns("""
-                        i\tt
-                        ('1', '3')\tSTRING
-                        ('2024-01-01T00:00:00.000Z', '2024-01-02T00:00:00.000Z')\tSTRING
-                        ('2024-01-03T00:00:00.000Z', '2024-01-04T00:00:00.000Z')\tSTRING
-                        ('5', '7')\tSTRING
-                        """);
+        // A raw lo:hi range has no time unit, so it has no type in common with a timestamp interval,
+        // and every set operation rejects the two. They must not meet as text instead: the text of an
+        // interval ends at the millisecond, so UNION, EXCEPT and INTERSECT would take different
+        // intervals for the same one, also when a UNION ALL inside them made the text.
+        final String raw = "select 1:3 i";
+        final String[] intervals = {
+                "select interval('2024-01-01T00:00:00.000001Z'::timestamp, '2024-01-02T00:00:00.000002Z'::timestamp) i",
+                "select interval('2024-01-01T00:00:00.000000003Z'::timestamp_ns, '2024-01-02T00:00:00.000000004Z'::timestamp_ns) i",
+        };
+        final String message = "unsupported cast [column=i, from=INTERVAL, to=INTERVAL]";
+        for (String interval : intervals) {
+            for (String operation : new String[]{" union ", " union all ", " except ", " except all ", " intersect ", " intersect all "}) {
+                // the error points at the branch with the raw range
+                assertQuery(raw + operation + interval).fails(0, message);
+                assertQuery(interval + operation + raw).fails(interval.length() + operation.length(), message);
+                assertQuery("(" + raw + " union all " + interval + ")" + operation + interval).fails(1, message);
+            }
+        }
     }
 
     @Test
