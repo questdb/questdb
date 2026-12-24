@@ -35,9 +35,13 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.Job;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.FilesFacadeImpl;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -46,6 +50,7 @@ import org.junit.Test;
 import java.io.File;
 import java.nio.file.Files;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
 
@@ -117,10 +122,16 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
                     Assert.assertEquals(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE, rwTracker.getMaxReadOnlyPartitionCeil());
 
                     // Before WAL apply, lv_ro must not emit the unapplied row targeting read-only day 1.
-                    assertQueryOnEngine(coldEngine, ctx, "SELECT ts, k, v, total FROM lv_ro", """
-                            ts\tk\tv\ttotal
-                            2024-01-01T01:00:00.000000Z\ta\t10\t10.0
-                            """);
+                    assertQuery("SELECT ts, k, v, total FROM lv_ro")
+                            .withEngine(coldEngine)
+                            .withContext(ctx)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    ts\tk\tv\ttotal
+                                    2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                    """);
 
                     // Apply WAL (base_ro drops v=999), then refresh and verify lv_ro still excludes v=999
                     // while lv_rw emits v=25 normally.
@@ -130,16 +141,81 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
                     }
                     drainWalQueue(coldEngine);
 
-                    assertQueryOnEngine(coldEngine, ctx, "SELECT ts, k, v, total FROM lv_ro", """
-                            ts\tk\tv\ttotal
-                            2024-01-01T01:00:00.000000Z\ta\t10\t10.0
-                            """);
-                    assertQueryOnEngine(coldEngine, ctx, "SELECT ts, k, v, total FROM lv_rw", """
-                            ts\tk\tv\ttotal
-                            2024-01-01T01:00:00.000000Z\ta\t10\t10.0
-                            2024-01-01T02:00:00.000000Z\ta\t25\t35.0
-                            """);
+                    assertQuery("SELECT ts, k, v, total FROM lv_ro")
+                            .withEngine(coldEngine)
+                            .withContext(ctx)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    ts\tk\tv\ttotal
+                                    2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                    """);
+                    assertQuery("SELECT ts, k, v, total FROM lv_rw")
+                            .withEngine(coldEngine)
+                            .withContext(ctx)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    ts\tk\tv\ttotal
+                                    2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                    2024-01-01T02:00:00.000000Z\ta\t25\t35.0
+                                    """);
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testDownstreamEventAllowsLeadAfterAppliedNonSealingEvents() throws Exception {
+        assertMemoryLeak(() -> {
+            final long day1 = MicrosTimestampDriver.floor("2024-01-01");
+            final byte partitionDropType = 66;
+            final byte partitionConversionLicenceType = 67;
+            currentMicros = day1;
+
+            execute("CREATE TABLE base_ds_ok (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE LIVE VIEW lv_ds_ok FLUSH EVERY 60s START FROM BEGINNING AS "
+                    + "SELECT ts, k, v, sum(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 7 DAYS PRECEDING AND CURRENT ROW) AS total FROM base_ds_ok");
+            execute("INSERT INTO base_ds_ok VALUES ('2024-01-01T01:00:00', 'a', 10)");
+            drainWalQueue();
+
+            final TableToken baseToken = engine.verifyTableName("base_ds_ok");
+            try (LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(refreshJob);
+                drainWalQueue();
+
+                final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(baseToken);
+                // Sequence two non-sealing downstream events (types 66 & 67) followed by a DATA commit.
+                try (WalWriter walWriter = engine.getWalWriter(baseToken)) {
+                    walWriter.appendCustomEvent(partitionDropType, mem -> mem.putLong(day1));
+                    walWriter.appendCustomEvent(partitionConversionLicenceType, mem -> mem.putLong(day1));
+                }
+                execute("INSERT INTO base_ds_ok VALUES ('2024-01-01T02:00:00', 'a', 20)");
+
+                // Simulate apply having processed both non-sealing downstream events (txns 2 & 3)
+                // without creating any read-only partition (ceil stays NONE).
+                tracker.setMaxReadOnlyPartitionCeil(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE);
+                tracker.updateWriterTxns(3L, 4L);
+
+                currentMicros += Micros.SECOND_MICROS;
+                while (refreshJob.run(Job.RUNNING_STATUS)) {
+                }
+
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv_ds_ok");
+                Assert.assertNotNull(instance);
+                Assert.assertEquals("applied non-sealing downstream events must allow lead drain of subsequent DATA",
+                        1L, instance.getLeadRowCount());
+                assertQuery("SELECT ts, k, v, total FROM lv_ds_ok")
+                        .timestamp("ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tk\tv\ttotal
+                                2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                2024-01-01T02:00:00.000000Z\ta\t20\t30.0
+                                """);
             }
         });
     }
@@ -171,7 +247,9 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
                 final AtomicBoolean armed = new AtomicBoolean();
                 final AtomicBoolean afterIsReadOnlyCheck = new AtomicBoolean();
                 final AtomicBoolean writerTxnCheckedInDrain = new AtomicBoolean();
+                final AtomicBoolean ceilCheckedAfterWriterTxnInDrain = new AtomicBoolean();
                 final AtomicBoolean invertedReadOrder = new AtomicBoolean();
+                final AtomicBoolean publishOnWriterTxnCheck = new AtomicBoolean();
                 final SeqTxnTracker raceTracker = new SeqTxnTracker(configuration) {
                     @Override
                     public long getMaxReadOnlyPartitionCeil() {
@@ -184,6 +262,8 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
                                 // Simulate concurrent apply publishing ceil then writerTxn between the two reads.
                                 setMaxReadOnlyPartitionCeil(day2);
                                 updateWriterTxns(2L, 2L);
+                            } else {
+                                ceilCheckedAfterWriterTxnInDrain.set(true);
                             }
                         }
                         return ceil;
@@ -193,6 +273,13 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
                     public long getWriterTxn() {
                         if (armed.get() && afterIsReadOnlyCheck.get()) {
                             writerTxnCheckedInDrain.set(true);
+                            if (publishOnWriterTxnCheck.compareAndSet(true, false)) {
+                                // Simulate ApplyWal2TableJob completing txn 2 concurrently after
+                                // isReadOnlyPartitionBase returned false, right before drainBaseWal
+                                // inspects writerTxn and then maxReadOnlyPartitionCeil.
+                                setMaxReadOnlyPartitionCeil(day2);
+                                updateWriterTxns(2L, 3L);
+                            }
                         }
                         return super.getWriterTxn();
                     }
@@ -231,18 +318,119 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
                                 2024-01-01T01:00:00.000000Z\ta\t10\t10.0
                                 """);
 
-                // Now simulate ApplyWal2TableJob having completed txn 2 (ceil=day2 published before writerTxn=2):
-                // drainBaseWal reads writerTxn=2 >= 2, then reads ceil=day2 > latestSeenTs and still breaks before txn 3.
-                raceTracker.setMaxReadOnlyPartitionCeil(day2);
-                raceTracker.updateWriterTxns(2L, 2L);
+                // Phase 2: leave ceil=NONE so isReadOnlyPartitionBase returns false and refreshInstance
+                // enters drainBaseWal; then concurrently publish ceil=day2 and writerTxn=2 right when
+                // drainBaseWal checks writerTxn on txn 2. drainBaseWal must proceed to read ceil=day2,
+                // see isReadOnlyCeilAboveFrontier == true, and break before txn 3 (v=999).
                 afterIsReadOnlyCheck.set(false);
                 writerTxnCheckedInDrain.set(false);
-                // Keep lead-path entry by checking through isReadOnlyPartitionBase directly: since ceil=day2
-                // is already above latestSeenTs, isReadOnlyPartitionBase routes through applied base too.
-                currentMicros += Micros.SECOND_MICROS;
-                refreshJob.run(Job.RUNNING_STATUS);
-                Assert.assertEquals(0L, instance.getLeadRowCount());
+                ceilCheckedAfterWriterTxnInDrain.set(false);
+                publishOnWriterTxnCheck.set(true);
+                // Advance past the apply-lag deferral deadline armed by Phase 1 while staying inside FLUSH EVERY 60s,
+                // and re-notify so the job drives the view to unapplied seqTxn 3 rather than stopping at writerTxn 1.
+                final long deferUntilUs = instance.getApplyLagDeferUntilUs();
+                if (deferUntilUs != Numbers.LONG_NULL && currentMicros <= deferUntilUs) {
+                    currentMicros = deferUntilUs + Micros.MILLI_MICROS;
+                } else {
+                    currentMicros += Micros.SECOND_MICROS;
+                }
+                engine.notifyLiveViewBaseTableCommit(baseToken, 3L);
+                armed.set(true);
+                try {
+                    refreshJob.run(Job.RUNNING_STATUS);
+                } finally {
+                    armed.set(false);
+                }
+
+                Assert.assertTrue("phase 2 must enter drainBaseWal and check writerTxn", writerTxnCheckedInDrain.get());
+                Assert.assertTrue("phase 2 must read maxReadOnlyPartitionCeil after writerTxn in drainBaseWal",
+                        ceilCheckedAfterWriterTxnInDrain.get());
+                Assert.assertEquals("phantom row from txn 3 must not enter lead tier after concurrent seal",
+                        0L, instance.getLeadRowCount());
                 assertQuery("SELECT ts, k, v, total FROM lv_d4")
+                        .timestamp("ts")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                ts\tk\tv\ttotal
+                                2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testDownstreamEventStopsLeadOnConcurrentPendingReadOnlySkip() throws Exception {
+        assertMemoryLeak(() -> {
+            final long day1 = MicrosTimestampDriver.floor("2024-01-01");
+            final byte downstreamTxnType = 64;
+            currentMicros = day1;
+
+            execute("CREATE TABLE base_ds_skip (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE LIVE VIEW lv_ds_skip FLUSH EVERY 60s START FROM BEGINNING AS "
+                    + "SELECT ts, k, v, sum(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 7 DAYS PRECEDING AND CURRENT ROW) AS total FROM base_ds_skip");
+            execute("INSERT INTO base_ds_skip VALUES ('2024-01-01T01:00:00', 'a', 10)");
+            drainWalQueue();
+
+            final TableToken baseToken = engine.verifyTableName("base_ds_skip");
+            try (LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(refreshJob);
+                drainWalQueue();
+
+                final AtomicBoolean armed = new AtomicBoolean();
+                final AtomicBoolean afterIsReadOnlyCheck = new AtomicBoolean();
+                final AtomicBoolean checkedCeilInDrain = new AtomicBoolean();
+                final AtomicBoolean publishSkipOnDrain = new AtomicBoolean(true);
+                final SeqTxnTracker raceTracker = new SeqTxnTracker(configuration) {
+                    @Override
+                    public long getMaxReadOnlyPartitionCeil() {
+                        final long ceil = super.getMaxReadOnlyPartitionCeil();
+                        if (armed.get()) {
+                            if (!afterIsReadOnlyCheck.get()) {
+                                afterIsReadOnlyCheck.set(true);
+                            } else {
+                                checkedCeilInDrain.set(true);
+                            }
+                        }
+                        return ceil;
+                    }
+
+                    @Override
+                    public long getWriterTxn() {
+                        if (armed.get() && afterIsReadOnlyCheck.get() && publishSkipOnDrain.compareAndSet(true, false)) {
+                            // Simulate concurrent seal + read-only skip + clear while drainBaseWal is in flight:
+                            // ceil is back to NONE, but readOnlySkippedSeqTxn=2 > lastProcessedSeqTxn=1.
+                            recordReadOnlySkipped(2L);
+                            updateWriterTxns(2L, 3L);
+                        }
+                        return super.getWriterTxn();
+                    }
+                };
+                raceTracker.initTxns(1L, 1L, false);
+                raceTracker.setMaxReadOnlyPartitionCeil(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE);
+                raceTracker.recordApplied(1L, 1L, false);
+                engine.getTableSequencerAPI().setTxnTracker(baseToken, raceTracker);
+
+                try (WalWriter walWriter = engine.getWalWriter(baseToken)) {
+                    walWriter.appendCustomEvent(downstreamTxnType, mem -> mem.putLong(day1));
+                }
+                execute("INSERT INTO base_ds_skip VALUES ('2024-01-01T02:00:00', 'a', 999)");
+
+                currentMicros += Micros.SECOND_MICROS;
+                armed.set(true);
+                try {
+                    refreshJob.run(Job.RUNNING_STATUS);
+                } finally {
+                    armed.set(false);
+                }
+
+                Assert.assertTrue("drainBaseWal must check maxReadOnlyPartitionCeil before hasPendingReadOnlySkip",
+                        checkedCeilInDrain.get());
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv_ds_skip");
+                Assert.assertNotNull(instance);
+                Assert.assertEquals("phantom row from txn 3 must not enter lead tier when hasPendingReadOnlySkip triggers",
+                        0L, instance.getLeadRowCount());
+                assertQuery("SELECT ts, k, v, total FROM lv_ds_skip")
                         .timestamp("ts")
                         .noLeakCheck()
                         .expectSize()
@@ -389,6 +577,326 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
                                 k\tv\ttotal\tts
                                 f\t1\t1.0\t2020-01-01T01:00:00.000000Z
                                 """);
+            }
+        });
+    }
+
+    @Test
+    public void testPostRestartClearAfterPreRestartReadOnlySkipExcludesDroppedRow() throws Exception {
+        assertMemoryLeak(() -> {
+            final long day1 = MicrosTimestampDriver.floor("2024-01-01");
+            currentMicros = day1;
+
+            final File coldRoot = temp.newFolder();
+            final CairoConfiguration coldConfig = new DefaultTestCairoConfiguration(coldRoot.getAbsolutePath()) {
+                @Override
+                public MicrosecondClock getMicrosecondClock() {
+                    return () -> currentMicros;
+                }
+            };
+
+            try (CairoEngine warmEngine = new CairoEngine(coldConfig)) {
+                warmEngine.load();
+                warmEngine.buildViewGraphs();
+                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(warmEngine);
+                     LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, warmEngine, 1)) {
+                    for (String suffix : new String[]{"drop", "trunc", "force"}) {
+                        warmEngine.execute("CREATE TABLE base_post_" + suffix + " (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                        warmEngine.execute("CREATE LIVE VIEW lv_post_" + suffix + " FLUSH EVERY 60s START FROM BEGINNING AS "
+                                + "SELECT ts, k, v, sum(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 7 DAYS PRECEDING AND CURRENT ROW) AS total FROM base_post_" + suffix + " WHERE k = 'a'", ctx);
+                        warmEngine.execute("INSERT INTO base_post_" + suffix + " VALUES ('2024-01-01T01:00:00', 'a', 10), ('2024-01-02T01:00:00', 'b', 20)", ctx);
+                    }
+                    drainWalQueue(warmEngine);
+                    for (String suffix : new String[]{"drop", "trunc", "force"}) {
+                        attachPartitionSoftLink(warmEngine, ctx, "base_post_" + suffix, "2024-01-01");
+                    }
+
+                    // Initial refresh while day 1 is already read-only.
+                    currentMicros += 2 * Micros.SECOND_MICROS;
+                    while (refreshJob.run(Job.RUNNING_STATUS)) {
+                    }
+                    drainWalQueue(warmEngine);
+
+                    // Pre-restart DATA commit targeting read-only day 1 is applied and dropped,
+                    // BEFORE LiveViewRefreshJob refreshes, while day 1 stays read-only across shutdown.
+                    for (String suffix : new String[]{"drop", "trunc", "force"}) {
+                        warmEngine.execute("INSERT INTO base_post_" + suffix + " VALUES ('2024-01-01T02:00:00', 'a', 999)", ctx);
+                    }
+                    drainWalQueue(warmEngine);
+                }
+            }
+
+            // Cold restart: clear the read-only partition post-restart via DROP PARTITION, TRUNCATE,
+            // and non-WAL FORCE DROP PARTITION BEFORE LiveViewRefreshJob's first refresh.
+            try (CairoEngine coldEngine = new CairoEngine(coldConfig)) {
+                coldEngine.load();
+                coldEngine.buildViewGraphs();
+
+                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(coldEngine);
+                     LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, coldEngine, 1)) {
+                    coldEngine.execute("ALTER TABLE base_post_drop DROP PARTITION LIST '2024-01-01'", ctx);
+                    coldEngine.execute("TRUNCATE TABLE base_post_trunc", ctx);
+                    drainWalQueue(coldEngine);
+                    // FORCE DROP runs directly on TableWriter without any WAL entry or prior tracker lookup.
+                    coldEngine.execute("ALTER TABLE base_post_force FORCE DROP PARTITION LIST '2024-01-01'", ctx);
+
+                    for (String suffix : new String[]{"drop", "trunc", "force"}) {
+                        final TableToken tt = coldEngine.verifyTableName("base_post_" + suffix);
+                        final SeqTxnTracker tracker = coldEngine.getTableSequencerAPI().getTxnTracker(tt);
+                        Assert.assertEquals(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE, tracker.getMaxReadOnlyPartitionCeil());
+                        Assert.assertTrue("expected lowered-ceiling signal for " + suffix, tracker.hasReadOnlyPartitionCeilLowered());
+                    }
+
+                    currentMicros += 2 * Micros.SECOND_MICROS;
+                    while (refreshJob.run(Job.RUNNING_STATUS)) {
+                    }
+                    drainWalQueue(coldEngine);
+
+                    // None of the three views may materialize the pre-restart skipped row (v=999).
+                    for (String suffix : new String[]{"drop", "trunc", "force"}) {
+                        assertQuery("SELECT ts, k, v, total FROM lv_post_" + suffix)
+                                .withEngine(coldEngine)
+                                .withContext(ctx)
+                                .timestamp("ts")
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("""
+                                        ts\tk\tv\ttotal
+                                        2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                        """);
+                        Assert.assertFalse(coldEngine.getLiveViewRegistry().getViewInstance("lv_post_" + suffix).isInvalid());
+                    }
+
+                    // Once caught up past the pre-restart range, normal lead mode resumes.
+                    coldEngine.execute("INSERT INTO base_post_drop VALUES ('2024-01-02T02:00:00', 'a', 15)", ctx);
+                    drainWalQueue(coldEngine);
+                    currentMicros += Micros.SECOND_MICROS;
+                    while (refreshJob.run(Job.RUNNING_STATUS)) {
+                    }
+                    final LiveViewInstance dropInstance = coldEngine.getLiveViewRegistry().getViewInstance("lv_post_drop");
+                    Assert.assertNotNull(dropInstance);
+                    Assert.assertEquals(1L, dropInstance.getLeadRowCount());
+                    assertQuery("SELECT ts, k, v, total FROM lv_post_drop")
+                            .withEngine(coldEngine)
+                            .withContext(ctx)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    ts\tk\tv\ttotal
+                                    2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                    2024-01-02T02:00:00.000000Z\ta\t15\t25.0
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPreRestartScanCachesSegmentAndSkipsIdleAndReplicaTicks() throws Exception {
+        assertMemoryLeak(() -> {
+            final long day1 = MicrosTimestampDriver.floor("2024-01-01");
+            currentMicros = day1;
+
+            final AtomicInteger walEventOpenCount = new AtomicInteger();
+            final AtomicBoolean countWalEventOpens = new AtomicBoolean();
+            final FilesFacade countingFf = new FilesFacadeImpl() {
+                @Override
+                public long openRO(LPSZ name) {
+                    if (countWalEventOpens.get()
+                            && Utf8s.containsAscii(name, "base_scan")
+                            && Utf8s.endsWithAscii(name, "_event")) {
+                        walEventOpenCount.incrementAndGet();
+                    }
+                    return super.openRO(name);
+                }
+            };
+
+            final File coldRoot = temp.newFolder();
+            final CairoConfiguration coldConfig = new DefaultTestCairoConfiguration(coldRoot.getAbsolutePath()) {
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return countingFf;
+                }
+
+                @Override
+                public MicrosecondClock getMicrosecondClock() {
+                    return () -> currentMicros;
+                }
+            };
+
+            try (CairoEngine warmEngine = new CairoEngine(coldConfig)) {
+                warmEngine.load();
+                warmEngine.buildViewGraphs();
+                try (SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(warmEngine);
+                     LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, warmEngine, 1)) {
+                    warmEngine.execute("CREATE TABLE base_scan (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                    warmEngine.execute("CREATE LIVE VIEW lv_scan FLUSH EVERY 60s START FROM BEGINNING AS "
+                            + "SELECT ts, k, v, sum(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 7 DAYS PRECEDING AND CURRENT ROW) AS total FROM base_scan", ctx);
+                    warmEngine.execute("CREATE TABLE base_scan_risk (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                    warmEngine.execute("CREATE LIVE VIEW lv_scan_risk FLUSH EVERY 60s START FROM BEGINNING AS "
+                            + "SELECT ts, k, v, sum(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 7 DAYS PRECEDING AND CURRENT ROW) AS total FROM base_scan_risk", ctx);
+                    warmEngine.execute("INSERT INTO base_scan VALUES ('2024-01-01T00:00:00', 'a', 1)", ctx);
+                    warmEngine.execute("INSERT INTO base_scan_risk VALUES ('2024-01-01T00:00:00', 'a', 1)", ctx);
+                    drainWalQueue(warmEngine);
+
+                    currentMicros += 2 * Micros.SECOND_MICROS;
+                    while (refreshJob.run(Job.RUNNING_STATUS)) {
+                    }
+                    drainWalQueue(warmEngine);
+
+                    // Commit 8 DATA transactions in the same WAL segment on base_scan, and 7 DATA + 1 non-DATA
+                    // (ADD COLUMN) in the same WAL segment on base_scan_risk, without refreshing the LVs.
+                    for (int i = 1; i <= 8; i++) {
+                        warmEngine.execute("INSERT INTO base_scan VALUES ('2024-01-01T00:0" + i + ":00', 'a', " + i + ")", ctx);
+                    }
+                    for (int i = 1; i <= 7; i++) {
+                        warmEngine.execute("INSERT INTO base_scan_risk VALUES ('2024-01-01T00:0" + i + ":00', 'a', " + i + ")", ctx);
+                    }
+                    warmEngine.execute("ALTER TABLE base_scan_risk ADD COLUMN extra INT", ctx);
+                    drainWalQueue(warmEngine);
+                }
+            }
+
+            // 1. Primary restart:
+            //    - On base_scan_risk (7 DATA + 1 ADD COLUMN in one segment, !flushDue): hasPreRestartReadOnlyRisk
+            //      scans all 8 commits with a SINGLE _event open (segment-cached) and returns true, so coupled
+            //      mode skips until flushDue; subsequent !flushDue ticks hit the per-instance cache with 0 opens.
+            //    - On base_scan (8 DATA commits, !flushDue): lead mode drains all 8 rows into RAM, and subsequent
+            //      idle ticks open _event 0 times.
+            try (CairoEngine coldEngine = new CairoEngine(coldConfig)) {
+                coldEngine.load();
+                coldEngine.buildViewGraphs();
+                // Initialize SeqTxnTracker.writerTxn for base tables just as CheckWalTransactionsJob does on boot.
+                drainWalQueue(coldEngine);
+                try (LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, coldEngine, 1)) {
+                    final LiveViewInstance scanInstance = coldEngine.getLiveViewRegistry().getViewInstance("lv_scan");
+                    final LiveViewInstance riskInstance = coldEngine.getLiveViewRegistry().getViewInstance("lv_scan_risk");
+                    Assert.assertNotNull(scanInstance);
+                    Assert.assertNotNull(riskInstance);
+                    // Stamp lastFlushTimeUs so !flushDue holds during the initial scan.
+                    scanInstance.setLastFlushTimeUs(currentMicros);
+                    riskInstance.setLastFlushTimeUs(currentMicros);
+
+                    // First run drives both lv_scan (into RAM lead) and lv_scan_risk (stops at !flushDue).
+                    walEventOpenCount.set(0);
+                    countWalEventOpens.set(true);
+                    try {
+                        currentMicros += Micros.SECOND_MICROS;
+                        while (refreshJob.run(Job.RUNNING_STATUS)) {
+                        }
+                    } finally {
+                        countWalEventOpens.set(false);
+                    }
+                    // lv_scan drained 8 rows into RAM lead; lv_scan_risk stayed at 0 lead rows due to pre-restart risk.
+                    Assert.assertEquals(8L, scanInstance.getLeadRowCount());
+                    Assert.assertEquals(0L, riskInstance.getLeadRowCount());
+                    Assert.assertTrue("expected cached pre-restart risk on lv_scan_risk",
+                            riskInstance.isCachedPreRestartReadOnlyRisk());
+
+                    // Subsequent ticks while !flushDue must do 0 _event opens on BOTH views:
+                    // lv_scan hits the idle (!flushDue && seqTxn <= refreshedUpTo) fast path, and
+                    // lv_scan_risk (where seqTxn > refreshedUpTo still holds!) hits the per-instance cache.
+                    walEventOpenCount.set(0);
+                    countWalEventOpens.set(true);
+                    try {
+                        for (int i = 0; i < 5; i++) {
+                            currentMicros += Micros.SECOND_MICROS;
+                            refreshJob.run(Job.RUNNING_STATUS);
+                        }
+                    } finally {
+                        countWalEventOpens.set(false);
+                    }
+                    Assert.assertEquals("idle and cached-risk ticks during !flushDue must not open WAL _event files",
+                            0, walEventOpenCount.get());
+                }
+            }
+
+            // 1b. Verify segment-cached scan in isolation on base_scan_risk: scanning all 8 commits in
+            //     one WAL segment (7 DATA + 1 ADD COLUMN) opens base_scan_risk's _event file exactly ONCE.
+            try (CairoEngine riskOnlyEngine = new CairoEngine(coldConfig)) {
+                riskOnlyEngine.load();
+                riskOnlyEngine.buildViewGraphs();
+                drainWalQueue(riskOnlyEngine);
+                try (LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, riskOnlyEngine, 1)) {
+                    final LiveViewInstance scanInstance = riskOnlyEngine.getLiveViewRegistry().getViewInstance("lv_scan");
+                    final LiveViewInstance riskInstance = riskOnlyEngine.getLiveViewRegistry().getViewInstance("lv_scan_risk");
+                    Assert.assertNotNull(scanInstance);
+                    Assert.assertNotNull(riskInstance);
+                    // Suppress lv_scan (already caught up) so only lv_scan_risk runs hasPreRestartReadOnlyRisk.
+                    scanInstance.setLastFlushTimeUs(currentMicros);
+                    scanInstance.setRefreshedUpToSeqTxn(9L);
+                    riskInstance.setLastFlushTimeUs(currentMicros);
+
+                    walEventOpenCount.set(0);
+                    countWalEventOpens.set(true);
+                    try {
+                        currentMicros += Micros.SECOND_MICROS;
+                        refreshJob.run(Job.RUNNING_STATUS);
+                    } finally {
+                        countWalEventOpens.set(false);
+                    }
+                    Assert.assertEquals("segment-cached scan across 8 commits in 1 segment must open _event once",
+                            1, walEventOpenCount.get());
+                    Assert.assertTrue(riskInstance.isCachedPreRestartReadOnlyRisk());
+                }
+            }
+
+            // 2. Gap > 256 commits short-circuits BEFORE opening TransactionLogCursor / _event files.
+            try (CairoEngine gapEngine = new CairoEngine(coldConfig)) {
+                gapEngine.load();
+                gapEngine.buildViewGraphs();
+                for (String baseName : new String[]{"base_scan", "base_scan_risk"}) {
+                    final TableToken baseToken = gapEngine.verifyTableName(baseName);
+                    final SeqTxnTracker tracker = gapEngine.getTableSequencerAPI().getTxnTracker(baseToken);
+                    tracker.initTxns(300L, 300L, false);
+                    tracker.setMaxReadOnlyPartitionCeil(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE);
+                }
+
+                try (LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, gapEngine, 1)) {
+                    for (String lvName : new String[]{"lv_scan", "lv_scan_risk"}) {
+                        final LiveViewInstance instance = gapEngine.getLiveViewRegistry().getViewInstance(lvName);
+                        Assert.assertNotNull(instance);
+                        instance.setLastFlushTimeUs(currentMicros);
+                    }
+
+                    walEventOpenCount.set(0);
+                    countWalEventOpens.set(true);
+                    try {
+                        for (int i = 0; i < 3; i++) {
+                            currentMicros += Micros.SECOND_MICROS;
+                            refreshJob.run(Job.RUNNING_STATUS);
+                        }
+                    } finally {
+                        countWalEventOpens.set(false);
+                    }
+                    Assert.assertEquals("gap > 256 must short-circuit without opening WAL _event files", 0, walEventOpenCount.get());
+                }
+            }
+
+            // 3. Read-only replica must skip isReadOnlyPartitionBase completely even when flushDue == true
+            //    (maxReadOnlyPartitionCeil stays UNKNOWN for both base tables instead of probing _txn / WAL).
+            try (CairoEngine replicaEngine = new CairoEngine(coldConfig)) {
+                replicaEngine.load();
+                replicaEngine.buildViewGraphs();
+                drainWalQueue(replicaEngine);
+                final TableToken scanToken = replicaEngine.verifyTableName("base_scan");
+                final TableToken riskToken = replicaEngine.verifyTableName("base_scan_risk");
+                final SeqTxnTracker scanTracker = replicaEngine.getTableSequencerAPI().getTxnTracker(scanToken);
+                final SeqTxnTracker riskTracker = replicaEngine.getTableSequencerAPI().getTxnTracker(riskToken);
+                Assert.assertEquals(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_UNKNOWN, scanTracker.getMaxReadOnlyPartitionCeil());
+                Assert.assertEquals(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_UNKNOWN, riskTracker.getMaxReadOnlyPartitionCeil());
+
+                try (LiveViewRefreshJob replicaJob = new LiveViewRefreshJob(0, replicaEngine, 1) {
+                    @Override
+                    protected boolean prefersAppliedBaseRefresh() {
+                        return true;
+                    }
+                }) {
+                    replicaJob.run(Job.RUNNING_STATUS);
+                    Assert.assertEquals(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_UNKNOWN, scanTracker.getMaxReadOnlyPartitionCeil());
+                    Assert.assertEquals(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_UNKNOWN, riskTracker.getMaxReadOnlyPartitionCeil());
+                }
             }
         });
     }
@@ -550,18 +1058,36 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
                     drainWalQueue(coldEngine);
 
                     // None of the three views may materialize the pre-restart dropped row (v=999).
-                    assertQueryOnEngine(coldEngine, ctx, "SELECT ts, k, v, total FROM lv_cleared", """
-                            ts\tk\tv\ttotal
-                            2024-01-01T01:00:00.000000Z\ta\t10\t10.0
-                            """);
-                    assertQueryOnEngine(coldEngine, ctx, "SELECT ts, k, v, total FROM lv_empty_lag", """
-                            ts\tk\tv\ttotal
-                            """);
-                    assertQueryOnEngine(coldEngine, ctx, "SELECT ts, k, v, total FROM lv_post_apply", """
-                            ts\tk\tv\ttotal
-                            2024-01-01T01:00:00.000000Z\ta\t10\t10.0
-                            2024-01-02T02:00:00.000000Z\ta\t30\t40.0
-                            """);
+                    assertQuery("SELECT ts, k, v, total FROM lv_cleared")
+                            .withEngine(coldEngine)
+                            .withContext(ctx)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    ts\tk\tv\ttotal
+                                    2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                    """);
+                    assertQuery("SELECT ts, k, v, total FROM lv_empty_lag")
+                            .withEngine(coldEngine)
+                            .withContext(ctx)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    ts\tk\tv\ttotal
+                                    """);
+                    assertQuery("SELECT ts, k, v, total FROM lv_post_apply")
+                            .withEngine(coldEngine)
+                            .withContext(ctx)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    ts\tk\tv\ttotal
+                                    2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                    2024-01-02T02:00:00.000000Z\ta\t30\t40.0
+                                    """);
 
                     Assert.assertFalse(coldEngine.getLiveViewRegistry().getViewInstance("lv_cleared").isInvalid());
                     Assert.assertFalse(coldEngine.getLiveViewRegistry().getViewInstance("lv_empty_lag").isInvalid());
@@ -576,11 +1102,17 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
                     final LiveViewInstance clearedInstance = coldEngine.getLiveViewRegistry().getViewInstance("lv_cleared");
                     Assert.assertNotNull(clearedInstance);
                     Assert.assertEquals(1L, clearedInstance.getLeadRowCount());
-                    assertQueryOnEngine(coldEngine, ctx, "SELECT ts, k, v, total FROM lv_cleared", """
-                            ts\tk\tv\ttotal
-                            2024-01-01T01:00:00.000000Z\ta\t10\t10.0
-                            2024-01-02T02:00:00.000000Z\ta\t15\t25.0
-                            """);
+                    assertQuery("SELECT ts, k, v, total FROM lv_cleared")
+                            .withEngine(coldEngine)
+                            .withContext(ctx)
+                            .timestamp("ts")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    ts\tk\tv\ttotal
+                                    2024-01-01T01:00:00.000000Z\ta\t10\t10.0
+                                    2024-01-02T02:00:00.000000Z\ta\t15\t25.0
+                                    """);
                 }
             }
         });
@@ -600,10 +1132,17 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
         Assert.assertEquals(ceil, tracker.getMaxReadOnlyPartitionCeil());
 
         // Authoritative writer publication overwrites any value and blocks later init calls.
+        Assert.assertFalse(tracker.hasReadOnlyPartitionCeilLowered());
         tracker.setMaxReadOnlyPartitionCeil(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE);
+        Assert.assertTrue(tracker.hasReadOnlyPartitionCeilLowered());
         Assert.assertEquals(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE, tracker.getMaxReadOnlyPartitionCeil());
         tracker.initMaxReadOnlyPartitionCeil(ceil);
         Assert.assertEquals(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE, tracker.getMaxReadOnlyPartitionCeil());
+
+        // Setting UNKNOWN -> NONE does not report a lowered read-only ceiling.
+        final SeqTxnTracker cleanTracker = new SeqTxnTracker(configuration);
+        cleanTracker.setMaxReadOnlyPartitionCeil(SeqTxnTracker.READ_ONLY_PARTITION_CEIL_NONE);
+        Assert.assertFalse(cleanTracker.hasReadOnlyPartitionCeilLowered());
 
         // recordReadOnlySkipped is monotonic.
         Assert.assertEquals(Numbers.LONG_NULL, tracker.getReadOnlySkippedSeqTxn());
@@ -613,12 +1152,6 @@ public class LiveViewReadOnlyPartitionTest extends AbstractLiveViewTest {
         Assert.assertEquals(5L, tracker.getReadOnlySkippedSeqTxn());
         tracker.recordReadOnlySkipped(8L);
         Assert.assertEquals(8L, tracker.getReadOnlySkippedSeqTxn());
-    }
-
-    private void assertQueryOnEngine(CairoEngine targetEngine, SqlExecutionContext ctx, String sql, String expected) throws Exception {
-        sink.clear();
-        targetEngine.print(sql, sink, ctx);
-        TestUtils.assertEquals(expected, sink);
     }
 
     private void attachPartitionSoftLink(String tableName, String partitionName) throws Exception {

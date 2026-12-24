@@ -19821,15 +19821,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     /**
      * Refreshes the metadata cache's has-parquet-partitions flag only on a flip: its write lock is global.
      */
-    private void publishMaxReadOnlyPartitionCeil() {
-        if (tableToken.isWal()) {
-            final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTrackerIfExists(tableToken);
-            if (tracker != null) {
-                tracker.setMaxReadOnlyPartitionCeil(txWriter.getMaxReadOnlyPartitionCeil());
-            }
-        }
-    }
-
     private void publishHasParquetPartitions() {
         final boolean hasParquetPartitions = txWriter.hasParquetPartitions();
         if (hasParquetPartitions != hasNotifiedParquetPartitions) {
@@ -19837,6 +19828,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 metadataRW.setHasParquetPartitions(tableToken, hasParquetPartitions);
             }
             hasNotifiedParquetPartitions = hasParquetPartitions;
+        }
+    }
+
+    private void publishMaxReadOnlyPartitionCeil() {
+        if (publishesCommittedTxn) {
+            engine.getTableSequencerAPI().getTxnTracker(tableToken)
+                    .setMaxReadOnlyPartitionCeil(txWriter.getMaxReadOnlyPartitionCeil());
         }
     }
 

@@ -169,6 +169,12 @@ public class SeqTxnTracker {
     // Volatile because fireWaiters() and registerWaiter() can race. See comments there
     private volatile boolean dropped;
     private volatile String errorMessage = "";
+    // Set once a previously known non-NONE maxReadOnlyPartitionCeil is lowered or cleared
+    // in this process (e.g. post-restart PARTITION_DELTA_SWITCH, DROP PARTITION, TRUNCATE,
+    // or FORCE DROP PARTITION). Written BEFORE maxReadOnlyPartitionCeil so a live view that
+    // observes the cleared ceiling also observes this flag and routes pre-restart catch-up
+    // through the applied base.
+    private volatile boolean hasReadOnlyPartitionCeilLowered;
     // Hard-suspend flag: when set, the table is excluded from WAL apply and (when
     // cairo.wal.apply.suspended.write.denied is enabled) denied WAL writes. Set by
     // ALTER TABLE ... SUSPEND WAL, cleared by ALTER TABLE ... RESUME WAL. The reloadable
@@ -285,6 +291,10 @@ public class SeqTxnTracker {
         return readOnlySkippedSeqTxn;
     }
 
+    public boolean hasReadOnlyPartitionCeilLowered() {
+        return hasReadOnlyPartitionCeilLowered;
+    }
+
     public void initMaxReadOnlyPartitionCeil(long ceil) {
         Unsafe.cas(
                 this,
@@ -301,6 +311,12 @@ public class SeqTxnTracker {
     }
 
     public void setMaxReadOnlyPartitionCeil(long ceil) {
+        final long prev = maxReadOnlyPartitionCeil;
+        if (prev != READ_ONLY_PARTITION_CEIL_UNKNOWN
+                && prev != READ_ONLY_PARTITION_CEIL_NONE
+                && (ceil == READ_ONLY_PARTITION_CEIL_NONE || ceil < prev)) {
+            hasReadOnlyPartitionCeilLowered = true;
+        }
         maxReadOnlyPartitionCeil = ceil;
     }
 

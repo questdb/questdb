@@ -102,6 +102,14 @@ public class TxSerializer {
             ));
         }
 
+        if (tx.TX_WRITER_VERSION < 0 || tx.TX_WRITER_VERSION > TX_WRITER_VERSION_CURRENT) {
+            throw new IllegalArgumentException(String.format(
+                    "unsupported TX_WRITER_VERSION [%d], supported range is [0, %d]",
+                    tx.TX_WRITER_VERSION,
+                    TX_WRITER_VERSION_CURRENT
+            ));
+        }
+
         try (
                 Path path = new Path().of(targetPath);
                 MemoryCMARW rwTxMem = Vm.getSmallCMARWInstance(ff, path.$(), MemoryTag.MMAP_DEFAULT, CairoConfiguration.O_NONE)
