@@ -75,7 +75,10 @@ public class CoveringIndexSealPurgeUnderReaderTest extends AbstractCairoTest {
     public void setUp() {
         super.setUp();
         commits = 0;
-        setCurrentMicros(0);
+        // A save point sets the index writers' txn tag itself, which would hide a commit that does not. The interval
+        // has no effect while the clock is at 0
+        setCurrentMicros(1_000_000);
+        node1.setProperty(PropertyKey.CAIRO_ADAPTIVE_EPOCH_INTERVAL, 3_600_000);
         // Classic partitions: merge-append tables take no WAL lag, and so never publish through the fast-lag path
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, false);
         node1.setProperty(PropertyKey.CAIRO_SQL_COLUMN_PURGE_RETRY_DELAY, 1);
@@ -312,6 +315,8 @@ public class CoveringIndexSealPurgeUnderReaderTest extends AbstractCairoTest {
             insert(ROWS_PER_COMMIT);
             // That insert sealed too: a save point must not hold the files it replaced until the query is open
             releaseSavePointHolds("t");
+            // A commit without a save point, right before the one under test
+            insert(ROWS_PER_COMMIT);
             assertSealKeepsFilesOfOpenQuery(() -> insert(5_000));
         });
     }
@@ -370,6 +375,8 @@ public class CoveringIndexSealPurgeUnderReaderTest extends AbstractCairoTest {
             ) {
                 Assert.assertEquals(expected.length, cursor.size());
                 seal.run();
+                // Only the query may hold the replaced files
+                releaseSavePointHolds("t");
                 runPurge(job);
                 final Set<String> replaced = new TreeSet<>(listIndexFiles());
                 Assert.assertTrue("purged under an open query, before=" + before + ", after=" + replaced, replaced.containsAll(before));
