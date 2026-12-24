@@ -195,6 +195,7 @@ public class PGMatViewRoleSwitchTest extends BasePGTest {
         final MatViewState state = viewState();
         final TableToken viewToken = viewToken();
         final CountDownLatch isPolling = new CountDownLatch(1);
+        final CountDownLatch holderCheckedFence = new CountDownLatch(1);
         final AtomicInteger readHoldsWhilePolling = new AtomicInteger(-1);
         final AtomicBoolean isWriterLocked = new AtomicBoolean();
         final AtomicBoolean isWriterDone = new AtomicBoolean();
@@ -214,7 +215,16 @@ public class PGMatViewRoleSwitchTest extends BasePGTest {
                 final Lock writeLock = engine.getRoleSwitchWriteLock();
                 if (writeLock.tryLock(DEMOTE_BOUND_SECONDS, TimeUnit.SECONDS)) {
                     isWriterLocked.set(true);
-                    writeLock.unlock();
+                    try {
+                        // Hold writeLock until holder has observed MatViewCommitFence.acquire()'s
+                        // immediate non-blocking refusal so fast statement bailout + writer unlock
+                        // cannot race ahead of holder.
+                        if (!holderCheckedFence.await(DEMOTE_BOUND_SECONDS, TimeUnit.SECONDS)) {
+                            throw new AssertionError("the latch holder did not check MatViewCommitFence");
+                        }
+                    } finally {
+                        writeLock.unlock();
+                    }
                 }
             } catch (Throwable th) {
                 helperError.compareAndSet(null, th);
@@ -227,25 +237,27 @@ public class PGMatViewRoleSwitchTest extends BasePGTest {
                 if (!isPolling.await(DEMOTE_BOUND_SECONDS, TimeUnit.SECONDS)) {
                     throw new AssertionError("the statement did not poll the busy latch");
                 }
-                // the read lock refuses new readers once the writer is pending
+                // the read lock refuses new readers once the writer is pending or holds writeLock
                 final Lock readLock = engine.getRoleSwitchReadLock();
                 while (!isWriterDone.get() && readLock.tryLock()) {
                     readLock.unlock();
                     Os.pause();
                 }
                 // MatViewCommitFence uses the non-blocking primary write gate: while a role-switch writer
-                // is pending (even with admission open) it must refuse immediately with read-only access
-                // rather than blocking on writerGate. Keep the view latch held until writer finishes so
+                // is pending or active (even with admission open) it must refuse immediately with read-only
+                // access rather than blocking on writerGate. Keep the view latch held until writer finishes so
                 // the PG-wire statement must still bail out on isRoleSwitchWaitingForCurrentReadHold().
                 try {
                     final Lock fence = MatViewCommitFence.acquire(engine);
                     fence.unlock();
-                    throw new AssertionError("expected MatViewCommitFence.acquire to refuse immediately while writer is pending");
+                    throw new AssertionError("expected MatViewCommitFence.acquire to refuse immediately while writer is pending or active");
                 } catch (io.questdb.cairo.CairoException e) {
                     if (!e.isAuthorizationError()) {
                         throw e;
                     }
                     isFenceAcquired.set(true);
+                } finally {
+                    holderCheckedFence.countDown();
                 }
                 while (!isWriterDone.get()) {
                     Os.pause();
@@ -253,6 +265,7 @@ public class PGMatViewRoleSwitchTest extends BasePGTest {
             } catch (Throwable th) {
                 helperError.compareAndSet(null, th);
             } finally {
+                holderCheckedFence.countDown();
                 try {
                     MatViewRefreshJob.finalizeAndUnlock(engine, engine.getMatViewStateStore(), viewToken, state, false);
                 } catch (Throwable th) {

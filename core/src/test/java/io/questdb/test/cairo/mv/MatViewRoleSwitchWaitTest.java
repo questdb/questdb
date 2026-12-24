@@ -439,6 +439,7 @@ public class MatViewRoleSwitchWaitTest extends AbstractCairoTest {
         final MatViewState state = viewState();
         final TableToken viewToken = viewToken();
         final CountDownLatch isPolling = new CountDownLatch(1);
+        final CountDownLatch holderCheckedFence = new CountDownLatch(1);
         final AtomicBoolean isTimeoutRequested = new AtomicBoolean();
         final AtomicBoolean isWriterLocked = new AtomicBoolean();
         final AtomicBoolean isWriterDone = new AtomicBoolean();
@@ -455,7 +456,16 @@ public class MatViewRoleSwitchWaitTest extends AbstractCairoTest {
                 final Lock writeLock = engine.getRoleSwitchWriteLock();
                 if (writeLock.tryLock(HANG_BOUND_SECONDS, TimeUnit.SECONDS)) {
                     isWriterLocked.set(true);
-                    writeLock.unlock();
+                    try {
+                        // Hold writeLock until holder has observed MatViewCommitFence.acquire()'s
+                        // immediate non-blocking refusal so fast statement bailout + writer unlock
+                        // cannot race ahead of holder.
+                        if (!holderCheckedFence.await(HANG_BOUND_SECONDS, TimeUnit.SECONDS)) {
+                            throw new AssertionError("the latch holder did not check MatViewCommitFence");
+                        }
+                    } finally {
+                        writeLock.unlock();
+                    }
                 }
             } catch (Throwable th) {
                 error.compareAndSet(null, th);
@@ -468,13 +478,13 @@ public class MatViewRoleSwitchWaitTest extends AbstractCairoTest {
                 if (!isPolling.await(HANG_BOUND_SECONDS, TimeUnit.SECONDS)) {
                     throw new AssertionError("the statement did not poll the busy latch");
                 }
-                // the read lock refuses new readers once the writer is pending
+                // the read lock refuses new readers once the writer is pending or holds writeLock
                 final Lock readLock = engine.getRoleSwitchReadLock();
                 while (!isWriterDone.get() && readLock.tryLock()) {
                     readLock.unlock();
                     Os.pause();
                 }
-                // the statement's timer expires while the holder hits the commit fence behind the pending writer;
+                // the statement's timer expires while the holder hits the commit fence behind the pending/active writer;
                 // MatViewCommitFence uses the non-blocking primary write gate and must refuse immediately without
                 // blocking on writerGate (even while primary admission is open). Keep the view latch held until
                 // writer finishes so the statement must still bail out via isRoleSwitchWaitingForCurrentReadHold().
@@ -482,12 +492,14 @@ public class MatViewRoleSwitchWaitTest extends AbstractCairoTest {
                 try {
                     final Lock fence = MatViewCommitFence.acquire(engine);
                     fence.unlock();
-                    throw new AssertionError("expected MatViewCommitFence.acquire to refuse immediately while writer is pending");
+                    throw new AssertionError("expected MatViewCommitFence.acquire to refuse immediately while writer is pending or active");
                 } catch (io.questdb.cairo.CairoException e) {
                     if (!e.isAuthorizationError()) {
                         throw e;
                     }
                     isFenceAcquired.set(true);
+                } finally {
+                    holderCheckedFence.countDown();
                 }
                 while (!isWriterDone.get()) {
                     Os.pause();
@@ -495,6 +507,7 @@ public class MatViewRoleSwitchWaitTest extends AbstractCairoTest {
             } catch (Throwable th) {
                 error.compareAndSet(null, th);
             } finally {
+                holderCheckedFence.countDown();
                 try {
                     MatViewRefreshJob.finalizeAndUnlock(engine, engine.getMatViewStateStore(), viewToken, state, false);
                 } catch (Throwable th) {
