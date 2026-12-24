@@ -293,8 +293,18 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         stagedBatch.clear();
         droppedTuds.clear();
         acknowledgeStagedCommits();
-        hasCommittedAnyInLastBatch = false;
         hasCommittedMatViewRows = false;
+    }
+
+    public void acknowledgeStagedCommits() {
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
+            if (tud.getWriter() instanceof StagedTableWriter staged) {
+                tud.setLastReportedStagedCommitCount(staged.getStagedCommitCount());
+            }
+        }
+        hasCommittedAnyInLastBatch = false;
     }
 
     public void clearCommittedMatViewRows() {
@@ -343,7 +353,6 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * object-store upload.
      */
     public void commitAll(CommittedTxnConsumer consumer) throws Throwable {
-        hasCommittedAnyInLastBatch = false;
         if (hasMultiTableStagedWriters()) {
             commitAllWithStagedWriters(consumer);
             return;
@@ -489,7 +498,6 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * @return whether any surviving table holds uncommitted rows after this pass
      */
     public boolean commitIfMaxUncommittedRowsReached(CommittedTxnConsumer consumer) throws Throwable {
-        hasCommittedAnyInLastBatch = false;
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         Utf8Sequence discardedTableName = null;
         boolean hasUncommittedRows = false;
@@ -557,8 +565,6 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     .put("dropped table discarded buffered rows, cannot acknowledge: ")
                     .put(discardedTableName);
         }
-        acknowledgeStagedCommits();
-        hasCommittedAnyInLastBatch = false;
         return hasUncommittedRows;
     }
 
@@ -1166,18 +1172,6 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     .put("dropped table discarded buffered rows, cannot acknowledge: ")
                     .put(discardedTableName);
         }
-        acknowledgeStagedCommits();
-        hasCommittedAnyInLastBatch = false;
-    }
-
-    private void acknowledgeStagedCommits() {
-        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
-            if (tud.getWriter() instanceof StagedTableWriter staged) {
-                tud.setLastReportedStagedCommitCount(staged.getStagedCommitCount());
-            }
-        }
     }
 
     private @Nullable Utf8Sequence commitAllSinglePass0(
@@ -1269,7 +1263,6 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             // Reconcile any zero-buffered-row tables whose seqTxn advanced earlier (e.g. via
             // QwpWalAppender's max-uncommitted-rows threshold commit) and clean up pre-dropped entries.
             commitAllSinglePass(consumer);
-            hasCommittedAnyInLastBatch = false;
         } finally {
             activeCommitConsumer = null;
             activeDiscardedTableName = null;
@@ -1521,6 +1514,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             if (seqTxn >= 0 && seqTxn > tud.getLastReportedSeqTxn()) {
                 hasCommittedMatViewRows = true;
             }
+        }
+        if (tud.getWriter() instanceof StagedTableWriter staged
+                && (staged.hasAcceptedStagedCommit()
+                || staged.getStagedCommitCount() > tud.getLastReportedStagedCommitCount())) {
+            hasCommittedAnyInLastBatch = true;
         }
         cachedTableCount = tableUpdateDetails.size();
         if (tud == lastCachedTud) {
