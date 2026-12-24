@@ -30,7 +30,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.ReaderScanProfile;
 import io.questdb.cairo.SecurityContext;
-import io.questdb.cairo.TableStructure;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.InsertOperation;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.OperationFuture;
@@ -70,6 +70,10 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlTimeoutException;
+import io.questdb.griffin.engine.ops.CreateLiveViewOperation;
+import io.questdb.griffin.engine.ops.CreateMatViewOperation;
+import io.questdb.griffin.engine.ops.CreateTableOperation;
+import io.questdb.griffin.engine.ops.CreateViewOperation;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -1265,14 +1269,16 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             case CompiledQuery.CREATE_LIVE_VIEW:
             case CompiledQuery.CREATE_VIEW: {
                 try (Operation op = cq.getOperation()) {
+                    if (engine.isReadOnlyMode() && isCreateNoOp(op)) {
+                        // Not run: if a DROP is applied meanwhile, the statement would create the object on the replica.
+                        break;
+                    }
                     final OperationFuture fut;
-                    final Lock lock = engine.isReadOnlyMode() && isNameTaken(op) ? null : engine.acquireWriteFence();
+                    final Lock lock = engine.acquireWriteFence();
                     try {
                         fut = op.execute(sqlCtx, state.getEventSubSequence());
                     } finally {
-                        if (lock != null) {
-                            lock.unlock();
-                        }
+                        lock.unlock();
                     }
                     try (fut) {
                         awaitOperation(fut);
@@ -1283,7 +1289,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             case CompiledQuery.CREATE_TABLE_AS_SELECT:
                 // No fence around the statement, or a demote would wait for the whole copy. The create of the table and
                 // each commit into a WAL table take their own.
-                if (engine.isReadOnlyMode() && !isNameTaken(cq.getOperation())) {
+                if (engine.isReadOnlyMode() && !isCreateNoOp(cq.getOperation())) {
                     Misc.free(cq.getOperation());
                     throw CairoException.readOnlyAccess();
                 }
@@ -1321,13 +1327,23 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         sendExecDone(context, state, requestId, type, rowsAffected);
     }
 
+    private boolean hasObject(CharSequence name, TableToken.Type type) {
+        final TableToken token = engine.getTableTokenIfExists(name);
+        return token != null && token.getType() == type;
+    }
+
     /**
-     * Whether the name that the CREATE statement asks for is taken. The statement then changes nothing, so a replica
-     * runs it: IF NOT EXISTS succeeds, any other form fails with its own error. False for a live view, whose create is
-     * authorized before it looks at the name.
+     * Whether a CREATE ... IF NOT EXISTS finds an object of its kind, so that it succeeds and changes nothing, on a
+     * replica too.
      */
-    private boolean isNameTaken(Operation op) {
-        return op instanceof TableStructure struct && engine.getTableTokenIfExists(struct.getTableName()) != null;
+    private boolean isCreateNoOp(Operation op) {
+        return switch (op) {
+            case CreateLiveViewOperation lv -> lv.isIgnoreIfExists() && hasObject(lv.getViewName(), TableToken.Type.LIVE_VIEW);
+            case CreateMatViewOperation mv -> mv.ignoreIfExists() && hasObject(mv.getTableName(), TableToken.Type.MAT_VIEW);
+            case CreateTableOperation t -> t.ignoreIfExists() && hasObject(t.getTableName(), TableToken.Type.TABLE);
+            case CreateViewOperation v -> v.ignoreIfExists() && hasObject(v.getTableName(), TableToken.Type.VIEW);
+            default -> false;
+        };
     }
 
     private void finalizeHandshake(HttpConnectionContext context, QwpEgressProcessorState state) {
