@@ -61,7 +61,9 @@ import io.questdb.test.cairo.view.ViewCompileParker;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.junit.After;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.Timeout;
@@ -467,6 +469,24 @@ public class ImportIODispatcherTest extends AbstractTest {
             .build();
 
     private SqlExecutionContext sqlExecutionContext;
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests wait for a line that CairoEngine logs, which the async log drops while its ring is full.
+        LogFactory.enableGuaranteedLogging(CairoEngine.class);
+        super.setUp();
+    }
+
+    @Override
+    @After
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            LogFactory.disableGuaranteedLogging(CairoEngine.class);
+        }
+    }
 
     @Test
     public void testImportDesignatedTsFromSchema() throws Exception {

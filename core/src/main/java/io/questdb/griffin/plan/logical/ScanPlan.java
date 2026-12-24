@@ -75,6 +75,7 @@ public final class ScanPlan extends LeafPlan {
     private int depth;
     private BoundExpression frameResidual;
     private boolean hasDelta;
+    private boolean hasParquetPartitions;
     private int hints;
     private BitSet inAllColumnSet;
     private int indexColumnId = -1;
@@ -172,6 +173,7 @@ public final class ScanPlan extends LeafPlan {
         depth = 0;
         frameResidual = null;
         hasDelta = false;
+        hasParquetPartitions = false;
         excludedKeys.clear();
         indexKeys.clear();
         joinIntervals.clear();
@@ -584,6 +586,15 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
+     * Whether the table had Parquet partitions when access path planning read its intervals, which depend on it, see
+     * {@link io.questdb.griffin.IntervalExtractor}.
+     */
+    public boolean hasParquetPartitions() {
+        checkAccessPath("ScanPlan.hasParquetPartitions");
+        return hasParquetPartitions;
+    }
+
+    /**
      * Whether an index key may be NULL: a NULL literal, or a bind variable whose value execution supplies.
      */
     public boolean hasNullableKey() {
@@ -863,6 +874,10 @@ public final class ScanPlan extends LeafPlan {
         this.hasDelta = hasDelta;
     }
 
+    public void setHasParquetPartitions(boolean hasParquetPartitions) {
+        this.hasParquetPartitions = hasParquetPartitions;
+    }
+
     public void setHints(int hints) {
         this.hints = hints;
     }
@@ -987,6 +1002,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.reference("countedUnnest", countedUnnest);
         visitor.fact("depth", depth);
         visitor.fact("hasDelta", hasDelta);
+        visitor.fact("hasParquetPartitions", hasParquetPartitions);
         visitor.fact("hints", hints);
         visitor.fact("indexDirection", indexDirection);
         visitor.fact("indexOrder", indexOrder);

@@ -24,21 +24,31 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
+import io.questdb.std.Trimmable;
 import org.jetbrains.annotations.TestOnly;
 
 /**
  * Published calls retain descriptions only; executable roots have a separate owner.
+ * <p>
+ * An AND holds every conjunct of its conjunction as an argument of its own, see {@link #ofConjunction}, so a
+ * conjunction nests no deeper the more conjuncts it has. An AND inside another expression, and one that a rewrite puts
+ * in place of a conjunct, can still be an argument of an AND.
  */
 public final class FunctionExpression extends BoundExpression {
     public static final ObjectFactory<FunctionExpression> FACTORY = FunctionExpression::new;
-    private final IntList argumentPositions = new IntList();
-    private final ObjList<BoundExpression> arguments;
+    private final IntList ownArgumentPositions = new IntList();
+    private final ObjList<BoundExpression> ownArguments;
     private RequirementFact administrativeFact;
+    private int argumentCount;
+    // the first argumentCount elements are the arguments, the others those of a conjunction that extends this one
+    private IntList argumentPositions = ownArgumentPositions;
+    private ObjList<BoundExpression> arguments;
     private boolean isConversion;
     private boolean isOrderIdentity;
     private boolean isPolicyPredicate;
@@ -49,23 +59,28 @@ public final class FunctionExpression extends BoundExpression {
     private int timestampArgumentIndex = -1;
 
     public FunctionExpression() {
-        arguments = new ObjList<>();
+        this(new ObjList<>());
     }
 
     @TestOnly
     public FunctionExpression(ObjList<BoundExpression> arguments) {
+        this.ownArguments = arguments;
         this.arguments = arguments;
     }
 
     public BoundExpression argumentAt(int index) {
+        assert index < argumentCount;
         return arguments.getQuick(index);
     }
 
     @Override
     public void clear() {
         super.clear();
-        argumentPositions.clear();
-        arguments.clear();
+        ownArgumentPositions.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
+        ownArguments.clearAndTrim(Trimmable.MAX_RETAINED_CAPACITY);
+        argumentPositions = ownArgumentPositions;
+        arguments = ownArguments;
+        argumentCount = 0;
         overload = null;
         administrativeFact = null;
         isConversion = false;
@@ -89,10 +104,11 @@ public final class FunctionExpression extends BoundExpression {
     }
 
     public int getArgumentCount() {
-        return arguments.size();
+        return argumentCount;
     }
 
     public int getArgumentPosition(int index) {
+        assert index < argumentCount;
         return argumentPositions.getQuick(index);
     }
 
@@ -100,11 +116,26 @@ public final class FunctionExpression extends BoundExpression {
      * The positions of the arguments, see {@link #getArgumentPosition}. Callers must not modify the list.
      */
     public IntList getArgumentPositions() {
-        return argumentPositions;
+        if (argumentPositions.size() == argumentCount) {
+            return argumentPositions;
+        }
+        final IntList positions = new IntList(argumentCount);
+        for (int i = 0; i < argumentCount; i++) {
+            positions.add(argumentPositions.getQuick(i));
+        }
+        return positions;
     }
 
+    /**
+     * The arguments of the call. Callers must not modify the list.
+     */
     public ObjList<BoundExpression> getArguments() {
-        return arguments;
+        if (arguments.size() == argumentCount) {
+            return arguments;
+        }
+        final ObjList<BoundExpression> list = new ObjList<>(argumentCount);
+        list.addAll(arguments, 0, argumentCount);
+        return list;
     }
 
     /**
@@ -295,7 +326,7 @@ public final class FunctionExpression extends BoundExpression {
     }
 
     public FunctionExpression of(FunctionExpression expression, int position) {
-        of(expression.overload, expression.arguments, expression.argumentPositions,
+        of(expression.overload, expression.getArguments(), expression.getArgumentPositions(),
                 expression.getDataType(), expression.getFunctionFlags(), position);
         copyFacts(expression);
         timestampArgumentIndex = expression.timestampArgumentIndex;
@@ -305,7 +336,7 @@ public final class FunctionExpression extends BoundExpression {
     }
 
     public FunctionExpression ofWithFlags(FunctionExpression expression, int functionFlags) {
-        of(expression.overload, expression.arguments, expression.argumentPositions,
+        of(expression.overload, expression.getArguments(), expression.getArgumentPositions(),
                 expression.getDataType(), functionFlags, expression.getPosition());
         copyFacts(expression);
         timestampArgumentIndex = expression.timestampArgumentIndex;
@@ -319,7 +350,7 @@ public final class FunctionExpression extends BoundExpression {
      * {@link #setOrderFacts}.
      */
     public FunctionExpression of(FunctionExpression expression, ObjList<BoundExpression> arguments, int functionFlags) {
-        of(expression.overload, arguments, expression.argumentPositions,
+        of(expression.overload, arguments, expression.getArgumentPositions(),
                 expression.getDataType(), functionFlags, expression.getPosition());
         copyFacts(expression);
         return this;
@@ -337,6 +368,36 @@ public final class FunctionExpression extends BoundExpression {
         this.overload = overload;
         this.arguments.addAll(arguments);
         this.argumentPositions.addAll(argumentPositions);
+        argumentCount = this.arguments.size();
+        return this;
+    }
+
+    /**
+     * The conjunction of the two sides by {@code conjunction}, the overload of AND or of the eager AND, see
+     * {@link io.questdb.griffin.engine.functions.bool.EagerAndFunctionFactory}: the conjuncts of the left side and then
+     * those of the right one, where a side that is itself a call of the overload stands for its arguments and passes
+     * its folded sub-queries on. Neither side changes. The call extends the argument lists of the left side rather than
+     * copying them while no other conjunction has, so that conjuncts combined one at a time take linear time and room.
+     */
+    public FunctionExpression ofConjunction(
+            FunctionFactoryDescriptor conjunction,
+            BoundExpression left,
+            BoundExpression right,
+            int functionFlags,
+            int position
+    ) {
+        configure(ColumnType.BOOLEAN, position, functionFlags);
+        overload = conjunction;
+        if (left instanceof FunctionExpression call && call.overload == conjunction && call.arguments.size() == call.argumentCount) {
+            arguments = call.arguments;
+            argumentPositions = call.argumentPositions;
+            copyFoldedSubqueriesFrom(call);
+            copyInAllFoldedColumnsFrom(call);
+        } else {
+            addConjuncts(left);
+        }
+        addConjuncts(right);
+        argumentCount = arguments.size();
         return this;
     }
 
@@ -352,6 +413,7 @@ public final class FunctionExpression extends BoundExpression {
         arguments.add(type);
         argumentPositions.add(position);
         argumentPositions.add(position);
+        argumentCount = 2;
         isConversion = true;
         return this;
     }
@@ -384,6 +446,20 @@ public final class FunctionExpression extends BoundExpression {
         this.timestampArgumentIndex = timestampArgumentIndex;
         this.orderArgumentIndex = orderArgumentIndex;
         this.isOrderIdentity = isOrderIdentity;
+    }
+
+    private void addConjuncts(BoundExpression side) {
+        if (side instanceof FunctionExpression call && call.overload == overload) {
+            for (int i = 0, n = call.argumentCount; i < n; i++) {
+                arguments.add(call.arguments.getQuick(i));
+                argumentPositions.add(call.argumentPositions.getQuick(i));
+            }
+            copyFoldedSubqueriesFrom(call);
+            copyInAllFoldedColumnsFrom(call);
+        } else {
+            arguments.add(side);
+            argumentPositions.add(side.getPosition());
+        }
     }
 
     private void copyFacts(FunctionExpression expression) {

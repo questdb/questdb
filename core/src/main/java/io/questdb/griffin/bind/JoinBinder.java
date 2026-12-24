@@ -96,6 +96,10 @@ final class JoinBinder implements Mutable {
     private final IntList orderedVisitedInputs;
     // the join types that outerJoinReduction reports, stacked by the joins being bound
     private final ObjList<JoinKind> reducedTypes = new ObjList<>();
+    // the conjuncts of the conjunction being built, see BindContext.combinePredicates()
+    private final ObjList<ExpressionNode> tmpConjuncts = new ObjList<>();
+    // stacked conjuncts kept by filterInAllTrueJoinConjuncts(), re-entrant across nested join bindings
+    private final ObjList<ExpressionNode> inAllJoinConjuncts = new ObjList<>();
     private int equalityLeftIndex = -1;
     private int equalityRightIndex = -1;
     private ExpressionNode firstForwardJoinReference;
@@ -167,6 +171,8 @@ final class JoinBinder implements Mutable {
         isForwardLeftKeyFiltered = false;
         rejectedTerms = null;
         selectedTerms = null;
+        tmpConjuncts.clear();
+        inAllJoinConjuncts.clear();
     }
 
     void setOuterJoinReduction(@Nullable OuterJoinReduction outerJoinReduction) {
@@ -476,29 +482,6 @@ final class JoinBinder implements Mutable {
         ctx.planReadIds.collectOuterIds(input, outerColumnIds);
         addLateralDependencies(join, index, outerColumnBase);
         outerColumnIds.setPos(outerColumnBase);
-    }
-
-    private ExpressionNode appendJoinConjuncts(ExpressionNode prefix, ExpressionNode expression) {
-        if (expression.isAnd()) {
-            return appendJoinConjuncts(appendJoinConjuncts(prefix, expression.lhs), expression.rhs);
-        }
-        if (prefix == null) {
-            return expression;
-        }
-        final ExpressionNode result = ctx.combinePredicates(prefix, expression);
-        result.precedence = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence())
-                .getOperatorDefinition("and").precedence;
-        return result;
-    }
-
-    /**
-     * Appends the conjuncts of the expression that {@link #isOuterKey} does not accept to the conjunction {@code prefix}.
-     */
-    private ExpressionNode appendNonOuterKeys(ExpressionNode prefix, ExpressionNode expression, JoinPlan join, JoinInput slave) {
-        if (expression.isAnd()) {
-            return appendNonOuterKeys(appendNonOuterKeys(prefix, expression.lhs, join, slave), expression.rhs, join, slave);
-        }
-        return isOuterKey(expression, join, slave) ? prefix : appendJoinConjuncts(prefix, expression);
     }
 
     /**
@@ -872,20 +855,20 @@ final class JoinBinder implements Mutable {
         if (onFilter != null) {
             final JoinKind joinType = slave.getJoinType();
             if (joinType == JoinKind.SPLICE) {
-                final ExpressionNode unsupported = filterInAllTrueJoinConjuncts(null, onFilter, join, source, executionContext);
+                final ExpressionNode unsupported = filterInAllTrueJoinConjuncts(onFilter, join, source, executionContext);
                 if (unsupported != null) {
                     throw spliceResidualError(unsupported, join);
                 }
             } else if (joinType == JoinKind.ASOF || joinType == JoinKind.LT) {
-                final ExpressionNode remaining = filterInAllTrueJoinConjuncts(null, onFilter, join, source, executionContext);
+                final ExpressionNode remaining = filterInAllTrueJoinConjuncts(onFilter, join, source, executionContext);
                 if (remaining != null) {
                     if (hasPrecedingMasterNullingJoin(join, slave)) {
                         throw SqlException.$(slave.getPosition(), "left side of time series join has no timestamp");
                     }
-                    final ExpressionNode unsupported = appendNonOuterKeys(null, remaining, join, slave);
-                    if (unsupported != null) {
-                        throw SqlException.$(unsupported.position, "unsupported ").put(joinType == JoinKind.ASOF ? "ASOF" : "LT")
-                                .put(" join expression [expr='").put(unsupported).put("']");
+                    tmpConjuncts.clear();
+                    collectNonOuterKeys(remaining, join, slave);
+                    if (tmpConjuncts.size() > 0) {
+                        throw unsupportedConjunctsError(joinType == JoinKind.ASOF ? "ASOF" : "LT");
                     }
                     final BoundExpression outerKeys = bindJoinConjunct(remaining, remaining, hasKeyConjuncts, join, source, input, input, executionContext);
                     filteredTemporalSteps.add(input);
@@ -919,12 +902,13 @@ final class JoinBinder implements Mutable {
         final BindScope.JoinScope joinScope = ctx.scope().join();
         final ObjList<ExpressionNode> residuals = joinScope.residualNodes;
         final IntList origins = joinScope.residualOrigins;
-        ExpressionNode conjunction = null;
+        tmpConjuncts.clear();
         for (int i = 0, n = residuals.size(); i < n; i++) {
             if (origins.getQuick(i) == origin) {
-                conjunction = ctx.combinePredicates(conjunction, residuals.getQuick(i));
+                tmpConjuncts.add(residuals.getQuick(i));
             }
         }
+        final ExpressionNode conjunction = combineConjuncts();
         final int lastInput = join.getInputs().size() - 1;
         for (int i = 0, n = residuals.size(); i < n; i++) {
             if (origins.getQuick(i) == origin) {
@@ -1129,6 +1113,69 @@ final class JoinBinder implements Mutable {
                 graph.addConstantFilter(conjunct, -1);
             }
         }
+    }
+
+    /**
+     * Collects into {@link #tmpConjuncts} the conjuncts of the expression.
+     */
+    private void collectConjuncts(ExpressionNode expression) {
+        if (expression.isAnd()) {
+            collectConjuncts(expression.lhs);
+            collectConjuncts(expression.rhs);
+        } else {
+            tmpConjuncts.add(expression);
+        }
+    }
+
+    /**
+     * Collects into {@link #tmpConjuncts} the conjuncts of the expression that {@link #isOuterKey} does not accept.
+     */
+    private void collectNonOuterKeys(ExpressionNode expression, JoinPlan join, JoinInput slave) {
+        if (expression.isAnd()) {
+            collectNonOuterKeys(expression.lhs, join, slave);
+            collectNonOuterKeys(expression.rhs, join, slave);
+        } else if (!isOuterKey(expression, join, slave)) {
+            tmpConjuncts.add(expression);
+        }
+    }
+
+    /**
+     * Collects into {@link #tmpConjuncts} the conjuncts of a SPLICE join's ON clause that cannot key it: all but the
+     * equalities of a column of the slave with a column of an earlier input.
+     */
+    private void collectSpliceResiduals(ExpressionNode expression, JoinPlan join, JoinInput slave) throws SqlException {
+        if (expression == null) {
+            return;
+        }
+        if (expression.isAnd()) {
+            collectSpliceResiduals(expression.lhs, join, slave);
+            collectSpliceResiduals(expression.rhs, join, slave);
+            return;
+        }
+        if (isColumnEquality(expression, join)) {
+            final OutputSchema output = join.getOutput();
+            final OutputSchema slaveOutput = slave.getSourceOutput();
+            final boolean isLeftSlave = slaveOutput.getColumnIndexById(output.getColumnId(FunctionBinder.checkColumn(expression.lhs, equalityLeftIndex, output, null))) >= 0;
+            final boolean isRightSlave = slaveOutput.getColumnIndexById(output.getColumnId(FunctionBinder.checkColumn(expression.rhs, equalityRightIndex, output, null))) >= 0;
+            if (isLeftSlave != isRightSlave) {
+                return;
+            }
+        }
+        tmpConjuncts.add(expression);
+    }
+
+    private int andPrecedence() {
+        return OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence()).getOperatorDefinition("and").precedence;
+    }
+
+    /**
+     * Returns the conjunction of {@link #tmpConjuncts}, null when there are none, and clears them. It has the
+     * precedence of AND, so that an error message writes it as the statement does.
+     */
+    private @Nullable ExpressionNode combineConjuncts() {
+        final ExpressionNode conjunction = ctx.combinePredicates(tmpConjuncts, andPrecedence());
+        tmpConjuncts.clear();
+        return conjunction;
     }
 
     /**
@@ -1767,11 +1814,14 @@ final class JoinBinder implements Mutable {
      * column one of the join's sources lacks first.
      */
     private SqlException spliceResidualError(ExpressionNode residual, JoinPlan join) throws SqlException {
-        residual = appendJoinConjuncts(null, residual);
+        tmpConjuncts.clear();
+        collectConjuncts(residual);
         for (int i = 0, n = join.getInputs().size(); i < n; i++) {
-            validateSpliceOnSourceColumns(residual, join.getInputs().getQuick(i));
+            for (int k = 0, m = tmpConjuncts.size(); k < m; k++) {
+                validateSpliceOnSourceColumns(tmpConjuncts.getQuick(k), join.getInputs().getQuick(i));
+            }
         }
-        return SqlException.$(residual.position, "unsupported SPLICE join expression [expr='").put(residual).put("']");
+        return unsupportedConjunctsError("SPLICE");
     }
 
     private int resolveJoinHints(QueryModel master, QueryModel slave) {
@@ -1831,29 +1881,6 @@ final class JoinBinder implements Mutable {
         }
     }
 
-    /**
-     * Appends to {@code prefix} the conjuncts of a SPLICE join's ON clause that cannot key it: all but the equalities
-     * of a column of the slave with a column of an earlier input.
-     */
-    private ExpressionNode spliceResidual(ExpressionNode prefix, ExpressionNode expression, JoinPlan join, JoinInput slave) throws SqlException {
-        if (expression == null) {
-            return prefix;
-        }
-        if (expression.isAnd()) {
-            return spliceResidual(spliceResidual(prefix, expression.lhs, join, slave), expression.rhs, join, slave);
-        }
-        if (isColumnEquality(expression, join)) {
-            final OutputSchema output = join.getOutput();
-            final OutputSchema slaveOutput = slave.getSourceOutput();
-            final boolean isLeftSlave = slaveOutput.getColumnIndexById(output.getColumnId(FunctionBinder.checkColumn(expression.lhs, equalityLeftIndex, output, null))) >= 0;
-            final boolean isRightSlave = slaveOutput.getColumnIndexById(output.getColumnId(FunctionBinder.checkColumn(expression.rhs, equalityRightIndex, output, null))) >= 0;
-            if (isLeftSlave != isRightSlave) {
-                return prefix;
-            }
-        }
-        return appendJoinConjuncts(prefix, expression);
-    }
-
     private void splitJoinTerms(ExpressionNode expression, JoinTerms terms, JoinPlan join, int origin) {
         if (expression == null) {
             selectedTerms = null;
@@ -1900,13 +1927,40 @@ final class JoinBinder implements Mutable {
     }
 
     /**
+     * The error of {@link #tmpConjuncts}, the conjuncts that the ON clause of a join of the type does not support, at
+     * the last of them. It writes them as the statement does, where their conjunction may nest, see
+     * {@link BindContext#combinePredicates(ObjList, int)}.
+     */
+    private SqlException unsupportedConjunctsError(String joinType) {
+        final int precedence = andPrecedence();
+        final int n = tmpConjuncts.size();
+        final SqlException error = SqlException.$(tmpConjuncts.getLast().position, "unsupported ").put(joinType).put(" join expression [expr='");
+        for (int i = 0; i < n; i++) {
+            final ExpressionNode conjunct = tmpConjuncts.getQuick(i);
+            final boolean isGrouped = n > 1 && conjunct.type == ExpressionNode.OPERATION
+                    && (i == 0 ? conjunct.precedence > precedence : conjunct.precedence >= precedence);
+            if (i > 0) {
+                error.put(" and ");
+            }
+            if (isGrouped) {
+                error.put('(').put(conjunct).put(')');
+            } else {
+                error.put(conjunct);
+            }
+        }
+        return error.put("']");
+    }
+
+    /**
      * Validates the columns of a SPLICE join's ON clause before any other check reads them: the operands of its
      * equalities and matches, then the qualified columns of the conjuncts that cannot key the join, which
      * {@link #rejectSpliceResidual} rejects once the join's inputs validate.
      */
     private void validateSpliceOn(ExpressionNode on, JoinPlan join, JoinInput slave) throws SqlException {
         validateSpliceOnAnalysis(on, join);
-        final ExpressionNode residual = spliceResidual(null, on, join, slave);
+        tmpConjuncts.clear();
+        collectSpliceResiduals(on, join, slave);
+        final ExpressionNode residual = combineConjuncts();
         for (int i = 0, n = join.getInputs().size(); residual != null && i < n; i++) {
             validateSpliceOnSourceColumns(residual, join.getInputs().getQuick(i));
         }
@@ -1976,27 +2030,45 @@ final class JoinBinder implements Mutable {
         }
     }
 
-    private ExpressionNode filterInAllTrueJoinConjuncts(
-            ExpressionNode prefix,
+    private void collectNonInAllTrueJoinConjuncts(
             ExpressionNode expression,
             JoinPlan join,
             QueryModel source,
             SqlExecutionContext executionContext
     ) throws SqlException {
         if (expression.isAnd()) {
-            prefix = filterInAllTrueJoinConjuncts(prefix, expression.lhs, join, source, executionContext);
-            return filterInAllTrueJoinConjuncts(prefix, expression.rhs, join, source, executionContext);
+            collectNonInAllTrueJoinConjuncts(expression.lhs, join, source, executionContext);
+            collectNonInAllTrueJoinConjuncts(expression.rhs, join, source, executionContext);
+            return;
         }
-        if ((!ctx.isViewDefinitionCompile || ctx.valueSubqueryDepth > 0) && containsInAll(expression)) {
+        if (containsInAll(expression)) {
             final BoundExpression bound = ctx.functionBinder.bind(expression, join.getOutput(), sourceAlias(source), executionContext);
             if (bound instanceof ConstantExpression constant
                     && constant.isInAllFolded()
                     && constant.getLongValue() != 0
                     && (!executionContext.isViewMetadataSubquery() || constant.getAdministrativeFact() == null)) {
-                return prefix;
+                return;
             }
         }
-        return appendJoinConjuncts(prefix, expression);
+        inAllJoinConjuncts.add(expression);
+    }
+
+    private @Nullable ExpressionNode filterInAllTrueJoinConjuncts(
+            ExpressionNode expression,
+            JoinPlan join,
+            QueryModel source,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (ctx.isViewDefinitionCompile && ctx.valueSubqueryDepth == 0 || !containsInAll(expression)) {
+            return expression;
+        }
+        final int base = inAllJoinConjuncts.size();
+        try {
+            collectNonInAllTrueJoinConjuncts(expression, join, source, executionContext);
+            return ctx.combinePredicates(inAllJoinConjuncts, base, inAllJoinConjuncts.size(), andPrecedence());
+        } finally {
+            inAllJoinConjuncts.setPos(base);
+        }
     }
 
     /**

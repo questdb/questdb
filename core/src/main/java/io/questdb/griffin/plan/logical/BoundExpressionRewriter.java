@@ -117,6 +117,8 @@ public final class BoundExpressionRewriter implements Mutable {
     private final ObjList<BoundExpression> substitutedValue = new ObjList<>(1);
     private final ObjectPool<TypeExpression> types;
     private final ExpressionVisitor foldedSubqueryCollector = this::collectFoldedSubquery;
+    // the conjuncts other than the one removeConjunct() drops
+    private final ConjunctTest otherConjuncts = this::isOtherConjunct;
     private final IntList inAllFoldedColumnIds = new IntList();
     private final RetainedRoom inAllFoldedColumnIdsRoom = new RetainedRoom(OutputSchema.MAX_RETAINED_CAPACITY);
     private final IntList inAllRemapScratch = new IntList();
@@ -186,6 +188,7 @@ public final class BoundExpressionRewriter implements Mutable {
     // clear() leaves this unchanged; the caller that sets it resets it.
     private boolean isPreservingViewSubqueries;
     private boolean isReplacementPlaced;
+    private BoundExpression removedConjunct;
 
     /**
      * The flags of the conjunction of the two expressions, see {@link #combineConjunction}.
@@ -284,7 +287,8 @@ public final class BoundExpressionRewriter implements Mutable {
 
     /**
      * Combines independently bound conjuncts without constructing executable
-     * children again. Their preparations remain separately owned until generation.
+     * children again. Their preparations remain separately owned until generation. One AND holds the conjuncts of both
+     * sides, see {@link FunctionExpression#ofConjunction}.
      */
     public BoundExpression combineConjunction(BoundExpression left, BoundExpression right, int position) throws SqlException {
         if (left == null) {
@@ -503,10 +507,12 @@ public final class BoundExpressionRewriter implements Mutable {
 
     /**
      * The conjunction that evaluates {@code right} also where {@code left} is false, see {@link EagerAndFunctionFactory};
-     * {@code right} when {@code left} is null.
+     * {@code right} when {@code left} is null. One call holds the conjuncts of both sides, as
+     * {@link #combineConjunction} joins them.
      */
     public BoundExpression newEagerConjunction(BoundExpression left, BoundExpression right) {
-        return left == null ? right : describeBooleanCall(EagerAndFunctionFactory.DESCRIPTOR, left, right);
+        return left == null ? right : functions.next().ofConjunction(EagerAndFunctionFactory.DESCRIPTOR, left, right,
+                conjunctionFlags(left, right), right.getPosition());
     }
 
     /**
@@ -538,10 +544,12 @@ public final class BoundExpressionRewriter implements Mutable {
 
     /**
      * The call over its arguments over the NULL row, which the caller rewrote, see {@link #overNullRow(BoundExpression)},
-     * with the flags those arguments give it, see {@link #substitutedFlags}.
+     * with the flags those arguments give it, see {@link #substitutedFlags}. One AND holds the conjuncts of the ANDs
+     * among its arguments, as {@link #combineConjunction} joins them, so that equal guards compare equal however the
+     * query grouped their conjuncts. No argument of an AND is a constant.
      */
     public FunctionExpression overNullRow(FunctionExpression call, ObjList<BoundExpression> arguments) {
-        return substituted(call, arguments);
+        return call.isAnd() ? (FunctionExpression) replaceConjuncts(call, arguments) : substituted(call, arguments);
     }
 
     /**
@@ -591,29 +599,42 @@ public final class BoundExpressionRewriter implements Mutable {
      * predicate is that conjunct.
      */
     public BoundExpression removeConjunct(BoundExpression predicate, BoundExpression conjunct) throws SqlException {
-        if (predicate == conjunct) {
-            return null;
+        removedConjunct = conjunct;
+        try {
+            return retainConjuncts(predicate, otherConjuncts);
+        } finally {
+            removedConjunct = null;
         }
-        if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            return replaceConjunction(call, removeConjunct(call.argumentAt(0), conjunct), removeConjunct(call.argumentAt(1), conjunct));
-        }
-        return predicate;
     }
 
-    public BoundExpression replaceConjunction(FunctionExpression original, BoundExpression left, BoundExpression right) throws SqlException {
-        assert original.isAnd()
-                && original.getArgumentCount() == 2;
-        if (left == original.argumentAt(0) && right == original.argumentAt(1)) {
-            return original;
+    /**
+     * The conjunction of what a rewrite left of the conjuncts that {@link LogicalPlans#collectConjuncts} lists for the
+     * AND {@code original}, a null element for each it dropped, at the position of the original and with the sub-queries
+     * and {@code IN ALL}-folded columns folded into it; null when nothing is left. The caller keeps the list.
+     */
+    public BoundExpression replaceConjuncts(FunctionExpression original, ObjList<BoundExpression> conjuncts) {
+        assert original.isAnd();
+        BoundExpression conjunction = null;
+        for (int i = 0, n = conjuncts.size(); i < n; i++) {
+            conjunction = conjunction(original.getOverload(), conjunction, conjuncts.getQuick(i), original.getPosition());
         }
-        final BoundExpression result = conjunction(original.getOverload(), left, right, original.getPosition());
-        if (result != null && original.hasInAllFoldedColumns()
-                && !(result instanceof ConstantExpression c && c.getLongValue() == 0 && !c.isInAllFolded())) {
-            final BoundExpression target = result == left || result == right ? copy(result) : result;
-            target.copyInAllFoldedColumnsFrom(original);
-            return target;
+        if (conjunction != null) {
+            final boolean copySubqueries = hasFoldedSubqueriesOfAnds(original);
+            final boolean copyInAll = !(conjunction instanceof ConstantExpression c && c.getLongValue() == 0 && !c.isInAllFolded())
+                    && hasAndInAllFoldedColumns(original);
+            if (copySubqueries || copyInAll) {
+                if (conjuncts.indexOf(conjunction) > -1) {
+                    conjunction = copy(conjunction);
+                }
+                if (copySubqueries) {
+                    copyFoldedSubqueriesOfAnds(original, conjunction);
+                }
+                if (copyInAll) {
+                    collectAndInAllFoldedColumns(original, conjunction);
+                }
+            }
         }
-        return result;
+        return conjunction;
     }
 
     /**
@@ -638,18 +659,32 @@ public final class BoundExpressionRewriter implements Mutable {
         inAllFoldedColumnTarget = null;
         guardedFilterProbe.clear();
         isReplacementPlaced = false;
+        removedConjunct = null;
     }
 
     /**
-     * Returns the conjuncts of the AND tree that pass the test, in their tree shape: the predicate itself when every
+     * Returns the conjuncts of the AND tree that pass the test, in their order: the predicate itself when every
      * conjunct passes, null when none does or the predicate is null. The test sees each conjunct once, left to right.
      */
     public BoundExpression retainConjuncts(BoundExpression predicate, ConjunctTest test) throws SqlException {
-        if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            final BoundExpression left = retainConjuncts(call.argumentAt(0), test);
-            return replaceConjunction(call, left, retainConjuncts(call.argumentAt(1), test));
+        if (!(predicate instanceof FunctionExpression call) || !call.isAnd()) {
+            return predicate == null || test.test(predicate) ? predicate : null;
         }
-        return predicate == null || test.test(predicate) ? predicate : null;
+        final int mark = rewriteArguments.getPos();
+        try {
+            final ObjList<BoundExpression> retained = rewriteArguments.next();
+            LogicalPlans.collectConjuncts(call, retained);
+            boolean isChanged = false;
+            for (int i = 0, n = retained.size(); i < n; i++) {
+                if (!test.test(retained.getQuick(i))) {
+                    retained.setQuick(i, null);
+                    isChanged = true;
+                }
+            }
+            return isChanged ? replaceConjuncts(call, retained) : call;
+        } finally {
+            rewriteArguments.rewind(mark);
+        }
     }
 
     /**
@@ -751,25 +786,37 @@ public final class BoundExpressionRewriter implements Mutable {
 
     /**
      * Splits the AND tree in one walk, seeing each conjunct once, left to right: leaves the conjuncts that pass the
-     * test as the matched side of {@code split} and those that fail as its remainder, each side in its tree shape as
+     * test as the matched side of {@code split} and those that fail as its remainder, each side as
      * {@link #retainConjuncts} builds it. The test must not split.
      */
     public void splitConjuncts(BoundExpression predicate, ConjunctTest test, ConjunctSplit split) throws SqlException {
-        if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            splitConjuncts(call.argumentAt(0), test, split);
-            final BoundExpression leftMatches = split.matched;
-            final BoundExpression leftRemainder = split.remainder;
-            splitConjuncts(call.argumentAt(1), test, split);
-            split.remainder = replaceConjunction(call, leftRemainder, split.remainder);
-            split.matched = replaceConjunction(call, leftMatches, split.matched);
+        if (!(predicate instanceof FunctionExpression call) || !call.isAnd()) {
+            final boolean isMatched = predicate == null || test.test(predicate);
+            split.matched = isMatched ? predicate : null;
+            split.remainder = isMatched ? null : predicate;
             return;
         }
-        if (predicate == null || test.test(predicate)) {
-            split.matched = predicate;
-            split.remainder = null;
-        } else {
-            split.matched = null;
-            split.remainder = predicate;
+        final int mark = rewriteArguments.getPos();
+        try {
+            final ObjList<BoundExpression> matched = rewriteArguments.next();
+            final ObjList<BoundExpression> remainder = rewriteArguments.next();
+            LogicalPlans.collectConjuncts(call, matched);
+            final int count = matched.size();
+            int matchedCount = 0;
+            for (int i = 0; i < count; i++) {
+                final BoundExpression conjunct = matched.getQuick(i);
+                if (test.test(conjunct)) {
+                    remainder.add(null);
+                    matchedCount++;
+                } else {
+                    remainder.add(conjunct);
+                    matched.setQuick(i, null);
+                }
+            }
+            split.matched = matchedCount == count ? call : replaceConjuncts(call, matched);
+            split.remainder = matchedCount == 0 ? call : replaceConjuncts(call, remainder);
+        } finally {
+            rewriteArguments.rewind(mark);
         }
     }
 
@@ -789,9 +836,34 @@ public final class BoundExpressionRewriter implements Mutable {
         return map(expression, projectedOffsetUnwrap, true);
     }
 
+    /**
+     * Adds the sub-queries folded into the ANDs of the conjunction to those of {@code target}, which holds the conjuncts
+     * without the ANDs.
+     */
+    private static void copyFoldedSubqueriesOfAnds(FunctionExpression and, BoundExpression target) {
+        target.copyFoldedSubqueriesFrom(and);
+        for (int i = 0, n = and.getArgumentCount(); i < n; i++) {
+            if (and.argumentAt(i) instanceof FunctionExpression nested && nested.isAnd()) {
+                copyFoldedSubqueriesOfAnds(nested, target);
+            }
+        }
+    }
+
     private static @Nullable RequirementFact firstAdministrative(BoundExpression left, BoundExpression right) {
         final RequirementFact fact = RequirementFact.firstAdministrative(right);
         return fact != null ? fact : RequirementFact.firstAdministrative(left);
+    }
+
+    private static boolean hasFoldedSubqueriesOfAnds(FunctionExpression and) {
+        if (and.hasFoldedSubqueries()) {
+            return true;
+        }
+        for (int i = 0, n = and.getArgumentCount(); i < n; i++) {
+            if (and.argumentAt(i) instanceof FunctionExpression nested && nested.isAnd() && hasFoldedSubqueriesOfAnds(nested)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -989,7 +1061,7 @@ public final class BoundExpressionRewriter implements Mutable {
         FunctionResolver.convertTemporalText(overload, rewrittenArguments.of(arguments, positions, isPolicy), isPolicy);
     }
 
-    private BoundExpression conjunction(FunctionFactoryDescriptor overload, BoundExpression left, BoundExpression right, int position) throws SqlException {
+    private BoundExpression conjunction(FunctionFactoryDescriptor overload, BoundExpression left, BoundExpression right, int position) {
         if (left == null) {
             return right;
         }
@@ -1010,19 +1082,7 @@ public final class BoundExpressionRewriter implements Mutable {
         if (right instanceof ConstantExpression constant && constant.getAdministrativeFact() == null) {
             return trueConjunction(constant, left);
         }
-        final int flags = conjunctionFlags(left, right);
-        tmpArguments.clear();
-        tmpPositions.clear();
-        try {
-            tmpArguments.add(left);
-            tmpArguments.add(right);
-            tmpPositions.add(left.getPosition());
-            tmpPositions.add(right.getPosition());
-            return describeCall(overload, ColumnType.BOOLEAN, flags, position);
-        } finally {
-            tmpArguments.clear();
-            tmpPositions.clear();
-        }
+        return functions.next().ofConjunction(overload, left, right, conjunctionFlags(left, right), position);
     }
 
     /**
@@ -1058,16 +1118,34 @@ public final class BoundExpressionRewriter implements Mutable {
     private static void collectAndInAllFoldedColumns(BoundExpression expression, BoundExpression target) {
         if (expression instanceof FunctionExpression call && call.isAnd()) {
             target.copyInAllFoldedColumnsFrom(call);
-            collectAndInAllFoldedColumns(call.argumentAt(0), target);
-            collectAndInAllFoldedColumns(call.argumentAt(1), target);
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                collectAndInAllFoldedColumns(call.argumentAt(i), target);
+            }
+        }
+    }
+
+    private static void collectAndInAllFoldedColumnsTo(BoundExpression expression, IntList sink) {
+        if (expression instanceof FunctionExpression call && call.isAnd()) {
+            final IntList cols = call.getInAllFoldedColumns();
+            if (cols != null && cols.size() > 0) {
+                sink.addAll(cols);
+            }
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                collectAndInAllFoldedColumnsTo(call.argumentAt(i), sink);
+            }
         }
     }
 
     private static boolean hasAndInAllFoldedColumns(BoundExpression expression) {
         if (expression instanceof FunctionExpression call && call.isAnd()) {
-            return call.hasInAllFoldedColumns()
-                    || hasAndInAllFoldedColumns(call.argumentAt(0))
-                    || hasAndInAllFoldedColumns(call.argumentAt(1));
+            if (call.hasInAllFoldedColumns()) {
+                return true;
+            }
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (hasAndInAllFoldedColumns(call.argumentAt(i))) {
+                    return true;
+                }
+            }
         }
         return false;
     }
@@ -1191,6 +1269,10 @@ public final class BoundExpressionRewriter implements Mutable {
         return false;
     }
 
+    private boolean isOtherConjunct(BoundExpression conjunct) {
+        return conjunct != removedConjunct;
+    }
+
     private BoundExpression trueConjunction(ConstantExpression constant, BoundExpression other) {
         final boolean isPropagateInAll = constant.isInAllFolded()
                 && other instanceof ConstantExpression otherConst
@@ -1212,20 +1294,37 @@ public final class BoundExpressionRewriter implements Mutable {
     }
 
     private BoundExpression retainConjunctsPreservingInAll0(BoundExpression predicate, ConjunctTest test) throws SqlException {
-        if (predicate instanceof FunctionExpression call && call.isAnd()) {
-            final BoundExpression left = retainConjunctsPreservingInAll0(call.argumentAt(0), test);
-            final BoundExpression right = retainConjunctsPreservingInAll0(call.argumentAt(1), test);
-            final BoundExpression result = replaceConjunction(call, left, right);
-            if (result == null && call.hasInAllFoldedColumns()) {
-                retainedDroppedInAll.addAll(call.getInAllFoldedColumns());
+        if (!(predicate instanceof FunctionExpression call) || !call.isAnd()) {
+            if (predicate == null || test.test(predicate)) {
+                return predicate;
+            }
+            predicate.walk(retainedDroppedInAllCollector);
+            return null;
+        }
+        final int mark = rewriteArguments.getPos();
+        try {
+            final ObjList<BoundExpression> retained = rewriteArguments.next();
+            LogicalPlans.collectConjuncts(call, retained);
+            boolean isChanged = false;
+            for (int i = 0, n = retained.size(); i < n; i++) {
+                final BoundExpression conjunct = retained.getQuick(i);
+                if (!test.test(conjunct)) {
+                    conjunct.walk(retainedDroppedInAllCollector);
+                    retained.setQuick(i, null);
+                    isChanged = true;
+                }
+            }
+            if (!isChanged) {
+                return call;
+            }
+            final BoundExpression result = replaceConjuncts(call, retained);
+            if (result == null) {
+                collectAndInAllFoldedColumnsTo(call, retainedDroppedInAll);
             }
             return result;
+        } finally {
+            rewriteArguments.rewind(mark);
         }
-        if (predicate == null || test.test(predicate)) {
-            return predicate;
-        }
-        predicate.walk(retainedDroppedInAllCollector);
-        return null;
     }
 
     /**
@@ -1327,7 +1426,7 @@ public final class BoundExpressionRewriter implements Mutable {
 
     /**
      * The two sides {@link #splitConjuncts} leaves: the conjuncts that passed its test and those that failed, each in
-     * its AND tree shape, null where empty. The caller owns it and reads it before its next split.
+     * their order, null where empty. The caller owns it and reads it before its next split.
      */
     public static final class ConjunctSplit implements Mutable {
         private BoundExpression matched;

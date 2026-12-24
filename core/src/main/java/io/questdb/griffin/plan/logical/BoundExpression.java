@@ -186,7 +186,15 @@ public abstract sealed class BoundExpression implements Mutable
 
     public void copyFoldedSubqueriesFrom(BoundExpression other) {
         final ObjList<Subquery> source = other.foldedSubqueries;
-        if (source != null) {
+        if (source == null || source.size() == 0) {
+            return;
+        }
+        if (foldedSubqueries == null) {
+            foldedSubqueries = new ObjList<>(source.size());
+        }
+        if (foldedSubqueries.size() == 0) {
+            foldedSubqueries.addAll(source);
+        } else {
             for (int i = 0, n = source.size(); i < n; i++) {
                 addFoldedSubquery(source.getQuick(i));
             }
