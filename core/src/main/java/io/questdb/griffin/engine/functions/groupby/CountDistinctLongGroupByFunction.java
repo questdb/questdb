@@ -26,18 +26,24 @@ package io.questdb.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByLongHashSet;
+import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.std.Numbers;
+import io.questdb.std.Unsafe;
 
 public class CountDistinctLongGroupByFunction extends LongFunction implements UnaryFunction, GroupByFunction {
     private final Function arg;
+    private final int argColumnIndex;
     private final GroupByLongHashSet setA;
     private final GroupByLongHashSet setB;
     private long cardinality;
@@ -45,6 +51,7 @@ public class CountDistinctLongGroupByFunction extends LongFunction implements Un
 
     public CountDistinctLongGroupByFunction(Function arg, int setInitialCapacity, double setLoadFactor) {
         this.arg = arg;
+        this.argColumnIndex = GroupByUtils.directArgColumnIndex(arg, ColumnType.LONG);
         setA = new GroupByLongHashSet(setInitialCapacity, setLoadFactor, Numbers.LONG_NULL);
         setB = new GroupByLongHashSet(setInitialCapacity, setLoadFactor, Numbers.LONG_NULL);
     }
@@ -65,6 +72,37 @@ public class CountDistinctLongGroupByFunction extends LongFunction implements Un
         } else {
             mapValue.putLong(valueIndex, 0);
             mapValue.putLong(valueIndex + 1, 0);
+        }
+    }
+
+    @Override
+    public void computeKeyedBatch(
+            PageFrameMemoryRecord record,
+            FlyweightPackedMapValue mapValue,
+            long baseValueAddr,
+            long batchAddr,
+            long rowCount,
+            long baseRowId
+    ) {
+        final long cntOffset = mapValue.getOffset(valueIndex);
+        final long valOffset = mapValue.getOffset(valueIndex + 1);
+        final long argAddr = argColumnIndex >= 0 ? record.getPageAddress(argColumnIndex) : 0;
+        if (argAddr != 0) {
+            for (long i = 0; i < rowCount; i++) {
+                final long encoded = Unsafe.getLong(batchAddr + (i << 3));
+                final long rowIndex = Map.decodeBatchRowIndex(encoded);
+                final long value = Unsafe.getLong(argAddr + (rowIndex << 3));
+                final long valueBase = baseValueAddr + Map.decodeBatchOffset(encoded);
+                applyValue(valueBase + cntOffset, valueBase + valOffset, value);
+            }
+        } else {
+            for (long i = 0; i < rowCount; i++) {
+                final long encoded = Unsafe.getLong(batchAddr + (i << 3));
+                record.setRowIndex(Map.decodeBatchRowIndex(encoded));
+                final long value = arg.getLong(record);
+                final long valueBase = baseValueAddr + Map.decodeBatchOffset(encoded);
+                applyValue(valueBase + cntOffset, valueBase + valOffset, value);
+            }
         }
     }
 
@@ -248,5 +286,34 @@ public class CountDistinctLongGroupByFunction extends LongFunction implements Un
     @Override
     public boolean supportsParallelism() {
         return UnaryFunction.super.supportsParallelism();
+    }
+
+    private void applyValue(long cntAddr, long valAddr, long value) {
+        if (value != Numbers.LONG_NULL) {
+            final long cnt = Unsafe.getLong(cntAddr);
+            if (cnt == 0) {
+                Unsafe.putLong(cntAddr, 1);
+                Unsafe.putLong(valAddr, value);
+                cardinality++;
+            } else if (cnt == 1) {
+                final long valueB = Unsafe.getLong(valAddr);
+                if (value != valueB) {
+                    setA.of(0).add(value);
+                    setA.add(valueB);
+                    Unsafe.putLong(cntAddr, 2);
+                    Unsafe.putLong(valAddr, setA.ptr());
+                    cardinality++;
+                }
+            } else {
+                final long ptr = Unsafe.getLong(valAddr);
+                final long index = setA.of(ptr).keyIndex(value);
+                if (index >= 0) {
+                    setA.addAt(index, value);
+                    Unsafe.putLong(cntAddr, cnt + 1);
+                    Unsafe.putLong(valAddr, setA.ptr());
+                    cardinality++;
+                }
+            }
+        }
     }
 }

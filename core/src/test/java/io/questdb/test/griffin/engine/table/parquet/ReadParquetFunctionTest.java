@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.table.ReadParquetPageFrameCursor;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
@@ -55,6 +56,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -1093,6 +1095,78 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                         }
                     }
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testGroupByOverRowGroupAboveBatchRowIndex() throws Exception {
+        // Batched GROUP BY packs a frame-relative row index into 24 bits. A row group above that must
+        // not become one frame, or rows past 2^24 alias earlier rows of the same row group. The first
+        // run starts unsharded and the second, reusing the factory, starts sharded.
+        Assume.assumeTrue(parallel);
+        assertMemoryLeak(() -> {
+            final long cap = 1L << 24;
+            final long rows = cap + (1L << 20);
+            final long keys = 20_000;
+            execute("CREATE TABLE x AS (SELECT (x % " + keys + ")::INT k, x v FROM long_sequence(" + rows + "))");
+            encodeParquet("x", "x.parquet", rows);
+            execute("DROP TABLE x");
+            try (RecordCursorFactory factory = select("SELECT * FROM read_parquet('x.parquet')")) {
+                // Without the cap, the file is a single frame: one row group.
+                assertFrameRanges(factory, Integer.MAX_VALUE, 0, "0:0-" + rows + "@0-" + rows + " ");
+                assertFrameRanges(factory, -1, 0, "0:0-" + cap + "@0-" + cap + " 0:" + cap + "-" + rows + "@" + cap + "-" + rows + " ");
+            }
+
+            // v = x: per key, min = first = its smallest x and max = last = its largest x.
+            // The smallest x of all keys are 1..keys, the largest are the last keys values.
+            final long sumMin = keys * (keys + 1) / 2;
+            final long sumMax = keys * (2 * rows - keys + 1) / 2;
+            assertQuery("""
+                    SELECT count() groups, sum(c) rows, sum(s) total, sum(mn) sum_min, sum(mx) sum_max, sum(f) sum_first, sum(l) sum_last
+                    FROM (
+                        SELECT k, count() c, sum(v) s, min(v) mn, max(v) mx, first(v) f, last(v) l
+                        FROM read_parquet('x.parquet')
+                        GROUP BY k
+                    )
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Async Group By")
+                    .returns(
+                            "groups\trows\ttotal\tsum_min\tsum_max\tsum_first\tsum_last\n"
+                                    + keys + "\t" + rows + "\t" + rows * (rows + 1) / 2 + "\t"
+                                    + sumMin + "\t" + sumMax + "\t" + sumMin + "\t" + sumMax + "\n"
+                    );
+        });
+    }
+
+    @Test
+    public void testGroupByOverSplitRowGroups() throws Exception {
+        // Frames that start and end inside a row group must still decode every row.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT (x % 7)::INT k, x v FROM long_sequence(55))");
+            // Row groups of 25, 25 and 5 rows.
+            encodeParquet("x", "x.parquet", 25);
+            ReadParquetPageFrameCursor.setMaxFrameRowsForTesting(10);
+            try {
+                // v = x, k = x % 7: key k holds k, k + 7, ... up to 55 (key 0 starts at 7).
+                assertQuery("SELECT k, count() c, sum(v) s, min(v) mn, max(v) mx, first(v) f, last(v) l FROM read_parquet('x.parquet') ORDER BY k")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                k\tc\ts\tmn\tmx\tf\tl
+                                0\t7\t196\t7\t49\t7\t49
+                                1\t8\t204\t1\t50\t1\t50
+                                2\t8\t212\t2\t51\t2\t51
+                                3\t8\t220\t3\t52\t3\t52
+                                4\t8\t228\t4\t53\t4\t53
+                                5\t8\t236\t5\t54\t5\t54
+                                6\t8\t244\t6\t55\t6\t55
+                                """);
+            } finally {
+                ReadParquetPageFrameCursor.setMaxFrameRowsForTesting(-1);
             }
         });
     }
@@ -2522,6 +2596,49 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRowGroupsAboveFrameCapSplitIntoFrames() throws Exception {
+        // Only the parallel scan reads Parquet through page frames.
+        Assume.assumeTrue(parallel);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT x::INT k, x v FROM long_sequence(55))");
+            // Row groups of 25, 25 and 5 rows.
+            encodeParquet("x", "x.parquet", 25);
+            final String cappedAt10 = "0:0-10@0-10 0:10-20@10-20 0:20-25@20-25 1:0-10@25-35 1:10-20@35-45 1:20-25@45-50 2:0-5@50-55 ";
+            try (RecordCursorFactory factory = select("SELECT * FROM read_parquet('x.parquet')")) {
+                // The default cap, or one equal to the row group, keeps each row group whole.
+                assertFrameRanges(factory, -1, 0, "0:0-25@0-25 1:0-25@25-50 2:0-5@50-55 ");
+                assertFrameRanges(factory, 25, 0, "0:0-25@0-25 1:0-25@25-50 2:0-5@50-55 ");
+                assertFrameRanges(factory, 10, 0, cappedAt10);
+                // A cap that divides a row group leaves no empty frame at its end.
+                assertFrameRanges(
+                        factory,
+                        5,
+                        0,
+                        "0:0-5@0-5 0:5-10@5-10 0:10-15@10-15 0:15-20@15-20 0:20-25@20-25 "
+                                + "1:0-5@25-30 1:5-10@30-35 1:10-15@35-40 1:15-20@40-45 1:20-25@45-50 2:0-5@50-55 "
+                );
+                // The ramp-up prefix comes first, then the cap splits the rest of the row group.
+                assertFrameRanges(
+                        factory,
+                        10,
+                        4,
+                        "0:0-4@0-4 0:4-14@4-14 0:14-24@14-24 0:24-25@24-25 1:0-10@25-35 1:10-20@35-45 1:20-25@45-50 2:0-5@50-55 "
+                );
+
+                // toTop() inside a split row group starts over from the first frame.
+                ReadParquetPageFrameCursor.setMaxFrameRowsForTesting(10);
+                try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)) {
+                    Assert.assertEquals("0:0-10@0-10 0:10-20@10-20 ", frameRanges(cursor, 2));
+                    cursor.toTop();
+                    Assert.assertEquals(cappedAt10, frameRanges(cursor, Integer.MAX_VALUE));
+                } finally {
+                    ReadParquetPageFrameCursor.setMaxFrameRowsForTesting(-1);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testVarcharSliceCastToSymbol() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE x AS (SELECT" +
@@ -3195,6 +3312,18 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
         }
     }
 
+    // Each frame of the cursor as rowGroup:lo-hi@partitionLo-partitionHi, up to frameLimit frames.
+    private static String frameRanges(PageFrameCursor cursor, int frameLimit) {
+        final StringSink sink = new StringSink();
+        PageFrame frame;
+        for (int i = 0; i < frameLimit && (frame = cursor.next()) != null; i++) {
+            sink.put(frame.getParquetRowGroup()).put(':')
+                    .put(frame.getParquetRowGroupLo()).put('-').put(frame.getParquetRowGroupHi()).put('@')
+                    .put(frame.getPartitionLo()).put('-').put(frame.getPartitionHi()).put(' ');
+        }
+        return sink.toString();
+    }
+
     // The field id of each column of the file in the input root, in file order, such as [-1,0]; -1 stands
     // for a column without one.
     private static String parquetColumnIds(String fileName) {
@@ -3239,6 +3368,20 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                 .supportsRandomAccess(parallel)
                 .expectSize(expectSize)
                 .returns(expected);
+    }
+
+    // Opens a page frame cursor with the given frame cap (-1 for the default) and ramp-up prefix (0 for
+    // none), and checks its frames.
+    private void assertFrameRanges(RecordCursorFactory factory, int maxFrameRows, int rampRows, String expected) throws Exception {
+        ReadParquetPageFrameCursor.setMaxFrameRowsForTesting(maxFrameRows);
+        try (PageFrameCursor cursor = factory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC)) {
+            if (rampRows > 0) {
+                cursor.rampUpFrameSizes(rampRows, true);
+            }
+            Assert.assertEquals(expected, frameRanges(cursor, Integer.MAX_VALUE));
+        } finally {
+            ReadParquetPageFrameCursor.setMaxFrameRowsForTesting(-1);
+        }
     }
 
     // Runs the factory of a read_parquet() query of swap.parquet, which the test replaces between runs.

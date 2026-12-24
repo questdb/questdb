@@ -30,6 +30,8 @@ import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.griffin.engine.groupby.GroupByFunctionsUpdater;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Mutable;
+import io.questdb.std.ObjList;
+import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -120,8 +122,65 @@ public interface Map extends Mutable, Closeable, Reopenable {
         return Math.min(srcCapacity, 1024);
     }
 
+    /**
+     * Single-pass sharded aggregation for keys that are expensive to hash or evaluate twice.
+     */
+    default void aggregateSharded(
+            PageFrameMemoryRecord record,
+            long rowCount,
+            long rowIdsAddr,
+            long baseRowId,
+            GroupByFunctionsUpdater functionUpdater,
+            ObjList<Map> shards,
+            int shardShift,
+            RecordSink mapSink
+    ) {
+        for (long p = 0; p < rowCount; p++) {
+            final long r;
+            if (rowIdsAddr == 0) {
+                r = p;
+                record.setRowIndex(r);
+            } else {
+                r = Unsafe.getLong(rowIdsAddr + (p << 3));
+                record.setFilteredRowIndex(r, p);
+            }
+            final MapKey lookupKey = withKey();
+            mapSink.copy(record, lookupKey);
+            lookupKey.commit();
+            final long hashCode = lookupKey.hash();
+
+            final Map shard = shards.getQuick((int) (hashCode >>> shardShift));
+            final MapKey shardKey;
+            if (shard != this) {
+                shardKey = shard.withKey();
+                shardKey.copyFrom(lookupKey);
+            } else {
+                shardKey = lookupKey;
+            }
+
+            final MapValue shardValue = shardKey.createValue(hashCode);
+            if (shardValue.isNew()) {
+                functionUpdater.updateNew(shardValue, record, baseRowId + r);
+            } else {
+                functionUpdater.updateExisting(shardValue, record, baseRowId + r);
+            }
+        }
+    }
+
     @Override
     void close();
+
+    /**
+     * Returns the maximum batch size that {@link #reserveCapacity(long)} and
+     * {@link #probeBatch}/{@link #probeBatchFiltered} accept without growing capacity up front.
+     */
+    int freeBatchCapacity();
+
+    /**
+     * Address of the map's empty aggregate value, or zero when new entries need no copy.
+     * The map owns this memory until the next setBatchEmptyValue() or close().
+     */
+    long getBatchEmptyValueAddress();
 
     MapRecordCursor getCursor();
 
@@ -202,13 +261,29 @@ public interface Map extends Mutable, Closeable, Reopenable {
      *
      * @return the baseValueAddress valid for the written batch
      */
-    long probeBatchFiltered(
+    default long probeBatchFiltered(
             PageFrameMemoryRecord record,
             RecordSink mapSink,
             long rowIdsAddr,
             long batchStart,
             long batchEnd,
             long batchAddr
+    ) {
+        return probeBatchFiltered(record, mapSink, rowIdsAddr, batchStart, batchEnd, batchAddr, getBatchEmptyValueAddress());
+    }
+
+    /**
+     * Probes filtered rows using an empty value from a map with the same value layout.
+     * The caller must keep the source map open for this probe. A zero address skips the copy.
+     */
+    long probeBatchFiltered(
+            PageFrameMemoryRecord record,
+            RecordSink mapSink,
+            long rowIdsAddr,
+            long batchStart,
+            long batchEnd,
+            long batchAddr,
+            long emptyValueAddress
     );
 
     /**
@@ -228,6 +303,22 @@ public interface Map extends Mutable, Closeable, Reopenable {
     }
 
     void restoreInitialCapacity();
+
+    /**
+     * Partitions rows in {@code [batchStart, batchEnd)} into per-shard row-index slices inside
+     * {@code buffer}. Returns {@code false} without allocating scratch memory when this map or
+     * sink does not support direct-column scatter.
+     */
+    default boolean scatterShards(
+            PageFrameMemoryRecord record,
+            RecordSink mapSink,
+            long batchStart,
+            long batchEnd,
+            long rowIdsAddr,
+            ShardScatterBuffer buffer
+    ) {
+        return false;
+    }
 
     /**
      * Initializes the empty value pattern used by {@link #probeBatch} to pre-populate

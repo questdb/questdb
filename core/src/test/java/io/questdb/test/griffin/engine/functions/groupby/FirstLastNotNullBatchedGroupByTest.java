@@ -48,10 +48,9 @@ import org.junit.Test;
  * type that did not, in both First and Last, and returned NULL for keys whose value it should have
  * found.
  * <p>
- * {@link FirstLastNotNullParallelMergeTest} cannot cover this: it pins the sharding threshold to 1,
- * which forces the sharded per-row path and bypasses {@code computeKeyedBatch} entirely. This class
- * pins the threshold high instead, so the fragments never shard and every frame goes through the
- * batched path.
+ * {@link FirstLastNotNullParallelMergeTest} pins the sharding threshold to 1, so its frames reach
+ * the sharded paths and the shard merge. This class pins the threshold high instead, so the
+ * fragments never shard and every frame goes through the non-sharded batched path.
  * <p>
  * Each key holds exactly one non-null value and many NULLs, placed where the buggy comparison drops
  * it: at the key's first (lowest-rowId) occurrence for {@code last_not_null}, so the NULLs that
