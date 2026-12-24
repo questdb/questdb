@@ -26057,7 +26057,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         @Override
         public void putSym(int columnIndex, char value) {
-            getPrimaryColumn(columnIndex).putInt(putSymbol(columnIndex, SingleCharCharSequence.get(value), null));
+            // a NULL CHAR is stored as char 0, it must not become a symbol of its own
+            getPrimaryColumn(columnIndex).putInt(putSymbol(columnIndex, value == 0 ? null : SingleCharCharSequence.get(value), null));
             setRowValueNotNull(columnIndex);
         }
 
@@ -26090,6 +26091,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         @Override
         public void putVarchar(int columnIndex, char value) {
+            // a NULL CHAR is stored as char 0, it must not become a one-character value
+            if (value == 0) {
+                putVarchar(columnIndex, (Utf8Sequence) null);
+                return;
+            }
             utf8Sink.clear();
             utf8Sink.put(value);
             VarcharTypeDriver.appendValue(
