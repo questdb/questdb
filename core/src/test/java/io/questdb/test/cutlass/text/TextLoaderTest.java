@@ -45,6 +45,7 @@ import io.questdb.cutlass.text.TextConfiguration;
 import io.questdb.cutlass.text.TextException;
 import io.questdb.cutlass.text.TextLoadWarning;
 import io.questdb.cutlass.text.TextLoader;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -1578,6 +1579,64 @@ public class TextLoaderTest extends AbstractCairoTest {
                 drainWalQueue();
             });
         }
+    }
+
+    @Test
+    public void testImportIntoWalTableRefusedOnceNodeIsReadOnly() throws Exception {
+        // The node turns read-only between two chunks of the upload, as a primary does when it is demoted. Neither a
+        // batch commit nor the final one may give the rows after that a transaction, which no other node would get.
+        assertMemoryLeak(() -> {
+            final AtomicBoolean isReadOnly = new AtomicBoolean();
+            try (CairoEngine flipEngine = new CairoEngine(new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath())) {
+                @Override
+                public boolean isReadOnlyMode() {
+                    return isReadOnly.get();
+                }
+            }) {
+                final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(flipEngine);
+                flipEngine.execute("CREATE TABLE test (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
+                final TableToken tableToken = flipEngine.verifyTableName("test");
+
+                // a commit after every row: the two rows before the flip are committed
+                try (TextLoader textLoader = new TextLoader(flipEngine)) {
+                    configureLoaderDefaults(textLoader, Atomicity.SKIP_ROW, false, PartitionBy.DAY);
+                    textLoader.setForceHeaders(true);
+                    textLoader.setMaxUncommittedRows(1);
+                    parseChunk(textLoader, "ts,x\n" + timestampOf(1) + ",1\n" + timestampOf(2) + ",2\n");
+                    textLoader.setState(TextLoader.LOAD_DATA);
+                    parseChunk(textLoader, timestampOf(3) + ",3\n");
+                    final long lastTxn = flipEngine.getTableSequencerAPI().lastTxn(tableToken);
+                    Assert.assertTrue(lastTxn > 0);
+                    isReadOnly.set(true);
+                    try {
+                        parseChunk(textLoader, timestampOf(4) + ",4\n" + timestampOf(5) + ",5\n");
+                        Assert.fail();
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "replica access is read-only");
+                    }
+                    Assert.assertEquals(lastTxn, flipEngine.getTableSequencerAPI().lastTxn(tableToken));
+                }
+
+                // no commit before the end of the upload: none of its rows is committed
+                isReadOnly.set(false);
+                final long lastTxn = flipEngine.getTableSequencerAPI().lastTxn(tableToken);
+                try (TextLoader textLoader = new TextLoader(flipEngine)) {
+                    configureLoaderDefaults(textLoader, Atomicity.SKIP_ROW, false, PartitionBy.DAY);
+                    textLoader.setForceHeaders(true);
+                    parseChunk(textLoader, "ts,x\n" + timestampOf(6) + ",6\n" + timestampOf(7) + ",7\n");
+                    textLoader.setState(TextLoader.LOAD_DATA);
+                    isReadOnly.set(true);
+                    try {
+                        textLoader.wrapUp();
+                        Assert.fail();
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "replica access is read-only");
+                    }
+                }
+                Assert.assertEquals(lastTxn, flipEngine.getTableSequencerAPI().lastTxn(tableToken));
+                Assert.assertEquals(0, flipEngine.getRoleSwitchReadLockCount());
+            }
+        });
     }
 
     @Test

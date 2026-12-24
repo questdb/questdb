@@ -401,8 +401,8 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
                 "ACQUIRE_GATED: LineUdpParserImpl re-checks isReadOnlyMode() in the parse loop and commits "
                         + "only through a pooled writer the demote drain counts (the ILP-UDP parser fence)."
         );
-        // ILP-over-HTTP shares the ILP commit path (TableUpdateDetails); text import /imp commits only
-        // through a gated writer acquire. Recorded so they are not silently skipped.
+        // ILP-over-HTTP shares the ILP commit path (TableUpdateDetails); text import /imp has commits of its
+        // own. Recorded so they are not silently skipped.
         ingress.put(
                 "ILP-HTTP",
                 "ACQUIRE_GATED: shares the ILP TableUpdateDetails commit path (pooled writer + in-op "
@@ -410,8 +410,8 @@ public class WriteFenceEntryPointMatrixTest extends AbstractCairoTest {
         );
         ingress.put(
                 "TEXT-IMPORT-/imp",
-                "ACQUIRE_GATED: the CSV importer acquires its writer through the gated getWriter / "
-                        + "getTableWriterAPI engine API, refused by the enterprise read-only override."
+                "FENCED: CairoTextWriter makes its batch commits and its final commit through "
+                        + "CairoEngine.icFenced / commitFenced; TextLoaderTest drives both."
         );
         // QWP-UDP is the one ingress whose envelope flips acceptOpen to false on a PRIMARY-to-REPLICA
         // demote, so the receiver stops draining datagrams off the socket entirely (the freeze), and its

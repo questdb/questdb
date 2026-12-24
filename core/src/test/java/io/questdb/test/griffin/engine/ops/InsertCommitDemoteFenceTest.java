@@ -36,9 +36,11 @@ import io.questdb.cairo.pool.WriterSource;
 import io.questdb.cairo.sql.AsyncWriterCommand;
 import io.questdb.cairo.sql.InsertMethod;
 import io.questdb.cairo.sql.OperationFuture;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.ops.AbstractOperation;
 import io.questdb.griffin.engine.ops.InsertAsSelectOperationImpl;
 import io.questdb.griffin.engine.ops.InsertOperationImpl;
@@ -53,6 +55,7 @@ import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -74,8 +77,9 @@ import java.util.concurrent.locks.LockSupport;
  * <p>
  * The /exec path checks ReadOnlyStatementGate before compiling, but that gate read is check-then-act:
  * the writer is acquired while the node is still PRIMARY, the rows are appended into its in-memory
- * buffer (the SELECT pump for INSERT ... SELECT can run arbitrarily long), and only InsertMethod.commit()
- * externalizes them.
+ * buffer (the SELECT pump for INSERT ... SELECT can run arbitrarily long), and only a commit externalizes
+ * them: InsertMethod.commit(), and for INSERT ... SELECT also the commit after each full batch. All of them
+ * go through CairoEngine.commitFenced() or icFenced().
  * <p>
  * RED state (before the fix): commit() called writer.commit() unconditionally; a flip between the gate
  * read and commit() acknowledged an unreplicated write. The tests assert writer.commit() is NOT called
@@ -240,6 +244,55 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
                     assertReadOnlyRefusal(e);
                 }
                 Assert.assertEquals("apply() must not run on a read-only node", 0, applyCalled.get());
+            }
+        });
+    }
+
+    /**
+     * INSERT ... SELECT commits after every batch, not only at its end. A flip in the middle of the SELECT pump must
+     * refuse the next batch commit: the batches before the flip stay, and nothing commits after it. Each type of
+     * the selected timestamp has a copy loop of its own.
+     */
+    @Test
+    public void testInsertAsSelectBatchCommitRefusesAfterFlip() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean isReadOnly = new AtomicBoolean();
+            try (CairoEngine flipEngine = buildFlipEngine(isReadOnly)) {
+                final SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(flipEngine);
+                final String[] timestampTypes = {"TIMESTAMP", "TIMESTAMP_NS", "STRING", "VARCHAR"};
+                for (String timestampType : timestampTypes) {
+                    final String tableName = "t_" + timestampType;
+                    isReadOnly.set(false);
+                    flipEngine.execute("CREATE TABLE " + tableName + " (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+                    // the node turns read-only as the SELECT produces its third row
+                    TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                        @Override
+                        public boolean onGet(Record rec, int count) {
+                            if (count == 3) {
+                                isReadOnly.set(true);
+                            }
+                            return true;
+                        }
+                    });
+                    try {
+                        flipEngine.execute(
+                                "INSERT BATCH 1 INTO " + tableName + " SELECT x, x::TIMESTAMP::" + timestampType
+                                        + " FROM long_sequence(10) WHERE test_latched_counter()",
+                                ctx
+                        );
+                        Assert.fail("a batch commit must be refused once the node is read-only [type=" + timestampType + ']');
+                    } catch (CairoException e) {
+                        assertReadOnlyRefusal(e);
+                    } finally {
+                        TestLatchedCounterFunctionFactory.reset(null);
+                    }
+                    Assert.assertEquals(
+                            timestampType,
+                            2,
+                            flipEngine.getTableSequencerAPI().lastTxn(flipEngine.verifyTableName(tableName))
+                    );
+                    Assert.assertEquals(0, flipEngine.getRoleSwitchReadLockCount());
+                }
             }
         });
     }
@@ -1182,6 +1235,16 @@ public class InsertCommitDemoteFenceTest extends AbstractCairoTest {
             @Override
             public boolean isReadOnlyMode() {
                 return callCount.incrementAndGet() >= 2;
+            }
+        };
+    }
+
+    // A complete engine that refuses writes while isReadOnly is set.
+    private CairoEngine buildFlipEngine(AtomicBoolean isReadOnly) throws Exception {
+        return new CairoEngine(new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath())) {
+            @Override
+            public boolean isReadOnlyMode() {
+                return isReadOnly.get();
             }
         };
     }

@@ -346,6 +346,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         ExpiryPolicyBinder.addRowOnlyFunctionForTesting(name);
     }
 
+    /**
+     * Copies a client's rows into a table, committing every {@code batchSize} rows through the engine's fence, see
+     * {@link CairoEngine#icFenced}. The caller commits the rest through {@link CairoEngine#commitFenced}.
+     *
+     * @return number of copied rows
+     */
     public static long copyOrderedBatched(
             SqlExecutionContext context,
             TableWriterAPI writer,
@@ -356,9 +362,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             long batchSize,
             long o3MaxLag
     ) {
-        return copyOrderedBatched(context, writer, metadata, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, CopyDataProgressReporter.NOOP, -1);
+        return copyOrderedBatched(context, writer, metadata, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, true, CopyDataProgressReporter.NOOP, -1);
     }
 
+    /**
+     * @param isFenced whether a batch commit refuses on a node that turned read-only. False for CREATE TABLE AS
+     *                 SELECT: it runs under the role-switch read lock as a whole, or fills the temporary table of an
+     *                 export, which a read-only replica may do.
+     * @return number of copied rows
+     */
     public static long copyOrderedBatched(
             SqlExecutionContext context,
             TableWriterAPI writer,
@@ -368,6 +380,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             int cursorTimestampIndex,
             long batchSize,
             long o3MaxLag,
+            boolean isFenced,
             CopyDataProgressReporter reporter,
             int reportFrequency
     ) {
@@ -375,13 +388,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         long rowCount;
         int timestampColumnType = metadata.getColumnType(cursorTimestampIndex);
         if (ColumnType.isSymbolOrString(timestampColumnType)) {
-            rowCount = copyOrderedBatchedStrTimestamp(context, writer, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, reporter);
+            rowCount = copyOrderedBatchedStrTimestamp(context, writer, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, isFenced, reporter);
         } else if (ColumnType.isVarchar(metadata.getColumnType(cursorTimestampIndex))) {
-            rowCount = copyOrderedBatchedVarcharTimestamp(context, writer, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, reporter);
+            rowCount = copyOrderedBatchedVarcharTimestamp(context, writer, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, isFenced, reporter);
         } else if (ColumnType.isNull(timestampColumnType)) {
             rowCount = copyOrderedBatchedNullTimestamp(cursor, reporter);
         } else {
-            rowCount = copyOrderedBatched0(context, writer, cursor, copier, timestampColumnType, cursorTimestampIndex, batchSize, o3MaxLag, reporter, reportFrequency);
+            rowCount = copyOrderedBatched0(context, writer, cursor, copier, timestampColumnType, cursorTimestampIndex, batchSize, o3MaxLag, isFenced, reporter, reportFrequency);
         }
         return rowCount;
     }
@@ -1499,6 +1512,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
+    private static void commitBatch(SqlExecutionContext context, TableWriterAPI writer, long o3MaxLag, boolean isFenced) {
+        if (isFenced) {
+            context.getCairoEngine().icFenced(writer, o3MaxLag);
+        } else {
+            writer.ic(o3MaxLag);
+        }
+    }
+
     // returns number of copied rows
     private static long copyOrderedBatched0(
             SqlExecutionContext context,
@@ -1509,6 +1530,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             int cursorTimestampIndex,
             long batchSize,
             long o3MaxLag,
+            boolean isFenced,
             CopyDataProgressReporter reporter,
             int reportFrequency
     ) {
@@ -1524,7 +1546,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 copier.copy(context, record, row);
                 row.append();
                 if (++rowCount >= commitTarget) {
-                    writer.ic(o3MaxLag);
+                    commitBatch(context, writer, o3MaxLag, isFenced);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1538,7 +1560,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 copier.copy(context, record, row);
                 row.append();
                 if (++rowCount >= commitTarget) {
-                    writer.ic(o3MaxLag);
+                    commitBatch(context, writer, o3MaxLag, isFenced);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1572,6 +1594,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             int cursorTimestampIndex,
             long batchSize,
             long o3MaxLag,
+            boolean isFenced,
             CopyDataProgressReporter reporter
     ) {
         long commitTarget = batchSize;
@@ -1586,7 +1609,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             copier.copy(context, record, row);
             row.append();
             if (++rowCount >= commitTarget) {
-                writer.ic(o3MaxLag);
+                commitBatch(context, writer, o3MaxLag, isFenced);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -1607,6 +1630,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             int cursorTimestampIndex,
             long batchSize,
             long o3MaxLag,
+            boolean isFenced,
             CopyDataProgressReporter reporter
     ) {
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType());
@@ -1621,7 +1645,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             copier.copy(context, record, row);
             row.append();
             if (++rowCount >= commitTarget) {
-                writer.ic(o3MaxLag);
+                commitBatch(context, writer, o3MaxLag, isFenced);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -6772,9 +6796,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (timestampIndex == -1) {
             rowCount = copyUnordered(context, cursor, writer, recordToRowCopier, reporter, reportFrequency);
         } else if (batchSize > 0) {
-            rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, batchSize, o3MaxLag, reporter, configuration.getParquetExportCopyReportFrequencyLines());
+            rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, batchSize, o3MaxLag, false, reporter, configuration.getParquetExportCopyReportFrequencyLines());
         } else {
-            rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, Long.MAX_VALUE, o3MaxLag, reporter, configuration.getParquetExportCopyReportFrequencyLines());
+            rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, Long.MAX_VALUE, o3MaxLag, false, reporter, configuration.getParquetExportCopyReportFrequencyLines());
         }
         writer.commit();
         return rowCount;
