@@ -1739,6 +1739,11 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
         error.assertEnd();
     }
 
+    // The factory of the query came from the select cache, see startWithSelectCache(): nothing was compiled.
+    private static void assertFromSelectCache(String sql, Stats stats) {
+        Assert.assertEquals(sql + ' ' + stats, 0, stats.compileNanos);
+    }
+
     /**
      * Sends queries whose last and only batch takes, with its WebSocket header,
      * from 4 bytes less to 4 bytes more than the send buffer leaves beside the
@@ -1746,11 +1751,6 @@ public class QwpEgressQueryDetailsWireTest extends AbstractQwpQueryDetailsTest {
      * of the query details, and with the service account too, and asserts that
      * every one ends with that RESULT_END.
      */
-    // The factory of the query came from the select cache, see startWithSelectCache(): nothing was compiled.
-    private static void assertFromSelectCache(String sql, Stats stats) {
-        Assert.assertEquals(sql + ' ' + stats, 0, stats.compileNanos);
-    }
-
     private static void assertResultEndFollowsABatchThatFillsTheSendBuffer(int sendBufferSize) throws Exception {
         try (WireConnection conn = new WireConnection("")) {
             // the bytes of the batch besides the value: headers, prelude, schema,

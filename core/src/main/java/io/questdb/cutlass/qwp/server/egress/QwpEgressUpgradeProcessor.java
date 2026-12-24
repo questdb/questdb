@@ -67,8 +67,8 @@ import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.SqlTimeoutException;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
@@ -150,9 +150,9 @@ import org.jetbrains.annotations.TestOnly;
  * keeps it across all of its connections.
  * <p>
  * The QWP version negotiated at the upgrade decides the column types a result
- * can carry: version 3 adds INTERVAL and NULL columns, while a version 1
- * connection gets a {@code QUERY_ERROR} for a result with a column of either
- * type. Version 3 also sends a STRING column as STRING rather than VARCHAR,
+ * can carry: version 3 adds INTERVAL, LONG128 and NULL columns, while a version
+ * 1 connection gets a {@code QUERY_ERROR} for a result with a column of any of
+ * them. Version 3 also sends a STRING column as STRING rather than VARCHAR,
  * and its schema names the precision of DECIMAL columns and the dimensions of
  * array columns. No connection runs at version 2, see
  * {@link QwpConstants#VERSION_2_RETIRED}. Every frame the server sends carries
@@ -2453,7 +2453,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * <p>
      * Falls back to two sends when the batch is too large to fit both frames
      * in the send buffer. The worst-case RESULT_END footprint is small
-     * (51 bytes, 106 with the trailers a request can ask for, see
+     * (51 bytes, 106 with the row count, the statistics and the designated
+     * timestamp a request can ask for, plus the service account, see
      * {@link #resultEndWorstCase}) so the fallback only triggers for batches
      * that already fill the buffer to within that many bytes of capacity.
      * <p>

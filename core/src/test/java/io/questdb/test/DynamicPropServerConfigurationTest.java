@@ -1812,9 +1812,10 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
     public void testQwpBrowserTlsTerminationSameOriginUsesAmbientCredentials() throws Exception {
         // Behind a TLS-terminating proxy the socket is plaintext, yet the Web
         // Console's Origin is https://. HttpConnectionContext must treat that
-        // Origin as same-origin, like the QWP processors do, so the session cookie
-        // and the Authorization header still authenticate the upgrade; an http://
-        // Origin becomes cross-origin and gets no cookie authentication.
+        // Origin as same-origin, like the QWP processors do, so the session cookie,
+        // the Authorization header and the credential subprotocol still
+        // authenticate the upgrade; an http:// Origin becomes cross-origin, and
+        // neither the cookie nor the credential authenticates it.
         assertMemoryLeak(() -> {
             try (FileWriter w = new FileWriter(serverConf)) {
                 w.write(QWP_ORIGINS_TEST_BOOT_CONFIG);
@@ -1827,6 +1828,8 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                 String basicAuthorization = "Authorization: Basic "
                         + Base64.getEncoder().encodeToString("admin:quest".getBytes(StandardCharsets.US_ASCII)) + "\r\n";
                 String cookie = "Cookie: " + createHttpSessionCookie(port) + "\r\n";
+                String credentialOffer = browserCredentialOffer(
+                        "Basic " + Base64.getEncoder().encodeToString("admin:quest".getBytes(StandardCharsets.US_ASCII)));
                 for (String path : new String[]{"/write/v4", "/read/v1"}) {
                     String httpsCookie = browserCredentialUpgrade(port, path, "https://localhost:" + port,
                             "questdb.qwp.v1", cookie);
@@ -1837,6 +1840,9 @@ public class DynamicPropServerConfigurationTest extends AbstractTest {
                     String httpCookie = browserCredentialUpgrade(port, path, "http://localhost:" + port,
                             "questdb.qwp.v1", cookie);
                     Assert.assertTrue(httpCookie, httpCookie.startsWith("HTTP/1.1 401"));
+                    assertCredentialUpgradeSwitched(browserCredentialUpgrade(port, path, "https://localhost:" + port, credentialOffer, ""));
+                    String httpCredential = browserCredentialUpgrade(port, path, "http://localhost:" + port, credentialOffer, "");
+                    Assert.assertTrue(httpCredential, httpCredential.startsWith("HTTP/1.1 401"));
                 }
             }
         });
