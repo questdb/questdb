@@ -349,6 +349,69 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLongTimestampListFiltersRowsOfParquet() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT x id, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(2_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO x VALUES (0, '2024-01-02')");
+            bindVariableService.clear();
+            bindVariableService.setTimestamp("lo", MicrosTimestampDriver.floor("2024-01-01"));
+            for (boolean isParquet : new boolean[]{false, true}) {
+                if (isParquet) {
+                    execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                }
+                for (int size : new int[]{2, 50, 51}) {
+                    final StringBuilder list = new StringBuilder("ts IN (");
+                    final StringBuilder disjunction = new StringBuilder("(");
+                    for (int i = 0; i < size; i++) {
+                        final String timestamp = "'2024-01-01T00:" + (i < 10 ? "0" : "") + i + ":00'";
+                        list.append(i > 0 ? ", " : "").append(timestamp);
+                        disjunction.append(i > 0 ? " OR " : "").append("ts = ").append(timestamp);
+                    }
+                    list.append(')');
+                    disjunction.append(')');
+                    // the row of minute i has the id 60 * i + 1, and the table ends at minute 33
+                    final int count = Math.min(size, 34);
+                    final String expected = "count\tsum\n" + count + '\t' + (30 * count * (count - 1) + count) + '\n';
+                    final boolean isFilter = isParquet && size > 50;
+                    for (String union : new String[]{list.toString(), disjunction.toString()}) {
+                        for (String range : new String[]{"ts IN '2024-01-01'", "ts >= :lo"}) {
+                            assertUnionRead(union + " AND " + range, isFilter, expected);
+                            assertUnionRead(union + " AND id > 0 AND " + range, isFilter, expected);
+                            assertUnionRead(range + " AND " + union, false, expected);
+                        }
+                        assertUnionRead(union, false, expected);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRowGroupPruningByEachConjunct() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT x id, 1 one, x::DOUBLE d, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(2_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            // the partition converts once it is not the last one
+            execute("INSERT INTO x VALUES (0, 0, 0, '2024-01-02')");
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            final String selective = "id > 1_950";
+            for (String predicate : new String[]{
+                    selective + " AND one = 1 AND d > 0",
+                    "one = 1 AND " + selective + " AND d > 0",
+                    "one = 1 AND d > 0 AND " + selective,
+                    "one = 1 AND d > 0 AND id > 0 AND one < 2 AND d < 5_000 AND id < 5_000 AND one > 0 AND " + selective,
+            }) {
+                ParquetRowGroupFilter.resetRowGroupsSkipped();
+                try (RecordCursorFactory factory = select("SELECT count(), min(id), max(id) FROM x WHERE " + predicate);
+                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor("count\tmin\tmax\n50\t1951\t2000\n", cursor, factory.getMetadata(), true);
+                }
+                Assert.assertEquals(predicate, 19, ParquetRowGroupFilter.getRowGroupsSkipped());
+            }
+        });
+    }
+
+    @Test
     public void testRowGroupPruningSurvivesEmptyMetadataCacheWindow() throws Exception {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 100);
         assertMemoryLeak(() -> {
@@ -7820,6 +7883,15 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             TestUtils.assertEquals(expected, sink);
             Assert.assertEquals(predicate, expectedSkipped, ParquetRowGroupFilter.getRowGroupsSkipped());
         }
+    }
+
+    private void assertUnionRead(String predicate, boolean isFilter, String expected) throws Exception {
+        final String query = "SELECT count(), sum(id) FROM x WHERE " + predicate;
+        assertQuery(query).noRandomAccess().expectSize().returns(expected);
+        // the only other condition is id > 0
+        final String filter = getPlanSink(query).getSink().toString().lines().filter(line -> line.contains("filter:")).findFirst().orElse("");
+        Assert.assertEquals(predicate, isFilter, filter.contains("ts"));
+        Assert.assertEquals(predicate, predicate.contains("id > 0"), filter.contains("0<id"));
     }
 
     private int prunedCountMatchingOracle(String predicate) throws Exception {
