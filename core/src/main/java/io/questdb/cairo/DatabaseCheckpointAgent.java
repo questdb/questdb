@@ -427,6 +427,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                 // the cycle.
                                 LiveViewInstance freezeLvInstance = null;
                                 try {
+                                    int deltaMetadataRetries = 0;
                                     for (; ; ) {
                                         if (engine.isTableDropped(tableToken)) {
                                             LOG.info().$("skipping, table is concurrently dropped [table=").$(tableToken).I$();
@@ -707,8 +708,23 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                 lastTxn = engine.getTableSequencerAPI().getTableMetadata(tableToken, metadata);
                                                 // A Delta capture also needs the sequencer at the reader's structure version.
                                                 if (isDeltaTable && metadata.getMetadataVersion() != reader.getTxFile().getColumnStructureVersion()) {
-                                                    LOG.info().$("retrying, table changed during capture [table=").$(tableToken).I$();
+                                                    if (engine.getTableSequencerAPI().isSuspended(tableToken) || engine.isWalApplySuspended(tableToken)) {
+                                                        throw CairoException.nonCritical()
+                                                                .put("cannot create checkpoint, delta table is suspended with pending schema changes [table=")
+                                                                .put(tableToken)
+                                                                .put(", sequencerMetadataVersion=").put(metadata.getMetadataVersion())
+                                                                .put(", readerStructureVersion=").put(reader.getTxFile().getColumnStructureVersion())
+                                                                .put(']');
+                                                    }
+                                                    if (deltaMetadataRetries == 0 || (deltaMetadataRetries % 100) == 0) {
+                                                        LOG.info().$("retrying, table changed during capture [table=").$(tableToken)
+                                                                .$(", attempt=").$(deltaMetadataRetries + 1)
+                                                                .I$();
+                                                    }
+                                                    deltaMetadataRetries++;
                                                     circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                                                    reader = Misc.free(reader);
+                                                    Os.sleep(10);
                                                     continue;
                                                 }
                                                 if (isDeltaTable) {
