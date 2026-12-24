@@ -250,10 +250,11 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
 
     /**
      * Returns the data version of the table whose reader opened this symbol map, or -1 when no table reader
-     * opened it. Every TRUNCATE moves it, KEEP SYMBOL MAPS or not, while DROP, DETACH and ATTACH PARTITION and
-     * TTL eviction leave it as it is. Only a TRUNCATE can give an existing key another value without a new
-     * column name txn, so the keys of one table directory, column name and column name txn keep their values
-     * for as long as the data version stays.
+     * opened it. A TRUNCATE that removes rows or symbol values moves it, and so does FORCE DROP PARTITION of
+     * every remaining partition; DROP, DETACH and ATTACH PARTITION and TTL eviction otherwise leave it as it is.
+     * Only a TRUNCATE that removes symbol values gives an existing key another value without a new column name
+     * txn, so the keys of one table directory, column name and column name txn keep their values for as long
+     * as the data version stays.
      */
     public long getDataVersion() {
         return dataVersion;

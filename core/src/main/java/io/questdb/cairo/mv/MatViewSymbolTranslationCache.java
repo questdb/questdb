@@ -61,9 +61,10 @@ import org.jetbrains.annotations.TestOnly;
  * Keys map base symbol IDs to committed view symbol IDs strictly below the writer's
  * {@code initialSymbolCount} watermark. Any base or view dictionary identity change
  * (different table id, table dir, column name, column name txn, base data version, or
- * shrunken base symbol count) clears and reinitializes that column's cache. TRUNCATE moves
- * the base data version, while DROP, DETACH and ATTACH PARTITION and TTL eviction, which
- * keep every base symbol key, leave it and the cache as they are.
+ * shrunken base symbol count) clears and reinitializes that column's cache. The base data
+ * version moves on a TRUNCATE that removes rows or symbol values and on FORCE DROP PARTITION
+ * of every remaining partition. DROP, DETACH and ATTACH PARTITION and TTL eviction otherwise
+ * keep every base symbol key and leave the data version, and the cache, as they are.
  * <p>
  * Native allocations are view-lived (not charged to per-refresh {@code MemoryTracker}),
  * start lazily on first insert, grow in place via {@link Unsafe#realloc} driven by a

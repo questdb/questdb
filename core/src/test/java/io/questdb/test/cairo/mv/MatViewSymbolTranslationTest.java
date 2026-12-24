@@ -339,6 +339,9 @@ public class MatViewSymbolTranslationTest extends AbstractCairoTest {
             try (TableReader reader = getReader("base")) {
                 dataVersion = reader.getDataVersion();
                 truncateVersion = reader.getTxFile().getTruncateVersion();
+                // A new table starts at data version 0 and truncate version 0.
+                Assert.assertEquals(0, dataVersion);
+                Assert.assertEquals(0, truncateVersion);
                 assertBaseSymbolReaderDataVersion(reader, dataVersion);
 
                 execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01'");
