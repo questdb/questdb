@@ -1,4 +1,4 @@
-/*******************************************************************************
+/*+*****************************************************************************
  *     ___                  _   ____  ____
  *    / _ \ _   _  ___  ___| |_|  _ \| __ )
  *   | | | | | | |/ _ \/ __| __| | | |  _ \
@@ -29,11 +29,11 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-import io.questdb.std.Unsafe;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -68,6 +68,9 @@ import java.util.stream.Stream;
  * <p>
  * {@code open} only maps the files. {@code openAndTouch} also reads a byte of every page of data.parquet,
  * which adds the page faults of a mapping that is not populated yet.
+ * <p>
+ * {@code reloadAndTouch} keeps the partitions open and reloads the reader after a commit to the native
+ * partition, then reads a byte of every page of each data.parquet.
  * <p>
  * {@code isHeldOpen=true} keeps the partitions open in one more reader, as pooled readers do on a running
  * server. With {@code false} only the benchmark threads map the files.
@@ -121,11 +124,22 @@ public class ParquetReaderMappingBenchmark {
         long sum = 0;
         for (int i = 0; i < PARTITION_COUNT; i++) {
             reader.openPartition(i);
-            final long addr = reader.getParquetAddr(i);
-            for (long offset = 0, size = reader.getParquetFileSize(i); offset < size; offset += io.questdb.std.Files.PAGE_SIZE) {
-                sum += Unsafe.getByte(addr + offset);
-            }
+            sum += io.questdb.std.Files.touchPages(reader.getParquetAddr(i), reader.getParquetFileSize(i));
             reader.closePartitionByIndex(i);
+        }
+        return sum;
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(PARTITION_COUNT)
+    @Threads(1)
+    public long reloadAndTouch(ReloadState state) {
+        final TableReader reader = state.reader;
+        reader.reload();
+        long sum = 0;
+        for (int i = 0; i < PARTITION_COUNT; i++) {
+            reader.openPartition(i);
+            sum += io.questdb.std.Files.touchPages(reader.getParquetAddr(i), reader.getParquetFileSize(i));
         }
         return sum;
     }
@@ -136,6 +150,7 @@ public class ParquetReaderMappingBenchmark {
         private final ObjList<TableReader> readers = new ObjList<>();
         @Param({"true", "false"})
         public boolean isHeldOpen;
+        private SqlExecutionContextImpl ctx;
         private CairoEngine engine;
         private Path root;
 
@@ -145,7 +160,7 @@ public class ParquetReaderMappingBenchmark {
             root = Files.createTempDirectory("parquet-reader-mapping-bench-");
             final CairoConfiguration configuration = new DefaultCairoConfiguration(root.toString());
             engine = new CairoEngine(configuration);
-            final SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)
+            ctx = new SqlExecutionContextImpl(engine, 1)
                     .with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), null);
             // The last partition stays native, the benchmark does not read it.
             engine.execute("CREATE TABLE x AS (SELECT rnd_double() a, rnd_double() b, rnd_double() c," +
@@ -153,6 +168,8 @@ public class ParquetReaderMappingBenchmark {
                     " FROM long_sequence(" + (PARTITION_COUNT * ROWS_PER_PARTITION + 1) + "))" +
                     " TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", ctx);
             engine.execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts >= 0", ctx);
+            // commitOutOfOrder() inserts before this row
+            engine.execute("INSERT INTO x VALUES (0, 0, 0, '2024-01-09T12')", ctx);
             engine.releaseInactive();
 
             final TableReader holder = newReader();
@@ -197,6 +214,10 @@ public class ParquetReaderMappingBenchmark {
             System.setProperty(LogFactory.CONFIG_SYSTEM_PROPERTY, conf.toString());
         }
 
+        private synchronized void commitOutOfOrder() throws SqlException {
+            engine.execute("INSERT INTO x VALUES (0, 0, 0, '2024-01-09T06')", ctx);
+        }
+
         private synchronized TableReader newReader() {
             final TableReader reader = engine.getReader("x");
             readers.add(reader);
@@ -211,6 +232,24 @@ public class ParquetReaderMappingBenchmark {
         @Setup(Level.Trial)
         public void setUp(EngineState engineState) {
             reader = engineState.newReader();
+        }
+    }
+
+    @State(Scope.Thread)
+    public static class ReloadState {
+        private TableReader reader;
+
+        @Setup(Level.Invocation)
+        public void commit(EngineState engineState) throws SqlException {
+            engineState.commitOutOfOrder();
+        }
+
+        @Setup(Level.Trial)
+        public void setUp(EngineState engineState) {
+            reader = engineState.newReader();
+            for (int i = 0; i < PARTITION_COUNT; i++) {
+                reader.openPartition(i);
+            }
         }
     }
 }

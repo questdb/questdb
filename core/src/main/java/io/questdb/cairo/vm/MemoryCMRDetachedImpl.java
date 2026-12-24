@@ -68,9 +68,15 @@ public class MemoryCMRDetachedImpl extends MemoryCMRImpl {
 
     public void of(FilesFacade ff, LPSZ name, long extendSegmentSize, long size, int memoryTag, int opts, int madviseOpts, boolean keepFdOpen) {
         super.of(ff, name, extendSegmentSize, size, memoryTag, opts, madviseOpts);
-        if (!keepFdOpen && ff != null && ff.close(fd)) {
-            LOG.debug().$("closing [fd=").$(fd).I$();
-            fd = -1;
+        if (!keepFdOpen) {
+            closeFd();
+        }
+    }
+
+    public void ofWithSizeFromHeader(FilesFacade ff, LPSZ name, int memoryTag, boolean keepFdOpen) {
+        super.ofWithSizeFromHeader(ff, name, memoryTag);
+        if (!keepFdOpen) {
+            closeFd();
         }
     }
 
@@ -90,4 +96,10 @@ public class MemoryCMRDetachedImpl extends MemoryCMRImpl {
         return false;
     }
 
+    private void closeFd() {
+        if (ff != null && ff.close(fd)) {
+            LOG.debug().$("closing [fd=").$(fd).I$();
+            fd = -1;
+        }
+    }
 }

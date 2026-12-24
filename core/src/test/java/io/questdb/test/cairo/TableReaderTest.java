@@ -51,9 +51,12 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
+import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
@@ -2562,6 +2565,11 @@ public class TableReaderTest extends AbstractCairoTest {
         final AtomicBoolean isDataOpenFailing = new AtomicBoolean();
         final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
+            public int errno() {
+                return isDataOpenFailing.get() ? 5 : super.errno(); // EIO
+            }
+
+            @Override
             public long openRO(LPSZ name) {
                 if (isDataOpenFailing.get() && Utf8s.endsWithAscii(name, TableUtils.PARQUET_PARTITION_NAME)) {
                     return -1;
@@ -2576,6 +2584,7 @@ public class TableReaderTest extends AbstractCairoTest {
                     TableReader reader1 = getReader("x");
                     TableReader reader2 = getReader("x")
             ) {
+                final long fdsBefore = Files.getOpenFileCount();
                 // The _pm is already mapped when the open of data.parquet fails.
                 isDataOpenFailing.set(true);
                 try {
@@ -2586,12 +2595,67 @@ public class TableReaderTest extends AbstractCairoTest {
                     TestUtils.assertContains(e.getFlyweightMessage(), TableUtils.PARQUET_PARTITION_NAME);
                 }
                 assertOpenPartitionCount(reader1);
+                Assert.assertEquals(0, reader1.getParquetMetadataAddr(0));
+                Assert.assertEquals(fdsBefore, Files.getOpenFileCount());
 
                 isDataOpenFailing.set(false);
                 Assert.assertEquals(8, reader1.openPartition(0));
                 Assert.assertEquals(8, reader2.openPartition(0));
                 assertParquetMappingShared(reader1, reader2, 0);
-                Assert.assertEquals(8, getParquetRowCount(reader1, 0));
+                Assert.assertEquals(36, sumParquetColumnA(reader1, 0));
+            }
+        });
+    }
+
+    @Test
+    public void testParquetMmapCacheReleasesFilesAfterFailedIndexReopen() throws Exception {
+        final AtomicBoolean isIndexOpenFailing = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public int errno() {
+                return isIndexOpenFailing.get() ? 5 : super.errno(); // EIO
+            }
+
+            @Override
+            public long openRO(LPSZ name) {
+                if (isIndexOpenFailing.get() && Utf8s.endsWithAscii(name, "s.k")) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE y (a INT, s SYMBOL INDEX TYPE BITMAP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO y VALUES (1, 'x', '2020-01-01'), (2, 'y', '2020-01-01T01'), (3, 'x', '2020-01-02')");
+            drainWalQueue();
+            execute("ALTER TABLE y CONVERT PARTITION TO PARQUET LIST '2020-01-01'");
+            drainWalQueue();
+            engine.releaseInactive();
+            try (TableReader reader = getReader("y")) {
+                final long fdsBefore = Files.getOpenFileCount();
+                Assert.assertEquals(2, reader.openPartition(0));
+                Assert.assertTrue(reader.getIndexReader(0, 1, IndexReader.DIR_BACKWARD).isOpen());
+
+                // The next openPartition() reopens the index readers of the open partition.
+                reader.setActiveColumns(null);
+                isIndexOpenFailing.set(true);
+                try {
+                    reader.openPartition(0);
+                    Assert.fail("expected CairoException");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "could not open read-only");
+                    TestUtils.assertContains(e.getFlyweightMessage(), "s.k");
+                }
+                isIndexOpenFailing.set(false);
+                assertOpenPartitionCount(reader);
+                Assert.assertEquals(0, reader.getParquetAddr(0));
+                Assert.assertEquals(0, reader.getParquetMetadataAddr(0));
+                Assert.assertEquals(fdsBefore, Files.getOpenFileCount());
+
+                Assert.assertEquals(2, reader.openPartition(0));
+                Assert.assertEquals(3, sumParquetColumnA(reader, 0));
+                Assert.assertTrue(reader.getIndexReader(0, 1, IndexReader.DIR_BACKWARD).isOpen());
             }
         });
     }
@@ -2615,9 +2679,17 @@ public class TableReaderTest extends AbstractCairoTest {
                 // The mapping outlives the reader that created it.
                 final long dataAddr = reader1.getParquetAddr(0);
                 reader1.closePartitionByIndex(0);
-                Assert.assertEquals(8, getParquetRowCount(reader2, 0));
+                Assert.assertEquals(36, sumParquetColumnA(reader2, 0));
                 reader1.openPartition(0);
                 Assert.assertEquals(dataAddr, reader1.getParquetAddr(0));
+                assertParquetMappingShared(reader1, reader2, 0);
+
+                // The reopened partition holds the files as the first open did.
+                reader2.closePartitionByIndex(0);
+                Assert.assertEquals(fdsBefore + 2, Files.getOpenFileCount());
+                Assert.assertEquals(36, sumParquetColumnA(reader1, 0));
+                reader2.openPartition(0);
+                Assert.assertEquals(dataAddr, reader2.getParquetAddr(0));
                 assertParquetMappingShared(reader1, reader2, 0);
 
                 reader1.closePartitionByIndex(0);
@@ -2685,6 +2757,28 @@ public class TableReaderTest extends AbstractCairoTest {
                 Assert.assertEquals(1, getParquetRowCount(readers.getQuick(1), 1));
             } finally {
                 Misc.freeObjList(readers);
+            }
+        });
+    }
+
+    @Test
+    public void testParquetPartitionHoldsNoFdsWithoutFdCache() throws Exception {
+        assertMemoryLeak(() -> {
+            createParquetMmapTable();
+            try (TableReader reader = getReader("x")) {
+                final long fdsBefore = Files.getOpenFileCount();
+                Files.FS_CACHE_ENABLED = false;
+                try {
+                    // the second pass reuses the closed partition's memory objects
+                    for (int i = 0; i < 2; i++) {
+                        Assert.assertEquals(8, reader.openPartition(0));
+                        Assert.assertEquals(fdsBefore, Files.getOpenFileCount());
+                        Assert.assertEquals(36, sumParquetColumnA(reader, 0));
+                        reader.closePartitionByIndex(0);
+                    }
+                } finally {
+                    Files.FS_CACHE_ENABLED = true;
+                }
             }
         });
     }
@@ -3196,6 +3290,112 @@ public class TableReaderTest extends AbstractCairoTest {
     @Test
     public void testReloadDaySamePartition() throws Exception {
         testReload(PartitionBy.DAY, 10, 60L * 60000, MUST_NOT_SWITCH);
+    }
+
+    @Test
+    public void testReloadKeepsUntouchedParquetPartitionsOpen() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_O3_REWRITE_UNUSED_RATIO, "1.0");
+        assertMemoryLeak(() -> {
+            createParquetMmapTable();
+            try (TableReader reader = getReader("x")) {
+                Assert.assertEquals(8, reader.openPartition(0));
+                Assert.assertEquals(1, reader.openPartition(1));
+                final long dataAddr0 = reader.getParquetAddr(0);
+                final long dataAddr1 = reader.getParquetAddr(1);
+
+                // O3 into the native partition and a new partition
+                long partitionTableVersion = reader.getTxFile().getPartitionTableVersion();
+                execute("INSERT INTO x(a, ts) VALUES (12, '2020-01-03T00:30:00.000Z'), (13, '2020-01-04T00:00:00.000Z')");
+                drainWalQueue();
+                Assert.assertTrue(reader.reload());
+                Assert.assertNotEquals(partitionTableVersion, reader.getTxFile().getPartitionTableVersion());
+                Assert.assertEquals(8, reader.getPartitionRowCount(0));
+                Assert.assertEquals(1, reader.getPartitionRowCount(1));
+                Assert.assertEquals(dataAddr0, reader.getParquetAddr(0));
+                Assert.assertEquals(dataAddr1, reader.getParquetAddr(1));
+                Assert.assertEquals(36, sumParquetColumnA(reader, 0));
+
+                // an in-place update of one parquet partition closes that partition only
+                final long nameTxn = reader.getTxFile().getPartitionNameTxn(0);
+                partitionTableVersion = reader.getTxFile().getPartitionTableVersion();
+                execute("INSERT INTO x(a, ts) VALUES (11, '2020-01-01T02:30:00.000Z'), (14, '2020-01-03T00:15:00.000Z')");
+                drainWalQueue();
+                Assert.assertTrue(reader.reload());
+                Assert.assertNotEquals(partitionTableVersion, reader.getTxFile().getPartitionTableVersion());
+                Assert.assertEquals(nameTxn, reader.getTxFile().getPartitionNameTxn(0));
+                Assert.assertEquals(-1, reader.getPartitionRowCount(0));
+                Assert.assertEquals(1, reader.getPartitionRowCount(1));
+                Assert.assertEquals(dataAddr1, reader.getParquetAddr(1));
+                Assert.assertEquals(9, reader.openPartition(0));
+                Assert.assertEquals(47, sumParquetColumnA(reader, 0));
+
+                // an earlier partition moves the open ones to the next index
+                execute("INSERT INTO x(a, ts) VALUES (15, '2019-12-31T00:00:00.000Z')");
+                drainWalQueue();
+                Assert.assertTrue(reader.reload());
+                Assert.assertEquals(-1, reader.getPartitionRowCount(0));
+                Assert.assertEquals(9, reader.getPartitionRowCount(1));
+                Assert.assertEquals(1, reader.getPartitionRowCount(2));
+                Assert.assertEquals(47, sumParquetColumnA(reader, 1));
+                Assert.assertEquals(9, sumParquetColumnA(reader, 2));
+
+                execute("ALTER TABLE x CONVERT PARTITION TO NATIVE LIST '2020-01-02'");
+                drainWalQueue();
+                Assert.assertTrue(reader.reload());
+                Assert.assertEquals(9, reader.getPartitionRowCount(1));
+                Assert.assertEquals(-1, reader.getPartitionRowCount(2));
+                Assert.assertEquals(1, reader.openPartition(2));
+                Assert.assertEquals(9, reader.getColumn(TableReader.getPrimaryColumnIndex(reader.getColumnBase(2), 0)).getInt(0));
+            }
+        });
+    }
+
+    @Test
+    public void testReloadKeepsUntouchedParquetPartitionsOpenWhenColumnVersionChanges() throws Exception {
+        assertMemoryLeak(() -> {
+            createParquetMmapTable();
+            execute("ALTER TABLE x ADD COLUMN b INT");
+            execute("INSERT INTO x(a, ts, b) VALUES (12, '2020-01-03T02:00:00.000Z', 1), (13, '2020-01-04T00:00:00.000Z', 2)");
+            drainWalQueue();
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET LIST '2020-01-03'");
+            drainWalQueue();
+            engine.releaseInactive();
+            try (TableReader reader = getReader("x")) {
+                // only this partition has a column version record of b
+                Assert.assertEquals(-1, reader.getColumnVersionReader().getRecordIndex(reader.getPartitionTimestampByIndex(0), 2));
+                Assert.assertNotEquals(-1, reader.getColumnVersionReader().getRecordIndex(reader.getPartitionTimestampByIndex(2), 2));
+                for (int i = 0; i < 3; i++) {
+                    reader.openPartition(i);
+                }
+
+                final long columnVersion = reader.getTxFile().getColumnVersion();
+                execute("ALTER TABLE x ADD COLUMN c INT");
+                execute("INSERT INTO x(a, ts, b, c) VALUES (14, '2020-01-04T01:00:00.000Z', 3, 4), (15, '2020-01-05T00:00:00.000Z', 5, 6)");
+                drainWalQueue();
+                Assert.assertTrue(reader.reload());
+                Assert.assertNotEquals(columnVersion, reader.getTxFile().getColumnVersion());
+                Assert.assertEquals(8, reader.getPartitionRowCount(0));
+                Assert.assertEquals(1, reader.getPartitionRowCount(1));
+                Assert.assertEquals(2, reader.getPartitionRowCount(2));
+                Assert.assertEquals(22, sumParquetColumnA(reader, 2));
+                Assert.assertEquals(8, reader.getColumnTop(reader.getColumnBase(0), 2));
+                Assert.assertEquals(0, reader.getColumnTop(reader.getColumnBase(2), 2));
+                Assert.assertEquals(2, reader.getColumnTop(reader.getColumnBase(2), 3));
+            }
+
+            assertQuery("SELECT * FROM x WHERE ts >= '2020-01-02'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            a\tts\tb\tc
+                            9\t2020-01-02T01:00:00.000000Z\tnull\tnull
+                            10\t2020-01-03T01:00:00.000000Z\tnull\tnull
+                            12\t2020-01-03T02:00:00.000000Z\t1\tnull
+                            13\t2020-01-04T00:00:00.000000Z\t2\tnull
+                            14\t2020-01-04T01:00:00.000000Z\t3\t4
+                            15\t2020-01-05T00:00:00.000000Z\t5\t6
+                            """);
+        });
     }
 
     @Test
@@ -6377,6 +6577,28 @@ public class TableReaderTest extends AbstractCairoTest {
         // did our loop run?
         Assert.assertEquals(expectedSize, count);
         return ts;
+    }
+
+    private static long sumParquetColumnA(TableReader reader, int partitionIndex) {
+        final ParquetPartitionDecoder decoder = reader.getAndInitParquetPartitionDecoder(partitionIndex);
+        final ParquetMetaFileReader metadata = decoder.metadata();
+        long sum = 0;
+        try (
+                RowGroupBuffers buffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER);
+                DirectIntList columns = new DirectIntList(2, MemoryTag.NATIVE_DEFAULT)
+        ) {
+            columns.add(metadata.getColumnIndex("a"));
+            columns.add(ColumnType.INT);
+            for (int i = 0, n = metadata.getRowGroupCount(); i < n; i++) {
+                final int rowCount = (int) metadata.getRowGroupSize(i);
+                Assert.assertEquals(rowCount, decoder.decodeRowGroup(buffers, columns, i, 0, rowCount));
+                final long addr = buffers.getChunkDataPtr(0);
+                for (int row = 0; row < rowCount; row++) {
+                    sum += Unsafe.getInt(addr + (long) row * Integer.BYTES);
+                }
+            }
+        }
+        return sum;
     }
 
     private void createParquetMmapTable() throws SqlException {
