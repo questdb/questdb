@@ -5566,8 +5566,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             engine.getTableDiskSizeCache().evict(tableToken);
         }
         checkDistressed();
-        // The flag belongs to the commit that failed: the next one must index its own rows
-        avoidIndexOnCommit = false;
         if (o3InError || inTransaction()) {
             // Only a rollback that rolls something back: the pool calls this on every return, with nothing in
             // flight, and the cache is meant to live across exactly those returns.
