@@ -2112,8 +2112,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             path.trimTo(pathSize);
         }
 
-        purgeCommittedParquetToNativeSources();
+        // Before the Parquet purge, which clears the candidates that compactPartitionWithoutFreeGeneration() added.
         processPartitionRemoveCandidates();
+        purgeCommittedParquetToNativeSources();
 
         try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
             metadataRW.hydrateTable(metadata);

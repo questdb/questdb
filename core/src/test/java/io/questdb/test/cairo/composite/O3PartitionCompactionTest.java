@@ -349,6 +349,39 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
     }
 
     /**
+     * The type change rewrites a partition with no geometry generation left, and converts a Parquet one. Removing the
+     * Parquet directory must not drop the directory that the rewrite replaced from the ones to remove.
+     */
+    @Test
+    public void testColumnTypeChangeNextToParquetRemovesTheRewrittenDirectory() throws Exception {
+        // ADAPTIVE may keep the replaced directory for its save point.
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            enableMergeAppend();
+            enableCompaction();
+            letPreSplitCut();
+            createDayTable("x", SPLIT_DAY, SPLIT_DAY_ROWS, "timestamp", "(x % 10)::varchar v,");
+            execute("insert into x values (1, 'a', '2023-12-31')");
+            execute("alter table x convert partition to parquet list '2023-12-31'");
+            drainWalQueue();
+            buildMoveTailWaste("x");
+            Assert.assertTrue(isComposite("x", SPLIT_DAY));
+            Assert.assertTrue(hasParquet("x"));
+            final long nameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
+            NearFullGeometryFixture.plantCommittedRecord(engine, "x", parseMicros(SPLIT_DAY + "T00:00:00.000000Z"), LAST_GEOMETRY_GENERATION);
+
+            // A symbol cannot be read from Parquet, so this converts the partition.
+            execute("alter table x alter column v type symbol");
+            drainWalQueueOnOneWriter();
+            assertNotSuspended();
+            Assert.assertFalse(hasParquet("x"));
+            Assert.assertNotEquals("not rewritten", nameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
+            Assert.assertFalse("the replaced directory stayed", partitionDirExists(nameTxn));
+            assertRowsOfSplitDay(Long.MAX_VALUE, false);
+        });
+    }
+
+    /**
      * A partition REWRITE has just emptied is not a compaction candidate: one piece at row 0, nothing
      * left to copy out. It must not be picked up again by the waste-ratio rule, or compaction loops
      * forever copying nothing. Detected here as repeated work rather than as a wrong result: the
@@ -1821,9 +1854,9 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
                                 assertNotSuspended();
                                 Assert.assertEquals(shape, isSingleTimestampParent ? 1 : 2, partitionCountOfDay("x", SPLIT_DAY));
                                 assertSplitDayReadOnly(shape);
-                                if (isSingleTimestampParent) {
-                                    assertFrontStampedWithTheLastSeqTxn(shape);
-                                }
+                                // The day lost rows: every part that the removal wrote takes the commit's seqTxn.
+                                final long seqTxn = seqTxnOfTable();
+                                assertStampsOfSplitDay(shape, isSingleTimestampParent ? new long[]{seqTxn} : new long[]{seqTxn, seqTxn});
 
                                 if (hasOutOfOrderWrite) {
                                     // inside the range of the directory that a carve of the parent creates
@@ -3143,6 +3176,12 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
 
     private static boolean hasFrontGeometryFile(int generation) throws Exception {
         return frontGeometryFileLength(generation) > -1;
+    }
+
+    private static boolean hasParquet(String table) {
+        try (TableReader reader = engine.getReader(engine.verifyTableName(table))) {
+            return reader.getTxFile().hasParquetPartitions();
+        }
     }
 
     private static void holdEveryGenerationOfFront(int sourceGeneration) throws Exception {
