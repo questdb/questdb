@@ -376,7 +376,17 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     }
 
     public boolean hasCommittedAnyInLastBatch() {
-        return hasCommittedAnyInLastBatch;
+        if (hasCommittedAnyInLastBatch) {
+            return true;
+        }
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
+            if (tud.getWriter() instanceof StagedTableWriter staged && staged.hasAcceptedStagedCommit()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1165,7 +1175,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             Utf8Sequence tableName = keys.getQuick(i);
             int keyIndex = tableUpdateDetails.keyIndex(tableName);
             WalTableUpdateDetails tud = tableUpdateDetails.valueAt(keyIndex);
-            if (!tud.isDropped() && (tud.getWriter() instanceof StagedTableWriter) != stagedOnly) {
+            if ((tud.getWriter() instanceof StagedTableWriter) != stagedOnly) {
                 i++;
                 continue;
             }

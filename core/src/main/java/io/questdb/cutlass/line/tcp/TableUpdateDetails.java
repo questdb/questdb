@@ -221,6 +221,9 @@ public class TableUpdateDetails implements Closeable {
                         if (!engine.isReadOnlyMode()) {
                             if (tableToken.isDelta()) {
                                 followRename();
+                                final long shutdownDeadline = System.nanoTime() + 2_000_000_000L;
+                                writerAPI.setWaitLimit(writerDeadlineNanos ->
+                                        shutdownDeadline - writerDeadlineNanos < 0 ? shutdownDeadline : writerDeadlineNanos);
                             }
                             authorizeCommit();
                             writerAPI.commitWithRoleFence(engine, false);
@@ -343,7 +346,16 @@ public class TableUpdateDetails implements Closeable {
                 followRename();
             }
             authorizeCommit();
-            return writerAPI.tryCommitWithRoleFence(engine, false);
+            if (writerAPI.tryCommitWithRoleFence(engine, false)) {
+                return true;
+            }
+            if (tableToken.isDelta()
+                    && engine.getConfiguration().isWalApplySuspendedWriteDenied()
+                    && engine.isWalApplySuspended(tableToken)) {
+                dropRows("table is suspended");
+                return true;
+            }
+            return false;
         } catch (EntryUnavailableException retryable) {
             if (!writerAPI.isDistressed() && writerAPI.getUncommittedRowCount() > 0) {
                 return false;

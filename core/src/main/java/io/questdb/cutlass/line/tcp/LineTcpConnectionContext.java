@@ -65,6 +65,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
     private final long commitInterval;
     private final LineTcpReceiverConfiguration configuration;
     private final boolean disconnectOnError;
+    private final long disconnectCommitTimeoutMillis;
     private final long idleTimeout;
     private final boolean logMessageOnError;
     private final Metrics metrics;
@@ -75,6 +76,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
     private final Utf8StringObjHashMap<TableUpdateDetails> tableUpdateDetailsUtf8 = new Utf8StringObjHashMap<>();
     protected boolean peerDisconnected;
     protected SecurityContext securityContext = DenyAllSecurityContext.INSTANCE;
+    private long disconnectStartMillis;
     private boolean disconnecting;
     private boolean goodMeasurement;
     private long lastQueueFullLogMillis = 0;
@@ -108,6 +110,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             this.nextCheckIdleTime = now + checkIdleInterval;
             this.nextCommitTime = now + commitInterval;
             this.idleTimeout = configuration.getWriterIdleTimeout();
+            this.disconnectCommitTimeoutMillis = Math.max(idleTimeout, 30_000L);
         } catch (Throwable t) {
             close();
             throw t;
@@ -136,6 +139,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         Misc.free(recvBuffer);
         peerDisconnected = false;
         disconnecting = false;
+        disconnectStartMillis = 0;
         goodMeasurement = true;
         tableBusyRetryAfterMillis = 0;
         lastTableBusyLogMillis = 0;
@@ -247,7 +251,10 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
     }
 
     private IOContextResult disconnectAfterDeltaCommit() {
-        disconnecting = true;
+        if (!disconnecting) {
+            disconnecting = true;
+            disconnectStartMillis = milliClock.getTicks();
+        }
         return tryCommitDeltaTablesOnDisconnect() ? IOContextResult.NEEDS_DISCONNECT : IOContextResult.TABLE_BUSY;
     }
 
@@ -344,6 +351,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
     }
 
     private boolean tryCommitDeltaTablesOnDisconnect() {
+        final boolean timedOut = milliClock.getTicks() - disconnectStartMillis >= disconnectCommitTimeoutMillis;
         boolean allCommitted = true;
         final ObjList<Utf8String> keys = tableUpdateDetailsUtf8.keys();
         for (int n = keys.size() - 1; n >= 0; n--) {
@@ -351,8 +359,11 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
             if (tud.isWal() && tud.getTableToken().isDelta()) {
                 if (!tud.tryCommitOnClose()) {
-                    allCommitted = false;
-                    continue;
+                    if (!timedOut) {
+                        allCommitted = false;
+                        continue;
+                    }
+                    tud.dropRows("disconnect commit timed out");
                 }
                 tableUpdateDetailsUtf8.remove(tableNameUtf8);
                 tud.close();

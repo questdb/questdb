@@ -330,7 +330,7 @@ public class LineHttpTudCache implements QuietCloseable {
                 Utf8Sequence tableName = keys.getQuick(i);
                 WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
                 final TableWriterAPI writer = tud.getWriter();
-                if (!tud.isDropped() && (writer instanceof StagedTableWriter) != stagedOnly) {
+                if ((writer instanceof StagedTableWriter) != stagedOnly) {
                     continue;
                 }
                 try {
