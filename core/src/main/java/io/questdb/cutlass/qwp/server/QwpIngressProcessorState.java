@@ -2049,6 +2049,14 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     public void reject(Status status, CharSequence errorText, long fd) {
+        if ((status == Status.INTERNAL_ERROR || status == Status.NOT_ACCEPTING_WRITES || status == Status.DICTIONARY_GAP)
+                && tudCache != null && tudCache.hasCommittedAnyInLastBatch()) {
+            // An earlier staged table in this unacked frame or deferred group already committed;
+            // escalate retriable statuses to terminal SCHEMA_MISMATCH to prevent replay duplication.
+            status = Status.SCHEMA_MISMATCH;
+            roleChangeClosePending = false;
+            tudCache.setDistressed();
+        }
         currentStatus = status;
         error.clear();
         if (errorText != null) {
@@ -2719,22 +2727,13 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             rejectCommitError(e.getReason());
         } else if (th instanceof CairoException e) {
             LOG.error().$('[').$(fd).$("] cairo error: ").$safe(e.getFlyweightMessage()).$();
-            if (tudCache.hasCommittedAnyInLastBatch()) {
-                tudCache.setDistressed();
-                rejectCommitError(e);
-            } else {
-                rejectCairoError(e);
-            }
+            rejectCairoError(e);
         } else {
             LOG.critical().$('[').$(fd).$("] unexpected error: ").$(th).$();
             tudCache.setDistressed();
-            if (tudCache.hasCommittedAnyInLastBatch()) {
-                rejectCommitError(th);
-            } else {
-                rejectMsg.clear();
-                rejectMsg.put("unexpected error: ").put(Misc.getMessageOrClassName(th));
-                reject(Status.INTERNAL_ERROR, rejectMsg, fd);
-            }
+            rejectMsg.clear();
+            rejectMsg.put("unexpected error: ").put(Misc.getMessageOrClassName(th));
+            reject(Status.INTERNAL_ERROR, rejectMsg, fd);
         }
     }
 
@@ -2891,10 +2890,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     // Rejects a batch whose prepare failed on the table: the text names the table and the failure.
     private void rejectPrepareError(TableToken tableToken, Throwable th) {
-        if (tudCache.hasCommittedAnyInLastBatch()) {
-            rejectCommitError(th);
-            return;
-        }
         // Unlike rejectCairoError(), this reads the live role. A demote that published REPLICA during the prepare
         // phase can make a sync failure non-fatal there (a replica resolves ADAPTIVE to NOSYNC), and the batch
         // was going to be refused under the fence anyway: the role-change refusal is the right answer. A demote
