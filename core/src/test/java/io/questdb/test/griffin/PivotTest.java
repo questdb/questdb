@@ -529,6 +529,61 @@ public class PivotTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testPivotClausesAfterPivotSeeDeclaredVariables() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE data (grp INT, cat SYMBOL, val INT)");
+            execute("INSERT INTO data VALUES (1, 'in', 10), (1, 'out', 5), (2, 'in', 30), (2, 'out', 1), (3, 'in', 20), (3, 'out', 2)");
+            final String pivot = "SELECT * FROM data PIVOT (SUM(val) AS s FOR cat IN ('in', 'out') GROUP BY grp) ";
+            assertQuery("DECLARE @m := -1 " + pivot + "ORDER BY in_s * @m")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            grp\tin_s\tout_s
+                            2\t30\t1
+                            3\t20\t2
+                            1\t10\t5
+                            """);
+            assertQuery("DECLARE @m := 2 " + pivot + "ORDER BY grp LIMIT @m")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            grp\tin_s\tout_s
+                            1\t10\t5
+                            2\t30\t1
+                            """);
+            final String large = """
+                    grp\tin_s\tout_s
+                    2\t30\t1
+                    3\t20\t2
+                    """;
+            assertQuery("DECLARE @m := 10 " + pivot + "HAVING max(in_s) > @m ORDER BY grp")
+                    .noLeakCheck()
+                    .returns(large);
+            assertQuery("DECLARE @m := (SELECT 10) " + pivot + "HAVING max(in_s) > @m ORDER BY grp")
+                    .noLeakCheck()
+                    .returns(large);
+            assertQuery("DECLARE @m := 2 SELECT grp % @m k, sum(in_s) FROM data PIVOT (SUM(val) AS s FOR cat IN ('in', 'out') GROUP BY grp) GROUP BY grp % @m ORDER BY k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tsum
+                            0\t30
+                            1\t30
+                            """);
+            execute("CREATE VIEW v AS (DECLARE OVERRIDABLE @m := 10 " + pivot + "HAVING max(in_s) > @m)");
+            assertQuery("SELECT * FROM v ORDER BY grp")
+                    .noLeakCheck()
+                    .returns(large);
+            assertQuery("DECLARE @m := 20 SELECT * FROM v ORDER BY grp")
+                    .noLeakCheck()
+                    .returns("""
+                            grp\tin_s\tout_s
+                            2\t30\t1
+                            """);
+        });
+    }
+
+    @Test
     public void testPivotClausesDoNotSeeDeclaredVariables() throws Exception {
         // SqlParser.parsePivot() parses the FOR expressions, the IN lists and sub-queries and the
         // aggregates without the declarations in scope, and GROUP BY with those of the pivot model,
@@ -815,6 +870,55 @@ public class PivotTest extends AbstractSqlParserTest {
                     .noRandomAccess()
                     .expectSize()
                     .returns(expected);
+        });
+    }
+
+    @Test
+    public void testPivotHaving() throws Exception {
+        // HAVING after PIVOT filters the groups of an aggregation over the pivoted rows, as GROUP BY there groups them
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE data (grp SYMBOL, cat SYMBOL, val INT)");
+            execute("INSERT INTO data VALUES ('A', 'in', 10), ('A', 'and', 20), ('B', 'in', 30), ('B', 'and', 40)");
+            assertQuery("SELECT * FROM data PIVOT (SUM(val) AS s FOR cat IN ('in', 'and') GROUP BY grp) HAVING max(in_s) > 10")
+                    .noLeakCheck()
+                    .returns("""
+                            grp\tin_s\tand_s
+                            B\t30\t40
+                            """);
+            assertQuery("SELECT * FROM data PIVOT (SUM(val) AS s FOR cat IN ('in', 'and') GROUP BY grp) GROUP BY grp, in_s, and_s HAVING sum(and_s) < 30")
+                    .noLeakCheck()
+                    .returns("""
+                            grp\tin_s\tand_s
+                            A\t10\t20
+                            """);
+            // the clauses after PIVOT read its output under the alias of the PIVOT
+            final String aliased = "SELECT p.grp, max(p.in_s) m FROM data PIVOT (SUM(val) AS s FOR cat IN ('in', 'and') GROUP BY grp) p ";
+            assertQuery(aliased + "HAVING max(p.in_s) > 10")
+                    .noLeakCheck()
+                    .returns("""
+                            grp\tm
+                            B\t30
+                            """);
+            assertQuery(aliased + "GROUP BY p.grp HAVING max(p.in_s) < 30")
+                    .noLeakCheck()
+                    .returns("""
+                            grp\tm
+                            A\t10
+                            """);
+            assertQuery(aliased + "GROUP BY p.grp ORDER BY p.grp")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            grp\tm
+                            A\t10
+                            B\t30
+                            """);
+            assertQuery(aliased + "HAVING max(data.in_s) > 10")
+                    .noLeakCheck()
+                    .fails(111, "Invalid table name or alias");
+            assertQuery("SELECT * FROM data PIVOT (SUM(val) AS s FOR cat IN ('in', 'and') GROUP BY grp) HAVING val > 0")
+                    .noLeakCheck()
+                    .fails(79, "HAVING requires GROUP BY, SAMPLE BY or an aggregate function");
         });
     }
 
@@ -1282,6 +1386,32 @@ public class PivotTest extends AbstractSqlParserTest {
                             a\tb
                             15.0\t10.0
                             """);
+
+            // the PIVOT reads the window past the GROUP BY and HAVING after it. The sums of each row and the one before
+            // it are 1, 3, 5, 7 and 9.
+            final String perSymbol = "SELECT s, max(m) x FROM t PIVOT (SUM(sum(v) OVER w) FOR v % 2 IN (0 AS e, 1 AS m) GROUP BY s) ";
+            final String window = " WINDOW w AS (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)";
+            assertQuery(perSymbol + "GROUP BY s" + window + " ORDER BY s")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tx
+                            a\t15.0
+                            b\tnull
+                            """);
+            assertQuery(perSymbol + "HAVING max(m) > 10" + window)
+                    .noLeakCheck()
+                    .returns("""
+                            s\tx
+                            a\t15.0
+                            """);
+            // a sub-query does not read the windows of the query around it
+            assertQuery("SELECT * FROM (t PIVOT (SUM(sum(v) OVER w) FOR s IN ('a', 'b')))" + window)
+                    .noLeakCheck()
+                    .fails(40, "window 'w' is not defined");
+            assertQuery("SELECT * FROM (SELECT * FROM t PIVOT (SUM(sum(v) OVER w) FOR s IN ('a', 'b')) HAVING max(a) > 0)" + window)
+                    .noLeakCheck()
+                    .fails(54, "window 'w' is not defined");
         });
     }
 

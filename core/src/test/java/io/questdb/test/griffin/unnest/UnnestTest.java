@@ -393,8 +393,6 @@ public class UnnestTest extends AbstractCairoTest {
             execute("CREATE TABLE t AS ("
                     + "SELECT ARRAY[1.0, 2.0, 1.0, 3.0, 1.0] arr FROM long_sequence(1)"
                     + ")");
-            // QuestDB doesn't support HAVING - use WHERE on aggregated subquery
-            // instead. Test GROUP BY + count directly
             assertQuery("SELECT u.val, count() cnt FROM t, UNNEST(t.arr) u(val) "
                     + "GROUP BY u.val ORDER BY u.val")
                     .noLeakCheck()

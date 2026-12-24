@@ -86,6 +86,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cutlass.text.SqlExecutionContextStub;
+import io.questdb.test.griffin.GroupByTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.BindVarTuple;
@@ -7729,6 +7730,104 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByDistinctWithoutBucket() throws Exception {
+        // the buckets repeat the selected values unless the select list holds the bucket
+        assertMemoryLeak(() -> {
+            GroupByTest.createHavingTable();
+            assertQuery("SELECT DISTINCT sym, count() > 0 ok FROM t SAMPLE BY 1d ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\tok
+                            \ttrue
+                            a\ttrue
+                            b\ttrue
+                            c\ttrue
+                            """);
+            assertQuery("SELECT DISTINCT count() > 0 ok FROM t SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ok
+                            true
+                            """);
+            assertQuery("SELECT DISTINCT count() > 0 ok FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            ok
+                            true
+                            """);
+            assertQuery("SELECT DISTINCT sym, count() > 0 ok, ts FROM t SAMPLE BY 1d ORDER BY ts, sym")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            sym\tok\tts
+                            a\ttrue\t2024-01-01T00:00:00.000000Z
+                            b\ttrue\t2024-01-01T00:00:00.000000Z
+                            c\ttrue\t2024-01-01T00:00:00.000000Z
+                            \ttrue\t2024-01-02T00:00:00.000000Z
+                            b\ttrue\t2024-01-02T00:00:00.000000Z
+                            """);
+            // the computed bucket stays the designated timestamp, so the rows can be sampled again
+            for (String align : new String[]{"", " ALIGN TO FIRST OBSERVATION"}) {
+                for (String value : new String[]{"count() > 0", "count()", "max(x) - min(x)"}) {
+                    final String distinct = "SELECT DISTINCT dateadd('h', 1, ts) ts, " + value + " v FROM t SAMPLE BY 1d" + align;
+                    // a DISTINCT stays over plain aggregates and knows how many rows it holds
+                    final QueryAssertion buckets = assertQuery("SELECT ts FROM (" + distinct + ")");
+                    (value.equals("count()") ? buckets.expectSize() : buckets)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts
+                                    2024-01-01T01:00:00.000000Z
+                                    2024-01-02T01:00:00.000000Z
+                                    """);
+                    assertQuery("SELECT ts, count() n FROM (" + distinct + ") SAMPLE BY 1M")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tn
+                                    2024-01-01T00:00:00.000000Z\t2
+                                    """);
+                }
+            }
+            // two symbols of the first day and two of the second have the same count
+            assertQuery("SELECT ts, count() n FROM (SELECT DISTINCT ts, count() c FROM t SAMPLE BY 1d ROLLUP(sym)) SAMPLE BY 1d")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tn
+                            2024-01-01T00:00:00.000000Z\t3
+                            2024-01-02T00:00:00.000000Z\t2
+                            """);
+            // 00:30Z and 01:30Z are both 02:30 in Berlin on the day the clocks go back
+            execute("CREATE TABLE clocks AS (SELECT timestamp_sequence('2021-10-30T22:30:00', 3_600_000_000) ts FROM long_sequence(5)) TIMESTAMP(ts)");
+            assertQuery("SELECT DISTINCT to_timezone(ts, 'Europe/Berlin') ts, count() > 0 ok FROM clocks SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tok
+                            2021-10-31T00:00:00.000000Z\ttrue
+                            2021-10-31T01:00:00.000000Z\ttrue
+                            2021-10-31T02:00:00.000000Z\ttrue
+                            2021-10-31T03:00:00.000000Z\ttrue
+                            """);
+            // without the bucket in its select list, the DISTINCT has no timestamp to sample its rows by
+            for (String value : new String[]{"count()", "count() + 0"}) {
+                assertQuery("SELECT count() n FROM (SELECT DISTINCT x > 2 s, " + value + " c FROM t SAMPLE BY 1h) SAMPLE BY 1d")
+                        .noLeakCheck()
+                        .fails(0, "base query does not provide designated TIMESTAMP column");
+            }
+        });
+    }
+
+    @Test
     public void testSampleByDstFallBackNotKeyedFirstLast() throws Exception {
         // Not keyed over DST_FALL_BACK_ROWS: S3 at 01:14Z and S4 at 01:51Z share the UTC bucket at 01:00Z, and
         // first() and last() read them in row order.
@@ -8470,6 +8569,77 @@ public class SampleByTest extends AbstractCairoTest {
                             2024-01-01T00:01:00.000000Z\t10.0
                             2024-01-01T00:31:00.000000Z\t20.0
                             """);
+        });
+    }
+
+    @Test
+    public void testSampleByFilteredAboveComputedBucket() throws Exception {
+        // a WHERE over the sub-query keeps its designated timestamp, the bucket an hour later; local time needs a sort
+        assertMemoryLeak(() -> {
+            GroupByTest.createHavingTable();
+            for (String buckets : new String[]{
+                    "SELECT to_timezone(ts, 'Europe/Berlin') ts, sum(x) c FROM (SELECT * FROM t WHERE x > 0) SAMPLE BY 1h",
+                    "SELECT dateadd('h', 1, ts) ts, sum(x) c FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION"
+            }) {
+                final boolean isSorted = buckets.contains("to_timezone");
+                final String filtered = "(SELECT * FROM (" + buckets + ") WHERE c > 1)";
+                assertQuery(filtered)
+                        .noLeakCheck()
+                        .supportsRandomAccess(isSorted)
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tc
+                                2024-01-01T02:00:00.000000Z\t2
+                                2024-01-01T03:00:00.000000Z\t5
+                                2024-01-02T05:00:00.000000Z\t7
+                                2024-01-02T06:00:00.000000Z\t3
+                                """);
+                assertQuery("SELECT ts, sum(c) s FROM " + filtered + " SAMPLE BY 1d")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\ts
+                                2024-01-01T00:00:00.000000Z\t7
+                                2024-01-02T00:00:00.000000Z\t10
+                                """);
+                assertQuery("SELECT f.ts, f.c, t.x FROM " + filtered + " f ASOF JOIN t")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tc\tx
+                                2024-01-01T02:00:00.000000Z\t2\t5
+                                2024-01-01T03:00:00.000000Z\t5\tnull
+                                2024-01-02T05:00:00.000000Z\t7\t3
+                                2024-01-02T06:00:00.000000Z\t3\t3
+                                """);
+                assertQuery("SELECT t.ts, t.x, f.c FROM t ASOF JOIN " + filtered + " f")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tx\tc
+                                2024-01-01T00:00:00.000000Z\t1\tnull
+                                2024-01-01T01:00:00.000000Z\t2\tnull
+                                2024-01-01T02:00:00.000000Z\t5\t2
+                                2024-01-01T03:00:00.000000Z\tnull\t5
+                                2024-01-02T04:00:00.000000Z\t7\t5
+                                2024-01-02T05:00:00.000000Z\t3\t7
+                                """);
+                assertQuery("SELECT ts, sum(c) OVER (ORDER BY ts RANGE BETWEEN '1' HOUR PRECEDING AND CURRENT ROW) s FROM " + filtered)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\ts
+                                2024-01-01T02:00:00.000000Z\t2.0
+                                2024-01-01T03:00:00.000000Z\t7.0
+                                2024-01-02T05:00:00.000000Z\t7.0
+                                2024-01-02T06:00:00.000000Z\t10.0
+                                """);
+            }
         });
     }
 
@@ -11273,6 +11443,187 @@ public class SampleByTest extends AbstractCairoTest {
             assertQuery("SELECT ts, count() c FROM events SAMPLE BY 1U FROM (SELECT 5.0::DOUBLE) TO 9")
                     .noLeakCheck()
                     .fails(52, "from lower bound must be a constant expression convertible to a TIMESTAMP");
+        });
+    }
+
+    @Test
+    public void testSampleByHaving() throws Exception {
+        assertMemoryLeak(() -> {
+            GroupByTest.createHavingTable();
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d HAVING count() > 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tcount
+                            2024-01-01T00:00:00.000000Z\t4
+                            """);
+            assertQuery("SELECT ts, sym, count() FROM t SAMPLE BY 1d HAVING count() > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym\tcount
+                            2024-01-01T00:00:00.000000Z\ta\t2
+                            """);
+            // ts is the bucket: a filter of the rows would keep two of the first day
+            assertQuery("SELECT ts, count() c FROM t SAMPLE BY 1d HAVING ts > '2024-01-01T01:30:00Z'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tc
+                            2024-01-02T00:00:00.000000Z\t2
+                            """);
+            assertQuery("SELECT ts, count() c FROM t SAMPLE BY 1d HAVING c >= 2 ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestampDesc("ts")
+                    .returns("""
+                            ts\tc
+                            2024-01-02T00:00:00.000000Z\t2
+                            2024-01-01T00:00:00.000000Z\t4
+                            """);
+            assertQuery("SELECT ts, sym, count() FROM t SAMPLE BY 1d FROM '2024-01-01' TO '2024-01-05' HAVING count() > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym\tcount
+                            2024-01-01T00:00:00.000000Z\ta\t2
+                            """);
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d FILL(NONE) HAVING count() > 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tcount
+                            2024-01-01T00:00:00.000000Z\t4
+                            """);
+            assertSqlCursors(
+                    "SELECT * FROM (SELECT ts, sym, count() c, sum(x) s FROM t SAMPLE BY 6h) WHERE c > 1 OR s > 4 ORDER BY ts, sym",
+                    "SELECT ts, sym, count() c, sum(x) s FROM t SAMPLE BY 6h HAVING count() > 1 OR sum(x) > 4 ORDER BY ts, sym"
+            );
+        });
+    }
+
+    @Test
+    public void testSampleByHavingAggregateOnlyInHaving() throws Exception {
+        assertMemoryLeak(() -> {
+            GroupByTest.createHavingTable();
+            assertQuery("SELECT ts FROM t SAMPLE BY 1d HAVING count() > 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts
+                            2024-01-01T00:00:00.000000Z
+                            """);
+            assertQuery("SELECT ts, sym FROM t SAMPLE BY 1d HAVING max(x) > 2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym
+                            2024-01-01T00:00:00.000000Z\tb
+                            2024-01-02T00:00:00.000000Z\tb
+                            2024-01-02T00:00:00.000000Z\t
+                            """);
+            assertQuery("SELECT ts, sym FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION HAVING count() > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym
+                            2024-01-01T00:00:00.000000Z\ta
+                            """);
+            // b passes on both days
+            assertQuery("SELECT DISTINCT sym FROM t SAMPLE BY 1d HAVING max(x) > 2 ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("sym\n\nb\n");
+            assertQuery("SELECT ts, sym FROM t SAMPLE BY 1d HAVING sym = 'a'")
+                    .noLeakCheck()
+                    .fails(32, "at least one aggregation function must be present in 'select' or 'having' clause");
+            assertQuery("SELECT ts, row_number() OVER () r FROM t SAMPLE BY 1d")
+                    .noLeakCheck()
+                    .fails(51, "at least one aggregation function must be present in 'select' or 'having' clause");
+            assertQuery("SELECT ts, sum(x) OVER () r FROM t SAMPLE BY 1d")
+                    .noLeakCheck()
+                    .fails(45, "at least one aggregation function must be present in 'select' or 'having' clause");
+            assertQuery("SELECT * FROM t SAMPLE BY 1d HAVING count() > 1")
+                    .noLeakCheck()
+                    .fails(7, "wildcard column select is not allowed in sample-by queries");
+            assertQuery("SELECT ts, row_number() OVER () FROM t SAMPLE BY 1d HAVING count() > 1")
+                    .noLeakCheck()
+                    .fails(11, "Window function is not allowed in context of aggregation. Use sub-query.");
+        });
+    }
+
+    @Test
+    public void testSampleByHavingAlignToFirstObservation() throws Exception {
+        assertMemoryLeak(() -> {
+            GroupByTest.createHavingTable();
+            // the SAMPLE BY cursor emits its buckets in order, so no sort runs above the filter of its groups
+            assertQuery("SELECT ts, sym, count() FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION HAVING count() > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlan("""
+                            Filter filter: 1<count
+                                Sample By
+                                  keys: [ts,sym]
+                                  values: [count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                            """)
+                    .returns("""
+                            ts\tsym\tcount
+                            2024-01-01T00:00:00.000000Z\ta\t2
+                            """);
+            assertQuery("SELECT ts, sym, max(x) - min(x) d FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION HAVING d > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tsym\td
+                            2024-01-01T00:00:00.000000Z\ta\t1
+                            """);
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d ALIGN TO FIRST OBSERVATION HAVING count() > 1 ORDER BY ts DESC")
+                    .noLeakCheck()
+                    .timestampDesc("ts")
+                    .returns("""
+                            ts\tcount
+                            2024-01-02T00:00:00.000000Z\t2
+                            2024-01-01T00:00:00.000000Z\t4
+                            """);
+            assertSqlCursors(
+                    "SELECT * FROM (SELECT ts, sym, count() c, max(x) m FROM t SAMPLE BY 5h ALIGN TO FIRST OBSERVATION) WHERE c > 1 OR m > 4 ORDER BY ts, sym",
+                    "SELECT ts, sym, count() c, max(x) m FROM t SAMPLE BY 5h ALIGN TO FIRST OBSERVATION HAVING count() > 1 OR max(x) > 4 ORDER BY ts, sym"
+            );
+        });
+    }
+
+    @Test
+    public void testSampleByHavingRejectsFill() throws Exception {
+        assertMemoryLeak(() -> {
+            GroupByTest.createHavingTable();
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d FILL(NULL) HAVING count() > 2")
+                    .noLeakCheck()
+                    .fails(50, "HAVING is not supported with SAMPLE BY FILL, use a sub-query");
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d FILL(PREV) HAVING count() > 2")
+                    .noLeakCheck()
+                    .fails(50, "HAVING is not supported with SAMPLE BY FILL, use a sub-query");
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d FILL(LINEAR) HAVING count() > 2")
+                    .noLeakCheck()
+                    .fails(52, "HAVING is not supported with SAMPLE BY FILL, use a sub-query");
+            assertQuery("SELECT ts, count(), sum(x) FROM t SAMPLE BY 1d FILL(NONE, NONE) HAVING count() > 2")
+                    .noLeakCheck()
+                    .fails(64, "HAVING is not supported with SAMPLE BY FILL, use a sub-query");
+            assertQuery("SELECT ts, count() FROM t SAMPLE BY 1d HAVING count() > 2 FILL(NULL)")
+                    .noLeakCheck()
+                    .fails(58, "unexpected token [FILL]");
         });
     }
 
@@ -14658,6 +15009,63 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSampleByOrdersComputedBucketOverClockChange() throws Exception {
+        // 00:00Z and 01:00Z are both 02:00 in Berlin on the day the clocks go back, so local time goes back with them
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE clocks AS (SELECT x::INT x, timestamp_sequence('2021-10-31', 1_800_000_000) ts FROM long_sequence(5)) TIMESTAMP(ts) PARTITION BY DAY");
+            final String local = " to_timezone(ts, 'Europe/Berlin') ts, first(x) v FROM ";
+            for (String buckets : new String[]{
+                    "SELECT" + local + "clocks SAMPLE BY 30m",
+                    "SELECT" + local + "clocks SAMPLE BY 30m HAVING count() > 0",
+                    "SELECT" + local + "(SELECT * FROM clocks WHERE x > 0) SAMPLE BY 30m",
+                    "SELECT" + local + "clocks SAMPLE BY 30m ALIGN TO FIRST OBSERVATION",
+                    "SELECT" + local + "clocks SAMPLE BY 30m ALIGN TO FIRST OBSERVATION HAVING count() > 0",
+                    "SELECT" + local + "clocks SAMPLE BY 30m FILL(PREV) ALIGN TO FIRST OBSERVATION",
+                    "SELECT DISTINCT" + local + "clocks SAMPLE BY 30m",
+                    "SELECT DISTINCT" + local + "(SELECT * FROM clocks WHERE x > 0) SAMPLE BY 30m",
+                    "SELECT DISTINCT" + local + "clocks SAMPLE BY 30m ALIGN TO FIRST OBSERVATION"
+            }) {
+                assertQuery("SELECT ts, rank() OVER (ORDER BY ts) r FROM (" + buckets + ")")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tr
+                                2021-10-31T02:00:00.000000Z\t1
+                                2021-10-31T02:00:00.000000Z\t1
+                                2021-10-31T02:30:00.000000Z\t3
+                                2021-10-31T02:30:00.000000Z\t3
+                                2021-10-31T03:00:00.000000Z\t5
+                                """);
+                assertQuery("SELECT ts, count() n FROM (" + buckets + ") SAMPLE BY 30m")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .returns("""
+                                ts\tn
+                                2021-10-31T02:00:00.000000Z\t2
+                                2021-10-31T02:30:00.000000Z\t2
+                                2021-10-31T03:00:00.000000Z\t1
+                                """);
+            }
+            // a value that keeps the order of the bucket needs no sort
+            assertQuery("SELECT dateadd('h', 1, ts) ts, first(x) v FROM clocks SAMPLE BY 30m ALIGN TO FIRST OBSERVATION HAVING count() > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanNotContaining("sort")
+                    .returns("""
+                            ts\tv
+                            2021-10-31T01:00:00.000000Z\t1
+                            2021-10-31T01:30:00.000000Z\t2
+                            2021-10-31T02:00:00.000000Z\t3
+                            2021-10-31T02:30:00.000000Z\t4
+                            2021-10-31T03:00:00.000000Z\t5
+                            """);
+        });
+    }
+
+    @Test
     public void testSampleByOverNullDeclaredTimestamp() throws Exception {
         assertMemoryLeak(() -> {
             final String[] sources = {
@@ -15415,6 +15823,126 @@ public class SampleByTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .noLeakCheck()
                     .returns("timestamp\tcount\n");
+        });
+    }
+
+    @Test
+    public void testSampleByShiftedBucketKeepsOrder() throws Exception {
+        // adding a constant to the bucket changes neither the order of the buckets nor which of them differ
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE micros AS (SELECT x::INT x, timestamp_sequence('2021-10-31', 1_800_000_000) ts FROM long_sequence(8)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE nanos AS (SELECT x, ts::TIMESTAMP_NS ts FROM micros) TIMESTAMP(ts) PARTITION BY DAY");
+            final Object[][] shifts = {
+                    {"dateadd('h', -5, ts)", -18_000_000_000L},
+                    {"dateadd('w', 1, ts)", 604_800_000_000L},
+                    {"dateadd('n', -5_000, ts)", -5L},
+                    {"dateadd('h', -5, ts, 'UTC')", -18_000_000_000L},
+                    {"dateadd('h', 1, dateadd('d', -1, ts))", -82_800_000_000L},
+                    {"to_timezone(ts, '-05:00')", -18_000_000_000L},
+                    {"to_timezone(ts, '+05:00')", 18_000_000_000L},
+                    {"to_timezone(ts, 'UTC')", 0L},
+                    {"to_utc(ts, '+05:00')", -18_000_000_000L},
+                    {"to_utc(ts, 'GMT')", 0L}
+            };
+            final String[] clauses = {
+                    " ALIGN TO FIRST OBSERVATION",
+                    " ALIGN TO CALENDAR",
+                    " ALIGN TO CALENDAR TIME ZONE 'America/New_York'",
+                    " ALIGN TO CALENDAR WITH OFFSET '00:30'",
+                    " FROM '2021-10-31' TO '2021-11-01'",
+                    " FROM '2021-10-30' TO '2021-11-01' FILL(NULL)",
+                    " FILL(PREV) ALIGN TO FIRST OBSERVATION",
+                    " FILL(LINEAR)",
+                    " FROM '2021-10-31' TO '2021-11-01' FILL(LINEAR)"
+            };
+            for (String table : new String[]{"micros", "nanos"}) {
+                final String type = table.equals("nanos") ? "TIMESTAMP_NS" : "TIMESTAMP";
+                for (String source : new String[]{table, "(SELECT * FROM " + table + " WHERE x > 0)"}) {
+                    for (String clause : clauses) {
+                        final String buckets = "(SELECT ts, sum(x) s FROM " + source + " SAMPLE BY 1h" + clause + ")";
+                        for (Object[] shift : shifts) {
+                            assertShiftedBuckets((String) shift[0], (long) shift[1] * (table.equals("nanos") ? 1_000 : 1), type, source, clause, buckets);
+                        }
+                        assertShiftedBuckets("ts - 3_600_000_000", -3_600_000_000L, type, source, clause, buckets);
+                        assertShiftedBuckets("ts + 3_600_000_000", 3_600_000_000L, type, source, clause, buckets);
+                    }
+                }
+            }
+
+            // a month earlier, the last days of a month fall together, and so do the hours that the clocks repeat
+            for (String table : new String[]{"micros", "nanos"}) {
+                for (String call : new String[]{"dateadd('M', -1, ts)", "to_timezone(ts, 'Europe/Berlin')", "to_utc(ts, 'Europe/Berlin')"}) {
+                    assertQuery("SELECT DISTINCT " + call + " ts, sum(x) + 1 s FROM " + table + " SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                            .noLeakCheck()
+                            .assertsPlanContaining("Distinct", "sort");
+                }
+            }
+            // these keep the order of the buckets, while several buckets may share a value
+            for (String[] row : new String[][]{
+                    {"date_trunc('day', ts)", "micros"},
+                    {"dateadd('h', -5, timestamp_floor('2h', ts, '2021-10-31T00:30'))", "micros"},
+                    {"dateadd('h', -5, timestamp_floor('2h', ts, '2021-10-31T00:30'))", "nanos"},
+                    {"ts::TIMESTAMP", "nanos"}
+            }) {
+                final String distinct = "SELECT DISTINCT " + row[0] + " ts, sum(x) + 1 s FROM " + row[1] + " SAMPLE BY 1h ALIGN TO FIRST OBSERVATION";
+                assertQuery(distinct).noLeakCheck().assertsPlanContaining("Distinct");
+                assertQuery(distinct).noLeakCheck().assertsPlanNotContaining("sort");
+            }
+            // the shift itself overflows, which leaves no order to prove
+            assertQuery("SELECT DISTINCT dateadd('w', 2_000_000_000, ts) ts, sum(x) + 1 s FROM micros SAMPLE BY 1h ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Distinct", "sort");
+            assertQuery("SELECT DISTINCT to_timezone(ts, 'Europe/Berlin') ts, count() + 1 c FROM micros SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tc
+                            2021-10-31T02:00:00.000000Z\t3
+                            2021-10-31T03:00:00.000000Z\t3
+                            2021-10-31T04:00:00.000000Z\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByShiftedFillOverOpenRange() throws Exception {
+        // a TO that only execution knows may end above any timestamp the shift can raise
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES (1, '2024-01-01T00:10:00.000000Z'), (2, '2024-01-01T02:20:00.000000Z')");
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosTimestampDriver.floor("2024-01-01T04"));
+            for (Object[] row : new Object[][]{
+                    {"FROM '2024-01-01' TO $1", "-1", false},
+                    {"FROM '2024-01-01' TO $1", "1", true},
+                    {"FROM $1 - 14_400_000_000 TO '2024-01-01T04'", "-1", true},
+                    {"FROM $1 - 14_400_000_000 TO '2024-01-01T04'", "1", false},
+                    // a FROM that is a number of microseconds
+                    {"FROM 1_704_067_200_000_000 TO '2024-01-01T04'", "-1", true}
+            }) {
+                final boolean isEarlier = row[1].equals("-1");
+                final boolean isSorted = (boolean) row[2];
+                final String query = "SELECT dateadd('h', " + row[1] + ", ts) ts, sum(x) s FROM (SELECT * FROM t WHERE x > 0) SAMPLE BY 1h " + row[0] + " FILL(NULL)";
+                final QueryAssertion assertion = assertQuery(query).noLeakCheck().timestamp("ts");
+                (isSorted ? assertion.withPlanContaining("sort") : assertion.noRandomAccess().withPlanNotContaining("sort"))
+                        .returns(isEarlier ? """
+                                ts\ts
+                                2023-12-31T23:00:00.000000Z\t1
+                                2024-01-01T00:00:00.000000Z\tnull
+                                2024-01-01T01:00:00.000000Z\t2
+                                2024-01-01T02:00:00.000000Z\tnull
+                                """ : """
+                                ts\ts
+                                2024-01-01T01:00:00.000000Z\t1
+                                2024-01-01T02:00:00.000000Z\tnull
+                                2024-01-01T03:00:00.000000Z\t2
+                                2024-01-01T04:00:00.000000Z\tnull
+                                """);
+            }
+            // text beyond the range of a nanosecond timestamp
+            assertQuery("SELECT dateadd('h', 1, ts) ts, sum(x) s FROM t SAMPLE BY 1h FROM now() TO '3000-01-01' FILL(NULL)")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: `3000-01-01` [STRING -> TIMESTAMP_NS]");
         });
     }
 
@@ -28457,6 +28985,14 @@ public class SampleByTest extends AbstractCairoTest {
         assertQuery(sql).noLeakCheck().timestamp("ts").inferRandomAccess().sizeMayVary().returns(expected);
     }
 
+    private void assertShiftedBuckets(
+            String call, long shift, String type, String source, String clause, String buckets
+    ) throws Exception {
+        final String query = "SELECT DISTINCT " + call + " ts, sum(x) + 1 s FROM " + source + " SAMPLE BY 1h" + clause;
+        assertQuery(query).noLeakCheck().assertsPlanNotContaining("sort", "Distinct");
+        assertSqlCursors("SELECT (ts::LONG + " + shift + "L)::" + type + " ts, s + 1 s FROM " + buckets, query);
+    }
+
     // Asserts first(v) and last(v) per bucket of a SAMPLE BY over the table and clauses in sampleBy, on the
     // SampleByFirstLast index search when isIndexed is set.
     private void assertSampleByFirstLast(String sampleBy, boolean isIndexed, String expected) throws Exception {
@@ -29368,5 +29904,4 @@ public class SampleByTest extends AbstractCairoTest {
             remainingMmaps = mmapCount;
         }
     }
-
 }

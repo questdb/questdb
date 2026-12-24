@@ -1026,6 +1026,39 @@ public class CreateMatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCreateMatViewGroupByTimestampFloorNamesTimestamp() throws Exception {
+        // The view designates the first timestamp_floor() of the select list that computes its groups, and takes its
+        // grid from it. HAVING changes neither.
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            final String[][] shapes = {
+                    {"select timestamp_floor('1d', ts) ts, k, max(v) m from " + TABLE1 + " group by timestamp_floor('1d', ts), k%s", "ts", "d"},
+                    {"select timestamp_floor('1h', ts) h, timestamp_floor('1d', ts) d, max(v) m from " + TABLE1
+                            + " group by timestamp_floor('1d', ts), timestamp_floor('1h', ts)%s", "h", "h"},
+                    {"select timestamp_floor('1d', ts) d, timestamp_floor('1h', ts) h, max(v) m from " + TABLE1
+                            + " group by timestamp_floor('1h', ts), timestamp_floor('1d', ts)%s", "d", "d"},
+                    {"select timestamp_floor('1d', ts) d, timestamp_floor('1h', ts) h, max(v) m from " + TABLE1 + " group by 2, 1%s order by d", "d", "d"},
+                    {"select h, d, m from (select timestamp_floor('1d', ts) d, timestamp_floor('1h', ts) h, max(v) m from " + TABLE1 + " group by 1, 2%s)", "d", "d"},
+                    // the clause reads a bucket that the select list computes over the keys
+                    {"select timestamp_floor('1d', ts) d, max(v) m from " + TABLE1 + " group by ts%s", "d", "d"},
+                    {"select max(v) + 1 n, max(v) m, k, timestamp_floor('1d', ts) d from " + TABLE1 + " group by k, timestamp_floor('1d', ts)%s", "d", "d"},
+            };
+            for (int i = 0; i < shapes.length; i++) {
+                final String[] havings = {"", " having max(v) < 5", " having " + (i == 5 ? "d > 0 and " : "") + "m < 5"};
+                for (int j = 0; j < havings.length; j++) {
+                    final String name = "test" + i + '_' + j;
+                    final String query = String.format(shapes[i][0], havings[j]);
+                    execute("create materialized view " + name + " as (" + query + ") partition by day");
+                    assertMatViewDefinition(MatViewDefinition.REFRESH_TYPE_IMMEDIATE, name, query, TABLE1, 1, shapes[i][2].charAt(0), null, null);
+                    try (TableMetadata metadata = engine.getTableMetadata(engine.getTableTokenIfExists(name))) {
+                        assertEquals(query, shapes[i][1], metadata.getColumnName(metadata.getTimestampIndex()));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCreateMatViewGroupByTimestampFloorOfDeclaredTimestamp() throws Exception {
         // A TIMESTAMP clause names the view's timestamp, whose bucketing is the grid, whichever bucketing comes first.
         assertMemoryLeak(() -> {
@@ -1384,7 +1417,7 @@ public class CreateMatViewTest extends AbstractCairoTest {
             createTable(TABLE1);
             assertQuery("create materialized view test as (select ts from " + TABLE1 + " sample by 10s) partition by day")
                     .noLeakCheck()
-                    .fails(66, "at least one aggregation function must be present in 'select' clause");
+                    .fails(66, "at least one aggregation function must be present in 'select' or 'having' clause");
             assertNull(getMatViewDefinition("test"));
         });
     }

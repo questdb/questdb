@@ -31,11 +31,13 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Rosti;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -43,6 +45,19 @@ import org.junit.Test;
 import java.util.Arrays;
 
 public class GroupByTest extends AbstractCairoTest {
+
+    public static void createHavingTable() throws SqlException {
+        execute("CREATE TABLE t (sym SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO t VALUES
+                ('a', 1, '2024-01-01T00:00:00Z'),
+                ('a', 2, '2024-01-01T01:00:00Z'),
+                ('b', 5, '2024-01-01T02:00:00Z'),
+                ('c', null, '2024-01-01T03:00:00Z'),
+                ('b', 7, '2024-01-02T04:00:00Z'),
+                (null, 3, '2024-01-02T05:00:00Z')
+                """);
+    }
 
     @Test
     public void test1GroupByWithoutAggregateFunctionsReturnsUniqueKeys() throws Exception {
@@ -1113,6 +1128,88 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDistinctOrderByAggregateOverOmittedKey() throws Exception {
+        // the groups of a = 1 and a = 2 make one row, which no single count() orders
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE g AS (SELECT (x / 3 + 1)::INT a, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(3)) TIMESTAMP(ts)");
+            assertQuery("SELECT a, count() c FROM g ORDER BY a")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tc
+                            1\t2
+                            2\t1
+                            """);
+            assertQuery("SELECT DISTINCT a + count() c FROM g ORDER BY c")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            c
+                            3
+                            """);
+            assertQuery("SELECT DISTINCT a, a + count() c FROM g ORDER BY count()")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tc
+                            2\t3
+                            1\t3
+                            """);
+            assertQuery("SELECT DISTINCT a, a = (SELECT min(a) FROM g) AND count() > 1 c FROM g ORDER BY count()")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tc
+                            2\tfalse
+                            1\ttrue
+                            """);
+            for (String query : new String[]{
+                    "SELECT DISTINCT a + count() c FROM g ORDER BY ",
+                    "SELECT DISTINCT a + count() c FROM g GROUP BY a ORDER BY ",
+                    "SELECT DISTINCT a + count() c, ts FROM g SAMPLE BY 1d ORDER BY ",
+                    "SELECT DISTINCT count() c, ts FROM g SAMPLE BY 1d ROLLUP(a) ORDER BY "
+            }) {
+                assertQuery(query + "max(a)")
+                        .noLeakCheck()
+                        .fails(query.length(), "ORDER BY expressions must appear in select list. Invalid column: max");
+            }
+        });
+    }
+
+    @Test
+    public void testDistinctOrderByExpressionOverAliasNextToAggregates() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE d (a INT, b INT)");
+            execute("INSERT INTO d VALUES (1, 10), (2, 20), (2, 20)");
+            final String expected = """
+                    k\tc
+                    2\t22
+                    1\t11
+                    """;
+            for (String order : new String[]{"10 - k", "10 - K", "10 - \"k\"", "10 - a", "-abs(k), c", "k = (SELECT 1)"}) {
+                assertQuery("SELECT DISTINCT a k, b + count() c FROM d ORDER BY " + order)
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
+            // as without DISTINCT, an expression resolves no alias of a computed value, and none next to GROUP BY
+            for (String[] query : new String[][]{
+                    {"SELECT DISTINCT a + 1 k, b + count() c FROM d ORDER BY 10 - ", "k"},
+                    {"SELECT DISTINCT a k, b + count() c FROM d ORDER BY -", "c"},
+                    {"SELECT DISTINCT a k, count() c FROM d GROUP BY a ORDER BY 10 - ", "k"}
+            }) {
+                assertQuery(query[0] + query[1])
+                        .noLeakCheck()
+                        .fails(query[0].length(), "Invalid column: " + query[1]);
+            }
+            // a column of the table hides the alias that spells its name
+            assertQuery("SELECT DISTINCT a b, b + count() c FROM d ORDER BY 100 - b")
+                    .noLeakCheck()
+                    .fails(57, "ORDER BY expressions must appear in select list. Invalid column: b");
+        });
+    }
+
+    @Test
     public void testDistinctOrderByExpressionOverSelectAlias() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (v LONG)");
@@ -1165,6 +1262,81 @@ public class GroupByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns("in\tsum\n1\t30.0\n2\t30.0\n");
+        });
+    }
+
+    @Test
+    public void testGroupByConditionsOverNestedCase() throws Exception {
+        // each CASE reads the value of the CASE under it once, although the block groups by a condition on that value
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            String value = "x";
+            final StringSink keys = new StringSink();
+            for (int i = 0; i < 16; i++) {
+                keys.put(", ").put(value).put(" = 1");
+                value = "CASE " + value + " WHEN 1 THEN 2 WHEN 2 THEN 3 WHEN 3 THEN 1 ELSE 0 END";
+            }
+            final String expected = """
+                    x\tv
+                    null\t0
+                    1\t2
+                    2\t3
+                    3\t1
+                    5\t0
+                    7\t0
+                    """;
+            assertQuery("SELECT x, " + value + " v FROM t GROUP BY x" + keys + " ORDER BY x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("SELECT x, " + value + " v FROM t GROUP BY x" + keys + " HAVING (" + value + ") >= 0 ORDER BY x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testGroupByConstantRepeatedInPattern() throws Exception {
+        // IN, LIKE and regular expressions take a constant, which a key of the same spelling does not replace
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE names (name VARCHAR)");
+            execute("INSERT INTO names VALUES ('abc'), ('aaa'), (NULL)");
+            for (String call : new String[]{"max(name) IN ('abc', 'q')", "max(name) LIKE 'abc'", "max(name) ~ 'abc'"}) {
+                for (String where : new String[]{"", " WHERE name <> 'abc'"}) {
+                    final boolean isMatch = where.isEmpty();
+                    for (String group : new String[]{" GROUP BY tag", " GROUP BY 'abc'", " GROUP BY 1"}) {
+                        assertQuery("SELECT 'abc' tag, " + call + " b FROM names" + where + group)
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("tag\tb\nabc\t" + isMatch + "\n");
+                        assertQuery("SELECT 'abc' tag FROM names" + where + group + " HAVING " + call)
+                                .noLeakCheck()
+                                .returns(isMatch ? "tag\nabc\n" : "tag\n");
+                        assertQuery("SELECT 'abc' tag FROM names" + where + group + " ORDER BY " + call)
+                                .noLeakCheck()
+                                .expectSize()
+                                .returns("tag\nabc\n");
+                    }
+                }
+            }
+            execute("CREATE TABLE tagged AS (SELECT name, name::SYMBOL sym FROM names WHERE name IS NOT NULL)");
+            assertQuery("SELECT 'abc' tag, sym, max(name) IN ('abc', 'q') b FROM tagged GROUP BY tag, ROLLUP(sym) ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            tag\tsym\tb
+                            abc\t\ttrue
+                            abc\taaa\tfalse
+                            abc\tabc\ttrue
+                            """);
+            // the key itself, and a constant computed with
+            assertQuery("SELECT 'abc' tag, 'abc' copy, concat('abc', max(name)) c FROM names GROUP BY tag HAVING tag = 'abc' AND 'abc' = tag")
+                    .noLeakCheck()
+                    .returns("""
+                            tag\tcopy\tc
+                            abc\tabc\tabcabc
+                            """);
         });
     }
 
@@ -2039,6 +2211,168 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGroupByEqualityReadByCase() throws Exception {
+        // CASE WHEN x = 5 repeats the key x = 5, as in PostgreSQL. One row has x = 5, five do not, one of them NULL.
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            final String zeroAndOne = """
+                    q\tc
+                    0\t5
+                    1\t1
+                    """;
+            assertQuery("SELECT CASE WHEN x = 5 THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroAndOne);
+            assertQuery("SELECT CASE WHEN 5 = x THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroAndOne);
+            assertQuery("SELECT CASE WHEN x = 5 THEN 1 ELSE 0 END q, count() c FROM t GROUP BY 5 = x ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroAndOne);
+            // CASE x WHEN 5 abbreviates CASE WHEN x = 5
+            assertQuery("SELECT CASE x WHEN 5 THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroAndOne);
+            assertQuery("SELECT CASE x % 3 WHEN 2 THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x % 3 = 2 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            q\tc
+                            0\t4
+                            1\t2
+                            """);
+            final String nullAndOne = """
+                    q\tc
+                    null\t5
+                    1\t1
+                    """;
+            assertQuery("SELECT CASE WHEN x = 5 THEN 1 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(nullAndOne);
+            assertQuery("SELECT CASE x WHEN 5 THEN 1 END q, count() c FROM t GROUP BY x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(nullAndOne);
+            assertQuery("SELECT CASE WHEN x = NULL THEN 1 ELSE 0 END q, count() c FROM t GROUP BY x = NULL ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(zeroAndOne);
+            assertQuery("SELECT CASE WHEN x = 5 THEN 5 WHEN x = 7 THEN 7 ELSE 0 END q, count() c FROM t GROUP BY x = 5, x = 7 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            q\tc
+                            0\t4
+                            5\t1
+                            7\t1
+                            """);
+            // the ORDER BY and DISTINCT of the block read the same CASE, and a branch reads an aggregate
+            assertQuery("SELECT count() c FROM t GROUP BY x = 5 ORDER BY CASE WHEN x = 5 THEN 0 ELSE 1 END")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            c
+                            1
+                            5
+                            """);
+            assertQuery("SELECT DISTINCT CASE WHEN x = 5 THEN 1 ELSE 0 END q FROM t GROUP BY x = 5, sym ORDER BY CASE WHEN x = 5 THEN 1 ELSE 0 END DESC")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            q
+                            1
+                            0
+                            """);
+            assertQuery("SELECT 1 + CASE WHEN x = 5 THEN sum(CASE WHEN x = 5 THEN 10 ELSE 0 END) ELSE count() END q FROM t GROUP BY x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            q
+                            6
+                            11
+                            """);
+            // a CASE that is a key itself, and one over a key column, read the key
+            assertQuery("SELECT CASE WHEN x = 5 THEN 1 ELSE 0 END q, x = 5 k FROM t GROUP BY CASE WHEN x = 5 THEN 1 ELSE 0 END, x = 5 ORDER BY q")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            q\tk
+                            0\tfalse
+                            1\ttrue
+                            """);
+            assertQuery("SELECT x, CASE WHEN x = 5 THEN 1 ELSE 0 END q FROM t WHERE x > 3 GROUP BY x ORDER BY x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tq
+                            5\t1
+                            7\t0
+                            """);
+            // a CASE over a grouped value looks the value up, whatever conditions the block also groups by
+            final String grouped = "SELECT x, CASE x WHEN 1 THEN 'one' WHEN 5 THEN 'five' ELSE 'other' END q FROM t GROUP BY x";
+            assertQuery(grouped + ", x = 5")
+                    .noLeakCheck()
+                    .assertsPlanContaining("functions: [x,case(['one','five','other',x])]");
+            assertSqlCursors(grouped + " ORDER BY x", grouped + ", x = 5 ORDER BY x");
+            final String computed = "SELECT x, CASE x % 3 WHEN 2 THEN 1 ELSE 0 END q FROM t GROUP BY x";
+            assertQuery(computed + ", x % 3 = 2")
+                    .noLeakCheck()
+                    .assertsPlanContaining("functions: [x,case([1,0,x%3])]");
+            assertSqlCursors(computed + " ORDER BY x", computed + ", x % 3 = 2 ORDER BY x");
+            assertQuery("SELECT CASE x WHEN 5 THEN 1 WHEN 5 THEN 2 END q FROM t GROUP BY x, x = 5")
+                    .noLeakCheck()
+                    .fails(33, "duplicate branch");
+            execute("CREATE TABLE chars (c CHAR)");
+            execute("INSERT INTO chars VALUES (NULL), ('a')");
+            final String groupedChar = "SELECT c, CASE c WHEN '' THEN 'empty' ELSE 'other' END q FROM chars GROUP BY c";
+            assertSqlCursors(groupedChar + " ORDER BY c", groupedChar + ", c = '' ORDER BY c");
+            // and so does a CASE over a column of the outer row
+            execute("CREATE TABLE o (id INT)");
+            execute("INSERT INTO o VALUES (1), (2)");
+            assertQuery("SELECT o.id, d.q, d.c FROM o JOIN LATERAL (SELECT CASE id WHEN 1 THEN 'one' ELSE 'other' END q, count() c FROM t GROUP BY id = 1) d ORDER BY o.id")
+                    .noLeakCheck()
+                    .returns("""
+                            id\tq\tc
+                            1\tone\t6
+                            2\tother\t6
+                            """);
+            // a condition that no key spells reads its column, which the block does not group
+            assertQuery("SELECT CASE WHEN x = 5 THEN 1 WHEN x = 6 THEN 2 END q FROM t GROUP BY x = 5")
+                    .noLeakCheck()
+                    .fails(17, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT CASE WHEN x = 6 THEN 1 ELSE 0 END q FROM t GROUP BY 5 = x")
+                    .noLeakCheck()
+                    .fails(17, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT CASE WHEN x = 6 THEN 1 ELSE 0 END q FROM t GROUP BY x = 5")
+                    .noLeakCheck()
+                    .fails(17, "column must appear in GROUP BY clause or aggregate function");
+            // but in HAVING its name reads the select alias, here the count, next to the condition that is a key
+            for (String conditions : new String[]{
+                    "CASE WHEN x = 7 THEN true WHEN x = 5 THEN false ELSE false END",
+                    "CASE x WHEN 5 THEN false WHEN 7 THEN true END"
+            }) {
+                assertQuery("SELECT x = 7 k, count() x FROM t GROUP BY x = 7 HAVING " + conditions)
+                        .noLeakCheck()
+                        .returns("""
+                                k\tx
+                                true\t1
+                                """);
+            }
+            assertQuery("SELECT x = 7 k, count() x FROM t GROUP BY x = 7 HAVING CASE WHEN 5 = x THEN true WHEN x = 7 THEN false END")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            false\t5
+                            """);
+        });
+    }
+
+    @Test
     public void testGroupByExpressionAndLiteral() throws Exception {
         Rnd rnd = TestUtils.generateRandom(LOG);
         setProperty(PropertyKey.DEBUG_CAIRO_COPIER_TYPE, rnd.nextInt(4));
@@ -2215,6 +2549,64 @@ public class GroupByTest extends AbstractCairoTest {
         assertQuery("SELECT ts AS ref0 FROM x WHERE 1=1 GROUP BY ts ORDER BY (ts) NOT IN ('{}') LIMIT 1;")
                 .ddl("CREATE TABLE x (ts TIMESTAMP, event SHORT, origin SHORT) TIMESTAMP(ts);")
                 .fails(69, "Invalid date");
+    }
+
+    @Test
+    public void testGroupByKeySpellings() throws Exception {
+        // the select list and ORDER BY may spell a key differently from GROUP BY
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            assertQuery("SELECT x != 5 k, count() c FROM t GROUP BY x <> 5 ORDER BY x != 5")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            false\t1
+                            true\t5
+                            """);
+            assertQuery("SELECT x <> 5 k, count() c FROM t GROUP BY x != 5 ORDER BY k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            false\t1
+                            true\t5
+                            """);
+            assertQuery("SELECT x::LONG + 1_000 k FROM t GROUP BY x::long + 1000 ORDER BY k LIMIT -1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k
+                            1007
+                            """);
+            assertQuery("SELECT (x > 2) = TRUE k, count() c FROM t GROUP BY (x > 2) = true ORDER BY k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            false\t3
+                            true\t3
+                            """);
+            assertQuery("SELECT x + 100 k FROM t GROUP BY x + 10")
+                    .noLeakCheck()
+                    .fails(7, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT x + 1_0 k FROM t GROUP BY x + 1_00")
+                    .noLeakCheck()
+                    .fails(7, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT x = NULL k FROM t GROUP BY x = 5")
+                    .noLeakCheck()
+                    .fails(7, "column must appear in GROUP BY clause or aggregate function");
+            // quoted text is a value, whose case and separators count
+            assertQuery("SELECT concat(sym, '1') k FROM t GROUP BY concat(sym, 1)")
+                    .noLeakCheck()
+                    .fails(14, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT concat(sym, '_A') k FROM t GROUP BY concat(sym, '_a')")
+                    .noLeakCheck()
+                    .fails(14, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT concat(sym, '_a') k FROM t GROUP BY concat(sym, 'a')")
+                    .noLeakCheck()
+                    .fails(14, "column must appear in GROUP BY clause or aggregate function");
+        });
     }
 
     @Test
@@ -3445,6 +3837,1085 @@ public class GroupByTest extends AbstractCairoTest {
                     .returns("""
                             time\tTO_STR\tSUM
                             2020-01-01T00:00:00.000000Z\t2020-01-01\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testHavingAggregateOnlyInHaving() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            assertQuery("SELECT sym, max(x) FROM t GROUP BY sym HAVING min(x) >= 2 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tmax
+                            \t3
+                            b\t7
+                            """);
+            assertQuery("SELECT sym FROM t GROUP BY sym HAVING abs(sum(x) - 10) < 3")
+                    .noLeakCheck()
+                    .returns("""
+                            sym
+                            b
+                            """);
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING sum(CASE WHEN x > 2 THEN 1 ELSE 0 END) > 0 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tcount
+                            \t1
+                            b\t2
+                            """);
+            assertQuery("SELECT sym FROM t GROUP BY sym HAVING count(DISTINCT x) = 2 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym
+                            a
+                            b
+                            """);
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING count(*) > 1 AND count() < 3 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tcount
+                            a\t2
+                            b\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testHavingAliases() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            // an alias that a non-grouped input column shares reads the selected value
+            assertQuery("SELECT sym, sum(x) x FROM t GROUP BY sym HAVING x > 3 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tx
+                            b\t12
+                            """);
+            // a grouping key reads the key, whatever value an alias of its name selects
+            assertQuery("SELECT sym k, count() sym FROM t GROUP BY k HAVING sym = 'a'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tsym
+                            a\t2
+                            """);
+            // an aggregate reads its input, not an alias
+            assertQuery("SELECT sym, count() x FROM t GROUP BY sym HAVING sum(x) > 3")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tx
+                            b\t2
+                            """);
+            assertQuery("SELECT sym, count() \"my c\" FROM t GROUP BY sym HAVING \"my c\" > 1 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tmy c
+                            a\t2
+                            b\t2
+                            """);
+            assertQuery("SELECT sym, max(x) - min(x) r FROM t GROUP BY sym HAVING r > 0 AND max(x) > 3")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tr
+                            b\t2
+                            """);
+            assertQuery("SELECT x % 2 k, sum(x) FROM t WHERE x IS NOT NULL GROUP BY k HAVING k > 0")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tsum
+                            1\t16
+                            """);
+            assertQuery("SELECT x % 2 k, sum(x) FROM t WHERE x IS NOT NULL GROUP BY 1 HAVING x % 2 > 0")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tsum
+                            1\t16
+                            """);
+            assertQuery("SELECT sym, count() FROM t tt GROUP BY sym HAVING tt.sym = 'a'")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\tcount
+                            a\t2
+                            """);
+            assertQuery("SELECT sym, count() FROM t tt GROUP BY sym HAVING t.sym = 'a'")
+                    .noLeakCheck()
+                    .fails(50, "Invalid table name or alias");
+            // a qualified name is never an alias
+            assertQuery("SELECT sym, sum(x) x FROM t GROUP BY sym HAVING t.x > 3")
+                    .noLeakCheck()
+                    .fails(48, "column must appear in GROUP BY clause or aggregate function");
+        });
+    }
+
+    @Test
+    public void testHavingAliasesInArguments() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            final String smallAndLarge = """
+                    sym\ts
+                    \t3
+                    a\t3
+                    b\t12
+                    """;
+            final String large = """
+                    sym\ts
+                    b\t12
+                    """;
+            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING s BETWEEN 3 AND 12 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns(smallAndLarge);
+            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING 5 BETWEEN 4 AND s ORDER BY sym")
+                    .noLeakCheck()
+                    .returns(large);
+            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING s IN (3, 12) ORDER BY sym")
+                    .noLeakCheck()
+                    .returns(smallAndLarge);
+            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING coalesce(s, 0, 1) > 3 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns(large);
+            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING CASE s WHEN 12 THEN true ELSE false END ORDER BY sym")
+                    .noLeakCheck()
+                    .returns(large);
+            assertQuery("SELECT sym, sum(x) s FROM t GROUP BY sym HAVING CASE WHEN s > 3 THEN true ELSE false END ORDER BY sym")
+                    .noLeakCheck()
+                    .returns(large);
+        });
+    }
+
+    @Test
+    public void testHavingAliasesOfComputedValues() throws Exception {
+        // HAVING filters the values the select list shows, as WHERE does over the query as a derived table
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            // 3,000,000,000 and 4,000,000,000 overflow INT, their sum in LONG does not
+            execute("CREATE TABLE big (g INT, i INT)");
+            execute("INSERT INTO big VALUES (1, 3_000_000), (1, 4_000_000), (2, 5)");
+            assertQuery("SELECT g, sum(i * 1000) s FROM big GROUP BY g HAVING count() > 1")
+                    .noLeakCheck()
+                    .returns("""
+                            g\ts
+                            1\t7000000000
+                            """);
+            assertQuery("SELECT g, sum(i * 1000) s FROM big GROUP BY g HAVING s > 5000")
+                    .noLeakCheck()
+                    .returns("""
+                            g\ts
+                            1\t7000000000
+                            """);
+            assertQuery("SELECT g FROM big GROUP BY g HAVING sum(i * 1000) > 5000")
+                    .noLeakCheck()
+                    .returns("""
+                            g
+                            1
+                            """);
+
+            // one evaluation of a volatile call per group
+            assertQuery("SELECT count() c FROM (SELECT x, rnd_double() r FROM long_sequence(1_000) GROUP BY x HAVING r > 0.5) WHERE r <= 0.5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("c\n0\n");
+            assertQuery("SELECT count() BETWEEN 1 AND 999 c FROM (SELECT x, rnd_double() r FROM long_sequence(1_000) GROUP BY x HAVING r > 0.5)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("c\ntrue\n");
+
+            // an alias read twice
+            assertQuery("SELECT sym, count() + abs(5) r FROM t GROUP BY sym HAVING r > 6 OR r <= 6 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tr
+                            \t6
+                            a\t7
+                            b\t7
+                            c\t6
+                            """);
+            assertQuery("SELECT sym, max(x) - min(x) d, sum(x) + 1 s FROM t GROUP BY sym HAVING s > 3 AND d < 2 AND s < 10 ORDER BY s, d DESC")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\td\ts
+                            a\t1\t4
+                            \t0\t4
+                            """);
+
+            // ORDER BY reads an aggregate that neither the select list nor HAVING reads
+            assertQuery("SELECT sym, sum(x) + 1 s FROM t GROUP BY sym HAVING s > 3 ORDER BY min(x) + 0")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\ts
+                            a\t4
+                            \t4
+                            b\t13
+                            """);
+            assertQuery("SELECT x::INT k, count() c FROM t GROUP BY x HAVING k > 3 ORDER BY k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            5\t1
+                            7\t1
+                            """);
+
+            // ORDER BY computes over the names it reads without HAVING, whichever name HAVING reads
+            for (String having : new String[]{"d >= 0", "d >= 0 AND s > 0", "max(x) - min(x) >= 0"}) {
+                for (String order : new String[]{"-s", "abs(s) DESC", "s + 1 DESC", "round(s::DOUBLE, 1) DESC", "-sum(x)"}) {
+                    assertQuery("SELECT sym, sum(x) s, max(x) - min(x) d FROM t GROUP BY sym HAVING " + having + " ORDER BY " + order + ", sym")
+                            .noLeakCheck()
+                            .returns("""
+                                    sym\ts\td
+                                    b\t12\t2
+                                    \t3\t0
+                                    a\t3\t1
+                                    """);
+                }
+                assertQuery("SELECT sym k, sum(x) s, max(x) - min(x) d FROM t GROUP BY sym HAVING " + having + " ORDER BY concat(k, 'z') DESC")
+                        .noLeakCheck()
+                        .returns("""
+                                k\ts\td
+                                \t3\t0
+                                b\t12\t2
+                                a\t3\t1
+                                """);
+            }
+
+            // an error in the selected value points into the select list
+            assertQuery("SELECT sym, nofunc(sym) a, count() FROM t GROUP BY sym HAVING a > 1")
+                    .noLeakCheck()
+                    .fails(12, "unknown function name: nofunc(SYMBOL)");
+        });
+    }
+
+    @Test
+    public void testHavingBindVariables() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            final ObjList<BindVarTuple> cases = new ObjList<>();
+            cases.add(BindVarTuple.ok("more than one row, not b", """
+                    sym\tcount
+                    a\t2
+                    """, binds -> {
+                binds.setLong(0, 1);
+                binds.setStr(1, "b");
+            }));
+            cases.add(BindVarTuple.ok("any group, not a", """
+                    sym\tcount
+                    \t1
+                    b\t2
+                    c\t1
+                    """, binds -> {
+                binds.setLong(0, 0);
+                binds.setStr(1, "a");
+            }));
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING count() > $1 AND sym <> $2 ORDER BY sym")
+                    .noLeakCheck()
+                    .assertBinds(cases);
+
+            cases.clear();
+            cases.add(BindVarTuple.ok("true", """
+                    sym\tcount
+                    \t1
+                    a\t2
+                    b\t2
+                    c\t1
+                    """, binds -> binds.setBoolean(0, true)));
+            cases.add(BindVarTuple.ok("false", "sym\tcount\n", binds -> binds.setBoolean(0, false)));
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING $1 ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(cases);
+        });
+    }
+
+    @Test
+    public void testHavingBooleanKeys() throws Exception {
+        // HAVING repeats a boolean GROUP BY expression, as written or under NOT; the row with a NULL x differs from 5
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            final String isFive = "SELECT x = 5 k, count() c FROM t GROUP BY x = 5 HAVING ";
+            final String others = """
+                    k\tc
+                    false\t5
+                    """;
+            assertQuery(isFive + "x = 5")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc
+                            true\t1
+                            """);
+            assertQuery(isFive + "NOT (x = 5)")
+                    .noLeakCheck()
+                    .returns(others);
+            assertQuery(isFive + "NOT k")
+                    .noLeakCheck()
+                    .returns(others);
+            assertQuery(isFive + "NOT (x = 5 OR count() = 1)")
+                    .noLeakCheck()
+                    .returns(others);
+            assertQuery(isFive + "NOT (NOT (x = 5))")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc
+                            true\t1
+                            """);
+
+            final String isNotFive = "SELECT x <> 5 k, count() c FROM t GROUP BY x <> 5 HAVING ";
+            assertQuery(isNotFive + "x <> 5")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc
+                            true\t5
+                            """);
+            assertQuery(isNotFive + "NOT (x <> 5)")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc
+                            false\t1
+                            """);
+            assertQuery("SELECT NOT (x = 5) k, count() c FROM t GROUP BY NOT (x = 5) HAVING NOT (x = 5)")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc
+                            true\t5
+                            """);
+
+            final String conjunction = "SELECT (x > 2 AND sym = 'b') k, count() c FROM t GROUP BY x > 2 AND sym = 'b' HAVING ";
+            assertQuery(conjunction + "x > 2 AND sym = 'b'")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc
+                            true\t2
+                            """);
+            assertQuery(conjunction + "NOT (x > 2 AND sym = 'b')")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc
+                            false\t4
+                            """);
+
+            // no key repeats x = 5 here, so x reads the alias, which counts 5 rows that differ from 5 and 1 other
+            final String oneRow = """
+                    k\tx
+                    false\t1
+                    """;
+            final String shadowed = "SELECT x <> 5 k, count() x FROM t GROUP BY x <> 5 HAVING ";
+            assertQuery(shadowed + "NOT (x = 5)")
+                    .noLeakCheck()
+                    .returns(oneRow);
+            assertQuery(shadowed + "(x = 5) = false")
+                    .noLeakCheck()
+                    .returns(oneRow);
+            assertQuery(shadowed + "x <> 5")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            true\t5
+                            """);
+
+            // sum(x) is 5 in both groups, so reading the alias x in place of the key would drop both
+            assertQuery("SELECT x = 5 k, sum(x) x FROM t WHERE x IN (2, 3, 5) GROUP BY x = 5 HAVING NOT (x = 5)")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            false\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testHavingFiltersGroups() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            assertQuery("SELECT sym, sum(x) FROM t GROUP BY sym HAVING sum(x) > 3 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tsum
+                            b\t12
+                            """);
+            assertQuery("SELECT sym, count() c FROM t GROUP BY sym HAVING c > 1 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tc
+                            a\t2
+                            b\t2
+                            """);
+            assertQuery("SELECT sym FROM t GROUP BY sym HAVING count() = 1 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("sym\n\nc\n");
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING count() > 1 OR sym = 'c' ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tcount
+                            a\t2
+                            b\t2
+                            c\t1
+                            """);
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING NOT (sym = 'a' OR count() = 1)")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tcount
+                            b\t2
+                            """);
+            assertQuery("SELECT sym, sum(x) FROM t GROUP BY sym HAVING sum(x) BETWEEN 3 AND 3 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tsum
+                            \t3
+                            a\t3
+                            """);
+            // a clause of many conditions
+            final StringSink conditions = new StringSink();
+            for (int i = 0; i < 50; i++) {
+                conditions.put(i > 0 ? " OR " : "").put("sum(x) = ").put(i + 4).put(" AND sym <> 'a' AND count() = 2");
+            }
+            assertQuery("SELECT sym, sum(x) FROM t GROUP BY sym HAVING " + conditions)
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tsum
+                            b\t12
+                            """);
+            assertSqlCursors(
+                    "SELECT * FROM (SELECT sym, sum(x) s, count() c FROM t GROUP BY sym) WHERE s > 0 AND c < 2 ORDER BY sym",
+                    "SELECT sym, sum(x) s, count() c FROM t GROUP BY sym HAVING sum(x) > 0 AND count() < 2 ORDER BY sym"
+            );
+            assertSqlCursors(
+                    "SELECT * FROM (SELECT sym, sum(x) s FROM t GROUP BY sym) WHERE s <> 3 ORDER BY sym",
+                    "SELECT sym, sum(x) s FROM t GROUP BY sym HAVING sum(x) <> 3 ORDER BY sym"
+            );
+            assertSqlCursors(
+                    "SELECT sym, c FROM (SELECT sym, count() c, max(ts) m FROM t GROUP BY sym) WHERE m > '2024-01-01T12:00:00Z' ORDER BY sym",
+                    "SELECT sym, count() c FROM t GROUP BY sym HAVING max(ts) > '2024-01-01T12:00:00Z' ORDER BY sym"
+            );
+        });
+    }
+
+    @Test
+    public void testHavingInQueryContexts() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            execute("CREATE TABLE u (sym SYMBOL, y INT)");
+            execute("INSERT INTO u VALUES ('a', 10), ('b', 1), ('b', 2), ('c', 3), ('z', 99)");
+            assertQuery("WITH g AS (SELECT sym, count() c FROM t GROUP BY sym HAVING count() > 1) SELECT * FROM g ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tc
+                            a\t2
+                            b\t2
+                            """);
+            assertQuery("SELECT g.sym, c, y FROM (SELECT sym, count() c FROM t GROUP BY sym HAVING count() > 1) g JOIN u ON g.sym = u.sym ORDER BY g.sym, y")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tc\ty
+                            a\t2\t10
+                            b\t2\t1
+                            b\t2\t2
+                            """);
+            assertQuery("SELECT u.sym, y FROM u JOIN (SELECT sym FROM t GROUP BY sym HAVING count() = 1) g ON g.sym = u.sym")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            sym\ty
+                            c\t3
+                            """);
+            assertQuery("SELECT t.sym, sum(y) FROM t JOIN u ON t.sym = u.sym GROUP BY t.sym HAVING sum(y) > 5 ORDER BY t.sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tsum
+                            a\t20
+                            b\t6
+                            """);
+            assertQuery("SELECT * FROM u WHERE sym IN (SELECT sym FROM t GROUP BY sym HAVING count() > 1) ORDER BY sym, y")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\ty
+                            a\t10
+                            b\t1
+                            b\t2
+                            """);
+            assertQuery("SELECT * FROM u WHERE y > (SELECT sum(x) FROM t HAVING sum(x) > 100)")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\ty
+                            """);
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING count() > (SELECT count() FROM u WHERE y > 10) ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tcount
+                            a\t2
+                            b\t2
+                            """);
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING sym IN (SELECT sym FROM u WHERE y < 3)")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tcount
+                            b\t2
+                            """);
+            assertQuery("""
+                    SELECT sym, count() c FROM t GROUP BY sym HAVING count() > 1
+                    UNION ALL
+                    SELECT sym, count() FROM u GROUP BY sym HAVING count() = 1
+                    ORDER BY sym, c
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tc
+                            a\t1
+                            a\t2
+                            b\t2
+                            c\t1
+                            z\t1
+                            """);
+            assertQuery("SELECT sym, count() c FROM t GROUP BY sym HAVING count() > 1 EXCEPT SELECT sym, count() FROM u GROUP BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tc
+                            a\t2
+                            """);
+            assertQuery("SELECT sym, count() c FROM t GROUP BY sym HAVING count() > 1 INTERSECT SELECT sym, count() FROM u GROUP BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tc
+                            b\t2
+                            """);
+            assertQuery("DECLARE @min := 1 SELECT sym, count() FROM t GROUP BY sym HAVING count() > @min ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tcount
+                            a\t2
+                            b\t2
+                            """);
+            // a correlated sub-query reads outer columns where a WHERE clause over the grouped rows does
+            assertQuery("SELECT * FROM (SELECT sym, count() c FROM t GROUP BY sym) g WHERE c > (SELECT count() FROM u WHERE u.sym = g.sym)")
+                    .noLeakCheck()
+                    .fails(107, "Invalid table name or alias");
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING count() > (SELECT count() FROM u WHERE u.sym = t.sym)")
+                    .noLeakCheck()
+                    .fails(94, "Invalid table name or alias");
+        });
+    }
+
+    @Test
+    public void testHavingInSubQueryOfHaving() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING sym IN (SELECT sym FROM t GROUP BY sym HAVING count() > 1) ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tcount
+                            a\t2
+                            b\t2
+                            """);
+            // each clause reads the aliases of its own select list, also after the sub-query of the outer clause
+            assertQuery("SELECT sym, sum(x) + 0 s FROM t GROUP BY sym HAVING s > (SELECT count() * 1 AS c FROM t HAVING c > 1) AND s < 100")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\ts
+                            b\t12
+                            """);
+            assertQuery("""
+                    SELECT sym, sum(x) + 1 s FROM t GROUP BY sym HAVING s > (
+                        SELECT max(x) - 1 AS m FROM t WHERE x < (SELECT count() + 1 AS c FROM t HAVING c > 1) HAVING m > 1
+                    ) AND s < 100
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            sym\ts
+                            b\t13
+                            """);
+        });
+    }
+
+    @Test
+    public void testHavingKeyExpressions() throws Exception {
+        // HAVING repeats a GROUP BY expression over a column whose name an aggregate takes as its alias: the expression
+        // reads the key, as in PostgreSQL. Odd x are 1, 3, 5 and 7, even x is 2.
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            final String odd = """
+                    k\tx
+                    1\t16
+                    """;
+            final String query = "SELECT x % 2 k, sum(x) x FROM t WHERE x IS NOT NULL GROUP BY x % 2 HAVING ";
+            assertQuery(query + "x % 2 = 1")
+                    .noLeakCheck()
+                    .returns(odd);
+            assertQuery(query + "t.X % 2 = 1")
+                    .noLeakCheck()
+                    .returns(odd);
+            assertQuery(query + "(x % 2) * 10 + 1 = 11")
+                    .noLeakCheck()
+                    .returns(odd);
+            assertQuery(query + "coalesce(x % 2, 0, 0) = 1")
+                    .noLeakCheck()
+                    .returns(odd);
+            assertQuery(query + "x % 2 IN (1, 3, 5)")
+                    .noLeakCheck()
+                    .returns(odd);
+            // outside the key expression, the name still reads the alias
+            assertQuery(query + "x % 2 < 2 AND x > 10")
+                    .noLeakCheck()
+                    .returns(odd);
+            assertQuery(query + "x % 3 = 1")
+                    .noLeakCheck()
+                    .returns(odd);
+            assertQuery("SELECT x % 2 k, sum(x) x FROM t WHERE x IS NOT NULL HAVING x % 2 = 1")
+                    .noLeakCheck()
+                    .returns(odd);
+            assertQuery("SELECT x % 2 k, sum(x) x FROM t WHERE x IS NOT NULL GROUP BY 1 HAVING x % 2 = 1")
+                    .noLeakCheck()
+                    .returns(odd);
+            assertQuery("SELECT ts, x % 2 k, sum(x) x FROM t WHERE x IS NOT NULL SAMPLE BY 1d HAVING x % 2 = 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tk\tx
+                            2024-01-01T00:00:00.000000Z\t1\t6
+                            2024-01-02T00:00:00.000000Z\t1\t10
+                            """);
+        });
+    }
+
+    @Test
+    public void testHavingKeySpellings() throws Exception {
+        // HAVING spells the key differently from GROUP BY, while an aggregate takes the name of its column as its alias.
+        // Five rows have x other than 5, so a condition over the alias would keep other groups.
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            final String others = """
+                    k\tx
+                    true\t5
+                    """;
+            assertQuery("SELECT x <> 5 k, count() x FROM t GROUP BY x <> 5 HAVING x != 5")
+                    .noLeakCheck()
+                    .returns(others);
+            assertQuery("SELECT x != 5 k, count() x FROM t GROUP BY x != 5 HAVING NOT (NOT (x <> 5))")
+                    .noLeakCheck()
+                    .returns(others);
+            assertQuery("SELECT x < 1_000 k, count() x FROM t GROUP BY x < 1_000 HAVING NOT (x < 1000)")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            false\t1
+                            """);
+            assertQuery("SELECT x::LONG k, count() x FROM t GROUP BY x::LONG HAVING x::long = 7")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            7\t1
+                            """);
+            // quoted text is a value, so 'A' spells no key and the condition reads the alias
+            assertQuery("SELECT sym = 'a' k, first(sym) sym FROM t WHERE sym = 'a' GROUP BY sym = 'a' HAVING sym = 'A'")
+                    .noLeakCheck()
+                    .returns("k\tsym\n");
+
+            // the parser turns CASE WHEN x = 5 into a comparison of x
+            final String five = """
+                    k\tx
+                    true\t1
+                    """;
+            final String isFive = "SELECT x = 5 k, count() x FROM t GROUP BY x = 5 HAVING ";
+            assertQuery(isFive + "CASE WHEN x = 5 THEN count() = 1 ELSE count() > 100 END")
+                    .noLeakCheck()
+                    .returns(five);
+            assertQuery(isFive + "CASE WHEN x = 5 THEN true END")
+                    .noLeakCheck()
+                    .returns(five);
+            assertQuery(isFive + "coalesce(CASE WHEN 5 = x THEN true END, false)")
+                    .noLeakCheck()
+                    .returns(five);
+            assertQuery("SELECT x = 5 k, count() x FROM t HAVING CASE WHEN x = 5 THEN count() = 1 ELSE count() > 100 END")
+                    .noLeakCheck()
+                    .returns(five);
+            // a condition that spells no key reads the alias: the group of the other rows has x, their count, of 5
+            assertQuery("SELECT x = 7 k, count() x FROM t GROUP BY x = 7 HAVING CASE WHEN x = 7 THEN false WHEN x = 5 THEN true ELSE false END")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            false\t5
+                            """);
+        });
+    }
+
+    @Test
+    public void testHavingOrderLimitDistinct() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            // HAVING drops the first group of the order, b, before LIMIT counts
+            assertQuery("SELECT sym, count() FROM t WHERE x > 0 GROUP BY sym HAVING count() = 1 ORDER BY sum(x) DESC LIMIT 1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\tcount
+                            \t1
+                            """);
+            // and the last one, c
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING count() > 1 ORDER BY sym LIMIT -2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\tcount
+                            a\t2
+                            b\t2
+                            """);
+            assertQuery("SELECT sym, count() c FROM t GROUP BY sym HAVING c > 1 ORDER BY c DESC, sym DESC")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tc
+                            b\t2
+                            a\t2
+                            """);
+            assertQuery("SELECT DISTINCT count() c FROM t GROUP BY sym HAVING count() >= 1 ORDER BY c")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            c
+                            1
+                            2
+                            """);
+            assertQuery("SELECT DISTINCT sym, count() c FROM t GROUP BY sym HAVING count() > 1 ORDER BY count() DESC, sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\tc
+                            a\t2
+                            b\t2
+                            """);
+            assertQuery("SELECT DISTINCT sym, max(x) m FROM t GROUP BY sym HAVING count() = 1 ORDER BY sum(x)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\tm
+                            c\tnull
+                            \t3
+                            """);
+            // an aggregate only HAVING reads is no column of the result
+            final String distinct = "SELECT DISTINCT sym, max(x) m FROM t GROUP BY sym HAVING count() > 1";
+            assertQuery(distinct + " ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\tm
+                            a\t2
+                            b\t7
+                            """);
+            assertQuery("SELECT * FROM (" + distinct + " UNION ALL SELECT 'z', 0) ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sym\tm
+                            a\t2
+                            b\t7
+                            z\t0
+                            """);
+            execute("CREATE TABLE copied AS (" + distinct + ")");
+            assertQuery("SELECT \"column\", type FROM table_columns('copied')")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            column\ttype
+                            sym\tSYMBOL
+                            m\tINT
+                            """);
+            assertQuery("SELECT DISTINCT sym FROM t GROUP BY sym, x HAVING count() = 1 AND x > 1 ORDER BY sym")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("sym\n\na\nb\n");
+        });
+    }
+
+    @Test
+    public void testHavingPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            // a conjunct that reads only grouping keys filters the rows before they group
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING sym = 'a' AND count() > 1")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Filter filter: 1<count
+                                Async JIT Group By workers: 1
+                                  keys: [sym]
+                                  values: [count(*)]
+                                  filter: sym='a'
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                            """);
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING sym = 'a' OR count() > 1")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Filter filter: (sym='a' or 1<count)
+                                GroupBy vectorized: true workers: 1
+                                  keys: [sym]
+                                  values: [count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                            """);
+            // so does a condition on a key under NOT
+            assertQuery("SELECT sym, count() c FROM t GROUP BY sym HAVING NOT (sym = 'a' OR count() = 1)")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Filter filter: c!=1
+                                Async JIT Group By workers: 1
+                                  keys: [sym]
+                                  values: [count(*)]
+                                  filter: sym!='a'
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                            """);
+            // a key that a grouping set rolls up stays in the filter of the groups
+            assertQuery("SELECT sym, x, count() FROM t GROUP BY ROLLUP(sym, x) HAVING sym = 'a'")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Filter filter: sym='a'
+                                Async Group By workers: 1
+                                  keys: [sym,x]
+                                  values: [count(*)]
+                                  vectorized: false
+                                  groupingSets: true
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                            """);
+            // the sum of the products comes from the sum of the column, and the keys that derive from x from x
+            assertQuery("SELECT x, x + 1, x + 2, sum(x * 10) s FROM t GROUP BY x, x + 1, x + 2 HAVING s > 10")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Filter filter: 10<s
+                                VirtualRecord
+                                  functions: [x,x+1,x+2,sum*10]
+                                    GroupBy vectorized: true workers: 1
+                                      keys: [x]
+                                      values: [sum(x)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t
+                            """);
+            // a value computed from a key filters the groups, not the rows
+            assertQuery("SELECT sym, concat(sym, 'x') k, count() FROM t GROUP BY sym HAVING k = 'ax'")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Filter filter: k='ax'
+                                    VirtualRecord
+                                      functions: [sym,count,concat([sym,'x'])]
+                                        GroupBy vectorized: true workers: 1
+                                          keys: [sym]
+                                          values: [count(*)]
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t
+                            """);
+            assertQuery("SELECT count() FROM t HAVING count() > 100")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Filter filter: 100<count
+                                Count
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
+                            """);
+        });
+    }
+
+    @Test
+    public void testHavingRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            assertQuery("SELECT sym FROM t HAVING sym = 'a'")
+                    .noLeakCheck()
+                    .fails(18, "HAVING requires GROUP BY, SAMPLE BY or an aggregate function");
+            assertQuery("SELECT 1 FROM t HAVING true")
+                    .noLeakCheck()
+                    .fails(16, "HAVING requires GROUP BY, SAMPLE BY or an aggregate function");
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING x > 1")
+                    .noLeakCheck()
+                    .fails(47, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT sym, count() FROM t HAVING x > 1")
+                    .noLeakCheck()
+                    .fails(34, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING abs(x) > 1")
+                    .noLeakCheck()
+                    .fails(51, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING x")
+                    .noLeakCheck()
+                    .fails(47, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT count_distinct(x) FROM t HAVING sym = 'a'")
+                    .noLeakCheck()
+                    .fails(39, "column must appear in GROUP BY clause or aggregate function");
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING nope > 1")
+                    .noLeakCheck()
+                    .fails(47, "Invalid column: nope");
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING count()")
+                    .noLeakCheck()
+                    .fails(47, "boolean expression expected");
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING sym")
+                    .noLeakCheck()
+                    .fails(47, "boolean expression expected");
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING 'abc'")
+                    .noLeakCheck()
+                    .fails(47, "boolean expression expected");
+            // an alias fails where HAVING names it, not where the select list defines it
+            assertQuery("SELECT sym, count() c FROM t GROUP BY sym HAVING c")
+                    .noLeakCheck()
+                    .fails(49, "boolean expression expected");
+            assertQuery("SELECT sym, count() c FROM t GROUP BY sym HAVING NOT c")
+                    .noLeakCheck()
+                    .fails(53, "argument type mismatch for function `not` at #1 expected: BOOLEAN, actual: LONG");
+            assertQuery("SELECT sym, count() c FROM t GROUP BY sym HAVING c AND true")
+                    .noLeakCheck()
+                    .fails(49, "expression type mismatch, expected: BOOLEAN, actual: LONG");
+            assertQuery("SELECT sym s, count() FROM t GROUP BY sym HAVING s")
+                    .noLeakCheck()
+                    .fails(49, "boolean expression expected");
+            assertQuery("SELECT 5 one, count() FROM t HAVING one")
+                    .noLeakCheck()
+                    .fails(36, "boolean expression expected");
+            assertQuery("SELECT 5 one, count() FROM t HAVING one AND true")
+                    .noLeakCheck()
+                    .fails(36, "expression type mismatch, expected: BOOLEAN, actual: INT");
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING sum(count()) > 1")
+                    .noLeakCheck()
+                    .fails(51, "Aggregate function cannot be passed as an argument");
+            assertQuery("SELECT sym, count() FROM t GROUP BY sym HAVING row_number() OVER () > 1")
+                    .noLeakCheck()
+                    .fails(47, "window function is not allowed in HAVING clause");
+            assertQuery("SELECT sym, count(), row_number() OVER (ORDER BY sym) FROM t GROUP BY sym HAVING count() > 1")
+                    .noLeakCheck()
+                    .fails(21, "Window function is not allowed in context of aggregation. Use sub-query.");
+        });
+    }
+
+    @Test
+    public void testHavingScalarOverloadOfAggregateName() throws Exception {
+        // array_elem_sum() of two arrays is a scalar function that shares its name with an aggregate
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE arrays (x LONG, a DOUBLE[], b DOUBLE[])");
+            execute("INSERT INTO arrays VALUES (1, ARRAY[1.0, 2.0], ARRAY[10.0, 20.0]), (1, ARRAY[3.0], ARRAY[30.0]), (2, ARRAY[5.0], ARRAY[50.0])");
+            assertQuery("SELECT x, count() c FROM arrays GROUP BY x HAVING array_elem_sum(ARRAY[1.0], ARRAY[2.0])[1] = 3 ORDER BY x")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\tc
+                            1\t2
+                            2\t1
+                            """);
+            assertQuery("SELECT x, count() c FROM arrays GROUP BY x HAVING array_elem_sum(ARRAY[1.0], ARRAY[2.0])[1] = 4")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("x\tc\n");
+            assertQuery("SELECT x, count() c FROM arrays GROUP BY x HAVING array_elem_sum(a, b)[1] > 0")
+                    .noLeakCheck()
+                    .fails(68, "column must appear in GROUP BY clause or aggregate function");
+
+            // without GROUP BY, the selected call keys the groups and the call HAVING reads adds no key
+            assertQuery("SELECT x, array_elem_sum(a, b) s, count() c FROM arrays HAVING array_elem_sum(a, b)[1] > 20 ORDER BY x")
+                    .noLeakCheck()
+                    .returns("""
+                            x\ts\tc
+                            1\t[33.0]\t1
+                            2\t[55.0]\t1
+                            """);
+            assertQuery("SELECT x, array_elem_sum(a, b) s, count() c FROM arrays HAVING array_elem_sum(ARRAY[1.0], ARRAY[x::DOUBLE])[1] > 2")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x\ts\tc
+                            2\t[55.0]\t1
+                            """);
+            assertQuery("SELECT x, array_elem_sum(a, b) s, count() c FROM arrays HAVING array_elem_sum(a, a)[1] > 0")
+                    .noLeakCheck()
+                    .fails(81, "column must appear in GROUP BY clause or aggregate function");
+        });
+    }
+
+    @Test
+    public void testHavingWithoutGroupBy() throws Exception {
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            assertQuery("SELECT sym FROM t HAVING count() > 1 ORDER BY sym")
+                    .noLeakCheck()
+                    .returns("""
+                            sym
+                            a
+                            b
+                            """);
+            assertQuery("SELECT sym, x FROM t HAVING count() = 1 AND x > 4 ORDER BY sym, x")
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tx
+                            b\t5
+                            b\t7
+                            """);
+            assertQuery("SELECT count() FROM t HAVING count() > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            count
+                            6
+                            """);
+            assertQuery("SELECT count(*) FROM t HAVING count(*) > 100")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            count
+                            """);
+            assertQuery("SELECT count() FROM t WHERE x > 100 HAVING count() = 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            count
+                            0
+                            """);
+            assertQuery("SELECT sum(x) FROM t WHERE x > 100 HAVING sum(x) IS NULL")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            sum
+                            null
+                            """);
+            assertQuery("SELECT max(x) FROM t HAVING min(x) > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            max
+                            """);
+            assertQuery("SELECT count_distinct(x) FROM t HAVING count_distinct(x) > 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            count_distinct
+                            5
+                            """);
+            assertQuery("SELECT count_distinct(x) FROM t HAVING count() > 6")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            count_distinct
+                            """);
+
+            // the shorthand sub-query keeps its HAVING clause rather than collapsing into the table
+            execute("CREATE TABLE d (k SYMBOL)");
+            execute("INSERT INTO d VALUES ('a'), ('a'), ('b')");
+            assertQuery("SELECT * FROM (d HAVING count() > 1)")
+                    .noLeakCheck()
+                    .returns("""
+                            k
+                            a
+                            """);
+            assertQuery("SELECT * FROM (d)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k
+                            a
+                            a
+                            b
                             """);
         });
     }
@@ -5356,23 +6827,19 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            SelectedRecord
-                                Distinct
-                                  keys: ref0
-                                    VirtualRecord
-                                      functions: [dateadd('h',1,created)]
-                                        Async JIT Stream Group By workers: 1
-                                          keys: [created]
-                                          filter: null!=created
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: tab
+                            VirtualRecord
+                              functions: [dateadd('h',1,created)]
+                                Async JIT Stream Group By workers: 1
+                                  keys: [created]
+                                  filter: null!=created
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: tab
                             """);
 
             assertQuery(query)
                     .noRandomAccess()
                     .timestamp("ref0")
-                    .expectSize()
                     .noLeakCheck()
                     .returns("""
                             ref0
@@ -5513,6 +6980,48 @@ public class GroupByTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: avg
+                            """);
+        });
+    }
+
+    @Test
+    public void testUnionOrderByCaseOverGroupedCondition() throws Exception {
+        // the ORDER BY of a set operation reads its columns, whichever expressions its last branch groups by
+        assertMemoryLeak(() -> {
+            createHavingTable();
+            assertQuery("""
+                    SELECT x FROM t WHERE x < 3
+                    UNION ALL
+                    SELECT x FROM t WHERE x > 2 GROUP BY x, t.x = 5
+                    ORDER BY CASE WHEN x = 5 THEN 0 ELSE 1 END, x
+                    """)
+                    .noLeakCheck()
+                    .returns("""
+                            x
+                            5
+                            1
+                            2
+                            3
+                            7
+                            """);
+            // u.x is a column of the outer u above the set operation, and of the inner one in its last branch
+            execute("CREATE TABLE u (id INT, x INT)");
+            execute("INSERT INTO u VALUES (1, 5), (2, 0)");
+            assertQuery("""
+                    SELECT u.id, d.x FROM u JOIN LATERAL (
+                        SELECT x FROM t WHERE x < 3
+                        UNION ALL
+                        SELECT x FROM t u WHERE x > 2 GROUP BY x, u.x = 5
+                        ORDER BY CASE WHEN x = 5 THEN 0 ELSE 1 END, x
+                        LIMIT 1
+                    ) d ORDER BY u.id
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tx
+                            1\t5
+                            2\t5
                             """);
         });
     }

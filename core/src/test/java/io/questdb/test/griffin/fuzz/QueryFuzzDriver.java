@@ -336,7 +336,11 @@ public final class QueryFuzzDriver {
         LOG.info().$("fuzz reference axis: ").$(runner.getReferenceAxisRuns(QueryShape.GROUPING_SETS)).$(" comparisons across ")
                 .$(generatedByShape[QueryShape.GROUPING_SETS.ordinal()]).$(" grouping sets queries, ")
                 .$(runner.getReferenceAxisRuns(QueryShape.HORIZON_JOIN)).$(" across ")
-                .$(generatedByShape[QueryShape.HORIZON_JOIN.ordinal()]).$(" HORIZON JOIN queries")
+                .$(generatedByShape[QueryShape.HORIZON_JOIN.ordinal()]).$(" HORIZON JOIN queries, ")
+                .$(runner.getReferenceAxisRuns(QueryShape.GROUP_BY)).$(" across ")
+                .$(generatedByShape[QueryShape.GROUP_BY.ordinal()]).$(" GROUP BY queries, a third of which have HAVING, ")
+                .$(runner.getReferenceAxisRuns(QueryShape.SAMPLE_BY)).$(" across ")
+                .$(generatedByShape[QueryShape.SAMPLE_BY.ordinal()]).$(" SAMPLE BY queries, a quarter of which have HAVING")
                 .$();
 
         if (failures.size() > 0) {
@@ -439,6 +443,22 @@ public final class QueryFuzzDriver {
                     "the reference axis compared none of the " + groupingSetsGenerated
                             + " grouping sets queries; the UNION ALL rewrite looks out of step with the engine",
                     runner.getReferenceAxisRuns(QueryShape.GROUPING_SETS) > 0
+            );
+        }
+        // The GROUP BY and SAMPLE BY queries with HAVING carry a derived-table rewrite, guarded the same way.
+        final int groupByGenerated = generatedByShape[QueryShape.GROUP_BY.ordinal()];
+        if (groupByGenerated >= MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
+            Assert.assertTrue(
+                    "the reference axis compared none of the " + groupByGenerated
+                            + " GROUP BY queries; the HAVING rewrite looks out of step with the engine",
+                    runner.getReferenceAxisRuns(QueryShape.GROUP_BY) > 0
+            );
+        }
+        if (sampleByGenerated >= MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
+            Assert.assertTrue(
+                    "the reference axis compared none of the " + sampleByGenerated
+                            + " SAMPLE BY queries; the HAVING rewrite looks out of step with the engine",
+                    runner.getReferenceAxisRuns(QueryShape.SAMPLE_BY) > 0
             );
         }
         // Guard the spelling axis the same way: a plain spelling that stopped compiling would

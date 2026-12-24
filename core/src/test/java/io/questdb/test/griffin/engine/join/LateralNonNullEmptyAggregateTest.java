@@ -441,6 +441,139 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHavingReadsOuterColumnOverAlias() throws Exception {
+        // a bare name reads the outer column in HAVING as it does in WHERE, whatever alias the select list gives it
+        assertMemoryLeak(() -> {
+            createTables();
+            execute("CREATE TABLE o (k INT, x LONG)");
+            execute("INSERT INTO o VALUES (1, 0), (2, 5), (3, 5)");
+            final String expected = """
+                    k\tx
+                    2\t0
+                    3\t1
+                    """;
+            for (String name : new String[]{"x", "o.x"}) {
+                assertQuery("SELECT o.k, l.x FROM o, LATERAL (SELECT count() x FROM b WHERE b.k = o.k HAVING " + name + " > 1) l ORDER BY o.k")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns(expected);
+            }
+            assertQuery("SELECT o.k, l.x FROM o, LATERAL (SELECT count() x FROM b WHERE b.k = o.k HAVING count() > 1) l ORDER BY o.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            1\t2
+                            """);
+            // a column of the inner table hides the outer one, and one that is not grouped leaves the name to the alias
+            assertQuery("SELECT o.k, l.k k2 FROM o, LATERAL (SELECT count() k FROM b WHERE b.k = o.k HAVING k > 1) l ORDER BY o.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tk2
+                            1\t2
+                            """);
+            assertQuery("SELECT o.k FROM o, LATERAL (SELECT count_distinct(v) c FROM b HAVING k = 1) l")
+                    .noLeakCheck()
+                    .fails(69, "column must appear in GROUP BY clause or aggregate function");
+            // a key and the expression that repeats it may qualify the outer column differently
+            assertQuery("SELECT o.k, l.s, l.v FROM o, LATERAL (SELECT x + v s, count() v FROM b WHERE b.k = o.k GROUP BY o.x + v HAVING x + v > 3) l ORDER BY o.k, l.s")
+                    .noLeakCheck()
+                    .returns("""
+                            k\ts\tv
+                            1\t5\t1
+                            3\t12\t1
+                            """);
+            // also when the select list gives the outer column's name, or the inner one's, to a column
+            execute("CREATE TABLE p AS (SELECT CASE WHEN x < 3 THEN 1 ELSE 5 END v FROM long_sequence(3))");
+            for (String name : new String[]{"v", "s"}) {
+                for (String having : new String[]{"x + v > 1", "o.x + v > 1", "NOT (x + v = 1)", "CASE x + v WHEN 1 THEN false ELSE true END"}) {
+                    assertQuery("SELECT l." + name + " s FROM o, LATERAL (SELECT o.x, sum(v) " + name + " FROM p GROUP BY o.x + v HAVING " + having + ") l WHERE o.k = 1")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .returns("s\n5\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testHavingReadsRestoredValues() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            assertQuery("SELECT a.k, l.c FROM a, LATERAL (SELECT count() c FROM b WHERE b.k = a.k HAVING count() = 0) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            2\t0
+                            """);
+            assertQuery("SELECT a.k, l.c FROM a, LATERAL (SELECT count() c FROM b WHERE b.k = a.k HAVING c < 2) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            2\t0
+                            3\t1
+                            """);
+            assertQuery("SELECT a.k, l.c FROM a, LATERAL (SELECT count() c FROM b WHERE b.k = a.k HAVING count() > 0) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc
+                            1\t2
+                            3\t1
+                            """);
+            assertQuery("SELECT a.k, l.o FROM a, LATERAL (SELECT isOrdered(v) o FROM b WHERE b.k = a.k HAVING isOrdered(v)) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\to
+                            2\ttrue
+                            3\ttrue
+                            """);
+            assertQuery("SELECT a.k, l.s FROM a, LATERAL (SELECT sum(v) s FROM b WHERE b.k = a.k HAVING count() > a.k - 2) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\ts
+                            1\t8
+                            """);
+            assertQuery("SELECT a.k, l.c, l.s FROM a LEFT JOIN LATERAL (SELECT count() c, sum(v) s FROM b WHERE b.k = a.k HAVING sum(v) IS NULL) l ON true ORDER BY a.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc\ts
+                            1\tnull\tnull
+                            2\t0\tnull
+                            3\tnull\tnull
+                            """);
+            assertSqlCursors(
+                    "SELECT a.k, l.c, l.m FROM a, LATERAL (SELECT * FROM (SELECT count() c, max(v) m FROM b WHERE b.k = a.k) WHERE m IS NULL OR c > 1) l ORDER BY a.k",
+                    "SELECT a.k, l.c, l.m FROM a, LATERAL (SELECT count() c, max(v) m FROM b WHERE b.k = a.k HAVING max(v) IS NULL OR count() > 1) l ORDER BY a.k"
+            );
+            // keyed groups keep no row for an outer row without matches
+            assertQuery("SELECT a.k, l.v, l.c FROM a, LATERAL (SELECT v, count() c FROM b WHERE b.k = a.k GROUP BY v HAVING count() = 1) l ORDER BY a.k, l.v")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tv\tc
+                            1\t3\t1
+                            1\t5\t1
+                            3\t7\t1
+                            """);
+            // only HAVING reads the outer row, so the aggregate counts all of b for each of them
+            assertQuery("SELECT a.k, l.c FROM a, LATERAL (SELECT count() c FROM b HAVING count() > a.k) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            k\tc
+                            1\t3
+                            2\t3
+                            """);
+            assertSqlCursors(
+                    "SELECT a.k, l.c FROM a, LATERAL (SELECT * FROM (SELECT count() c FROM (SELECT * FROM (SELECT count() c FROM b WHERE b.k = a.k) WHERE c = 0)) WHERE c = 1) l ORDER BY a.k",
+                    "SELECT a.k, l.c FROM a, LATERAL (SELECT count() c FROM (SELECT count() c FROM b WHERE b.k = a.k HAVING count() = 0) HAVING count() = 1) l ORDER BY a.k"
+            );
+        });
+    }
+
+    @Test
     public void testInnerLateralOnReadsRestoredValues() throws Exception {
         assertMemoryLeak(() -> {
             createTables();

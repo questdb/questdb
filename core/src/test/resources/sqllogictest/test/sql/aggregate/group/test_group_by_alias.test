@@ -14,34 +14,37 @@ CREATE TABLE integers(i int)
 statement ok
 INSERT INTO integers VALUES (1), (2), (3), (NULL)
 
-# HAVING clause is not yet supported by QuestDB, there is a workaround, but
-# this workaround has nothing to do with the aggregation. Leaving tests here for
-# when we introduce HAVING syntax.
-
 # use alias in HAVING clause
 # CONTROVERSIAL: this query DOES NOT work in PostgreSQL
-#query IR
-#SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY k HAVING k>0;
-#----
-#1	4.000000
+query IR
+SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY k HAVING k>0;
+----
+1	4
 
 # this is identical to this query
 # CONTROVERSIAL: this query does not work in MonetDB
-#query IR
-#SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY k HAVING i%2>0;
-#----
-#1	4.000000
+query IR
+SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY k HAVING i%2>0;
+----
+1	4
 
 # select groups by constant (similar to order by constant)
-#query IR
-#SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY 1 HAVING i%2>0;
-#----
-#1	4.000000
+query IR
+SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY 1 HAVING i%2>0;
+----
+1	4
 
 # constant out of range
-#statement error
-#SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY 42 HAVING i%2>0;
-#----
+statement error
+SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY 42 HAVING i%2>0;
+----
+db error: ERROR: GROUP BY position 42 is not in select list
+
+# a column that is neither grouped nor aggregated
+statement error
+SELECT i % 2 AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY k HAVING i>0;
+----
+db error: ERROR: column must appear in GROUP BY clause or aggregate function
 
 # QuestDB also rejects this
 # entry in GROUP BY should refer to base column

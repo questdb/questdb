@@ -5228,6 +5228,35 @@ if __name__ == "__main__":
     }
 
     @Test
+    public void testHavingWithBindVariables() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (conn, _, _, _) -> {
+            execute("create table t1 as (select x % 3 k, x v from long_sequence(10));");
+            try (final PreparedStatement statement = conn.prepareStatement("select k, sum(v) s from t1 group by k having sum(v) > ? and k <> ? order by k")) {
+                // the sums are 18, 22 and 15 for k = 0, 1 and 2
+                statement.setLong(1, 10);
+                statement.setLong(2, 2);
+                try (ResultSet rs = statement.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("""
+                            k[BIGINT],s[BIGINT]
+                            0,18
+                            1,22
+                            """, sink, rs);
+                }
+                statement.setLong(1, 15);
+                statement.setLong(2, 1);
+                try (ResultSet rs = statement.executeQuery()) {
+                    sink.clear();
+                    assertResultSet("""
+                            k[BIGINT],s[BIGINT]
+                            0,18
+                            """, sink, rs);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testHexFragmentedSend() throws Exception {
         // This is a simple select from long_sequence. A selection of column types.
         // Legacy code behaviour is that for "FLOAT" column it uses DOUBLE formatting. E.g. column

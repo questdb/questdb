@@ -778,7 +778,7 @@ final class SampleByBinder {
                     : groupByPosition;
             throw SqlException.$(errorPosition, "SELECT query must not contain both GROUP BY and SAMPLE BY");
         }
-        boolean hasAggregate = false;
+        boolean hasAggregate = ctx.hasAggregate(source.getHavingClause());
         ExpressionNode wildcard = null;
         for (int i = 0, n = model.getColumns().size(); i < n; i++) {
             final ExpressionNode expression = ctx.selectAst(model, i);
@@ -792,7 +792,7 @@ final class SampleByBinder {
             throw SqlException.$(wildcard.position, "wildcard column select is not allowed in sample-by queries");
         }
         if (!hasAggregate) {
-            throw SqlException.$(sampleBy.position, "at least one aggregation function must be present in 'select' clause");
+            throw SqlException.$(sampleBy.position, "at least one aggregation function must be present in 'select' or 'having' clause");
         }
         if (timestampIndex < 0) {
             throw SqlException.$(source.hasGroupingSets() ? groupingSetsSourcePosition(source) : source.getModelPosition(), source.getJoinModels().size() > 1

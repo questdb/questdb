@@ -25,6 +25,8 @@
 package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
@@ -550,6 +552,26 @@ public final class LogicalPlans {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether the projection selects the column {@code columnId} of its input, as it is or with constants added, see
+     * {@link MonotonicTimestampFunctionFactory#getTimestampShift}: different values of the column stay different in it.
+     */
+    public static boolean isColumnIdentified(ProjectPlan project, int columnId) {
+        final MonotonicTimestampFunctionFactory.ConstantArguments arguments = tlOrderRange.get().arguments;
+        final ObjList<BoundExpression> expressions = project.getExpressions();
+        for (int i = 0, n = expressions.size(); i < n; i++) {
+            BoundExpression expression = expressions.getQuick(i);
+            while (expression instanceof FunctionExpression call
+                    && (call.isOrderIdentity() || MonotonicTimestampFunctionFactory.isTimestampShift(call, arguments))) {
+                expression = call.argumentAt(call.getOrderArgumentIndex());
+            }
+            if (expression instanceof ColumnExpression column && column.getColumnId() == columnId) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1981,9 +2003,10 @@ public final class LogicalPlans {
      * the plan: zero to the {@link ScanPlan#getNativeTimestampUpperBound()} for the
      * designated timestamp of a table, which the writer stores in that range; the range an expression of a projection
      * or a grouping key that keeps the order of a column maps that column's range to, see {@link #mapOrderRange}; the
-     * range of the timestamp a SAMPLE BY or a FILL buckets, below which a bucket may start and above which only a TO
-     * bound may reach; the range of the column a filter, a LIMIT, a sort, a DISTINCT, a LATEST BY, a window or a join
-     * passes on and the union of both branches of a set operation; the range of a LONG for any other column.
+     * range of the timestamp a SAMPLE BY buckets, below which a calendar bucket may start, see
+     * {@link MonotonicTimestampFunctionFactory#bucketLowerBound}, and which a FILL extends to its FROM and TO, see
+     * {@link #extendToFillRange}; the range of the column a filter, a LIMIT, a sort, a DISTINCT, a LATEST BY, a window
+     * or a join passes on and the union of both branches of a set operation; the range of a LONG for any other column.
      */
     private static void columnRange(LogicalPlan plan, int columnIndex, OrderRange scratch) {
         final Interval range = scratch.range;
@@ -2014,7 +2037,15 @@ public final class LogicalPlans {
                     final int inputIndex = input.getOutput().getColumnIndexById(inputColumnId);
                     if (inputIndex >= 0 && input.getOutput().getColumnType(inputIndex) == type) {
                         columnRange(input, inputIndex, scratch);
-                        range.of(MIN_NON_NULL, sampleBy.getTo() == null ? range.getHi() : Long.MAX_VALUE);
+                        final long stride = sampleBy.getStride();
+                        final char unit = sampleBy.getPeriodUnit();
+                        // without an offset or FROM, the first bucket starts at the first timestamp
+                        if (sampleBy.getOffset() != null || sampleBy.getFrom() != null) {
+                            range.of(MonotonicTimestampFunctionFactory.bucketLowerBound(ColumnType.getTimestampDriver(type), range.getLo(), stride, unit), range.getHi());
+                        }
+                        if (sampleBy.getFillModes().size() > 0) {
+                            extendToFillRange(range, type, sampleBy.getFrom(), sampleBy.getTo(), stride, unit);
+                        }
                     }
                     return;
                 }
@@ -2030,7 +2061,7 @@ public final class LogicalPlans {
                     final int inputIndex = input.getOutput().getColumnIndexById(columnId);
                     if (inputIndex >= 0 && input.getOutput().getColumnType(inputIndex) == type) {
                         columnRange(input, inputIndex, scratch);
-                        range.of(fill.getFrom() == null ? range.getLo() : MIN_NON_NULL, fill.getTo() == null ? range.getHi() : Long.MAX_VALUE);
+                        extendToFillRange(range, type, fill.getFrom(), fill.getTo(), fill.getStride(), fill.getPeriodUnit());
                     }
                     return;
                 }
@@ -2057,6 +2088,48 @@ public final class LogicalPlans {
             }
             plan = input;
         }
+    }
+
+    /**
+     * The value of {@code bound}, the FROM or TO of a SAMPLE BY, in the unit of {@code driver};
+     * {@link Numbers#LONG_NULL} for one that only execution knows or that converts to no timestamp.
+     */
+    private static long constantBound(BoundExpression bound, TimestampDriver driver) {
+        if (!(bound instanceof ConstantExpression constant)) {
+            return Numbers.LONG_NULL;
+        }
+        final int type = ColumnType.getTimestampType(constant.getDataType());
+        if (type == ColumnType.UNDEFINED) {
+            return Numbers.LONG_NULL;
+        }
+        try {
+            return driver.from(constant.getTimestamp(), type);
+        } catch (ImplicitCastException e) {
+            return Numbers.LONG_NULL;
+        }
+    }
+
+    /**
+     * Extends {@code range}, bounds of the buckets of a SAMPLE BY that hold rows, to bounds of the buckets its FILL
+     * emits: from the bucket of {@code from} up to {@code to}, each null when the clause states none. A bound that
+     * only execution knows leaves that end of the range open.
+     */
+    private static void extendToFillRange(
+            Interval range, int type, @Nullable BoundExpression from, @Nullable BoundExpression to, long stride, char unit
+    ) {
+        final TimestampDriver driver = ColumnType.getTimestampDriver(type);
+        long lo = range.getLo();
+        long hi = range.getHi();
+        if (from != null) {
+            final long value = constantBound(from, driver);
+            lo = value == Numbers.LONG_NULL ? MIN_NON_NULL : Math.min(lo, MonotonicTimestampFunctionFactory.bucketLowerBound(driver, value, stride, unit));
+        }
+        if (to != null) {
+            // buckets stop at TO, which an offset or a time zone moves by less than two days
+            final long value = constantBound(to, driver);
+            hi = value == Numbers.LONG_NULL ? Long.MAX_VALUE : Math.max(hi, Numbers.saturatedAddNonNegative(driver.fromDays(2), value));
+        }
+        range.of(lo, hi);
     }
 
     /**

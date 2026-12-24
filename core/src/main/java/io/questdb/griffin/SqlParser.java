@@ -5851,6 +5851,7 @@ public class SqlParser {
                                     && target.getNestedModel() == null
                                     && target.getSampleBy() == null
                                     && target.getGroupBy().size() == 0
+                                    && target.getHavingClause() == null
                                     // GROUPING SETS (()) has no GROUP BY key, so the shorthand
                                     // "(t GROUP BY GROUPING SETS (()))" must keep its sub-query too
                                     && !target.hasGroupingSets()
@@ -5995,6 +5996,8 @@ public class SqlParser {
                 pivotModel.setSourcePosition(lexer.lastTokenPosition());
                 pivotModel.setNestedModel(model);
                 tok = parsePivot(lexer, pivotModel, sqlParserCallback);
+                // the clauses after PIVOT read the declared variables, which the PIVOT clause itself does not
+                pivotModel.copyDeclsFrom(model, false);
                 model = pivotModel;
             } finally {
                 pivotMode = isOuterPivotMode;
@@ -6144,6 +6147,21 @@ public class SqlParser {
             expectBy(lexer);
             model.setGroupByPosition(groupByPosition);
             tok = parseGroupByColumns(lexer, model, sqlParserCallback);
+        }
+
+        // expect [having]
+
+        if (tok != null && isHavingKeyword(tok)) {
+            final int havingPosition = lexer.lastTokenPosition();
+            if (model.isPivot()) {
+                model = pivotParent(model);
+            }
+            final ExpressionNode having = expr(lexer, model, sqlParserCallback, model.getDecls());
+            if (having == null) {
+                throw SqlException.$(lexer.lastTokenPosition(), "empty having clause");
+            }
+            model.setHavingClause(having, havingPosition);
+            tok = optTok(lexer);
         }
 
         // expect [window]
@@ -6351,8 +6369,34 @@ public class SqlParser {
         } else {
             lexer.unparseLast();
         }
+        assertHavingClauseOrder(lexer, model, tok);
         assertSubsampleClauseOrder(lexer, model, tok);
         return model;
+    }
+
+    /**
+     * Names the required clause order when a HAVING clause, or a clause that must precede it, sits where the SELECT
+     * grammar cannot accept it, instead of the generic "unexpected token" the compiler reports for trailing input.
+     * {@code tok} is the first token the SELECT parser did not consume; it has already been pushed back into the lexer.
+     */
+    private static void assertHavingClauseOrder(GenericLexer lexer, QueryModel model, CharSequence tok) throws SqlException {
+        if (tok == null) {
+            return;
+        }
+        if (isHavingKeyword(tok)) {
+            if (model.getHavingClause() != null) {
+                throw SqlException.$(lexer.lastTokenPosition(), "duplicate HAVING clause");
+            }
+            throw SqlException.$(lexer.lastTokenPosition(), "HAVING must be placed before the WINDOW, SUBSAMPLE, ORDER BY and LIMIT clauses");
+        }
+        if (model.getHavingClause() != null
+                && (isWhereKeyword(tok) || isLatestKeyword(tok) || isPivotKeyword(tok) || isSampleKeyword(tok) || isGroupKeyword(tok))) {
+            throw SqlException.unexpectedToken(
+                    lexer.lastTokenPosition(),
+                    tok,
+                    "HAVING must be placed after the WHERE, LATEST ON, PIVOT, SAMPLE BY and GROUP BY clauses"
+            );
+        }
     }
 
     /**
@@ -8566,19 +8610,13 @@ public class SqlParser {
     }
 
     /**
-     * Gives an expression that reads declared variables a model of its own for each sub-query their
-     * values hold: the first read of a sub-query takes the model its declaration parsed, and every
-     * later read parses a copy (see {@link #parseDeclaredQuery}), which this registers as an
-     * expression model of {@code model}, as the expression parser registers a sub-query written in
-     * place.
-     * <p>
-     * An expression without a model sits in a clause that has no place for a sub-query. The
-     * expression parser refuses a sub-query written in such a clause, and this refuses a declared
-     * one on every read, the first included, which would otherwise hand the clause a sub-query it
-     * cannot run.
+     * The model of the clauses after {@code pivot}: they read its output as a derived table under its alias, and the
+     * declared variables it reads.
      */
-    private QueryModel pivotParent(QueryModel pivot) {
+    private QueryModel pivotParent(QueryModel pivot) throws SqlException {
         final QueryModel parent = queryModelPool.next();
+        parent.copyDeclsFrom(pivot, false);
+        parent.setAlias(pivot.getAlias());
         parent.setModelPosition(pivot.getModelPosition());
         parent.setSourcePosition(pivot.getSourcePosition());
         parent.setNestedModel(pivot);
@@ -8594,6 +8632,18 @@ public class SqlParser {
         return tok;
     }
 
+    /**
+     * Gives an expression that reads declared variables a model of its own for each sub-query their
+     * values hold: the first read of a sub-query takes the model its declaration parsed, and every
+     * later read parses a copy (see {@link #parseDeclaredQuery}), which this registers as an
+     * expression model of {@code model}, as the expression parser registers a sub-query written in
+     * place.
+     * <p>
+     * An expression without a model sits in a clause that has no place for a sub-query. The
+     * expression parser refuses a sub-query written in such a clause, and this refuses a declared
+     * one on every read, the first included, which would otherwise hand the clause a sub-query it
+     * cannot run.
+     */
     private ExpressionNode readDeclaredQueries(
             ExpressionNode node,
             @Nullable QueryModel model,
@@ -10444,6 +10494,7 @@ public class SqlParser {
         tableAliasStop.add(";");
         tableAliasStop.add("union");
         tableAliasStop.add("group");
+        tableAliasStop.add("having");
         tableAliasStop.add("except");
         tableAliasStop.add("intersect");
         tableAliasStop.add("from");

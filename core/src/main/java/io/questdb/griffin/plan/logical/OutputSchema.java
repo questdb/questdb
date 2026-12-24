@@ -581,6 +581,16 @@ public final class OutputSchema implements Mutable {
         timestampIndex = index;
     }
 
+    /**
+     * Makes every column visible.
+     */
+    public void showColumns() {
+        for (int i = 0, n = getColumnCount(); i < n; i++) {
+            columnFlags.setQuick(i, columnFlags.getQuick(i) | VISIBLE);
+        }
+        invalidateNameIndex(0);
+    }
+
     private static boolean equalsIgnoreCase(@Nullable CharSequence text, CharSequence token, int lo, int hi) {
         return text != null && text.length() == hi - lo && Chars.equalsIgnoreCase(text, token, lo, hi);
     }

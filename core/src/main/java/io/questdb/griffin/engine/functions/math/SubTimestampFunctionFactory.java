@@ -58,6 +58,12 @@ public class SubTimestampFunctionFactory implements FunctionFactory, MonotonicTi
     }
 
     @Override
+    public long getTimestampShift(FunctionExpression call, ConstantArguments arguments) {
+        final long shift = MonotonicTimestampFunction.constantShift(arguments.constant(call.argumentAt(1)));
+        return shift != Numbers.LONG_NULL ? -shift : Numbers.LONG_NULL;
+    }
+
+    @Override
     public int invertTimestampInterval(FunctionExpression call, Interval io, boolean isTimestampArgMonotonic, ConstantArguments arguments) throws SqlException {
         return call.argumentAt(1) instanceof ConstantExpression ? invert(io, MonotonicTimestampFunction.constantShift(arguments.constant(call.argumentAt(1))),
                 MonotonicTimestampFunction.shiftInputCeiling(isTimestampArgMonotonic, call.getDataType())) : MonotonicTimestampFunction.NONE;
@@ -94,7 +100,7 @@ public class SubTimestampFunctionFactory implements FunctionFactory, MonotonicTi
      */
     private static boolean preservesOrder(int argumentType, int type, long shift) {
         return argumentType == type && shift != Numbers.LONG_NULL
-                && -shift <= Long.MAX_VALUE - ColumnType.getTimestampDriver(type).getMaxDesignatedTimestamp();
+                && -shift <= Long.MAX_VALUE - ColumnType.getTimestampDriver(type).getMaxValidDesignatedTimestamp();
     }
 
     public static class Func extends TimestampFunction implements ArithmeticBinaryFunction, MonotonicTimestampFunction {

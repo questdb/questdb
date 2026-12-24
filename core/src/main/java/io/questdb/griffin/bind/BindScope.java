@@ -468,6 +468,12 @@ final class BindScope implements Mutable {
         // the plan key of each GROUP BY list position of a ROLLUP, CUBE or GROUPING SETS block, -1 for the SAMPLE BY bucket
         final IntList groupingKeyIndexes = new IntList();
         final ObjList<ExpressionNode> groupingNodes = new ObjList<>();
+        // the select column each name of havingAliases reads
+        final ObjIntHashMap<ExpressionNode> havingAliasColumns = new ObjIntHashMap<>();
+        // the names of the HAVING clause that read a select alias, in the order the clause resolves them
+        final ObjList<ExpressionNode> havingAliases = new ObjList<>();
+        // the column of the HAVING clause's projection that computes each select column, -1 for the others
+        final IntList havingColumnIds = new IntList();
         final ObjList<ExpressionNode> nodes = new ObjList<>();
         final ObjList<ExpressionNode> orderExpressions = new ObjList<>();
         final ObjObjHashMap<ExpressionNode, BoundExpression> projectionExpressions = new ObjObjHashMap<>();
@@ -476,6 +482,9 @@ final class BindScope implements Mutable {
         final ObjList<BoundExpression> substitutions = new ObjList<>();
         private final IntList hashes = new IntList();
         boolean isImplicitAggregation;
+        // true while the names of the HAVING clause resolve, which read an outer column ahead of a select alias
+        boolean isResolvingHaving;
+        QueryModel model;
 
         @Override
         public void clear() {
@@ -483,12 +492,15 @@ final class BindScope implements Mutable {
             columnMappings.clear();
             groupingKeyIndexes.clear();
             groupingNodes.clear();
+            clearHaving();
             orderExpressions.clear();
             projectionExpressions.clear();
             projectionIndexes.clear();
             selectExpressions.clear();
             substitutions.clear();
             isImplicitAggregation = false;
+            isResolvingHaving = false;
+            model = null;
         }
 
         /**
@@ -497,6 +509,12 @@ final class BindScope implements Mutable {
         void addNode(ExpressionNode node) {
             nodes.add(node);
             hashes.add(ExpressionNode.hashNodesExact(node));
+        }
+
+        void clearHaving() {
+            havingAliasColumns.clear();
+            havingAliases.clear();
+            havingColumnIds.clear();
         }
 
         void clearNodes() {
@@ -526,6 +544,9 @@ final class BindScope implements Mutable {
             meter.of(columnMappings);
             meter.of(groupingKeyIndexes);
             meter.of(groupingNodes);
+            meter.of(havingAliasColumns);
+            meter.of(havingAliases);
+            meter.of(havingColumnIds);
             meter.of(nodes);
             meter.of(orderExpressions);
             meter.of(projectionExpressions);

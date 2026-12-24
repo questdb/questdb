@@ -51,7 +51,6 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.datetime.DateLocaleFactory;
-import io.questdb.std.datetime.FixedTimeZoneRule;
 import io.questdb.std.datetime.TimeZoneRules;
 import org.jetbrains.annotations.Nullable;
 
@@ -106,6 +105,14 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory,
     @Override
     public TimestampPrecisionUse getTimestampPrecisionUse(BoundExpression firstArgument) {
         return TimestampAddFunctionFactory.periodPrecisionUse(firstArgument);
+    }
+
+    @Override
+    public long getTimestampShift(FunctionExpression call, ConstantArguments arguments) {
+        return TimestampAddFunctionFactory.constantShift(
+                ColumnType.getTimestampDriver(call.getDataType()).getAddMethod(arguments.constant(call.argumentAt(0)).getChar(null)),
+                arguments.constant(call.argumentAt(1)).getInt(null)
+        );
     }
 
     @Override
@@ -204,7 +211,7 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory,
         final TimestampDriver.TimestampAddMethod periodAddFunction = timestampDriver.getAddMethod(period);
         final int stride = arguments.constant(call.argumentAt(1)).getInt(null);
         assert timezone != null && periodAddFunction != null && stride != Numbers.INT_NULL;
-        return arguments.getTimezoneRules(timestampDriver, timezone) instanceof FixedTimeZoneRule
+        return arguments.getTimezoneRules(timestampDriver, timezone).hasFixedOffset()
                 && TimestampAddFunctionFactory.preservesOrder(call.argumentAt(2).getDataType(), type, period, periodAddFunction, stride);
     }
 
@@ -260,7 +267,7 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory,
 
         @Override
         public boolean preservesTimestampOrder() {
-            return timeZoneRules instanceof FixedTimeZoneRule
+            return timeZoneRules.hasFixedOffset()
                     && TimestampAddFunctionFactory.preservesOrder(timestampFunc.getType(), getType(), period, periodAddFunction, stride);
         }
 

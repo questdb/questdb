@@ -153,6 +153,8 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
     // Each IntList contains indices into groupBy for columns active in that grouping set.
     // Empty IntList = empty set () = grand total. Null means no GROUPING SETS syntax.
     private ObjList<IntList> groupingSets;
+    private ExpressionNode havingClause;
+    private int havingPosition;
     private boolean isCteModel;
     private boolean isUpdateModel;
     // whether the parser parsed the model from the text of a view the statement reads, see isWrittenInView()
@@ -309,6 +311,8 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         groupBy.clear();
         groupByPosition = 0;
         groupingSets = null;
+        havingClause = null;
+        havingPosition = 0;
         whereClause = null;
         nestedModel = null;
         tableNameExpr = null;
@@ -451,6 +455,14 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
 
     public ObjList<IntList> getGroupingSets() {
         return groupingSets;
+    }
+
+    public ExpressionNode getHavingClause() {
+        return havingClause;
+    }
+
+    public int getHavingPosition() {
+        return havingPosition;
     }
 
     @NotNull
@@ -857,6 +869,11 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
         this.groupByPosition = groupByPosition;
     }
 
+    public void setHavingClause(ExpressionNode havingClause, int position) {
+        this.havingClause = havingClause;
+        this.havingPosition = position;
+    }
+
     public void setIsCteModel(boolean isCteModel) {
         this.isCteModel = isCteModel;
     }
@@ -1133,6 +1150,11 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
                 }
                 sink.put(groupBy.get(i));
             }
+        }
+
+        if (havingClause != null) {
+            sink.putAscii(" having ");
+            havingClause.toSink(sink);
         }
 
         if (showOrderBy && orderBy.size() > 0) {

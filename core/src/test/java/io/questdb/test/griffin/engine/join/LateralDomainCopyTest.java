@@ -38,6 +38,14 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
     public void testDomainCopiesAggregates() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
+            assertQuery("SELECT m.sym, l.c FROM (SELECT sym, sum(x) s FROM t GROUP BY sym HAVING sum(x) > 2) m CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > m.s * 30) l ORDER BY m.sym")
+                    .noLeakCheck()
+                    .withPlanContaining("__qdb_outer_ref__")
+                    .returns("""
+                            sym\tc
+                            a\t1
+                            b\t2
+                            """);
             assertQuery("SELECT m.sym, l.c FROM (SELECT sym, sum(x) x FROM t GROUP BY sym) m CROSS JOIN LATERAL (SELECT count() c FROM u WHERE u.y > m.x * 30) l ORDER BY m.sym")
                     .noLeakCheck()
                     .withPlanContaining("__qdb_outer_ref__")
