@@ -365,6 +365,10 @@ public class LineTcpMeasurementScheduler implements Closeable {
             } catch (LineProtocolException ex) {
                 throw refusedLine(measurementName, ex.getFlyweightMessage());
             } catch (Throwable ex) {
+                if (TableUpdateDetails.isCleanRowRefusal(ex)) {
+                    // The table refused a new column of the line, which no row holds yet: bad data, not a writer fault.
+                    throw refusedLine(measurementName, ((CairoException) ex).getFlyweightMessage());
+                }
                 handleWriterException(measurementName, tud, ex);
             }
             return false;

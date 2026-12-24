@@ -86,13 +86,14 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
     }
 
     public static class WalWriterTenant extends WalWriter implements PoolTenant<WalWriterTenant> {
+        private final CairoEngine engine;
         private final int index;
         private final Entry<WalWriterTenant> rootEntry;
         private Entry<WalWriterTenant> entry;
         private AbstractMultiTenantPool<WalWriterTenant> pool;
 
         private WalWriterTenant(
-                AbstractMultiTenantPool<WalWriterTenant> pool,
+                WalWriterPool pool,
                 Entry<WalWriterTenant> rootEntry,
                 Entry<WalWriterTenant> entry,
                 int index,
@@ -114,6 +115,7 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
                     recentWriteTracker,
                     telemetryWal
             );
+            this.engine = pool.engine;
             this.pool = pool;
             this.rootEntry = rootEntry;
             this.entry = entry;
@@ -198,6 +200,22 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
         @Override
         public void updateTableToken(TableToken tableToken) {
             super.updateTableToken(tableToken);
+            final TableToken metaToken = getMetadata().getTableToken();
+            if (!metaToken.equals(engine.getTableTokenIfExists(metaToken.getTableName()))) {
+                // CairoEngine.applyTableRename updates TableNameRegistry and sequencer.notifyRename
+                // without bumping structureVersion, leaving metadata on the pre-rename name.
+                // Sync metadata (for DdlListener resolution) without changing this.tableToken so
+                // a stale caller token still fails the sequencer's rename check on commit.
+                final TableToken current = engine.getTableTokenByDirName(tableToken.getDirName());
+                if (current != null && !current.getTableName().equals(metaToken.getTableName())) {
+                    notifyMetadataTableRenamed(current);
+                }
+            }
+        }
+
+        @Override
+        protected DdlListener getDdlListener() {
+            return engine != null ? engine.getDdlListener(getMetadata().getTableToken()) : super.getDdlListener();
         }
     }
 }

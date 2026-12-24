@@ -291,11 +291,11 @@ public class NativePartitionSeqTxnTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testConvertParquetToNativePreservesRemoteClearsGenerated() throws Exception {
-        // CONVERT PARTITION TO NATIVE is a pure format transition: the rows do not change, so the
-        // remote copy still vouches for the partition and REMOTE must survive. The conversion does
-        // delete the local data.parquet, so parquet_generated must not outlive it, and the
-        // structural WAL apply stamps a real seqTxn.
+    public void testConvertParquetToNativeClearsRemoteAndGenerated() throws Exception {
+        // CONVERT PARTITION TO NATIVE rewrites the partition under the structural WAL apply's
+        // seqTxn, which no remote copy holds: it may write a column whose type changed since the
+        // parquet was written. So REMOTE is cleared, and the partition uploads again. The
+        // conversion deletes the local data.parquet, so parquet_generated must not outlive it.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             // separate commits so day1 is a stamped, non-active partition
@@ -307,11 +307,12 @@ public class NativePartitionSeqTxnTest extends AbstractCairoTest {
             execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
             drainWalQueue();
 
-            // Stage day1 with a remote copy (REMOTE set) on the physical writer.
+            // Stage day1 and day2 with a remote copy (REMOTE set) on the physical writer.
             try (TableWriter writer = getWriter("t")) {
                 TxWriter tx = writer.getTxWriter();
                 Assert.assertTrue("day1 must be parquet before the convert", tx.isPartitionParquet(0));
                 tx.setPartitionRemote(0, true);
+                tx.setPartitionRemote(1, true);
                 Assert.assertTrue(tx.isPartitionRemote(0));
                 writer.bumpPartitionTableVersion();
                 writer.commit();
@@ -323,8 +324,9 @@ public class NativePartitionSeqTxnTest extends AbstractCairoTest {
             try (TableReader reader = getReader("t")) {
                 TxReader tx = reader.getTxFile();
                 Assert.assertFalse("day1 converted back to native", tx.isPartitionParquet(0));
-                Assert.assertTrue("a format transition does not change the rows, REMOTE must survive",
+                Assert.assertFalse("no remote copy holds the rewritten partition, REMOTE must be cleared",
                         tx.isPartitionRemote(0));
+                Assert.assertTrue("a partition not converted keeps REMOTE", tx.isPartitionRemote(1));
                 Assert.assertFalse("conversion deletes the local parquet, generated must not outlive it",
                         tx.isPartitionParquetGenerated(0));
                 Assert.assertTrue("the structural WAL apply stamped a real seqTxn, not the -1 sentinel",
@@ -385,6 +387,44 @@ public class NativePartitionSeqTxnTest extends AbstractCairoTest {
                     .returns("ts\tx\n" +
                             "2024-01-01T00:00:00.000000Z\t1\n" +
                             "2024-01-02T00:00:00.000000Z\t2\n");
+        });
+    }
+
+    @Test
+    public void testConvertPartitionToNativeKeepingRemotePreservesRemote() throws Exception {
+        // Callers that stamp or clear REMOTE on their own use convertPartitionParquetToNativeKeepingRemote.
+        // Unlike convertPartitionParquetToNative(ts) / (ts, true), it must clear the parquet bit while preserving REMOTE.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00', 1)");
+            drainWalQueue();
+            execute("INSERT INTO t VALUES ('2024-01-02T00:00:00', 2)");
+            drainWalQueue();
+            execute("INSERT INTO t VALUES ('2024-01-03T00:00:00', 3)");
+            drainWalQueue();
+
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'");
+            drainWalQueue();
+
+            try (TableWriter writer = getWriter("t")) {
+                TxWriter tx = writer.getTxWriter();
+                final long day1Ts = tx.getPartitionTimestampByIndex(0);
+                final long day2Ts = tx.getPartitionTimestampByIndex(1);
+                Assert.assertTrue("day1 must be parquet before convert", tx.isPartitionParquet(0));
+                Assert.assertTrue("day2 must be parquet before convert", tx.isPartitionParquet(1));
+                tx.setPartitionRemote(0, true);
+                tx.setPartitionRemote(1, true);
+                writer.bumpPartitionTableVersion();
+                writer.commit();
+
+                writer.convertPartitionParquetToNativeKeepingRemote(day1Ts);
+                Assert.assertFalse("keeping-remote convert must clear parquet bit", tx.isPartitionParquet(0));
+                Assert.assertTrue("keeping-remote convert must preserve REMOTE bit", tx.isPartitionRemote(0));
+
+                writer.convertPartitionParquetToNative(day2Ts, true);
+                Assert.assertFalse("2-arg commit convert must clear parquet bit", tx.isPartitionParquet(1));
+                Assert.assertFalse("2-arg commit convert must match 1-arg and clear REMOTE bit", tx.isPartitionRemote(1));
+            }
         });
     }
 

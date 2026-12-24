@@ -2974,18 +2974,23 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return true;
     }
 
+    /**
+     * {@code ALTER TABLE ... CONVERT PARTITION TO NATIVE}: a standalone, durable conversion. It rewrites the partition
+     * under a new seqTxn stamp, which no remote copy holds, so it clears the UPLOADED bit: cold storage uploads the
+     * partition again.
+     */
     @Override
     public boolean convertPartitionParquetToNative(long partitionTimestamp) {
-        return convertPartitionParquetToNative(partitionTimestamp, true);
+        return convertPartitionParquetToNative(partitionTimestamp, true, true);
     }
 
     /**
-     * When {@code doCommit} is true, behaves identically to the no-arg variant: commits the
-     * conversion and runs post-commit housekeeping before returning. This is a standalone,
-     * durable conversion.
+     * When {@code doCommit} is true, behaves identically to {@link #convertPartitionParquetToNative(long)}:
+     * commits the conversion, clears the UPLOADED bit, and runs post-commit housekeeping before returning.
      * <p>
      * When {@code doCommit} is false, performs the partition rewrite and updates in-memory
-     * {@code txWriter} state, but does not commit and does not run post-commit housekeeping.
+     * {@code txWriter} state without committing, without clearing the UPLOADED bit, and without
+     * running post-commit housekeeping.
      * The new native column files are written and closed without fsync. The caller must
      * invoke {@link #applyPendingParquetToNativeConversions()} once after the batch to
      * reopen the active partition in memory, and is then responsible for the single
@@ -2998,6 +3003,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * unchanged.
      */
     public boolean convertPartitionParquetToNative(long partitionTimestamp, boolean doCommit) {
+        return convertPartitionParquetToNative(partitionTimestamp, doCommit, doCommit);
+    }
+
+    /**
+     * Standalone, durable parquet-to-native conversion that preserves the partition's UPLOADED bit.
+     * Used by callers that stamp or clear remote state themselves (e.g. cold-storage rehydration).
+     */
+    public boolean convertPartitionParquetToNativeKeepingRemote(long partitionTimestamp) {
+        return convertPartitionParquetToNative(partitionTimestamp, true, false);
+    }
+
+    private boolean convertPartitionParquetToNative(long partitionTimestamp, boolean doCommit, boolean clearsUploaded) {
         assert metadata.getTimestampIndex() > -1;
         assert PartitionBy.isPartitioned(partitionBy);
 
@@ -3097,6 +3114,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             txWriter.setPartitionDedupSorted(partitionTimestamp, isConvertedPartitionDedupSorted(partitionTimestamp, parquetRowCount));
             // The old dir's data.parquet is deleted below, so generated must not outlive it.
             txWriter.setPartitionParquetGenerated(partitionIndex, false);
+            if (clearsUploaded) {
+                txWriter.setPartitionRemote(partitionIndex, false);
+            }
             txWriter.bumpPartitionTableVersion();
             if (doCommit) {
                 // produceNativeFromParquet sets the column tops the decoded rows imply. Persist
