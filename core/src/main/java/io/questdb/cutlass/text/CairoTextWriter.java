@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.DdlListener;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.PartitionBy;
@@ -484,7 +485,15 @@ public class CairoTextWriter implements Closeable, Mutable {
                     // Overwriting drops the table, so a table that cannot be dropped cannot be
                     // overwritten either, or this would be the route around the veto.
                     engine.checkTableDroppable(tableToken);
-                    engine.dropTableOrViewOrMatView(path, tableToken);
+                    final String existingTableName = tableToken.getTableName();
+                    final DdlListener startListener = engine.getDdlListener(existingTableName);
+                    startListener.onTableOrViewOrMatViewDropStarted(existingTableName);
+                    try {
+                        engine.dropTableOrViewOrMatView(path, tableToken);
+                        engine.getDdlListener(existingTableName).onTableOrViewOrMatViewDropped(tableToken);
+                    } finally {
+                        startListener.onTableOrViewOrMatViewDropFinished(existingTableName);
+                    }
                     tableToken = createTable(names, detectedTypes, securityContext, path);
                     tableReCreated = true;
                     writer = engine.getTableWriterAPI(tableToken, WRITER_LOCK_REASON);

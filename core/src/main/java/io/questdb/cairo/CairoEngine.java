@@ -2429,7 +2429,7 @@ public class CairoEngine implements Closeable, WriterSource {
             createFailure.addSuppressed(th);
         }
         try {
-            dropTableOrViewOrMatView(path, tableToken);
+            dropTableOrViewOrMatViewForFailedCreate(path, tableToken, !isDropStarted);
             try {
                 // Re-fetch the live listener: a role switch can replace the engine's DdlListener
                 // while an unfenced failed CREATE drop is in flight between DropStarted and rollback.
@@ -6883,6 +6883,20 @@ public class CairoEngine implements Closeable, WriterSource {
 
     protected @NotNull ViewGraph createViewGraph() {
         return new ViewGraph();
+    }
+
+    /**
+     * Drops a table, view, or materialized view created by a statement that failed before returning it.
+     * Subclasses override this when {@code isFenceAlreadyAttempted} is {@code true} (meaning
+     * {@link DdlListener#onTableOrViewOrMatViewDropStarted(CharSequence)} already ran and threw, e.g. on
+     * thread interruption) so the cleanup drop does not re-attempt the same blocking fence and abort cleanup.
+     */
+    protected void dropTableOrViewOrMatViewForFailedCreate(
+            @Transient Path path,
+            TableToken tableToken,
+            boolean isFenceAlreadyAttempted
+    ) {
+        dropTableOrViewOrMatView(path, tableToken);
     }
 
     /**

@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DdlListener;
 import io.questdb.cairo.DefaultDdlListener;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -36,13 +37,18 @@ import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cutlass.text.Atomicity;
+import io.questdb.cutlass.text.TextLoader;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.log.Log;
 import io.questdb.metrics.QueryTracingJob;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.wal.FailingWalSegmentMetaFilesFacade;
 import io.questdb.test.std.TestFilesFacadeImpl;
@@ -354,6 +360,63 @@ public class DdlListenerTest extends AbstractCairoTest {
                             started tab1
                             dropped tab1
                             finished tab1
+                            """,
+                    calls
+            );
+        });
+    }
+
+    @Test
+    public void testDdlListenerHearsOfTextImportOverwrite() throws Exception {
+        // Overwriting an existing table via TextLoader / CairoTextWriter drops and recreates it; the DDL listener
+        // must hear DropStarted, Dropped, and DropFinished around the drop before Created for the new table.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE imp_ov (x INT)");
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewCreated(SecurityContext securityContext, TableToken tableToken, int tableKind) {
+                    calls.put("created ").put(tableToken.getTableName()).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                    calls.put("finished ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                    calls.put("started ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                    calls.put("dropped ").put(tableToken.getTableName()).put('\n');
+                }
+            });
+
+            final byte[] csv = "a,b\n1,2\n".getBytes(Files.UTF_8);
+            final long buf = Unsafe.malloc(csv.length, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+            try (TextLoader loader = new TextLoader(engine)) {
+                for (int i = 0; i < csv.length; i++) {
+                    Unsafe.putByte(buf + i, csv[i]);
+                }
+                loader.setState(TextLoader.ANALYZE_STRUCTURE);
+                loader.configureDestination(new Utf8String("imp_ov"), true, Atomicity.SKIP_ROW, PartitionBy.NONE, null, null);
+                loader.configureColumnDelimiter((byte) ',');
+                loader.setForceHeaders(true);
+                loader.parse(buf, buf + csv.length, AllowAllSecurityContext.INSTANCE);
+                loader.wrapUp();
+            } finally {
+                Unsafe.free(buf, csv.length, MemoryTag.NATIVE_TEXT_PARSER_RSS);
+            }
+
+            assertEquals(
+                    """
+                            started imp_ov
+                            dropped imp_ov
+                            finished imp_ov
+                            created imp_ov
                             """,
                     calls
             );
