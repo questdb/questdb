@@ -319,15 +319,15 @@ public class MatViewPendingInvalidationTrapTest extends AbstractCairoTest {
             walRefusalToken.set(viewToken);
             try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
                 final AtomicInteger dequeueCount = new AtomicInteger();
-                job.setOnRefreshTaskDequeuedForTesting(() -> {
-                    final int dequeue = dequeueCount.incrementAndGet();
-                    if (dequeue == 3) {
-                        walRefusalToken.set(null);
-                    }
-                    Assert.assertTrue("the refused tasks must not grow the queue", dequeue <= 10);
-                });
-                drainMatViewQueue(job);
-                Assert.assertTrue("the refused range task must run again", dequeueCount.get() > 2);
+                job.setOnRefreshTaskDequeuedForTesting(() -> Assert.assertTrue(
+                        "the refused tasks must not grow the queue",
+                        dequeueCount.incrementAndGet() <= 10
+                ));
+                // A refusal ends the pass, so that the worker does not spin. Its next pass takes the task again.
+                for (int pass = 1; pass < 4; pass++) {
+                    Assert.assertFalse(job.run());
+                    Assert.assertEquals("a pass must take one refused task", pass, dequeueCount.get());
+                }
             } finally {
                 walRefusalToken.set(null);
             }
