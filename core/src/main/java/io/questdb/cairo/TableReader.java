@@ -2505,7 +2505,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                                 } else {
                                     closePartition(partitionIndex);
                                 }
-                            } else if (!retainParquetPartition(partitionIndex, false)) {
+                            } else if (!retainParquetPartition(partitionIndex)) {
                                 closePartition(partitionIndex);
                             }
                         } else {
@@ -2578,7 +2578,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                                 } else {
                                     closePartition(partitionIndex);
                                 }
-                            } else if (!retainParquetPartition(partitionIndex, isColumnVersionChanged)) {
+                            } else if (!retainParquetPartition(partitionIndex)) {
                                 closePartition(partitionIndex);
                             }
                         }
@@ -3083,31 +3083,26 @@ public class TableReader implements Closeable, SymbolTableSource {
     /**
      * Keeps an open Parquet partition mapped across a reload when the new transaction left its files alone. The
      * caller has checked that the name txn is the same. Under one name txn an update only appends to data.parquet,
-     * so an equal file size means equal files. A partition without a local mapping, or mapped through a Delta
-     * catalog, always reopens. Refreshes the column tops as {@link #reloadColumnFiles} does.
+     * so an equal file size means equal files. The column tops stay valid too: the writer changes the top of a
+     * Parquet partition only together with its name txn or file size. A partition without a local mapping, or mapped
+     * through a Delta catalog, always reopens. So does a remotely served one: the mapping would keep the disk space
+     * of the evicted data.parquet in use.
      *
-     * @param partitionIndex         index of partition
-     * @param isColumnVersionChanged whether {@code _cv} changed since this partition was last reconciled
+     * @param partitionIndex index of partition
      * @return false when the caller must close the partition
      */
-    private boolean retainParquetPartition(int partitionIndex, boolean isColumnVersionChanged) {
+    private boolean retainParquetPartition(int partitionIndex) {
         final MemoryCMR parquetMem = parquetPartitions.getQuick(partitionIndex);
         if (!parquetMem.isOpen()
                 || getPartitionBaseId(partitionIndex) != 0
                 || !txFile.isPartitionParquet(partitionIndex)
+                || txFile.isPartitionRemotelyServed(partitionIndex)
                 || txFile.getPartitionParquetFileSize(partitionIndex) != parquetMem.size()
                 || txFile.getPartitionSize(partitionIndex) != getPartitionRowCount(partitionIndex)) {
             return false;
         }
         final int columnBase = getColumnBase(partitionIndex);
-        final long partitionTimestamp = getPartitionTimestamp(partitionIndex);
         for (int i = 0; i < columnCount; i++) {
-            if (isColumnVersionChanged) {
-                final int recordIndex = columnVersionReader.getRecordIndex(partitionTimestamp, metadata.getWriterIndex(i));
-                if (recordIndex > -1) {
-                    columnTops.setQuick(columnBase / 2 + i, columnVersionReader.getColumnTopByIndex(recordIndex));
-                }
-            }
             closeIndexReader(columnBase, i);
         }
         return true;

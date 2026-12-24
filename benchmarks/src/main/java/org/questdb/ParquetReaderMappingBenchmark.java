@@ -75,12 +75,13 @@ import java.util.stream.Stream;
  * {@code isHeldOpen=true} keeps the partitions open in one more reader, as pooled readers do on a running
  * server. With {@code false} only the benchmark threads map the files.
  * <p>
- * Every open and unmap that reaches the kernel takes the process-wide mmap lock, so compare the results
- * at several thread counts:
+ * Every open and unmap that reaches the kernel takes the process-wide mmap lock, so compare the results of
+ * {@code open} and {@code openAndTouch} at several thread counts. {@code reloadAndTouch} commits before every
+ * invocation and runs on one thread; {@code -t} would override that:
  * <pre>
  *   mvn -pl core install -DskipTests &amp;&amp; mvn -pl benchmarks package -DskipTests
  *   java -jar benchmarks/target/benchmarks.jar ParquetReaderMappingBenchmark -t 1
- *   java -jar benchmarks/target/benchmarks.jar ParquetReaderMappingBenchmark -t 4
+ *   java -jar benchmarks/target/benchmarks.jar ParquetReaderMappingBenchmark.open -t 4
  * </pre>
  */
 @BenchmarkMode(Mode.AverageTime)
@@ -146,10 +147,10 @@ public class ParquetReaderMappingBenchmark {
 
     @State(Scope.Benchmark)
     public static class EngineState {
-        // JMH may tear this state down before the thread states, so it owns their readers too.
-        private final ObjList<TableReader> readers = new ObjList<>();
         @Param({"true", "false"})
         public boolean isHeldOpen;
+        // JMH may tear this state down before the thread states, so it owns their readers too.
+        private final ObjList<TableReader> readers = new ObjList<>();
         private SqlExecutionContextImpl ctx;
         private CairoEngine engine;
         private Path root;

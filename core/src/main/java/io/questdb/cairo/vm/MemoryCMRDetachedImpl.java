@@ -73,6 +73,11 @@ public class MemoryCMRDetachedImpl extends MemoryCMRImpl {
         }
     }
 
+    @Override
+    public void ofWithSizeFromHeader(FilesFacade ff, LPSZ name, int memoryTag) {
+        ofWithSizeFromHeader(ff, name, memoryTag, false);
+    }
+
     public void ofWithSizeFromHeader(FilesFacade ff, LPSZ name, int memoryTag, boolean keepFdOpen) {
         super.ofWithSizeFromHeader(ff, name, memoryTag);
         if (!keepFdOpen) {

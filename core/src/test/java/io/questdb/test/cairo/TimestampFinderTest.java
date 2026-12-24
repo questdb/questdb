@@ -305,6 +305,45 @@ public class TimestampFinderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParquetTimestampAtAfterInPlaceUpdate() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_O3_REWRITE_UNUSED_RATIO, "1.0");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT timestamp_sequence(0, 1000) ts FROM long_sequence(8)) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO x VALUES (172800000000::timestamp)");
+            execute("ALTER TABLE x CONVERT PARTITION TO PARQUET WHERE ts < 86400000000::timestamp");
+            drainWalQueue();
+            try (
+                    TableReader reader = newOffPoolReader(configuration, "x");
+                    ParquetPartitionDecoder partitionDecoder = new ParquetPartitionDecoder();
+                    ParquetTimestampFinder finder = new ParquetTimestampFinder(partitionDecoder)
+            ) {
+                final long nameTxn = reader.getTxFile().getPartitionNameTxn(0);
+                execute("INSERT INTO x VALUES (500::timestamp)");
+                drainWalQueue();
+                // The other reader keeps the _pm mapped, so this reader maps the same address before and after its reload.
+                try (TableReader holder = newOffPoolReader(configuration, "x")) {
+                    holder.openPartition(0);
+                    finder.of(reader, 0, 0);
+                    finder.prepare();
+                    Assert.assertEquals(1000, finder.timestampAt(1));
+                    final long metaAddr = partitionDecoder.getParquetMetaAddr();
+                    final long metaSize = partitionDecoder.getParquetMetaSize();
+
+                    Assert.assertTrue(reader.reload());
+                    Assert.assertEquals(nameTxn, reader.getTxFile().getPartitionNameTxn(0));
+                    finder.of(reader, 0, 0);
+                    finder.prepare();
+                    Assert.assertEquals(metaAddr, partitionDecoder.getParquetMetaAddr());
+                    Assert.assertEquals(metaSize, partitionDecoder.getParquetMetaSize());
+                    Assert.assertEquals(500, finder.timestampAt(1));
+                    Assert.assertEquals(2, finder.countThrough(500));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testParquetTimestampAtDecodesEachBlockOnce() throws Exception {
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 6000);
         assertMemoryLeak(() -> {
