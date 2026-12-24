@@ -169,7 +169,7 @@ public class PostingIndexReaderPinStabilityTest extends AbstractCairoTest {
                         Assert.assertTrue(a.hasNext());
                         rows.add(a.next());
                         if (isSealAtPin) {
-                            // WAL fast-lag commits publish with the pre-commit txn
+                            // The rollback at partition open seals with the committed txn, which the reader pins
                             writer.setNextTxnAtSeal(1);
                             writer.seal();
                         } else {

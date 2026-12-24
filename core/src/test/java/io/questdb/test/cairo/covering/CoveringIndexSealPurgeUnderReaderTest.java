@@ -36,8 +36,18 @@ import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.mp.RingQueue;
+import io.questdb.mp.SCSequence;
+import io.questdb.std.Chars;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.LongList;
+import io.questdb.std.Os;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8s;
+import io.questdb.tasks.PostingSealPurgeTask;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -47,12 +57,14 @@ import org.junit.Test;
 import java.io.File;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * A query picks its index generation once and opens the covered files later. Every seal that replaces that generation
  * meanwhile must leave its files to the purge job until the query's reader lets go of its txn.
  */
 public class CoveringIndexSealPurgeUnderReaderTest extends AbstractCairoTest {
+    private static final long NEXT_PARTITION = 86_400_000_000L;
     // LIMIT counts first, which picks the generation without opening the covered files
     private static final String QUERY = "SELECT v FROM t WHERE s = 'k1' LIMIT 1_000_000";
     private static final int ROWS_PER_COMMIT = 10;
@@ -83,6 +95,57 @@ public class CoveringIndexSealPurgeUnderReaderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMultiKeyInKeepsItsRowsWhenCommitLandsBetweenKeys() throws Exception {
+        // The server default
+        node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, true);
+        final AtomicBoolean isCommitDue = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                final long fd = super.openRO(name);
+                // The first key's cursor opens the covered file after it picked its generations
+                if (Utf8s.containsAscii(name, "s.pc0") && isCommitDue.compareAndSet(true, false)) {
+                    try {
+                        insert(ROWS_PER_COMMIT);
+                    } catch (Exception e) {
+                        throw new AssertionError(e);
+                    }
+                }
+                return fd;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createTable(true);
+            final LongList expected = new LongList();
+            for (int i = 0; i < 3; i++) {
+                insert(ROWS_PER_COMMIT);
+                for (int x = 1; x <= ROWS_PER_COMMIT; x++) {
+                    expected.add(10_000L * i + x);
+                }
+            }
+            // Caches each key's generations in the pooled reader, for the query below to replay, and opens no covered file
+            assertQuery("SELECT s, count() FROM t WHERE s IN ('k0', 'k1') ORDER BY s")
+                    .noLeakCheck()
+                    .withPlanContaining("CoveringIndex on: s")
+                    .expectSize()
+                    .returns("s\tcount\nk0\t15\nk1\t15\n");
+            try (
+                    RecordCursorFactory factory = select("SELECT v FROM t WHERE s IN ('k0', 'k1')");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                isCommitDue.set(true);
+                final LongList actual = new LongList();
+                while (cursor.hasNext()) {
+                    actual.add((long) cursor.getRecord().getDouble(0));
+                }
+                Assert.assertFalse("the commit must land inside the query", isCommitDue.get());
+                Assert.assertEquals(expected.toString(), actual.toString());
+            }
+            assertQuery("SELECT count() FROM t WHERE s IN ('k0', 'k1')").noLeakCheck().expectSize().noRandomAccess().returns("count\n40\n");
+        });
+    }
+
+    @Test
     public void testNonWalSpillSeal() throws Exception {
         assertMemoryLeak(() -> {
             createTable(false);
@@ -90,6 +153,9 @@ public class CoveringIndexSealPurgeUnderReaderTest extends AbstractCairoTest {
             // The commit's index update spills, so it publishes and seals before syncColumns() runs
             node1.setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 256);
             engine.releaseAllWriters();
+            // The query must read a later txn than the one the writer opens at: for that one, a seal keeps the
+            // replaced files whatever its tag
+            insert(ROWS_PER_COMMIT);
             assertSealKeepsFilesOfOpenQuery(() -> insert(5_000));
         });
     }
@@ -112,6 +178,70 @@ public class CoveringIndexSealPurgeUnderReaderTest extends AbstractCairoTest {
                 insert(ROWS_PER_COMMIT);
             });
         });
+    }
+
+    /**
+     * Opening the writer replaces a generation at the committed txn, then its first transaction abandons the seal it
+     * put on top. The rollback must keep the purge of the first replaced generation, and drop that of the second one,
+     * which is the live index again.
+     */
+    @Test
+    public void testRollbackDropsOnlyPurgeOfAbandonedSeal() throws Exception {
+        // The switch to a new partition seals from the second generation on
+        node1.setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, 1);
+        assertMemoryLeak(() -> {
+            createTable(false);
+            for (int i = 0; i < 3; i++) {
+                insert(ROWS_PER_COMMIT);
+            }
+            engine.releaseAllWriters();
+            final Set<String> original = listIndexFiles();
+            Assert.assertTrue(original.toString(), original.contains("s.pv.0"));
+            plantUncommittedRows();
+            drainPurgeQueue();
+            try (TableWriter writer = TestUtils.getWriter(engine, engine.verifyTableName("t"))) {
+                Assert.assertTrue("the open must replace the generation", listIndexFiles().contains("s.pv.1"));
+                appendRow(writer, 50_000_000);
+                appendRow(writer, NEXT_PARTITION);
+                Assert.assertTrue("the switch must seal", listIndexFiles().contains("s.pv.2"));
+                writer.rollback();
+            }
+            insert(ROWS_PER_COMMIT);
+            Assert.assertEquals("[0]", drainPurgeQueue().toString());
+            // 5 of the 10 rows of each of the 4 commits
+            Assert.assertEquals(20, readAll().length);
+        });
+    }
+
+    @Test
+    public void testRollbackKeepsPurgeOfGenerationReplacedAtOpen() throws Exception {
+        for (int rollbacks : new int[]{1, 2}) {
+            for (boolean isClosedBeforeCommit : new boolean[]{false, true}) {
+                assertMemoryLeak(() -> {
+                    commits = 0;
+                    createTable(false);
+                    for (int i = 0; i < 3; i++) {
+                        insert(ROWS_PER_COMMIT);
+                    }
+                    engine.releaseAllWriters();
+                    plantUncommittedRows();
+                    assertSealKeepsFilesOfOpenQuery(() -> {
+                        try (TableWriter writer = TestUtils.getWriter(engine, engine.verifyTableName("t"))) {
+                            for (int i = 0; i < rollbacks; i++) {
+                                appendRow(writer, NEXT_PARTITION);
+                                writer.rollback();
+                            }
+                        }
+                        if (isClosedBeforeCommit) {
+                            engine.releaseAllWriters();
+                        }
+                    });
+                    engine.releaseAllReaders();
+                    engine.releaseAllWriters();
+                    execute("DROP TABLE t");
+                });
+            }
+        }
     }
 
     @Test
@@ -166,8 +296,41 @@ public class CoveringIndexSealPurgeUnderReaderTest extends AbstractCairoTest {
             // The index update itself spills, publishes and seals, ahead of the fast-lag publish
             node1.setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 256);
             engine.releaseAllWriters();
+            // The query must read a later txn than the one the writer opens at: for that one, a seal keeps the
+            // replaced files whatever its tag
+            insert(ROWS_PER_COMMIT);
+            // That insert sealed too: a save point must not hold the files it replaced until the query is open
+            releaseSavePointHolds("t");
             assertSealKeepsFilesOfOpenQuery(() -> insert(5_000));
         });
+    }
+
+    private static void appendRow(TableWriter writer, long timestamp) {
+        final TableWriter.Row row = writer.newRow(timestamp);
+        row.putSym(1, "k1");
+        row.putDouble(2, 1);
+        row.append();
+    }
+
+    // The generations of the index of t the writer handed over for deletion
+    private static LongList drainPurgeQueue() {
+        final SCSequence subSeq = engine.getMessageBus().getPostingSealPurgeSubSeq();
+        final RingQueue<PostingSealPurgeTask> queue = engine.getMessageBus().getPostingSealPurgeQueue();
+        final LongList sealTxns = new LongList();
+        long cursor;
+        while ((cursor = subSeq.next()) != -1) {
+            if (cursor > -1) {
+                final PostingSealPurgeTask task = queue.get(cursor);
+                if (Chars.equals("s", task.getIndexColumnName())) {
+                    sealTxns.add(task.getSealTxn());
+                }
+                task.clear();
+                subSeq.done(cursor);
+            } else {
+                Os.pause();
+            }
+        }
+        return sealTxns;
     }
 
     private static Set<String> listIndexFiles() {

@@ -112,6 +112,7 @@ import static io.questdb.cairo.TableUtils.*;
  */
 public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
+    private static final long O3_LAG_MICROS = 600_000_000L;
     private boolean mergeAppendEnabled;
 
     @Override
@@ -142,31 +143,15 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     @Test
     public void testAddColumnIndexMidCommitSpillFlushCarriesArmedTxnAtSeal() throws Exception {
-        // ALTER TABLE ADD COLUMN ... INDEX TYPE POSTING runs
-        // TableWriter.openNewColumnFiles, which arms setCurrentTableTxn and then
-        // calls configureFollowerAndWriter -- whose of() runs close(), resetting
-        // pendingTxnAtSeal to -1 -- and never arms setNextTxnAtSeal. addColumn
-        // commits through bumpMetadataAndColumnStructureVersion, NOT through
-        // commit00, so syncColumns never runs and the writer leaves the ALTER
-        // still unarmed.
-        //
-        // The next data commit then publishes on that writer BEFORE anything
-        // arms it: commit00 runs updateIndexes() first and syncColumns()
-        // (the only arm on that path) second. updateIndexes ->
-        // SymbolColumnIndexer.index feeds the new rows through
-        // PostingIndexWriter.add, and once the indexer's spill arena crosses
-        // cairo.posting.index.indexer.spill.bytes.max the add() loop flushes
-        // mid-stream (compactIfOverBudget -> flushAllPending -> publishToChain).
-        // The column's chain is brand new and empty, so that flush takes the
-        // newEntry branch with overrideGenIndex == 0 -- no predecessor slot to
-        // clamp against -- and publishToChain's pendingTxnAtSeal<0 fallback tags
-        // both the entry and gen-dir slot 0 with TXN_AT_SEAL=0. A 0 tag is
-        // visible to every pinned reader and undroppable by the writer-open
-        // recovery walk (`0 > committedTxn` never fires).
-        //
-        // openNewColumnFiles publishes nothing itself and the ADD COLUMN's own
-        // commit assigns getTxn()+1, so that is the txn the mid-commit flush
-        // belongs to.
+        // A commit's index update can publish on its own: once the indexer's
+        // spill arena crosses cairo.posting.index.indexer.spill.bytes.max, the
+        // add() loop flushes, before syncColumns() runs. The column's chain is
+        // empty after ADD COLUMN, so that flush appends the chain's first entry
+        // and has no earlier tag to be clamped to. The entry must carry the txn
+        // of the commit that publishes it, which
+        // TableWriter.armIndexersForUpcomingTxn sets ahead of updateIndexes().
+        // A tag of 0 would show it to every reader and keep the writer-open
+        // recovery walk from ever dropping it.
         node1.setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 256);
 
         assertMemoryLeak(() -> {
@@ -195,8 +180,6 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             }
             // A hot key with thousands of rowids blows well past the 256-byte
             // spill budget, so the add() loop flushes before syncColumns runs.
-            // The rows stay inside the SAME day so that no partition switch
-            // runs openPartition, which would arm the writer and hide the gap.
             execute("""
                     INSERT INTO t_add_col_spill_txn
                     SELECT timestamp_sequence('2024-01-01T01:00:00', 1_000_000L), x::INT, 'A'
@@ -225,8 +208,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 for (int i = 0, n = tags.size(); i < n; i++) {
                     Assert.assertNotEquals(
                             "a chain entry carries TXN_AT_SEAL=0, i.e. publishToChain's pendingTxnAtSeal<0"
-                                    + " fallback: TableWriter.openNewColumnFiles left the writer unarmed and"
-                                    + " commit00 runs updateIndexes() before syncColumns() arms it"
+                                    + " fallback: the commit did not arm the indexers before updateIndexes()"
                                     + " [tags=" + tags + ']',
                             0L,
                             tags.getQuick(i)
@@ -273,27 +255,10 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     @Test
     public void testAlterRenameColumnRebindCarriesArmedTxnAtSeal() throws Exception {
-        // TableWriter.renameColumn rebinds the column's indexer to the new
-        // (name, columnNameTxn) so later seals write .pv files under the new
-        // name. That rebind calls configureFollowerAndWriter, whose of() runs
-        // close() and resets pendingTxnAtSeal to -1, and arms only
-        // setCurrentTableTxn. The rename commits through
-        // bumpMetadataAndColumnStructureVersion, not commit00, so syncColumns
-        // never runs and the writer leaves the ALTER unarmed.
-        //
-        // The next data commit publishes on it before anything arms it, through
-        // the same commit00 ordering (updateIndexes() first, syncColumns()
-        // second) and the same mid-stream spill flush as
-        // testAddColumnIndexMidCommitSpillFlushCarriesArmedTxnAtSeal. Here the
-        // ADD COLUMN just above leaves the chain empty, so the flush appends a
-        // NEW entry at gen index 0 and publishToChain's pendingTxnAtSeal<0
-        // fallback tags it 0 -- the value the gen-dir corruption detector cannot
-        // tell from an unpublished slot, and the writer-open recovery walk can
-        // never drop.
-        //
-        // The rename is a commit-in-progress path: the arm carries
-        // txWriter.getTxn() + 1, the txn bumpMetadataAndColumnStructureVersion
-        // is about to assign.
+        // As testAddColumnIndexMidCommitSpillFlushCarriesArmedTxnAtSeal, on a
+        // writer that RENAME COLUMN has just rebound to the new name: that leaves
+        // the writer with the txn of the ALTER, and the next commit's index update
+        // spills and publishes into an empty chain before syncColumns() runs.
         node1.setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, 256);
 
         assertMemoryLeak(() -> {
@@ -321,7 +286,6 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             try (TableReader reader = engine.getReader(token)) {
                 renameTxn = reader.getTxFile().getTxn();
             }
-            // Same day, so no partition switch runs openPartition (which arms).
             execute("""
                     INSERT INTO t_rename_col_txn
                     SELECT timestamp_sequence('2024-01-01T01:00:00', 1_000_000L), x::INT, 'A'
@@ -349,8 +313,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 for (int i = 0, n = tags.size(); i < n; i++) {
                     Assert.assertNotEquals(
                             "a chain entry carries TXN_AT_SEAL=0, i.e. publishToChain's pendingTxnAtSeal<0"
-                                    + " fallback: TableWriter.renameColumn's indexer rebind left the writer"
-                                    + " unarmed and commit00 runs updateIndexes() before syncColumns() arms it"
+                                    + " fallback: the commit did not arm the indexers before updateIndexes()"
                                     + " [tags=" + tags + ']',
                             0L,
                             tags.getQuick(i)
@@ -5298,6 +5261,175 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testO3LagCommitFailureAfterReopen() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final O3LagCommitFailingFacade failing = new O3LagCommitFailingFacade();
+        ff = failing;
+        assertMemoryLeak(ff, () -> {
+            for (boolean isCrash : new boolean[]{false, true}) {
+                final String table = isCrash ? "o3_lag_crash" : "o3_lag_fail";
+                createO3LagTable(table, "POSTING");
+                try (
+                        Path tableDir = new Path().of(configuration.getDbRoot()).concat(engine.verifyTableName(table));
+                        Path image = new Path().of(configuration.getDbRoot()).concat(table).put("_image")
+                ) {
+                    try (TableWriter writer = TestUtils.getWriter(engine, table)) {
+                        appendO3LagBatch(writer, "2023-12-31T11:00:00.000000Z", "2024-01-02T00:30:00.000000Z");
+                        failing.arm(tableDir, image);
+                        try {
+                            writer.ic(O3_LAG_MICROS);
+                            Assert.fail("the commit must fail");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "[test] column sync failed");
+                        }
+                        Assert.assertFalse("the commit must fail without distressing the writer", writer.isDistressed());
+                        writer.rollback();
+                        assertO3LagRowsBeforeBatch(table);
+                    }
+                    if (isCrash) {
+                        // The files as they were when the commit failed, its index entries included and its txn not
+                        engine.releaseAllWriters();
+                        engine.releaseAllReaders();
+                        Assert.assertTrue(TestFilesFacadeImpl.INSTANCE.rmdir(tableDir));
+                        TestUtils.copyDirectory(image, tableDir, configuration.getMkDirMode());
+                    }
+                }
+                try (TableWriter writer = TestUtils.getWriter(engine, table)) {
+                    assertO3LagRowsBeforeBatch(table);
+                    appendO3LagBatch(writer, "2023-12-31T11:00:00.000000Z", "2024-01-02T00:30:00.000000Z");
+                    writer.ic(O3_LAG_MICROS);
+                    assertSymbolRows(table, "s", "a", "1,10,12");
+                    assertSymbolRows(table, "s", "b", "3,14,2,11");
+                    assertSymbolRows(table, "s2", "x", "14,12");
+                    writer.commit();
+                }
+                assertSymbolRows(table, "s", "a", "1,10,12,13");
+            }
+        });
+    }
+
+    @Test
+    public void testO3LagCommitKeepsFilesOfOpenQuery() throws Exception {
+        // The partition switch seals, which replaces the generation the open query reads
+        node1.setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, 1);
+        assertMemoryLeak(() -> {
+            final String table = "o3_lag_reader";
+            createO3LagTable(table, "POSTING INCLUDE (v)");
+            final PostingSealFileNames oldFiles = resolvePostingSealFileNames(
+                    table, "s", "v", MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z"), -1L);
+            engine.releaseAllReaders();
+            // LIMIT counts first, which picks the generation without opening the covered files
+            try (
+                    RecordCursorFactory factory = select("SELECT v FROM " + table + " WHERE s = 'a' LIMIT 1_000_000");
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertEquals(2, cursor.size());
+                try (TableWriter writer = TestUtils.getWriter(engine, table)) {
+                    appendO3LagBatch(writer, "2023-12-31T11:00:00.000000Z", "2024-01-02T00:30:00.000000Z");
+                    writer.ic(O3_LAG_MICROS);
+                    try (PostingSealPurgeJob purgeJob = new PostingSealPurgeJob(engine)) {
+                        runPostingSealPurgeJob(purgeJob);
+                    }
+                    assertPostingSealFilesExist(oldFiles, true);
+                    assertSymbolRows(table, "s", "a", "1,10,12");
+                    writer.commit();
+                }
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(1, cursor.getRecord().getLong(0));
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(10, cursor.getRecord().getLong(0));
+                Assert.assertFalse(cursor.hasNext());
+            }
+            releaseAndDrainPostingSealPurges();
+            assertPostingSealFilesExist(oldFiles, false);
+            assertSymbolRows(table, "s", "a", "1,10,12,13");
+        });
+    }
+
+    /**
+     * An in-order transaction indexes its rows of a partition when it crosses into the next one. A late row and a lag
+     * that holds all rows of that next partition make the commit go back to the partition before it: its index must
+     * still have the rows of the transaction.
+     */
+    @Test
+    public void testO3LagCommitKeepsIndexOfReopenedPartition() throws Exception {
+        // late row, first row of the next partition, rows of 'b', rows of the column added later
+        final String[][] cases = {
+                // inside the partition
+                {"2024-01-01T23:05:00.000000Z", "2024-01-02T00:30:00.000000Z", "3,2,14,11", "14,12"},
+                // after its last row
+                {"2024-01-01T23:55:00.000000Z", "2024-01-02T00:30:00.000000Z", "3,2,11,14", "12,14"},
+                // in an older partition
+                {"2023-12-31T11:00:00.000000Z", "2024-01-02T00:30:00.000000Z", "3,14,2,11", "14,12"},
+                // in a new partition, which the commit goes back to instead
+                {"2024-01-02T12:00:00.000000Z", "2024-01-03T00:30:00.000000Z", "3,2,11,14", "12,14"}
+        };
+        int tableCount = 0;
+        for (int spillBytes : new int[]{256, 256 << 20}) {
+            node1.setProperty(PropertyKey.CAIRO_POSTING_INDEX_INDEXER_SPILL_BYTES_MAX, spillBytes);
+            for (String indexType : new String[]{"BITMAP", "POSTING", "POSTING INCLUDE (v)"}) {
+                for (String[] c : cases) {
+                    final String table = "o3_lag_" + tableCount++;
+                    LOG.info().$("O3 lag case [table=").$(table).$(", spillBytes=").$(spillBytes)
+                            .$(", indexType=").$(indexType).$(", lateRow=").$(c[0]).I$();
+                    assertMemoryLeak(() -> {
+                        createO3LagTable(table, indexType);
+                        try (TableWriter writer = TestUtils.getWriter(engine, table)) {
+                            appendO3LagBatch(writer, c[0], c[1]);
+                            writer.ic(O3_LAG_MICROS);
+                            // 13, the row of the next partition, is in the lag
+                            assertSymbolRows(table, "s", "a", "1,10,12");
+                            assertSymbolRows(table, "s", "b", c[2]);
+                            assertSymbolRows(table, "s2", "x", c[3]);
+                            Assert.assertEquals(1_000, selectLong("SELECT count() FROM " + table + " WHERE s = 'c'"));
+                            writer.commit();
+                        }
+                        engine.releaseAllWriters();
+                        assertSymbolRows(table, "s", "a", "1,10,12,13");
+                        assertSymbolRows(table, "s", "b", c[2]);
+                        assertSymbolRows(table, "s2", "x", c[3] + ",13");
+                        Assert.assertEquals(1_000, selectLong("SELECT count() FROM " + table + " WHERE s = 'c'"));
+                    });
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testO3LagCommitsInARow() throws Exception {
+        assertMemoryLeak(() -> {
+            final String table = "o3_lag_row";
+            createO3LagTable(table, "POSTING INCLUDE (v)");
+            try (TableWriter writer = TestUtils.getWriter(engine, table)) {
+                appendO3LagBatch(writer, "2024-01-01T23:05:00.000000Z", "2024-01-02T00:30:00.000000Z");
+                writer.ic(O3_LAG_MICROS);
+                assertSymbolRows(table, "s", "a", "1,10,12");
+
+                // Commits 13 out of the lag and 17, and holds 16 back
+                appendO3LagRow(writer, "2024-01-02T02:00:00.000000Z", "a", 16, "x");
+                appendO3LagRow(writer, "2024-01-01T23:06:00.000000Z", "b", 17, "x");
+                writer.ic(O3_LAG_MICROS);
+                assertSymbolRows(table, "s", "a", "1,10,12,13");
+                assertSymbolRows(table, "s", "b", "3,2,14,17,11");
+                assertSymbolRows(table, "s2", "x", "14,17,12,13");
+
+                writer.rollback();
+                appendO3LagRow(writer, "2024-01-02T03:00:00.000000Z", "a", 18, "x");
+                writer.commit();
+                assertSymbolRows(table, "s", "a", "1,10,12,13,18");
+            }
+            engine.releaseAllWriters();
+            try (TableWriter writer = TestUtils.getWriter(engine, table)) {
+                appendO3LagRow(writer, "2024-01-02T04:00:00.000000Z", "b", 19, "x");
+                writer.commit();
+            }
+            assertSymbolRows(table, "s", "a", "1,10,12,13,18");
+            assertSymbolRows(table, "s", "b", "3,2,14,17,11,19");
+            assertSymbolRows(table, "s2", "x", "14,17,12,13,18,19");
+        });
+    }
+
+    @Test
     public void testO3PostingIndexRecoveryAfterPurgedCommittedSeal() throws Exception {
         FailAppendPositionLengthFacade ff = new FailAppendPositionLengthFacade();
         assertMemoryLeak(ff, () -> {
@@ -6948,9 +7080,10 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
      * this pins is the detector's behaviour on a shape the writer can emit, not a
      * reproduction of a specific incident. It drives {@link PostingIndexWriter}
      * directly and deliberately arms nothing, so no amount of caller-side arming
-     * changes what it exercises. Each armed production route has its own pinning
-     * test: {@link #testSquashAppendRollbackPublishesUpcomingTxnAtSeal},
-     * {@link #testOpenPartitionRollbackPublishesCommittedTxnAtSeal},
+     * changes what it exercises. Two armed production routes have a pinning test:
+     * {@link #testSquashAppendRollbackPublishesUpcomingTxnAtSeal} and
+     * {@link #testOpenPartitionRollbackPublishesCommittedTxnAtSeal}. The arm of
+     * the data commit is pinned after ADD COLUMN, RENAME COLUMN and SQUASH by
      * {@link #testAddColumnIndexMidCommitSpillFlushCarriesArmedTxnAtSeal},
      * {@link #testAlterRenameColumnRebindCarriesArmedTxnAtSeal} and
      * {@link #testSquashRestoreIndexersCarriesArmedTxnAtSeal}.
@@ -12208,21 +12341,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
     @Test
     public void testSquashRestoreIndexersCarriesArmedTxnAtSeal() throws Exception {
-        // TableWriter.restorePostingIndexersToLastPartition re-points every
-        // POSTING indexer at the active partition after the seal machinery has
-        // walked other partitions. It calls configureFollowerAndWriter -- whose
-        // of() runs close(), resetting pendingTxnAtSeal to -1 -- and arms
-        // nothing at all. Its squash caller runs from housekeep(), i.e. AFTER
-        // the current commit's syncColumns, so the writer stays unarmed until
-        // the NEXT commit -- whose commit00 runs updateIndexes() before
-        // syncColumns() arms anything. The add() loop's mid-stream spill flush
-        // then publishes on an unarmed writer, and on a column whose chain is
-        // still empty it appends a NEW entry at gen index 0 with no predecessor
-        // slot to clamp against, so publishToChain's pendingTxnAtSeal<0 fallback
-        // tags it 0.
-        //
-        // Both callers publish pre-commit at getTxn()+1 and both commit right
-        // after, so the arm carries getTxn()+1 as well.
+        // As testAddColumnIndexMidCommitSpillFlushCarriesArmedTxnAtSeal, on a
+        // writer that SQUASH PARTITIONS has just pointed back at the active
+        // partition (restorePostingIndexersToLastPartition): that leaves the
+        // writer with the txn of the squash, and the next commit's index update
+        // spills and publishes into an empty chain before syncColumns() runs.
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1);
         node1.setProperty(PropertyKey.CAIRO_O3_LAST_PARTITION_MAX_SPLITS, 20);
         node1.setProperty(PropertyKey.CAIRO_O3_MID_PARTITION_MAX_SPLITS, 20);
@@ -12312,8 +12435,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 for (int i = 0, n = tags.size(); i < n; i++) {
                     Assert.assertNotEquals(
                             "a chain entry carries TXN_AT_SEAL=0, i.e. publishToChain's pendingTxnAtSeal<0"
-                                    + " fallback: restorePostingIndexersToLastPartition left the writer unarmed"
-                                    + " and commit00 runs updateIndexes() before syncColumns() arms it"
+                                    + " fallback: the commit did not arm the indexers before updateIndexes()"
                                     + " [tags=" + tags + ']',
                             0L,
                             tags.getQuick(i)
@@ -13147,6 +13269,34 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * One transaction on a table of {@link #createO3LagTable}: rows 1000 to 1999 and 12 in order in 2024-01-01, 13 in
+     * the next partition, then the late row 14.
+     */
+    private static void appendO3LagBatch(TableWriter writer, String lateTimestamp, String nextPartitionTimestamp) throws NumericException {
+        final long bulkTimestamp = MicrosFormatUtils.parseTimestamp("2024-01-01T23:20:00.000000Z");
+        for (int i = 0; i < 1_000; i++) {
+            // One key with enough rows to spill
+            TableWriter.Row row = writer.newRow(bulkTimestamp + i * 1_000L);
+            row.putSym(1, "c");
+            row.putLong(2, 1_000 + i);
+            row.append();
+        }
+        appendO3LagRow(writer, "2024-01-01T23:50:00.000000Z", "a", 12, "x");
+        appendO3LagRow(writer, nextPartitionTimestamp, "a", 13, "x");
+        appendO3LagRow(writer, lateTimestamp, "b", 14, "x");
+    }
+
+    private static void appendO3LagRow(TableWriter writer, String timestamp, String s, long v, String s2) throws NumericException {
+        TableWriter.Row row = writer.newRow(MicrosFormatUtils.parseTimestamp(timestamp));
+        row.putSym(1, s);
+        row.putLong(2, v);
+        if (s2 != null) {
+            row.putSym(3, s2);
+        }
+        row.append();
+    }
+
     private static void assertPoisonedRejects(String op, Runnable action) {
         try {
             action.run();
@@ -13584,6 +13734,13 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         }
     }
 
+    private void assertO3LagRowsBeforeBatch(String table) throws Exception {
+        assertSymbolRows(table, "s", "a", "1,10");
+        assertSymbolRows(table, "s", "b", "3,2,11");
+        assertSymbolRows(table, "s", "c", "");
+        assertSymbolRows(table, "s2", "x", "");
+    }
+
     private void assertOpenDeferredPostingSealPurgeLogRow(
             TableToken tableToken,
             String indexColumnName,
@@ -13759,6 +13916,23 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
         });
     }
 
+    // Reads the rows of the symbol through the index and through a full scan
+    private void assertSymbolRows(String table, String column, String symbol, String expected) throws Exception {
+        for (String hint : new String[]{"/*+ no_index */ ", ""}) {
+            final String sql = "SELECT " + hint + "v FROM " + table + " WHERE " + column + " = '" + symbol + "'";
+            final StringSink actual = new StringSink();
+            try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                while (cursor.hasNext()) {
+                    if (actual.length() > 0) {
+                        actual.put(',');
+                    }
+                    actual.put(cursor.getRecord().getLong(0));
+                }
+            }
+            Assert.assertEquals(sql, expected, actual.toString());
+        }
+    }
+
     private int countPostingValueFiles(String tableName, String indexColumnName, long partitionTimestamp) {
         TableToken token = engine.getTableTokenIfExists(tableName);
         Assert.assertNotNull("table must exist", token);
@@ -13789,6 +13963,28 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
             });
         }
         return count[0];
+    }
+
+    /**
+     * Rows 1, 2 and 3 in 2023-12-31, rows 10 and 11 in 2024-01-01, the last partition, then a second indexed symbol
+     * column, so that it has a column top there.
+     */
+    private void createO3LagTable(String table, String indexType) throws Exception {
+        execute("CREATE TABLE " + table + " (ts TIMESTAMP, s SYMBOL INDEX TYPE " + indexType + ", v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+        try (TableWriter writer = TestUtils.getWriter(engine, table)) {
+            appendO3LagRow(writer, "2023-12-31T10:00:00.000000Z", "a", 1, null);
+            writer.commit();
+            // The writer applies only as much lag as its recent commits needed: a row an hour late raises that to the
+            // maximum for the commits that follow
+            appendO3LagRow(writer, "2023-12-31T12:00:00.000000Z", "b", 2, null);
+            appendO3LagRow(writer, "2023-12-31T09:00:00.000000Z", "b", 3, null);
+            writer.ic(O3_LAG_MICROS);
+            writer.commit();
+            appendO3LagRow(writer, "2024-01-01T23:00:00.000000Z", "a", 10, null);
+            appendO3LagRow(writer, "2024-01-01T23:10:00.000000Z", "b", 11, null);
+            writer.commit();
+        }
+        execute("ALTER TABLE " + table + " ADD COLUMN s2 SYMBOL INDEX TYPE " + (indexType.startsWith("BITMAP") ? "BITMAP" : "POSTING"));
     }
 
     /**
@@ -14999,6 +15195,62 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
 
         int failureCount() {
             return failures.get();
+        }
+    }
+
+    /**
+     * Fails, once, the commit's sync of the column file v.d of 2024-01-01, after the commit opened that partition again
+     * and flushed its indexes. Copies the table directory first, as a crash at that point would leave it.
+     */
+    private static class O3LagCommitFailingFacade extends TestFilesFacadeImpl {
+        private final AtomicBoolean armed = new AtomicBoolean();
+        private final MappedFileTracker column = new MappedFileTracker();
+        private Path image;
+        private Path tableDir;
+
+        @Override
+        public boolean close(long fd) {
+            column.onClose(fd);
+            return super.close(fd);
+        }
+
+        @Override
+        public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+            final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+            column.onMmap(fd, addr, len);
+            return addr;
+        }
+
+        @Override
+        public void msync(long addr, long len, boolean async) {
+            if (armed.get() && column.isMapped(addr)) {
+                armed.set(false);
+                TestUtils.copyDirectory(tableDir, image, configuration.getMkDirMode());
+                throw CairoException.critical(0).put("[test] column sync failed");
+            }
+            super.msync(addr, len, async);
+        }
+
+        @Override
+        public void munmap(long address, long size, int memoryTag) {
+            column.onMunmap(address);
+            super.munmap(address, size, memoryTag);
+        }
+
+        @Override
+        public long openRW(LPSZ name, int opts) {
+            final long fd = super.openRW(name, opts);
+            if (armed.get() && Utf8s.containsAscii(name, "2024-01-01") && Utf8s.endsWithAscii(name, "v.d")) {
+                column.track(fd);
+            }
+            return fd;
+        }
+
+        void arm(Path tableDir, Path image) {
+            this.tableDir = tableDir;
+            this.image = image;
+            column.clear();
+            armed.set(true);
         }
     }
 

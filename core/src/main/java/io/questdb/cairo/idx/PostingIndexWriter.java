@@ -1145,6 +1145,7 @@ public class PostingIndexWriter implements IndexWriter {
                         entry.fromTableTxn,
                         entry.toTableTxn
                 );
+                task.setReplacementTxnAtSeal(entry.replacementTxnAtSeal);
                 assert task.getToTableTxn() != Long.MAX_VALUE && task.getToTableTxn() > currentTableTxn;
                 sink.add(task);
                 entry.of(0L, 0L, 0L, 0L, Long.MIN_VALUE, -1L);
@@ -5226,8 +5227,7 @@ public class PostingIndexWriter implements IndexWriter {
             //     writer and armed nothing. None of them publishes itself, and
             //     none commits through commit00, so the writer reached the next
             //     data commit still unset -- and commit00 runs updateIndexes()
-            //     BEFORE syncColumns(), then the only arm on that path (now
-            //     armIndexersForUpcomingTxn arms first). updateIndexes
+            //     BEFORE syncColumns(), then the only arm on that path. updateIndexes
             //     publishes twice over on an unarmed writer: through
             //     SymbolColumnIndexer.index's leading rollbackConditionally, and
             //     through the add() loop's mid-stream flush once it crosses
@@ -5237,7 +5237,9 @@ public class PostingIndexWriter implements IndexWriter {
             //     index 0, with no predecessor slot for the monotonicity clamp
             //     above to lift, so the 0 reached disk. All three now arm
             //     getTxn()+1 (each is mid-operation with its own commit right
-            //     after, the same convention addIndex uses). Pinned by
+            //     after, the same convention addIndex uses). Data commits do
+            //     not rely on it: armIndexersForUpcomingTxn arms every indexer
+            //     before updateIndexes() can publish. That arm is pinned by
             //     PostingIndexCriticalIssuesTest#testAddColumnIndexMidCommitSpillFlushCarriesArmedTxnAtSeal,
             //     #testAlterRenameColumnRebindCarriesArmedTxnAtSeal and
             //     #testSquashRestoreIndexersCarriesArmedTxnAtSeal.
@@ -5430,7 +5432,8 @@ public class PostingIndexWriter implements IndexWriter {
      * have seen the file we're purging).
      */
     private void recordPostingSealPurge(long supersededSealTxn) {
-        long toTxn = chain.getCurrentTxnAtSeal();
+        final long replacementTxnAtSeal = chain.getCurrentTxnAtSeal();
+        long toTxn = replacementTxnAtSeal;
         long fromTxn;
         if (toTxn < 0) {
             // The chain is empty -- recordPostingSealPurge was called from a
@@ -5488,6 +5491,7 @@ public class PostingIndexWriter implements IndexWriter {
                 ? pendingPurgePool.popLast()
                 : new PendingSealPurge();
         entry.of(postingColumnNameTxn, supersededSealTxn, fromTxn, toTxn, partitionTimestamp, partitionNameTxn);
+        entry.replacementTxnAtSeal = replacementTxnAtSeal;
         pendingPurges.add(entry);
     }
 
@@ -8591,6 +8595,7 @@ public class PostingIndexWriter implements IndexWriter {
         long partitionNameTxn;
         long partitionTimestamp;
         long postingColumnNameTxn;
+        long replacementTxnAtSeal;
         long sealTxn;
         long toTableTxn;
 
@@ -8608,6 +8613,7 @@ public class PostingIndexWriter implements IndexWriter {
             this.toTableTxn = toTableTxn;
             this.partitionTimestamp = partitionTimestamp;
             this.partitionNameTxn = partitionNameTxn;
+            this.replacementTxnAtSeal = toTableTxn;
         }
     }
 
