@@ -189,28 +189,39 @@ public class CoveringIndexSealPurgeUnderReaderTest extends AbstractCairoTest {
     public void testRollbackDropsOnlyPurgeOfAbandonedSeal() throws Exception {
         // The switch to a new partition seals from the second generation on
         node1.setProperty(PropertyKey.CAIRO_POSTING_SEAL_GEN_THRESHOLD, 1);
-        assertMemoryLeak(() -> {
-            createTable(false);
-            for (int i = 0; i < 3; i++) {
+        // A distressed writer cannot roll back: it closes, and the next one drops the abandoned seal
+        for (boolean isDistressed : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                commits = 0;
+                createTable(false);
+                for (int i = 0; i < 3; i++) {
+                    insert(ROWS_PER_COMMIT);
+                }
+                engine.releaseAllWriters();
+                final Set<String> original = listIndexFiles();
+                Assert.assertTrue(original.toString(), original.contains("s.pv.0"));
+                plantUncommittedRows();
+                drainPurgeQueue();
+                try (TableWriter writer = TestUtils.getWriter(engine, engine.verifyTableName("t"))) {
+                    Assert.assertTrue("the open must replace the generation", listIndexFiles().contains("s.pv.1"));
+                    appendRow(writer, 50_000_000);
+                    appendRow(writer, NEXT_PARTITION);
+                    Assert.assertTrue("the switch must seal", listIndexFiles().contains("s.pv.2"));
+                    if (isDistressed) {
+                        writer.markDistressed();
+                    } else {
+                        writer.rollback();
+                    }
+                }
                 insert(ROWS_PER_COMMIT);
-            }
-            engine.releaseAllWriters();
-            final Set<String> original = listIndexFiles();
-            Assert.assertTrue(original.toString(), original.contains("s.pv.0"));
-            plantUncommittedRows();
-            drainPurgeQueue();
-            try (TableWriter writer = TestUtils.getWriter(engine, engine.verifyTableName("t"))) {
-                Assert.assertTrue("the open must replace the generation", listIndexFiles().contains("s.pv.1"));
-                appendRow(writer, 50_000_000);
-                appendRow(writer, NEXT_PARTITION);
-                Assert.assertTrue("the switch must seal", listIndexFiles().contains("s.pv.2"));
-                writer.rollback();
-            }
-            insert(ROWS_PER_COMMIT);
-            Assert.assertEquals("[0]", drainPurgeQueue().toString());
-            // 5 of the 10 rows of each of the 4 commits
-            Assert.assertEquals(20, readAll().length);
-        });
+                Assert.assertEquals("[0]", drainPurgeQueue().toString());
+                // 5 of the 10 rows of each of the 4 commits
+                Assert.assertEquals(20, readAll().length);
+                engine.releaseAllReaders();
+                engine.releaseAllWriters();
+                execute("DROP TABLE t");
+            });
+        }
     }
 
     @Test
