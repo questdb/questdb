@@ -1348,6 +1348,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     final WalEventCursor walEventCursor = eventReader.of(walPath, segmentTxn);
                     walTelemetryFacade.store(WAL_TXN_APPLY_START, writer.getTableToken(), walId, seqTxn, -1L, -1L, start - commitTimestamp, Numbers.LONG_NULL, Numbers.LONG_NULL);
                     final long txnBeforeApply = writer.getTxn();
+                    // The handler is opaque here, and one can make a partition read-only, as Enterprise's partition
+                    // seal does.
+                    engine.getTableSequencerAPI().getTxnTracker(writer.getTableToken()).recordDownstreamEvent(seqTxn);
                     int rows = engine.getWalTxnTypeHandler().applyUnknownWalTxn(walTxnType, writer, walEventCursor, seqTxn);
                     if (writer.getTxn() == txnBeforeApply) {
                         // The handler did not commit (e.g. an idempotent no-op event): force-mark this

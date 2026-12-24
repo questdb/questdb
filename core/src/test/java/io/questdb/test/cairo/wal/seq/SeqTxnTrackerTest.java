@@ -383,6 +383,32 @@ public class SeqTxnTrackerTest {
     }
 
     @Test
+    public void testReadOnlyPartitionRecord() {
+        // A partition of a view can be read-only unless a refresh found a _txn without a read-only partition at or past
+        // the newest downstream event. The writer's progress, a reset of its txns and a suspension say nothing about
+        // it.
+        final SeqTxnTracker tracker = createSeqTracker();
+        assertReadOnlyPartitionPossible(tracker, "nothing recorded", true);
+        tracker.recordNoReadOnlyPartition(0);
+        assertReadOnlyPartitionPossible(tracker, "none at 0, no event", false);
+        tracker.recordDownstreamEvent(3);
+        assertReadOnlyPartitionPossible(tracker, "none at 0, event 3", true);
+        tracker.recordNoReadOnlyPartition(2);
+        assertReadOnlyPartitionPossible(tracker, "none at 2, event 3", true);
+        tracker.recordNoReadOnlyPartition(3);
+        assertReadOnlyPartitionPossible(tracker, "none at 3, event 3", false);
+        tracker.recordNoReadOnlyPartition(5);
+        assertReadOnlyPartitionPossible(tracker, "none at 5, event 3", false);
+        tracker.recordDownstreamEvent(6);
+        assertReadOnlyPartitionPossible(tracker, "none at 5, event 6", true);
+        tracker.recordNoReadOnlyPartition(6);
+        assertReadOnlyPartitionPossible(tracker, "none at 6, event 6", false);
+        // a slower caller, whose reader is at an older _txn, overwrites the record
+        tracker.recordNoReadOnlyPartition(4);
+        assertReadOnlyPartitionPossible(tracker, "none at 4 after none at 6, event 6", true);
+    }
+
+    @Test
     public void testWaiterFiberFiresImmediatelyIfAlreadyMet() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             SeqTxnTracker tracker = createSeqTracker();
@@ -507,6 +533,20 @@ public class SeqTxnTrackerTest {
             assertEquals(FiberWaitCoordinator.REASON_WAL, target1.reason);
             assertEquals(FiberWaitCoordinator.REASON_WAL, target2.reason);
         });
+    }
+
+    // Asserts the tracker's answer, also after each kind of change of the table's txns and of its suspension.
+    private static void assertReadOnlyPartitionPossible(SeqTxnTracker tracker, String record, boolean isPossible) {
+        assertEquals(record, isPossible, tracker.isReadOnlyPartitionPossible());
+        tracker.initTxns(7, 9, false);
+        assertEquals(record + ", txns initialised", isPossible, tracker.isReadOnlyPartitionPossible());
+        tracker.setSuspended(ErrorTag.NONE, "test");
+        assertEquals(record + ", suspended", isPossible, tracker.isReadOnlyPartitionPossible());
+        tracker.setUnsuspended();
+        tracker.updateWriterTxns(8, 8);
+        assertEquals(record + ", writer moved", isPossible, tracker.isReadOnlyPartitionPossible());
+        tracker.updateWriterTxns(SeqTxnTracker.UNINITIALIZED_TXN, SeqTxnTracker.UNINITIALIZED_TXN);
+        assertEquals(record + ", txns reset", isPossible, tracker.isReadOnlyPartitionPossible());
     }
 
     private static final class FiberTarget implements FiberWaitCoordinator.Target {

@@ -163,6 +163,10 @@ public class SeqTxnTracker {
     // A range whose lower bound sits below this is not vouched for (cold signal).
     private volatile long dedupSignalTrackedFromSeqTxn = Numbers.LONG_NULL;
     private volatile long dirtyWriterTxn;
+    // The seqTxn of the newest downstream event, see WalTxnType.isDownstreamType(), that the WAL apply began to apply
+    // in this process, or 0. The apply raises it before the event's _txn commit, so a reader that sees what the event
+    // changed sees the raised value too. In memory only: see noReadOnlyPartitionSeqTxn.
+    private volatile long downstreamEventSeqTxn = 0;
     // Volatile because fireWaiters() and registerWaiter() can race. See comments there
     private volatile boolean dropped;
     private volatile String errorMessage = "";
@@ -174,6 +178,9 @@ public class SeqTxnTracker {
     private volatile ErrorTag errorTag = ErrorTag.NONE;
     // Read and written only in initWalRowCountFloor(), under this tracker's monitor.
     private boolean isWalRowCountFloorInitialized;
+    // The seqTxn of a _txn of the materialized view that had no read-only partition, or -1 before a refresh found one
+    // without. In memory only: after a restart, a refresh looks again. See isReadOnlyPartitionPossible().
+    private volatile long noReadOnlyPartitionSeqTxn = -1;
     // Live-view attach signal: the highest truncate version the table's _txn reached through an
     // ATTACH PARTITION in this process, or LONG_NULL. An attach is the one partition-level change
     // that adds rows no WAL commit carried, so a live view never consumes them, and the truncate
@@ -435,6 +442,20 @@ public class SeqTxnTracker {
         return writerTxn != UNINITIALIZED_TXN;
     }
 
+    /**
+     * Returns false only when no partition of the materialized view's committed {@code _txn} is read-only, so that the
+     * caller need not open the view's reader to look for one. A downstream event of the view's WAL, such as
+     * Enterprise's partition seal, is the one thing that makes a partition of a view read-only: SQL refuses ATTACH
+     * PARTITION, which can do it to a table, on a view. The event's handler must do it in
+     * {@code applyUnknownWalTxn()}, no later than its commit of the event's seqTxn. So a {@code _txn} without a
+     * read-only partition speaks for every later one until the next event.
+     */
+    public boolean isReadOnlyPartitionPossible() {
+        // reads the record before the event, so that the answer holds at the read of the event
+        final long seqTxn = noReadOnlyPartitionSeqTxn;
+        return seqTxn < downstreamEventSeqTxn;
+    }
+
     public boolean isSuspended() {
         return suspendedState < 0;
     }
@@ -535,6 +556,22 @@ public class SeqTxnTracker {
         if (coveredSeqTxn > dedupSignalCoveredSeqTxn) {
             dedupSignalCoveredSeqTxn = coveredSeqTxn;
         }
+    }
+
+    /**
+     * Records that the WAL apply is about to apply the downstream event at {@code seqTxn}. The caller holds the table
+     * writer, and calls this before the event's handler can commit.
+     */
+    public void recordDownstreamEvent(long seqTxn) {
+        downstreamEventSeqTxn = seqTxn;
+    }
+
+    /**
+     * Records that the materialized view's {@code _txn} at {@code seqTxn} has no read-only partition. A caller that
+     * read an older {@code _txn} than another one may overwrite its record: that only makes the next caller look again.
+     */
+    public void recordNoReadOnlyPartition(long seqTxn) {
+        noReadOnlyPartitionSeqTxn = seqTxn;
     }
 
     /**

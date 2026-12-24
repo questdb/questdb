@@ -1464,8 +1464,10 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         // days it dropped and the sealed view days, which must keep the rows of their seal, see MatViewFuzzOracle; at
         // each check, the view that SHOW CREATE's output creates, which must have the view's columns, see
         // checkOperationsFuzzShowCreate(), and the column mapping materialized_views() reports, which must be the
-        // generator's, see assertOperationsFuzzMapping(); and at each restart, the view state that the writers
-        // committed to the view's WAL, see restartOperationsFuzzViewStates().
+        // generator's, see assertOperationsFuzzMapping(); at each restart, the view state that the writers
+        // committed to the view's WAL, see restartOperationsFuzzViewStates(); and after each operation, the record that
+        // lets a refresh do without a look for read-only view partitions, which must not hide one, see
+        // assertOperationsFuzzReadOnlyRecord().
         // The budget: questdb.fuzz.matview.rounds independent rounds of questdb.fuzz.matview.steps operations.
         final int rounds = Integer.getInteger("questdb.fuzz.matview.rounds", 1);
         final int steps = Integer.getInteger("questdb.fuzz.matview.steps", -1);
@@ -2084,6 +2086,25 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         final TreeMap<String, MatViewFuzzOracle.Row> viewRows = readOperationsFuzzRows("mv");
         oracle.assertView(viewRows, twinRows, baseDays, generator.getSqlColumns(), context);
         oracle.onChecked(viewRows, baseDays);
+    }
+
+    // Asserts that no refresh passes over a sealed partition of the view: when the view's tracker says that no
+    // partition can be read-only, a refresh does not look for one, and the view's _txn must have none.
+    private static void assertOperationsFuzzReadOnlyRecord(int step) {
+        final TableToken viewToken = engine.verifyTableName("mv");
+        if (engine.getTableSequencerAPI().getTxnTracker(viewToken).isReadOnlyPartitionPossible()) {
+            return;
+        }
+        try (TableReader reader = engine.getReader(viewToken)) {
+            for (int p = 0, n = reader.getPartitionCount(); p < n; p++) {
+                Assert.assertFalse(
+                        "the refreshes do not look for a read-only view partition [step=" + step
+                                + ", partitionTs=" + reader.getPartitionTimestampByIndex(p)
+                                + ", viewSeqTxn=" + reader.getSeqTxn() + ']',
+                        reader.getTxFile().isPartitionReadOnly(p)
+                );
+            }
+        }
     }
 
     // Asserts the column mapping that materialized_views() reports for the view, once a compile of the view's SQL in
@@ -3587,6 +3608,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             } else {
                 runOperationsFuzzOp(generator, op, sqlColumnsBefore, oracle, timestampType, isTimerView);
             }
+            assertOperationsFuzzReadOnlyRecord(step);
             isViewColumnAdded |= op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ADD_COLUMN && op.isColumnChanged();
             if (op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ALTER_AS && !op.isRefused && rnd.nextInt(4) > 0) {
                 // Most accepted ALTER ... AS statements meet a refresh with base rows to compute while their definition
@@ -3608,6 +3630,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 if (!generator.isViewWalSuspended()) {
                     generator.onViewWalApplied();
                 }
+                assertOperationsFuzzReadOnlyRecord(step);
             }
             syncOperationsFuzzDefinitionPending(generator);
             if (step % 6 == 5 || step == steps - 1) {
@@ -3617,6 +3640,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     syncOperationsFuzzDefinitionPending(generator);
                 }
                 checkOperationsFuzzViews(rnd, generator, oracle, step);
+                assertOperationsFuzzReadOnlyRecord(step);
             }
         }
         execute("DROP MATERIALIZED VIEW mv");
@@ -3952,6 +3976,8 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 for (int p = 0, m = reader.getPartitionCount(); p < m; p++) {
                     if (toSeal.indexOf(partitionFloor.floor(reader.getPartitionTimestampByIndex(p))) > -1) {
                         Assert.assertTrue(reader.getTxFile().isPartitionReadOnly(p));
+                        // whatever a refresh on the other thread found before the seal, the next one looks for it
+                        Assert.assertTrue(engine.getTableSequencerAPI().getTxnTracker(reader.getTableToken()).isReadOnlyPartitionPossible());
                     }
                 }
             }

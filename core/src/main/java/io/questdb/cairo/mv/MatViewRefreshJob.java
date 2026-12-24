@@ -1480,6 +1480,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * The drop applies before the refresh's commits, so leaving the partition out would lose its rows.</li>
      * <li>The view's reader pool is exhausted. The refresh neither waits for a reader nor fails.</li>
      * </ul>
+     * <p>
+     * Most views never have a read-only partition. So a refresh that finds none records it in the view's
+     * {@link SeqTxnTracker}, and the later ones open the view's reader only once
+     * {@link SeqTxnTracker#isReadOnlyPartitionPossible()} says that a partition can be read-only again.
      *
      * @param workingIntervals the refresh's working intervals, sorted, disjoint, inclusive and within
      *                         {@code [minTs, maxTs]}, or null when the refresh recomputes the whole range
@@ -1495,6 +1499,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             long maxTs
     ) {
         final TableToken viewToken = viewDefinition.getMatViewToken();
+        final SeqTxnTracker viewSeqTracker = engine.getTableSequencerAPI().getTxnTracker(viewToken);
+        if (!viewSeqTracker.isReadOnlyPartitionPossible()) {
+            return null;
+        }
         sealedIntervals.clear();
         try (TableReader viewReader = engine.getReader(viewToken)) {
             final TxReader txFile = viewReader.getTxFile();
@@ -1565,6 +1573,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // The ranges come out sorted, and those of contiguous partitions touch without overlapping, which
                 // the subtraction below accepts.
                 sealedIntervals.add(sealedLo, sealedHi);
+            }
+            if (bucketIterator == null) {
+                // The loop creates the iterator at the first read-only partition, so the view has none.
+                viewSeqTracker.recordNoReadOnlyPartition(viewReader.getSeqTxn());
+                return null;
             }
             if (sealedIntervals.size() > 0 && isPartitionDropPossible(viewToken, viewReader.getSeqTxn())) {
                 return null;
