@@ -24,109 +24,222 @@
 
 package org.questdb;
 
+import io.questdb.BuildInformationHolder;
+import io.questdb.PropServerConfiguration;
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
-import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.O3ParquetCounters;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
-import io.questdb.cairo.wal.CheckWalTransactionsJob;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.log.LogFactory;
-import io.questdb.mp.WorkerPool;
-import io.questdb.mp.WorkerPoolConfiguration;
-import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.std.Misc;
 import io.questdb.std.Rnd;
+import org.openjdk.jmh.annotations.Benchmark;
+import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.Fork;
+import org.openjdk.jmh.annotations.Level;
+import org.openjdk.jmh.annotations.Measurement;
+import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
+import org.openjdk.jmh.annotations.Scope;
+import org.openjdk.jmh.annotations.Setup;
+import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.TearDown;
+import org.openjdk.jmh.annotations.Warmup;
+import org.openjdk.jmh.runner.Runner;
+import org.openjdk.jmh.runner.RunnerException;
+import org.openjdk.jmh.runner.options.OptionsBuilder;
 
 import java.io.IOException;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.attribute.BasicFileAttributes;
-import java.util.Arrays;
+import java.util.Comparator;
+import java.util.Properties;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 /**
- * Times the refresh of a materialized view whose partitions are Parquet, as {@code FORMAT PARQUET} makes them,
- * against the same refresh of a view with native partitions.
+ * The refresh of an IMMEDIATE materialized view with {@code FORMAT PARQUET} partitions, against the same refresh of a
+ * view with native ones. The timed part is the refresh job's run for one base commit, which computes one bucket and
+ * commits it to the view's WAL, and the WAL apply of that view commit; one thread runs both. The view keeps the open,
+ * high, low, close and volume of {@value #SYMBOLS} symbols.
+ * <ul>
+ *     <li>{@code commit}: ONE_ROW, a base row in a new bucket; ROW_PER_SYMBOL, a row of every symbol in a new bucket;
+ *     LATE_ROW_PER_SYMBOL, a row of every symbol in a past bucket, one bucket after the other; LATE_AFTER_FULL_REFRESH,
+ *     the same into a partition that a single refresh built, as the first one of a view over existing data does;</li>
+ *     <li>{@code isIndexed}: whether the view's symbol column has an index, of the default type BITMAP;</li>
+ *     <li>{@code partition}: the view's default partitions, DAY for {@code SAMPLE BY 1m}, MONTH for {@code SAMPLE BY 5m}.
+ *     The timed commits start with 987,000 rows in the day, two thirds of a full one, and with 8,462,000 in the month,
+ *     95% of a full one. ROW_PER_SYMBOL fills both up; the other commits add 450 rows or none.</li>
+ * </ul>
+ * A commit into a Parquet partition writes the metadata of every row group again, encodes the row group it lands in again
+ * and rebuilds the partition's symbol indexes. This extra time depends on the row groups that earlier commits left, so the
+ * view's own refreshes fill the partition, {@value #ROW_GROUP_BUCKETS} buckets each: smaller in-order commits leave the
+ * same row groups. Only LATE_AFTER_FULL_REFRESH fills it at once, which leaves a quarter of them, four times larger.
  * <p>
- * Each run creates a WAL base table with a row per symbol per minute over {@link #SEED_DAYS} daily partitions,
- * the last one up to noon, and an IMMEDIATE view over it that keeps the open, high, low, close and volume of each
- * symbol per minute ({@code SAMPLE BY 1m}), partitioned by day. A view day of {@code symbols} symbols, from
- * {@link #SYMBOL_COUNT_SWEEP}, holds {@code symbols * 1,440} rows. The Parquet view is created with {@code FORMAT PARQUET}, so every partition of it,
- * the last one included, is Parquet. Each iteration commits rows to the base and applies them, untimed, then times
- * the refresh job's run, which computes the buckets of the new rows and writes them to the view's WAL as a replace
- * commit, and the WAL apply of that commit to the view's partitions.
+ * The extra time hardly depends on the rows of the commit, so the ratio between the formats falls as commits grow. Every
+ * refresh here makes one commit. One whose base rows lie in separate stretches of buckets commits each stretch on its own
+ * and takes the extra time as many times.
  * <p>
- * {@code refresh} and {@code apply} are the two timed parts, and {@code total} their sum. {@code total_x} and
- * {@code apply_x} give the Parquet time as a multiple of the native one. {@code in_place} and {@code rewrite} count
- * the Parquet O3 paths the applies took, from {@link O3ParquetCounters}: the Parquet path updates a partition in
- * place until its dead bytes cross the rewrite thresholds, so averages include amortized rewrites.
- * {@code workers > 0} adds a shared write pool, in which native O3 copies columns in parallel while Parquet O3 runs
- * a partition in one task.
+ * The averages include the commits that rewrite a Parquet file to drop its dead bytes. They leave out the native
+ * compaction of late rows, which comes once these outnumber the partition's rows, after more commits than a trial has.
  * <p>
- * Manual timing (not JMH), as the refresh job and the WAL apply are jobs that run until they find no work. Run with:
+ * The C allocator matters to LATE_AFTER_FULL_REFRESH. In most trials, glibc returns the buffers of the large row groups to
+ * the OS after each commit, and faulting them in again adds about 6 ms to a Parquet commit into the DAY partition.
+ * jemalloc keeps them. {@code questdb.sh} preloads it on Linux x86-64 when the package bundles a JRE; run the benchmark
+ * with {@code LD_PRELOAD=core/src/main/bin/linux-x86-64/libjemalloc.so} to measure that setup.
+ * <p>
+ * Each trial prints the state it measured and the settings that decide it, which are the server's defaults. The 96 trials
+ * take about 35 minutes and up to 4 GB in the temp directory:
  * <pre>
- * java --add-exports=java.base/jdk.internal.vm=ALL-UNNAMED \
- *      -cp benchmarks/target/benchmarks.jar org.questdb.MatViewParquetRefreshBenchmark [scenario,...]
+ *   mvn -pl benchmarks -am package -DskipTests
+ *   java -jar benchmarks/target/benchmarks.jar MatViewParquetRefreshBenchmark -foe true
  * </pre>
- * The optional argument is a comma-separated list of scenario names to run. Logging goes to stdout at ERROR level
- * unless {@code -Dout=<log.conf>} is set.
+ * Logging goes to stdout at ERROR level unless {@code -Dout=<log.conf>} is set.
  */
+@State(Scope.Benchmark)
+@BenchmarkMode(Mode.SingleShotTime)
+@OutputTimeUnit(TimeUnit.MILLISECONDS)
+@Warmup(iterations = 0) // setUp() warms the JVM up
+@Measurement(iterations = MatViewParquetRefreshBenchmark.COMMITS)
+@Fork(value = 3, jvmArgsAppend = {
+        // as the server's launchers have them; an index rebuild runs several assertions per row
+        "-ea",
+        "-XX:+UseParallelGC",
+        "--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED",
+        "--enable-native-access=ALL-UNNAMED",
+        "--sun-misc-unsafe-memory-access=allow"
+})
 public class MatViewParquetRefreshBenchmark {
-    private static final long DAY_MICROS = 86_400_000_000L;
-    private static final int ITERATIONS = 20;
+    // 18 row groups of ROW_PER_SYMBOL commits
+    static final int COMMITS = 450;
+    // In-order commits open a new row group once the last one holds a quarter of
+    // cairo.partition.encoder.parquet.row.group.size, 25,000 rows by default.
+    static final int ROW_GROUP_BUCKETS = 25;
+    static final int SYMBOLS = 1_000;
+    private static final int LATE_BUCKET = 200;
     private static final long MINUTE_MICROS = 60_000_000L;
-    private static final int ROW_GROUP_SIZE = 100_000;
-    // whole days before the last one, which the seed fills up to noon
-    private static final int SEED_DAYS = 3;
     private static final long START_MICROS = 1_704_067_200_000_000L; // 2024-01-01T00:00:00Z
-    // the minute after the seed's last one, where the tail scenarios write
-    private static final long TAIL_MICROS = START_MICROS + (SEED_DAYS - 1) * DAY_MICROS + DAY_MICROS / 2;
-    private static final int[] SYMBOL_COUNT_SWEEP = {256, 2_048};
-    private static final String VIEW_SQL = "SELECT ts, sym, first(price) AS open, max(price) AS high, min(price) AS low, "
-            + "last(price) AS close, sum(amount) AS volume FROM trades SAMPLE BY 1m";
-    private static final int WARMUP_ITERATIONS = 3;
-    private static final int[] WORKER_COUNT_SWEEP = {0, 4};
-    private static boolean isHeaderPrinted;
+    // The timed commits start with a half-full last row group. ONE_ROW commits hardly grow it, so they see its average size.
+    private static final int TAIL_BUCKETS = 12;
+    private static final int WARMUP_BUCKETS = LATE_BUCKET + COMMITS + TAIL_BUCKETS;
+    private static final long WARMUP_NANOS = 10_000_000_000L;
+    private static final long WARMUP_START_MICROS = 946_684_800_000_000L; // 2000-01-01T00:00:00Z
+    // 31 days: every step enters another month
+    private static final long WARMUP_STEP_MICROS = 31 * 1_440 * MINUTE_MICROS;
+    private final Rnd rnd = new Rnd();
+    @Param
+    public Commit commit;
+    @Param({"false", "true"})
+    public boolean isIndexed;
+    @Param
+    public Partition partition;
+    // the last parameter in alphabetical order, so that JMH runs the two formats of a case back to back
+    @Param({"NATIVE", "PARQUET"})
+    public String viewFormat;
+    private ApplyWal2TableJob applyJob;
+    private int bucket;
+    private CairoConfiguration configuration;
+    private SqlExecutionContext context;
+    private CairoEngine engine;
+    private long inPlaceCount;
+    private long partitionMicros;
+    private MatViewRefreshJob refreshJob;
+    private long rewriteCount;
+    private Path root;
+    private String startState;
+    private long viewSeqTxn;
+    private String viewSql;
+    private TableToken viewToken;
 
-    public static void main(String[] args) throws Exception {
-        configureQuietLogging();
-        final String filter = args.length > 0 ? "," + args[0] + "," : null;
-        for (int symbols : SYMBOL_COUNT_SWEEP) {
-            for (Scenario scenario : Scenario.values()) {
-                if (filter != null && !filter.contains("," + scenario.label + ",")) {
-                    continue;
-                }
-                for (int workers : WORKER_COUNT_SWEEP) {
-                    final Result nat = runScenario(scenario, symbols, workers, false);
-                    print(nat, null);
-                    final Result pq = runScenario(scenario, symbols, workers, true);
-                    print(pq, nat);
-                }
-            }
-        }
-        LogFactory.haltInstance();
+    public static void main(String[] args) throws RunnerException {
+        new Runner(new OptionsBuilder().include(MatViewParquetRefreshBenchmark.class.getSimpleName()).build()).run();
     }
 
-    private static double average(long[] timings) {
-        double sum = 0;
-        for (long t : timings) {
-            sum += t;
-        }
-        return sum / timings.length;
+    @Setup(Level.Invocation)
+    public void commitBaseRows() throws SqlException {
+        insertBuckets(bucket++, 1, commit == Commit.ONE_ROW ? 1 : SYMBOLS);
+        drainWal();
+        viewSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
     }
 
-    /**
-     * Keeps the per-commit INFO logs of the refresh job and the O3 path out of the result table. A user-supplied
-     * {@code -Dout} log configuration wins.
-     */
+    @Benchmark
+    public void refresh() {
+        //noinspection StatementWithEmptyBody
+        while (refreshJob.run()) ;
+        drainWal();
+    }
+
+    @Setup(Level.Trial)
+    public void setUp() throws Exception {
+        try {
+            createView();
+            warmUp();
+            // the warm-up drew as many values as it had time for, the measured rows are the same in every trial
+            rnd.reset();
+            final int buckets = (partition.buckets - COMMITS - TAIL_BUCKETS) / ROW_GROUP_BUCKETS * ROW_GROUP_BUCKETS + TAIL_BUCKETS;
+            fillPartition(START_MICROS, buckets);
+            check(
+                    queryLong("SELECT count() FROM table_partitions('mv') WHERE " + (isParquet() ? "NOT " : "") + "isParquet") == 0,
+                    "the view has partitions of the other format"
+            );
+            startState = partitionState();
+            final long rows = (long) buckets * SYMBOLS;
+            final int rowGroupRows = commit == Commit.LATE_AFTER_FULL_REFRESH ? configuration.getPartitionEncoderParquetRowGroupSize() : ROW_GROUP_BUCKETS * SYMBOLS;
+            check(partitionLong("numRows") == rows, "unexpected partition: " + startState);
+            check(!isParquet() || rowGroupCount() == (rows + rowGroupRows - 1) / rowGroupRows, "not the row groups of a live view: " + startState);
+            inPlaceCount = O3ParquetCounters.getInPlaceCount();
+            rewriteCount = O3ParquetCounters.getRewriteCount();
+        } catch (Throwable th) {
+            // JMH skips the trial's @TearDown when its @Setup throws
+            close();
+            throw th;
+        }
+    }
+
+    @TearDown(Level.Trial)
+    public void tearDown() throws Exception {
+        try {
+            System.out.printf(
+                    "%n[refresh] %s isIndexed=%b %s %s: %s -> %s, %d commits in place, %d rewrites [mergeAppend=%b, rowGroupSize=%,d, rewriteUnusedRatio=%s]%n",
+                    commit, isIndexed, partition, viewFormat, startState, partitionState(),
+                    O3ParquetCounters.getInPlaceCount() - inPlaceCount,
+                    O3ParquetCounters.getRewriteCount() - rewriteCount,
+                    configuration.isO3PartitionMergeAppendEnabled(),
+                    configuration.getPartitionEncoderParquetRowGroupSize(),
+                    configuration.getPartitionEncoderParquetO3RewriteUnusedRatio()
+            );
+            // every commit changes a volume, so a lost one shows up in the sum
+            final String volumeSql = "SELECT sum((volume * 1_000)::LONG) FROM ";
+            check(queryLong(volumeSql + "mv") == queryLong(volumeSql + '(' + viewSql + ')'), "the view differs from its SQL");
+        } finally {
+            close();
+        }
+    }
+
+    @TearDown(Level.Invocation)
+    public void verifyRefresh() {
+        final long seqTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+        check(seqTxn > viewSeqTxn, "the refresh wrote no transaction");
+        check(engine.getTableSequencerAPI().getTxnTracker(viewToken).getWriterTxn() == seqTxn, "the view did not apply the refresh");
+    }
+
+    private static void check(boolean isMet, String message) {
+        if (!isMet) {
+            throw new IllegalStateException(message);
+        }
+    }
+
+    // Keeps the per-commit INFO logs out of the results. A user-supplied -Dout log configuration wins.
     private static void configureQuietLogging() throws IOException {
         if (System.getProperty(LogFactory.CONFIG_SYSTEM_PROPERTY) != null) {
             return;
@@ -141,332 +254,151 @@ public class MatViewParquetRefreshBenchmark {
         System.setProperty(LogFactory.CONFIG_SYSTEM_PROPERTY, conf.toString());
     }
 
-    private static void deleteRecursively(Path dir) throws IOException {
-        if (!Files.exists(dir)) {
-            return;
+    private void close() throws IOException {
+        refreshJob = Misc.free(refreshJob);
+        applyJob = Misc.free(applyJob);
+        engine = Misc.free(engine);
+        if (root != null) {
+            try (Stream<Path> paths = Files.walk(root)) {
+                paths.sorted(Comparator.reverseOrder()).forEach(path -> path.toFile().delete());
+            }
+            root = null;
         }
-        Files.walkFileTree(dir, new SimpleFileVisitor<>() {
-            @Override
-            public FileVisitResult postVisitDirectory(Path d, IOException exc) throws IOException {
-                Files.delete(d);
-                return FileVisitResult.CONTINUE;
-            }
-
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                Files.delete(file);
-                return FileVisitResult.CONTINUE;
-            }
-        });
     }
 
-    private static void drainRefresh(MatViewRefreshJob refreshJob) {
-        //noinspection StatementWithEmptyBody
-        while (refreshJob.run()) ;
+    private void createView() throws Exception {
+        configureQuietLogging();
+        root = Files.createTempDirectory("mvParquetRefreshBench-");
+        // The server's own defaults: DefaultCairoConfiguration has other ones for the Parquet encoder, the append pages
+        // and GROUP BY, among others.
+        final Properties properties = new Properties();
+        // its MIME types come from a conf directory
+        properties.setProperty(PropertyKey.HTTP_ENABLED.getPropertyPath(), "false");
+        final PropServerConfiguration serverConfiguration = new PropServerConfiguration(
+                root.toString(),
+                properties,
+                null,
+                LogFactory.getLog(MatViewParquetRefreshBenchmark.class),
+                new BuildInformationHolder()
+        );
+        configuration = serverConfiguration.getCairoConfiguration();
+        engine = new CairoEngine(configuration);
+        serverConfiguration.init(engine, null);
+        // swaps the no-op mat view state store for the real one, so that the WAL apply queues refreshes
+        engine.load();
+        applyJob = new ApplyWal2TableJob(engine, 0);
+        refreshJob = new MatViewRefreshJob(engine, 1);
+        context = new SqlExecutionContextImpl(engine, 1).with(
+                configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(),
+                null,
+                rnd
+        );
+        viewSql = "SELECT ts, sym, first(price) AS open, max(price) AS high, min(price) AS low, last(price) AS close, "
+                + "sum(amount) AS volume FROM trades SAMPLE BY " + partition.sampleBy;
+        engine.execute(
+                "CREATE TABLE trades (sym SYMBOL CAPACITY 4096, price DOUBLE, amount DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL",
+                context
+        );
+        engine.execute(
+                "CREATE MATERIALIZED VIEW mv AS (" + viewSql + ')' + (isIndexed ? ", INDEX (sym)" : "") + " FORMAT " + viewFormat,
+                context
+        );
+        viewToken = engine.verifyTableName("mv");
     }
 
-    private static void drainWal(ApplyWal2TableJob applyJob, CheckWalTransactionsJob checkJob) {
+    private void drainWal() {
         //noinspection StatementWithEmptyBody
         while (applyJob.run()) ;
-        if (checkJob.run()) {
-            //noinspection StatementWithEmptyBody
-            while (applyJob.run()) ;
+    }
+
+    // Fills a partition from its start on, a row per symbol and bucket, and points commitBaseRows() at the case's first
+    // bucket. Each refresh writes one row group, the last one a half-full one, unless the case wants a single refresh.
+    private void fillPartition(long partitionMicros, int buckets) throws SqlException {
+        this.partitionMicros = partitionMicros;
+        final int step = commit == Commit.LATE_AFTER_FULL_REFRESH ? buckets : ROW_GROUP_BUCKETS;
+        for (int i = 0; i < buckets; i += step) {
+            insertBuckets(i, Math.min(step, buckets - i), SYMBOLS);
+            drainWal();
+            refresh();
         }
+        bucket = commit.isLate ? LATE_BUCKET : buckets;
     }
 
-    private static String formatRatio(double value, double base) {
-        return base > 0 ? String.format("%.2fx", value / base) : "-";
-    }
-
-    // Inserts the scenario's base rows of the iteration: a row per symbol, or a row of one symbol, at the minute.
-    private static void insertBaseRows(CairoEngine engine, SqlExecutionContext ctx, Scenario scenario, int symbols, long minuteMicros) throws SqlException {
-        final int rowCount = scenario.isAllSymbols ? symbols : 1;
+    private void insertBuckets(int fromBucket, int buckets, int symbols) throws SqlException {
         engine.execute(
-                "INSERT INTO trades SELECT 'S' || (x - 1), 100 + rnd_double(), rnd_double() * 10, "
-                        + minuteMicros + "::timestamp FROM long_sequence(" + rowCount + ")",
-                ctx
+                "INSERT INTO trades SELECT 'S' || ((x - 1) % " + symbols + "), 100 + rnd_double(), rnd_double() * 10, "
+                        + '(' + (partitionMicros + fromBucket * partition.bucketMicros) + " + ((x - 1) / " + symbols + ") * " + partition.bucketMicros + ")::TIMESTAMP "
+                        + "FROM long_sequence(" + buckets * symbols + ')',
+                context
         );
     }
 
-    private static double percentile(long[] sorted, double pct) {
-        int idx = (int) Math.ceil(pct * sorted.length / 100.0) - 1;
-        idx = Math.max(0, Math.min(idx, sorted.length - 1));
-        return sorted[idx];
+    private boolean isParquet() {
+        return "PARQUET".equals(viewFormat);
     }
 
-    private static void print(Result r, Result nat) {
-        // printed late, so that the engine's startup log lines come before the table
-        if (!isHeaderPrinted) {
-            isHeaderPrinted = true;
-            System.out.printf(
-                    "%nMatViewParquetRefreshBenchmark: 1,440 view rows per symbol per day, %d iterations (+%d warmup)%n%n",
-                    ITERATIONS, WARMUP_ITERATIONS
-            );
-            System.out.printf(
-                    "%-14s %-8s %-8s %-8s %12s %10s %10s %10s %10s %10s %9s %9s %9s %8s%n",
-                    "scenario", "symbols", "workers", "format", "refresh_ms", "apply_ms", "apply_p50", "total_ms", "total_p50",
-                    "total_p90", "total_x", "apply_x", "in_place", "rewrite"
-            );
-        }
-        System.out.printf(
-                "%-14s %-8d %-8d %-8s %12.3f %10.3f %10.3f %10.3f %10.3f %10.3f %9s %9s %9s %8s%n",
-                r.scenario.label,
-                r.symbols,
-                r.workers,
-                r.isParquet ? "parquet" : "native",
-                r.refreshAvgNs / 1_000_000.0,
-                r.applyAvgNs / 1_000_000.0,
-                r.applyP50Ns / 1_000_000.0,
-                r.totalAvgNs / 1_000_000.0,
-                r.totalP50Ns / 1_000_000.0,
-                r.totalP90Ns / 1_000_000.0,
-                nat != null ? formatRatio(r.totalAvgNs, nat.totalAvgNs) : "-",
-                nat != null ? formatRatio(r.applyAvgNs, nat.applyAvgNs) : "-",
-                r.isParquet ? Long.toString(r.inPlace) : "-",
-                r.isParquet ? Long.toString(r.rewrite) : "-"
-        );
+    private long partitionLong(String column) throws SqlException {
+        return queryLong("SELECT " + column + " FROM table_partitions('mv') WHERE minTimestamp = " + partitionMicros + "::TIMESTAMP");
     }
 
-    private static long queryLong(CairoEngine engine, SqlExecutionContext ctx, String sql) throws SqlException {
+    private String partitionState() throws SqlException {
+        return isParquet()
+                ? String.format("%,d rows in %d row groups", partitionLong("numRows"), rowGroupCount())
+                : String.format("%,d rows, %,d dead", partitionLong("numRows"), partitionLong("deadRows"));
+    }
+
+    private long queryLong(String sql) throws SqlException {
         try (
-                RecordCursorFactory factory = engine.select(sql, ctx);
-                RecordCursor cursor = factory.getCursor(ctx)
+                RecordCursorFactory factory = engine.select(sql, context);
+                RecordCursor cursor = factory.getCursor(context)
         ) {
             return cursor.hasNext() ? cursor.getRecord().getLong(0) : -1;
         }
     }
 
-    private static Result runIterations(
-            CairoEngine engine,
-            SqlExecutionContext ctx,
-            ApplyWal2TableJob applyJob,
-            CheckWalTransactionsJob checkJob,
-            MatViewRefreshJob refreshJob,
-            Scenario scenario,
-            int symbols,
-            int workers,
-            boolean isParquet
-    ) throws Exception {
-        final TableToken viewToken = engine.verifyTableName("mv");
-        final long[] refreshTimings = new long[ITERATIONS];
-        final long[] applyTimings = new long[ITERATIONS];
-        final long[] totalTimings = new long[ITERATIONS];
-        long inPlace = 0;
-        long rewrite = 0;
-        for (int i = 0; i < WARMUP_ITERATIONS + ITERATIONS; i++) {
-            final long minuteMicros = scenario.isTail
-                    // a new minute after the newest base row, which the view's last partition takes
-                    ? TAIL_MICROS + i * MINUTE_MICROS
-                    // a minute of the middle day, from 10:00 on, whose bucket the view holds
-                    : START_MICROS + DAY_MICROS + (600 + i) * MINUTE_MICROS;
-            insertBaseRows(engine, ctx, scenario, symbols, minuteMicros);
-            drainWal(applyJob, checkJob);
-            final long viewSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+    private int rowGroupCount() {
+        try (TableReader reader = engine.getReader(viewToken)) {
+            final int partitionIndex = reader.getPartitionIndexByTimestamp(partitionMicros);
+            reader.openPartition(partitionIndex);
+            return reader.getAndInitParquetPartitionDecoder(partitionIndex).metadata().getRowGroupCount();
+        }
+    }
 
-            final long inPlaceBefore = O3ParquetCounters.getInPlaceCount();
-            final long rewriteBefore = O3ParquetCounters.getRewriteCount();
-            final long t0 = System.nanoTime();
-            drainRefresh(refreshJob);
-            final long t1 = System.nanoTime();
-            drainWal(applyJob, checkJob);
-            final long t2 = System.nanoTime();
-
-            // a refresh that wrote nothing would report as fast
-            if (engine.getTableSequencerAPI().lastTxn(viewToken) == viewSeqTxn) {
-                throw new IllegalStateException("refresh wrote no transaction [scenario=" + scenario.label + ", iteration=" + i + ']');
-            }
-            if (i >= WARMUP_ITERATIONS) {
-                final int idx = i - WARMUP_ITERATIONS;
-                refreshTimings[idx] = t1 - t0;
-                applyTimings[idx] = t2 - t1;
-                totalTimings[idx] = t2 - t0;
-                inPlace += O3ParquetCounters.getInPlaceCount() - inPlaceBefore;
-                rewrite += O3ParquetCounters.getRewriteCount() - rewriteBefore;
+    // Runs the case's commits on smaller partitions until the JIT compiler has settled: in a fresh JVM, the first
+    // refreshes of a native view take four times as long as later ones.
+    private void warmUp() throws SqlException {
+        final long start = System.nanoTime();
+        for (long micros = WARMUP_START_MICROS; System.nanoTime() - start < WARMUP_NANOS; micros += WARMUP_STEP_MICROS) {
+            fillPartition(micros, WARMUP_BUCKETS);
+            for (int i = 0; i < COMMITS && System.nanoTime() - start < WARMUP_NANOS; i++) {
+                commitBaseRows();
+                refresh();
+                verifyRefresh();
             }
         }
-
-        // a commit that suspends the view or loses rows would otherwise report as fast
-        if (engine.getTableSequencerAPI().isSuspended(viewToken)) {
-            throw new IllegalStateException("view suspended [scenario=" + scenario.label + ']');
-        }
-        final long viewRows = queryLong(engine, ctx, "SELECT count() FROM mv");
-        final long sqlRows = queryLong(engine, ctx, "SELECT count() FROM (" + VIEW_SQL + ")");
-        if (viewRows != sqlRows) {
-            throw new IllegalStateException("view differs from its SQL [scenario=" + scenario.label
-                    + ", viewRows=" + viewRows + ", sqlRows=" + sqlRows + ']');
-        }
-        final long nativeParts = queryLong(engine, ctx, "SELECT count() FROM table_partitions('mv') WHERE NOT isParquet");
-        final long parquetParts = queryLong(engine, ctx, "SELECT count() FROM table_partitions('mv') WHERE isParquet");
-        if (isParquet ? nativeParts != 0 : parquetParts != 0) {
-            throw new IllegalStateException("unexpected view partition format [scenario=" + scenario.label
-                    + ", nativeParts=" + nativeParts + ", parquetParts=" + parquetParts + ']');
-        }
-
-        return new Result(
-                scenario,
-                symbols,
-                workers,
-                isParquet,
-                average(refreshTimings),
-                average(applyTimings),
-                percentile(sorted(applyTimings), 50),
-                average(totalTimings),
-                percentile(sorted(totalTimings), 50),
-                percentile(sorted(totalTimings), 90),
-                inPlace,
-                rewrite
-        );
     }
 
-    private static Result runScenario(Scenario scenario, int symbols, int workers, boolean isParquet) throws Exception {
-        final Path dbRoot = Files.createTempDirectory("mvParquetRefreshBench-");
-        try {
-            final CairoConfiguration configuration = new BenchConfig(dbRoot.toString());
-            try (CairoEngine engine = new CairoEngine(configuration)) {
-                // swaps the no-op mat view state store for the real one, so that the WAL apply queues refreshes
-                engine.load();
-                final WorkerPool pool = workers > 0 ? startWriterPool(engine, workers) : null;
-                try (
-                        ApplyWal2TableJob applyJob = new ApplyWal2TableJob(engine, 0);
-                        CheckWalTransactionsJob checkJob = new CheckWalTransactionsJob(engine);
-                        MatViewRefreshJob refreshJob = new MatViewRefreshJob(engine, 1)
-                ) {
-                    // the fixed seed of ctx's Rnd gives the native and Parquet runs the same rows
-                    final SqlExecutionContext ctx = new SqlExecutionContextImpl(engine, 1).with(
-                            configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(),
-                            null,
-                            new Rnd(42, 4242)
-                    );
-                    seed(engine, ctx, applyJob, checkJob, refreshJob, scenario, symbols, isParquet);
-                    return runIterations(engine, ctx, applyJob, checkJob, refreshJob, scenario, symbols, workers, isParquet);
-                } finally {
-                    Misc.free(pool);
-                }
-            }
-        } finally {
-            deleteRecursively(dbRoot);
+    public enum Commit {
+        ONE_ROW(false), ROW_PER_SYMBOL(false), LATE_ROW_PER_SYMBOL(true), LATE_AFTER_FULL_REFRESH(true);
+
+        private final boolean isLate;
+
+        Commit(boolean isLate) {
+            this.isLate = isLate;
         }
     }
 
-    private static void seed(
-            CairoEngine engine,
-            SqlExecutionContext ctx,
-            ApplyWal2TableJob applyJob,
-            CheckWalTransactionsJob checkJob,
-            MatViewRefreshJob refreshJob,
-            Scenario scenario,
-            int symbols,
-            boolean isParquet
-    ) throws SqlException {
-        engine.execute(
-                "CREATE TABLE trades (sym SYMBOL CAPACITY 4096, price DOUBLE, amount DOUBLE, ts TIMESTAMP) "
-                        + "TIMESTAMP(ts) PARTITION BY DAY WAL",
-                ctx
-        );
-        engine.execute(
-                "CREATE MATERIALIZED VIEW mv AS (" + VIEW_SQL + ")" + (scenario.isIndexed ? ", INDEX (sym)" : "")
-                        + " PARTITION BY DAY" + (isParquet ? " FORMAT PARQUET" : ""),
-                ctx
-        );
-        final long seedMinutes = (TAIL_MICROS - START_MICROS) / MINUTE_MICROS;
-        engine.execute(
-                "INSERT INTO trades SELECT 'S' || ((x - 1) % " + symbols + "), 100 + rnd_double(), rnd_double() * 10, "
-                        + "(" + START_MICROS + " + ((x - 1) / " + symbols + ") * " + MINUTE_MICROS + ")::timestamp "
-                        + "FROM long_sequence(" + seedMinutes * symbols + ")",
-                ctx
-        );
-        drainWal(applyJob, checkJob);
-        drainRefresh(refreshJob);
-        drainWal(applyJob, checkJob);
-        final long viewRows = queryLong(engine, ctx, "SELECT count() FROM mv");
-        if (viewRows != seedMinutes * symbols) {
-            throw new IllegalStateException("unexpected view row count after seeding [rows=" + viewRows + ']');
+    public enum Partition {
+        DAY("1m", MINUTE_MICROS, 1_440), MONTH("5m", 5 * MINUTE_MICROS, 31 * 288);
+
+        private final long bucketMicros;
+        private final int buckets;
+        private final String sampleBy;
+
+        Partition(String sampleBy, long bucketMicros, int buckets) {
+            this.sampleBy = sampleBy;
+            this.bucketMicros = bucketMicros;
+            this.buckets = buckets;
         }
-    }
-
-    private static long[] sorted(long[] timings) {
-        final long[] copy = timings.clone();
-        Arrays.sort(copy);
-        return copy;
-    }
-
-    private static WorkerPool startWriterPool(CairoEngine engine, int workers) throws SqlException {
-        final WorkerPool pool = new WorkerPool(new WorkerPoolConfiguration() {
-            @Override
-            public String getPoolName() {
-                return "mv-parquet-refresh-bench-write";
-            }
-
-            @Override
-            public int getWorkerCount() {
-                return workers;
-            }
-        });
-        try {
-            WorkerPoolUtils.setupWriterJobs(pool, engine);
-            pool.start();
-            return pool;
-        } catch (Throwable th) {
-            Misc.free(pool);
-            throw th;
-        }
-    }
-
-    private enum Scenario {
-        // a row of one symbol at a new minute: the view's last partition takes one row
-        TAIL_ONE("tail_one", true, false, false),
-        // a row per symbol at a new minute: the view's last partition takes a row per symbol
-        TAIL_ALL("tail_all", true, true, false),
-        // as TAIL_ALL, with an index on the view's sym column
-        TAIL_ALL_INDEXED("tail_all_idx", true, true, true),
-        // a row per symbol at a minute of the middle day: the refresh replaces a row per symbol in a historical
-        // partition, as late base rows make it
-        LATE_ALL("late_all", false, true, false);
-
-        final boolean isAllSymbols;
-        final boolean isIndexed;
-        final boolean isTail;
-        final String label;
-
-        Scenario(String label, boolean isTail, boolean isAllSymbols, boolean isIndexed) {
-            this.label = label;
-            this.isTail = isTail;
-            this.isAllSymbols = isAllSymbols;
-            this.isIndexed = isIndexed;
-        }
-    }
-
-    private static final class BenchConfig extends DefaultCairoConfiguration {
-        BenchConfig(CharSequence root) {
-            super(root);
-        }
-
-        // the server defaults, which DefaultCairoConfiguration does not use
-
-        @Override
-        public double getPartitionEncoderParquetMinCompressionRatio() {
-            return 1.2;
-        }
-
-        @Override
-        public int getPartitionEncoderParquetRowGroupSize() {
-            return ROW_GROUP_SIZE;
-        }
-    }
-
-    private record Result(
-            Scenario scenario,
-            int symbols,
-            int workers,
-            boolean isParquet,
-            double refreshAvgNs,
-            double applyAvgNs,
-            double applyP50Ns,
-            double totalAvgNs,
-            double totalP50Ns,
-            double totalP90Ns,
-            long inPlace,
-            long rewrite
-    ) {
     }
 }
