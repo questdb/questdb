@@ -150,6 +150,15 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     // given view.
     private static final String KEEPING_TRUNCATE_LOG = " I i\\.q\\.c\\.TableWriter removed partitions that are not read-only \\(soft truncated\\) \\[name=%s~";
     private static final Log LOG = LogFactory.getLog(MatViewSealedZoneTest.class);
+    // For each of PARTITION_UNITS, a partition: its unit, its first timestamp, and the first one after it.
+    private static final String[][] PARTITION_OF_EACH_UNIT = {
+            {"15 MINUTES", "2024-02-29T05:15:00", "2024-02-29T05:30:00"},
+            {"HOUR", "2024-02-29T05:00:00", "2024-02-29T06:00:00"},
+            {"DAY", "2024-02-29T00:00:00", "2024-03-01T00:00:00"},
+            {"WEEK", "2024-02-26T00:00:00", "2024-03-04T00:00:00"},
+            {"MONTH", "2024-02-01T00:00:00", "2024-03-01T00:00:00"},
+            {"YEAR", "2024-01-01T00:00:00", "2025-01-01T00:00:00"}
+    };
     private static final String[] PARTITION_UNITS = {"15 MINUTES", "HOUR", "DAY", "WEEK", "MONTH", "YEAR"};
     // The log line of the WAL apply's skip of a read-only partition, at the given level, for the given table.
     private static final String READ_ONLY_SKIP_LOG = " %s i\\.q\\.c\\.TableWriter o3 ignoring write on read-only partition \\[table=%s~";
@@ -224,28 +233,12 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         // tells where it starts and ends. The partition refuses its edges again right after the timestamps next to them
         // landed, as the writable intervals that the checks of those found end there. The check answers the same with a
         // free reader of the view, and from the view's files while queries hold them all.
-        final String[][] sealedPartitions = {
-                // the partition unit, the partition's first timestamp, and the first one after it
-                {"15 MINUTES", "2024-02-29T05:15:00", "2024-02-29T05:30:00"},
-                {"HOUR", "2024-02-29T05:00:00", "2024-02-29T06:00:00"},
-                {"DAY", "2024-02-29T00:00:00", "2024-03-01T00:00:00"},
-                {"WEEK", "2024-02-26T00:00:00", "2024-03-04T00:00:00"},
-                {"MONTH", "2024-02-01T00:00:00", "2024-03-01T00:00:00"},
-                {"YEAR", "2024-01-01T00:00:00", "2025-01-01T00:00:00"}
-        };
         assertMemoryLeak(() -> {
             currentMicros = parseFloorPartialTimestamp("2030-01-01T00:00:00.000000Z");
-            for (String[] sealedPartition : sealedPartitions) {
+            for (String[] sealedPartition : PARTITION_OF_EACH_UNIT) {
                 final long lo = ts(sealedPartition[1]);
                 final long hi = ts(sealedPartition[2]);
-                createBase();
-                execute("CREATE MATERIALIZED VIEW v AS (SELECT * FROM base) PARTITION BY " + sealedPartition[0]);
-                execute("INSERT INTO base VALUES ('a', 1.0, '2020-06-15'), ('b', 2.0, '" + tsLiteral(lo) + "'), ('c', 3.0, '2029-06-15')");
-                drainWalAndMatViewQueues();
-                execute("ALTER MATERIALIZED VIEW v SET REFRESH LIMIT 1 DAY");
-                drainWalAndMatViewQueues();
-                appendPartitionEvent("v", SEAL_TXN_TYPE, lo);
-                drainWalQueue();
+                createViewWithSealedPartition(sealedPartition[0], lo, "SET REFRESH LIMIT 1 DAY");
 
                 final Backfills backfills = new Backfills();
                 for (boolean isViewReaderBusy : new boolean[]{false, true}) {
@@ -1359,6 +1352,56 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFullRefreshKeepingSealedPartitionKeepsRowsOlderThanLimit() throws Exception {
+        // The view's 2024-01-02 is sealed, so a full refresh does not truncate the view, and recomputes the view's own
+        // range as well as the base's. REFRESH LIMIT cuts that range too: the refresh keeps the rows older than the
+        // limit, also the two that the base does not hold, one of the dropped 2024-01-01 and a backfilled one. The
+        // dropped 2024-01-08 is not older than the limit, so the refresh removes its row.
+        assertMemoryLeak(() -> {
+            createBackfillableView();
+            execute("INSERT INTO base VALUES ('h', 8.0, '2024-01-08T00:10:00.000000Z')");
+            execute("INSERT INTO price_1h VALUES ('" + tsLiteral("2024-01-03T05:00:00") + "', 'x', 10.0)");
+            drainWalAndMatViewQueues();
+            seal("price_1h", "2024-01-02");
+            execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01', '2024-01-08'");
+            drainWalAndMatViewQueues();
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-03T05:00:00.000000Z\tx\t10.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    2024-01-08T00:00:00.000000Z\th\t8.0
+                    2024-01-09T00:00:00.000000Z\ti\t9.0
+                    """);
+            assertAppliedTruncates("price_1h", 0, 0, () -> {
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainWalAndMatViewQueues();
+            });
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-03T05:00:00.000000Z\tx\t10.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    2024-01-09T00:00:00.000000Z\ti\t9.0
+                    """);
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-01\tfalse
+                    2024-01-02\ttrue
+                    2024-01-03\tfalse
+                    2024-01-04\tfalse
+                    2024-01-09\tfalse
+                    """);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
+        });
+    }
+
+    @Test
     public void testFullRefreshKeepsSealedLastPartition() throws Exception {
         // The view's last partition is its only read-only one. A full refresh finds it there too and does not truncate
         // the view: of the two days that the base dropped, it keeps the sealed one and removes the other.
@@ -1928,6 +1971,47 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIncrementalRefreshAtEdgesOfSealedPartitionOfEachUnit() throws Exception {
+        // For each partition unit, one late batch has a row at the first and at the last timestamp of a sealed
+        // partition, and one right before and right after it. As in
+        // testBackfillAtEdgesOfSealedPartitionOfEachUnit(), the unit alone tells where the partition ends. The refresh
+        // writes the rows before and after the partition, with a commit for each, and leaves out the two in it.
+        assertMemoryLeak(() -> {
+            for (String[] sealedPartition : PARTITION_OF_EACH_UNIT) {
+                final long lo = ts(sealedPartition[1]);
+                final long hi = ts(sealedPartition[2]);
+                createViewWithSealedPartition(sealedPartition[0], lo, null);
+                final long viewTxns = walTxnCount("v");
+
+                execute("INSERT INTO base VALUES ('x', 10.0, '" + tsLiteral(lo - 1) + "'), ('x', 20.0, '" + tsLiteral(lo)
+                        + "'), ('x', 30.0, '" + tsLiteral(hi - 1) + "'), ('x', 40.0, '" + tsLiteral(hi) + "')");
+                drainWalAndMatViewQueues();
+                // wal_transactions() gives microseconds for TIMESTAMP_NS too
+                final String lastMicroBeforeLo = LocalDateTime.parse(sealedPartition[1]).minusNanos(1_000) + "Z";
+                assertViewTxns("v", viewTxns, """
+                        minTimestamp\tmaxTimestamp\trowCount
+                        \t\tnull
+                        %1$s\t%1$s\t1
+                        %2$s.000000Z\t%2$s.000000Z\t1
+                        """.formatted(lastMicroBeforeLo, sealedPartition[2]));
+                assertViewRows("v", """
+                        sym\tprice\tts
+                        a\t1.0\t2020-06-15T00:00:00.000000Z
+                        x\t10.0\t%s
+                        b\t2.0\t%s
+                        x\t40.0\t%s
+                        c\t3.0\t2029-06-15T00:00:00.000000Z
+                        """.formatted(tsLiteral(lo - 1), tsLiteral(lo), tsLiteral(hi)));
+                assertViewValid("v");
+                assertViewCaughtUp("v");
+                execute("DROP MATERIALIZED VIEW v");
+                execute("DROP TABLE base");
+                drainWalQueue();
+            }
+        });
+    }
+
+    @Test
     public void testIncrementalRefreshEndingAtEdgeOfSealedPartition() throws Exception {
         // Two late batches end exactly at an edge of the sealed 2024-01-02. The bucket that starts where the day ends
         // sits in the writable 2024-01-03, and the refresh writes it. The bucket that starts where the day starts sits
@@ -1963,6 +2047,16 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             assertViewValid("price_1h");
             assertViewCaughtUp("price_1h");
         });
+    }
+
+    @Test
+    public void testIncrementalRefreshOfSplitPartitionWithSealedFirstPart() throws Exception {
+        assertIncrementalRefreshOfSplitPartition(true);
+    }
+
+    @Test
+    public void testIncrementalRefreshOfSplitPartitionWithSealedLastPart() throws Exception {
+        assertIncrementalRefreshOfSplitPartition(false);
     }
 
     @Test
@@ -4164,6 +4258,30 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         assertViewCaughtUp("price_1h");
     }
 
+    // Passthrough view v, whose 2024-01-01 is split right after 20:00, has one of the two parts sealed, and one late
+    // batch has a row in each part. The refresh writes the base's rows of the other part alone: from the split to the
+    // late row when the first part is sealed, and from the late row to the split when the last one is. The view then
+    // has all the base's rows but the late one of the sealed part.
+    private void assertIncrementalRefreshOfSplitPartition(boolean isFirstPartSealed) throws Exception {
+        assertMemoryLeak(() -> {
+            final long splitPartTimestamp = createViewWithSplitPartition();
+            appendPartitionEvent("v", SEAL_TXN_TYPE, isFirstPartSealed ? ts("2024-01-01T00:00:00") : splitPartTimestamp);
+            drainWalQueue();
+            final long viewTxns = walTxnCount("v");
+
+            execute("INSERT INTO base VALUES ('x', 5.0, '2024-01-01T05:00:30.000000Z'), ('x', 21.0, '2024-01-01T21:00:30.000000Z')");
+            drainWalAndMatViewQueues();
+            // the late row, and the rows of the 60 minutes from 20:01 to 21:00 and of the 200 seconds from 20:01:00 on,
+            // or those of the 900 minutes from 05:01 to 20:00
+            assertViewTxns("v", viewTxns, "minTimestamp\tmaxTimestamp\trowCount\n\t\tnull\n" + (isFirstPartSealed
+                    ? "2024-01-01T20:01:00.000000Z\t2024-01-01T21:00:30.000000Z\t261\n"
+                    : "2024-01-01T05:00:30.000000Z\t2024-01-01T20:00:00.000000Z\t901\n"));
+            assertSqlEquals("v", "SELECT * FROM base WHERE ts != '" + (isFirstPartSealed ? "2024-01-01T05:00:30" : "2024-01-01T21:00:30") + "'");
+            assertViewValid("v");
+            assertViewCaughtUp("v");
+        });
+    }
+
     // Late base rows into the sealed 2024-01-02 and into 2024-01-03, see insertLateRows(): their refresh opens the
     // view's reader once, and writes the row of 2024-01-03 alone.
     private void assertRefreshLeavesSealedDayOut(int minute) throws Exception {
@@ -4548,6 +4666,22 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         assertRefreshWritesBothDays(30, 1);
         assertViewRows("price_1h", FOUR_DAYS);
         return sealSeqTxn;
+    }
+
+    // The base and passthrough view v over it, partitioned by the given unit and refreshed, and then the view's ALTER,
+    // if any. The view's partition that starts at lo holds a row and is sealed. The other two partitions lie years
+    // away, so the unit alone tells where the sealed one ends.
+    private void createViewWithSealedPartition(String unit, long lo, @Nullable String alter) throws Exception {
+        createBase();
+        execute("CREATE MATERIALIZED VIEW v AS (SELECT * FROM base) PARTITION BY " + unit);
+        execute("INSERT INTO base VALUES ('a', 1.0, '2020-06-15'), ('b', 2.0, '" + tsLiteral(lo) + "'), ('c', 3.0, '2029-06-15')");
+        drainWalAndMatViewQueues();
+        if (alter != null) {
+            execute("ALTER MATERIALIZED VIEW v " + alter);
+            drainWalAndMatViewQueues();
+        }
+        appendPartitionEvent("v", SEAL_TXN_TYPE, lo);
+        drainWalQueue();
     }
 
     // The base and passthrough view v over it, whose 2024-01-01 an out-of-order write splits into two parts. The next
