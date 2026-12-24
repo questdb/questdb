@@ -325,7 +325,7 @@ final class OperatorPlanning implements Mutable {
         final BoundExpression residual = scan.getResidual();
         return switch (scan.getAccessPath()) {
             case LATEST_BY_SUBQUERY, LATEST_BY_VALUE, LATEST_BY_VALUES, LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL,
-                 LATEST_BY_SYMBOLS, LATEST_BY_ALL ->
+                 LATEST_BY_SYMBOLS, LATEST_BY_ALL, LATEST_BY_ALL_PARALLEL ->
                     residual != null && scan.getIndexRead() == ScanPlan.IndexRead.NONE && !residual.isConstantOrRuntimeConstant()
                             && LogicalPlans.isStableWithinExecution(residual);
             case null, default -> false;

@@ -67,4 +67,8 @@ public enum ParquetDecodeHint {
     public long applyTo(long configuredBytes) {
         return configuredBytes >>> rightShift;
     }
+
+    public int getMaxCachedBuffers() {
+        return maxCachedBuffers;
+    }
 }

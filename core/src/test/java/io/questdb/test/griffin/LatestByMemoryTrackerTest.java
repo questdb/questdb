@@ -26,15 +26,21 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.table.AsyncLatestByAtom;
+import io.questdb.griffin.engine.table.AsyncLatestByRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllIndexedRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllSymbolsFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByRecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -51,7 +57,9 @@ import org.junit.Test;
  *     <li>indexed LATEST BY ({@code LatestByAllIndexedRecordCursor}) - a
  *     {@code rows} list sized to the symbol cardinality;</li>
  *     <li>non-indexed LATEST BY ({@code LatestByAllRecordCursor}) - a per-key
- *     map plus a {@code rows} list, both scaling with key cardinality;</li>
+ *     map plus a {@code rows} list, both scaling with key cardinality, and its
+ *     parallel twin ({@code AsyncLatestByRecordCursor}), whose per-worker maps
+ *     and {@code rows} list scale the same way;</li>
  *     <li>LATEST BY over a sub-query ({@code LatestByRecordCursorFactory}) - a
  *     per-key map plus a {@code rowIndexes} list.</li>
  * </ul>
@@ -139,6 +147,8 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                             ") TIMESTAMP(ts) PARTITION BY DAY"
             );
             drainWalQueue();
+            assertBreach("SELECT * FROM tab_noidx LATEST ON ts PARTITION BY k", AsyncLatestByRecordCursorFactory.class);
+            sqlExecutionContext.setParallelLatestByEnabled(false);
             assertBreach("SELECT * FROM tab_noidx LATEST ON ts PARTITION BY k", LatestByAllFilteredRecordCursorFactory.class);
         });
     }
@@ -241,18 +251,21 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                             ") TIMESTAMP(ts) PARTITION BY DAY"
             );
             drainWalQueue();
-            try (SqlCompiler compiler = engine.getSqlCompiler();
-                 RecordCursorFactory factory = compiler.compile(
-                         "SELECT * FROM tab_loop LATEST ON ts PARTITION BY k", sqlExecutionContext
-                 ).getRecordCursorFactory()) {
-                assertInTree(factory, LatestByAllFilteredRecordCursorFactory.class);
-                for (int i = 0; i < 20; i++) {
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        long rows = 0;
-                        while (cursor.hasNext()) {
-                            rows++;
+            for (boolean isParallel : new boolean[]{true, false}) {
+                sqlExecutionContext.setParallelLatestByEnabled(isParallel);
+                try (SqlCompiler compiler = engine.getSqlCompiler();
+                     RecordCursorFactory factory = compiler.compile(
+                             "SELECT * FROM tab_loop LATEST ON ts PARTITION BY k", sqlExecutionContext
+                     ).getRecordCursorFactory()) {
+                    assertInTree(factory, isParallel ? AsyncLatestByRecordCursorFactory.class : LatestByAllFilteredRecordCursorFactory.class);
+                    for (int i = 0; i < 20; i++) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            long rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertEquals(10, rows);
                         }
-                        Assert.assertEquals(10, rows);
                     }
                 }
             }
@@ -275,23 +288,99 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                             ") TIMESTAMP(ts) PARTITION BY DAY"
             );
             drainWalQueue();
-            try (SqlCompiler compiler = engine.getSqlCompiler();
-                 RecordCursorFactory factory = compiler.compile(
-                         "SELECT * FROM tab_open LATEST ON ts PARTITION BY k", sqlExecutionContext
-                 ).getRecordCursorFactory()) {
-                assertInTree(factory, LatestByAllFilteredRecordCursorFactory.class);
-                for (int i = 0; i < 5; i++) {
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        Assert.assertNotNull(cursor);
-                        Assert.fail("expected a per-query memory breach during cursor open");
-                    } catch (CairoException e) {
-                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
-                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-                        TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+            for (boolean isParallel : new boolean[]{true, false}) {
+                sqlExecutionContext.setParallelLatestByEnabled(isParallel);
+                try (SqlCompiler compiler = engine.getSqlCompiler();
+                     RecordCursorFactory factory = compiler.compile(
+                             "SELECT * FROM tab_open LATEST ON ts PARTITION BY k", sqlExecutionContext
+                     ).getRecordCursorFactory()) {
+                    assertInTree(factory, isParallel ? AsyncLatestByRecordCursorFactory.class : LatestByAllFilteredRecordCursorFactory.class);
+                    for (int i = 0; i < 5; i++) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertNotNull(cursor);
+                            Assert.fail("expected a per-query memory breach during cursor open");
+                        } catch (CairoException e) {
+                            Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                            TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                        }
                     }
                 }
             }
         });
+    }
+
+    @Test
+    public void testParquetRecordAtRowsChargedToMemoryTracker() throws Exception {
+        // D6 regression: PageFrameMemoryPool.recordAtRows must be charged to the active
+        // MemoryTracker on Parquet LATEST ON and released symmetrically on cursor close.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 10_000);
+        // Disable provider-managed wrapper so ctx.setMemoryTracker(generous) directly observes
+        // every allocation made by AsyncLatestByRecordCursor and PageFrameMemoryPool.
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab_pq_mt (ts TIMESTAMP, k LONG, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int day = 1; day <= 4; day++) {
+                execute("INSERT INTO tab_pq_mt SELECT timestamp_sequence('2024-01-0" + day + "', 1_000_000L),"
+                        + " x % 2_000, x FROM long_sequence(10_000)");
+            }
+            drainWalQueue();
+            execute("ALTER TABLE tab_pq_mt CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            drainWalQueue();
+
+            final String query = "SELECT * FROM tab_pq_mt LATEST ON ts PARTITION BY k";
+            try (SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, 1)) {
+                ctx.setParallelLatestByEnabled(true);
+                try (SqlCompiler compiler = engine.getSqlCompiler();
+                     RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
+                    assertInTree(factory, AsyncLatestByRecordCursorFactory.class);
+                    final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+                    final RecordCursorFactory inner = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
+
+                    // Trigger buildRows() via calculateSize() without decoding Pass-2 Parquet frames
+                    // so ownerPool holds 0 cached row-filtered frame bytes; the tracker drop on
+                    // setRecordAtRows(null) then isolates recordAtRows (~16 KiB) alone.
+                    final PageFrameMemoryPool ownerPool = atom.getFilterContext().getOwnerMemoryPool();
+                    final RecordCursor.Counter sizeCounter = new RecordCursor.Counter();
+                    try (LimitedMemoryTracker generous = new LimitedMemoryTracker(64 * 1024 * 1024L)) {
+                        ctx.setMemoryTracker(generous);
+                        try (RecordCursor cursor = inner.getCursor(ctx)) {
+                            cursor.calculateSize(ctx.getCircuitBreaker(), sizeCounter);
+                            Assert.assertEquals(2_000L, sizeCounter.get());
+                            Assert.assertEquals(
+                                    "ownerPool must not cache Pass-2 frame buffers before emission",
+                                    0L,
+                                    ownerPool.getCachedBytes()
+                            );
+                            // Calling setRecordAtRows(null) frees recordAtRows immediately; with 0 cached
+                            // frame buffers, the tracker drop proves recordAtRows itself was charged.
+                            final long usedBeforeClear = generous.getUsed();
+                            cursor.setRecordAtRows(null);
+                            final long usedAfterClear = generous.getUsed();
+                            final long recordAtRowsBytes = usedBeforeClear - usedAfterClear;
+                            Assert.assertTrue(
+                                    "expected recordAtRows bytes to be charged to MemoryTracker [before="
+                                            + usedBeforeClear + ", after=" + usedAfterClear + "]",
+                                    recordAtRowsBytes >= 2_000L * Long.BYTES
+                            );
+                            cursor.toTop();
+                            Assert.assertEquals(2_000L, countCursor(cursor));
+                        } finally {
+                            ctx.setMemoryTracker(null);
+                        }
+                        Assert.assertEquals(0L, generous.getUsed());
+                    }
+                }
+            }
+        });
+    }
+
+    private static long countCursor(RecordCursor cursor) {
+        long n = 0;
+        while (cursor.hasNext()) {
+            n++;
+        }
+        return n;
     }
 
     private static void assertBreach(String sql, Class<?> expectedFactory) throws Exception {

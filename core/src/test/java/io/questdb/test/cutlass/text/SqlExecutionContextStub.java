@@ -252,6 +252,11 @@ public record SqlExecutionContextStub(CairoEngine engine) implements SqlExecutio
     }
 
     @Override
+    public boolean isParallelLatestByEnabled() {
+        return false;
+    }
+
+    @Override
     public boolean isParallelWindowJoinEnabled() {
         return false;
     }
@@ -381,6 +386,10 @@ public record SqlExecutionContextStub(CairoEngine engine) implements SqlExecutio
 
     @Override
     public void setParallelHorizonJoinEnabled(boolean parallelHorizonJoinEnabled) {
+    }
+
+    @Override
+    public void setParallelLatestByEnabled(boolean parallelLatestByEnabled) {
     }
 
     @Override

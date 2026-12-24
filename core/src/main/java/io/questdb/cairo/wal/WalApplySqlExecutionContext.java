@@ -32,6 +32,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Chars;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Execution context used when WAL-applying a re-compiled ALTER or UPDATE.
@@ -57,7 +58,7 @@ import org.jetbrains.annotations.NotNull;
  * blue/green swap does. UPDATE is acknowledged when sequenced, so none of these are visible to the
  * client. {@code WalUpdateScalarSubqueryTest} pins all three shapes.
  */
-class WalApplySqlExecutionContext extends SqlExecutionContextImpl {
+public class WalApplySqlExecutionContext extends SqlExecutionContextImpl {
     private String targetTableName;
     private TableToken tableToken;
 
@@ -68,10 +69,16 @@ class WalApplySqlExecutionContext extends SqlExecutionContextImpl {
         if (!engine.getConfiguration().isWalApplyParallelSqlEnabled()) {
             setParallelFilterEnabled(false);
             setParallelGroupByEnabled(false);
+            setParallelLatestByEnabled(false);
             setParallelTopKEnabled(false);
             setParallelWindowJoinEnabled(false);
             setParallelReadParquetEnabled(false);
         }
+    }
+
+    @TestOnly
+    public static WalApplySqlExecutionContext newForTest(CairoEngine engine, int sharedQueryWorkerCount) {
+        return new WalApplySqlExecutionContext(engine, sharedQueryWorkerCount);
     }
 
     @Override

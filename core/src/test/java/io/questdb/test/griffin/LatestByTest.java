@@ -55,6 +55,7 @@ import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -64,17 +65,30 @@ import java.util.Collection;
 
 @RunWith(Parameterized.class)
 public class LatestByTest extends AbstractCairoTest {
+    private final boolean isParallelLatestBy;
     private final TestTimestampType timestampType;
 
-    public LatestByTest(TestTimestampType timestampType) {
+    public LatestByTest(TestTimestampType timestampType, boolean isParallelLatestBy) {
         this.timestampType = timestampType;
+        this.isParallelLatestBy = isParallelLatestBy;
     }
 
-    @Parameterized.Parameters(name = "{0}")
+    @Parameterized.Parameters(name = "{0}, parallel={1}")
     public static Collection<Object[]> data() {
         return Arrays.asList(new Object[][]{
-                {TestTimestampType.MICRO}, {TestTimestampType.NANO}
+                {TestTimestampType.MICRO, false},
+                {TestTimestampType.MICRO, true},
+                {TestTimestampType.NANO, false},
+                {TestTimestampType.NANO, true}
         });
+    }
+
+    @Override
+    @Before
+    public void setUp() {
+        super.setUp();
+        // The serial and the parallel LATEST ON over a table must answer every query the same.
+        sqlExecutionContext.setParallelLatestByEnabled(isParallelLatestBy);
     }
 
     @Test
@@ -931,12 +945,13 @@ public class LatestByTest extends AbstractCairoTest {
                     ('ab', 'ab', 'ab', 4, '2024-01-02T01:00:00Z'),
                     ('ef', 'ef', 'ef', 5, '2024-01-03T00:00:00Z')
                     """);
+            final String expectedOperator = isParallelLatestBy ? "Async Latest By" : "LatestByAllFiltered";
             for (String key : new String[]{"s", "vc"}) {
                 assertQuery("SELECT v FROM text_or WHERE " + key + " = 'ab' OR " + key + " = 'cd' LATEST ON ts PARTITION BY " + key)
-                        .noLeakCheck().withPlanContaining("LatestByAllFiltered", "filter: (" + key + "='ab' or " + key + "='cd')")
+                        .noLeakCheck().withPlanContaining(expectedOperator, "filter: (" + key + "='ab' or " + key + "='cd')")
                         .sizeMayVary().returns("v\n2.0\n4.0\n");
                 assertQuery("SELECT v FROM text_or WHERE " + key + " = 'ab' OR " + key + " = NULL LATEST ON ts PARTITION BY " + key)
-                        .noLeakCheck().withPlanContaining("LatestByAllFiltered", "filter: (" + key + "='ab' or " + key + " is null)")
+                        .noLeakCheck().withPlanContaining(expectedOperator, "filter: (" + key + "='ab' or " + key + " is null)")
                         .sizeMayVary().returns("v\n3.0\n4.0\n");
             }
             assertQuery("SELECT v FROM text_or WHERE y = 'ab' OR y = 'cd' LATEST ON ts PARTITION BY y")

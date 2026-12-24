@@ -2136,6 +2136,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public boolean isSqlParallelLatestByEnabled() {
+        return true;
+    }
+
+    @Override
     public boolean isSqlParallelReadParquetEnabled() {
         return true;
     }

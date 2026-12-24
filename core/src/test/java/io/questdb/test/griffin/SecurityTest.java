@@ -119,6 +119,13 @@ public class SecurityTest extends AbstractCairoTest {
                 // so we make sure to use a single-threaded factory in this test.
                 return false;
             }
+
+            @Override
+            public boolean isSqlParallelLatestByEnabled() {
+                // Async factories use a special circuit breaker (see PageFrameSequence),
+                // so we make sure to use a single-threaded factory in this test.
+                return false;
+            }
         };
         memoryRestrictedEngine = new CairoEngine(readOnlyConfiguration);
         SqlExecutionCircuitBreaker dummyCircuitBreaker = new SqlExecutionCircuitBreaker() {

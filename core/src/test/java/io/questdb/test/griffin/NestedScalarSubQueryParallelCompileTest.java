@@ -694,6 +694,46 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNestedLatestByCompilesLinearlyInWorkerCopies() throws Exception {
+        withParallelPool((engine, compiler, ctx) -> {
+            createStandardTables(engine, ctx, 10);
+            Assert.assertTrue(ctx.isParallelLatestByEnabled());
+            // A worker copy of a thread-unsafe filter borrows its owner's scalar sub-query value
+            // instead of compiling nested LATEST ON sub-queries again, so every level compiles once.
+            final int depth = 4;
+            final String latestBySql = buildNestedLatestByChain(depth);
+
+            TestCloseCounterFunctionFactory.reset();
+            try (RecordCursorFactory factory = compiler.compile(latestBySql, ctx).getRecordCursorFactory()) {
+                TestUtils.assertContains(planToString(factory, ctx), "Async Latest By");
+                assertFactory(factory)
+                        .withContext(ctx)
+                        .expectSize()
+                        .returns("id\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+            }
+            for (int i = 0; i < depth; i++) {
+                final String tag = "lb" + i;
+                Assert.assertEquals(1, TestCloseCounterFunctionFactory.created(tag));
+                Assert.assertEquals(1, TestCloseCounterFunctionFactory.closeCalls(tag));
+            }
+            Assert.assertEquals(0, TestCloseCounterFunctionFactory.multiClosed());
+            Assert.assertTrue(ctx.isParallelLatestByEnabled());
+
+            // The first worker copy of the filter fails to compile after the owner's copy compiled: the flag stays
+            // intact and the owner's copy is freed.
+            TestThrowingFilterFunctionFactory.reset(2);
+            try {
+                compiler.compile("SELECT id FROM t WHERE test_throwing_filter() LATEST ON ts PARTITION BY l", ctx);
+                Assert.fail("expected the worker filter copy to fail");
+            } catch (SqlException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "test_throwing_filter: configured to throw on call 2");
+            }
+            Assert.assertEquals(1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+            Assert.assertTrue(ctx.isParallelLatestByEnabled());
+        });
+    }
+
+    @Test
     public void testNestedSubQueriesAcrossParallelOperatorsAndDataShapes() throws Exception {
         withParallelPool((engine, compiler, ctx) -> {
             createStandardTables(engine, ctx, 40);
@@ -1228,6 +1268,26 @@ public class NestedScalarSubQueryParallelCompileTest extends AbstractCairoTest {
             sb.append(')');
         }
         return sb.toString();
+    }
+
+    // Nests `depth` LATEST ON levels over the LONG key l, each filtering by a thread-unsafe regex and
+    // a scalar sub-query carrying a unique close-counter tag. Every level returns all ten rows (1..10).
+    private static String buildNestedLatestByChain(int depth) {
+        final StringBuilder sql = new StringBuilder();
+        sql.append("SELECT id FROM t WHERE s ~ 'a' AND id <= (");
+        for (int i = 0; i < depth - 1; i++) {
+            final String tag = "lb" + i;
+            sql.append("SELECT max(id + length(test_close_counter('").append(tag).append("')) - ").append(tag.length())
+                    .append(") FROM (SELECT id FROM t WHERE s ~ 'a' AND id <= (");
+        }
+        final String leafTag = "lb" + (depth - 1);
+        sql.append("SELECT max(id + length(test_close_counter('").append(leafTag).append("')) - ").append(leafTag.length())
+                .append(") FROM t WHERE s ~ 'a' LATEST ON ts PARTITION BY l");
+        for (int i = 0; i < depth - 1; i++) {
+            sql.append(") LATEST ON ts PARTITION BY l)");
+        }
+        sql.append(") LATEST ON ts PARTITION BY l");
+        return sql.toString();
     }
 
     private static String buildNestedMultiPercentileCastSql(String funcName, int depth, boolean withCloseCounter) {

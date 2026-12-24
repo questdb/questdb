@@ -135,6 +135,8 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private boolean parquetRowGroupPruningEnabled;
     private boolean parallelTopKEnabled;
     private boolean parallelHorizonJoinEnabled;
+    // 0 = read live from cairoConfiguration (supports dynamic config reload); > 0 = forced true; < 0 = forced false.
+    private byte parallelLatestByOverride;
     private boolean parallelWindowJoinEnabled;
     private long queryRegistryOwnerId = -1;
     private QueryFutureUpdateListener queryFutureUpdateListener = QueryFutureUpdateListener.EMPTY;
@@ -595,6 +597,14 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public boolean isParallelLatestByEnabled() {
+        if (parallelLatestByOverride != 0) {
+            return parallelLatestByOverride > 0;
+        }
+        return cairoConfiguration.isSqlParallelLatestByEnabled() && sharedQueryWorkerCount > 0;
+    }
+
+    @Override
     public boolean isParallelWindowJoinEnabled() {
         return parallelWindowJoinEnabled;
     }
@@ -890,6 +900,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public void setParallelHorizonJoinEnabled(boolean parallelHorizonJoinEnabled) {
         this.parallelHorizonJoinEnabled = parallelHorizonJoinEnabled;
+    }
+
+    @Override
+    public void setParallelLatestByEnabled(boolean parallelLatestByEnabled) {
+        this.parallelLatestByOverride = parallelLatestByEnabled ? (byte) 1 : (byte) -1;
     }
 
     @Override

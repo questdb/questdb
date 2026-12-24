@@ -1721,8 +1721,8 @@ public final class PhysicalProperties {
             case LATEST_BY_VALUE, LATEST_BY_VALUES -> scan.getIndexRead() == ScanPlan.IndexRead.COVERING
                     ? computed(Capability.NO, accessPath == ScanPlan.AccessPath.LATEST_BY_VALUE ? ScanDirection.FORWARD : ScanDirection.OTHER)
                     : computed(Capability.YES, ScanDirection.FORWARD);
-            case LATEST_BY_SUBQUERY, LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL, LATEST_BY_SYMBOLS, LATEST_BY_ALL ->
-                    computed(Capability.YES, ScanDirection.FORWARD);
+            case LATEST_BY_SUBQUERY, LATEST_BY_ALL_INDEXED, LATEST_BY_STATIC_SYMBOL, LATEST_BY_SYMBOLS, LATEST_BY_ALL,
+                 LATEST_BY_ALL_PARALLEL -> computed(Capability.YES, ScanDirection.FORWARD);
         };
         return isLiveView && residual != null ? filtered(scan.getResidualAlgorithm(), properties, scan.getFilterLimit() != null) : properties;
     }
@@ -1741,7 +1741,7 @@ public final class PhysicalProperties {
             case PAGE_FRAMES ->
                     scan.getResidual() == null ? table : filteredTableToken(scan.getResidualAlgorithm(), table);
             case SORTED_SYMBOL_INDEX, EXCLUDED_SYMBOL_INDEX, SYMBOL_SUBQUERY, LATEST_BY_SUBQUERY, LATEST_BY_ALL_INDEXED,
-                 LATEST_BY_STATIC_SYMBOL, LATEST_BY_SYMBOLS, LATEST_BY_ALL -> table;
+                 LATEST_BY_STATIC_SYMBOL, LATEST_BY_SYMBOLS, LATEST_BY_ALL, LATEST_BY_ALL_PARALLEL -> table;
             case SYMBOL_INDEX -> scan.getIndexRead() == ScanPlan.IndexRead.COVERING ? null : table;
             case LATEST_BY_VALUE, LATEST_BY_VALUES ->
                     scan.getKeySubquery() == null && scan.getIndexRead() == ScanPlan.IndexRead.COVERING ? null : table;

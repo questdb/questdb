@@ -85,6 +85,9 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
     private final ObjList<GroupByFunctionsUpdater> perWorkerFunctionUpdaters;
     private final PerWorkerLocks perWorkerLocks;
     private final AsyncQueryProgressState progressState = new AsyncQueryProgressState();
+    // The key capacity and the heap size a shard starts at before stats from an earlier run presize it
+    private final int shardKeyCapacity;
+    private final long shardPageSize;
     private final ColumnTypes valueTypes;
     volatile boolean sharded;
     boolean shardedHint;
@@ -98,6 +101,36 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             PerWorkerLocks perWorkerLocks,
             int workerCount
     ) {
+        this(
+                configuration,
+                keyTypes,
+                valueTypes,
+                ownerFunctionUpdater,
+                perWorkerFunctionUpdaters,
+                perWorkerLocks,
+                workerCount,
+                configuration.getSqlSmallMapKeyCapacity(),
+                configuration.getSqlSmallMapPageSize()
+        );
+    }
+
+    /**
+     * @param shardKeyCapacity the key capacity that a shard, of a worker's map or of the merge, starts at until
+     *                         stats from an earlier run presize it
+     * @param shardPageSize    the heap size that a shard, of a worker's map or of the merge, starts at until stats
+     *                         from an earlier run presize it
+     */
+    GroupByShardingContext(
+            CairoConfiguration configuration,
+            ColumnTypes keyTypes,
+            ColumnTypes valueTypes,
+            GroupByFunctionsUpdater ownerFunctionUpdater,
+            @Nullable ObjList<GroupByFunctionsUpdater> perWorkerFunctionUpdaters,
+            PerWorkerLocks perWorkerLocks,
+            int workerCount,
+            int shardKeyCapacity,
+            long shardPageSize
+    ) {
         try {
             this.configuration = configuration;
             this.keyTypes = keyTypes;
@@ -105,6 +138,8 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             this.perWorkerLocks = perWorkerLocks;
             this.ownerFunctionUpdater = ownerFunctionUpdater;
             this.perWorkerFunctionUpdaters = perWorkerFunctionUpdaters;
+            this.shardKeyCapacity = shardKeyCapacity;
+            this.shardPageSize = shardPageSize;
 
             lastShardStats = new ObjList<>(NUM_SHARDS);
             for (int i = 0; i < NUM_SHARDS; i++) {
@@ -115,12 +150,34 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             destShards = new ObjList<>(NUM_SHARDS);
             destShards.setPos(NUM_SHARDS);
 
-            ownerFragment = new GroupByMapFragment(configuration, keyTypes, valueTypes, lastOwnerStats, lastShardStats, ownerFunctionUpdater, workerCount, -1);
+            ownerFragment = new GroupByMapFragment(
+                    configuration,
+                    keyTypes,
+                    valueTypes,
+                    lastOwnerStats,
+                    lastShardStats,
+                    ownerFunctionUpdater,
+                    workerCount,
+                    -1,
+                    shardKeyCapacity,
+                    shardPageSize
+            );
             for (int i = 0; i < workerCount; i++) {
                 final GroupByFunctionsUpdater workerUpdater = perWorkerFunctionUpdaters != null
                         ? perWorkerFunctionUpdaters.getQuick(i)
                         : ownerFunctionUpdater;
-                perWorkerFragments.extendAndSet(i, new GroupByMapFragment(configuration, keyTypes, valueTypes, lastOwnerStats, lastShardStats, workerUpdater, workerCount, i));
+                perWorkerFragments.extendAndSet(i, new GroupByMapFragment(
+                        configuration,
+                        keyTypes,
+                        valueTypes,
+                        lastOwnerStats,
+                        lastShardStats,
+                        workerUpdater,
+                        workerCount,
+                        i,
+                        shardKeyCapacity,
+                        shardPageSize
+                ));
             }
         } catch (Throwable th) {
             close();
@@ -158,6 +215,10 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
     @Override
     public AsyncQueryProgressState getProgressState() {
         return progressState;
+    }
+
+    public boolean hasOwnerPresizeStats() {
+        return lastOwnerStats.mergedSize > 0 || lastOwnerStats.mergedHeapSize > 0;
     }
 
     public boolean isSharded() {
@@ -265,11 +326,11 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
                 ? medianList.getQuick(Math.min(medianList.size() - 1, (medianList.size() / 2) + 1))
                 : 0;
         medianList.clear();
-        long maxHeapSize = -1;
+        long maxUsedHeapSize = -1;
         if (destMap.getUsedHeapSize() != -1) {
             for (int i = 0; i < perWorkerMapCount; i++) {
                 final Map srcMap = perWorkerFragments.getQuick(i).getMap();
-                maxHeapSize = Math.max(maxHeapSize, srcMap.getHeapSize());
+                maxUsedHeapSize = Math.max(maxUsedHeapSize, srcMap.getUsedHeapSize());
             }
         }
 
@@ -282,7 +343,7 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
 
         // Don't forget to update the stats.
         if (configuration.isGroupByPresizeEnabled()) {
-            stats.update(medianSize, maxHeapSize, destMap.size(), destMap.getHeapSize());
+            stats.update(medianSize, maxUsedHeapSize, destMap.size(), destMap.getUsedHeapSize());
         }
 
         updateShardedHint();
@@ -293,71 +354,121 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
     private void mergeShard(int shardIndex, GroupByFunctionsUpdater functionUpdater) {
         assert sharded;
 
-        final Map destMap = reopenDestShard(shardIndex);
         final int perWorkerMapCount = perWorkerFragments.size();
-
-        // Calculate medians before the merge.
+        // Calculate medians and cold-run sizing lower bounds before reopening the destination shard.
         final GroupByMapStats stats = lastShardStats.getQuick(shardIndex);
         final LongList medianList = stats.medianList;
         medianList.clear();
+        long maxSrcSize = 0;
+        long maxSrcUsedHeapSize = -1;
         for (int i = 0; i < perWorkerMapCount; i++) {
             final GroupByMapFragment srcFragment = perWorkerFragments.getQuick(i);
-            final Map srcMap = srcFragment.getShards().getQuick(shardIndex);
-            if (srcMap.size() > 0) {
-                medianList.add(srcMap.size());
+            if (!srcFragment.isNotSharded()) {
+                final Map srcMap = srcFragment.getShards().getQuick(shardIndex);
+                final long srcSize = srcMap.size();
+                if (srcSize > 0) {
+                    medianList.add(srcSize);
+                    maxSrcSize = Math.max(maxSrcSize, srcSize);
+                }
+                final long srcUsedHeap = srcMap.getUsedHeapSize();
+                if (srcUsedHeap != -1) {
+                    maxSrcUsedHeapSize = Math.max(maxSrcUsedHeapSize, srcUsedHeap);
+                }
+            } else {
+                assert srcFragment.getMap().size() == 0;
             }
         }
         // Include shard from the owner fragment.
-        final Map srcOwnerMap = ownerFragment.getShards().getQuick(shardIndex);
-        if (srcOwnerMap.size() > 0) {
-            medianList.add(srcOwnerMap.size());
+        if (!ownerFragment.isNotSharded()) {
+            final Map srcOwnerMap = ownerFragment.getShards().getQuick(shardIndex);
+            final long srcOwnerSize = srcOwnerMap.size();
+            if (srcOwnerSize > 0) {
+                medianList.add(srcOwnerSize);
+                maxSrcSize = Math.max(maxSrcSize, srcOwnerSize);
+            }
+            final long srcOwnerUsedHeap = srcOwnerMap.getUsedHeapSize();
+            if (srcOwnerUsedHeap != -1) {
+                maxSrcUsedHeapSize = Math.max(maxSrcUsedHeapSize, srcOwnerUsedHeap);
+            }
+        } else {
+            assert ownerFragment.getMap().size() == 0;
         }
         medianList.sort();
         // This is not very precise, but does the job.
         long medianSize = medianList.size() > 0
                 ? medianList.getQuick(Math.min(medianList.size() - 1, (medianList.size() / 2) + 1))
                 : 0;
-        long maxHeapSize = -1;
-        if (destMap.getUsedHeapSize() != -1) {
-            for (int i = 0; i < perWorkerMapCount; i++) {
-                final GroupByMapFragment srcFragment = perWorkerFragments.getQuick(i);
-                final Map srcMap = srcFragment.getShards().getQuick(shardIndex);
-                maxHeapSize = Math.max(maxHeapSize, srcMap.getHeapSize());
-            }
-        }
 
-        // Now do the actual merge.
+        final Map destMap = reopenDestShard(shardIndex, maxSrcSize, maxSrcUsedHeapSize);
+
+        // Now do the actual merge, skipping idle fragments that never sharded.
         for (int i = 0; i < perWorkerMapCount; i++) {
             final GroupByMapFragment srcFragment = perWorkerFragments.getQuick(i);
-            final Map srcMap = srcFragment.getShards().getQuick(shardIndex);
-            destMap.merge(srcMap, functionUpdater);
-            srcMap.close();
+            if (!srcFragment.isNotSharded()) {
+                final Map srcMap = srcFragment.getShards().getQuick(shardIndex);
+                destMap.merge(srcMap, functionUpdater);
+                srcMap.close();
+            }
         }
         // Merge shard from the owner fragment.
-        destMap.merge(srcOwnerMap, functionUpdater);
-        srcOwnerMap.close();
+        if (!ownerFragment.isNotSharded()) {
+            final Map srcOwnerMap = ownerFragment.getShards().getQuick(shardIndex);
+            destMap.merge(srcOwnerMap, functionUpdater);
+            srcOwnerMap.close();
+        }
 
-        // Don't forget to update the stats.
+        // Don't forget to update the stats. Record used heap rather than doubled allocated
+        // capacity so warm runs do not multiply power-of-2 growth overshoot across all shards.
         if (configuration.isGroupByPresizeEnabled()) {
-            stats.update(medianSize, maxHeapSize, destMap.size(), destMap.getHeapSize());
+            stats.update(medianSize, maxSrcUsedHeapSize, destMap.size(), destMap.getUsedHeapSize());
         }
     }
 
-    private Map reopenDestShard(int shardIndex) {
+    private Map reopenDestShard(int shardIndex, long minKeys, long minUsedHeap) {
         Map destMap = destShards.getQuick(shardIndex);
+        int initKeyCapacity = shardKeyCapacity;
+        long initHeapSize = shardPageSize;
+        if (configuration.isGroupByPresizeEnabled()) {
+            final long presizeCap = configuration.getGroupByPresizeMaxCapacity();
+            final long presizeHeap = configuration.getGroupByPresizeMaxHeapSize();
+            initKeyCapacity = Math.max(shardKeyCapacity, (int) Math.min(minKeys, presizeCap));
+            if (minUsedHeap > 0) {
+                final long slack = Math.max(shardPageSize, minUsedHeap >>> 3);
+                final long withSlack = minUsedHeap <= presizeHeap - slack ? minUsedHeap + slack : presizeHeap;
+                initHeapSize = Math.max(shardPageSize, withSlack);
+            }
+        }
         if (destMap == null) {
             // Lazy variant: the destination shard starts closed so its backing allocates
             // under the bound tracker on the reopen() below, matching the free at clear().
-            destMap = MapFactory.createUnorderedMap(configuration, keyTypes, valueTypes, false, false);
+            destMap = MapFactory.createUnorderedMap(
+                    configuration,
+                    keyTypes,
+                    valueTypes,
+                    shardKeyCapacity,
+                    shardPageSize,
+                    false,
+                    false
+            );
             destShards.set(shardIndex, destMap);
             destMap.setMemoryTracker(memoryTracker);
-            destMap.reopen();
+            if (initKeyCapacity > shardKeyCapacity || initHeapSize > shardPageSize) {
+                destMap.reopen(initKeyCapacity, initHeapSize);
+            } else {
+                destMap.reopen();
+            }
         } else if (!destMap.isOpen()) {
-            GroupByMapStats stats = lastShardStats.getQuick(shardIndex);
-            int keyCapacity = GroupByMapFragment.targetKeyCapacity(configuration, perWorkerFragments.size(), stats, true);
-            long heapSize = GroupByMapFragment.targetHeapSize(configuration, perWorkerFragments.size(), stats, true);
             destMap.setMemoryTracker(memoryTracker);
-            destMap.reopen(keyCapacity, heapSize);
+            if (minKeys == 0) {
+                // No source fragment contributed keys to this shard; skip prior-run presizing so
+                // an empty or sparse cached reuse does not allocate Run-1-sized destination shards.
+                destMap.reopen(shardKeyCapacity, shardPageSize);
+            } else {
+                GroupByMapStats stats = lastShardStats.getQuick(shardIndex);
+                int keyCapacity = GroupByMapFragment.targetKeyCapacity(configuration, perWorkerFragments.size(), stats, true, initKeyCapacity);
+                long heapSize = GroupByMapFragment.targetHeapSize(configuration, perWorkerFragments.size(), stats, true, initHeapSize);
+                destMap.reopen(keyCapacity, heapSize);
+            }
         }
         return destMap;
     }
@@ -386,22 +497,19 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
         shardedHint = (mapSize > shardingThreshold || functionCardinality > 10L * shardingThreshold);
     }
 
-    void finalizeShardStats() {
-        // Find max heap size and apply it to all shards.
-        if (configuration.isGroupByPresizeEnabled()) {
-            // First, calculate max heap size.
-            long maxHeapSize = 0;
-            for (int i = 0; i < NUM_SHARDS; i++) {
-                final GroupByMapStats stats = lastShardStats.getQuick(i);
-                maxHeapSize = Math.max(stats.maxHeapSize, maxHeapSize);
-            }
-            // Next, apply it to all shard stats.
-            for (int i = 0; i < NUM_SHARDS; i++) {
-                lastShardStats.getQuick(i).maxHeapSize = maxHeapSize;
-            }
-        }
+    void disableSharding() {
+        sharded = false;
+    }
 
+    void finalizeShardStats() {
+        // Keep each shard's own used-heap bound from mergeShard() rather than broadcasting the
+        // single largest shard across all 256 shards, which amplifies outlier heap sizes by W * 256.
         updateShardedHint();
+        if (shardedHint) {
+            // Clear unsharded owner stats while shardedHint is active so a subsequent selective
+            // filtered run that stays unsharded in a worker starts with small default maps.
+            lastOwnerStats.update(0, 0, 0, 0);
+        }
     }
 
     ObjList<Map> getDestShards() {
@@ -415,10 +523,93 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
         return perWorkerFunctionUpdaters.getQuick(slotId);
     }
 
-    void shardAll() {
-        ownerFragment.shard();
+    int getShardingThreshold() {
+        return configuration.getGroupByShardingThreshold();
+    }
+
+    boolean hasShardedFragments() {
+        if (!ownerFragment.isNotSharded()) {
+            return true;
+        }
         for (int i = 0, n = perWorkerFragments.size(); i < n; i++) {
-            perWorkerFragments.getQuick(i).shard();
+            if (!perWorkerFragments.getQuick(i).isNotSharded()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Merges unsharded fragments into one map and returns it, avoiding any copy into the owner map
+     * when at most one fragment holds keys. Returns {@code null} when every fragment is empty.
+     */
+    @Nullable Map mergeUnshardedOrSingleMap() {
+        assert !sharded;
+        GroupByMapFragment single = null;
+        int nonEmptyCount = 0;
+        if (ownerFragment.getMap().size() > 0) {
+            single = ownerFragment;
+            nonEmptyCount++;
+        }
+        for (int i = 0, n = perWorkerFragments.size(); i < n; i++) {
+            final GroupByMapFragment fragment = perWorkerFragments.getQuick(i);
+            if (fragment.getMap().size() > 0) {
+                single = fragment;
+                nonEmptyCount++;
+            }
+        }
+        if (nonEmptyCount == 0) {
+            resetShardedHint();
+            return null;
+        }
+        if (nonEmptyCount == 1) {
+            final Map soleMap = single.getMap();
+            recordSingleMapStats(soleMap);
+            return soleMap;
+        }
+        return mergeOwnerMap(getFunctionUpdater(-1));
+    }
+
+    void recordSingleMapStats(Map soleMap) {
+        final long soleSize = soleMap.size();
+        final boolean isAboveThreshold = soleSize > configuration.getGroupByShardingThreshold();
+        if (configuration.isGroupByPresizeEnabled()) {
+            if (isAboveThreshold) {
+                // Single-frame local scans stay unsharded past shardingThreshold. Clear lastOwnerStats
+                // instead of recording unbounded (K, H) that would later presize every worker's
+                // unsharded map on a smaller multi-frame run.
+                lastOwnerStats.update(0, 0, 0, 0);
+            } else {
+                final long usedHeapSize = soleMap.getUsedHeapSize();
+                lastOwnerStats.update(soleSize, usedHeapSize, soleSize, usedHeapSize);
+            }
+        }
+        shardedHint = isAboveThreshold;
+    }
+
+    void resetPresizeState() {
+        shardedHint = false;
+        lastOwnerStats.update(0, 0, 0, 0);
+        for (int i = 0; i < NUM_SHARDS; i++) {
+            lastShardStats.getQuick(i).update(0, 0, 0, 0);
+        }
+    }
+
+    void resetShardedHint() {
+        shardedHint = false;
+        lastOwnerStats.update(0, 0, 0, 0);
+    }
+
+    void shardAll() {
+        // Leave idle fragments unsharded so they never allocate empty shard maps.
+        if (ownerFragment.isNotSharded() && ownerFragment.getMap().size() > 0) {
+            ownerFragment.shard();
+        }
+        for (int i = 0, n = perWorkerFragments.size(); i < n; i++) {
+            final GroupByMapFragment fragment = perWorkerFragments.getQuick(i);
+            if (fragment.isNotSharded() && fragment.getMap().size() > 0) {
+                fragment.shard();
+            }
         }
     }
 }

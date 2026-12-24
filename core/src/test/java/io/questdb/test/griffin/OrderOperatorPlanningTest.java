@@ -2266,7 +2266,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("t")
-                    .withPlanContaining("Stream Group By", "LatestBy")
+                    .withPlanContaining("Stream Group By", "Async Latest By")
                     .returns("""
                             t\tn\tv
                             1970-01-02T00:00:00.000000Z\t3\t141
