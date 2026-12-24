@@ -61,6 +61,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.ColumnPurgeTask;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TableModel;
+import io.questdb.test.fuzz.FuzzAddColumnOperation;
 import io.questdb.test.fuzz.FuzzAddCoveringIndexOperation;
 import io.questdb.test.fuzz.FuzzDropIndexOperation;
 import io.questdb.test.fuzz.FuzzTransaction;
@@ -364,6 +365,69 @@ public class FuzzRunnerTest extends AbstractCairoTest {
 
             Assert.assertSame(failure, thrown.getCause());
             assertQuery("SELECT sym FROM callback_failure").expectSize().returns("sym\nfinal\n");
+        });
+    }
+
+    @Test
+    public void testApplyManyWalParallelDrainsLateNotification() throws Exception {
+        assertMemoryLeak(() -> {
+            createWalTable("queued");
+            execute("INSERT INTO queued VALUES ('initial', 'value', 0)");
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName("queued");
+            final var tracker = engine.getTableSequencerAPI().getTxnTracker(token);
+            final long initialTxn = tracker.getSeqTxn();
+            Assert.assertEquals(initialTxn, tracker.getWriterTxn());
+
+            // Compaction can reserve a slot ahead of ADD COLUMN. Workers cannot read
+            // either notification until the compactor publishes the first one.
+            final var bus = engine.getMessageBus();
+            final MPSequence pubSeq = bus.getWalTxnNotificationPubSequence();
+            final long cursor = pubSeq.next();
+            Assert.assertTrue(cursor >= 0);
+            try {
+                bus.getWalTxnNotificationQueue().get(cursor).of(token);
+                final FuzzRunner runner = new FuzzRunner() {
+                    @Override
+                    void onWalApplyWorkersDone() {
+                        pubSeq.done(cursor);
+                    }
+                };
+                runner.withDb(engine, sqlExecutionContext);
+                try (FuzzTransaction alter = new FuzzTransaction()) {
+                    alter.structureVersion = (int) tracker.getStructureVersion();
+                    alter.waitAllDone = true;
+                    alter.operationList.add(new FuzzAddColumnOperation("new_col", ColumnType.INT, false, 256, false));
+                    final ObjList<ObjList<FuzzTransaction>> transactions = new ObjList<>();
+                    transactions.add(new ObjList<>(alter));
+                    runner.applyManyWalParallel(transactions, new Rnd(11, 99), "queued", false, true);
+                }
+            } finally {
+                // The engine outlives this test, and a reserved slot hides every later notification.
+                // Publish it even when the run fails before the hook does; a repeat done() is a no-op.
+                pubSeq.done(cursor);
+            }
+
+            Assert.assertEquals(initialTxn + 1, tracker.getSeqTxn());
+            Assert.assertEquals(initialTxn + 1, tracker.getWriterTxn());
+            Assert.assertEquals(pubSeq.current(), bus.getWalTxnNotificationSubSequence().current());
+            assertQuery("SELECT count() c FROM queued WHERE new_col IS NULL").noRandomAccess().expectSize().returns("c\n1\n");
+        });
+    }
+
+    @Test
+    public void testApplyManyWalParallelLeavesWalPendingWithoutWait() throws Exception {
+        assertMemoryLeak(() -> {
+            createWalTable("pending");
+            execute("INSERT INTO pending VALUES ('initial', 'value', 0)");
+            final ObjList<ObjList<FuzzTransaction>> transactions = new ObjList<>();
+            transactions.add(new ObjList<>());
+            newRunner().applyManyWalParallel(transactions, new Rnd(11, 99), "pending", false, false);
+            final var tracker = engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName("pending"));
+            Assert.assertEquals(1, tracker.getSeqTxn());
+            Assert.assertEquals(0, tracker.getWriterTxn());
+            drainWalQueue();
+            assertQuery("SELECT sym FROM pending").expectSize().returns("sym\ninitial\n");
         });
     }
 
