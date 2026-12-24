@@ -127,7 +127,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
     private final MemoryCMARW txnPartMem = Vm.getCMARWInstance();
     private final WalDirectoryPolicy walDirectoryPolicy;
     private long partId = -1;
-    private int partTransactionCount;
+    private volatile int partTransactionCount;
     // The part an ADAPTIVE append of this instance has made zero past its append position; -1 until the first one.
     private long pastTailZeroedPartId = -1;
 
@@ -357,6 +357,11 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
             return WalUtils.DROP_TABLE_WAL_ID == txnPartMem.getInt(lastPartTxn * RECORD_SIZE + TX_LOG_WAL_ID_OFFSET);
         }
         return false;
+    }
+
+    @Override
+    public int getPartTransactionCount() {
+        return Math.max(partTransactionCount, 0);
     }
 
     @Override
@@ -1009,7 +1014,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
         //   (1) a record written by a binary that predates the per-record CRC. Its body is valid.
         //   (2) an absent record: an all-zero slot the cursor reached because the header's MAX_TXN became
         //       durable ahead of the record body. No real record carries walId 0 (writers use walId >= 1,
-        //       STRUCTURAL_CHANGE_WAL_ID = -1, DROP_TABLE_WAL_ID = -2), and ApplyWal2TableJob rejects walId 0,
+        //       STRUCTURAL_CHANGE_WAL_ID = -1, DROP_TABLE_WAL_ID = -2, SKIP_WAL_ID = -3), and ApplyWal2TableJob rejects walId 0,
         //       so nothing is applied from it.
         //   (3) a torn write that zeroed only this slot. The checksum cannot catch it.
         // A non-zero stored CRC that does not match the body means a torn or partially written record.

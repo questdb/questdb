@@ -7006,6 +7006,233 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCollectDurableProgressClearsUnreplicableOnRecoveryEvenWithUnresolvedSequence() throws Exception {
+        assertMemoryLeak(() -> {
+            LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, lineConfig);
+            try {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                state.setDurableAckEnabled(true);
+                state.setDurableAckTiers(DurabilityTier.REPLICATED);
+                FakeConsumerTudCache fake = installFakeTudCache(state, engine, lineConfig);
+
+                // Frame 0 commits to alpha (still uploading); Frame 1 commits to beta (temporarily unreplicable).
+                long seq0 = state.nextMessageSequence();
+                fake.queueCommit(new String[]{"alpha"}, new String[]{"alpha~1"}, new long[]{1L});
+                state.commit();
+                state.setHighestProcessedSequence(seq0);
+
+                long seq1 = state.nextMessageSequence();
+                fake.queueCommit(new String[]{"beta"}, new String[]{"beta~1"}, new long[]{1L});
+                state.commit();
+                state.setHighestProcessedSequence(seq1);
+
+                final HashMap<String, Long> frontiers = new HashMap<>();
+                final HashMap<String, Long> ceilings = new HashMap<>();
+                frontiers.put("alpha~1", -1L);
+                ceilings.put("beta~1", -1L);
+                DurableAckRegistry registry = new DurableAckRegistry() {
+                    @Override
+                    public long getLocalDurableSeqTxn(CharSequence tableDirName) {
+                        return -1L;
+                    }
+
+                    @Override
+                    public long getReplicatedDurableCeiling(CharSequence tableDirName) {
+                        return ceilings.getOrDefault(tableDirName.toString(), Long.MAX_VALUE);
+                    }
+
+                    @Override
+                    public long getReplicatedDurableSeqTxn(CharSequence tableDirName) {
+                        return frontiers.getOrDefault(tableDirName.toString(), -1L);
+                    }
+
+                    @Override
+                    public boolean isEnabled() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean isTierSetAvailable(int tiers) {
+                        return !DurabilityTier.hasLocal(tiers);
+                    }
+
+                    @Override
+                    public void onTableDropped(TableToken tableToken) {
+                        frontiers.put(tableToken.getDirName(), TABLE_GONE);
+                    }
+                };
+
+                // First poll observes beta unreplicable while alpha is still uploading.
+                CharSequenceLongHashMap progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(0, progress.size());
+                Assert.assertTrue(state.hasUnreplicablePendingWork());
+                Assert.assertEquals(1L, state.getUnreplicableSequence());
+                Assert.assertFalse(state.isDurableProgressSnapshotFullyUploaded());
+
+                // Pipelined frame 2 arrives while beta is unreplicable and marks the pipeline unresolved.
+                state.markPipelineBrokenByUnreplicableWork();
+                state.markSequenceUnresolved(2L);
+                Assert.assertTrue(state.hasUnresolvedSequence());
+                Assert.assertTrue(state.isPipelineBrokenByUnreplicableWork());
+
+                // While beta is still unreplicable, re-collecting keeps beta recorded as unreplicable.
+                state.collectDurableProgress(registry);
+                Assert.assertTrue(state.hasUnreplicablePendingWork());
+                Assert.assertEquals(1L, state.getUnreplicableSequence());
+                Assert.assertFalse(state.isDurableProgressSnapshotFullyUploaded());
+
+                // beta recovers (ceiling lifted) while still uploading: unreplicableSequence must clear
+                // immediately even though hasUnresolvedSequence() is true.
+                ceilings.put("beta~1", Long.MAX_VALUE);
+                frontiers.put("beta~1", 0L);
+                state.collectDurableProgress(registry);
+                Assert.assertFalse(
+                        "recovery must clear unreplicableSequence even when hasUnresolvedSequence() is true",
+                        state.hasUnreplicablePendingWork()
+                );
+                Assert.assertEquals(-1L, state.getUnreplicableSequence());
+                Assert.assertFalse(state.isDurableProgressSnapshotFullyUploaded());
+
+                // Both alpha and beta finish uploading: STATUS_DURABLE_ACK covers both and no
+                // unreplicable work remains.
+                frontiers.put("alpha~1", 1L);
+                frontiers.put("beta~1", 1L);
+                progress = state.collectDurableProgress(registry);
+                Assert.assertEquals(2, progress.size());
+                Assert.assertEquals(1L, progress.get("alpha"));
+                Assert.assertEquals(1L, progress.get("beta"));
+                Assert.assertFalse(state.hasUnreplicablePendingWork());
+                Assert.assertEquals(-1L, state.getUnreplicableSequence());
+                Assert.assertTrue(state.isDurableProgressSnapshotFullyUploaded());
+
+                state.onDurableAckSent();
+                Assert.assertFalse(state.hasPendingDurableWork());
+            } finally {
+                state.onDisconnected();
+                state.close();
+            }
+        });
+    }
+
+    @Test
+    public void testCommittedSeqTxnsBoundedUnderStalledUploads() throws Exception {
+        assertMemoryLeak(() -> {
+            LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, lineConfig);
+            try {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                state.setDurableAckEnabled(true);
+                state.setDurableAckTiers(DurabilityTier.REPLICATED);
+                FakeConsumerTudCache fake = installFakeTudCache(state, engine, lineConfig);
+
+                final int totalCommits = 5_000;
+                for (int i = 1; i <= totalCommits; i++) {
+                    final long seq = state.nextMessageSequence();
+                    fake.queueCommit(new String[]{"bounded_t"}, new String[]{"bounded_t~1"}, new long[]{i});
+                    state.commit();
+                    state.setHighestProcessedSequence(seq);
+                    Assert.assertTrue(
+                            "committedSeqTxns must stay bounded under stalled uploads",
+                            state.getCommittedSeqTxnLongCount("bounded_t") <= 2048
+                    );
+                }
+
+                // Detaching at multiple ceilings must find a valid unreplicable sequence without tripping assertions.
+                final long[] frontier = {0L};
+                final long[] ceiling = {0L};
+                final DurableAckRegistry registry = new DurableAckRegistry() {
+                    @Override
+                    public long getLocalDurableSeqTxn(CharSequence tableDirName) {
+                        return -1L;
+                    }
+
+                    @Override
+                    public long getReplicatedDurableCeiling(CharSequence tableDirName) {
+                        return ceiling[0];
+                    }
+
+                    @Override
+                    public long getReplicatedDurableSeqTxn(CharSequence tableDirName) {
+                        return frontier[0];
+                    }
+
+                    @Override
+                    public String getUnreplicableReason(CharSequence tableDirName) {
+                        return "does not replicate to default";
+                    }
+
+                    @Override
+                    public boolean isEnabled() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean isTierSetAvailable(int tiers) {
+                        return true;
+                    }
+
+                    @Override
+                    public void onTableDropped(TableToken tableToken) {
+                    }
+                };
+
+                for (long c : new long[]{0L, 2_500L, totalCommits - 1L}) {
+                    frontier[0] = c;
+                    ceiling[0] = c;
+                    state.collectDurableProgress(registry);
+                    Assert.assertTrue("detach at ceiling " + c + " must report unreplicable work", state.hasUnreplicablePendingWork());
+                    Assert.assertTrue(
+                            "unreplicable sequence must be strictly post-ceiling (never blame already-acked frame < " + c + "), actual=" + state.getUnreplicableSequence(),
+                            state.getUnreplicableSequence() >= c
+                    );
+                    Assert.assertTrue("unreplicable sequence must be <= highest sequence", state.getUnreplicableSequence() <= totalCommits - 1);
+                    TestUtils.assertContains(
+                            state.buildUnreplicableDurableErrorMessage(),
+                            "cannot acknowledge a write as replicated to a table that does not replicate to default [table=bounded_t]"
+                    );
+                }
+
+                // Once uploads catch up to the highest committed txn, pruning clears the list completely.
+                frontier[0] = totalCommits;
+                ceiling[0] = Long.MAX_VALUE;
+                state.collectDurableProgress(registry);
+                state.onDurableAckSent();
+                Assert.assertEquals(0, state.getCommittedSeqTxnLongCount("bounded_t"));
+                Assert.assertFalse(state.hasUnreplicablePendingWork());
+
+                // Sustained lag near the cap (1 commit + 1 durable ack per cycle) stays bounded without thrashing.
+                long nextTxn = totalCommits + 1L;
+                for (int i = 0; i < 1_024; i++) {
+                    final long seq = state.nextMessageSequence();
+                    fake.queueCommit(new String[]{"bounded_t"}, new String[]{"bounded_t~1"}, new long[]{nextTxn++});
+                    state.commit();
+                    state.setHighestProcessedSequence(seq);
+                }
+                for (int i = 0; i < 500; i++) {
+                    frontier[0] = totalCommits + 1L + i;
+                    state.collectDurableProgress(registry);
+                    state.onDurableAckSent();
+                    final long seq = state.nextMessageSequence();
+                    fake.queueCommit(new String[]{"bounded_t"}, new String[]{"bounded_t~1"}, new long[]{nextTxn++});
+                    state.commit();
+                    state.setHighestProcessedSequence(seq);
+                    Assert.assertTrue(state.getCommittedSeqTxnLongCount("bounded_t") <= 2048);
+                }
+                frontier[0] = nextTxn - 1;
+                state.collectDurableProgress(registry);
+                state.onDurableAckSent();
+                Assert.assertEquals(0, state.getCommittedSeqTxnLongCount("bounded_t"));
+            } finally {
+                state.onDisconnected();
+                state.close();
+            }
+        });
+    }
+
+    @Test
     public void testShouldSendAckReturnsFalseWhenSending() throws Exception {
         assertMemoryLeak(() -> {
             LineHttpProcessorConfiguration lineConfig =

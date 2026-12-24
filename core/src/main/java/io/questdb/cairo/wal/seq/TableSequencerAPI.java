@@ -37,6 +37,8 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.pool.ex.PoolClosedException;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.wal.WalSkips;
+import io.questdb.cairo.wal.WalUtils;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -52,7 +54,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
-import java.util.Iterator;
+import java.util.concurrent.locks.Lock;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -121,6 +123,45 @@ public class TableSequencerAPI implements QuietCloseable {
             if (!failedCreate) {
                 throw e;
             }
+        }
+    }
+
+    /**
+     * Closes the table's cached sequencer and evicts it, so that the next use of the sequencer opens the files the
+     * table's directory holds then: for a caller that has replaced the table's directory in place, under the same
+     * token, while the cached sequencer still maps the files it opened before. Waits for the threads that use the
+     * sequencer now and for any in-flight {@code computeIfAbsent} publishing a sequencer into the registry. Keeps
+     * the table's {@link SeqTxnTracker}.
+     */
+    public void evictSequencer(TableToken tableToken) {
+        // Use unconditional remove() rather than get() + remove(k, v): get() is lock-free and returns null
+        // while a concurrent computeIfAbsent() holds a ReservationNode, missing the in-flight open and
+        // letting it publish a stale sequencer after eviction. remove() synchronizes on the bin head
+        // (including ReservationNode), waits for computeIfAbsent() to finish publishing, and atomically
+        // removes the entry before we close it.
+        final TableSequencerImpl sequencer = seqRegistry.remove(tableToken.getDirName());
+        if (sequencer != null && !sequencer.isClosed()) {
+            sequencer.checkClose();
+        }
+    }
+
+    /**
+     * Atomically removes both the table's cached sequencer and its {@link SeqTxnTracker} under the
+     * {@code seqRegistry} bin lock, then closes the evicted sequencer outside the lock. Prevents a
+     * concurrent sequencer open from binding to the old tracker while the old sequencer is closing
+     * and then having that tracker purged underneath it.
+     */
+    public void evictSequencerAndTracker(TableToken tableToken) {
+        final String dirName = tableToken.getDirName();
+        final TableSequencerImpl[] removed = new TableSequencerImpl[1];
+        seqRegistry.compute(dirName, (k, existing) -> {
+            removed[0] = existing;
+            purgeTxnTracker(dirName);
+            return null;
+        });
+        final TableSequencerImpl sequencer = removed[0];
+        if (sequencer != null && !sequencer.isClosed()) {
+            sequencer.checkClose();
         }
     }
 
@@ -354,6 +395,11 @@ public class TableSequencerAPI implements QuietCloseable {
         return seqTxnTracker.initTxns(writerTxn, seqTxn, isSuspended(tableToken));
     }
 
+    public int getCachedSeqPartTxnCount(final TableToken tableToken) {
+        final TableSequencerImpl sequencer = seqRegistry.get(tableToken.getDirName());
+        return sequencer != null ? sequencer.getSeqPartTxnCount() : 0;
+    }
+
     public boolean isSuspended(final TableToken tableToken) {
         return getSeqTxnTracker(tableToken).isSuspended();
     }
@@ -517,14 +563,7 @@ public class TableSequencerAPI implements QuietCloseable {
      */
     @TestOnly
     public void resetForReboot(TableToken tableToken) {
-        final String dirName = tableToken.getDirName();
-        final TableSequencerImpl sequencer = seqRegistry.get(dirName);
-        // An entry closed earlier stays registered otherwise, and getTableSequencerEntry() would spin on it: it
-        // retries a closed entry without counting the attempt.
-        if (sequencer != null && (sequencer.checkClose() || sequencer.isClosed())) {
-            seqRegistry.remove(dirName, sequencer);
-        }
-        purgeTxnTracker(dirName);
+        evictSequencerAndTracker(tableToken);
         // A reboot also discards the old epoch reservations and the scoreboard's monotonic reader floor.
         engine.getTxnScoreboardPool().remove(tableToken);
     }
@@ -586,78 +625,73 @@ public class TableSequencerAPI implements QuietCloseable {
     }
 
     public void resumeTable(TableToken tableToken, long resumeFromTxn) {
-        final SeqTxnTracker tracker = getTxnTracker(tableToken);
-        try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
-            try {
-                // A replica keeps no save point, so the boot arm owes nothing there.
-                final boolean isCompletionOutstanding = tracker.isDurableEpochCompletionRequired()
-                        && engine.getResolvedCommitMode() == CommitMode.ADAPTIVE;
-                // Re-notify an already resumed table too. Ordinary RESUME must not contend with its apply writer.
-                if (!isCompletionOutstanding && (!isSuspended(tableToken) || resumeFromTxn <= 0)) {
-                    // Lift SUSPEND WAL only once the resume is certain, and before the notification, which
-                    // the apply job drops for a table still hard-suspended.
-                    engine.removeWalApplySuspended(tableToken);
-                    sequencer.resumeTable();
-                    return;
-                }
-                final long nextTxn = sequencer.lastTxn() + 1;
-                if (resumeFromTxn > nextTxn) {
-                    throw CairoException.nonCritical().put("resume txn is higher than next available transaction [resumeFromTxn=").put(resumeFromTxn).put(", nextTxn=").put(nextTxn).put(']');
-                }
-            } finally {
-                sequencer.unlockWrite();
-            }
+        if (resumeFromTxn <= 0) {
+            resumeTable0(tableToken, resumeFromTxn);
+            return;
         }
-        // Constructor enrolment, required publication and pooled return may all take the sequencer lock.
-        boolean isCompletingDurableEpoch = false;
-        try (TableWriter writer = engine.getWriter(tableToken, WAL_2_TABLE_RESUME_REASON)) {
+        // The skip mints a transaction on a primary and stays local on a replica. A demote waits for the lock, so a
+        // demoted node cannot write to a log that belongs to the new primary. While a switch is in progress, the node
+        // reads as a replica but may end as a primary, whose replicas would never learn of a local skip.
+        final boolean isReadOnly = engine.isReadOnlyMode();
+        final Lock lock = engine.getRoleSwitchReadLock();
+        lock.lock();
+        try {
+            if (engine.isRoleSwitchInProgress() || engine.isReadOnlyMode() != isReadOnly) {
+                throw CairoException.readOnlyAccess();
+            }
+            // A role switch since the statement was checked may have frozen the table.
+            engine.checkTableWritable(tableToken);
+            engine.fireRoleSwitchMintObserver();
+            resumeTable0(tableToken, resumeFromTxn);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Resumes a table that WAL apply suspended for a transaction it could not apply, when the log has a SKIP record
+     * that came after the failed run looked for one: a replica downloads the record that the primary wrote after both
+     * failed on the transaction. Reads each log record once. Never lifts a suspension that an operator or another
+     * check asked for.
+     */
+    public void resumeTableIfSkipRecorded(TableToken tableToken) {
+        final SeqTxnTracker tracker = getTxnTracker(tableToken);
+        while (true) {
+            final long scannedTxn = tracker.getSkipScanSeqTxn();
+            if (scannedTxn == Long.MAX_VALUE || !tracker.isSuspended() || engine.isWalApplySuspended(tableToken)) {
+                return;
+            }
+            final long writerTxn = tracker.getWriterTxn();
+            boolean hasSkip = false;
+            long maxTxn;
+            try (TransactionLogCursor cursor = getCursor(tableToken, scannedTxn)) {
+                maxTxn = cursor.getMaxTxn();
+                for (long txn = scannedTxn; txn < maxTxn && cursor.hasNext(); txn++) {
+                    hasSkip |= cursor.getWalId() == WalUtils.SKIP_WAL_ID && WalSkips.getSkipTo(cursor) > writerTxn;
+                }
+            }
             try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
                 try {
-                    if (resumeFromTxn > 0 && isSuspended(tableToken) && resumeFromTxn - 1 > writer.getAppliedSeqTxn()) {
-                        if (writer.isEnrolledAdaptive() && engine.getResolvedCommitMode() == CommitMode.ADAPTIVE) {
-                            tracker.setDurableEpochCompletionRequired(true);
-                        }
-                        tracker.recordWalSkip(resumeFromTxn - 1);
-                        // This _txn-only commit is serialized with other RESUMEs; it does not publish an epoch.
-                        writer.skipWalTransactions(resumeFromTxn - 1);
+                    if (tracker.getSkipScanSeqTxn() != scannedTxn) {
+                        // Another call read a part of the log, or the table was resumed and failed again. No later call
+                        // has to come for the records after the new position.
+                        continue;
                     }
+                    if (!tracker.isSuspended()) {
+                        return;
+                    }
+                    tracker.setSkipScanSeqTxn(Math.max(scannedTxn, maxTxn));
+                    if (hasSkip && !engine.isWalApplySuspended(tableToken)) {
+                        LOG.info().$("resuming table, its failed transaction was skipped [table=").$(tableToken).I$();
+                        // Without the notification first, as resumeTable() has it: the apply job may take it at once.
+                        tracker.setUnsuspended();
+                        engine.notifyWalTxnCommitted(tableToken);
+                    }
+                    return;
                 } finally {
                     sequencer.unlockWrite();
                 }
             }
-            isCompletingDurableEpoch = true;
-            writer.completeDurableEpochAfter("resume wal");
-            isCompletingDurableEpoch = false;
-            try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
-                try {
-                    engine.removeWalApplySuspended(tableToken);
-                    sequencer.resumeTable();
-                } finally {
-                    sequencer.unlockWrite();
-                }
-            }
-        } catch (EntryUnavailableException busy) {
-            // Another thread holds the writer and nothing was attempted: the suspension, its reason and
-            // its write denial stay as they were, and the caller retries.
-            throw busy;
-        } catch (CairoException e) {
-            if (engine.isDataSyncFailureFatal(e)) {
-                engine.handleDataSyncFailure(e);
-            }
-            // A suspended table keeps the reason it was suspended for. A running one (in practice an ADAPTIVE table
-            // with a completion outstanding) is suspended with the tag the apply job would give the same failure
-            // (ApplyWal2TableJob.handleWalApplyFailure).
-            if (!isSuspended(tableToken)) {
-                final ErrorTag errorTag = e.isOutOfMemory() ? ErrorTag.OUT_OF_MEMORY : ErrorTag.resolveTag(e.getErrno());
-                suspendTable(tableToken, errorTag, e.getFlyweightMessage().toString());
-            }
-            if (isCompletingDurableEpoch) {
-                throw CairoException.critical(e.getErrno())
-                        .put("could not take the durable epoch the table owes, the table stays suspended; retry RESUME WAL [table=")
-                        .put(tableToken.getTableName()).put(", reason=").put(e.getFlyweightMessage()).put(']');
-            }
-            // Opening the writer, the skip and the resume fail with their own error, errno and severity.
-            throw e;
         }
     }
 
@@ -832,26 +866,131 @@ public class TableSequencerAPI implements QuietCloseable {
         return lastTxn;
     }
 
+    // Writes the SKIP record of a RESUME WAL FROM TXN that skips up to skipTo, and returns the transaction to skip to:
+    // WAL apply skips the rest, after it checked the SKIP record of an earlier call that is in the way. The operator
+    // gives up the first transaction even if it is such a record.
+    // The record goes first: when the node stops before the table skips, WAL apply finds the record and skips.
+    private long recordSkip(TableSequencerImpl sequencer, TableWriter writer, long skipTo) {
+        final long appliedSeqTxn = writer.getAppliedSeqTxn();
+        if (engine.isReadOnlyMode()) {
+            // The log of a replica is the primary's: the skip stays local, as the resume does.
+            return skipTo;
+        }
+        // Do not record again what a call that stopped halfway, or failed to skip, has recorded.
+        try (TransactionLogCursor cursor = sequencer.getTransactionLogCursor(appliedSeqTxn)) {
+            writer.readWalSkips(cursor);
+        }
+        final long recordedTo = writer.getWalSkipEnd(appliedSeqTxn + 1);
+        if (recordedTo >= skipTo) {
+            return writer.getWalSkipStop(appliedSeqTxn + 1, recordedTo);
+        }
+        sequencer.nextSkipTxn(recordedTo + 1, skipTo);
+        try (TransactionLogCursor cursor = sequencer.getTransactionLogCursor(appliedSeqTxn)) {
+            writer.readWalSkips(cursor);
+        }
+        assert writer.getWalSkipEnd(appliedSeqTxn + 1) >= skipTo;
+        return writer.getWalSkipStop(appliedSeqTxn + 1, skipTo);
+    }
+
     private boolean releaseEntries(long deadline) {
         if (seqRegistry.isEmpty()) {
             // nothing to release
             return true;
         }
         boolean removed = false;
-        final Iterator<CharSequence> iterator = seqRegistry.keySet().iterator();
-        while (iterator.hasNext()) {
-            final CharSequence tableDir = iterator.next();
+        for (CharSequence tableDir : seqRegistry.keySet()) {
             final TableSequencerImpl sequencer = seqRegistry.get(tableDir);
             if (sequencer != null && deadline >= sequencer.releaseTime && !sequencer.isClosed()) {
-                // Remove from registry only if this thread closed the instance
+                // Remove from registry only if this thread closed the instance and the entry still points to it.
                 if (sequencer.checkClose()) {
                     LOG.debug().$("releasing idle table sequencer [tableDir=").$safe(tableDir).I$();
-                    iterator.remove();
+                    seqRegistry.remove(tableDir, sequencer);
                     removed = true;
                 }
             }
         }
         return removed;
+    }
+
+    private void resumeTable0(TableToken tableToken, long resumeFromTxn) {
+        final SeqTxnTracker tracker = getTxnTracker(tableToken);
+        try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
+            try {
+                // A replica keeps no save point, so the boot arm owes nothing there.
+                final boolean isCompletionOutstanding = tracker.isDurableEpochCompletionRequired()
+                        && engine.getResolvedCommitMode() == CommitMode.ADAPTIVE;
+                // Re-notify an already resumed table too. Ordinary RESUME must not contend with its apply writer.
+                if (!isCompletionOutstanding && (!isSuspended(tableToken) || resumeFromTxn <= 0)) {
+                    // Lift SUSPEND WAL only once the resume is certain, and before the notification, which
+                    // the apply job drops for a table still hard-suspended.
+                    engine.removeWalApplySuspended(tableToken);
+                    sequencer.resumeTable();
+                    return;
+                }
+                final long nextTxn = sequencer.lastTxn() + 1;
+                if (resumeFromTxn > nextTxn) {
+                    throw CairoException.nonCritical().put("resume txn is higher than next available transaction [resumeFromTxn=").put(resumeFromTxn).put(", nextTxn=").put(nextTxn).put(']');
+                }
+            } finally {
+                sequencer.unlockWrite();
+            }
+        }
+        // Constructor enrolment, required publication and pooled return may all take the sequencer lock.
+        boolean isCompletingDurableEpoch = false;
+        try (TableWriter writer = engine.getWriter(tableToken, WAL_2_TABLE_RESUME_REASON)) {
+            if (resumeFromTxn - 1 > writer.getAppliedSeqTxn()) {
+                // Not under the sequencer lock, where it would hold up the table's commits.
+                writer.commitWalLag(tracker.getMemPressureControl());
+            }
+            try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
+                try {
+                    if (resumeFromTxn > 0 && isSuspended(tableToken) && resumeFromTxn - 1 > writer.getAppliedSeqTxn()) {
+                        final long skipTo = recordSkip(sequencer, writer, resumeFromTxn - 1);
+                        if (writer.isEnrolledAdaptive() && engine.getResolvedCommitMode() == CommitMode.ADAPTIVE) {
+                            tracker.setDurableEpochCompletionRequired(true);
+                        }
+                        tracker.recordWalSkip(skipTo);
+                        // This _txn-only commit is serialized with other RESUMEs; it does not publish an epoch.
+                        writer.skipWalTransactions(skipTo);
+                    }
+                } finally {
+                    sequencer.unlockWrite();
+                }
+            }
+            isCompletingDurableEpoch = true;
+            writer.completeDurableEpochAfter("resume wal");
+            isCompletingDurableEpoch = false;
+            try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
+                try {
+                    engine.removeWalApplySuspended(tableToken);
+                    sequencer.resumeTable();
+                } finally {
+                    sequencer.unlockWrite();
+                }
+            }
+        } catch (EntryUnavailableException busy) {
+            // Another thread holds the writer and nothing was attempted: the suspension, its reason and
+            // its write denial stay as they were, and the caller retries.
+            throw busy;
+        } catch (CairoException e) {
+            if (engine.isDataSyncFailureFatal(e)) {
+                engine.handleDataSyncFailure(e);
+            }
+            // A suspended table keeps the reason it was suspended for. A running one (in practice an ADAPTIVE table
+            // with a completion outstanding) is suspended with the tag the apply job would give the same failure
+            // (ApplyWal2TableJob.handleWalApplyFailure).
+            if (!isSuspended(tableToken)) {
+                final ErrorTag errorTag = e.isOutOfMemory() ? ErrorTag.OUT_OF_MEMORY : ErrorTag.resolveTag(e.getErrno());
+                suspendTable(tableToken, errorTag, e.getFlyweightMessage().toString());
+            }
+            if (isCompletingDurableEpoch) {
+                throw CairoException.critical(e.getErrno())
+                        .put("could not take the durable epoch the table owes, the table stays suspended; retry RESUME WAL [table=")
+                        .put(tableToken.getTableName()).put(", reason=").put(e.getFlyweightMessage()).put(']');
+            }
+            // Opening the writer, the skip and the resume fail with their own error, errno and severity.
+            throw e;
+        }
     }
 
     private void throwIfClosed() {

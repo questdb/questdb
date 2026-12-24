@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.wal.seq;
 
+import io.questdb.cairo.BinaryAlterSerializer;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
@@ -72,7 +73,7 @@ public class TableTransactionLog implements Closeable {
     private final MemoryCMARW txnMetaMemIndex = Vm.getCMARWInstance();
     private final WalDirectoryPolicy walDirectoryPolicy;
     private volatile long lastTxn = -1;
-    private TableTransactionLogFile txnLogFile;
+    private volatile TableTransactionLogFile txnLogFile;
 
     /**
      * @param committedTableTxn one read of the table's {@code _txn}, asked only when an open finds a torn record: its
@@ -131,6 +132,25 @@ public class TableTransactionLog implements Closeable {
             );
             default -> true;
         };
+    }
+
+    /**
+     * Opens the metadata changes kept in a sequencer directory that no sequencer of this node holds, such as a
+     * copy of another node's table definition: the changes from structure version 0 up to
+     * {@code structureVersionHi}, which the caller takes from that table's transaction log, as the directory may
+     * hold changes that were never committed. The caller closes the returned log.
+     *
+     * @param seqDirPath the directory holding the {@code _txnlog.meta.i} and {@code _txnlog.meta.d} files
+     */
+    public static TableMetadataChangeLog openMetadataChangeLog(FilesFacade ff, Path seqDirPath, long structureVersionHi) {
+        final TableMetadataChangeLogImpl changeLog = new TableMetadataChangeLogImpl();
+        try {
+            changeLog.of(ff, 0, new BinaryAlterSerializer(), seqDirPath, structureVersionHi, false);
+        } catch (Throwable th) {
+            changeLog.close();
+            throw th;
+        }
+        return changeLog;
     }
 
     public static long readMaxStructureVersion(FilesFacade ff, Path path) {
@@ -193,17 +213,100 @@ public class TableTransactionLog implements Closeable {
     public void open(Path path) {
         if (rootPath.size() == 0) {
             assert txnLogFile == null;
-            rootPath.put(path);
+            final int pathLen = path.size();
+            try {
+                rootPath.put(path);
 
-            txnLogFile = openTxnFile(path, configuration, walDirectoryPolicy, durabilityPolicy, committedTableTxn);
-            long maxStructureVersion = txnLogFile.open(path);
+                txnLogFile = openTxnFile(path, configuration, walDirectoryPolicy, durabilityPolicy, committedTableTxn);
+                long maxStructureVersion = txnLogFile.open(path);
 
-            openFiles(path);
-            maxMetadataVersion.set(maxStructureVersion);
-            long structureAppendOffset = maxStructureVersion * Long.BYTES;
-            long txnMetaMemSize = txnMetaMemIndex.getLong(structureAppendOffset);
-            txnMetaMemIndex.jumpTo(structureAppendOffset + Long.BYTES);
-            txnMetaMem.jumpTo(txnMetaMemSize);
+                if (maxStructureVersion < 0 || maxStructureVersion > (Long.MAX_VALUE / Long.BYTES) - 1) {
+                    throw CairoException.critical(0)
+                            .put("corrupt transaction metadata index [path=").put(path)
+                            .put(", maxStructureVersion=").put(maxStructureVersion)
+                            .put(']');
+                }
+
+                // Validate _txnlog.meta.i and _txnlog.meta.d existence and sizes before calling
+                // openSmallFile (which maps RW and extends missing/0-byte files to a page of zeros).
+                final long structureAppendOffset = maxStructureVersion * Long.BYTES;
+                final long requiredIndexSize = structureAppendOffset + Long.BYTES;
+                path.concat(TXNLOG_FILE_NAME_META_INX);
+                final boolean metaInxExists = ff.exists(path.$());
+                final int metaInxErrno = metaInxExists ? 0 : ff.errno();
+                final long indexFileLen = metaInxExists ? ff.length(path.$()) : -1L;
+                path.trimTo(pathLen);
+
+                path.concat(TXNLOG_FILE_NAME_META_VAR);
+                final boolean metaVarExists = ff.exists(path.$());
+                final int metaVarErrno = metaVarExists ? 0 : ff.errno();
+                final long metaFileLen = metaVarExists ? ff.length(path.$()) : -1L;
+                path.trimTo(pathLen);
+
+                if (maxStructureVersion == 0 && !metaInxExists && !metaVarExists) {
+                    // Freshly seeded structureVersion == 0 sequencer directories (for example,
+                    // remote table seeds that strip untrusted source change logs) legitimately
+                    // omit both files; initialize clean empty metadata change log files.
+                    openFiles(path);
+                    txnMetaMem.jumpTo(0L);
+                    txnMetaMem.sync(false);
+                    txnMetaMemIndex.jumpTo(0L);
+                    txnMetaMemIndex.putLong(0L);
+                    txnMetaMemIndex.sync(false);
+                    maxMetadataVersion.set(0L);
+                } else {
+                    if (!metaInxExists) {
+                        throw CairoException.critical(metaInxErrno)
+                                .put("missing transaction metadata index [path=").put(path)
+                                .put(", maxStructureVersion=").put(maxStructureVersion)
+                                .put(']');
+                    }
+                    if (indexFileLen < requiredIndexSize) {
+                        throw CairoException.critical(0)
+                                .put("corrupt transaction metadata index [path=").put(path)
+                                .put(", maxStructureVersion=").put(maxStructureVersion)
+                                .put(", indexSize=").put(indexFileLen)
+                                .put(']');
+                    }
+                    if (!metaVarExists) {
+                        throw CairoException.critical(metaVarErrno)
+                                .put("missing transaction metadata file [path=").put(path)
+                                .put(", maxStructureVersion=").put(maxStructureVersion)
+                                .put(']');
+                    }
+                    if (metaFileLen < 0) {
+                        throw CairoException.critical(0)
+                                .put("corrupt transaction metadata file [path=").put(path)
+                                .put(", maxStructureVersion=").put(maxStructureVersion)
+                                .put(", metaSize=").put(metaFileLen)
+                                .put(']');
+                    }
+
+                    // _txnlog.meta.i is verified to exist with indexFileLen >= 8, so openSmallFile maps
+                    // it directly without creating or extending the file, and opens it exactly once.
+                    openSmallFile(ff, path, pathLen, txnMetaMemIndex, TXNLOG_FILE_NAME_META_INX, MemoryTag.MMAP_TX_LOG);
+                    final long txnMetaMemSize = txnMetaMemIndex.getLong(structureAppendOffset);
+                    if (txnMetaMemSize < 0
+                            || txnMetaMemSize > metaFileLen
+                            || (maxStructureVersion > 0 && txnMetaMemSize == 0)) {
+                        throw CairoException.critical(0)
+                                .put("corrupt transaction metadata offset [path=").put(path)
+                                .put(", maxStructureVersion=").put(maxStructureVersion)
+                                .put(", txnMetaMemSize=").put(txnMetaMemSize)
+                                .put(", metaSize=").put(metaFileLen)
+                                .put(']');
+                    }
+
+                    openSmallFile(ff, path, pathLen, txnMetaMem, TXNLOG_FILE_NAME_META_VAR, MemoryTag.MMAP_TX_LOG);
+                    maxMetadataVersion.set(maxStructureVersion);
+                    txnMetaMemIndex.jumpTo(requiredIndexSize);
+                    txnMetaMem.jumpTo(txnMetaMemSize);
+                }
+            } catch (Throwable th) {
+                path.trimTo(pathLen);
+                close();
+                throw th;
+            }
         } else {
             assert Utf8s.equals(path, rootPath);
         }
@@ -398,6 +501,11 @@ public class TableTransactionLog implements Closeable {
                 configuration.getBypassWalFdCache()
         );
         return cursor;
+    }
+
+    int getPartTransactionCount() {
+        final TableTransactionLogFile file = this.txnLogFile;
+        return file != null ? file.getPartTransactionCount() : 0;
     }
 
     boolean isDropped() {

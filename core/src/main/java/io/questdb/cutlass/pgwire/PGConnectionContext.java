@@ -372,6 +372,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
         final int index = pendingWriters.keyIndex(tableToken);
         if (index < 0) {
+            engine.checkTableWritable(tableToken);
             return pendingWriters.valueAt(index);
         }
         return engine.getTableWriterAPI(tableToken, lockReason);

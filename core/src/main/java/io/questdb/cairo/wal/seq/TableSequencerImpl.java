@@ -35,6 +35,7 @@ import io.questdb.cairo.DurableEpochManifest;
 import io.questdb.cairo.IDGenerator;
 import io.questdb.cairo.IDGeneratorFactory;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableDefinitionExtension;
 import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -124,7 +125,7 @@ public class TableSequencerImpl implements TableSequencer {
                 writeLock();
                 try {
                     final long timestamp = microClock.getTicks();
-                    createSequencerFiles(configuration, walDirectoryPolicy, metadata, tableTransactionLog, path, rootLen, tableStruct, tableToken, tableId, timestamp);
+                    createSequencerFiles(configuration, walDirectoryPolicy, engine.getTableDefinitionExtension(), metadata, tableTransactionLog, path, rootLen, tableStruct, tableToken, tableId, timestamp);
                     engine.getWalListener().tableCreated(tableToken, timestamp);
                 } finally {
                     unlockWrite();
@@ -208,6 +209,7 @@ public class TableSequencerImpl implements TableSequencer {
             createSequencerFiles(
                     configuration,
                     walDirectoryPolicy,
+                    TableDefinitionExtension.NONE,
                     metadata,
                     tableTransactionLog,
                     path,
@@ -430,6 +432,10 @@ public class TableSequencerImpl implements TableSequencer {
         return coveredSeqTxn;
     }
 
+    int getSeqPartTxnCount() {
+        return tableTransactionLog.getPartTransactionCount();
+    }
+
     public boolean isDistressed() {
         return distressed;
     }
@@ -445,6 +451,61 @@ public class TableSequencerImpl implements TableSequencer {
 
     public boolean metadataMatches(long structureVersion) {
         return metadata.getMetadataVersion() == structureVersion;
+    }
+
+    /**
+     * Appends the record that makes every node skip the transactions {@code [from, to]}, the last of which is in the
+     * log already. Durable at the configured grade when it returns.
+     *
+     * @return the record's seqTxn
+     */
+    public long nextSkipTxn(long from, long to) {
+        assert !closed;
+        checkDropped();
+        final long txn = tableTransactionLog.lastTxn() + 1;
+        if (from < 1 || to < from || to >= txn || txn - from > Integer.MAX_VALUE) {
+            throw CairoException.nonCritical().put("invalid range of transactions to skip [table=").put(tableToken)
+                    .put(", from=").put(from)
+                    .put(", to=").put(to)
+                    .put(", nextTxn=").put(txn)
+                    .put(']');
+        }
+        final long timestamp = microClock.getTicks();
+        try {
+            // Local commits keep the configured grade, including on a replica.
+            final CairoConfiguration configuration = engine.getConfiguration();
+            final int commitMode = configuration.getCommitMode();
+            final boolean isDurableMode = commitMode == CommitMode.ADAPTIVE || commitMode == CommitMode.SYNC;
+            // Orphaned pins registered by now are covered by the flush of this record.
+            final long orphanSweepMark = isDurableMode ? seqTxnTracker.snapshotOrphanSweepMark() : 0;
+            final long appendedTxn = tableTransactionLog.addEntry(
+                    getStructureVersion(),
+                    WalUtils.SKIP_WAL_ID,
+                    (int) (txn - from),
+                    (int) (txn - to),
+                    timestamp,
+                    0,
+                    0,
+                    0
+            );
+            assert appendedTxn == txn;
+            // Group commit leaves the log's flush to the next batch, and the skip must not commit before its record.
+            if (commitMode == CommitMode.ADAPTIVE && configuration.getAdaptiveCommitGroupWindowUs() > 0) {
+                fdatasyncTxnLog();
+            }
+            if (isDurableMode && !seqTxnTracker.isDurableFrontierFenced()) {
+                seqTxnTracker.markWriterDurable(STRUCTURAL_CHANGE_WAL_ID, orphanSweepMark, txn);
+            }
+        } catch (Throwable th) {
+            distressed = true;
+            seqTxnTracker.fenceDurableFrontier(th);
+            // A failed flush stops the engine, as on the commit path.
+            engine.handleDataSyncFailure(th);
+            throw th;
+        }
+        notifyTxnCommitted(txn);
+        engine.getWalListener().nonDataTxnCommitted(tableToken, txn, timestamp);
+        return txn;
     }
 
     @Override
@@ -630,6 +691,7 @@ public class TableSequencerImpl implements TableSequencer {
     private static void createSequencerFiles(
             CairoConfiguration configuration,
             WalDirectoryPolicy walDirectoryPolicy,
+            TableDefinitionExtension definitionExtension,
             SequencerMetadata metadata,
             TableTransactionLog tableTransactionLog,
             Path path,
@@ -646,6 +708,9 @@ public class TableSequencerImpl implements TableSequencer {
         walDirectoryPolicy.initDirectory(path, tableToken);
         path.trimTo(rootLen);
         metadata.create(tableStruct, tableToken, path, rootLen, tableId);
+        // The sequencer copy of the extension's definition travels with the sequencer metadata.
+        // Written before the flush below covers it.
+        definitionExtension.writeDefinitionFiles(ff, path, rootLen, tableToken, tableStruct, configuration.getCommitMode());
         tableTransactionLog.create(path, timestamp);
         // The WAL id counter, created and sized as its generator's first open would, so the flush below covers its
         // entry: a counter lost to a power loss starts again from 0 and hands out WAL ids the log already names.

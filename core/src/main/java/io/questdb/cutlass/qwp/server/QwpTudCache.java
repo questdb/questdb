@@ -688,6 +688,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             if (!isTableTokenStale(tud)) {
                 try {
                     throwIfWriterDistressed(tud);
+                    engine.checkTableWritable(tud.getTableToken());
                     applyPendingStructureChanges(tud);
                 } catch (Throwable th) {
                     // Two ways to get here. (1) The writer is distressed, by an

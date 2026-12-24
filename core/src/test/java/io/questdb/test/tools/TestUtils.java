@@ -1805,7 +1805,8 @@ public final class TestUtils {
                         configuration,
                         token,
                         timestampType,
-                        structure.getPartitionBy()
+                        structure.getPartitionBy(),
+                        engine.getTableDefinitionExtension()
                 );
             }
         }

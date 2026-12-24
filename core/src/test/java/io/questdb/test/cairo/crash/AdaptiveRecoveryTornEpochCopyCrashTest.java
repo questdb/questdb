@@ -1167,7 +1167,7 @@ public class AdaptiveRecoveryTornEpochCopyCrashTest extends AbstractAdaptiveCras
             tx.ofRO(path.trimTo(rootLen).concat(TableUtils.TXN_FILE_NAME).$(), ColumnType.TIMESTAMP_MICRO, PartitionBy.DAY);
             Assert.assertTrue(tx.unsafeLoadAll());
             DurableEpochManifest.write(engine.getConfiguration(), token, path.trimTo(rootLen), rootLen, generation,
-                    tx.getSeqTxn(), tx.getTxn(), tx.getColumnVersion(), tx.getMetadataVersion());
+                    tx.getSeqTxn(), tx.getTxn(), tx.getColumnVersion(), tx.getMetadataVersion(), null);
             // Corrupt only the header, without a writable mapping's page-rounded file resize.
             fd = ff.openRW(path.trimTo(rootLen).concat(DurableEpochManifest.FILE_NAME).put('.').put(generation).$(), 0);
             Assert.assertTrue(fd >= 0);

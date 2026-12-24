@@ -699,7 +699,7 @@ public class LiveViewWalAndLeadRegressionTest extends AbstractLiveViewTest {
     private LiveViewRefreshJob newReplicaRefreshJob() {
         return new LiveViewRefreshJob(0, engine, 1) {
             @Override
-            protected boolean prefersAppliedBaseRefresh() {
+            protected boolean prefersAppliedBaseRefresh(TableToken baseTableToken) {
                 return true;
             }
         };

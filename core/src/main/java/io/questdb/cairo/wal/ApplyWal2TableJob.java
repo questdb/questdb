@@ -59,6 +59,7 @@ import io.questdb.cairo.wal.seq.TableWriterPressureControlImpl;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
+import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -73,6 +74,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.microtime.Micros;
@@ -131,6 +133,8 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
     // Read once by applyOutstandingWalTransactions right after processWalCommit returns.
     private boolean lastCommitDiverged;
     private long lastAttemptSeqTxn;
+    // The last log record that the current run checked for being a SKIP record, Long.MAX_VALUE before it checked any.
+    private long lastSkipScanSeqTxn;
     private long lastCommittedRows;
     // The union of the base ranges, inclusive, that the ATTACH PARTITION and UPDATE operations of the current apply
     // batch changed, and the seqTxn of the newest of them; LONG_NULL while the batch has none. The WAL interval scan
@@ -186,8 +190,14 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         close();
     }
 
-    private static long calculateSkipTransactionCount(TableToken tableToken, long initialSeqTxn, WalTxnDetails walTxnDetails) {
-        // Check all future transactions to see if any fully replace this transaction's range or table is truncated
+    private static long calculateSkipTransactionCount(
+            TableToken tableToken,
+            long initialSeqTxn,
+            WalTxnDetails walTxnDetails
+    ) {
+        // Check all future transactions to see if any fully replace this transaction's range or table is truncated.
+        // A transaction that RESUME WAL FROM TXN skipped never applies, so it replaces and truncates nothing: it
+        // loads as a non-data record, see WalTxnDetails.
         final long lastSeqTxn = walTxnDetails.getLastSeqTxn();
         // Loop-invariant for the whole scan; hoisted out of the inner loop below.
         final boolean isMatView = tableToken.isMatView();
@@ -271,8 +281,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     break;
                 }
 
-                // If the future transaction is a replace range operation
-                if (dedupModeOf(futureTypeAndFlags) == WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE) {
+                // If the future transaction is a replace range operation.
+                // Exclude REMOTE_DATA: a future REMOTE_DATA replace-range txn may itself be
+                // skipped as an already-applied duplicate, so letting it skip earlier txns
+                // would silently drop data.
+                if (futureType != REMOTE_DATA && dedupModeOf(futureTypeAndFlags) == WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE) {
                     long futureRangeTsLo = walTxnDetails.getReplaceRangeTsLow(futureSeqTxn);
                     long futureRangeTsHi = walTxnDetails.getReplaceRangeTsHi(futureSeqTxn);
 
@@ -328,10 +341,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         // Skipping the entry (rather than bailing out of the sweep) keeps `allClean`
                         // true, so `_txn`/`_meta` are still removed below - WalPurgeJob reclaims the dir,
                         // markers included, only once the table no longer looks like it exists.
+                        // The extension's definition files stay too: they say where the table's WAL goes,
+                        // which the drop has yet to reach. WalPurgeJob removes them with the directory.
                         if (CairoKeywords.isTxn(pUtf8NameZ)
                                 || CairoKeywords.isMeta(pUtf8NameZ)
                                 || CairoKeywords.isRebaseMarker(pUtf8NameZ)
-                                || matchesWalLock(tempPath)) {
+                                || matchesWalLock(tempPath)
+                                || isDefinitionFile(engine, tempPath, rootLen + 1)) {
                             continue;
                         }
 
@@ -371,6 +387,17 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
 
     private static int frozenBoundaryLimitHoursOrMonths(@Nullable MatViewState state) {
         return state != null ? state.getLastRefreshFrozenBoundaryLimitHoursOrMonths() : 0;
+    }
+
+    // Whether the file name that path holds from nameLo on is one of the extension's definition files
+    private static boolean isDefinitionFile(CairoEngine engine, Path path, int nameLo) {
+        final ReadOnlyObjList<String> fileNames = engine.getTableDefinitionExtension().getDefinitionFileNames();
+        for (int i = 0, n = fileNames.size(); i < n; i++) {
+            if (Utf8s.equalsAscii(fileNames.getQuick(i), path, nameLo, path.size())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean matchesWalLock(Utf8Sequence name) {
@@ -551,11 +578,18 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     WHILE_TRANSACTION_CURSOR:
                     while (!isTerminating && ((finishedAll = microClock.getTicks() <= timeLimit) || firstRun) && transactionLogCursor.hasNext()) {
                         firstRun = false;
+                        if (writer.isAdaptiveFormatUpgradeNeeded()) {
+                            writer.completeAdaptiveFormatUpgrade();
+                        }
+                        final long seqTxn = transactionLogCursor.getTxn();
+                        if (writer.readWalSkips(transactionLogCursor)) {
+                            transactionLogCursor.setPosition(seqTxn - 1);
+                            transactionLogCursor.hasNext();
+                        }
                         final int walId = transactionLogCursor.getWalId();
                         final int segmentId = transactionLogCursor.getSegmentId();
                         final long segmentTxn = transactionLogCursor.getSegmentTxn();
                         final long commitTimestamp = transactionLogCursor.getCommitTimestamp();
-                        final long seqTxn = transactionLogCursor.getTxn();
 
                         lastAttemptSeqTxn = seqTxn;
                         pressureControl.onApplyStart();
@@ -563,6 +597,28 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                             throw CairoException.critical(0)
                                     .put("unexpected sequencer transaction, expected ").put(writer.getAppliedSeqTxn() + 1)
                                     .put(" but was ").put(seqTxn);
+                        }
+
+                        final long skipEnd = walId == SKIP_WAL_ID
+                                ? seqTxn - 1
+                                : writer.getWalSkipStop(seqTxn, writer.getWalSkipEnd(seqTxn));
+                        if (skipEnd >= seqTxn) {
+                            // Whatever the transactions are, data, SQL or structural changes, as the primary did
+                            // when it recorded the skip.
+                            if (writer.hasWalLag()) {
+                                writer.commitWalLag(pressureControl);
+                            }
+                            seqTxnTracker.recordWalSkip(skipEnd);
+                            writer.skipWalTransactions(skipEnd);
+                            transactionLogCursor.setPosition(skipEnd);
+                            seqTxnTracker.recordApplied(seqTxn, skipEnd, true);
+                            iTransaction += (int) (skipEnd - seqTxn + 1);
+                            LOG.info().$("skipped transactions of RESUME WAL FROM TXN [table=").$(writer.getTableToken())
+                                    .$(", from=").$(seqTxn)
+                                    .$(", to=").$(skipEnd)
+                                    .I$();
+                            isTerminating = runStatus.isTerminating();
+                            continue;
                         }
 
                         switch (walId) {
@@ -600,12 +656,29 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                     writer.setSeqTxn(seqTxn);
                                     try {
                                         final TableMetadataChange metadataChangeOp = structuralChangeCursor.next();
+                                        final boolean hasRemoteAlter = metadataChangeOp instanceof AlterOperation alterOp
+                                                && alterOp.getRemoteSourceTxn() >= 0;
+                                        if (hasRemoteAlter) {
+                                            final AlterOperation alterOp = (AlterOperation) metadataChangeOp;
+                                            writer.stageRemoteSourceTxnCommitAction(
+                                                    seqTxn,
+                                                    alterOp.getRemoteSourceEpoch(),
+                                                    alterOp.getRemoteSourceTxn(),
+                                                    Numbers.LONG_NULL
+                                            );
+                                        }
                                         // A column change under the name of a zero-argument function can switch a
                                         // dependent mat view's bare name between a column and a call. The guard
                                         // publishes such a view's invalidation before the change applies, so no
                                         // refresh whose base reader sees the change compiles the switched reading.
                                         matViewBareNameGuard.beforeColumnChange(writer.getTableToken(), metadataChangeOp, seqTxn);
-                                        metadataChangeOp.apply(writer, true);
+                                        try {
+                                            metadataChangeOp.apply(writer, true);
+                                        } finally {
+                                            if (hasRemoteAlter) {
+                                                writer.clearPendingPreTxnCommitAction();
+                                            }
+                                        }
                                         // A view created, or given a new SQL, while the change applied missed the
                                         // guard's check above, and its refreshes may have read the base without
                                         // the change: the guard checks it now that the change is visible.
@@ -648,6 +721,19 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 purgeTableFiles(tableToken, writer, engine, tempPath);
                                 return;
 
+                            case SKIP_WAL_ID:
+                                if (writer.hasWalLag()) {
+                                    writer.commitWalLag(pressureControl);
+                                }
+                                writer.applyWalSkip(
+                                        seqTxn,
+                                        WalSkips.getSkipFrom(transactionLogCursor),
+                                        WalSkips.getSkipTo(transactionLogCursor)
+                                );
+                                seqTxnTracker.recordApplied(seqTxn, seqTxn, false);
+                                iTransaction++;
+                                break;
+
                             case 0:
                                 throw CairoException.critical(0)
                                         .put("broken table transaction record in sequencer log, walId cannot be 0 [table=")
@@ -655,7 +741,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
 
                             default:
                                 // Always set full path when using thread static path
-                                operationExecutor.setNowAndFixClock(commitTimestamp, writer.getTimestampType());
+                                final int timestampType = writer.getTimestampType();
+                                operationExecutor.setNowAndFixClock(
+                                        ColumnType.getTimestampDriver(timestampType).fromMicros(commitTimestamp),
+                                        timestampType
+                                );
                                 tempPath.of(engine.getConfiguration().getDbRoot()).concat(tableToken).slash().putAscii(WAL_NAME_BASE).put(walId).slash().put(segmentId);
                                 final long start = microClock.getTicks();
 
@@ -672,11 +762,17 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                     transactionLogCursor.setPosition(seqTxn);
                                 }
 
+                                if (writer.getWalSkipEnd(seqTxn) >= seqTxn) {
+                                    // The read above found the SKIP record of this transaction.
+                                    transactionLogCursor.setPosition(seqTxn - 1);
+                                    continue WHILE_TRANSACTION_CURSOR;
+                                }
+
                                 assert walId == writer.getWalTnxDetails().getWalId(seqTxn);
                                 assert segmentId == writer.getWalTnxDetails().getSegmentId(seqTxn);
 
                                 final byte walTxnType = writer.getWalTnxDetails().getWalTxnType(seqTxn);
-                                if ((walTxnType == DATA || walTxnType == MAT_VIEW_DATA)
+                                if ((walTxnType == DATA || walTxnType == MAT_VIEW_DATA || walTxnType == REMOTE_DATA)
                                         && !writer.isDeltaWalApplyReady(seqTxn)) {
                                     isLastApplyStoppedByDeltaPressure = true;
                                     finishedAll = false;
@@ -724,6 +820,10 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     if (isTerminating || (!finishedAll
                             && (writer.getSeqTxn() != initialSeqTxn || writer.getAppliedSeqTxn() != initialAppliedSeqTxn))) {
                         writer.commitSeqTxn();
+                    }
+
+                    if (writer.isAdaptiveFormatUpgradeNeeded()) {
+                        writer.completeAdaptiveFormatUpgrade();
                     }
 
                     // Save points follow committed batches while this thread still holds the writer. A run
@@ -979,6 +1079,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             logRecord.$(", error=").$(throwable).I$();
             engine.getTableSequencerAPI().suspendTable(tableToken, errorTag, errorMessage);
             engine.getWalListener().tableSuspendedOnApplyFailure(tableToken, errorTag, errorMessage);
+            if (lastSkipScanSeqTxn != Long.MAX_VALUE) {
+                engine.getTableSequencerAPI().getTxnTracker(tableToken).setSkipScanSeqTxn(lastSkipScanSeqTxn);
+                // A SKIP record of the failed transaction can have arrived since the run looked for one.
+                engine.getTableSequencerAPI().resumeTableIfSkipRecorded(tableToken);
+            }
         } catch (CairoException e) {
             LOG.critical().$("could not suspend table [table=").$(tableToken)
                     .$(", error=").$safe(e.getFlyweightMessage())
@@ -1014,7 +1119,15 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             case DATA:
             case MAT_VIEW_DATA:
             case LIVE_VIEW_DATA:
+            case REMOTE_DATA:
                 TableToken tableToken = writer.getTableToken();
+                final boolean isDuplicateRemoteTxn = walTxnType == REMOTE_DATA
+                        && engine.getTableDefinitionExtension().isRemoteSourceTxnAlreadyApplied(
+                        tableToken,
+                        writer.getCommittedSeqTxn(),
+                        txnDetails.getMatViewRefreshTimestamp(seqTxn),
+                        txnDetails.getMatViewRefreshTxn(seqTxn)
+                );
                 walTelemetryFacade.store(WAL_TXN_APPLY_START, tableToken, walId, seqTxn, -1L, -1L, start - commitTimestamp, txnDetails.getMinTimestamp(seqTxn), txnDetails.getMaxTimestamp(seqTxn));
                 if (walTxnType == DATA && tableToken.isMatView() && txnDetails.getDedupMode(seqTxn) == WAL_DEDUP_MODE_DEFAULT) {
                     // Durability ordering for the backfill frontier (frozen zone): derive it from the
@@ -1046,18 +1159,26 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     reconstructBackfillFrontier(tableToken, txnDetails, seqTxn, toSeqTxn);
                     persistMatViewBackfillFrontier(tableToken);
                 }
-                long skipTxnCount = 0;
-                // A transaction into a Delta-active partition is never skipped, so the O(pending) scan would be wasted.
-                if (!writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn)) {
-                    skipTxnCount = calculateSkipTransactionCount(tableToken, seqTxn, txnDetails);
-                    if (skipTxnCount > 0 && writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn + skipTxnCount)) {
-                        skipTxnCount = 0;
-                    }
-                }
-                // Ask TableWriter to skip applying transactions entirely when possible
                 boolean skipped = false;
-                if (skipTxnCount > 0) {
-                    skipped = writer.trySkipWalTransactions(seqTxn, skipTxnCount);
+                if (isDuplicateRemoteTxn) {
+                    if (writer.hasWalLag()) {
+                        writer.commitWalLag(pressureControl);
+                    }
+                    skipped = writer.trySkipWalTransactions(seqTxn, 1);
+                    assert skipped;
+                } else {
+                    long skipTxnCount = 0;
+                    // A transaction into a Delta-active partition is never skipped, so the O(pending) scan would be wasted.
+                    if (!writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn)) {
+                        skipTxnCount = calculateSkipTransactionCount(tableToken, seqTxn, txnDetails);
+                        if (skipTxnCount > 0 && writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn + skipTxnCount)) {
+                            skipTxnCount = 0;
+                        }
+                    }
+                    // Ask TableWriter to skip applying transactions entirely when possible
+                    if (skipTxnCount > 0) {
+                        skipped = writer.trySkipWalTransactions(seqTxn, skipTxnCount);
+                    }
                 }
 
                 // Cannot skip, possibly there are rows in LAG that need to be committed
@@ -1084,7 +1205,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     long commitPhRowCount = s == lastCommittedSeqTxn ? totalPhysicalRowCount : 0;
                     metrics.addApplyRowsWritten(walRowCount, commitPhRowCount, latency);
                     walTelemetryFacade.store(WAL_TXN_DATA_APPLIED, writer.getTableToken(), walId, s, walRowCount, commitPhRowCount, latency, txnDetails.getMinTimestamp(s), txnDetails.getMaxTimestamp(s));
-                    lastCommittedRows += walRowCount;
+                    if (!isDuplicateRemoteTxn) {
+                        lastCommittedRows += walRowCount;
+                    }
                     if (s > pendingFloorSeqTxn) {
                         pendingRowsProcessed += walRowCount;
                     }
@@ -1328,8 +1451,19 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 try (WalEventReader eventReader = walEventReader) {
                     final WalEventCursor walEventCursor = eventReader.of(walPath, segmentTxn);
                     walTelemetryFacade.store(WAL_TXN_APPLY_START, writer.getTableToken(), walId, seqTxn, -1L, -1L, start - commitTimestamp, Numbers.LONG_NULL, Numbers.LONG_NULL);
+                    final WalTxnTypeHandler handler = engine.getWalTxnTypeHandler();
+                    if (handler.isTruncate(walTxnType)) {
+                        engine.getMatViewStateStore().notifyBaseTableTruncate(writer.getTableToken(), seqTxn);
+                        clearChangedRange();
+                    }
                     final long txnBeforeApply = writer.getTxn();
-                    int rows = engine.getWalTxnTypeHandler().applyUnknownWalTxn(walTxnType, writer, walEventCursor, seqTxn);
+                    writer.clearCommittedChangedPartitionTimestamps();
+                    final int rows;
+                    try {
+                        rows = handler.applyUnknownWalTxn(walTxnType, writer, walEventCursor, seqTxn, operationExecutor);
+                    } finally {
+                        collectChangedRange(writer, seqTxn);
+                    }
                     if (writer.getTxn() == txnBeforeApply) {
                         // The handler did not commit (e.g. an idempotent no-op event): force-mark this
                         // seqTxn as applied. A handler that commits must stamp seqTxn itself, so when it
@@ -1963,6 +2097,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         boolean isOomCounted = false;
         this.isLastApplyStoppedByDeltaPressure = false;
         this.lastAttemptSeqTxn = -1;
+        this.lastSkipScanSeqTxn = Long.MAX_VALUE;
         try {
             // security context is checked on writing to the WAL and can be ignored here
             final TableToken updatedToken = engine.getUpdatedTableToken(tableToken);
@@ -2050,6 +2185,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     // There is some unexpected error and table will likely to be suspended.
                     // It is safer to create new TableWriter after exceptions.
                     if (writer != null) {
+                        if (writer.getWalSkipScannedTxn() > -1) {
+                            lastSkipScanSeqTxn = writer.getWalSkipScannedTxn();
+                        }
                         writer.markDistressed();
                         final CairoException cairoException = findCairoException(th);
                         if (cairoException != null && cairoException.isOutOfMemory()) {

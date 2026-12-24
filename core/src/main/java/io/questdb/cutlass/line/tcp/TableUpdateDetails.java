@@ -220,7 +220,7 @@ public class TableUpdateDetails implements Closeable {
                         final Lock lock = engine.getRoleSwitchReadLock();
                         lock.lock();
                         try {
-                            if (!engine.isReadOnlyMode()) {
+                            if (!engine.isReadOnlyMode() && !engine.isTableFrozenReadOnly(tableToken)) {
                                 authorizeCommit();
                                 writerAPI.commit();
                             }
@@ -273,6 +273,7 @@ public class TableUpdateDetails implements Closeable {
                     throw CairoException.readOnlyAccess();
                 }
                 try {
+                    engine.checkTableWritable(tableToken);
                     authorizeCommit();
                     if (withLag) {
                         writerAPI.ic();
@@ -310,6 +311,7 @@ public class TableUpdateDetails implements Closeable {
         assert SuspensionScope.hasAnyRoleSwitchLock() : "the caller must hold the role-switch read lock";
         assert writerAPI.getUncommittedRowCount() > 0 : "a fenced commit has no rows to commit";
         try {
+            engine.checkTableWritable(tableToken);
             authorizeCommit();
             writerAPI.commit();
         } catch (CairoException ex) {
@@ -584,6 +586,14 @@ public class TableUpdateDetails implements Closeable {
         return timestampIndex;
     }
 
+    void checkTableWritable() {
+        engine.checkTableWritable(tableToken);
+    }
+
+    boolean isTableFrozenReadOnly() {
+        return engine.isTableFrozenReadOnly(tableToken);
+    }
+
     void releaseWriter(boolean commit) {
         if (writerAPI != null) {
             try {
@@ -592,7 +602,7 @@ public class TableUpdateDetails implements Closeable {
                     final Lock lock = engine.getRoleSwitchReadLock();
                     lock.lock();
                     try {
-                        if (!engine.isReadOnlyMode()) {
+                        if (!engine.isReadOnlyMode() && !engine.isTableFrozenReadOnly(tableToken)) {
                             authorizeCommit();
                             writerAPI.commit();
                         }

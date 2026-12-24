@@ -32,6 +32,7 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.lv.LiveViewDefinition;
@@ -278,6 +279,7 @@ public class ShowCreateDatabaseRecordCursorFactory extends AbstractRecordCursorF
         }
         final CairoEngine engine = executionContext.getCairoEngine();
         final SecurityContext securityContext = executionContext.getSecurityContext();
+        final CharSequence tempRenamePendingTablePrefix = engine.getConfiguration().getTempRenamePendingTablePrefix();
 
         final ObjHashSet<TableToken> tokens = new ObjHashSet<>();
         engine.getTableTokens(tokens, false);
@@ -287,7 +289,10 @@ public class ShowCreateDatabaseRecordCursorFactory extends AbstractRecordCursorF
         final ObjHashSet<TableToken> visible = new ObjHashSet<>();
         for (int i = 0, n = tokens.size(); i < n; i++) {
             final TableToken token = tokens.get(i);
-            if (token.isSystem() || (includeMask & categoryBit(token)) == 0 || !securityContext.isTableVisible(token)) {
+            if (token.isSystem()
+                    || !TableUtils.isFinalTableName(token.getTableName(), tempRenamePendingTablePrefix)
+                    || (includeMask & categoryBit(token)) == 0
+                    || !securityContext.isTableVisible(token)) {
                 continue;
             }
             objects.add(token);

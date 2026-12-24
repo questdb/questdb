@@ -132,7 +132,8 @@ public class PostingSealPurgeOperator implements Closeable, PostingIndexUtils.Se
     /**
      * @param isReplay true for a row the job replays from its log at start-up. Such a row can come from before a
      *                 crash and end above the txn recovery rewound the table to; every task published since start-up
-     *                 ends at or below the committed txn.
+     *                 ends at or below the committed txn, unless a replacement of the table's directory has swapped
+     *                 out the files it names since, see {@link CairoEngine#getTableDirReplaceLock()}.
      */
     public boolean purge(PostingSealPurgeTask task, boolean isReplay) {
         if (task.isEmpty()) {
@@ -140,10 +141,10 @@ public class PostingSealPurgeOperator implements Closeable, PostingIndexUtils.Se
         }
         // Validate any cached scoreboard before doing anything else.
         // The cache is held across calls as an optimization for repeated
-        // tasks on the same table; if the cached table has been dropped
-        // (or recreated with a new tableId) we must release it now,
-        // otherwise it stays pinned until the operator close() — and
-        // the early-return paths below would skip the late
+        // tasks on the same table, until releaseTxnScoreboard(); if the
+        // cached table has been dropped (or recreated with a new tableId)
+        // we must release it now, otherwise it stays pinned until then —
+        // and the early-return paths below would skip the late
         // cache-invalidation check that used to live here.
         if (txnScoreboard != null) {
             TableToken cachedToken = txnScoreboard.getTableToken();
@@ -186,11 +187,24 @@ public class PostingSealPurgeOperator implements Closeable, PostingIndexUtils.Se
                 if (!tracker.isRangeAvailableToEpoch(fromTxn, toTxn)) {
                     return false;
                 }
-                // A replayed row can come from before an adaptive recovery's rewind and end above the committed txn,
-                // also at a later start in another mode, which has no pin. Clamped, it cannot raise the scoreboard
-                // max past the committed txn.
-                if (isReplay) {
-                    toTxn = Math.min(toTxn, readCommittedTxn(liveToken, task));
+                // For the same reason, a window must end at or below the committed txn.
+                final long committedTxn = readCommittedTxn(liveToken, task);
+                if (toTxn > committedTxn) {
+                    if (!isReplay) {
+                        // The writer publishes a task once the end of its window commits: this one was queued for
+                        // the files a replacement of the table's directory swapped out, and names their txns.
+                        LOG.info().$("posting seal purge: task ends past the committed txn, the table's files were replaced, skipping [table=")
+                                .$(liveToken.getTableName())
+                                .$(", column=").$(task.getIndexColumnName())
+                                .$(", sealTxn=").$(task.getSealTxn())
+                                .$(", toTableTxn=").$(toTxn)
+                                .$(", committedTxn=").$(committedTxn)
+                                .I$();
+                        return true;
+                    }
+                    // A replayed row can come from before an adaptive recovery's rewind, also at a later start in
+                    // another mode, which has no pin.
+                    toTxn = committedTxn;
                 }
             }
             safe = txnScoreboard.isRangeAvailable(fromTxn, toTxn);
@@ -375,6 +389,15 @@ public class PostingSealPurgeOperator implements Closeable, PostingIndexUtils.Se
         scanColumnName = null;
         path.trimTo(pathTableLen);
         return done;
+    }
+
+    /**
+     * Lets go of the scoreboard that {@link #purge} keeps for the next task. A replacement of a table's directory
+     * removes the table's scoreboard from the pool, and the readers of the new files take another one: the job lets go
+     * before a replacement can run, see {@link CairoEngine#getTableDirReplaceLock()}.
+     */
+    public void releaseTxnScoreboard() {
+        txnScoreboard = Misc.free(txnScoreboard);
     }
 
     /**

@@ -67,6 +67,8 @@ public class WalEventReader implements Closeable {
         // Closing is also idempotent.
         Misc.free(eventIndexMem);
         Misc.free(eventMem);
+        // the reader's next user may read the WAL of another table
+        eventCursor.setUnknownTypeAccepted(false);
         mappedWalId = -1;
         mappedSegmentId = -1;
         mappedSegmentTxnHi = -1;
@@ -253,11 +255,13 @@ public class WalEventReader implements Closeable {
             if (formatVersion != WALE_FORMAT_VERSION
                     && formatVersion != WALE_MAT_VIEW_FORMAT_VERSION
                     && formatVersion != WALE_VIEW_FORMAT_VERSION
-                    && formatVersion != WALE_LIVE_VIEW_FORMAT_VERSION) {
+                    && formatVersion != WALE_LIVE_VIEW_FORMAT_VERSION
+                    && formatVersion != WALE_REMOTE_FORMAT_VERSION) {
                 throw TableUtils.validationException()
                         .put("WAL events file version does not match runtime version [expected=")
                         .put(WALE_FORMAT_VERSION).put(", ").put(WALE_MAT_VIEW_FORMAT_VERSION)
-                        .put(", ").put(WALE_VIEW_FORMAT_VERSION).put(" or ").put(WALE_LIVE_VIEW_FORMAT_VERSION)
+                        .put(", ").put(WALE_VIEW_FORMAT_VERSION).put(", ").put(WALE_LIVE_VIEW_FORMAT_VERSION)
+                        .put(" or ").put(WALE_REMOTE_FORMAT_VERSION)
                         .put(", actual=").put(formatVersion)
                         .put(']');
             }
@@ -268,6 +272,14 @@ public class WalEventReader implements Closeable {
         } finally {
             path.trimTo(trimTo);
         }
+    }
+
+    /**
+     * Until the reader closes, reads an event of any type this version does not know as an
+     * unknown event rather than failing as a corrupt record.
+     */
+    public void setUnknownTypeAccepted(boolean isUnknownTypeAccepted) {
+        eventCursor.setUnknownTypeAccepted(isUnknownTypeAccepted);
     }
 
     /**

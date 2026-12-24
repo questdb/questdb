@@ -121,6 +121,7 @@ public class WalTableListFunctionFactory implements FunctionFactory {
         private final TableListRecordCursor cursor;
         private final FilesFacade ff;
         private final SqlExecutionContext sqlExecutionContext;
+        private final CharSequence tempRenamePendingTablePrefix;
         private CairoEngine engine;
         private Path rootPath;
 
@@ -130,6 +131,7 @@ public class WalTableListFunctionFactory implements FunctionFactory {
             this.rootPath = new Path();
             rootPath.of(configuration.getDbRoot());
             this.sqlExecutionContext = sqlExecutionContext;
+            this.tempRenamePendingTablePrefix = configuration.getTempRenamePendingTablePrefix();
             this.cursor = new TableListRecordCursor();
         }
 
@@ -184,6 +186,7 @@ public class WalTableListFunctionFactory implements FunctionFactory {
                 for (; tableIndex < n; tableIndex++) {
                     final TableToken tableToken = tableBucket.get(tableIndex);
                     if (engine.isWalTable(tableToken)
+                            && TableUtils.isFinalTableName(tableToken.getTableName(), tempRenamePendingTablePrefix)
                             && !engine.isTableDropped(tableToken)
                             && securityContext.isWalTableVisible(tableToken)
                             && record.switchTo(tableToken)) {

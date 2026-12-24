@@ -323,7 +323,7 @@ public class MatViewBareNameGuard implements QuietCloseable {
         parseContext = Misc.free(parseContext);
     }
 
-    private static void publishInvalidation(
+    private void publishInvalidation(
             MatViewStateStore stateStore,
             TableToken viewToken,
             MatViewState viewState,
@@ -331,6 +331,9 @@ public class MatViewBareNameGuard implements QuietCloseable {
             TableToken baseTableToken,
             long seqTxn
     ) {
+        if (engine.isTableFrozenReadOnly(viewToken)) {
+            return;
+        }
         // The same gate as MatViewRefreshJob.invalidateView(): an invalid view keeps its reason, unless a pending
         // FULL refresh is rebuilding it, which a change that its fixed snapshot does not cover must invalidate again,
         // or RESUME is recovering it, which must not leave the view valid on a SQL whose bare name the change

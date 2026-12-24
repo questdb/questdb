@@ -479,6 +479,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 // check the view's commit runs on every pending writer first, so that a refusal fails COMMIT before
                 // any table commits. The check does nothing on writers without a pre-commit validator.
                 for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
+                    engine.checkTableWritable(pendingWriter.key);
                     if (pendingWriter.value instanceof WalWriter walWriter) {
                         walWriter.validateUncommittedUserRows();
                     }
@@ -676,7 +677,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             // that set; the transaction-flush fence inside commit() is the authoritative refusal for a
             // BEGIN/INSERT that parks a writer and straddles the demote.
             if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine.getConfiguration())) {
+                    && ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine)) {
                 throw CairoException.readOnlyAccess();
             }
             switch (this.sqlType) {
@@ -712,6 +713,11 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 case CompiledQuery.CREATE_TABLE_AS_SELECT:
                     sqlAffectedRowCount = executeDdlFenced(sqlExecutionContext, tempSequence, true);
                     break;
+                case CompiledQuery.CREATE_VIEW:
+                    // fall-through
+                case CompiledQuery.ALTER_VIEW:
+                    executeCreateViewFenced(sqlExecutionContext, tempSequence);
+                    break;
                 case CompiledQuery.CREATE_TABLE:
                     // fall-through
                 case CompiledQuery.CREATE_MAT_VIEW:
@@ -727,11 +733,11 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                     if (!empty) {
                         // Default-arm statements with no compiled Operation re-execute via
                         // engine.execute(sqlText). Route refused-set types (TRUNCATE, RENAME_TABLE,
-                        // CREATE_VIEW, ALTER_VIEW, ALTER_STORAGE_POLICY, REFRESH_MAT_VIEW) through the
-                        // demote fence so the gate set and the fence set cannot drift apart -- the routing
+                        // ALTER_STORAGE_POLICY, REFRESH_MAT_VIEW) through the demote
+                        // fence so the gate set and the fence set cannot drift apart -- the routing
                         // decision consults the shared ReadOnlyStatementGate predicate, not a second
                         // hand-built case list.
-                        if (ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine.getConfiguration())) {
+                        if (ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine)) {
                             executeFenced(sqlExecutionContext);
                         } else {
                             engine.getMetrics().pgWireMetrics().markStart();
@@ -1471,6 +1477,65 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     /**
+     * Executes a {@code CREATE [OR REPLACE] VIEW} or {@code ALTER VIEW} statement by compiling a
+     * fresh operation on each execution and running {@link Operation#executeFenced} when
+     * compilation yields {@link CompiledQuery#CREATE_VIEW}. Re-compiling per execution preserves
+     * {@code CREATE OR REPLACE VIEW} semantics across PG extended-protocol re-executions (including
+     * when a statement initially compiled as {@link CompiledQuery#ALTER_VIEW} re-compiles as
+     * {@link CompiledQuery#CREATE_VIEW} after the view is dropped) and avoids reusing single-use
+     * {@code CreateViewOperationImpl} state, while {@link Operation#executeFenced} ensures
+     * {@link Operation#beforeExecute} runs outside the role-switch read lock.
+     */
+    private void executeCreateViewFenced(
+            SqlExecutionContext sqlExecutionContext,
+            SCSequence tempSequence
+    ) throws SqlException {
+        if (engine.isReadOnlyMode()
+                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, null, engine)) {
+            throw CairoException.readOnlyAccess();
+        }
+        engine.getMetrics().pgWireMetrics().markStart();
+        try {
+            int retryCount = 0;
+            while (true) {
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery cq = compiler.compile(sqlText, sqlExecutionContext);
+                    final short compiledType = cq.getType();
+                    if (compiledType == CompiledQuery.CREATE_VIEW) {
+                        try (
+                                Operation op = cq.getOperation();
+                                OperationFuture future = Operation.executeFenced(op, compiledType, engine, sqlExecutionContext, tempSequence)
+                        ) {
+                            future.await();
+                        }
+                    } else if (!cq.executedAtParseTime()) {
+                        final Lock lock = engine.getRoleSwitchReadLock();
+                        lock.lock();
+                        try {
+                            if (engine.isReadOnlyMode()
+                                    && ReadOnlyStatementGate.isRefusedOnReadOnly(compiledType, cq.getOperation(), engine)) {
+                                throw CairoException.readOnlyAccess();
+                            }
+                            try (OperationFuture future = cq.execute(tempSequence)) {
+                                future.await();
+                            }
+                        } finally {
+                            lock.unlock();
+                        }
+                    }
+                    return;
+                } catch (TableReferenceOutOfDateException e) {
+                    if (++retryCount >= CairoEngine.MAX_EXECUTE_RETRIES) {
+                        throw e;
+                    }
+                }
+            }
+        } finally {
+            engine.getMetrics().pgWireMetrics().markComplete();
+        }
+    }
+
+    /**
      * Demote write-fence for the pg-wire CTAS/CREATE/DROP arms. These operations execute outside the
      * pendingWriters funnel that {@link #commit} fences, so the pre-execution gate in msgExecute is
      * their only read-only check -- and that gate read is check-then-act: the operation can begin while
@@ -1497,28 +1562,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             boolean reportAffectedRows
     ) throws SqlException {
         if (engine.isReadOnlyMode()
-                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine)) {
             throw CairoException.readOnlyAccess();
         }
         long affectedRowCount = 0;
         engine.getMetrics().pgWireMetrics().markStart();
         try {
-            final Lock lock = engine.getRoleSwitchReadLock();
-            final OperationFuture future;
-            lock.lock();
-            try {
-                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-                // lock around the REPLICA flag publish. The execute runs inside the read hold so the flip
-                // cannot interleave (its write acquire waits), while other commits share the read side.
-                if (engine.isReadOnlyMode()
-                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
-                    throw CairoException.readOnlyAccess();
-                }
-                future = operation.execute(sqlExecutionContext, tempSequence);
-            } finally {
-                lock.unlock();
-            }
-            try (future) {
+            try (OperationFuture future = Operation.executeFenced(operation, sqlType, engine, sqlExecutionContext, tempSequence)) {
                 future.await();
                 if (reportAffectedRows) {
                     affectedRowCount = future.getAffectedRowsCount();
@@ -1532,12 +1582,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     /**
      * Demote write-fence for the default-arm statements that carry no compiled Operation and so
-     * re-execute via engine.execute(sqlText) -- TRUNCATE, RENAME_TABLE, CREATE_VIEW, ALTER_VIEW,
-     * ALTER_STORAGE_POLICY, REFRESH_MAT_VIEW. Like executeDdlFenced, these externalize during execute()
+     * re-execute via engine.execute(sqlText) -- TRUNCATE, RENAME_TABLE, ALTER_STORAGE_POLICY,
+     * REFRESH_MAT_VIEW. Like executeDdlFenced, these externalize during execute()
      * with no separable commit chokepoint, so the pre-execution gate in msgExecute is check-then-act: a
      * flip landing after that gate but during the re-compile/execute would otherwise run unfenced. Some
-     * of these types have an eager EntCairoEngine acquire-gate backstop (getTableWriterAPI/rename/
-     * replaceViewDefinition), but ALTER_STORAGE_POLICY and REFRESH_MAT_VIEW do not, so the fence set must
+     * of these types have an eager EntCairoEngine acquire-gate backstop (getTableWriterAPI/rename),
+     * but ALTER_STORAGE_POLICY and REFRESH_MAT_VIEW do not, so the fence set must
      * match the ReadOnlyStatementGate refusal set rather than a hand-built subset.
      * <p>
      * The same reasoning executeDdlFenced documents applies: the role-switch read lock held across the
@@ -1551,7 +1601,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         lock.lock();
         try {
             if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine)) {
                 throw CairoException.readOnlyAccess();
             }
             engine.execute(sqlText, sqlExecutionContext);
@@ -1793,6 +1843,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                 if (engine.isReadOnlyMode()) {
                                     rollback(pendingWriters);
                                     throw CairoException.readOnlyAccess();
+                                }
+                                try {
+                                    engine.checkTableWritable(tableToken);
+                                } catch (Throwable th) {
+                                    rollback(pendingWriters);
+                                    throw th;
                                 }
                                 // Update implicitly commits. WAL table cannot do 2 commits in 1 call and require commits to be made upfront.
                                 fireParkedUpdateMintObserver();
@@ -3322,6 +3378,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 // fall-through
             case CompiledQuery.CREATE_TABLE:
                 operation = cq.getOperation();
+                sqlTag = TAG_OK;
+                break;
+            case CompiledQuery.CREATE_VIEW:
+                // Do not cache CreateViewOperation across executions: CREATE OR REPLACE VIEW
+                // re-evaluates existence per execution and CreateViewOperationImpl holds single-use
+                // state. Re-compile freshly in msgExecute -> executeCreateViewFenced.
+                Misc.free(cq.getOperation());
                 sqlTag = TAG_OK;
                 break;
             case CompiledQuery.EXPLAIN:

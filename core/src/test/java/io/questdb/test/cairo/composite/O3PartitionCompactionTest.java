@@ -249,6 +249,8 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
                             engine.checkpointCreate(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, false);
                         } catch (Throwable e) {
                             checkpointFailure.set(e);
+                        } finally {
+                            Path.clearThreadLocals();
                         }
                     }, "checkpoint-mid-make-plain");
                     checkpoint.start();
