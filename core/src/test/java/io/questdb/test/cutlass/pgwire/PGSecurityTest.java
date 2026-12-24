@@ -27,6 +27,8 @@ package io.questdb.test.cutlass.pgwire;
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.FactoryProvider;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.security.SecurityContextFactory;
 import io.questdb.cutlass.pgwire.PGConfiguration;
 import io.questdb.cutlass.pgwire.PGServer;
@@ -43,6 +45,7 @@ import org.junit.Test;
 import org.postgresql.PGProperty;
 import org.postgresql.util.PSQLException;
 
+import java.io.File;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
@@ -251,6 +254,59 @@ public class PGSecurityTest extends BasePGTest {
         assertMemoryLeak(() -> {
             execute("create table src (ts TIMESTAMP, name string) timestamp(ts) PARTITION BY day");
             assertQueryDisallowed("vacuum partitions src");
+            assertQueryDisallowed("vacuum table src");
+        });
+    }
+
+    @Test
+    public void testDisallowVacuumNonPartitioned() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src_np (x LONG, name STRING)");
+            execute("INSERT INTO src_np VALUES (1, 'a'), (2, 'b')");
+            execute("CREATE TABLE src_wal (ts TIMESTAMP, name STRING) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+            // Hold a reader open across UPDATE so the pre-UPDATE x.d stays on disk.
+            try (TableReader rdr = getReader("src_np")) {
+                update("UPDATE src_np SET x = 10");
+                rdr.openPartition(0);
+            }
+            engine.releaseInactive();
+
+            final TableToken token = engine.verifyTableName("src_np");
+            final File staleFile = new File(new File(new File(root.toString(), token.getDirName()), "default"), "x.d");
+            Assert.assertTrue("stale x.d must exist before VACUUM", staleFile.exists());
+
+            assertQueryDisallowed("VACUUM TABLE src_np");
+            Assert.assertTrue("denied PGWire VACUUM TABLE must leave stale x.d untouched", staleFile.exists());
+
+            assertQueryDisallowed("VACUUM PARTITIONS src_np");
+            Assert.assertTrue("denied PGWire VACUUM PARTITIONS must leave stale x.d untouched", staleFile.exists());
+
+            assertQueryDisallowed("VACUUM TABLE src_wal");
+
+            try (
+                    final PGServer server = createPGServer(READ_ONLY_USER_CONF);
+                    final WorkerPool workerPool = server.getWorkerPool()
+            ) {
+                workerPool.start(LOG);
+                try (
+                        final Connection defaultUserConnection = getConnection(server.getPort(), false, true);
+                        final Connection roUserConnection = getConnectionWithReadOnlyUser(server.getPort())
+                ) {
+                    try (final Statement statement = roUserConnection.createStatement()) {
+                        statement.execute("VACUUM TABLE src_np");
+                        Assert.fail("VACUUM TABLE src_np must fail for the read-only user");
+                    } catch (PSQLException e) {
+                        assertContains(e.getMessage(), "Write permission denied");
+                    }
+                    Assert.assertTrue("read-only user VACUUM TABLE must leave stale x.d untouched", staleFile.exists());
+
+                    try (final Statement statement = defaultUserConnection.createStatement()) {
+                        statement.execute("VACUUM TABLE src_np");
+                    }
+                    Assert.assertFalse("authorized PGWire VACUUM TABLE must purge stale x.d", staleFile.exists());
+                }
+            }
         });
     }
 

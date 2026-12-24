@@ -28,6 +28,10 @@ import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
 
 public class HttpKeywords {
+    public static final int TRANSFER_ENCODING_CHUNKED = 1;
+    public static final int TRANSFER_ENCODING_MALFORMED = 3;
+    public static final int TRANSFER_ENCODING_NONE = 0;
+    public static final int TRANSFER_ENCODING_UNSUPPORTED = 2;
 
     public static boolean isAbort(@Nullable Utf8Sequence tok) {
         return tok != null && tok.size() == 5
@@ -36,17 +40,6 @@ public class HttpKeywords {
                 && (tok.byteAt(2) | 32) == 'o'
                 && (tok.byteAt(3) | 32) == 'r'
                 && (tok.byteAt(4) | 32) == 't';
-    }
-
-    public static boolean isChunked(@Nullable Utf8Sequence tok) {
-        return tok != null && tok.size() == 7
-                && (tok.byteAt(0) | 32) == 'c'
-                && (tok.byteAt(1) | 32) == 'h'
-                && (tok.byteAt(2) | 32) == 'u'
-                && (tok.byteAt(3) | 32) == 'n'
-                && (tok.byteAt(4) | 32) == 'k'
-                && (tok.byteAt(5) | 32) == 'e'
-                && (tok.byteAt(6) | 32) == 'd';
     }
 
     public static boolean isClose(@Nullable Utf8Sequence tok) {
@@ -176,6 +169,24 @@ public class HttpKeywords {
                 && (tok.byteAt(2)) == 'T';
     }
 
+    public static boolean isHeaderContentLength(@Nullable Utf8Sequence tok) {
+        return tok != null && tok.size() == 14
+                && (tok.byteAt(0) | 32) == 'c'
+                && (tok.byteAt(1) | 32) == 'o'
+                && (tok.byteAt(2) | 32) == 'n'
+                && (tok.byteAt(3) | 32) == 't'
+                && (tok.byteAt(4) | 32) == 'e'
+                && (tok.byteAt(5) | 32) == 'n'
+                && (tok.byteAt(6) | 32) == 't'
+                && tok.byteAt(7) == '-'
+                && (tok.byteAt(8) | 32) == 'l'
+                && (tok.byteAt(9) | 32) == 'e'
+                && (tok.byteAt(10) | 32) == 'n'
+                && (tok.byteAt(11) | 32) == 'g'
+                && (tok.byteAt(12) | 32) == 't'
+                && (tok.byteAt(13) | 32) == 'h';
+    }
+
     public static boolean isHeaderSetCookie(@Nullable Utf8Sequence tok) {
         return tok != null && tok.size() == 10
                 && (tok.byteAt(0) | 32) == 's'
@@ -188,6 +199,27 @@ public class HttpKeywords {
                 && (tok.byteAt(7) | 32) == 'k'
                 && (tok.byteAt(8) | 32) == 'i'
                 && (tok.byteAt(9) | 32) == 'e';
+    }
+
+    public static boolean isHeaderTransferEncoding(@Nullable Utf8Sequence tok) {
+        return tok != null && tok.size() == 17
+                && (tok.byteAt(0) | 32) == 't'
+                && (tok.byteAt(1) | 32) == 'r'
+                && (tok.byteAt(2) | 32) == 'a'
+                && (tok.byteAt(3) | 32) == 'n'
+                && (tok.byteAt(4) | 32) == 's'
+                && (tok.byteAt(5) | 32) == 'f'
+                && (tok.byteAt(6) | 32) == 'e'
+                && (tok.byteAt(7) | 32) == 'r'
+                && tok.byteAt(8) == '-'
+                && (tok.byteAt(9) | 32) == 'e'
+                && (tok.byteAt(10) | 32) == 'n'
+                && (tok.byteAt(11) | 32) == 'c'
+                && (tok.byteAt(12) | 32) == 'o'
+                && (tok.byteAt(13) | 32) == 'd'
+                && (tok.byteAt(14) | 32) == 'i'
+                && (tok.byteAt(15) | 32) == 'n'
+                && (tok.byteAt(16) | 32) == 'g';
     }
 
     public static boolean isJson(@Nullable Utf8Sequence tok) {
@@ -232,4 +264,69 @@ public class HttpKeywords {
                 && (tok.byteAt(3) | 32) == 'e';
     }
 
+    /**
+     * Parses a Transfer-Encoding header value as a comma-separated list of transfer-coding
+     * tokens with optional whitespace (RFC 9110, 5.6.1; RFC 9112, 6.1 and 6.3).
+     * Returns {@link #TRANSFER_ENCODING_NONE} for null, {@link #TRANSFER_ENCODING_CHUNKED}
+     * for a sole {@code chunked} token, {@link #TRANSFER_ENCODING_UNSUPPORTED} for any other
+     * valid token list without duplicate or non-final {@code chunked}, and
+     * {@link #TRANSFER_ENCODING_MALFORMED} otherwise.
+     */
+    public static int parseTransferEncoding(@Nullable Utf8Sequence value) {
+        if (value == null) {
+            return TRANSFER_ENCODING_NONE;
+        }
+        final int size = value.size();
+        int lo = 0;
+        int tokenCount = 0;
+        boolean hasSeenChunked = false;
+        while (lo < size) {
+            final byte b = value.byteAt(lo);
+            if (b == ',' || b == ' ' || b == '\t') {
+                lo++;
+                continue;
+            }
+            int hi = lo + 1;
+            while (hi < size && value.byteAt(hi) != ',') {
+                hi++;
+            }
+            int tokenHi = hi;
+            // The element starts with a non-OWS byte, so trimming stops at or after lo.
+            while (value.byteAt(tokenHi - 1) == ' ' || value.byteAt(tokenHi - 1) == '\t') {
+                tokenHi--;
+            }
+            for (int i = lo; i < tokenHi; i++) {
+                if (!HttpSemantics.isToken((char) value.byteAt(i))) {
+                    return TRANSFER_ENCODING_MALFORMED;
+                }
+            }
+            if (hasSeenChunked) {
+                // Reject duplicate chunked or any coding after chunked (RFC 9112, 6.1 and 6.3).
+                return TRANSFER_ENCODING_MALFORMED;
+            }
+            if (isChunkedSlice(value, lo, tokenHi)) {
+                hasSeenChunked = true;
+            }
+            tokenCount++;
+            lo = hi;
+        }
+        if (tokenCount == 0) {
+            return TRANSFER_ENCODING_MALFORMED;
+        }
+        if (tokenCount == 1 && hasSeenChunked) {
+            return TRANSFER_ENCODING_CHUNKED;
+        }
+        return TRANSFER_ENCODING_UNSUPPORTED;
+    }
+
+    private static boolean isChunkedSlice(Utf8Sequence tok, int lo, int hi) {
+        return hi - lo == 7
+                && (tok.byteAt(lo) | 32) == 'c'
+                && (tok.byteAt(lo + 1) | 32) == 'h'
+                && (tok.byteAt(lo + 2) | 32) == 'u'
+                && (tok.byteAt(lo + 3) | 32) == 'n'
+                && (tok.byteAt(lo + 4) | 32) == 'k'
+                && (tok.byteAt(lo + 5) | 32) == 'e'
+                && (tok.byteAt(lo + 6) | 32) == 'd';
+    }
 }

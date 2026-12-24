@@ -351,7 +351,11 @@ public class PGCleartextPasswordAuthenticator implements SocketAuthenticator {
         sink.put('N');
     }
 
-    private void processCancelMessage() {
+    private void processCancelMessage(int msgLen) throws PGMessageProcessingException {
+        if (msgLen != Integer.BYTES * 4) {
+            LOG.error().$("bad cancel request message length [msgLen=").$(msgLen).$(']').$();
+            throw PGMessageProcessingException.INSTANCE;
+        }
         // From https://www.postgresql.org/docs/current/protocol-flow.html :
         // To issue a cancel request, the frontend opens a new connection to the server and sends a CancelRequest message, rather than the StartupMessage message
         // that would ordinarily be sent across a new connection. The server will process this request and then close the connection.
@@ -384,16 +388,17 @@ public class PGCleartextPasswordAuthenticator implements SocketAuthenticator {
             return SocketAuthenticator.NEEDS_READ;
         }
         // at this point we have a full message available ready to be processed
+        final long msgStart = recvBufReadPos;
         recvBufReadPos += Integer.BYTES; // first move beyond the msgLen
         int protocol = getIntUnsafe(recvBufReadPos);
         recvBufReadPos += Integer.BYTES;
 
         switch (protocol) {
             case INIT_STARTUP_MESSAGE:
-                processStartupMessage(msgLen);
+                processStartupMessage(msgStart, msgLen);
                 break;
             case INIT_CANCEL_REQUEST:
-                processCancelMessage();
+                processCancelMessage(msgLen);
                 return SocketAuthenticator.NEEDS_DISCONNECT;
             case INIT_SSL_REQUEST:
                 compactRecvBuf();
@@ -451,8 +456,8 @@ public class PGCleartextPasswordAuthenticator implements SocketAuthenticator {
         return SocketAuthenticator.OK;
     }
 
-    private void processStartupMessage(int msgLen) throws PGMessageProcessingException {
-        long msgLimit = (recvBufStart + msgLen);
+    private void processStartupMessage(long msgStart, int msgLen) throws PGMessageProcessingException {
+        long msgLimit = msgStart + msgLen;
         long lo = recvBufReadPos;
 
         // there is an extra byte at the end, and it has to be 0

@@ -1258,6 +1258,30 @@ public abstract class HttpClient implements QuietCloseable {
 
         private void beginResponse(long lo, long hi) {
             activeResponse = null;
+            if (hasMalformedHeader()) {
+                throw HttpClientException.instance("malformed HTTP response header");
+            }
+            if (hasDuplicateContentLength()) {
+                throw HttpClientException.instance("duplicate Content-Length header in HTTP response");
+            }
+            if (hasDuplicateTransferEncoding()) {
+                throw HttpClientException.instance("duplicate Transfer-Encoding header in HTTP response");
+            }
+            final int transferEncoding = getTransferEncoding();
+            if (transferEncoding != HttpKeywords.TRANSFER_ENCODING_NONE && hasContentLength()) {
+                throw HttpClientException.instance("conflicting Transfer-Encoding and Content-Length headers in HTTP response");
+            }
+            if (isMalformedContentLength()) {
+                final Utf8Sequence rawContentLength = getHeader(HttpConstants.HEADER_CONTENT_LENGTH);
+                if (rawContentLength != null && rawContentLength.size() > 0 && rawContentLength.byteAt(0) == '-') {
+                    throw HttpClientException.instance("negative Content-Length header in HTTP response");
+                }
+                throw HttpClientException.instance("malformed Content-Length header in HTTP response");
+            }
+            if (transferEncoding == HttpKeywords.TRANSFER_ENCODING_MALFORMED
+                    || transferEncoding == HttpKeywords.TRANSFER_ENCODING_UNSUPPORTED) {
+                throw HttpClientException.instance("unsupported or malformed Transfer-Encoding header in HTTP response");
+            }
             final Utf8Sequence protocolLine = getProtocolLine();
             assert protocolLine != null;
             isConnectionCloseRequired = HttpKeywords.isConnectionClose(getHeader(HEADER_CONNECTION))
@@ -1268,16 +1292,13 @@ public abstract class HttpClient implements QuietCloseable {
                 activeResponse = response;
                 return;
             }
-            if (HttpKeywords.isChunked(getHeader(HEADER_TRANSFER_ENCODING))) {
+            if (transferEncoding == HttpKeywords.TRANSFER_ENCODING_CHUNKED) {
                 chunkedResponse.begin(lo, hi, maxChunkedResponseBodySize);
                 activeResponse = chunkedResponse;
                 return;
             }
             final long contentLength = getContentLength();
-            if (getHeader(HttpConstants.HEADER_CONTENT_LENGTH) != null) {
-                if (contentLength < 0) {
-                    throw HttpClientException.instance("negative Content-Length [contentLength=").put(contentLength).put(']');
-                }
+            if (hasContentLength()) {
                 response.begin(lo, hi, contentLength, maxFixedResponseBodySize);
                 activeResponse = response;
                 return;

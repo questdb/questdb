@@ -1359,14 +1359,29 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
 
                     final int connsBeforeHttpEx = collector.connectionsAccepted.get();
+                    // HttpClient rejects the malformed framing header with HttpClientException.
                     handlerRef.set(req -> WireReply.raw("HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n", false, true));
                     Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
                     Assert.assertEquals(0, uploader.getReplyBody().size());
                     Assert.assertEquals(connsBeforeHttpEx + 1, collector.connectionsAccepted.get());
+                    // HttpHeaderParser rejects the malformed Content-Type with HttpException.
+                    final CountDownLatch httpExPeerClosed = new CountDownLatch(1);
+                    handlerRef.set(req -> new WireReply(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset utf-8\r\n\r\n",
+                            false,
+                            true,
+                            httpExPeerClosed,
+                            null
+                    ));
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(addrInfo, body));
+                    Assert.assertEquals(0, uploader.getReplyBody().size());
+                    Assert.assertEquals(connsBeforeHttpEx + 2, collector.connectionsAccepted.get());
+                    // The peer sees the close before the next request, so catch (HttpException) disconnected eagerly.
+                    Assert.assertTrue(httpExPeerClosed.await(5, TimeUnit.SECONDS));
                     handlerRef.set(req -> WireReply.ok("{\"lastUpdated\":null}"));
                     Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
                     Assert.assertEquals("{\"lastUpdated\":null}", Utf8s.toString(uploader.getReplyBody()));
-                    Assert.assertEquals(connsBeforeHttpEx + 2, collector.connectionsAccepted.get());
+                    Assert.assertEquals(connsBeforeHttpEx + 3, collector.connectionsAccepted.get());
                     Assert.assertEquals(0, collector.reusedClosedConnections.get());
 
                     // Release the single-threaded collector before exercising the STOPPED branch of catch (HttpException).
@@ -1389,7 +1404,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                         return false;
                     };
                     handlerRef.set(req -> new WireReply(
-                            "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset utf-8\r\n\r\n",
                             false,
                             true,
                             stopPeerClosed,
@@ -1408,11 +1423,11 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                         }
                         Assert.assertEquals(0, responseWritten.getCount());
                         Assert.assertEquals(0, stopOnHttpExUploader.getReplyBody().size());
-                        Assert.assertEquals(connsBeforeHttpEx + 3, collector.connectionsAccepted.get());
+                        Assert.assertEquals(connsBeforeHttpEx + 4, collector.connectionsAccepted.get());
                         // Running another request before stopOnHttpExUploader.close() proves catch (HttpException) disconnected.
                         handlerRef.set(req -> WireReply.ok("{}"));
                         Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(addrInfo, body));
-                        Assert.assertEquals(connsBeforeHttpEx + 4, collector.connectionsAccepted.get());
+                        Assert.assertEquals(connsBeforeHttpEx + 5, collector.connectionsAccepted.get());
                         Assert.assertEquals(0, collector.reusedClosedConnections.get());
                     }
 

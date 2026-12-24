@@ -133,8 +133,7 @@ public class LineHttpFailureTest extends AbstractBootstrapTest {
                     try (
                             HttpClient.ResponseHeaders resp = request.POST()
                                     .url("/write ")
-                                    .header("Transfer-Encoding", "chunked")
-                                    .withContent()
+                                    .withChunkedContent()
                                     .putAscii(line)
                                     .putAscii(line)
                                     .send()
@@ -630,9 +629,7 @@ public class LineHttpFailureTest extends AbstractBootstrapTest {
                 try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
                     HttpClient.Request request = httpClient.newRequest("localhost", serverMain.getHttpServerPort());
                     request.POST()
-                            .url("/write ")
-                            .putAscii(line)
-                            .putAscii(line);
+                            .url("/write ");
                     assertResponse(request, HTTP_BAD_REQUEST, "Content-length not specified for POST/PUT request\r\n");
                 }
             }

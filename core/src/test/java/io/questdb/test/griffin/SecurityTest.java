@@ -29,14 +29,17 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.security.DenyAllSecurityContext;
 import io.questdb.cairo.security.ReadOnlySecurityContext;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.jit.JitUtil;
@@ -54,6 +57,7 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.io.File;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -1470,6 +1474,161 @@ public class SecurityTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testVacuumAuthorizesTableTokenForNonPartitionedAndPartitioned() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[] tables = {"t_np", "t_np_ts", "t_part", "t_wal"};
+            for (boolean legacyPlanner : new boolean[]{false, true}) {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, String.valueOf(legacyPlanner));
+                try {
+                    execute("CREATE TABLE t_np (x LONG, s STRING)");
+                    execute("CREATE TABLE t_np_ts (ts TIMESTAMP, x LONG, sym SYMBOL) TIMESTAMP(ts) PARTITION BY NONE");
+                    execute("CREATE TABLE t_part (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("CREATE TABLE t_wal (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+
+                    final RecordingVacuumSecurityContext recorder = new RecordingVacuumSecurityContext();
+                    try (SqlExecutionContext recordingCtx = new SqlExecutionContextImpl(engine, 1)
+                            .with(recorder, null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER)) {
+                        for (String table : tables) {
+                            recorder.reset();
+                            engine.execute("VACUUM TABLE " + table, recordingCtx);
+                            Assert.assertEquals("authorizeTableVacuum call count for " + table + " (legacy=" + legacyPlanner + ")", 1, recorder.vacuumCalls);
+                            Assert.assertEquals(engine.verifyTableName(table), recorder.lastTableToken);
+                        }
+                    }
+
+                    for (String table : tables) {
+                        execute("DROP TABLE " + table);
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testVacuumDeniedOnNoWriteAccess() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[] tables = {"t_np", "t_np_ts", "t_part", "t_wal"};
+            for (boolean legacyPlanner : new boolean[]{false, true}) {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, String.valueOf(legacyPlanner));
+                try {
+                    execute("CREATE TABLE t_np (x LONG, s STRING)");
+                    execute("CREATE TABLE t_np_ts (ts TIMESTAMP, x LONG, sym SYMBOL) TIMESTAMP(ts) PARTITION BY NONE");
+                    execute("CREATE TABLE t_part (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("CREATE TABLE t_wal (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                    execute("CREATE VIEW v_vac AS (SELECT * FROM t_np)");
+                    execute("CREATE MATERIALIZED VIEW mv_vac AS (SELECT ts, count() AS cnt FROM t_wal SAMPLE BY 1h) PARTITION BY DAY");
+
+                    try (SqlExecutionContextImpl roCtx = new SqlExecutionContextImpl(engine, 1)) {
+                        roCtx.with(ReadOnlySecurityContext.INSTANCE, null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                        for (String table : tables) {
+                            for (String keyword : new String[]{"TABLE", "PARTITIONS"}) {
+                                final String sql = "VACUUM " + keyword + " " + table;
+                                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                                    compiler.compile(sql, roCtx);
+                                    Assert.fail(sql + " must fail under ReadOnlySecurityContext (legacy=" + legacyPlanner + ")");
+                                } catch (CairoException ex) {
+                                    Assert.assertTrue("expected authorization error for " + sql, ex.isAuthorizationError());
+                                    TestUtils.assertContains(ex.getFlyweightMessage(), "Write permission denied");
+                                }
+                            }
+                        }
+
+                        assertSqlException("VACUUM TABLE v_vac", roCtx, "cannot modify view [view=v_vac]");
+                        assertSqlException("VACUUM TABLE mv_vac", roCtx, "cannot modify materialized view [view=mv_vac]");
+                    }
+
+                    // Invisible table must fail like a missing table rather than leaking existence.
+                    try (SqlExecutionContext denyAllCtx = new SqlExecutionContextImpl(engine, 1)
+                            .with(DenyAllSecurityContext.INSTANCE, null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER)) {
+                        assertSqlException("VACUUM TABLE t_np", denyAllCtx, "table does not exist [table=t_np]");
+                    }
+
+                    assertSqlException("VACUUM PARTITIONS t_np", sqlExecutionContext, "table 't_np' is not partitioned");
+
+                    execute("DROP VIEW v_vac");
+                    execute("DROP MATERIALIZED VIEW mv_vac");
+                    for (String table : tables) {
+                        execute("DROP TABLE " + table);
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testVacuumNonPartitionedDeniedLeavesStaleFilesAndAuthorizedPurgesThem() throws Exception {
+        assertMemoryLeak(() -> {
+            for (boolean legacyPlanner : new boolean[]{false, true}) {
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, String.valueOf(legacyPlanner));
+                try {
+                    execute("CREATE TABLE t_np (x LONG, s STRING)");
+                    execute("INSERT INTO t_np VALUES (1, 'a'), (2, 'b')");
+
+                    // Hold a reader open across UPDATE so the pre-UPDATE x.d remains on disk after the reader closes.
+                    try (TableReader rdr = getReader("t_np")) {
+                        update("UPDATE t_np SET x = 10");
+                        rdr.openPartition(0);
+                    }
+                    engine.releaseInactive();
+
+                    final TableToken token = engine.verifyTableName("t_np");
+                    final File staleFile = new File(new File(new File(root.toString(), token.getDirName()), "default"), "x.d");
+                    Assert.assertTrue("stale x.d must exist before VACUUM", staleFile.exists());
+
+                    try (SqlExecutionContextImpl roCtx = new SqlExecutionContextImpl(engine, 1)) {
+                        roCtx.with(ReadOnlySecurityContext.INSTANCE, null, null, -1, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                        try {
+                            engine.execute("VACUUM TABLE t_np", roCtx);
+                            Assert.fail("unauthorized VACUUM TABLE on non-partitioned table must fail (legacy=" + legacyPlanner + ")");
+                        } catch (CairoException ex) {
+                            Assert.assertTrue(ex.isAuthorizationError());
+                            TestUtils.assertContains(ex.getFlyweightMessage(), "Write permission denied");
+                        }
+                        Assert.assertTrue("denied VACUUM TABLE must leave stale x.d untouched", staleFile.exists());
+
+                        // Validation-only mode checks syntax without purging column files on disk.
+                        roCtx.setValidationOnly(true);
+                        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                            CompiledQuery cq = compiler.compile("VACUUM TABLE t_np", roCtx);
+                            Assert.assertEquals(CompiledQuery.VACUUM, cq.getType());
+                        }
+                        Assert.assertTrue("validation-only VACUUM TABLE must leave stale x.d untouched", staleFile.exists());
+                    }
+
+                    execute("VACUUM TABLE t_np");
+                    Assert.assertFalse("authorized VACUUM TABLE must purge stale x.d", staleFile.exists());
+
+                    assertQuery("SELECT * FROM t_np")
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("""
+                                    x\ts
+                                    10\ta
+                                    10\tb
+                                    """);
+
+                    execute("DROP TABLE t_np");
+                } finally {
+                    setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "false");
+                }
+            }
+        });
+    }
+
+    private static void assertSqlException(String sql, SqlExecutionContext context, String expectedMessage) {
+        try {
+            engine.execute(sql, context);
+            Assert.fail(sql + " must fail");
+        } catch (SqlException ex) {
+            TestUtils.assertContains(ex.getFlyweightMessage(), expectedMessage);
+        }
+    }
+
     private static SqlExecutionContext denyColumnContext(String deniedColumn, int jitMode) {
         final SqlExecutionContext context = new SqlExecutionContextImpl(engine, 1).with(
                 new DenyColumnSecurityContext(deniedColumn),
@@ -1601,6 +1760,22 @@ public class SecurityTest extends AbstractCairoTest {
         @Override
         public void authorizeSelectOnAnyColumn(TableToken tableToken) {
             anyColumnAuthorized = true;
+        }
+    }
+
+    private static final class RecordingVacuumSecurityContext extends AllowAllSecurityContext {
+        TableToken lastTableToken;
+        int vacuumCalls;
+
+        @Override
+        public void authorizeTableVacuum(TableToken tableToken) {
+            vacuumCalls++;
+            lastTableToken = tableToken;
+        }
+
+        void reset() {
+            vacuumCalls = 0;
+            lastTableToken = null;
         }
     }
 }

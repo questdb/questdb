@@ -4,9 +4,9 @@ import io.questdb.cutlass.http.processors.RejectProcessor;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 
-import static io.questdb.cutlass.http.HttpConstants.HEADER_TRANSFER_ENCODING;
 import static java.net.HttpURLConnection.HTTP_BAD_METHOD;
 import static java.net.HttpURLConnection.HTTP_BAD_REQUEST;
+import static java.net.HttpURLConnection.HTTP_NOT_IMPLEMENTED;
 
 // request type is encoded in a short
 // bits of the lower byte correspond to HTTP methods:
@@ -28,20 +28,42 @@ public class HttpRequestValidator {
 
     private boolean chunked;
     private long contentLength;
+    private boolean isConnectionCloseRequired;
     private boolean multipart;
     private HttpRequestHeader requestHeader;
     private short requestType = INVALID;
+    private int transferEncoding = HttpKeywords.TRANSFER_ENCODING_NONE;
 
     HttpRequestValidator() {
+    }
+
+    void clear() {
+        chunked = false;
+        contentLength = -1;
+        isConnectionCloseRequired = false;
+        multipart = false;
+        requestHeader = null;
+        requestType = INVALID;
+        transferEncoding = HttpKeywords.TRANSFER_ENCODING_NONE;
+    }
+
+    boolean isChunked() {
+        return chunked;
+    }
+
+    boolean isConnectionCloseRequired() {
+        return isConnectionCloseRequired;
     }
 
     void of(HttpRequestHeader requestHeader) {
         this.requestHeader = requestHeader;
 
         contentLength = requestHeader.getContentLength();
-        chunked = HttpKeywords.isChunked(requestHeader.getHeader(HEADER_TRANSFER_ENCODING));
+        transferEncoding = requestHeader.getTransferEncoding();
+        chunked = transferEncoding == HttpKeywords.TRANSFER_ENCODING_CHUNKED;
         multipart = HttpKeywords.isContentTypeMultipartFormData(requestHeader.getContentType())
                 || HttpKeywords.isContentTypeMultipartMixed(requestHeader.getContentType());
+        isConnectionCloseRequired = false;
         requestType = INVALID;
     }
 
@@ -51,6 +73,37 @@ public class HttpRequestValidator {
         }
         if (requestHeader.getUrl() == null) {
             throw HttpException.instance("missing URL");
+        }
+
+        // Reject framing errors (RFC 9112, 2.2, 5.1, 6.1, 6.3) before routing or body
+        // consumption and close the connection so leftover bytes cannot trigger pipelining.
+        if (requestHeader.hasMalformedHeader()) {
+            rejectFramingError(rejectProcessor, HTTP_BAD_REQUEST, "Malformed HTTP header");
+            return;
+        }
+        if (requestHeader.hasDuplicateContentLength()) {
+            rejectFramingError(rejectProcessor, HTTP_BAD_REQUEST, "Duplicate Content-Length header");
+            return;
+        }
+        if (requestHeader.hasDuplicateTransferEncoding()) {
+            rejectFramingError(rejectProcessor, HTTP_BAD_REQUEST, "Duplicate Transfer-Encoding header");
+            return;
+        }
+        if (transferEncoding != HttpKeywords.TRANSFER_ENCODING_NONE && requestHeader.hasContentLength()) {
+            rejectFramingError(rejectProcessor, HTTP_BAD_REQUEST, "Invalid request: both Transfer-Encoding and Content-Length specified");
+            return;
+        }
+        if (requestHeader.isMalformedContentLength()) {
+            rejectFramingError(rejectProcessor, HTTP_BAD_REQUEST, "Malformed Content-Length header");
+            return;
+        }
+        if (transferEncoding == HttpKeywords.TRANSFER_ENCODING_MALFORMED) {
+            rejectFramingError(rejectProcessor, HTTP_BAD_REQUEST, "Malformed Transfer-Encoding header");
+            return;
+        }
+        if (transferEncoding == HttpKeywords.TRANSFER_ENCODING_UNSUPPORTED) {
+            rejectFramingError(rejectProcessor, HTTP_NOT_IMPLEMENTED, "Unsupported Transfer-Encoding");
+            return;
         }
 
         // We could throw HttpException for the below problems too,
@@ -64,10 +117,6 @@ public class HttpRequestValidator {
             }
             requestType = METHOD_GET;
         } else if (requestHeader.isPostRequest() || requestHeader.isPutRequest()) {
-            if (chunked && contentLength > 0) {
-                rejectProcessor.reject(HTTP_BAD_REQUEST, "Invalid chunked request; content-length specified");
-                return;
-            }
             if (!chunked && contentLength < 0) {
                 rejectProcessor.reject(HTTP_BAD_REQUEST, "Content-length not specified for POST/PUT request");
                 return;
@@ -101,5 +150,10 @@ public class HttpRequestValidator {
         }
         rejectProcessor.getMessageSink().put(multipart ? "Multipart " : "Non-multipart ").put(method).put(" not supported");
         return rejectProcessor.reject(HTTP_BAD_REQUEST);
+    }
+
+    private void rejectFramingError(RejectProcessor rejectProcessor, int code, CharSequence message) {
+        isConnectionCloseRequired = true;
+        rejectProcessor.reject(code, message);
     }
 }
