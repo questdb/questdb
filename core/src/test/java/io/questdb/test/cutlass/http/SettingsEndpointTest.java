@@ -223,6 +223,12 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
         assertPreferencesRequest(httpClient, preferences, mode, version, HTTP_OK, "{\"status\":\"OK\"}\r\n");
     }
 
+    // sends the request on the socket as it is, and returns the response
+    private static String sendRawRequest(Socket socket, String request) throws Exception {
+        socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+        return readHttpResponse(socket.getInputStream(), -1);
+    }
+
     @Before
     public void setUp() {
         super.setUp();
@@ -969,12 +975,28 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
                     assertChunkedPreferencesRequest(httpClient, overLimit, MERGE, 0L, HTTP_ENTITY_TOO_LARGE, tooLarge);
                     assertPreferencesStore(settingsStore, 0, "\"preferences\":{}");
 
-                    // the rejected requests leave the connection usable
                     savePreferences(httpClient, atLimit, OVERWRITE, 0L);
                     assertPreferencesStore(settingsStore, 1, "\"preferences\":" + atLimit);
                     assertChunkedPreferencesRequest(httpClient, atLimit, MERGE, 1L, HTTP_OK, "{\"status\":\"OK\"}\r\n");
                     assertSettingsRequest(httpClient, ossSettings(2, atLimit));
                 }
+
+                // the rejected requests leave the connection usable; it takes a raw socket to tell,
+                // because the requests above each open a connection of their own
+                try (Socket socket = new Socket("localhost", HTTP_PORT)) {
+                    socket.setSoTimeout(30_000);
+                    final String put = "PUT /settings?version=2 HTTP/1.1\r\nHost: localhost:" + HTTP_PORT + "\r\n";
+                    String response = sendRawRequest(socket, put + "Content-Length: " + overLimit.length() + "\r\n\r\n" + overLimit);
+                    TestUtils.assertContains(response, "HTTP/1.1 413");
+                    TestUtils.assertContains(response, tooLarge);
+                    response = sendRawRequest(socket, put + "Transfer-Encoding: chunked\r\n\r\n"
+                            + Integer.toHexString(overLimit.length()) + "\r\n" + overLimit + "\r\n0\r\n\r\n");
+                    TestUtils.assertContains(response, "HTTP/1.1 413");
+                    TestUtils.assertContains(response, tooLarge);
+                    response = sendRawRequest(socket, put + "Content-Length: " + atLimit.length() + "\r\n\r\n" + atLimit);
+                    TestUtils.assertContains(response, "HTTP/1.1 200");
+                }
+                assertPreferencesStore(settingsStore, 3, "\"preferences\":" + atLimit);
             }
         });
     }
@@ -1033,7 +1055,8 @@ public class SettingsEndpointTest extends AbstractBootstrapTest {
 
                 final SettingsStore settingsStore = serverMain.getEngine().getSettingsStore();
                 try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance(new DefaultHttpClientConfiguration())) {
-                    // the first update allocates the request buffer of the connection
+                    // the first update allocates a request buffer, which the server keeps with the pooled
+                    // connection context; the check below leaves room for a second context's buffer
                     savePreferences(httpClient, "{\"instance_name\":\"instance1\"}", OVERWRITE, 0L);
                     final long bufferedBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
 

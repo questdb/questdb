@@ -112,9 +112,9 @@ public class PreferencesMap {
 
     /**
      * Loads the stored preferences, in their stored order, while they fit within the limits. It
-     * skips each entry that does not fit, and logs how many it dropped, so that preferences that an
-     * earlier version or higher limits stored cannot exhaust the memory. The dropped entries stay
-     * on disk until the next save replaces them.
+     * skips each entry that does not fit, and logs how many it dropped, so that preferences stored
+     * beyond the limits, by an earlier version or under higher limits, do not stay in memory. The
+     * dropped entries stay on disk until the next save replaces them.
      *
      * @return the version of the stored preferences
      */

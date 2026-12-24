@@ -17,7 +17,6 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
-import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.TestOnly;
 
@@ -156,13 +155,13 @@ public class SettingsStore implements Closeable {
                     .put(']');
         }
 
-        checkLimits(mode);
         if (mode == Mode.MERGE) {
             stagedPreferencesMap.copyFrom(preferencesMap);
         } else {
             stagedPreferencesMap.clear();
         }
         stagedPreferencesMap.putAll(parserMap);
+        checkLimits(stagedPreferencesMap);
         // when this fails, the preferences and their version stay as they were, and the next save
         // replaces whatever reached the file
         persist(stagedPreferencesMap, version + 1);
@@ -177,33 +176,17 @@ public class SettingsStore implements Closeable {
         }
     }
 
-    // Throws when the parsed preferences, saved in the mode, would make the preferences exceed
-    // the limits. It runs before the save changes anything, so that a rejected save leaves the
-    // preferences as they were.
-    private void checkLimits(Mode mode) {
-        final boolean isMerge = mode == Mode.MERGE;
-        int entryCount = isMerge ? preferencesMap.size() : 0;
-        long keyValueSize = isMerge ? preferencesMap.keyValueSize() : 0;
-        final ReadOnlyObjList<CharSequence> keys = parserMap.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            final CharSequence key = keys.getQuick(i);
-            final CharSequence value = parserMap.get(key);
-            final CharSequence oldValue = isMerge ? preferencesMap.get(key) : null;
-            if (oldValue == null) {
-                entryCount++;
-                keyValueSize += (long) Utf8s.utf8Bytes(key) + Utf8s.utf8Bytes(value);
-            } else {
-                keyValueSize += (long) Utf8s.utf8Bytes(value) - Utf8s.utf8Bytes(oldValue);
-            }
-        }
-
+    // Throws when the map exceeds the limits. A save checks the staged preferences before it writes
+    // them, so a rejected save changes neither the current preferences nor the file.
+    private void checkLimits(PreferencesMap map) {
+        final int entryCount = map.size();
         if (entryCount > maxEntries) {
             throw CairoException.nonCritical()
                     .put("too many preferences [entries=").put(entryCount)
                     .put(", maxEntries=").put(maxEntries)
                     .put("] (raise ").put(PropertyKey.CAIRO_PREFERENCES_MAX_ENTRIES.getPropertyPath()).put(')');
         }
-        final long size = PreferencesMap.documentSize(entryCount, keyValueSize);
+        final long size = PreferencesMap.documentSize(entryCount, map.keyValueSize());
         if (size > maxSize) {
             throw CairoException.nonCritical()
                     .put("preferences are too large [size=").put(size)
