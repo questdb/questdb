@@ -58,6 +58,7 @@ import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalTxnTypeHandler;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -3847,6 +3848,23 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         return 0;
     }
 
+    // Drains the queues until each view holds the rows of its base. One drain can fall short of that: the refresh job
+    // thread can hold a refresh, and a chained view's refresh starts only once its parent's WAL applied.
+    private static void awaitViewsRefreshed(String... mvNamesAndSqls) throws Exception {
+        for (int i = 0, n = mvNamesAndSqls.length; i < n; i += 2) {
+            final TableToken viewToken = engine.verifyTableName(mvNamesAndSqls[i]);
+            final MatViewState state = engine.getMatViewStateStore().getViewState(viewToken);
+            final TableToken baseToken = engine.verifyTableName(state.getViewDefinition().getBaseTableName());
+            final SeqTxnTracker viewTracker = engine.getTableSequencerAPI().getTxnTracker(viewToken);
+            TestUtils.assertEventually(() -> {
+                drainWalAndMatViewQueues();
+                Assert.assertFalse(viewToken + " is invalid: " + state.getInvalidationReasonForReport(), state.isInvalid());
+                Assert.assertEquals("refreshed base txn of " + viewToken, engine.getTableSequencerAPI().lastTxn(baseToken), state.getLastRefreshBaseTxn());
+                Assert.assertEquals("applied txn of " + viewToken, viewTracker.getSeqTxn(), viewTracker.getWriterTxn());
+            });
+        }
+    }
+
     // Converts view partitions to Parquet, as a storage policy's TO PARQUET does: the partition nearest to hotTs,
     // which the later batches write around, and a third of the others. Later refreshes then write their replace
     // commits into Parquet partitions.
@@ -3866,6 +3884,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                         }
                     }
                 }
+                Assert.assertTrue("view " + mvNamesAndSqls[i] + " has no partition to convert", hotIndex > -1);
                 for (int p = 0, m = partitionTimestamps.size(); p < m; p++) {
                     if (p == hotIndex || rnd.nextInt(3) == 0) {
                         final long partitionTimestamp = partitionTimestamps.getQuick(p);
@@ -3876,6 +3895,26 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     }
                 }
             }
+        }
+    }
+
+    // Asserts that testMvFuzz() sealed a partition in each view, and makes a refresh meet one. The rows of the batches
+    // can miss the sealed partitions, and a replace commit can remove the ones that do not. So the base gets one more
+    // row after the last batch, which lowers the minimum of a sealed bucket: the view's SQL gives another row there
+    // now, and the view has to keep the sealed one. The bucket is the first view's, since a chained view reads the one
+    // that its parent keeps. The refresh of that row starts where the view's last refresh ended, so it would repair a
+    // view that missed a refresh of the last batch, and hide that. So the views catch up with the last batch first.
+    private static void insertRowIntoSealedBucket(BaseRowsReplay baseRowsReplay, ObjList<SealedViewPartitions> sealedPartitions, String... mvNamesAndSqls) throws Exception {
+        for (int i = 0, n = sealedPartitions.size(); i < n; i++) {
+            Assert.assertFalse("no partition of view " + mvNamesAndSqls[2 * i] + " was sealed", sealedPartitions.getQuick(i).rows.isEmpty());
+        }
+        awaitViewsRefreshed(mvNamesAndSqls);
+        final Map.Entry<Long, String> sealedRow = sealedPartitions.getQuick(0).rows.firstEntry();
+        baseRowsReplay.insertRow(sealedRow.getKey(), Numbers.INT_NULL + 1);
+        awaitViewsRefreshed(mvNamesAndSqls);
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final TreeMap<Long, String> sqlRows = readRowsByTimestamp(compiler, mvNamesAndSqls[1]);
+            Assert.assertNotEquals("the late base row changed no sealed row", sealedRow.getValue(), sqlRows.get(sealedRow.getKey()));
         }
     }
 
@@ -5057,6 +5096,19 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     } else {
                         // Let the refresh job catch up, so that the next batch gets refreshes of its own.
                         drainWalAndMatViewQueues();
+                        if (b == 1 && (viewPartitions == ViewPartitions.PARQUET_CONVERSION || viewPartitions == ViewPartitions.SEALED)) {
+                            // Each view needs a partition to convert or seal. The first batch can leave the base
+                            // without rows, and the drain can leave the view's first refresh to the refresh job thread.
+                            final long ts = baseRowsReplay.timestampDriver.fromMicros(hotTs);
+                            baseRowsReplay.insertRow(ts, 0);
+                            awaitViewsRefreshed(mvNamesAndSqls);
+                            // The wait also ends the refreshes that the first conversion or seal would race, and no
+                            // later seal can race a refresh that looks for read-only partitions and finds none. So the
+                            // refresh job thread gets one more refresh to run meanwhile. The row changes the bucket of
+                            // the row above, so that refresh removes no partition.
+                            baseRowsReplay.insertRow(ts, Integer.MAX_VALUE);
+                            drainWalQueue();
+                        }
                         switch (viewPartitions) {
                             case PARQUET_CONVERSION -> {
                                 convertViewPartitionsToParquet(rnd, hotTs, mvNamesAndSqls);
@@ -5081,6 +5133,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                             false,
                             true
                     );
+                }
+                if (viewPartitions == ViewPartitions.SEALED) {
+                    insertRowIntoSealedBucket(baseRowsReplay, sealedPartitions, mvNamesAndSqls);
                 }
             } finally {
                 stopAndJoinJobs(stop, refreshJobs);
@@ -5207,6 +5262,12 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                         + (baseOnly.isEmpty() ? "none" : baseOnly.size() + " from " + baseOnly.first())
                         + ", replayOnly=" + (replayOnly.isEmpty() ? "none" : replayOnly.size() + " from " + replayOnly.first()) + ']');
             }
+        }
+
+        // Writes a row to the base, after the transactions replayed so far.
+        void insertRow(long ts, int c3) throws SqlException {
+            execute("INSERT INTO " + baseTableName + " (c3, " + timestampColumnName + ") VALUES (" + c3 + ", " + ts + ")");
+            timestamps.add(ts);
         }
 
         void replay(ObjList<FuzzTransaction> transactions) {

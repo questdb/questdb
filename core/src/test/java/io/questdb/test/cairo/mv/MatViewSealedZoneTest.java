@@ -1023,6 +1023,44 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testChildViewKeepsItsOwnSealedPartition() throws Exception {
+        // Late rows reach two days of the parent, which are writable, while the child has sealed one of them. A sealed
+        // partition is final in a view on a view as well: the refresh of the child writes the other day alone, and the
+        // child keeps the row of its sealed day, which differs from the parent's now.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            execute("CREATE MATERIALIZED VIEW price_1d AS (SELECT ts, sym, max(price) AS price FROM price_1h SAMPLE BY 1d) PARTITION BY DAY");
+            drainParentAndChild();
+            seal("price_1d", "2024-01-03");
+            final long childTxns = walTxnCount("price_1d");
+
+            insertLateRowsIntoDaysTwoAndThree();
+            drainParentAndChild();
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t22.0
+                    2024-01-03T00:00:00.000000Z\tc\t33.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertViewRows("price_1d", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t22.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertViewTxns("price_1d", childTxns, """
+                    minTimestamp\tmaxTimestamp\trowCount
+                    \t\tnull
+                    2024-01-02T00:00:00.000000Z\t2024-01-02T00:00:00.000000Z\t1
+                    """);
+            assertViewValid("price_1h");
+            assertViewValid("price_1d");
+        });
+    }
+
+    @Test
     public void testColumnChangesKeepSealedPartitionRows() throws Exception {
         // View DROP COLUMN, ADD COLUMN and ALTER ... AS change the columns and the SQL of every partition of the view,
         // but only a refresh writes rows, and no refresh writes into a sealed partition. So the sealed day keeps the
