@@ -460,8 +460,11 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         // without committing; or (b) we run first: we commit as PRIMARY and the flip's write acquire
         // waits for this read hold to release. This closes the TOCTOU window between the gate-read and
         // writerAPI.commit(), while concurrent commits on other protocols share the read side.
+        if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+            rollback(pendingWriters);
+            throw kaput().put((Throwable) CairoException.readOnlyAccess());
+        }
         final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
         try {
             // Authoritative in-lock re-check. The refusal is thrown wrapped as a processing exception (via
             // kaput()) carrying the standard read-only authorization message, so the implicit-commit-at-SYNC
@@ -1500,27 +1503,32 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             SCSequence tempSequence,
             boolean reportAffectedRows
     ) throws SqlException {
-        if (engine.isReadOnlyMode()
-                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+        final boolean refusedOnReadOnly = ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration());
+        if (refusedOnReadOnly && engine.isReadOnlyMode()) {
             throw CairoException.readOnlyAccess();
         }
         long affectedRowCount = 0;
         engine.getMetrics().pgWireMetrics().markStart();
         try {
-            final Lock lock = engine.getRoleSwitchReadLock();
             final OperationFuture future;
-            lock.lock();
-            try {
-                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-                // lock around the REPLICA flag publish. The execute runs inside the read hold so the flip
-                // cannot interleave (its write acquire waits), while other commits share the read side.
-                if (engine.isReadOnlyMode()
-                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+            if (!refusedOnReadOnly) {
+                future = operation.execute(sqlExecutionContext, tempSequence);
+            } else {
+                if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
                     throw CairoException.readOnlyAccess();
                 }
-                future = operation.execute(sqlExecutionContext, tempSequence);
-            } finally {
-                lock.unlock();
+                final Lock lock = engine.getRoleSwitchReadLock();
+                try {
+                    // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
+                    // lock around the REPLICA flag publish. The execute runs inside the read hold so the flip
+                    // cannot interleave (its write acquire waits), while other commits share the read side.
+                    if (engine.isReadOnlyMode()) {
+                        throw CairoException.readOnlyAccess();
+                    }
+                    future = operation.execute(sqlExecutionContext, tempSequence);
+                } finally {
+                    lock.unlock();
+                }
             }
             try (future) {
                 future.await();
@@ -1550,12 +1558,23 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
      * blanket isReadOnlyMode() -- so the gate set and fence set cannot drift apart.
      */
     private void executeFenced(SqlExecutionContext sqlExecutionContext) throws SqlException {
+        final boolean refusedOnReadOnly = ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration());
         engine.getMetrics().pgWireMetrics().markStart();
+        if (!refusedOnReadOnly) {
+            try {
+                engine.execute(sqlText, sqlExecutionContext);
+            } finally {
+                engine.getMetrics().pgWireMetrics().markComplete();
+            }
+            return;
+        }
+        if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+            engine.getMetrics().pgWireMetrics().markComplete();
+            throw CairoException.readOnlyAccess();
+        }
         final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
         try {
-            if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+            if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();
             }
             engine.execute(sqlText, sqlExecutionContext);
@@ -1791,8 +1810,11 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                 rollback(pendingWriters);
                                 throw CairoException.readOnlyAccess();
                             }
+                            if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                                rollback(pendingWriters);
+                                throw CairoException.readOnlyAccess();
+                            }
                             final Lock lock = engine.getRoleSwitchReadLock();
-                            lock.lock();
                             try {
                                 if (engine.isReadOnlyMode()) {
                                     rollback(pendingWriters);

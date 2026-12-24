@@ -2884,7 +2884,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // read-only window is pure wasted work that only traps the quiesce drain. The refresh
                 // job runs under the internal all-access context, so an authorization error here can
                 // only be the read-only gate; a genuine ACL denial cannot reach this path.
-                if (stateStore != null && !engine.isReadOnlyMode()) {
+                final boolean isPrimaryWriteAdmissionClosed = engine.isRoleSwitchPrimaryWriteAdmissionClosed();
+                if (stateStore != null && !engine.isReadOnlyMode() && !isPrimaryWriteAdmissionClosed) {
                     if (refreshTask == null || refreshTask.operation == MatViewRefreshTask.INCREMENTAL_REFRESH) {
                         stateStore.enqueueIncrementalRefresh(viewToken);
                     } else if (refreshTask.operation == MatViewRefreshTask.FULL_REFRESH) {
@@ -2905,6 +2906,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         enqueueAddRefreshRange(viewToken, refreshTask);
                     }
                 }
+                // Defer the rest of this refresh pass on any read-only authorization refusal (whether
+                // primary write admission is closed, a role-switch writer is pending, or the role flag
+                // just flipped) so the worker yields instead of hot-looping against the write gate.
+                refreshQueueDeferred = true;
                 // Fires on EVERY read-only refusal, requeued or not: the contract is retry-later, never
                 // invalidate, so always return true. When the node is already read-only the requeue above
                 // is skipped (the work is rebuilt from disk on the next promote), but the refusal is still
@@ -4076,11 +4081,12 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         refreshQueueDeferred = false;
         final FiberRuntime runtime = fiberRuntime;
         final FiberRefreshTask fiberTask = this.fiberTask;
-        if (engine.isMatViewRefreshSuspended()) {
-            // A role promote has hydrated the real store but not yet opened writes. Do not dequeue or
-            // execute any task while the engine is still read-only -- executing here would refuse the
-            // view WalWriter and drop or mis-handle the hydrate-enqueued catch-up work. The tasks stay
-            // queued and run after the gate clears (writes open).
+        if (engine.isMatViewRefreshSuspended()
+                || (!engine.isReadOnlyMode() && engine.isRoleSwitchPrimaryWriteAdmissionClosed())) {
+            // Either a role promote has hydrated the real store but not yet opened writes, or a
+            // demote has closed primary write admission and is draining in-flight read holds before
+            // flipping isReadOnlyMode(). Do not dequeue or execute refresh tasks in either window:
+            // executing now would fail at MatViewCommitFence with readOnlyAccess() and waste CPU/IO.
             return false;
         }
         stateStore.reenqueueFailedPendingTasks();
@@ -4145,7 +4151,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // before the dequeue would NOT. Put the task back and stop: executing it now would refuse
                 // the view WalWriter on the still-read-only engine and drop it. It runs after the gate
                 // clears (writes open).
-                if (engine.isMatViewRefreshSuspended()) {
+                if (engine.isMatViewRefreshSuspended()
+                        || (!engine.isReadOnlyMode() && engine.isRoleSwitchPrimaryWriteAdmissionClosed())) {
                     stateStore.reenqueueRefreshTask(refreshTask);
                     break;
                 }

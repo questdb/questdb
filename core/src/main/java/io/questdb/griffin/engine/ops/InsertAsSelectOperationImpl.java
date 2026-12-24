@@ -162,8 +162,11 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                 writer.rollback();
                 throw CairoException.readOnlyAccess();
             }
+            if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                writer.rollback();
+                throw CairoException.readOnlyAccess();
+            }
             final Lock lock = engine.getRoleSwitchReadLock();
-            lock.lock();
             try {
                 // Authoritative in-lock re-check against the role flip, which holds the WRITE side of
                 // this lock around the REPLICA flag publish. Either the flip ran first (we see REPLICA

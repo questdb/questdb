@@ -1017,8 +1017,10 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
         if (engine.isReadOnlyMode()) {
             return refuseCommitOnReadOnly(walWriter, floorTs);
         }
+        if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+            return refuseCommitOnReadOnly(walWriter, floorTs);
+        }
         final Lock roleSwitchReadLock = engine.getRoleSwitchReadLock();
-        roleSwitchReadLock.lock();
         try {
             if (engine.isReadOnlyMode()) {
                 return refuseCommitOnReadOnly(walWriter, floorTs);

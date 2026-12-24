@@ -121,7 +121,6 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
-import java.util.concurrent.locks.Lock;
 
 import static io.questdb.cairo.lv.LiveViewRefreshStats.*;
 import static io.questdb.cairo.wal.WalUtils.WAL_NAME_BASE;
@@ -1104,36 +1103,24 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         path.of(engine.getConfiguration().getDbRoot())
                 .concat(instance.getLiveViewToken())
                 .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
-        final LiveViewCheckpointTimelineStoreWriter.Result timelineResult;
-        // The role-switch read lock stays, the read-only refusal does not. Under symmetric local
-        // refresh every node seals its own node-local timeline over its own durable output, so a
-        // demote landing mid-append no longer makes the append illegal - it changes nothing this
-        // root describes. The lock keeps the append serialised against the switch itself, matching
-        // fencedLiveViewCommit.
-        final Lock roleLock = engine.getRoleSwitchReadLock();
-        roleLock.lock();
-        try {
-            timelineResult = writer.append(
-                    path,
-                    functions,
-                    anchorWindow,
-                    instance.getLiveViewToken().getTableId(),
-                    coveredLvSeqTxn,
-                    baseSeqTxn,
-                    coveredLvSeqTxn,
-                    0,
-                    instance.getLifecycleIdentity(),
-                    true,
-                    batchMaxTs,
-                    lvRowPosition,
-                    batchMinTs,
-                    seedCursorOffset,
-                    instance.getMemoryTracker(),
-                    instance.getCheckpointRepairRootIds()
-            );
-        } finally {
-            roleLock.unlock();
-        }
+        final LiveViewCheckpointTimelineStoreWriter.Result timelineResult = writer.append(
+                path,
+                functions,
+                anchorWindow,
+                instance.getLiveViewToken().getTableId(),
+                coveredLvSeqTxn,
+                baseSeqTxn,
+                coveredLvSeqTxn,
+                0,
+                instance.getLifecycleIdentity(),
+                true,
+                batchMaxTs,
+                lvRowPosition,
+                batchMinTs,
+                seedCursorOffset,
+                instance.getMemoryTracker(),
+                instance.getCheckpointRepairRootIds()
+        );
         instance.recordCheckpointRootAppended(
                 timelineResult.getCheckpointId(),
                 timelineResult.getDroppedCheckpointId(),
@@ -1259,26 +1246,19 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             checkpointsDir.of(engine.getConfiguration().getDbRoot())
                     .concat(instance.getLiveViewToken())
                     .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
-            // Compaction may run after demotion; the role read lock serializes it with promotion.
-            final Lock roleLock = engine.getRoleSwitchReadLock();
-            roleLock.lock();
-            try {
-                LiveViewCheckpointCompaction.compact(
-                        engine.getConfiguration(),
-                        checkpointsDir,
-                        checkpointTimelineStoreWriterFor(instance),
-                        instance.getLiveViewToken().getTableId(),
-                        0,
-                        instance.getLifecycleIdentity(),
-                        true,
-                        instance.getMemoryTracker(),
-                        COMPACTION_MAX_LIVE_FRACTION_PERCENT,
-                        COMPACTION_MIN_SOURCE_SEGMENTS,
-                        COMPACTION_MAX_SOURCE_SEGMENTS
-                );
-            } finally {
-                roleLock.unlock();
-            }
+            LiveViewCheckpointCompaction.compact(
+                    engine.getConfiguration(),
+                    checkpointsDir,
+                    checkpointTimelineStoreWriterFor(instance),
+                    instance.getLiveViewToken().getTableId(),
+                    0,
+                    instance.getLifecycleIdentity(),
+                    true,
+                    instance.getMemoryTracker(),
+                    COMPACTION_MAX_LIVE_FRACTION_PERCENT,
+                    COMPACTION_MIN_SOURCE_SEGMENTS,
+                    COMPACTION_MAX_SOURCE_SEGMENTS
+            );
         } catch (Throwable t) {
             LiveViewEvent.TIMELINE_COMPACTION_FAILED.error(LOG).$("could not compact live view checkpoint timeline [view=")
                     .$safe(instance.getDefinition().getViewName())
@@ -1321,21 +1301,13 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             checkpointsDir.of(engine.getConfiguration().getDbRoot())
                     .concat(instance.getLiveViewToken())
                     .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
-            // Purge may run after demotion; the role read lock serializes it with promotion.
-            final Lock roleLock = engine.getRoleSwitchReadLock();
-            roleLock.lock();
-            final LiveViewCheckpointTimelineStoreWriter.SweepResult result;
-            try {
-                result = checkpointTimelineStoreWriterFor(instance).sweep(
-                        checkpointsDir,
-                        instance.getLiveViewToken().getTableId(),
-                        0,
-                        instance.getLifecycleIdentity(),
-                        true
-                );
-            } finally {
-                roleLock.unlock();
-            }
+            final LiveViewCheckpointTimelineStoreWriter.SweepResult result = checkpointTimelineStoreWriterFor(instance).sweep(
+                    checkpointsDir,
+                    instance.getLiveViewToken().getTableId(),
+                    0,
+                    instance.getLifecycleIdentity(),
+                    true
+            );
             if (result.isSwept()) {
                 instance.recordCheckpointGcSweep(result.getLiveSegmentCount(), result.getObsoleteBytes());
                 LiveViewEvent.SEGMENTS_SWEPT.debug(LOG).$("swept live view checkpoint segments [view=")
@@ -3742,43 +3714,28 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
     }
 
     // Under symmetric local refresh the live-view table is
-    // node-local derived data: every node -- primary AND replica -- refreshes and flushes its own LV
-    // table locally, and LV WAL is never uploaded or downloaded. So the read-only fence this method once
-    // held (refuse an LV mint on a read-only node, to stop a demoting primary externalizing a local-only
-    // LV seqTxn the closing uploader never ships) is obsolete: a node-local LV mint has no upstream to
-    // lose to, and a read-only replica legitimately originates its own LV WAL. The read lock + mint
-    // observer are retained (uncontended, harmless) so the seam stays a single choke point for every LV
-    // commit family -- flushLead, the in-WAL-order and applied-base drains, the o3Replay REPLACE_RANGE
-    // corrections, and the seed sweep -- pending the Phase 5 cleanup that folds it away entirely.
+    // Node-local derived data: every node -- primary AND replica -- refreshes and flushes its own LV
+    // table locally, and LV WAL is never uploaded or downloaded. Do NOT acquire roleSwitchReadLock
+    // here: refresh turns hold LiveViewInstance's refresh latch, which DROP LIVE VIEW awaits via
+    // fenceRefresh() under roleSwitchReadLock, so blocking on writerGate here would create a
+    // 3-thread deadlock with demote. Demote quiesces live-view turns via quiesceLiveViewRefresh().
     private void commitLiveViewFenced(LiveViewInstance instance, WalWriter walWriter, long seqTxn) {
-        final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
-        try {
-            engine.fireRoleSwitchMintObserver();
-            walWriter.commitLiveView(seqTxn);
-            // Rows are durable now, so the accumulators no longer lead durable state;
-            // a later failure must not trigger a rebuild over the committed block.
-            // This is also the single point that resolves a carried-over wipe: the
-            // runtime that produced the committed rows is by definition consistent
-            // with them.
-            windowStateDirty = false;
-            instance.setWindowStateDirty(false);
-        } finally {
-            lock.unlock();
-        }
+        engine.fireRoleSwitchMintObserver();
+        walWriter.commitLiveView(seqTxn);
+        // Rows are durable now, so the accumulators no longer lead durable state;
+        // a later failure must not trigger a rebuild over the committed block.
+        // This is also the single point that resolves a carried-over wipe: the
+        // runtime that produced the committed rows is by definition consistent
+        // with them.
+        windowStateDirty = false;
+        instance.setWindowStateDirty(false);
     }
 
     private void commitLiveViewWithoutDedupFenced(LiveViewInstance instance, WalWriter walWriter, long seqTxn) {
-        final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
-        try {
-            engine.fireRoleSwitchMintObserver();
-            walWriter.commitLiveViewWithoutDedup(seqTxn);
-            windowStateDirty = false;
-            instance.setWindowStateDirty(false);
-        } finally {
-            lock.unlock();
-        }
+        engine.fireRoleSwitchMintObserver();
+        walWriter.commitLiveViewWithoutDedup(seqTxn);
+        windowStateDirty = false;
+        instance.setWindowStateDirty(false);
     }
 
     /**
@@ -3819,32 +3776,20 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
         if (isRetiringCommit && !isGuardedByMarker) {
             retireCheckpointTimeline(instance);
         }
-        final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
-        try {
-            engine.fireRoleSwitchMintObserver();
-            walWriter.commitLiveViewWithReplaceRange(seqTxn, replaceLowTs, replaceHighTs);
-            windowStateDirty = false;
-            instance.setWindowStateDirty(false);
-        } finally {
-            lock.unlock();
-        }
+        engine.fireRoleSwitchMintObserver();
+        walWriter.commitLiveViewWithReplaceRange(seqTxn, replaceLowTs, replaceHighTs);
+        windowStateDirty = false;
+        instance.setWindowStateDirty(false);
         if (isGuardedByMarker) {
             retireCheckpointTimeline(instance);
         }
     }
 
     private void commitLiveViewWithUpsertFenced(LiveViewInstance instance, WalWriter walWriter, long seqTxn) {
-        final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
-        try {
-            engine.fireRoleSwitchMintObserver();
-            walWriter.commitLiveViewWithUpsert(seqTxn);
-            windowStateDirty = false;
-            instance.setWindowStateDirty(false);
-        } finally {
-            lock.unlock();
-        }
+        engine.fireRoleSwitchMintObserver();
+        walWriter.commitLiveViewWithUpsert(seqTxn);
+        windowStateDirty = false;
+        instance.setWindowStateDirty(false);
     }
 
     /**
@@ -4792,39 +4737,33 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
                     ? Numbers.LONG_NULL
                     : readPreCommitRepairMarkerLvSeqTxn(instance, path);
             boolean preserved = false;
-            final Lock roleLock = engine.getRoleSwitchReadLock();
-            roleLock.lock();
-            try {
-                // Ordered before the truncate: a crash between the truncate and the
-                // post-replay seal must rebuild from the applied base.
-                LiveViewCheckpointRepairMarker.write(
-                        engine.getConfiguration(),
-                        path,
-                        definitionTxn,
-                        historyEpoch,
-                        baseGeneration,
-                        floorTs,
-                        lvSeqTxn
-                );
-                isMarkerWritten = true;
-                final LiveViewCheckpointTimelineStoreWriter.TruncateResult result =
-                        writer.publishTruncate(
-                                path,
-                                definitionTxn,
-                                historyEpoch,
-                                instance.getLifecycleIdentity(),
-                                floorTs,
-                                true
-                        );
-                preserved = result.isPublished();
-                if (preserved) {
-                    instance.recordCheckpointTimelineWalPurgeFloor(result.getWalPurgeFloor());
-                    instance.recordCheckpointTimelineStats(result.getStats());
-                    head.of(result.getGeneration(), result.getHeadMaxTimestamp(), result.getHeadCheckpointId());
-                    instance.forgetCheckpointRepairRootsAbove(result.getHeadCheckpointId());
-                }
-            } finally {
-                roleLock.unlock();
+            // Ordered before the truncate: a crash between the truncate and the
+            // post-replay seal must rebuild from the applied base.
+            LiveViewCheckpointRepairMarker.write(
+                    engine.getConfiguration(),
+                    path,
+                    definitionTxn,
+                    historyEpoch,
+                    baseGeneration,
+                    floorTs,
+                    lvSeqTxn
+            );
+            isMarkerWritten = true;
+            final LiveViewCheckpointTimelineStoreWriter.TruncateResult result =
+                    writer.publishTruncate(
+                            path,
+                            definitionTxn,
+                            historyEpoch,
+                            instance.getLifecycleIdentity(),
+                            floorTs,
+                            true
+                    );
+            preserved = result.isPublished();
+            if (preserved) {
+                instance.recordCheckpointTimelineWalPurgeFloor(result.getWalPurgeFloor());
+                instance.recordCheckpointTimelineStats(result.getStats());
+                head.of(result.getGeneration(), result.getHeadMaxTimestamp(), result.getHeadCheckpointId());
+                instance.forgetCheckpointRepairRootsAbove(result.getHeadCheckpointId());
             }
             if (!preserved) {
                 if (!isReplacementCommitted && lvSeqTxn != Numbers.LONG_NULL) {
@@ -14034,26 +13973,17 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             final long coveredLvSeqTxn = engine.getTableSequencerAPI()
                     .getTxnTracker(instance.getLiveViewToken())
                     .getWriterTxn();
-            final LiveViewCheckpointTimelineStoreWriter.RepairResult result;
-            // Node-local splice over node-local output, on either role - see
-            // appendCheckpointTimelineRoot for why only the role read lock survives here.
-            final Lock roleLock = engine.getRoleSwitchReadLock();
-            roleLock.lock();
-            try {
-                result = checkpointTimelineStoreWriterFor(instance).publishRepair(
-                        capture,
-                        instance.getLiveViewToken().getTableId(),
-                        normalizedBaseSeqTxn,
-                        coveredLvSeqTxn,
-                        0,
-                        instance.getLifecycleIdentity(),
-                        true,
-                        highTsExclusive,
-                        suffixRowDelta
-                );
-            } finally {
-                roleLock.unlock();
-            }
+            final LiveViewCheckpointTimelineStoreWriter.RepairResult result = checkpointTimelineStoreWriterFor(instance).publishRepair(
+                    capture,
+                    instance.getLiveViewToken().getTableId(),
+                    normalizedBaseSeqTxn,
+                    coveredLvSeqTxn,
+                    0,
+                    instance.getLifecycleIdentity(),
+                    true,
+                    highTsExclusive,
+                    suffixRowDelta
+            );
             instance.recordCheckpointTimelineWalPurgeFloor(result.getWalPurgeFloor());
             instance.recordCheckpointTimelineStats(result.getStats());
             // The repair's OWN ledger, not the writer's. A suspended repair spans refresh
@@ -14662,26 +14592,18 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             path.of(engine.getConfiguration().getDbRoot())
                     .concat(instance.getLiveViewToken())
                     .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
-            final LiveViewCheckpointTimelineStoreWriter.WatermarkResult result;
-            // Serialised against a role switch, as the seal's append is.
-            final Lock roleLock = engine.getRoleSwitchReadLock();
-            roleLock.lock();
-            try {
-                result = checkpointTimelineStoreWriterFor(instance).publishWatermark(
-                        path,
-                        instance.getLiveViewToken().getTableId(),
-                        0,
-                        instance.getLifecycleIdentity(),
-                        baseSeqTxn,
-                        headMaxTs,
-                        headRootId,
-                        windowFactory.getWindowFunctions(),
-                        instance.getAnchorWindow(),
-                        true
-                );
-            } finally {
-                roleLock.unlock();
-            }
+            final LiveViewCheckpointTimelineStoreWriter.WatermarkResult result = checkpointTimelineStoreWriterFor(instance).publishWatermark(
+                    path,
+                    instance.getLiveViewToken().getTableId(),
+                    0,
+                    instance.getLifecycleIdentity(),
+                    baseSeqTxn,
+                    headMaxTs,
+                    headRootId,
+                    windowFactory.getWindowFunctions(),
+                    instance.getAnchorWindow(),
+                    true
+            );
             instance.recordCheckpointTimelineWalPurgeFloor(result.getWalPurgeFloor());
             instance.recordCheckpointTimelineStats(result.getStats());
             // setHeadCheckpoint clears the root identity, so it goes back only when the caller
@@ -15124,28 +15046,20 @@ public class LiveViewRefreshJob implements Job, QuietCloseable {
             final long coveredLvSeqTxn = engine.getTableSequencerAPI()
                     .getTxnTracker(instance.getLiveViewToken())
                     .getWriterTxn();
-            // Same seam as appendCheckpointTimelineRoot: the role read lock stays, the
-            // read-only refusal does not.
-            final Lock roleLock = engine.getRoleSwitchReadLock();
-            roleLock.lock();
-            try {
-                // suffixRowDelta is 0: the base did not change, so the repaired roots
-                // hold the same rows at the same positions - only their damaged state
-                // pages are replaced.
-                checkpointTimelineStoreWriterFor(instance).publishRepair(
-                        capture,
-                        definitionTxn,
-                        publishBaseSeqTxn,
-                        coveredLvSeqTxn,
-                        0,
-                        instance.getLifecycleIdentity(),
-                        true,
-                        highTsExclusive,
-                        0
-                );
-            } finally {
-                roleLock.unlock();
-            }
+            // suffixRowDelta is 0: the base did not change, so the repaired roots
+            // hold the same rows at the same positions - only their damaged state
+            // pages are replaced.
+            checkpointTimelineStoreWriterFor(instance).publishRepair(
+                    capture,
+                    definitionTxn,
+                    publishBaseSeqTxn,
+                    coveredLvSeqTxn,
+                    0,
+                    instance.getLifecycleIdentity(),
+                    true,
+                    highTsExclusive,
+                    0
+            );
             capture = Misc.free(capture);
             if (isFrontierSealed) {
                 // The replay stands at the durable frontier, having folded exactly the rows the

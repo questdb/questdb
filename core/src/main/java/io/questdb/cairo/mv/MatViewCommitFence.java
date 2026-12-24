@@ -62,8 +62,10 @@ public final class MatViewCommitFence {
         if (engine.isReadOnlyMode()) {
             throw CairoException.readOnlyAccess();
         }
+        if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+            throw CairoException.readOnlyAccess();
+        }
         final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
         try {
             if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();

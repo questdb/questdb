@@ -1603,6 +1603,16 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Permanently closes primary write admission for an irreversible PRIMARY-to-REPLICA demotion
+     * until an explicit {@link #openRoleSwitchPrimaryWriteAdmission()} reopens it on promotion.
+     * Non-reentrant primary writes fail fast with read-only access without blocking on
+     * {@code writerGate}, eliminating 3-thread lock-inversion deadlocks by construction.
+     */
+    public void closeRoleSwitchPrimaryWriteAdmission() {
+        roleSwitchLock.closePrimaryWriteAdmission();
+    }
+
+    /**
      * Commits rows that a running statement or import has copied: one of its batches, or its last commit. A WAL commit
      * takes the role-switch fence, for this commit only: a demote waits for the commit, not for the statement, and the
      * next commit is refused with a read-only error. Batches committed before stay.
@@ -3056,7 +3066,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     @Override
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
+        throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
+        rejectLiveViewWrite(tableToken);
         if (!tableToken.isWal()) {
             return writerPool.get(tableToken, lockReason);
         }
@@ -3068,9 +3081,12 @@ public class CairoEngine implements Closeable, WriterSource {
 
     @Override
     public TableWriterAPI getTableWriterAPI(CharSequence tableName, @NotNull String lockReason) {
+        throwIfDurabilityFailed();
         TableToken tableToken = verifyTableNameForRead(tableName);
         // Do not call getTableWriterAPI(TableToken tableToken, String lockReason),
         // it will do unnecessary token verification
+        rejectViewWrite(tableToken);
+        rejectLiveViewWrite(tableToken);
         if (!tableToken.isWal()) {
             return writerPool.get(tableToken, lockReason);
         }
@@ -3205,6 +3221,10 @@ public class CairoEngine implements Closeable, WriterSource {
     public @NotNull WalWriter getWalWriterUnsafe(TableToken tableToken) {
         throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
+        if (!tableToken.isWal()) {
+            throw CairoException.nonCritical().put("table is not WAL enabled [table=").put(tableToken.getTableName()).put(']');
+        }
         if (configuration.isWalApplySuspendedWriteDenied() && isWalApplySuspended(tableToken)) {
             throw CairoException.tableSuspended(tableToken);
         }
@@ -3220,6 +3240,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public TableWriter getWriter(TableToken tableToken, @NotNull String lockReason) {
         throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
         return writerPool.get(tableToken, lockReason);
     }
 
@@ -3230,6 +3251,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public TableWriter getWriterOrPublishCommand(TableToken tableToken, @NotNull AsyncWriterCommand asyncWriterCommand) {
         throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
         return writerPool.getWriterOrPublishCommand(tableToken, asyncWriterCommand.getCommandName(), asyncWriterCommand);
     }
 
@@ -3238,7 +3260,9 @@ public class CairoEngine implements Closeable, WriterSource {
             @NotNull AsyncWriterCommand asyncWriterCommand,
             @NotNull LongConsumer publishedWriterIdSink
     ) {
+        throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
         return writerPool.getWriterOrPublishCommand(
                 tableToken,
                 asyncWriterCommand.getCommandName(),
@@ -3692,6 +3716,10 @@ public class CairoEngine implements Closeable, WriterSource {
         return configuration.isReadOnlyInstance();
     }
 
+    public boolean isRoleSwitchPrimaryWriteAdmissionClosed() {
+        return roleSwitchLock.isPrimaryWriteAdmissionClosed();
+    }
+
     /**
      * Returns true when the calling execution holds the role-switch read lock while a role switch, such as a demote,
      * waits for the write lock. The role switch cannot proceed until that read hold goes away, and every fenced commit
@@ -4016,6 +4044,13 @@ public class CairoEngine implements Closeable, WriterSource {
      * boundary to consult execution state owned by the currently mounted Fiber segment.
      */
     public void onSqlExecutionCooperativePoll() {
+    }
+
+    /**
+     * Opens primary write admission after a REPLICA-to-PRIMARY promotion publishes the primary role.
+     */
+    public void openRoleSwitchPrimaryWriteAdmission() {
+        roleSwitchLock.openPrimaryWriteAdmission();
     }
 
     /**
@@ -4607,6 +4642,24 @@ public class CairoEngine implements Closeable, WriterSource {
         return stateDef;
     }
 
+    /**
+     * Non-blocking primary-write acquisition of the role-switch read lock. Reentrant callers that
+     * already hold the read lock succeed even while a demote drains; new non-reentrant callers
+     * return {@code false} immediately when primary write admission is closed or a role-switch
+     * writer is pending/active, never blocking on {@code writerGate}.
+     *
+     * @return {@code true} if the read lock was acquired (caller must unlock
+     * {@link #getRoleSwitchReadLock()}), {@code false} if primary writes are closed or draining
+     */
+    public boolean tryAcquireRoleSwitchPrimaryWriteLock() {
+        final Lock lock = getRoleSwitchReadLock();
+        if (lock == roleSwitchReadLock) {
+            return roleSwitchLock.tryLockPrimaryWrite();
+        }
+        lock.lock();
+        return true;
+    }
+
     public boolean tryLockWalPurgeJob(long timeout, TimeUnit timeUnit) {
         boolean isLocked = tryLockWalPurgeJob0(timeout, timeUnit);
         if (isLocked) {
@@ -4945,6 +4998,18 @@ public class CairoEngine implements Closeable, WriterSource {
             rec.$(", msg=").$safe(th.getMessage());
         }
         rec.I$();
+    }
+
+    private static void rejectLiveViewWrite(TableToken tableToken) {
+        if (tableToken.isLiveView()) {
+            throw CairoException.nonCritical().put("cannot modify live view [view=").put(tableToken.getTableName()).put(']');
+        }
+    }
+
+    private static void rejectViewWrite(TableToken tableToken) {
+        if (tableToken.isView()) {
+            throw CairoException.nonCritical().put("cannot modify view [view=").put(tableToken.getTableName()).put(']');
+        }
     }
 
     /**

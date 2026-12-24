@@ -230,9 +230,8 @@ public class TableUpdateDetails implements Closeable {
             closeLocals();
             if (writerAPI != null) {
                 try {
-                    if (commitOnClose) {
+                    if (commitOnClose && engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
                         final Lock lock = engine.getRoleSwitchReadLock();
-                        lock.lock();
                         try {
                             if (!engine.isReadOnlyMode() && isCommitAdmitted()) {
                                 authorizeCommit();
@@ -276,8 +275,10 @@ public class TableUpdateDetails implements Closeable {
             //       flip publishes REPLICA afterwards the row is already safely committed
             //       on the (still-PRIMARY-at-that-moment) node.
             // This closes the TOCTOU window between the gate-read and writerAPI.commit().
+            if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                throw CairoException.readOnlyAccess();
+            }
             final Lock lock = engine.getRoleSwitchReadLock();
-            lock.lock();
             try {
                 // Authoritative in-lock re-check. The read-only refusal is thrown from outside
                 // the commit try/catch below so it propagates as-is (ILP-TCP disconnects, ILP-HTTP
@@ -636,15 +637,16 @@ public class TableUpdateDetails implements Closeable {
             try {
                 if (commit) {
                     LOG.debug().$("release commit [table=").$(tableToken).I$();
-                    final Lock lock = engine.getRoleSwitchReadLock();
-                    lock.lock();
-                    try {
-                        if (!engine.isReadOnlyMode() && isCommitAdmitted()) {
-                            authorizeCommit();
-                            writerAPI.commit();
+                    if (engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                        final Lock lock = engine.getRoleSwitchReadLock();
+                        try {
+                            if (!engine.isReadOnlyMode() && isCommitAdmitted()) {
+                                authorizeCommit();
+                                writerAPI.commit();
+                            }
+                        } finally {
+                            lock.unlock();
                         }
-                    } finally {
-                        lock.unlock();
                     }
                 }
             } catch (Throwable ex) {

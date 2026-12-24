@@ -42,6 +42,7 @@ import java.util.concurrent.locks.StampedLock;
  */
 final class RoleSwitchReadWriteLock {
     private final StampedLock delegate = new StampedLock();
+    private volatile boolean isPrimaryWriteAdmissionClosed;
     private final AtomicInteger pendingWriterCount = new AtomicInteger();
     private final ReadLock readLock;
     private final WriteLock writeLock;
@@ -49,26 +50,43 @@ final class RoleSwitchReadWriteLock {
 
     RoleSwitchReadWriteLock() {
         writeLock = new WriteLock(delegate, pendingWriterCount, writerGate);
-        readLock = new ReadLock(delegate.asReadLock(), pendingWriterCount, writeLock, writerGate);
+        readLock = new ReadLock(delegate, delegate.asReadLock(), pendingWriterCount, writeLock, writerGate);
         writeLock.setReadLock(readLock);
+    }
+
+    void closePrimaryWriteAdmission() {
+        isPrimaryWriteAdmissionClosed = true;
     }
 
     int getReadLockCount() {
         return delegate.getReadLockCount();
     }
 
+    boolean isPrimaryWriteAdmissionClosed() {
+        return isPrimaryWriteAdmissionClosed;
+    }
+
     /**
-     * Returns true when the calling execution holds the read lock while another thread waits for the write lock: that
-     * writer cannot get through until the caller's read hold goes away.
+     * Returns true when the calling execution holds the read lock while another thread waits for the write lock
+     * or primary write admission has closed for a one-way demotion: that writer cannot get through until the
+     * caller's read hold goes away.
      */
     boolean isWriterWaitingForCurrentReadHold() {
-        return pendingWriterCount.get() != 0
+        return (pendingWriterCount.get() != 0 || isPrimaryWriteAdmissionClosed)
                 && !writeLock.isHeldByCurrentThread()
                 && SuspensionScope.hasRoleSwitchReadLock(SuspensionScope.scope(), readLock);
     }
 
+    void openPrimaryWriteAdmission() {
+        isPrimaryWriteAdmissionClosed = false;
+    }
+
     Lock readLock() {
         return readLock;
+    }
+
+    boolean tryLockPrimaryWrite() {
+        return readLock.tryLockPrimaryWrite();
     }
 
     Lock writeLock() {
@@ -86,18 +104,21 @@ final class RoleSwitchReadWriteLock {
         return elapsedNanos >= timeoutNanos ? 0 : timeoutNanos - elapsedNanos;
     }
 
-    private static final class ReadLock implements Lock {
+    private final class ReadLock implements Lock {
         private final Lock delegate;
         private final AtomicInteger pendingWriterCount;
+        private final StampedLock stampedLock;
         private final WriteLock writeLock;
         private final Semaphore writerGate;
 
         private ReadLock(
+                StampedLock stampedLock,
                 Lock delegate,
                 AtomicInteger pendingWriterCount,
                 WriteLock writeLock,
                 Semaphore writerGate
         ) {
+            this.stampedLock = stampedLock;
             this.delegate = delegate;
             this.pendingWriterCount = pendingWriterCount;
             this.writeLock = writeLock;
@@ -292,6 +313,31 @@ final class RoleSwitchReadWriteLock {
             } catch (Throwable th) {
                 writeLock.tryCancelReadDowngrade();
                 throw th;
+            }
+        }
+
+        private boolean tryLockPrimaryWrite() {
+            final SuspensionScope.CarrierScope scope = SuspensionScope.scope();
+            if (tryReenter(scope)) {
+                return true;
+            }
+            if (writeLock.tryEnterReadDowngrade()) {
+                enterDowngraded(scope);
+                return true;
+            }
+            while (true) {
+                if (isPrimaryWriteAdmissionClosed || pendingWriterCount.get() != 0 || stampedLock.isWriteLocked()) {
+                    return false;
+                }
+                if (delegate.tryLock()) {
+                    if (!isPrimaryWriteAdmissionClosed && pendingWriterCount.get() == 0) {
+                        enter(scope);
+                        return true;
+                    }
+                    delegate.unlock();
+                    return false;
+                }
+                Thread.onSpinWait();
             }
         }
 
