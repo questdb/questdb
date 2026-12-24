@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.mp.Job;
 import io.questdb.std.Os;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
@@ -89,6 +90,113 @@ public class MatViewRoleSwitchWaitTest extends AbstractCairoTest {
             2024-01-01T01:00:00.000000Z\tb\t2.0
             """;
     private static final String VIEW_SQL = "SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h";
+
+    @Test
+    public void testRefreshJobDoesNotSpinWhilePrimaryWriteAdmissionIsClosed() throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseWithRefreshedView();
+            execute("INSERT INTO base VALUES ('c', 3.0, '2024-01-01T02:10:00.000000Z')");
+            drainWalQueue();
+
+            // Simulate the demote drain window: primary write admission is closed while isReadOnlyMode()
+            // is still false (waiting for in-flight primary read holds before flipping to REPLICA).
+            engine.closeRoleSwitchPrimaryWriteAdmission();
+            try (MatViewRefreshJob refreshJob = new MatViewRefreshJob(engine, 1)) {
+                Assert.assertFalse("engine is still writable during drain window", engine.isReadOnlyMode());
+                Assert.assertTrue(engine.isRoleSwitchPrimaryWriteAdmissionClosed());
+                Assert.assertFalse(
+                        "MatViewRefreshJob must not spin when primary write admission is closed",
+                        refreshJob.run(Job.RUNNING_STATUS)
+                );
+                Assert.assertFalse("view must remain valid (never invalidated on demote refusal)", viewState().isInvalid());
+
+                // Also exercise the in-flight transition: open admission to let tryDequeueRefreshTask
+                // pass, then close admission inside the dequeued seam so the task enters incrementalRefresh
+                // or defers cleanly without spinning in handleErrorRetryRefresh.
+                engine.openRoleSwitchPrimaryWriteAdmission();
+                engine.getMatViewStateStore().enqueueIncrementalRefresh(viewToken());
+                refreshJob.setOnRefreshTaskDequeuedForTesting(engine::closeRoleSwitchPrimaryWriteAdmission);
+                try {
+                    Assert.assertFalse(
+                            "MatViewRefreshJob must defer instead of hot-looping when admission closes mid-pass",
+                            refreshJob.run(Job.RUNNING_STATUS)
+                    );
+                } finally {
+                    refreshJob.setOnRefreshTaskDequeuedForTesting(null);
+                }
+                Assert.assertFalse("view must remain valid after mid-pass admission closure", viewState().isInvalid());
+
+                // Also verify handleErrorRetryRefresh defers (returns false, no tight spin) when
+                // MatViewCommitFence throws readOnlyAccess() behind a pending role-switch writer
+                // while primary admission is still open.
+                engine.openRoleSwitchPrimaryWriteAdmission();
+                final Lock readLock = engine.getRoleSwitchReadLock();
+                final Lock writeLock = engine.getRoleSwitchWriteLock();
+                final CountDownLatch readerReady = new CountDownLatch(1);
+                final CountDownLatch releaseReader = new CountDownLatch(1);
+                final AtomicReference<Throwable> helperErr = new AtomicReference<>();
+                final Thread reader = new Thread(() -> {
+                    readLock.lock();
+                    try {
+                        readerReady.countDown();
+                        releaseReader.await(HANG_BOUND_SECONDS, TimeUnit.SECONDS);
+                    } catch (Throwable th) {
+                        helperErr.compareAndSet(null, th);
+                    } finally {
+                        readLock.unlock();
+                    }
+                }, "mv-spin-reader");
+                final Thread writer = new Thread(() -> {
+                    try {
+                        if (readerReady.await(HANG_BOUND_SECONDS, TimeUnit.SECONDS)) {
+                            if (writeLock.tryLock(HANG_BOUND_SECONDS, TimeUnit.SECONDS)) {
+                                writeLock.unlock();
+                            }
+                        }
+                    } catch (Throwable th) {
+                        helperErr.compareAndSet(null, th);
+                    }
+                }, "mv-spin-writer");
+                reader.start();
+                writer.start();
+                try {
+                    Assert.assertTrue(readerReady.await(HANG_BOUND_SECONDS, TimeUnit.SECONDS));
+                    while (readLock.tryLock()) {
+                        readLock.unlock();
+                        Os.pause();
+                    }
+                    engine.getMatViewStateStore().enqueueIncrementalRefresh(viewToken());
+                    Assert.assertFalse(
+                            "handleErrorRetryRefresh must defer rather than spin behind a pending role-switch writer",
+                            refreshJob.run(Job.RUNNING_STATUS)
+                    );
+                    Assert.assertFalse("view must remain valid after pending-writer refusal", viewState().isInvalid());
+                } finally {
+                    releaseReader.countDown();
+                    reader.join();
+                    writer.join();
+                }
+                if (helperErr.get() != null) {
+                    throw new AssertionError(helperErr.get());
+                }
+            } finally {
+                engine.openRoleSwitchPrimaryWriteAdmission();
+            }
+
+            // Once admission reopens, normal refresh catches up the pending row cleanly.
+            engine.getMatViewStateStore().enqueueIncrementalRefresh(viewToken());
+            drainWalAndMatViewQueues();
+            assertViewStatus("valid", "");
+            assertViewRows(
+                    """
+                            ts\tsym\tprice
+                            2024-01-01T00:00:00.000000Z\ta\t1.0
+                            2024-01-01T01:00:00.000000Z\tb\t2.0
+                            2024-01-01T02:00:00.000000Z\tc\t3.0
+                            """
+            );
+        });
+    }
 
     @Test
     public void testBaseChangeHoldingReadLockRefusesBehindPendingWriter() throws Exception {
@@ -367,13 +475,14 @@ public class MatViewRoleSwitchWaitTest extends AbstractCairoTest {
                     Os.pause();
                 }
                 // the statement's timer expires while the holder hits the commit fence behind the pending writer;
-                // MatViewCommitFence uses the non-blocking primary write gate and refuses immediately without
-                // blocking on writerGate, so the holder releases the view latch right away.
+                // MatViewCommitFence uses the non-blocking primary write gate and must refuse immediately without
+                // blocking on writerGate (even while primary admission is open). Keep the view latch held until
+                // writer finishes so the statement must still bail out via isRoleSwitchWaitingForCurrentReadHold().
                 isTimeoutRequested.set(true);
                 try {
                     final Lock fence = MatViewCommitFence.acquire(engine);
-                    isFenceAcquired.set(true);
                     fence.unlock();
+                    throw new AssertionError("expected MatViewCommitFence.acquire to refuse immediately while writer is pending");
                 } catch (io.questdb.cairo.CairoException e) {
                     if (!e.isAuthorizationError()) {
                         throw e;

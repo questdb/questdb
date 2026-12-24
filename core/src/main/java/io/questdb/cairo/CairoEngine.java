@@ -4579,7 +4579,12 @@ public class CairoEngine implements Closeable, WriterSource {
      * {@link #getRoleSwitchReadLock()}), {@code false} if primary writes are closed or draining
      */
     public boolean tryAcquireRoleSwitchPrimaryWriteLock() {
-        return roleSwitchLock.tryLockPrimaryWrite();
+        final Lock lock = getRoleSwitchReadLock();
+        if (lock == roleSwitchReadLock) {
+            return roleSwitchLock.tryLockPrimaryWrite();
+        }
+        lock.lock();
+        return true;
     }
 
     public boolean tryLockWalPurgeJob(long timeout, TimeUnit timeUnit) {
