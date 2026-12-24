@@ -52,7 +52,9 @@ import org.junit.Test;
  * Each iteration:
  * <ol>
  *   <li>Builds a random schema (1-8 columns) using generators from a catalogue
- *       that covers every QWP wire type the server can ship.</li>
+ *       that covers every QWP wire type the server can ship for a table
+ *       column; the coverage caveats below name the wire types it leaves
+ *       out.</li>
  *   <li>Generates per-row random values <i>in Java</i> (via seeded {@link Rnd})
  *       so the expected value for every {@code (row, col)} cell is known bit-for-bit
  *       before the query runs.</li>
@@ -62,7 +64,8 @@ import org.junit.Test;
  *       SYMBOL key column, or a descending designated-timestamp scan of the
  *       whole table or of a timestamp interval -- and random per-query options:
  *       a row window, the row count of the whole result, execution statistics,
- *       the error position, and a per-query timeout that never fires. A POSTING
+ *       the designated timestamp, the error position, leaving out the bytes
+ *       of BINARY values, and a per-query timeout that never fires. A POSTING
  *       index that INCLUDEs every data column turns the key shapes into
  *       single-key and multi-key covering index scans.</li>
  *   <li>Streams the results over QWP and asserts per-row-per-cell that the
@@ -86,6 +89,11 @@ import org.junit.Test;
  *       bit-level correctness for those types.</li>
  *   <li>LONG[] is not included because QuestDB rejects {@code LONG[]} as a
  *       {@code CREATE TABLE} column type.</li>
+ *   <li>INTERVAL and NULL result columns are not included: no table stores
+ *       them, so only a computed column of a query returns them.
+ *       {@code QwpEgressTypesExhaustiveTest} and
+ *       {@code QwpEgressIntervalAndNullTypesTest} cover them, the latter at
+ *       every split point of a batch.</li>
  * </ul>
  */
 public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
@@ -108,6 +116,7 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
             new DateGenerator(),
             new Ipv4Generator(),
             new UuidGenerator(),
+            new Long128Generator(),
             new Long256Generator(),
             // Existence-only generators: exercise decode path but don't assert
             // bit-level equality (encoding not re-implemented in Java).
@@ -699,14 +708,18 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
      * verifier. The verifier receives the row's position in the whole ordered
      * result, past the rows the window skipped, and returns the running
      * position; we assert the rows the window streamed against
-     * {@code expected} after RESULT_END, and the row count and statistics the
-     * options asked for. Per-cell assertions live inside the verifier; this
-     * helper only handles transport, error mapping, and the final checks.
+     * {@code expected} after RESULT_END, and the row count, statistics and
+     * designated timestamp the options asked for, the designated timestamp
+     * against /exec. Per-cell assertions live inside the verifier; this helper
+     * only handles transport, error mapping, and the final checks.
      */
     private void assertRows(QwpQueryClient client, String sql, long expected, BatchVerifier verifier) {
         final QwpQueryOptions options = randomQueryOptions(expected);
         final long timeoutMs = randomTimeoutMs();
         final String msg = "[" + sql + ", " + options + ", timeoutMs=" + timeoutMs + ']';
+        final int designatedTimestampIndex = options.isDesignatedTimestampRequested()
+                ? TestUtils.unchecked(() -> AbstractQwpQueryDetailsTest.execDesignatedTimestamp(sql))
+                : QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP;
         final long skipped = Math.min(options.getSkipRows(), expected);
         final long[] seen = {skipped};
         final long[] streamed = {-1};
@@ -724,7 +737,7 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
             @Override
             public void onEnd(long requestId, long totalRows, QwpQueryDetails reported) {
                 streamed[0] = totalRows;
-                assertDetails(msg, options, expected, reported);
+                assertDetails(msg, options, expected, designatedTimestampIndex, reported);
             }
 
             @Override
@@ -738,10 +751,17 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
 
     /**
      * Asserts the details a query reported against the {@code options} it ran
-     * with: the row count of the whole result, {@code resultRows}, and the
-     * statistics, each when asked for.
+     * with: the row count of the whole result, {@code resultRows}, the
+     * statistics, and the index of the designated timestamp column,
+     * {@code designatedTimestampIndex}, each when asked for.
      */
-    private static void assertDetails(String msg, QwpQueryOptions options, long resultRows, QwpQueryDetails details) {
+    private static void assertDetails(
+            String msg,
+            QwpQueryOptions options,
+            long resultRows,
+            int designatedTimestampIndex,
+            QwpQueryDetails details
+    ) {
         Assert.assertEquals("row count requested " + msg, options.isRowCountRequested(), details.hasRowCount());
         if (options.isRowCountRequested()) {
             Assert.assertEquals("row count " + msg, resultRows, details.getRowCount());
@@ -753,15 +773,18 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
             Assert.assertTrue("count_ns " + msg, details.getCountNanos() >= 0);
             Assert.assertTrue("client_wait_ns " + msg, details.getClientWaitNanos() >= 0);
         }
+        Assert.assertEquals("designated timestamp requested " + msg,
+                options.isDesignatedTimestampRequested(), details.hasDesignatedTimestampIndex());
+        Assert.assertEquals("designated timestamp " + msg, designatedTimestampIndex, details.getDesignatedTimestampIndex());
     }
 
     /**
      * Per-query options for a query whose result has {@code resultRows} rows in
      * a known order: half of the time a row window -- a skip inside, at or past
      * the end of the result, and a max of 0, inside the result or past its end
-     * -- and each of the row count, the statistics and the error position a
-     * third of the time. The error position must leave a query that succeeds
-     * alone.
+     * -- and each of the row count, the statistics, the designated timestamp,
+     * the error position and leaving out the BINARY values a third of the
+     * time. The error position must leave a query that succeeds alone.
      */
     private QwpQueryOptions randomQueryOptions(long resultRows) {
         final QwpQueryOptions options = new QwpQueryOptions();
@@ -782,7 +805,9 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         }
         return options.countRows(random.nextInt(3) == 0)
                 .stats(random.nextInt(3) == 0)
-                .errorPosition(random.nextInt(3) == 0);
+                .errorPosition(random.nextInt(3) == 0)
+                .designatedTimestamp(random.nextInt(3) == 0)
+                .omitBinaryValues(random.nextInt(3) == 0);
     }
 
     /**
@@ -907,6 +932,23 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
 
     private static String columnName(int col, int colCount) {
         return col == colCount ? KEY_COLUMN : "c" + col;
+    }
+
+    /**
+     * The query to ask /exec for the designated timestamp of {@code sql}: the
+     * same query, with a literal in place of each column that /exec cannot send,
+     * which leaves the other columns where they are.
+     */
+    private static String execSql(String sql, ColumnGenerator[] cols, int colCount) {
+        final int from = sql.indexOf(" FROM ");
+        String projection = sql.substring(0, from);
+        for (int i = 0; i < colCount; i++) {
+            if (!cols[i].isSentByExec()) {
+                final String name = columnName(i, colCount);
+                projection = projection.replaceAll("\\b" + name + "\\b", "0 " + name);
+            }
+        }
+        return projection + sql.substring(from);
     }
 
     private static long hashAsciiString(String s) {
@@ -1147,7 +1189,7 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
                 boolean isNull = nullable[c] && random.nextInt(5) == 0;
                 if (isNull) {
                     expectedNull[r][c] = true;
-                    literals[r][c] = "CAST(NULL AS " + cols[c].sqlType() + ')';
+                    literals[r][c] = cols[c].nullLiteral();
                 } else {
                     cols[c].randomValue(random, buf);
                     expected[r][c] = buf.hash;
@@ -1184,7 +1226,10 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         // before it builds the next.
         final QwpQueryOptions options = randomQueryOptions(plan.rows.length);
         final long timeoutMs = randomTimeoutMs();
-        AssertionState state = new AssertionState(plan, cols, expected, expectedNull, options);
+        final int designatedTimestampIndex = options.isDesignatedTimestampRequested()
+                ? TestUtils.unchecked(() -> AbstractQwpQueryDetailsTest.execDesignatedTimestamp(execSql(plan.sql, cols, colCount)))
+                : QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP;
+        AssertionState state = new AssertionState(plan, cols, expected, expectedNull, options, designatedTimestampIndex);
         CoveringIndexRecordCursorFactory.setMaxRowsPerFrameForTesting(random.nextBoolean() ? -1 : 1 + random.nextInt(16));
         try {
             client.execute(plan.sql, null, new QwpColumnBatchHandler() {
@@ -1248,10 +1293,29 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
      *       {@link #observedHash} when the QWP round-trip preserves the value.</li>
      *   <li>{@link #supportsNull} returns {@code false} for types that QuestDB
      *       coerces NULL into a zero-value (BOOLEAN / BYTE / SHORT / CHAR).</li>
+     *   <li>{@link #isSentByExec} returns {@code false} for types that /exec,
+     *       the reference for the designated timestamp, cannot send.</li>
      * </ul>
      */
     private interface ColumnGenerator {
+        default boolean isSentByExec() {
+            return true;
+        }
+
+        default String nullLiteral() {
+            return "CAST(NULL AS " + sqlType() + ')';
+        }
+
         long observedHash(QwpColumnBatch batch, int col, int row);
+
+        /**
+         * The hash {@link #observedHash} returns for a value of {@code hash} that a
+         * query asking for {@code QUERY_FLAG_OMIT_BINARY_VALUES} receives: the
+         * same hash, unless the flag leaves the bytes of the type out.
+         */
+        default long omittedHash(long hash) {
+            return hash;
+        }
 
         void randomValue(Rnd rnd, RandomValue out);
 
@@ -1268,6 +1332,8 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
      */
     private static final class AssertionState {
         final ColumnGenerator[] cols;
+        // what /exec reports for the plan's SQL, when the options ask for it
+        final int designatedTimestampIndex;
         final long[][] expected;
         final boolean[][] expectedNull;
         final QwpQueryOptions options;
@@ -1278,10 +1344,11 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         final int windowRows;
         int observedLogicalRows = 0;
 
-        AssertionState(QueryPlan plan, ColumnGenerator[] cols,
-                       long[][] expected, boolean[][] expectedNull, QwpQueryOptions options) {
+        AssertionState(QueryPlan plan, ColumnGenerator[] cols, long[][] expected, boolean[][] expectedNull,
+                       QwpQueryOptions options, int designatedTimestampIndex) {
             this.plan = plan;
             this.cols = cols;
+            this.designatedTimestampIndex = designatedTimestampIndex;
             this.expected = expected;
             this.expectedNull = expectedNull;
             this.options = options;
@@ -1296,7 +1363,7 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
                     windowRows, totalRows);
             Assert.assertEquals("row count (observed) for " + msg,
                     windowRows, observedLogicalRows);
-            assertDetails(msg, options, resultRows, details);
+            assertDetails(msg, options, resultRows, designatedTimestampIndex, details);
         }
 
         void observe(QwpColumnBatch batch) {
@@ -1318,8 +1385,10 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
                     } else {
                         Assert.assertFalse("expected non-NULL: " + ctx, batch.isNull(rc, r));
                         long observed = cols[origCol].observedHash(batch, rc, r);
+                        long hash = expected[rowIdx][origCol];
                         Assert.assertEquals("value mismatch: " + ctx,
-                                expected[rowIdx][origCol], observed);
+                                options.isBinaryValueOmissionRequested() ? cols[origCol].omittedHash(hash) : hash,
+                                observed);
                     }
                 }
                 observedLogicalRows++;
@@ -1330,8 +1399,9 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
     /**
      * BINARY: QuestDB has no CAST from STRING to BINARY, so we source bytes via
      * {@code rnd_bin} in a scalar subquery. That means Java doesn't know the
-     * resulting bytes; we verify only that the cell decodes without throwing.
-     * The exhaustive test covers bit-level BINARY round-trip.
+     * resulting bytes; we verify only that the cell decodes at its length, which
+     * is zero when the query leaves the BINARY values out, and that NULL stays
+     * NULL. The exhaustive test covers bit-level BINARY round-trip.
      */
     private static final class BinaryGenerator implements ColumnGenerator {
         private static final int FIXED_LEN = 12;
@@ -1340,6 +1410,12 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         public long observedHash(QwpColumnBatch batch, int col, int row) {
             io.questdb.client.std.bytes.DirectByteSequence v = batch.getBinaryA(col, row);
             return v == null ? 0 : v.size();
+        }
+
+        @Override
+        public long omittedHash(long hash) {
+            // an empty value
+            return 0;
         }
 
         @Override
@@ -1353,11 +1429,6 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         @Override
         public String sqlType() {
             return "BINARY";
-        }
-
-        @Override
-        public boolean supportsNull() {
-            return false;
         }
     }
 
@@ -1705,6 +1776,55 @@ public class QwpEgressFuzzTest extends AbstractQwpBootstrapTest {
         @Override
         public String sqlType() {
             return "IPv4";
+        }
+    }
+
+    private static final class Long128Generator implements ColumnGenerator {
+        @Override
+        public boolean isSentByExec() {
+            return false;
+        }
+
+        @Override
+        public String nullLiteral() {
+            // SQL does not cast NULL to LONG128
+            return "to_long128(NULL, NULL)";
+        }
+
+        @Override
+        public long observedHash(QwpColumnBatch batch, int col, int row) {
+            return hash(batch.getLong128Lo(col, row), batch.getLong128Hi(col, row));
+        }
+
+        @Override
+        public void randomValue(Rnd rnd, RandomValue out) {
+            long lo = rnd.nextLong();
+            long hi = rnd.nextLong();
+            // Only two NULL halves make a NULL: one alone, which the wire carries as
+            // Long.MIN_VALUE, is a value.
+            switch (rnd.nextInt(8)) {
+                case 0 -> lo = Long.MIN_VALUE;
+                case 1 -> hi = Long.MIN_VALUE;
+            }
+            if (lo == Long.MIN_VALUE && hi == Long.MIN_VALUE) {
+                hi = 0;
+            }
+            out.hash = hash(lo, hi);
+            out.literal = "to_long128(" + half(lo) + ", " + half(hi) + ')';
+        }
+
+        @Override
+        public String sqlType() {
+            return "LONG128";
+        }
+
+        private static String half(long value) {
+            return value == Long.MIN_VALUE ? "NULL" : Long.toString(value);
+        }
+
+        // tells the halves apart, so swapping them changes it
+        private static long hash(long lo, long hi) {
+            return 31 * lo + hi;
         }
     }
 

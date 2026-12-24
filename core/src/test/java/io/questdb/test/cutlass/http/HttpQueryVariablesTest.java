@@ -747,10 +747,10 @@ public class HttpQueryVariablesTest extends AbstractTest {
 
     @Test
     public void testRequestEndClearsVariables() throws Exception {
-        // The log lines of a statement show the variables its connection's context carries. /exec,
-        // /exp and SQL validation set them for each request, but a QWP egress query does not, on the
-        // same connection or on a later one that takes the context from the pool. So the end of each
-        // request clears them, and so does the return of the context to the pool.
+        // The log lines of a statement show the variables its connection's context carries, and must
+        // not show those of an earlier request, of the same connection or of one that had the context
+        // before it. So the end of each request clears them, and so does the return of the context to
+        // the pool.
         TestUtils.assertMemoryLeak(() -> {
             final DefaultTestCairoConfiguration cairoConfiguration = new DefaultTestCairoConfiguration(root);
             try (
@@ -770,6 +770,16 @@ public class HttpQueryVariablesTest extends AbstractTest {
                 sqlExecutionContext.setRequestVariables("@b := 2");
                 TestUtils.assertEquals("@b := 2", sqlExecutionContext.getRequestVariables());
                 // the connection ends, and its context goes back to the pool for the next one
+                context.clear();
+                Assert.assertNull(context.getOrCreateSqlExecutionContext(engine, 1).getRequestVariables());
+
+                // reset() does not end the request of a WebSocket connection: it also runs when a parked
+                // send completes, while the QWP egress query it belongs to still streams. Each query
+                // replaces the variables, and the pool still gets a context without them.
+                context.switchProtocol();
+                sqlExecutionContext.setRequestVariables("@c := 3");
+                context.reset();
+                TestUtils.assertEquals("@c := 3", context.getOrCreateSqlExecutionContext(engine, 1).getRequestVariables());
                 context.clear();
                 Assert.assertNull(context.getOrCreateSqlExecutionContext(engine, 1).getRequestVariables());
             }

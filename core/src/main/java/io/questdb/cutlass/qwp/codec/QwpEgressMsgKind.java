@@ -53,9 +53,14 @@ public final class QwpEgressMsgKind {
      * {@code SERVER_INFO.capabilities} bit: the server honours the query-details
      * flags of {@code QUERY_REQUEST.query_flags} -- {@link #QUERY_FLAG_ERROR_POSITION},
      * {@link #QUERY_FLAG_STATS}, {@link #QUERY_FLAG_COUNT_ROWS},
-     * {@link #QUERY_FLAG_SKIP_ROWS} and {@link #QUERY_FLAG_MAX_ROWS}. Clients
-     * set those bits only when this bit is set: a server without it ignores
-     * them and answers with the baseline frames.
+     * {@link #QUERY_FLAG_SKIP_ROWS}, {@link #QUERY_FLAG_MAX_ROWS},
+     * {@link #QUERY_FLAG_DESIGNATED_TIMESTAMP} and
+     * {@link #QUERY_FLAG_OMIT_BINARY_VALUES}. Clients set those bits only when
+     * this bit is set: a server without it ignores them and answers with the
+     * baseline frames. The last two came with QWP version 3, after servers that
+     * set this bit had shipped, so clients set them only on a connection that
+     * negotiated version 3: a server that sets this bit but speaks only version
+     * 1 ignores them.
      */
     public static final int CAP_QUERY_DETAILS = 0x00000010;
     /**
@@ -93,12 +98,32 @@ public final class QwpEgressMsgKind {
     public static final int CAP_ZONE = 0x00000001;
     public static final byte CREDIT = 0x15;
     /**
+     * {@code error_source} value of the {@code QUERY_ERROR} trailer of
+     * {@link #QUERY_FLAG_VARIABLES}: the error does not lie in the variables.
+     * Its {@code position}, if any, points into the SQL text.
+     */
+    public static final byte ERROR_SOURCE_SQL = 0;
+    /**
+     * {@code error_source} value of the {@code QUERY_ERROR} trailer of
+     * {@link #QUERY_FLAG_VARIABLES}: the error lies in the variables the request
+     * declared outside its SQL text, and its {@code position}, if any, is the
+     * UTF-16 offset into the text of the variables, as /exec reports such an
+     * error with {@code "errorSource":"variables"}.
+     */
+    public static final byte ERROR_SOURCE_VARIABLES = 1;
+    /**
      * Server-to-client ack for successful non-SELECT queries (DDL, INSERT,
      * UPDATE, etc.). Body: {@code request_id:u64, op_type:u8, rows_affected:varint}.
      * The op_type byte is the corresponding {@code CompiledQuery.TYPE_*} constant so
      * the client can surface it to the user alongside the affected-row count.
      */
     public static final byte EXEC_DONE = 0x16;
+    /**
+     * {@code designated_timestamp} value of a {@code RESULT_END} designated
+     * timestamp trailer when no column of the result is its designated
+     * timestamp, as the {@code timestamp} of /exec reports it.
+     */
+    public static final int NO_DESIGNATED_TIMESTAMP = -1;
     /**
      * {@code position} value of a {@code QUERY_ERROR} position trailer when the
      * error does not point into the SQL text: a protocol error, a {@code CANCEL}
@@ -120,6 +145,18 @@ public final class QwpEgressMsgKind {
      */
     public static final int QUERY_FLAG_COUNT_ROWS = 0x10;
     /**
+     * {@code QUERY_REQUEST.query_flags} bit: report which column of the result is
+     * its designated timestamp. {@code RESULT_END} then ends with
+     * {@code designated_timestamp:i32}, following the statistics block when
+     * {@link #QUERY_FLAG_STATS} is set too: the zero-based index of that column
+     * in the schema of the first {@code RESULT_BATCH}, or
+     * {@link #NO_DESIGNATED_TIMESTAMP}, as the {@code timestamp} of /exec
+     * reports it. Ignored by statements that do not produce rows. Clients set
+     * it only on a connection that negotiated version 3, see
+     * {@link #CAP_QUERY_DETAILS}.
+     */
+    public static final int QUERY_FLAG_DESIGNATED_TIMESTAMP = 0x80;
+    /**
      * {@code QUERY_REQUEST.query_flags} bit: report the error position. A
      * {@code QUERY_ERROR} for this request then carries the bare message,
      * without the {@code [n]} prefix of the baseline frame, and ends with
@@ -138,6 +175,17 @@ public final class QwpEgressMsgKind {
      */
     public static final int QUERY_FLAG_MAX_ROWS = 0x40;
     /**
+     * {@code QUERY_REQUEST.query_flags} bit: leave the bytes of BINARY values out
+     * of the result, as /exec does, which sends every BINARY value as
+     * {@code []}. Every {@code RESULT_BATCH} of the query then carries each
+     * non-NULL BINARY value as an empty one, and a NULL as NULL: the column keeps
+     * its null bitmap and its {@code (N + 1)} offsets, all of them zero, and has
+     * no value bytes. The server neither copies nor sends the bytes. Ignored by
+     * statements that do not produce rows. Clients set it only on a connection
+     * that negotiated version 3, see {@link #CAP_QUERY_DETAILS}.
+     */
+    public static final int QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
+    /**
      * {@code QUERY_REQUEST.query_flags} bit: reset the SYMBOL dict before this
      * query, scoping it to the query rather than the connection. Reuses the
      * {@link #RESET_MASK_DICT} path: the dict clears at the query boundary and
@@ -148,6 +196,48 @@ public final class QwpEgressMsgKind {
      * sign-extends a flag constant.
      */
     public static final int QUERY_FLAG_RESET_DICT = 0x01;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: run the query as the service
+     * account the request names, and report the account the connection runs as
+     * after the query. The request carries
+     * {@code service_account:varint_len+utf8} after {@code query_flags}, behind
+     * the fields of the lower flag bits: after {@code max_rows} when
+     * {@link #QUERY_FLAG_MAX_ROWS} is set too. A name assumes that account, as
+     * {@code ASSUME SERVICE ACCOUNT} does, checking again that the principal
+     * may assume it; when it may not, or the server cannot run the query as the
+     * account, the query fails with a {@code QUERY_ERROR}, and the connection
+     * runs as its principal. /exec applies the {@code qdbServiceAccount} cookie
+     * of every request the same way. An empty name runs the query as the
+     * account the connection opened as: the principal the connection
+     * authenticated, leaving any service account it assumed since, or the
+     * service account that the {@code qdbServiceAccount} cookie of a browser's
+     * upgrade assumed, checked again as a name is. A WebSocket cannot clear
+     * that cookie, as an /exec response does, so on such a connection
+     * {@code EXIT SERVICE ACCOUNT} lasts until the next query that names no
+     * account.
+     * <p>
+     * {@code RESULT_END}, {@code EXEC_DONE} and {@code QUERY_ERROR} then end
+     * with {@code service_account:varint_len+utf8}, after the trailers of the
+     * other flags: the account the query ran as, empty for its principal.
+     * {@code ASSUME SERVICE ACCOUNT} and {@code EXIT SERVICE ACCOUNT} change
+     * it, and so does the server, which switches back to the principal when
+     * the principal can no longer assume the account. A security context that
+     * drops the account by itself while the query runs, as QuestDB
+     * Enterprise's does when the node switches role, does not change it: the
+     * next query names the account again, and the server checks it again. A
+     * client sends the account with its next query, on whatever connection
+     * that runs, so the account holds across connections, reconnects and
+     * failover. A {@code QUERY_ERROR} that the server sends
+     * without having read the request's flags (see
+     * {@link #QUERY_FLAG_ERROR_POSITION}) carries no trailer: the request
+     * changed nothing.
+     * <p>
+     * Without this bit, a service account that {@code ASSUME SERVICE ACCOUNT}
+     * assumes lasts for the rest of the connection, and the server reports
+     * nothing. Clients set it only on a connection that negotiated version 3:
+     * servers that speak only version 1 do not know it.
+     */
+    public static final int QUERY_FLAG_SERVICE_ACCOUNT = 0x200;
     /**
      * {@code QUERY_REQUEST.query_flags} bit: leave out the first
      * {@code skip_rows} rows of the result set. The request carries
@@ -181,6 +271,32 @@ public final class QwpEgressMsgKind {
      * {@link #CAP_QUERY_TIMEOUT}.
      */
     public static final int QUERY_FLAG_TIMEOUT = 0x02;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: compile the query with variables it
+     * declares outside its SQL text, as the {@code variables} parameter of /exec
+     * does. The request carries {@code variables:varint_len+utf8} after
+     * {@code query_flags}, behind the fields of the lower flag bits: after
+     * {@code service_account} when {@link #QUERY_FLAG_SERVICE_ACCOUNT} is set
+     * too. The text holds the assignments of a DECLARE block without the DECLARE
+     * keyword, such as {@code @lo := 10, @sym := 'BTC-USD'}, which the server
+     * reads as a DECLARE block that opens a query, or an INSERT of a query's rows,
+     * and which no other statement reads; see
+     * {@link io.questdb.griffin.SqlExecutionContext#getQueryVariables()}. Empty
+     * text, or one of blanks and comments alone, declares none.
+     * <p>
+     * A {@code QUERY_ERROR} then ends with {@code error_source:u8}, after the
+     * trailers of the other flags: {@link #ERROR_SOURCE_VARIABLES} when the error
+     * lies in the variables, and then the {@code position} of
+     * {@link #QUERY_FLAG_ERROR_POSITION} is the UTF-16 offset into their text,
+     * {@link #ERROR_SOURCE_SQL} otherwise. A {@code QUERY_ERROR} that the server
+     * sends without having read the request's flags (see
+     * {@link #QUERY_FLAG_ERROR_POSITION}) carries no trailer.
+     * <p>
+     * Clients set it only on a connection that negotiated version 3, when the
+     * server advertised {@link #CAP_QUERY_FLAGS}: servers that speak only version
+     * 1 do not know it, and would run the query without the variables.
+     */
+    public static final int QUERY_FLAG_VARIABLES = 0x400;
     public static final byte QUERY_REQUEST = 0x10;
     /**
      * Reset mask bit: clear the connection-scoped SYMBOL dict.

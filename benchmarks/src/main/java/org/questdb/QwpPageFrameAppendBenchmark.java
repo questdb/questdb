@@ -105,7 +105,7 @@ public class QwpPageFrameAppendBenchmark {
 
     @Benchmark
     public int backward() {
-        buffer.beginBatch(defs, symbolTables, dict);
+        buffer.beginBatch(defs, symbolTables, dict, false);
         for (int hi = ROWS; hi > 0; hi -= SLICE) {
             buffer.appendPageFrameBackward(frame, null, hi - SLICE, hi);
         }
@@ -114,7 +114,7 @@ public class QwpPageFrameAppendBenchmark {
 
     @Benchmark
     public int forward() {
-        buffer.beginBatch(defs, symbolTables, dict);
+        buffer.beginBatch(defs, symbolTables, dict, false);
         for (int lo = 0; lo < ROWS; lo += SLICE) {
             buffer.appendPageFrame(frame, null, lo, lo + SLICE);
         }

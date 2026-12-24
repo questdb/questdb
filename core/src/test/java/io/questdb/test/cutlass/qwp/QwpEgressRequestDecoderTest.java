@@ -598,9 +598,10 @@ public class QwpEgressRequestDecoderTest {
     }
 
     /**
-     * Every bit set, the sign bit included: the timeout and row-window bits make
-     * the decoder read {@code timeout_ms}, {@code skip_rows} and then
-     * {@code max_rows} after the flags.
+     * Every bit set, the sign bit included: the timeout, row-window, service
+     * account and variables bits make the decoder read {@code timeout_ms},
+     * {@code skip_rows}, {@code max_rows}, {@code service_account} and then
+     * {@code variables} after the flags.
      */
     @Test
     public void testDecodeQueryFlagsAllBitsWithRowWindowFields() throws Exception {
@@ -611,11 +612,15 @@ public class QwpEgressRequestDecoderTest {
             p = QwpVarint.encode(p, 2L);
             p = QwpVarint.encode(p, 3L);
             p = QwpVarint.encode(p, 4L);
+            p = writeServiceAccount(p, "sa");
+            p = writeVariables(p, "@x := 1");
             decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
             Assert.assertEquals(-1L, decoder.queryFlags);
             Assert.assertEquals(2L, decoder.timeoutMs);
             Assert.assertEquals(3L, decoder.skipRows);
             Assert.assertEquals(4L, decoder.maxRows);
+            TestUtils.assertEquals("sa", decoder.serviceAccount);
+            TestUtils.assertEquals("@x := 1", decoder.variables);
         });
     }
 
@@ -639,8 +644,12 @@ public class QwpEgressRequestDecoderTest {
             final long flags = ~(long) (QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS);
             p = QwpVarint.encode(p, flags);
             Assert.assertEquals("the flags must take all 10 varint bytes", buf + len + 10, p);
-            // Every bit includes QUERY_FLAG_TIMEOUT, whose timeout_ms field follows.
+            // Every bit includes QUERY_FLAG_TIMEOUT, QUERY_FLAG_SERVICE_ACCOUNT and
+            // QUERY_FLAG_VARIABLES, whose timeout_ms, service_account and variables
+            // fields follow.
             p = QwpVarint.encode(p, 1_000L);
+            p = writeServiceAccount(p, "");
+            p = writeVariables(p, "");
             decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
             Assert.assertEquals(flags, decoder.queryFlags);
             Assert.assertTrue("sign-bit-set query_flags must decode, not be rejected",
@@ -734,10 +743,10 @@ public class QwpEgressRequestDecoderTest {
         runWithBuf(64, (buf, bindVars, decoder) -> {
             int len = writeBindScaffold(buf, 0);
             long p = buf + len;
-            // bit0 (RESET_DICT) + bit7 (unknown) = 0x81
-            p = QwpVarint.encode(p, 0x81L);
+            // bit0 (RESET_DICT) + bit11 (unknown) = 0x801
+            p = QwpVarint.encode(p, 0x801L);
             decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
-            Assert.assertEquals(0x81L, decoder.queryFlags);
+            Assert.assertEquals(0x801L, decoder.queryFlags);
             Assert.assertTrue("RESET_DICT bit must be detectable alongside unknown bits",
                     (decoder.queryFlags & QwpEgressMsgKind.QUERY_FLAG_RESET_DICT) != 0);
         });
@@ -1345,6 +1354,244 @@ public class QwpEgressRequestDecoderTest {
         });
     }
 
+    /**
+     * {@code service_account} follows the fields of every lower flag bit, after
+     * the bind section: an ASCII name, an empty one for the principal, one with
+     * 2-, 3- and 4-byte UTF-8 characters, and one of 300 bytes, whose length
+     * takes a 2-byte varint. Bytes after it are ignored.
+     */
+    @Test
+    public void testServiceAccountAfterOtherFields() throws Exception {
+        final String[] names = {"sa", "", "s\u00e9rvice_\u20ac_\uD834\uDD1E", "n".repeat(300)};
+        runWithBuf(512, (buf, bindVars, decoder) -> {
+            for (String name : names) {
+                for (int withOtherFields = 0; withOtherFields < 2; withOtherFields++) {
+                    int len = writeBindScaffold(buf, 1);
+                    long p = writeNonNullBind(buf + len, QwpConstants.TYPE_LONG);
+                    Unsafe.putLong(p, 42L);
+                    p += 8;
+                    final long otherFlags = withOtherFields == 1
+                            ? QwpEgressMsgKind.QUERY_FLAG_TIMEOUT | QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
+                            : 0;
+                    p = QwpVarint.encode(p, otherFlags | QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT);
+                    if (withOtherFields == 1) {
+                        p = QwpVarint.encode(p, 1_500L);
+                        p = QwpVarint.encode(p, 3L);
+                        p = QwpVarint.encode(p, 4L);
+                    }
+                    p = writeServiceAccount(p, name);
+                    Unsafe.putByte(p++, (byte) 0x7F); // trailing byte of a future field
+                    decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+                    Assert.assertEquals(42L, bindVars.getFunction(0).getLong(null));
+                    TestUtils.assertEquals(name, decoder.serviceAccount);
+                    Assert.assertEquals(withOtherFields == 1 ? 1_500L : 0L, decoder.timeoutMs);
+                    Assert.assertEquals(withOtherFields == 1 ? 3L : 0L, decoder.skipRows);
+                    Assert.assertEquals(withOtherFields == 1 ? 4L : Long.MAX_VALUE, decoder.maxRows);
+                }
+            }
+        });
+    }
+
+    /**
+     * A request without the flag names no account, whatever bytes follow the
+     * flags, and a pooled decoder does not hand the previous request's account
+     * to the next one, nor keep it past {@link QwpEgressRequestDecoder#reset()}.
+     */
+    @Test
+    public void testServiceAccountResetBetweenDecodes() throws Exception {
+        runWithBuf(64, (buf, bindVars, decoder) -> {
+            int len = writeBindScaffold(buf, 0);
+            long p = QwpVarint.encode(buf + len, QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT);
+            p = writeServiceAccount(p, "sa");
+            decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+            TestUtils.assertEquals("sa", decoder.serviceAccount);
+
+            // flags without the bit, followed by what would be a service_account
+            len = writeBindScaffold(buf, 0);
+            p = QwpVarint.encode(buf + len, QwpEgressMsgKind.QUERY_FLAG_STATS);
+            p = writeServiceAccount(p, "sa");
+            decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+            Assert.assertEquals(0, decoder.serviceAccount.length());
+
+            len = writeBindScaffold(buf, 0);
+            p = QwpVarint.encode(buf + len, QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT);
+            p = writeServiceAccount(p, "sa");
+            decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+            TestUtils.assertEquals("sa", decoder.serviceAccount);
+            // no flags at all
+            decoder.decodeQueryRequest(buf, writeBindScaffold(buf, 0), bindVars);
+            Assert.assertEquals(0, decoder.serviceAccount.length());
+
+            decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+            decoder.reset();
+            Assert.assertEquals(0, decoder.serviceAccount.length());
+        });
+    }
+
+    /**
+     * A {@code service_account} the request does not carry whole is a protocol
+     * error, and so is one that is not UTF-8: the decoder must not read past the
+     * frame, nor take the field as an empty name, which would run the query as
+     * the principal.
+     */
+    @Test
+    public void testServiceAccountRejectsMalformedField() throws Exception {
+        runWithBuf(64, (buf, bindVars, decoder) -> {
+            // {field bytes after the flags, expected message}
+            final Object[][] cases = {
+                    {new byte[]{}, "QUERY_REQUEST: service_account missing"},
+                    // a lone continuation byte of the length
+                    {new byte[]{(byte) 0x80}, "incomplete varint: buffer underflow"},
+                    // 3 bytes declared, 2 sent
+                    {new byte[]{3, 's', 'a'}, "QUERY_REQUEST: service_account length out of range: 3"},
+                    // a length of 2^64 - 1, which decodes negative
+                    {new byte[]{-1, -1, -1, -1, -1, -1, -1, -1, -1, 1}, "QUERY_REQUEST: service_account length out of range: -1"},
+                    // a lone continuation byte of the name, and an overlong encoding of '/'
+                    {new byte[]{2, 's', (byte) 0x80}, "QUERY_REQUEST: service_account contains invalid UTF-8"},
+                    {new byte[]{2, (byte) 0xC0, (byte) 0xAF}, "QUERY_REQUEST: service_account contains invalid UTF-8"},
+            };
+            for (Object[] c : cases) {
+                int len = writeBindScaffold(buf, 0);
+                long p = QwpVarint.encode(buf + len, QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT);
+                for (byte b : (byte[]) c[0]) {
+                    Unsafe.putByte(p++, b);
+                }
+                try {
+                    decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+                    Assert.fail("a malformed service_account must not decode: " + c[1]);
+                } catch (QwpParseException e) {
+                    TestUtils.assertEquals((String) c[1], e.getFlyweightMessage());
+                }
+            }
+        });
+    }
+
+    /**
+     * The {@code variables} field follows the fields of the lower flag bits:
+     * alone, after the timeout and row window, and after the service account.
+     * Text with 2-, 3- and 4-byte UTF-8 characters, empty text, and one of 300
+     * bytes, whose length takes a 2-byte varint. Bytes after it are ignored.
+     */
+    @Test
+    public void testVariablesAfterOtherFields() throws Exception {
+        final String[] texts = {"@lo := 10, @hi := @lo + 1", "", "@s := 's\u00e9rvice_\u20ac_\uD834\uDD1E'", "@n := '" + "n".repeat(292) + "'"};
+        runWithBuf(1024, (buf, bindVars, decoder) -> {
+            for (String text : texts) {
+                for (int otherFields = 0; otherFields < 3; otherFields++) {
+                    int len = writeBindScaffold(buf, 1);
+                    long p = writeNonNullBind(buf + len, QwpConstants.TYPE_LONG);
+                    Unsafe.putLong(p, 42L);
+                    p += 8;
+                    long flags = QwpEgressMsgKind.QUERY_FLAG_VARIABLES;
+                    if (otherFields > 0) {
+                        flags |= QwpEgressMsgKind.QUERY_FLAG_TIMEOUT | QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
+                    }
+                    if (otherFields > 1) {
+                        flags |= QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT;
+                    }
+                    p = QwpVarint.encode(p, flags);
+                    if (otherFields > 0) {
+                        p = QwpVarint.encode(p, 1_500L);
+                        p = QwpVarint.encode(p, 3L);
+                        p = QwpVarint.encode(p, 4L);
+                    }
+                    if (otherFields > 1) {
+                        p = writeServiceAccount(p, "sa");
+                    }
+                    p = writeVariables(p, text);
+                    Unsafe.putByte(p++, (byte) 0x7F); // trailing byte of a future field
+                    decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+                    Assert.assertEquals(42L, bindVars.getFunction(0).getLong(null));
+                    TestUtils.assertEquals(text, decoder.variables);
+                    Assert.assertEquals(otherFields > 0 ? 1_500L : 0L, decoder.timeoutMs);
+                    Assert.assertEquals(otherFields > 0 ? 3L : 0L, decoder.skipRows);
+                    Assert.assertEquals(otherFields > 0 ? 4L : Long.MAX_VALUE, decoder.maxRows);
+                    TestUtils.assertEquals(otherFields > 1 ? "sa" : "", decoder.serviceAccount);
+                    TestUtils.assertEquals("SELECT 1", decoder.sql);
+                }
+            }
+        });
+    }
+
+    /**
+     * A {@code variables} field the request does not carry whole is a protocol
+     * error, and so is one that is not UTF-8: the decoder must not read past the
+     * frame, nor run the query without the variables it declares.
+     */
+    @Test
+    public void testVariablesRejectsMalformedField() throws Exception {
+        runWithBuf(64, (buf, bindVars, decoder) -> {
+            // {field bytes after the flags, expected message}
+            final Object[][] cases = {
+                    {new byte[]{}, "QUERY_REQUEST: variables missing"},
+                    // a lone continuation byte of the length
+                    {new byte[]{(byte) 0x80}, "incomplete varint: buffer underflow"},
+                    // 3 bytes declared, 2 sent
+                    {new byte[]{3, '@', 'x'}, "QUERY_REQUEST: variables length out of range: 3"},
+                    // a length of 2^64 - 1, which decodes negative
+                    {new byte[]{-1, -1, -1, -1, -1, -1, -1, -1, -1, 1}, "QUERY_REQUEST: variables length out of range: -1"},
+                    // a lone continuation byte, and an overlong encoding of '/'
+                    {new byte[]{2, '@', (byte) 0x80}, "QUERY_REQUEST: variables contain invalid UTF-8"},
+                    {new byte[]{2, (byte) 0xC0, (byte) 0xAF}, "QUERY_REQUEST: variables contain invalid UTF-8"},
+            };
+            for (Object[] c : cases) {
+                int len = writeBindScaffold(buf, 0);
+                long p = QwpVarint.encode(buf + len, QwpEgressMsgKind.QUERY_FLAG_VARIABLES);
+                for (byte b : (byte[]) c[0]) {
+                    Unsafe.putByte(p++, b);
+                }
+                try {
+                    decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+                    Assert.fail("malformed variables must not decode: " + c[1]);
+                } catch (QwpParseException e) {
+                    TestUtils.assertEquals((String) c[1], e.getFlyweightMessage());
+                }
+                Assert.assertEquals("a rejected request declares no variables", 0, decoder.variables.length());
+            }
+        });
+    }
+
+    /**
+     * A request without the flag declares no variables, whatever bytes follow
+     * the flags, and a pooled decoder does not hand the previous request's
+     * variables to the next one, nor keep them past
+     * {@link QwpEgressRequestDecoder#reset()}.
+     */
+    @Test
+    public void testVariablesResetBetweenDecodes() throws Exception {
+        runWithBuf(64, (buf, bindVars, decoder) -> {
+            int len = writeBindScaffold(buf, 0);
+            long p = QwpVarint.encode(buf + len, QwpEgressMsgKind.QUERY_FLAG_VARIABLES);
+            p = writeVariables(p, "@x := 1");
+            final int withVariables = (int) (p - buf);
+            decoder.decodeQueryRequest(buf, withVariables, bindVars);
+            TestUtils.assertEquals("@x := 1", decoder.variables);
+
+            // flags without the bit, followed by what would be the variables
+            len = writeBindScaffold(buf, 0);
+            p = QwpVarint.encode(buf + len, QwpEgressMsgKind.QUERY_FLAG_STATS);
+            p = writeVariables(p, "@x := 1");
+            decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+            Assert.assertEquals(0, decoder.variables.length());
+
+            len = writeBindScaffold(buf, 0);
+            p = QwpVarint.encode(buf + len, QwpEgressMsgKind.QUERY_FLAG_VARIABLES);
+            p = writeVariables(p, "@x := 1");
+            decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+            TestUtils.assertEquals("@x := 1", decoder.variables);
+            // no flags at all
+            decoder.decodeQueryRequest(buf, writeBindScaffold(buf, 0), bindVars);
+            Assert.assertEquals(0, decoder.variables.length());
+
+            len = writeBindScaffold(buf, 0);
+            p = QwpVarint.encode(buf + len, QwpEgressMsgKind.QUERY_FLAG_VARIABLES);
+            p = writeVariables(p, "@x := 1");
+            decoder.decodeQueryRequest(buf, (int) (p - buf), bindVars);
+            decoder.reset();
+            Assert.assertEquals(0, decoder.variables.length());
+        });
+    }
+
     private static void assertRowWindowRejected(int flag, long value, String expectedMessage) throws Exception {
         runWithBuf(64, (buf, bindVars, decoder) -> {
             int len = writeBindScaffold(buf, 0);
@@ -1415,6 +1662,27 @@ public class QwpEgressRequestDecoderTest {
         Unsafe.putByte(p++, type);
         Unsafe.putByte(p++, (byte) 0);
         return p;
+    }
+
+    private static long writeServiceAccount(long p, String name) {
+        return writeUtf8Field(p, name);
+    }
+
+    /**
+     * Writes a field as {@code varint_len+utf8}, the layout of
+     * {@code service_account} and {@code variables}.
+     */
+    private static long writeUtf8Field(long p, String text) {
+        final byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+        p = QwpVarint.encode(p, utf8.length);
+        for (byte b : utf8) {
+            Unsafe.putByte(p++, b);
+        }
+        return p;
+    }
+
+    private static long writeVariables(long p, String text) {
+        return writeUtf8Field(p, text);
     }
 
     private static long writeNullBind(long p, byte type) {

@@ -74,6 +74,185 @@ public class NetworkSqlExecutionCircuitBreakerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCancelRequestProbeIsConsultedOnlyForTheBreakersConnection() throws Exception {
+        assertMemoryLeak(() -> {
+            TestMillisecondClock clock = new TestMillisecondClock(1_000);
+            try (TestNetworkSqlExecutionCircuitBreaker breaker = newBreaker(clock, 100_000)) {
+                final AtomicInteger probeCount = new AtomicInteger();
+                breaker.of(1);
+                breaker.resetTimer();
+                breaker.setCancelRequestProbe(() -> {
+                    probeCount.incrementAndGet();
+                    return true;
+                });
+
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, breaker.getState(clock.getTicks(), 2));
+                Assert.assertEquals("the probe hears fd 1, not fd 2", 0, probeCount.get());
+                Assert.assertEquals("fd 2 still gets its connection probe", 1, breaker.probeCount);
+
+                clock.millis += THROTTLE;
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, breaker.getState(clock.getTicks(), -1));
+                Assert.assertEquals("no connection, no cancel request", 0, probeCount.get());
+                Assert.assertFalse(breaker.isCancelled());
+            }
+        });
+    }
+
+    @Test
+    public void testCancelRequestProbeIsThrottledWithConnectionProbe() throws Exception {
+        assertMemoryLeak(() -> {
+            TestMillisecondClock clock = new TestMillisecondClock(1_000);
+            try (TestNetworkSqlExecutionCircuitBreaker breaker = newBreaker(clock, 100_000)) {
+                final AtomicInteger probeCount = new AtomicInteger();
+                final AtomicBoolean isRequested = new AtomicBoolean();
+                breaker.of(1);
+                breaker.resetTimer();
+                breaker.setCancelRequestProbe(() -> {
+                    probeCount.incrementAndGet();
+                    return isRequested.get();
+                });
+
+                breaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                Assert.assertEquals(1, probeCount.get());
+
+                isRequested.set(true);
+                breaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                Assert.assertEquals("a check inside the window must not probe", 1, probeCount.get());
+                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_OK, breaker.getState());
+                Assert.assertFalse(breaker.checkIfTripped());
+                Assert.assertEquals(1, probeCount.get());
+
+                clock.millis += THROTTLE;
+                assertCancelledByRequest(breaker::statefulThrowExceptionIfTrippedTimeThrottled);
+                Assert.assertEquals(2, probeCount.get());
+                Assert.assertTrue(breaker.isCancelled());
+                Assert.assertTrue(breaker.checkIfTripped());
+            }
+        });
+    }
+
+    @Test
+    public void testCancelRequestProbeReportsCancelledState() throws Exception {
+        assertMemoryLeak(() -> {
+            TestMillisecondClock clock = new TestMillisecondClock(1_000);
+            try (TestNetworkSqlExecutionCircuitBreaker breaker = newBreaker(clock, 100_000)) {
+                breaker.of(1);
+                breaker.resetTimer();
+                breaker.setCancelRequestProbe(() -> true);
+
+                Assert.assertEquals("a cancel request is no broken connection",
+                        SqlExecutionCircuitBreaker.STATE_CANCELLED, breaker.getState());
+                Assert.assertTrue(breaker.isCancelled());
+                Assert.assertEquals("the cancel request is heard before the connection probe", 0, breaker.probeCount);
+            }
+        });
+    }
+
+    @Test
+    public void testCancelRequestProbeStopsPerWorkerCopies() throws Exception {
+        // A parallel query's workers check copies of the owner's breaker, which
+        // share its cancelled flag: a cancel request the owner hears stops them.
+        assertMemoryLeak(() -> {
+            TestMillisecondClock clock = new TestMillisecondClock(1_000);
+            SqlExecutionCircuitBreakerConfiguration config = new DefaultSqlExecutionCircuitBreakerConfiguration() {
+                @Override
+                public long getCircuitBreakerConnectionCheckThrottle() {
+                    return THROTTLE;
+                }
+
+                @Override
+                public @NotNull MillisecondClock getClock() {
+                    return clock;
+                }
+
+                @Override
+                public @NotNull NetworkFacade getNetworkFacade() {
+                    return new NetworkFacadeImpl() {
+                        @Override
+                        public boolean testConnection(long fd, long buffer, int bufferSize) {
+                            return false;
+                        }
+                    };
+                }
+
+                @Override
+                public long getQueryTimeout() {
+                    return 100_000;
+                }
+            };
+            try (
+                    NetworkSqlExecutionCircuitBreaker ownerBreaker = new NetworkSqlExecutionCircuitBreaker(engine, config);
+                    SqlExecutionCircuitBreakerWrapper wrapper = new SqlExecutionCircuitBreakerWrapper(engine, config)
+            ) {
+                final AtomicBoolean cancelled = new AtomicBoolean();
+                ownerBreaker.of(1);
+                ownerBreaker.resetTimer();
+                ownerBreaker.setCancelledFlag(cancelled);
+                wrapper.init(ownerBreaker);
+                wrapper.statefulThrowExceptionIfTrippedNoThrottle();
+
+                ownerBreaker.setCancelRequestProbe(() -> true);
+                Assert.assertTrue(ownerBreaker.checkIfTrippedNoThrottle());
+                Assert.assertTrue("the owner's cancel sets the flag its copies share", cancelled.get());
+                Assert.assertTrue(wrapper.checkIfTripped());
+                assertCancelledByRequest(wrapper::statefulThrowExceptionIfTrippedNoThrottle);
+            }
+        });
+    }
+
+    @Test
+    public void testCancelRequestProbeTripsAsCancellation() throws Exception {
+        assertMemoryLeak(() -> {
+            TestMillisecondClock clock = new TestMillisecondClock(1_000);
+            try (TestNetworkSqlExecutionCircuitBreaker breaker = newBreaker(clock, 100_000)) {
+                final AtomicBoolean isRequested = new AtomicBoolean();
+                breaker.of(1);
+                breaker.resetTimer();
+                breaker.setCancelRequestProbe(isRequested::get);
+
+                breaker.statefulThrowExceptionIfTrippedNoThrottle();
+                Assert.assertFalse(breaker.isCancelled());
+                Assert.assertEquals(1, breaker.probeCount);
+
+                isRequested.set(true);
+                assertCancelledByRequest(breaker::statefulThrowExceptionIfTrippedNoThrottle);
+                Assert.assertTrue(breaker.isCancelled());
+                Assert.assertEquals("a cancel request is heard before the connection probe", 1, breaker.probeCount);
+                assertCancelledByRequest(breaker::statefulThrowExceptionIfTripped);
+
+                // The next query on this breaker starts afresh.
+                isRequested.set(false);
+                breaker.resetTimer();
+                breaker.statefulThrowExceptionIfTrippedNoThrottle();
+                Assert.assertFalse(breaker.isCancelled());
+            }
+        });
+    }
+
+    @Test
+    public void testClearRemovesCancelRequestProbe() throws Exception {
+        assertMemoryLeak(() -> {
+            TestMillisecondClock clock = new TestMillisecondClock(1_000);
+            try (TestNetworkSqlExecutionCircuitBreaker breaker = newBreaker(clock, 100_000)) {
+                final AtomicInteger probeCount = new AtomicInteger();
+                breaker.of(1);
+                breaker.resetTimer();
+                breaker.setCancelRequestProbe(() -> {
+                    probeCount.incrementAndGet();
+                    return true;
+                });
+
+                breaker.clear();
+                breaker.of(1);
+                breaker.resetTimer();
+                breaker.statefulThrowExceptionIfTrippedNoThrottle();
+                Assert.assertEquals(0, probeCount.get());
+                Assert.assertFalse(breaker.isCancelled());
+            }
+        });
+    }
+
+    @Test
     public void testCooperativePollVariantsUseEngineHookAfterBreakerCheck() throws Exception {
         assertMemoryLeak(() -> {
             final AtomicInteger pollCount = new AtomicInteger();
@@ -1012,6 +1191,16 @@ public class NetworkSqlExecutionCircuitBreakerTest extends AbstractCairoTest {
         }
         Assert.fail("thread did not block or terminate [name=" + thread.getName() + ", state=" + thread.getState() + ']');
         return false;
+    }
+
+    private static void assertCancelledByRequest(Runnable check) {
+        try {
+            check.run();
+            Assert.fail("the breaker did not trip");
+        } catch (CairoException e) {
+            Assert.assertTrue("a cancel request trips as a cancellation", e.isCancellation());
+            TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+        }
     }
 
     private static void join(Thread thread) throws InterruptedException {

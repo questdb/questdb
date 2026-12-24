@@ -94,10 +94,13 @@ public class QwpEgressPageFrameTest extends AbstractQwpBootstrapTest {
                     sink.append(batch.getLongValue(col, row));
             case QwpConstants.TYPE_FLOAT -> sink.append(Float.floatToRawIntBits(batch.getFloatValue(col, row)));
             case QwpConstants.TYPE_DOUBLE -> sink.append(Double.doubleToRawLongBits(batch.getDoubleValue(col, row)));
-            case QwpConstants.TYPE_SYMBOL, QwpConstants.TYPE_VARCHAR -> sink.append(batch.getString(col, row));
+            case QwpConstants.TYPE_SYMBOL, QwpConstants.TYPE_VARCHAR, QwpConstants.TYPE_STRING ->
+                    sink.append(batch.getString(col, row));
             case QwpConstants.TYPE_BINARY -> sink.append(Arrays.toString(batch.getBinary(col, row)));
             case QwpConstants.TYPE_UUID ->
                     sink.append(batch.getUuidHi(col, row)).append('/').append(batch.getUuidLo(col, row));
+            case QwpConstants.TYPE_LONG128 ->
+                    sink.append(batch.getLong128Hi(col, row)).append('/').append(batch.getLong128Lo(col, row));
             case QwpConstants.TYPE_LONG256 -> {
                 for (int word = 0; word < 4; word++) {
                     sink.append(batch.getLong256Word(col, row, word)).append('/');
@@ -216,7 +219,7 @@ public class QwpEgressPageFrameTest extends AbstractQwpBootstrapTest {
                 CREATE TABLE bwd_types (
                     ts TIMESTAMP, l LONG, i INT, sh SHORT, b BYTE, c CHAR, bo BOOLEAN, d DOUBLE, f FLOAT,
                     dt DATE, tn TIMESTAMP_NS, ip IPv4, sy SYMBOL, v VARCHAR, s STRING, bin BINARY, u UUID,
-                    l256 LONG256, g4 GEOHASH(4b), g40 GEOHASH(40b), d2 DECIMAL(2, 1), d4 DECIMAL(4, 2),
+                    l128 LONG128, l256 LONG256, g4 GEOHASH(4b), g40 GEOHASH(40b), d2 DECIMAL(2, 1), d4 DECIMAL(4, 2),
                     d9 DECIMAL(9, 3), d18 DECIMAL(18, 4), d38 DECIMAL(38, 5), d76 DECIMAL(76, 6), arr DOUBLE[]
                 ) TIMESTAMP(ts) PARTITION BY DAY
                 """ + (isWal ? " WAL" : " BYPASS WAL"));
@@ -243,6 +246,8 @@ public class QwpEgressPageFrameTest extends AbstractQwpBootstrapTest {
                 CASE WHEN y %% 9 = 3 THEN NULL ELSE 's_' || y END,
                 CASE WHEN y %% 9 = 4 THEN NULL ELSE rnd_bin(1, 16, 0) END,
                 CASE WHEN y %% 9 = 5 THEN NULL ELSE rnd_uuid4() END,
+                to_long128(CASE WHEN y %% 13 = 4 OR y %% 17 = 4 THEN NULL ELSE rnd_long() END,
+                    CASE WHEN y %% 13 = 4 THEN NULL ELSE -y END),
                 CASE WHEN y %% 9 = 6 THEN NULL ELSE rnd_long256() END,
                 CASE WHEN y %% 9 = 7 THEN NULL ELSE rnd_geohash(4) END,
                 CASE WHEN y %% 9 = 8 THEN NULL ELSE rnd_geohash(40) END,

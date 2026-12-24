@@ -86,6 +86,7 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
             st STRING,
             bn BINARY,
             u UUID,
+            l128 LONG128,
             l256 LONG256,
             g1 GEOHASH(3b),
             g2 GEOHASH(2c),
@@ -751,7 +752,7 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
         // A stream that reads its windows itself waits for each read, so it reads the rows of
         // the first batch only, and asks the OS for nothing, so the metric counts nothing.
         // Credit for one batch parks the stream after the batch, so the counts the client sees
-        // in its first batch are all the stream asked for, and read, before it.
+        // when a batch arrives are all the stream asked for, and read, up to that batch.
         for (boolean isWillNeed : new boolean[]{true, false}) {
             TestUtils.assertMemoryLeak(() -> {
                 final ReadAheadFilesFacade ff = new ReadAheadFilesFacade(isWillNeed, true);
@@ -763,21 +764,29 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                         final long before = metrics.readAheadBytesCount();
                         final long touchedBefore = ff.touchedBytes();
                         // the bytes read ahead, the bytes asked of the OS, and the bytes the stream
-                        // read itself, when the first batch arrives
+                        // read itself, when the first batch arrives, and when the second does
                         final long[] atFirstBatch = {-1, -1, -1};
+                        final long[] atSecondBatch = {-1, -1, -1};
+                        final int[] batchCount = {0};
                         final List<String> firstBatch = new ArrayList<>();
                         final byte[] status = {0};
                         client.execute("SELECT x, d FROM t ORDER BY ts DESC", new QwpColumnBatchHandler() {
                             @Override
                             public void onBatch(QwpColumnBatch batch) {
-                                if (firstBatch.isEmpty()) {
-                                    atFirstBatch[0] = metrics.readAheadBytesCount() - before;
-                                    atFirstBatch[1] = ff.advisedBytes();
-                                    atFirstBatch[2] = ff.touchedBytes() - touchedBefore;
-                                    for (int r = 0; r < batch.getRowCount(); r++) {
-                                        firstBatch.add(Long.toString(batch.getLongValue(0, r)));
-                                    }
+                                final int index = batchCount[0]++;
+                                if (index > 1) {
+                                    return;
+                                }
+                                final long[] counts = index == 0 ? atFirstBatch : atSecondBatch;
+                                counts[0] = metrics.readAheadBytesCount() - before;
+                                counts[1] = ff.advisedBytes();
+                                counts[2] = ff.touchedBytes() - touchedBefore;
+                                if (index == 1) {
                                     client.cancel();
+                                    return;
+                                }
+                                for (int r = 0; r < batch.getRowCount(); r++) {
+                                    firstBatch.add(Long.toString(batch.getLongValue(0, r)));
                                 }
                             }
 
@@ -803,19 +812,16 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                                 isWillNeed ? 0 : QwpBackwardReadAhead.INITIAL_WINDOW_ROWS * 16,
                                 atFirstBatch[2]
                         );
-                        // The client grants credit for the first batch before the server reads its
-                        // cancel, so the stream sends a second batch, whose first slice moves into
-                        // the second window and asks for the third, 65,536 rows, or reads the
-                        // second, 32,768 rows.
-                        final long readAhead = metrics.readAheadBytesCount() - before;
+                        // The first slice of the second batch moves into the second window and asks
+                        // for the third, 65,536 rows, or reads the second, 32,768 rows.
                         Assert.assertEquals(
                                 isWillNeed ? 7 * QwpBackwardReadAhead.INITIAL_WINDOW_ROWS * 16 : 0,
-                                readAhead
+                                atSecondBatch[0]
                         );
-                        Assert.assertEquals(readAhead, ff.advisedBytes());
+                        Assert.assertEquals(atSecondBatch[0], atSecondBatch[1]);
                         Assert.assertEquals(
                                 isWillNeed ? 0 : 3 * QwpBackwardReadAhead.INITIAL_WINDOW_ROWS * 16,
-                                ff.touchedBytes() - touchedBefore
+                                atSecondBatch[2]
                         );
                         // the connection then streams the query whole, every row read ahead once
                         assertReadAhead(ff, metrics, isWillNeed, READ_AHEAD_FRAME_ROWS * 16, () -> Assert.assertEquals(
@@ -1154,6 +1160,8 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                 + "CASE WHEN x % 13 = 1 THEN '' ELSE rnd_str(1, 24, 4) END, "
                 + "rnd_bin(1, 24, 4), "
                 + "CASE WHEN x % 10 = 0 THEN NULL ELSE rnd_uuid4() END, "
+                // NULL, both halves NULL, and a value with a NULL low half
+                + "to_long128(CASE WHEN x % 10 IN (2, 3) THEN NULL ELSE rnd_long() END, CASE WHEN x % 10 = 2 THEN NULL ELSE -x END), "
                 + "CASE WHEN x % 10 = 1 THEN NULL ELSE rnd_long256() END, "
                 + "CASE WHEN x % 11 = 0 THEN NULL ELSE rnd_geohash(3) END, "
                 + "CASE WHEN x % 11 = 1 THEN NULL ELSE rnd_geohash(10) END, "
@@ -1293,13 +1301,14 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                         }
                         if (batch.isNull(c, r)) {
                             text.append(batch.getColumnWireType(c) == QwpConstants.TYPE_VARCHAR
+                                    || batch.getColumnWireType(c) == QwpConstants.TYPE_STRING
                                     || batch.getColumnWireType(c) == QwpConstants.TYPE_SYMBOL ? "" : "null");
                             continue;
                         }
                         switch (batch.getColumnWireType(c)) {
                             case QwpConstants.TYPE_LONG -> text.append(batch.getLongValue(c, r));
                             case QwpConstants.TYPE_DOUBLE -> text.append(batch.getDoubleValue(c, r));
-                            case QwpConstants.TYPE_VARCHAR, QwpConstants.TYPE_SYMBOL ->
+                            case QwpConstants.TYPE_VARCHAR, QwpConstants.TYPE_STRING, QwpConstants.TYPE_SYMBOL ->
                                     text.append(batch.getString(c, r));
                             case QwpConstants.TYPE_TIMESTAMP -> {
                                 final StringSink sink = new StringSink();
@@ -1351,11 +1360,13 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                     sink.append("f").append(Float.floatToRawIntBits(batch.getFloatValue(col, row)));
             case QwpConstants.TYPE_DOUBLE ->
                     sink.append("d").append(Double.doubleToRawLongBits(batch.getDoubleValue(col, row)));
-            case QwpConstants.TYPE_VARCHAR, QwpConstants.TYPE_SYMBOL ->
+            case QwpConstants.TYPE_VARCHAR, QwpConstants.TYPE_STRING, QwpConstants.TYPE_SYMBOL ->
                     sink.append('\'').append(batch.getString(col, row)).append('\'');
             case QwpConstants.TYPE_BINARY -> sink.append(Arrays.toString(batch.getBinary(col, row)));
             case QwpConstants.TYPE_UUID ->
                     sink.append(batch.getUuidHi(col, row)).append('/').append(batch.getUuidLo(col, row));
+            case QwpConstants.TYPE_LONG128 ->
+                    sink.append(batch.getLong128Hi(col, row)).append('/').append(batch.getLong128Lo(col, row));
             case QwpConstants.TYPE_LONG256, QwpConstants.TYPE_DECIMAL256 -> {
                 for (int w = 3; w >= 0; w--) {
                     sink.append(batch.getLong256Word(col, row, w)).append(w > 0 ? "/" : "");

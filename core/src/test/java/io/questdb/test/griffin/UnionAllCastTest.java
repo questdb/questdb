@@ -2289,6 +2289,99 @@ public class UnionAllCastTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntervalMicrosIntervalNanos() throws Exception {
+        // the nanosecond type wins, and the microsecond bounds convert to it, NULL included
+        assertQuery("""
+                select interval_start(i) lo, interval_end(i) hi, typeOf(i) t from (
+                  select interval('2024-01-01T00:00:00.000001Z'::timestamp, '2024-01-02T00:00:00.000002Z'::timestamp) i
+                  union all
+                  select interval('2024-01-01T00:00:00.000000003Z'::timestamp_ns, '2024-01-02T00:00:00.000000004Z'::timestamp_ns) i
+                  union all
+                  select null::interval i
+                )""")
+                .expectSize()
+                .noRandomAccess()
+                .returns("""
+                        lo\thi\tt
+                        2024-01-01T00:00:00.000001000Z\t2024-01-02T00:00:00.000002000Z\tINTERVAL
+                        2024-01-01T00:00:00.000000003Z\t2024-01-02T00:00:00.000000004Z\tINTERVAL
+                        \t\tINTERVAL
+                        """);
+    }
+
+    @Test
+    public void testIntervalMicrosIntervalNanosSetOperations() throws Exception {
+        // the same instants in both units are equal once converted
+        final String micros = "select interval('2024-01-01T00:00:00.000001Z'::timestamp, '2024-01-02T00:00:00.000002Z'::timestamp) i";
+        final String nanos = "select interval('2024-01-01T00:00:00.000001000Z'::timestamp_ns, '2024-01-02T00:00:00.000002000Z'::timestamp_ns) i";
+        final String oneRow = """
+                lo\thi
+                2024-01-01T00:00:00.000001000Z\t2024-01-02T00:00:00.000002000Z
+                """;
+        assertQuery("select interval_start(i) lo, interval_end(i) hi from (" + micros + " union " + nanos + ")")
+                .noRandomAccess()
+                .returns(oneRow);
+        assertQuery("select interval_start(i) lo, interval_end(i) hi from (" + nanos + " union " + micros + ")")
+                .noRandomAccess()
+                .returns(oneRow);
+        assertQuery("select interval_start(i) lo, interval_end(i) hi from (" + micros + " intersect " + nanos + ")")
+                .returns(oneRow);
+        assertQuery("select interval_start(i) lo, interval_end(i) hi from (" + micros + " except " + nanos + ")")
+                .returns("lo\thi\n");
+    }
+
+    @Test
+    public void testIntervalMicrosOutOfNanosRange() throws Exception {
+        // a microsecond bound past the nanosecond range fails the query, as a TIMESTAMP cast does
+        assertQuery("""
+                select i from (
+                  select interval('2300-01-01T00:00:00.000000Z'::timestamp, '2300-01-02T00:00:00.000000Z'::timestamp) i
+                  union all
+                  select interval('2024-01-01T00:00:00.000000000Z'::timestamp_ns, '2024-01-02T00:00:00.000000000Z'::timestamp_ns) i
+                )""")
+                .failsWith("inconvertible value: 10413792000000000 [TIMESTAMP -> TIMESTAMP_NS]");
+    }
+
+    @Test
+    public void testIntervalNanosIntervalMicros() throws Exception {
+        assertQuery("""
+                select interval_start(i) lo, interval_end(i) hi, typeOf(i) t from (
+                  select interval('2024-01-01T00:00:00.000000003Z'::timestamp_ns, '2024-01-02T00:00:00.000000004Z'::timestamp_ns) i
+                  union all
+                  select interval('2024-01-01T00:00:00.000001Z'::timestamp, '2024-01-02T00:00:00.000002Z'::timestamp) i
+                )""")
+                .expectSize()
+                .noRandomAccess()
+                .returns("""
+                        lo\thi\tt
+                        2024-01-01T00:00:00.000000003Z\t2024-01-02T00:00:00.000000004Z\tINTERVAL
+                        2024-01-01T00:00:00.000001000Z\t2024-01-02T00:00:00.000002000Z\tINTERVAL
+                        """);
+    }
+
+    @Test
+    public void testIntervalRawIntervalTimestamp() throws Exception {
+        // A raw lo:hi range has no time unit, so it has no type in common with a timestamp interval,
+        // and every set operation rejects the two. They must not meet as text instead: the text of an
+        // interval ends at the millisecond, so UNION, EXCEPT and INTERSECT would take different
+        // intervals for the same one, also when a UNION ALL inside them made the text.
+        final String raw = "select 1:3 i";
+        final String[] intervals = {
+                "select interval('2024-01-01T00:00:00.000001Z'::timestamp, '2024-01-02T00:00:00.000002Z'::timestamp) i",
+                "select interval('2024-01-01T00:00:00.000000003Z'::timestamp_ns, '2024-01-02T00:00:00.000000004Z'::timestamp_ns) i",
+        };
+        final String message = "unsupported cast [column=i, from=INTERVAL, to=INTERVAL]";
+        for (String interval : intervals) {
+            for (String operation : new String[]{" union ", " union all ", " except ", " except all ", " intersect ", " intersect all "}) {
+                // the error points at the branch with the raw range
+                assertQuery(raw + operation + interval).fails(0, message);
+                assertQuery(interval + operation + raw).fails(interval.length() + operation.length(), message);
+                assertQuery("(" + raw + " union all " + interval + ")" + operation + interval).fails(1, message);
+            }
+        }
+    }
+
+    @Test
     public void testLong128Long128() throws Exception {
         // The x branch differs from the union metadata only in column b (int vs long), which forces
         // a cast of the whole branch. generateCastFunctions must emit an identity cast for the

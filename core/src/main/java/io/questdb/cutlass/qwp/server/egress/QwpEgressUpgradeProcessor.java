@@ -68,6 +68,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.SqlTimeoutException;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
@@ -91,6 +92,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.Zstd;
 import io.questdb.std.datetime.NanosecondClock;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.TestOnly;
 
@@ -131,9 +133,30 @@ import org.jetbrains.annotations.TestOnly;
  * A request can ask for what /exec reports besides the rows, through the
  * query-details bits of {@code query_flags} (advertised by
  * {@code CAP_QUERY_DETAILS}): the error position, execution statistics, the
- * size of the whole result set, and a row window to page through it. The
- * answers ride as trailers on {@code QUERY_ERROR}, {@code RESULT_END} and
- * {@code EXEC_DONE}; a request without those bits gets the baseline frames.
+ * size of the whole result set, a row window to page through it, and the
+ * result's designated timestamp column. The answers ride as trailers on
+ * {@code QUERY_ERROR}, {@code RESULT_END} and {@code EXEC_DONE}; a request
+ * without those bits gets the baseline frames. Another bit of that family,
+ * {@code QUERY_FLAG_OMIT_BINARY_VALUES}, leaves the bytes of BINARY values out
+ * of the {@code RESULT_BATCH} frames, as /exec does.
+ * <p>
+ * A request can also name the service account it runs as, through
+ * {@code QUERY_FLAG_SERVICE_ACCOUNT}, as an /exec request does with its
+ * {@code qdbServiceAccount} cookie; a request that names none runs as the
+ * account the connection opened as. Its {@code RESULT_END}, {@code EXEC_DONE}
+ * and {@code QUERY_ERROR} then report the account the query ran as, which
+ * {@code ASSUME SERVICE ACCOUNT}, {@code EXIT SERVICE ACCOUNT} and a grant the
+ * principal loses change. A client that sends that account with its next query
+ * keeps it across all of its connections.
+ * <p>
+ * The QWP version negotiated at the upgrade decides the column types a result
+ * can carry: version 3 adds INTERVAL, LONG128 and NULL columns, while a version
+ * 1 connection gets a {@code QUERY_ERROR} for a result with a column of any of
+ * them. Version 3 also sends a STRING column as STRING rather than VARCHAR,
+ * and its schema names the precision of DECIMAL columns and the dimensions of
+ * array columns. No connection runs at version 2, see
+ * {@link QwpConstants#VERSION_2_RETIRED}. Every frame the server sends carries
+ * the negotiated version.
  * <p>
  * Wire-level flags on every {@code RESULT_BATCH}: {@code FLAG_DELTA_SYMBOL_DICT}
  * (SYMBOL values ship once per connection, per-row payload is a varint id) and
@@ -166,6 +189,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
     @SuppressWarnings("FieldMayBeFinal")
     private static Log LOG = LogFactory.getLog(QwpEgressUpgradeProcessor.class);
+    // the message of a query that ended because its client sent a CANCEL
+    private static final String CANCELLED_BY_CLIENT = "cancelled by client";
     private static final LocalValue<QwpEgressProcessorState> LV = new LocalValue<>();
     private static final NoOpAssociativeCache<RecordCursorFactory> NO_OP_SELECT_CACHE = new NoOpAssociativeCache<>();
     // Carries the byte count of a 4xx upgrade rejection staged in the raw
@@ -234,6 +259,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      */
     public static volatile int DEBUG_FORCE_TRANSPORT_FAILURE_AFTER_BATCHES = 0;
     private final CairoEngine engine;
+    // composes the baseline message of an error in the variables, see sendQueryError()
+    private final StringSink errorMessageSink = new StringSink();
     private final int forceRecvFragmentationChunkSize;
     private final WebSocketFrameParser frameParser = new WebSocketFrameParser();
     private final HttpFullFatServerConfiguration httpConfiguration;
@@ -434,6 +461,20 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     }
 
     /**
+     * Returns the QWP version a query connection runs at, given the highest
+     * version the client speaks, as {@link #parseClientMaxVersion} reads it:
+     * the highest version the endpoint speaks up to that, so at most
+     * {@link QwpConstants#EGRESS_MAX_VERSION}. The endpoint does not speak
+     * {@link QwpConstants#VERSION_2_RETIRED}, so a client whose highest version
+     * is 2, as clients of QuestDB 9.4.0 to 9.4.2 are, gets version 1. Exposed
+     * for unit tests.
+     */
+    public static int negotiateVersion(int clientMaxVersion) {
+        final int version = Math.min(clientMaxVersion, QwpConstants.EGRESS_MAX_VERSION);
+        return version == QwpConstants.VERSION_2_RETIRED ? QwpConstants.VERSION : version;
+    }
+
+    /**
      * Returns the order to ask {@code factory} for page frames in, or
      * {@link #NO_PAGE_FRAMES} when the query streams through its RecordCursor:
      * a factory without page frames does, and so does one whose page frames do
@@ -455,17 +496,41 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     }
 
     /**
+     * Returns the highest QWP version the client speaks. Native clients name it
+     * in the {@code X-QWP-Max-Version} upgrade header; browsers, which cannot
+     * set headers, in the {@code qwp_max_version} URL parameter. When both are
+     * present the URL parameter wins, as in {@link #negotiateAcceptEncoding}: it
+     * can only have come from the client's own connect URL, so a reverse proxy
+     * cannot raise the browser client's version by injecting a header. A client
+     * that names no version from 1 up speaks version 1. {@link #negotiateVersion}
+     * then picks the version the connection runs at. Exposed for unit tests.
+     */
+    public static int parseClientMaxVersion(Utf8Sequence headerValue, Utf8Sequence urlParamValue) {
+        final int parsed = Numbers.parseNonNegativeIntQuiet(urlParamValue != null ? urlParamValue : headerValue);
+        return parsed >= QwpConstants.VERSION ? parsed : QwpConstants.VERSION;
+    }
+
+    /**
      * Returns the worst-case number of bytes a {@code RESULT_END} frame takes in
      * the send buffer: the WebSocket header reservation, the QWP message header,
      * msg_kind, request_id, the final_seq and total_rows varints, and the
-     * row_count varint and the statistics block the request asked for, every
-     * varint at its longest. Exposed for unit tests.
+     * row_count varint, the statistics block and the designated_timestamp
+     * the request asked for, every varint at its longest, plus
+     * {@code serviceAccountSize}, the bytes of the service_account trailer, 0
+     * when the request did not ask for it. Exposed for unit tests.
      */
-    public static int resultEndWorstCase(boolean isRowCountRequested, boolean isStatsRequested) {
+    public static int resultEndWorstCase(
+            boolean isRowCountRequested,
+            boolean isStatsRequested,
+            boolean isDesignatedTimestampRequested,
+            int serviceAccountSize
+    ) {
         return QwpEgressFrameWriter.WS_HEADER_RESERVATION + QwpConstants.HEADER_SIZE + 1 + 8
                 + 2 * QwpVarint.MAX_VARINT_BYTES
                 + (isRowCountRequested ? QwpVarint.MAX_VARINT_BYTES : 0)
-                + (isStatsRequested ? QwpEgressFrameWriter.QUERY_STATS_MAX_BYTES : 0);
+                + (isStatsRequested ? QwpEgressFrameWriter.QUERY_STATS_MAX_BYTES : 0)
+                + (isDesignatedTimestampRequested ? Integer.BYTES : 0)
+                + serviceAccountSize;
     }
 
     /**
@@ -485,8 +550,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     /**
      * Writes a RESULT_END body followed by the trailers the request asked for:
      * {@code row_count} under {@link QwpEgressMsgKind#QUERY_FLAG_COUNT_ROWS},
-     * then the statistics block under {@link QwpEgressMsgKind#QUERY_FLAG_STATS}.
-     * The frame, its WebSocket header reservation included, takes at most
+     * then the statistics block under {@link QwpEgressMsgKind#QUERY_FLAG_STATS},
+     * then {@code designated_timestamp} under
+     * {@link QwpEgressMsgKind#QUERY_FLAG_DESIGNATED_TIMESTAMP}, then
+     * {@code service_account} under
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}. The frame, its
+     * WebSocket header reservation included, takes at most
      * {@link #resultEndWorstCase} bytes. Exposed for unit tests.
      *
      * @return address just past the body
@@ -504,7 +573,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             assert state.getQueryRowCount() > -1 : "RESULT_END before the row count";
             p = QwpVarint.encode(p, state.getQueryRowCount());
         }
-        return writeQueryStatsIfRequested(p, state);
+        p = writeQueryStatsIfRequested(p, state);
+        if (state.isDesignatedTimestampRequested()) {
+            Unsafe.putInt(p, state.getQueryDesignatedTimestamp());
+            p += Integer.BYTES;
+        }
+        return writeServiceAccountIfRequested(p, state);
     }
 
     /**
@@ -597,8 +671,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     @Override
     public boolean isBrowserCredentialAccepted(HttpConnectionContext context) {
         final HttpRequestHeader requestHeader = context.getRequestHeader();
-        return httpConfiguration.getQwpBrowserAllowedOrigins().isAllowed(requestHeader.getHeader(HttpConstants.HEADER_ORIGIN))
-                && selectBrowserWebSocketProtocol(requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_SEC_WEBSOCKET_PROTOCOL)) != null;
+        return QwpIngressHttpProcessor.isBrowserCredentialOrigin(
+                requestHeader.getHeader(HttpConstants.HEADER_ORIGIN),
+                requestHeader.getHeader(HttpConstants.HEADER_HOST),
+                isSecureConnection(context),
+                httpConfiguration.getQwpBrowserAllowedOrigins()
+        ) && selectBrowserWebSocketProtocol(requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_SEC_WEBSOCKET_PROTOCOL)) != null;
     }
 
     @Override
@@ -929,10 +1007,15 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // this connection had queued: either a QUERY_ERROR after endStreaming,
             // or the RESULT_END frame (streamResults calls endStreaming before the
             // final send, so a parked RESULT_END leaves streaming inactive).
+            if (state != null) {
+                processFramesReadByCancelProbe(context, state);
+            }
             return;
         }
 
         // 4. Otherwise, continue the streaming loop from the cursor's current position.
+        final QwpEgressCancelProbe cancelProbe = state.getCancelProbe();
+        cancelProbe.enter();
         try {
             // The deferred send has drained while both the cursor timer and SQL
             // execution owner were parked. Resume timing before admission, then
@@ -971,7 +1054,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 throw sendFail;
             } catch (Throwable ignored) {
             }
+        } finally {
+            cancelProbe.exit();
         }
+        // The stream has ended, or awaits credit.
+        processFramesReadByCancelProbe(context, state);
     }
 
     /**
@@ -996,6 +1083,17 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     }
 
     /**
+     * Leaves the service account the connection runs as, if any, so it runs as
+     * its principal again.
+     */
+    private static void exitAssumedServiceAccount(SecurityContext securityContext) {
+        final CharSequence assumed = securityContext.getAssumedServiceAccount();
+        if (assumed != null) {
+            securityContext.exitServiceAccount(assumed);
+        }
+    }
+
+    /**
      * Returns {@code true} when a compiled query should stream result rows back
      * to the client. {@code SELECT} and {@code EXPLAIN} always do; {@code
      * PSEUDO_SELECT} only when the compiler produced a cursor (it returns null
@@ -1009,12 +1107,10 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
     }
 
     private static int parseClientMaxVersion(HttpRequestHeader requestHeader) {
-        Utf8Sequence maxVersionHeader = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_MAX_VERSION);
-        if (maxVersionHeader == null) {
-            return QwpConstants.VERSION;
-        }
-        int parsed = Numbers.parseNonNegativeIntQuiet(maxVersionHeader);
-        return parsed >= QwpConstants.VERSION ? parsed : QwpConstants.VERSION;
+        return parseClientMaxVersion(
+                requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_MAX_VERSION),
+                requestHeader.getUrlParam(QwpIngressHttpProcessor.URL_PARAM_QWP_MAX_VERSION)
+        );
     }
 
     private static int parseMaxBatchRows(Utf8Sequence value) {
@@ -1056,6 +1152,18 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         rawSocket.send(wsHeaderSize + qwpSize);
     }
 
+    /**
+     * Returns the bytes of the {@code service_account} trailer of the current
+     * request's {@code RESULT_END}, {@code EXEC_DONE} and non-baseline
+     * {@code QUERY_ERROR}: 0 when the request did not set
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}.
+     */
+    private static int serviceAccountTrailerSize(QwpEgressProcessorState state) {
+        return state.isServiceAccountRequested()
+                ? QwpEgressFrameWriter.serviceAccountSize(state.getQueryServiceAccount())
+                : 0;
+    }
+
     private static void stageReject(HttpConnectionContext context, int bytesWritten) {
         RejectFlushTracker tracker = REJECT_FLUSH.get(context);
         if (tracker == null) {
@@ -1086,6 +1194,21 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 Math.max(0, state.getQueryClientWaitNanos()),
                 state.isQueryJitCompiled()
         );
+    }
+
+    /**
+     * Writes the {@code service_account} trailer when the current request set
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}: the account the query
+     * ran as, empty for its principal, see
+     * {@link QwpEgressProcessorState#getQueryServiceAccount()}. Takes
+     * {@link #serviceAccountTrailerSize} bytes.
+     *
+     * @return address just past what was written
+     */
+    private static long writeServiceAccountIfRequested(long p, QwpEgressProcessorState state) {
+        return state.isServiceAccountRequested()
+                ? QwpEgressFrameWriter.writeServiceAccount(p, state.getQueryServiceAccount())
+                : p;
     }
 
     /**
@@ -1332,15 +1455,16 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * {@code STATUS_CANCELLED}). Cancels against non-matching or absent queries
      * are logged and dropped.
      * <p>
-     * Known limitation (not yet fixed): the IO dispatcher registers each fd for
-     * a single operation (read OR write). While a streaming query is parked on
-     * write backpressure, inbound CANCEL frames queue in the kernel recv buffer
-     * but this handler is only invoked once write completes. That makes
-     * mid-stream CANCEL effectively ineffective over slow consumers today -- the
-     * query finishes before CANCEL is seen. Fixing it requires registering for
-     * both read and write during streaming, which is a dispatcher-level change.
-     * The in-place plumbing (flag + streamResults check + STATUS_CANCELLED
-     * mapping) is ready for that fix.
+     * The frame loop reaches this handler only while no query holds the
+     * connection: a stream that awaits credit. While a query runs, or a stream
+     * runs on the send path after write backpressure, the IO dispatcher does
+     * not read the connection. The query's circuit breaker then hears the
+     * CANCEL through {@link QwpEgressCancelProbe} and cancels the query, but
+     * only where the thread that serves the connection consults it. A parallel
+     * filter that finds few rows, and a statement that writes, do not, and run
+     * to their end. The frame loop later drops the CANCEL here, as one for a
+     * query that has ended. A stream parked on write backpressure still hears
+     * it only once the send resumes.
      */
     private void handleCancel(HttpConnectionContext context, QwpEgressProcessorState state, long payload, int length) {
         try {
@@ -1551,10 +1675,19 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             LOG.info().$("Egress QUERY_REQUEST [fd=").$(context.getFd())
                     .$(", requestId=").$(requestId)
                     .$(", sqlLen=").$(decoder.sql.length()).I$();
+            if (state.isServiceAccountRequested()
+                    && !runAsRequestedServiceAccount(context, state, decoder.serviceAccount, requestId)) {
+                return;
+            }
 
             SqlExecutionContextImpl sqlCtx = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
             NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
             circuitBreaker.resetTimer();
+            // The query holds the connection until it yields, so the frame loop cannot hear the client
+            // cancel it meanwhile. The breaker does, with its connection probe.
+            final QwpEgressCancelProbe cancelProbe = state.getCancelProbe();
+            cancelProbe.of(context, state, forceRecvFragmentationChunkSize);
+            circuitBreaker.setCancelRequestProbe(cancelProbe);
             sqlCtx.with(
                     context.getSecurityContext(),
                     state.getBindVariableService(),
@@ -1564,6 +1697,9 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             );
             sqlCtx.setSessionResourceGroup(state.getSessionResourceGroup());
             sqlCtx.initNow();
+            // For the log lines of the statements the query runs: the next query of the
+            // connection replaces them, as the end of a request clears them for /exec.
+            sqlCtx.setRequestVariables(decoder.variables.length() > 0 ? decoder.variables : null);
             // The breaker is shared with the plain-HTTP processors that may have served this
             // connection before the upgrade; /exec and /exp set per-statement timeouts on it,
             // so reset to the default, matching JsonQueryProcessor.
@@ -1587,9 +1723,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // occupy different cache slots. A SQL-only key can otherwise
             // return a factory whose bind signature does not match the
             // current request. Mirrors pgwire's TypesAndSelect design. SelectCacheKey
-            // qualifies the key further, e.g. by the principal's select cache scope.
+            // qualifies the key further, e.g. by the principal's select cache scope, and
+            // by the variables the query declares outside its text, whose values the
+            // compiled factory holds.
             final CharSequence typedSql = decoder.buildSelectCacheKey(state.getBindVariableService());
-            final CharSequence lookupKey = selectCacheKey.of(sqlCtx).key(typedSql);
+            final CharSequence lookupKey = selectCacheKey.of(sqlCtx).key(typedSql, decoder.variables);
             short compiledQueryType = CompiledQuery.SELECT;
             boolean queryCacheable = true;
             // A row window (QUERY_FLAG_SKIP_ROWS / QUERY_FLAG_MAX_ROWS) streams
@@ -1608,11 +1746,16 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                             final CompiledQuery cq;
                             // Scope the compiler's session support to QWP SQL on the shared HTTP context.
                             sqlCtx.setSessionScoped(true);
+                            // The variables reach this statement's compile and nothing else, as
+                            // they do for /exec: an operation that parses SQL when it executes,
+                            // such as CREATE TABLE AS, reads the text alone.
+                            sqlCtx.setQueryVariables(decoder.variables, decoder.sql);
                             try {
                                 final long compileStartNanos = nanosecondClock.getTicks();
                                 cq = compiler.compile(decoder.sql, sqlCtx);
                                 state.addQueryCompileNanos(nanosecondClock.getTicks() - compileStartNanos);
                             } finally {
+                                sqlCtx.setQueryVariables(null, null);
                                 sqlCtx.setSessionScoped(false);
                             }
                             selectCacheKey.ofCompiled(cq);
@@ -1624,6 +1767,14 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                             // EXEC_DONE carrying the op type + rows affected. Non-SELECTs are never
                             // cached: they mutate state and can't be reused as plans.
                             if (!isStreamingType(type, cq)) {
+                                // ASSUME and EXIT SERVICE ACCOUNT switch the account as they compile, and compile
+                                // to SET: record the account they left. Every other statement keeps the account
+                                // recorded when the request started. A security context that drops the account by
+                                // itself meanwhile, as Enterprise's does on a role switch, does not change it, also
+                                // when the statement does its work while it compiles, as REINDEX does.
+                                if (type == CompiledQuery.SET) {
+                                    state.recordQueryServiceAccount();
+                                }
                                 try {
                                     // Keep the request's owner across stale-plan retries, as on the streaming path.
                                     if (!state.isSqlExecutionOwnerStarted()) {
@@ -1701,16 +1852,20 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             RecordMetadata metadata = factory.getMetadata();
             int columnCount = metadata.getColumnCount();
             ObjList<QwpEgressColumnDef> columnDefs = state.borrowColumnDefs(columnCount);
+            final byte version = state.getNegotiatedVersion();
             for (int i = 0; i < columnCount; i++) {
-                columnDefs.getQuick(i).of(metadata.getColumnName(i), metadata.getColumnType(i));
+                columnDefs.getQuick(i).of(metadata.getColumnName(i), metadata.getColumnType(i), version);
             }
+            // RESULT_END reports it under QUERY_FLAG_DESIGNATED_TIMESTAMP, after
+            // the stream has released the factory.
+            state.setQueryDesignatedTimestamp(metadata.getTimestampIndex());
             // Hand the composite cache key to beginStreaming so cache-back
             // on successful completion writes under the [types]sql key that
             // SelectCacheKey qualifies by the compiled query, or the one the
             // factory was polled from. State stringifies the CharSequence into its own heap copy,
             // so the decoder's scratch is free to be overwritten by the next
             // request on this connection.
-            final CharSequence cacheKey = selectCacheKey.key(typedSql);
+            final CharSequence cacheKey = selectCacheKey.key(typedSql, decoder.variables);
             if (pageFrameCursor != null) {
                 // SEQUENTIAL_CACHED hints the kernel to read ahead and to drop
                 // page cache after streaming, so a 10M-row scan doesn't evict
@@ -1837,7 +1992,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
 
     private int negotiateQwpVersion(HttpRequestHeader requestHeader, long fd) {
         int clientMaxVersion = parseClientMaxVersion(requestHeader);
-        int negotiated = Math.min(clientMaxVersion, QwpConstants.VERSION);
+        int negotiated = negotiateVersion(clientMaxVersion);
         Utf8Sequence clientId = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_CLIENT_ID);
         if (clientId != null) {
             LOG.info().$("Egress QWP version negotiated [fd=").$(fd)
@@ -1852,12 +2007,28 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         return negotiated;
     }
 
+    // Frames the cancel probe read while a query streamed on the send path have left the socket, so no
+    // read event brings them to the frame loop: a CREDIT, CLOSE, PING or the next QUERY_REQUEST would wait
+    // for whatever the client sends next. Runs once the stream has ended or awaits credit.
+    private void processFramesReadByCancelProbe(HttpConnectionContext context, QwpEgressProcessorState state)
+            throws ServerDisconnectException, PeerDisconnectedException, PeerIsSlowToReadException {
+        if (state.getRecvBufferLen() > 0) {
+            processWebSocketFrames(context, state, context.getRecvBuffer(), state.getRecvBufferLen());
+        }
+    }
+
     private void processWebSocketFrames(HttpConnectionContext context, QwpEgressProcessorState state, long buffer, int bufferLen)
             throws ServerDisconnectException, PeerDisconnectedException, PeerIsSlowToReadException {
-        long bufferEnd = buffer + bufferLen;
+        // While a frame below runs a query, the query's cancel probe appends what the client sends
+        // meanwhile to the buffer: the loop reads the length back after every frame, and processes those
+        // frames too, in order.
+        final QwpEgressCancelProbe cancelProbe = state.getCancelProbe();
+        state.setRecvBufferLen(bufferLen);
         long pos = buffer;
+        cancelProbe.enter();
         try {
-            while (pos < bufferEnd) {
+            while (pos < buffer + state.getRecvBufferLen()) {
+                final long bufferEnd = buffer + state.getRecvBufferLen();
                 frameParser.reset();
                 int consumed = frameParser.parse(pos, bufferEnd);
 
@@ -1889,21 +2060,86 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     frameParser.unmaskPayload(payloadPtr, payloadLen);
                 }
                 pos += consumed;
+                // The cancel probe scans the frames from here on: those before are unmasked and handled.
+                state.setRecvBufferPos((int) (pos - buffer));
                 handleWebSocketFrame(context, state, opcode, frameParser.isFin(), payloadPtr, payloadLen);
             }
         } finally {
-            int remaining = (int) (bufferEnd - pos);
+            cancelProbe.exit();
+            int remaining = (int) (buffer + state.getRecvBufferLen() - pos);
             if (remaining > 0 && pos > buffer) {
                 Unsafe.copyMemory(pos, buffer, remaining);
             }
             state.setRecvBufferLen(remaining);
+            state.setRecvBufferPos(0);
         }
     }
 
     /**
-     * Sends a baseline {@code QUERY_ERROR}, without the position trailer,
-     * whatever the current request asked for. For a request whose flags were
-     * never read.
+     * Runs the current request as the service account it names under
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}, as /exec does with the
+     * {@code qdbServiceAccount} cookie of each request. A request that names
+     * none runs as the account the connection opened as: the one the cookie of
+     * its upgrade assumed, or else its principal. Every request checks the
+     * account again, see {@link SecurityContext#assumeServiceAccount}: when the
+     * principal may no longer assume it, it no longer exists or is disabled, or
+     * the security context ignores it, the request fails with a
+     * {@code QUERY_ERROR}, and the connection runs as its principal, which the
+     * error's trailer reports. The error points nowhere in the SQL text: the
+     * account comes from the request or the upgrade. Either way, the request
+     * records the account it runs as, which its trailer reports, see
+     * {@link QwpEgressProcessorState#recordQueryServiceAccount()}.
+     *
+     * @return false when the request failed, and its {@code QUERY_ERROR} went out
+     */
+    private boolean runAsRequestedServiceAccount(
+            HttpConnectionContext context,
+            QwpEgressProcessorState state,
+            CharSequence requestedServiceAccount,
+            long requestId
+    ) throws PeerDisconnectedException, PeerIsSlowToReadException {
+        final SecurityContext securityContext = context.getSecurityContext();
+        final CharSequence serviceAccount = requestedServiceAccount.length() > 0
+                ? requestedServiceAccount
+                : state.getOpeningServiceAccount();
+        try {
+            if (serviceAccount.length() > 0) {
+                securityContext.assumeServiceAccount(serviceAccount);
+                if (securityContext.getAssumedServiceAccount() == null) {
+                    // The context ignored the account, so the query would run with the principal's rights,
+                    // which can be wider than those of the account it names.
+                    throw CairoException.authorization().put("Cannot run as service account [user=")
+                            .put(securityContext.getSessionPrincipal())
+                            .put(", service account=").put(serviceAccount)
+                            .put(']');
+                }
+            } else {
+                exitAssumedServiceAccount(securityContext);
+            }
+            state.recordQueryServiceAccount();
+            return true;
+        } catch (CairoException e) {
+            exitAssumedServiceAccount(securityContext);
+            state.recordQueryServiceAccount();
+            LOG.info().$("Egress service account refused [fd=").$(context.getFd())
+                    .$(", requestId=").$(requestId)
+                    .$(", serviceAccount=").$safe(serviceAccount)
+                    .$(", error=").$safe(e.getFlyweightMessage()).I$();
+            sendQueryError(
+                    context,
+                    state,
+                    requestId,
+                    mapErrorStatusAndMark(e, state),
+                    errorMessage(e, state.isErrorPositionRequested()),
+                    QwpEgressMsgKind.NO_ERROR_POSITION
+            );
+            return false;
+        }
+    }
+
+    /**
+     * Sends a baseline {@code QUERY_ERROR}, without the trailers, whatever the
+     * current request asked for. For a request whose flags were never read.
      */
     private void sendBaselineQueryError(
             HttpConnectionContext context,
@@ -1912,7 +2148,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             byte status,
             CharSequence msg
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        sendQueryErrorFrame(context, state, requestId, status, msg, false, QwpEgressMsgKind.NO_ERROR_POSITION);
+        sendQueryErrorFrame(context, state, requestId, status, msg, false, QwpEgressMsgKind.NO_ERROR_POSITION, false);
     }
 
     /**
@@ -1932,8 +2168,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         long qwpStart = bufAddr + QwpEgressFrameWriter.WS_HEADER_RESERVATION;
         long bodyStart = QwpEgressFrameWriter.writeMessageHeader(
                 qwpStart, state.getNegotiatedVersion(), (byte) 0, 0, 0 /* payload len patched */);
-        long bodyEnd = writeQueryStatsIfRequested(
-                QwpEgressFrameWriter.writeExecDone(bodyStart, requestId, opType, rowsAffected),
+        long bodyEnd = writeServiceAccountIfRequested(
+                writeQueryStatsIfRequested(
+                        QwpEgressFrameWriter.writeExecDone(bodyStart, requestId, opType, rowsAffected),
+                        state
+                ),
                 state
         );
         int qwpSize = (int) (bodyEnd - qwpStart);
@@ -1994,7 +2233,14 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION} the frame carries the
      * bare message and the position trailer, matching the {@code error} and
      * {@code position} of /exec; see {@link #errorMessage} and
-     * {@link #errorPosition}.
+     * {@link #errorPosition}. An error in the variables the request declared
+     * outside its SQL text has a position at or past
+     * {@link SqlParser#QUERY_VARIABLES_POSITION}, which the frame reports as
+     * the offset into the variables, with {@code error_source} saying so, as
+     * /exec reports it with {@code "errorSource":"variables"}.
+     * <p>
+     * A query that its client cancelled ends with the same message and position
+     * whether its circuit breaker or the frame loop heard the {@code CANCEL}.
      */
     private void sendQueryError(
             HttpConnectionContext context,
@@ -2003,13 +2249,36 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             byte status,
             Throwable e
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        sendQueryError(context, state, requestId, status, errorMessage(e, state.isErrorPositionRequested()), errorPosition(e));
+        if (status == QwpConstants.STATUS_CANCELLED && state.getCancelProbe().isCancelFound()) {
+            sendQueryError(context, state, requestId, status, CANCELLED_BY_CLIENT, QwpEgressMsgKind.NO_ERROR_POSITION);
+            return;
+        }
+        int position = errorPosition(e);
+        CharSequence msg = errorMessage(e, state.isErrorPositionRequested());
+        // Only a statement sent with variables has positions that lie in them.
+        final boolean isErrorInVariables = position != QwpEgressMsgKind.NO_ERROR_POSITION
+                && SqlParser.isInQueryVariables(position);
+        if (isErrorInVariables) {
+            position -= SqlParser.QUERY_VARIABLES_POSITION;
+            if (!state.isErrorPositionRequested() && e instanceof SqlException sqlException) {
+                // The baseline message starts with the position in brackets, which the
+                // client reads as one in the text it sent.
+                errorMessageSink.clear();
+                errorMessageSink.put('[').put(position).put("] ").put(sqlException.getFlyweightMessage());
+                msg = errorMessageSink;
+            }
+        }
+        sendQueryErrorFrame(context, state, requestId, status, msg, true, position, isErrorInVariables);
     }
 
     /**
-     * Sends a {@code QUERY_ERROR} carrying {@code msg}, with the {@code position}
-     * trailer when the current request set
-     * {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION}.
+     * Sends a {@code QUERY_ERROR} carrying {@code msg}, with the trailers the
+     * current request asked for: the {@code position} under
+     * {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION}, then the
+     * {@code service_account} under
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}, then the
+     * {@code error_source} under {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES},
+     * which says the error does not lie in the variables.
      */
     private void sendQueryError(
             HttpConnectionContext context,
@@ -2019,7 +2288,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             CharSequence msg,
             int position
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        sendQueryErrorFrame(context, state, requestId, status, msg, state.isErrorPositionRequested(), position);
+        sendQueryErrorFrame(context, state, requestId, status, msg, true, position, false);
     }
 
     private void sendQueryErrorFrame(
@@ -2028,9 +2297,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             long requestId,
             byte status,
             CharSequence msg,
-            boolean hasPosition,
-            int position
+            boolean hasTrailers,
+            int position,
+            boolean isErrorInVariables
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
+        final boolean hasPosition = hasTrailers && state.isErrorPositionRequested();
+        final boolean hasErrorSource = hasTrailers && state.isVariablesRequested();
+        final int serviceAccountSize = hasTrailers ? serviceAccountTrailerSize(state) : 0;
         HttpRawSocket rawSocket = context.getRawResponseSocket();
         long bufAddr = rawSocket.getBufferAddress();
         int bufSize = rawSocket.getBufferSize();
@@ -2039,12 +2312,21 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 qwpStart, state.getNegotiatedVersion(), (byte) 0, 0, 0);
         // Cap UTF-8 encoding so it can't overflow either the wire u16 length OR the send buffer.
         // Reserve a few bytes for the header + WS framing already accounted for, and
-        // for the position trailer when it follows the message.
+        // for the trailers that follow the message.
         int msgCap = Math.min(0xFFFF, bufSize - QwpEgressFrameWriter.WS_HEADER_RESERVATION
-                - QwpConstants.HEADER_SIZE - 12 /* prelude bytes */ - (hasPosition ? Integer.BYTES : 0));
+                - QwpConstants.HEADER_SIZE - 12 /* prelude bytes */ - (hasPosition ? Integer.BYTES : 0)
+                - serviceAccountSize - (hasErrorSource ? Byte.BYTES : 0));
         long bodyEnd = hasPosition
                 ? QwpEgressFrameWriter.writeQueryError(bodyStart, requestId, status, msg, msgCap, position)
                 : QwpEgressFrameWriter.writeQueryError(bodyStart, requestId, status, msg, msgCap);
+        if (hasTrailers) {
+            bodyEnd = writeServiceAccountIfRequested(bodyEnd, state);
+        }
+        if (hasErrorSource) {
+            bodyEnd = QwpEgressFrameWriter.writeErrorSource(bodyEnd, isErrorInVariables
+                    ? QwpEgressMsgKind.ERROR_SOURCE_VARIABLES
+                    : QwpEgressMsgKind.ERROR_SOURCE_SQL);
+        }
         int qwpSize = (int) (bodyEnd - qwpStart);
         int qwpPayloadLen = qwpSize - QwpConstants.HEADER_SIZE;
         QwpEgressFrameWriter.patchPayloadLength(qwpStart, qwpPayloadLen);
@@ -2171,7 +2453,8 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * <p>
      * Falls back to two sends when the batch is too large to fit both frames
      * in the send buffer. The worst-case RESULT_END footprint is small
-     * (51 bytes, 102 with the trailers a request can ask for, see
+     * (51 bytes, 106 with the row count, the statistics and the designated
+     * timestamp a request can ask for, plus the service account, see
      * {@link #resultEndWorstCase}) so the fallback only triggers for batches
      * that already fill the buffer to within that many bytes of capacity.
      * <p>
@@ -2245,10 +2528,16 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
 
         // Worst-case RESULT_END footprint: WS reservation (10) + QWP header (12)
         // + msg_kind (1) + requestId (8) + finalSeq varint (<= 10) + totalRows
-        // varint (<= 10) = 51 bytes, plus the row_count varint and the
-        // statistics block when the request asked for them. Checking upfront
-        // avoids a half-built second frame that we'd have to rewind.
-        final int resultEndMaxBytes = resultEndWorstCase(state.isRowCountRequested(), state.isStatsRequested());
+        // varint (<= 10) = 51 bytes, plus the row_count varint, the statistics
+        // block, the designated_timestamp and the service_account when the
+        // request asked for them. Checking upfront avoids a half-built second
+        // frame that we'd have to rewind.
+        final int resultEndMaxBytes = resultEndWorstCase(
+                state.isRowCountRequested(),
+                state.isStatsRequested(),
+                state.isDesignatedTimestampRequested(),
+                serviceAccountTrailerSize(state)
+        );
         if (frame1Size + resultEndMaxBytes > bufSize) {
             // Batch fills the buffer: cannot coalesce. Fall back to two sends,
             // matching the pre-coalesce shape.
@@ -2404,9 +2693,10 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                         .$(", rowsEmitted=").$(state.getStreamingRowsEmitted()).I$();
                 throw PeerDisconnectedException.INSTANCE;
             }
-            // CANCEL arriving while the query is streaming sets a flag on state.
-            // We observe it between batches (not mid-batch -- Phase 1 doesn't plumb
-            // a circuit breaker into the SQL layer) and abort with STATUS_CANCELLED.
+            // A CANCEL the frame loop dispatched while the stream awaited credit
+            // sets a flag on state, observed here between batches. One sent while
+            // the stream runs cancels the query through its circuit breaker
+            // instead, see QwpEgressCancelProbe. Both abort with STATUS_CANCELLED.
             if (state.isStreamingCancelRequested()) {
                 LOG.info().$("Egress streaming cancelled by client [fd=").$(context.getFd())
                         .$(", requestId=").$(requestId)
@@ -2418,7 +2708,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                 batchBuffer.rollbackCurrentBatch();
                 state.endStreaming();
                 metrics.markQueryCancelled();
-                sendQueryError(context, state, requestId, QwpConstants.STATUS_CANCELLED, "cancelled by client",
+                sendQueryError(context, state, requestId, QwpConstants.STATUS_CANCELLED, CANCELLED_BY_CLIENT,
                         QwpEgressMsgKind.NO_ERROR_POSITION);
                 return;
             }
@@ -2445,7 +2735,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             // partially filled and re-running beginBatch would clear them.
             final boolean hasCarriedRows = batchBuffer.getRowCount() > 0;
             if (!hasCarriedRows) {
-                batchBuffer.beginBatch(columnDefs, state.getStreamingSymbolTableSource(), state.getConnSymbolDict());
+                batchBuffer.beginBatch(
+                        columnDefs,
+                        state.getStreamingSymbolTableSource(),
+                        state.getConnSymbolDict(),
+                        state.isBinaryValueOmissionRequested()
+                );
             }
             // Effective cap = server MAX clamped against any client preference
             // set during the handshake. Read once per batch so a later config

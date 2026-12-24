@@ -43,12 +43,14 @@ import java.util.regex.Pattern;
 /**
  * Shared fixture of the tests of the query-details flags of
  * {@code QUERY_REQUEST}: the {@code qd_window} table they page through, and
- * the /exec oracle they check error positions, row counts and JIT use against.
+ * the /exec oracle they check error positions, row counts, JIT use and
+ * designated timestamps against.
  */
 public abstract class AbstractQwpQueryDetailsTest extends AbstractQwpBootstrapTest {
     private static final Pattern EXEC_COUNT = Pattern.compile("\"count\":(\\d+)");
     private static final Pattern EXEC_JIT = Pattern.compile("\"jitCompiled\":(true|false)");
     private static final Pattern EXEC_POSITION = Pattern.compile("\"(?:position|errorPos)\":(\\d+)");
+    private static final Pattern EXEC_TIMESTAMP = Pattern.compile("\"timestamp\":(-?\\d+)");
     private static final HttpClient httpClient = HttpClient.newHttpClient();
 
     @Before
@@ -83,10 +85,31 @@ public abstract class AbstractQwpQueryDetailsTest extends AbstractQwpBootstrapTe
     }
 
     /**
+     * The body of /exec's answer for {@code sql}, with {@code params}, such as
+     * {@code &limit=0,1}, appended to the request's URL.
+     */
+    protected static String exec(String sql, String params) throws Exception {
+        final HttpRequest request = HttpRequest.newBuilder(URI.create(
+                        "http://127.0.0.1:" + HTTP_PORT + "/exec?query=" + URLEncoder.encode(sql, StandardCharsets.UTF_8) + params
+                ))
+                .timeout(Duration.ofSeconds(60))
+                .build();
+        return httpClient.send(request, HttpResponse.BodyHandlers.ofString()).body();
+    }
+
+    /**
      * The row count /exec reports for {@code sql} with {@code count=true}.
      */
     protected static long execCount(String sql) throws Exception {
         return Long.parseLong(find(EXEC_COUNT, exec(sql, "&limit=0,1&count=true")));
+    }
+
+    /**
+     * The index of the designated timestamp column /exec reports for
+     * {@code sql}'s result, -1 for none.
+     */
+    protected static int execDesignatedTimestamp(String sql) throws Exception {
+        return Integer.parseInt(find(EXEC_TIMESTAMP, exec(sql, "&limit=0,1")));
     }
 
     /**
@@ -101,15 +124,6 @@ public abstract class AbstractQwpQueryDetailsTest extends AbstractQwpBootstrapTe
      */
     protected static boolean isJitCompiledOnExec(String sql) throws Exception {
         return Boolean.parseBoolean(find(EXEC_JIT, exec(sql, "&limit=0,1&explain=true")));
-    }
-
-    private static String exec(String sql, String params) throws Exception {
-        final HttpRequest request = HttpRequest.newBuilder(URI.create(
-                        "http://127.0.0.1:" + HTTP_PORT + "/exec?query=" + URLEncoder.encode(sql, StandardCharsets.UTF_8) + params
-                ))
-                .timeout(Duration.ofSeconds(60))
-                .build();
-        return httpClient.send(request, HttpResponse.BodyHandlers.ofString()).body();
     }
 
     private static String find(Pattern pattern, String json) {
