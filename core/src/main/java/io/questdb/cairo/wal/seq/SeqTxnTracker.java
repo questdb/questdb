@@ -165,7 +165,9 @@ public class SeqTxnTracker {
     private volatile long dirtyWriterTxn;
     // The seqTxn of the newest downstream event, see WalTxnType.isDownstreamType(), that the WAL apply began to apply
     // in this process, or 0. The apply raises it before the event's _txn commit, so a reader that sees what the event
-    // changed sees the raised value too. In memory only: see noReadOnlyPartitionSeqTxn.
+    // changed sees the raised value too. Tells isReadOnlyPartitionPossible(), and MatViewBackfillValidator for the part
+    // of the view that it looked at, whether what a look at an earlier _txn found still holds. In memory only: see
+    // noReadOnlyPartitionSeqTxn.
     private volatile long downstreamEventSeqTxn = 0;
     // Volatile because fireWaiters() and registerWaiter() can race. See comments there
     private volatile boolean dropped;
@@ -244,6 +246,15 @@ public class SeqTxnTracker {
 
     public long getDeltaCatalogInitTxn() {
         return deltaCatalogInitTxn;
+    }
+
+    /**
+     * Returns the seqTxn of the newest downstream event that the WAL apply began to apply in this process, or 0. A
+     * logical partition of a materialized view that had no read-only part in a {@code _txn} at or past this seqTxn has
+     * none now, see {@link #isReadOnlyPartitionPossible()}.
+     */
+    public long getDownstreamEventSeqTxn() {
+        return downstreamEventSeqTxn;
     }
 
     public String getErrorMessage() {

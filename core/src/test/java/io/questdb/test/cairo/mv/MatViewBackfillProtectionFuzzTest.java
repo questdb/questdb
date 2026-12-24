@@ -154,8 +154,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * a backfill follows in the same seam, and more in its other seams. Same oracle as the unlimited rounds.
  * <p>
  * In every round, a quarter of the backfills, those in a refresh's seams included, run while queries hold every pooled
- * reader of the view, see {@link BackfillInserter}. The check then reads the view's read-only partitions from the
- * view's files, and accepts and refuses by the same rules.
+ * reader of the view, see {@link BackfillInserter}. The check accepts and refuses by the same rules then. Before the
+ * view's first refresh and after a restart, it looks for read-only partitions in the view's files instead. A refresh
+ * finds none, which spares the checks after it the look; {@link MatViewSealedZoneTest} fuzzes a view with read-only
+ * partitions.
  */
 public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
     private static final long HOUR_MICROS = 3_600_000_000L;

@@ -66,7 +66,9 @@ public final class ExhaustedReaderPool implements QuietCloseable {
     public void takeFreeReaders() {
         try {
             while (true) {
-                readers.add(engine.getReader(tableToken));
+                // The overload that queries use. An engine that counts the readers that the server opens for a view on
+                // its own account overrides the other one.
+                readers.add(engine.getReader(tableToken, null));
             }
         } catch (EntryUnavailableException e) {
             // the pool has no reader left

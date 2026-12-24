@@ -243,23 +243,28 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
         // backfills: the validator then reads the view's read-only partitions from its _txn file, which the worker
         // pool's WAL apply commits backfills and refreshes to meanwhile. Backfills follow each base row until the view
         // has refreshed it, so a refresh is due, running or backing off throughout the loop.
+        // The view's partition of 2024-08 is sealed, and the backfills go to its two sides in turn: a WAL writer that
+        // stays on one side checks its rows against what its last look at the partitions found, without another look.
         // A refresh that finds no free reader either backs off, for a second by default, which would leave the
         // backfills no refresh to race. This server retries it after a millisecond, and without a limit, as the default
         // ten retries would run out while the pool is full.
         // Oracle: the view accepts every backfill, and holds it and the bucket of every base row exactly once.
         final Rnd rnd = TestUtils.generateRandom(LOG);
+        createDummyConfiguration(
+                PropertyKey.CAIRO_MAT_VIEW_REFRESH_BUSY_RETRY_LIMIT.getPropertyPath() + "=" + Integer.MAX_VALUE,
+                PropertyKey.CAIRO_MAT_VIEW_REFRESH_BUSY_RETRY_TIMEOUT.getPropertyPath() + "=1"
+        );
         TestUtils.assertMemoryLeak(() -> {
-            try (final TestServerMain serverMain = startWithEnvVariables(
-                    PropertyKey.CAIRO_MAT_VIEW_ENABLED.getEnvVarName(), "true",
-                    PropertyKey.CAIRO_MAT_VIEW_REFRESH_BUSY_RETRY_LIMIT.getEnvVarName(), String.valueOf(Integer.MAX_VALUE),
-                    PropertyKey.CAIRO_MAT_VIEW_REFRESH_BUSY_RETRY_TIMEOUT.getEnvVarName(), "1"
-            )) {
+            try (final TestServerMain serverMain = ServerMainMatViewSealedBackfillTest.startSealingServer()) {
                 final CairoEngine engine = serverMain.getEngine();
                 createBackfillableView(serverMain, engine);
+                serverMain.execute("INSERT INTO v VALUES ('s', 0.0, '2024-08-15')");
+                ServerMainMatViewSealedBackfillTest.seal(engine, "2024-08-01");
                 final TableToken viewToken = engine.verifyTableName("v");
                 final MatViewState viewState = engine.getMatViewStateStore().getViewState(viewToken);
-                // the backfills go down from the last bucket below the boundary, 11:00, which only rises from here on
-                final long backfillTop = parseFloorPartialTimestamp("2024-09-10T10:00");
+                // the backfills go down from the last bucket below the boundary, 11:00, which only rises from here on,
+                // and from the last bucket before the sealed partition
+                final long[] backfillTops = {parseFloorPartialTimestamp("2024-09-10T10:00"), parseFloorPartialTimestamp("2024-07-31T23:00")};
                 final StringSink backfilledRows = new StringSink();
                 int backfillCount = 0;
                 // base row n has price n and a bucket of its own; createBackfillableView() inserted the first two
@@ -277,7 +282,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                     final long deadline = System.currentTimeMillis() + 60_000;
                     do {
                         Assert.assertTrue("the view did not refresh in time [baseTxn=" + baseTxn + ']', System.currentTimeMillis() < deadline);
-                        final long ts = backfillTop - backfillCount * HOUR_MICROS;
+                        final long ts = backfillTops[backfillCount % 2] - backfillCount / 2 * HOUR_MICROS;
                         try (ExhaustedReaderPool ignored = rnd.nextBoolean() ? new ExhaustedReaderPool(engine, viewToken) : null) {
                             serverMain.execute("INSERT INTO v VALUES ('b', " + backfillCount + ", " + ts + "::TIMESTAMP)");
                         }
@@ -286,6 +291,15 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                     } while (viewState.getLastRefreshBaseTxn() < baseTxn);
                 }
 
+                final int checksWithoutFreeReader = ServerMainMatViewSealedBackfillTest.getBusyViewReaders();
+                LOG.info().$("backfills around a sealed partition [backfills=").$(backfillCount)
+                        .$(", checksWithoutFreeReader=").$(checksWithoutFreeReader)
+                        .I$();
+                // Of the 40 backfills or more, half find no free reader. A running refresh holds one of the view's
+                // pooled WAL writers, so a backfill can get the writer of the backfill before the last one, which was
+                // on the same side.
+                Assert.assertTrue("checksWithoutFreeReader=" + checksWithoutFreeReader, checksWithoutFreeReader >= 5);
+
                 awaitRefreshed(engine, "v", seqTxn(engine, "base_price"), true);
                 // no memory usage check: it reads process-wide counters per memory tag, which the started server's
                 // threads change on their own
@@ -293,7 +307,7 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
                         .noLeakCheck()
                         .noMemoryUsageCheck()
                         .expectSize()
-                        .returns("sym\tprice\tts\n" + refreshedRows + backfilledRows);
+                        .returns("sym\tprice\tts\n" + refreshedRows + backfilledRows + "s\t0.0\t2024-08-15T00:00:00.000000Z\n");
             }
         });
     }
@@ -2751,18 +2765,27 @@ public class ServerMainMatViewBackfillTest extends AbstractBootstrapTest {
     // "<status> <body>".
     static String execOverHttp(TestServerMain serverMain, String sql) {
         try (HttpClient httpClient = HttpClientFactory.newPlainTextInstance()) {
-            final HttpClient.Request request = httpClient.newRequest("localhost", serverMain.getHttpServerPort());
-            request.GET().url("/exec").query("query", sql);
-            try (HttpClient.ResponseHeaders headers = request.send()) {
-                headers.await();
-                final StringSink body = new StringSink();
-                final Response response = headers.getResponse();
-                Fragment fragment;
-                while ((fragment = response.recv()) != null) {
-                    Utf8s.utf8ToUtf16(fragment.lo(), fragment.hi(), body);
-                }
-                return headers.getStatusCode().asAsciiCharSequence() + " " + body;
+            return execOverHttp(httpClient, serverMain, sql);
+        }
+    }
+
+    // As execOverHttp(TestServerMain, String), on the client's connection.
+    static String execOverHttp(HttpClient httpClient, TestServerMain serverMain, String sql) {
+        final HttpClient.Request request = httpClient.newRequest("localhost", serverMain.getHttpServerPort());
+        return sendRequest(request.GET().url("/exec").query("query", sql));
+    }
+
+    // Sends the request, and returns the answer's status code and body, as "<status> <body>".
+    static String sendRequest(HttpClient.Request request) {
+        try (HttpClient.ResponseHeaders headers = request.send()) {
+            headers.await();
+            final StringSink body = new StringSink();
+            final Response response = headers.getResponse();
+            Fragment fragment;
+            while ((fragment = response.recv()) != null) {
+                Utf8s.utf8ToUtf16(fragment.lo(), fragment.hi(), body);
             }
+            return headers.getStatusCode().asAsciiCharSequence() + " " + body;
         }
     }
 

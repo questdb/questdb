@@ -3607,9 +3607,9 @@ public class CairoEngine implements Closeable, WriterSource {
      * has one: a seal that applies while the refresh rebuilds the view would otherwise make final a partition that
      * the truncate emptied and the refresh has filled only in part.
      * <p>
-     * Only the handler of a WAL event, see {@link #getWalTxnTypeHandler()}, may make a view's partition read-only: once
-     * a refresh has found no read-only partition, the refreshes after it do not look for one until the next event, see
-     * {@link SeqTxnTracker#isReadOnlyPartitionPossible()}.
+     * Only the handler of a WAL event, see {@link #getWalTxnTypeHandler()}, may make a view's partition read-only: a
+     * refresh or a backfill check that has found none where it looked does not look there again until the next event,
+     * see {@link SeqTxnTracker#isReadOnlyPartitionPossible()}.
      * <p>
      * Nothing seals a partition in OSS. Enterprise overrides this for the views whose storage policy can seal.
      */

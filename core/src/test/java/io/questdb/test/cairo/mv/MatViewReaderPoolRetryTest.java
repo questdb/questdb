@@ -56,10 +56,11 @@ public class MatViewReaderPoolRetryTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testBackfillCheckOpensViewFilesOnlyWithoutFreeReader() throws Exception {
-        // A backfill commit checks the view's read-only partitions once, however many rows it has. It reads them from a
-        // pooled reader of the view, which keeps the view's files open, and only when queries hold every reader does it
-        // open the view's _meta and _txn itself, once each.
+    public void testBackfillCheckOpensNoViewFileWithoutReadOnlyPartition() throws Exception {
+        // The refresh that built the view found no read-only partition, so the check of a backfill commit has none to
+        // look for: it opens neither the view's _meta nor its _txn, however many rows the backfill has, and also while
+        // queries hold every pooled reader of the view. See MatViewSealedZoneTest for a view with a read-only
+        // partition.
         final String[] viewDir = new String[1];
         final AtomicInteger metaOpens = new AtomicInteger();
         final AtomicInteger txnOpens = new AtomicInteger();
@@ -82,18 +83,13 @@ public class MatViewReaderPoolRetryTest extends AbstractCairoTest {
                 createBaseTable();
                 createBackfillableView("mv", "");
                 final TableToken viewToken = engine.verifyTableName("mv");
-                // opens a WAL writer and a reader of the view, and leaves them in their pools
-                execute("INSERT INTO mv VALUES ('2023-12-01T00:00:00.000000Z', 'x', 1.0)");
+                // Leaves a WAL writer that has checked no backfill yet in the view's pool: a new one opens the view's
+                // _txn.
+                engine.getWalWriter(viewToken).close();
                 viewDir[0] = viewToken.getDirName();
                 for (int rowCount : new int[]{1, 10_000}) {
                     final String insertSql = "INSERT INTO mv SELECT timestamp_sequence('2023-12-02', 1_000_000L), 'x', x::DOUBLE FROM long_sequence(" + rowCount + ")";
                     long viewTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
-                    execute(insertSql);
-                    Assert.assertEquals(viewTxn + 1, engine.getTableSequencerAPI().lastTxn(viewToken));
-                    Assert.assertEquals(0, metaOpens.getAndSet(0));
-                    Assert.assertEquals(0, txnOpens.getAndSet(0));
-
-                    viewTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
                     try (
                             TableReader ignored1 = engine.getReader(viewToken);
                             TableReader ignored2 = engine.getReader(viewToken)
@@ -104,8 +100,14 @@ public class MatViewReaderPoolRetryTest extends AbstractCairoTest {
                         execute(insertSql);
                     }
                     Assert.assertEquals(viewTxn + 1, engine.getTableSequencerAPI().lastTxn(viewToken));
-                    Assert.assertEquals(1, metaOpens.getAndSet(0));
-                    Assert.assertEquals(1, txnOpens.getAndSet(0));
+                    Assert.assertEquals(0, metaOpens.getAndSet(0));
+                    Assert.assertEquals(0, txnOpens.getAndSet(0));
+
+                    viewTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+                    execute(insertSql);
+                    Assert.assertEquals(viewTxn + 1, engine.getTableSequencerAPI().lastTxn(viewToken));
+                    Assert.assertEquals(0, metaOpens.getAndSet(0));
+                    Assert.assertEquals(0, txnOpens.getAndSet(0));
                 }
             } finally {
                 setCurrentMicros(-1);
@@ -116,8 +118,9 @@ public class MatViewReaderPoolRetryTest extends AbstractCairoTest {
     @Test
     public void testBackfillLandsWhenViewReaderPoolIsExhausted() throws Exception {
         // Queries hold every pooled reader of the view. The backfill check needs none of them: each commit of a
-        // backfill lands once, into a view with partitions and into one that no refresh has built yet, and rows past
-        // the view's frozen zone get their own refusal.
+        // backfill lands once, and rows past the view's frozen zone get their own refusal. The refresh that built the
+        // first view found no read-only partition, so the check does not ask for a reader. The other view has not been
+        // refreshed yet, so the first check asks for one, and reads the view's files instead.
         assertMemoryLeak(() -> {
             setCurrentMicros(1_704_499_200_000_000L); // 2024-01-06
             try {
