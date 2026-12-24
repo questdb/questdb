@@ -318,14 +318,17 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         this.isConnectionCloseRequested = false;
         this.localValueMap.disconnect();
         // SECURITY: these unconditional resets are the safety net for the conditional skips in
-        // reset(), which preserve securityContext and the circuit breaker while isProtocolSwitched
-        // is true. securityContext MUST be reset here to prevent security context leaks between
-        // pooled connections. Do not make these conditional.
+        // reset(), which preserve securityContext, the circuit breaker and the request's variables
+        // while isProtocolSwitched is true. securityContext MUST be reset here to prevent security
+        // context leaks between pooled connections. Do not make these conditional.
         this.isProtocolSwitched = false;
         this.securityContext = DenyAllSecurityContext.INSTANCE;
         this.resumeHandlerId = NO_RESUME_PROCESSOR;
         if (httpCircuitBreaker != null) {
             httpCircuitBreaker.clear();
+        }
+        if (httpSqlExecutionContext != null) {
+            httpSqlExecutionContext.setRequestVariables(null);
         }
     }
 
@@ -604,8 +607,10 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         this.csPool.clear();
         this.localValueMap.clear();
         // The variables of the request that ended. Clearing the processors' state above closes
-        // its cursors, whose log lines still show them.
-        if (httpSqlExecutionContext != null) {
+        // its cursors, whose log lines still show them. Preserve them for protocol-switched
+        // connections (e.g., WebSocket), as the breaker below: the log lines of a parked egress
+        // stream still show them. clear() drops them on pool return.
+        if (httpSqlExecutionContext != null && !isProtocolSwitched) {
             httpSqlExecutionContext.setRequestVariables(null);
         }
         // Preserve the breaker for protocol-switched connections (e.g., WebSocket); a parked

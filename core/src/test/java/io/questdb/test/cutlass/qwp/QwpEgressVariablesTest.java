@@ -31,7 +31,10 @@ import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.cutlass.qwp.client.QwpQueryDetails;
 import io.questdb.client.cutlass.qwp.client.QwpQueryOptions;
 import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
+import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.log.LogFactory;
 import io.questdb.test.TestServerMain;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -113,6 +116,47 @@ public class QwpEgressVariablesTest extends AbstractQwpQueryDetailsTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testLogsShowVariablesAfterCreditWait() throws Exception {
+        // The line that ends a query, fin or err, shows its variables as the exe line that starts it
+        // does, also when the stream waited for the client's credit. Every batch of one row takes more
+        // than one 16-byte send, so it parks, and once it is out, the stream has no credit for the next.
+        sendChunk = 16;
+        LogFactory.enableGuaranteedLogging(QueryProgress.class);
+        final LogCapture capture = new LogCapture();
+        try {
+            TestUtils.assertMemoryLeak(() -> {
+                capture.start();
+                final Outcome failed;
+                try (TestServerMain ignore = startFragmented();
+                     QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT
+                             + ";failover=off;max_batch_rows=1;initial_credit=1;")) {
+                    client.connect();
+                    Assert.assertEquals("[[2],[3],[4]]", run(client, "SELECT x + @v FROM long_sequence(3)", "@v := 1", true).rows.toString());
+                    // 10 * 1_000 does not fit DECIMAL(4,0): nine rows stream before the error, which lies in the variables
+                    failed = run(client, "SELECT x FROM long_sequence(20) WHERE @d IS NOT NULL", "@d := (x * 1_000)::DECIMAL(4,0)", true);
+                    Assert.assertEquals("[[1],[2],[3],[4],[5],[6],[7],[8],[9]]", failed.rows.toString());
+                    Assert.assertEquals("inconvertible value: 10000 [LONG -> DECIMAL(4,0)]", failed.errorMessage);
+                    Assert.assertEquals(QwpEgressMsgKind.ERROR_SOURCE_VARIABLES, failed.errorSource);
+                    // the connection's next query declares none, and its lines show none
+                    Assert.assertEquals("[[5],[6]]", run(client, "SELECT x + 4 FROM long_sequence(2)", "", true).rows.toString());
+                }
+                // the server has stopped, so it has logged every line
+                capture.drain();
+                capture.assertOnlyOnce("exe \\[id=\\d+, sql=`SELECT x \\+ @v FROM long_sequence\\(3\\)`, vars=`@v := 1`, principal=");
+                capture.assertOnlyOnce("fin \\[id=\\d+, sql=`SELECT x \\+ @v FROM long_sequence\\(3\\)`, vars=`@v := 1`, principal=");
+                capture.assertOnlyOnce("err \\[id=\\d+, sql=`SELECT x FROM long_sequence\\(20\\) WHERE @d IS NOT NULL`, vars=`"
+                        + Pattern.quote("@d := (x * 1_000)::DECIMAL(4,0)") + "`, principal=.*, msg="
+                        + Pattern.quote(failed.errorMessage) + ", errno=0, pos=" + failed.errorPosition + ", errorSource=variables]");
+                capture.assertOnlyOnce("exe \\[id=\\d+, sql=`SELECT x \\+ 4 FROM long_sequence\\(2\\)`, principal=");
+                capture.assertOnlyOnce("fin \\[id=\\d+, sql=`SELECT x \\+ 4 FROM long_sequence\\(2\\)`, principal=");
+            });
+        } finally {
+            capture.stop();
+            LogFactory.disableGuaranteedLogging(QueryProgress.class);
+        }
     }
 
     @Test
