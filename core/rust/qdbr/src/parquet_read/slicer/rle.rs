@@ -1,8 +1,7 @@
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_read::decoders::{RepeatN, RleIterator, VarDictDecoder};
 use crate::parquet_read::slicer::{ByteSink, DataPageSlicer};
-use parquet2::encoding::bitpacked;
-use parquet2::encoding::hybrid_rle::{Decoder, HybridEncoded};
+use parquet2::encoding::hybrid_rle::Decoder;
 
 struct SlicerInner<'a> {
     decoder: Option<Decoder<'a>>,
@@ -16,33 +15,7 @@ impl<'a> SlicerInner<'a> {
     }
 
     fn decode(&mut self) -> ParquetResult<()> {
-        let iter_err = || Err(fmt_err!(Layout, "Unexpected end of rle iterator"));
-
-        let Some(ref mut decoder) = self.decoder else {
-            return iter_err();
-        };
-
-        let Some(run) = decoder.next() else {
-            return iter_err();
-        };
-
-        let num_bits = decoder.num_bits();
-        match run? {
-            HybridEncoded::Bitpacked(values) => {
-                let count = values.len() * 8 / num_bits;
-                let inner_decoder = bitpacked::Decoder::<u32>::try_new(values, num_bits, count)?;
-                self.data = RleIterator::Bitpacked(inner_decoder)
-            }
-            HybridEncoded::Rle(pack, repeat) => {
-                let mut bytes = [0u8; std::mem::size_of::<u32>()];
-                pack.iter().zip(bytes.iter_mut()).for_each(|(src, dst)| {
-                    *dst = *src;
-                });
-                let value = u32::from_le_bytes(bytes);
-                let iterator = RepeatN::new(value, repeat);
-                self.data = RleIterator::Rle(iterator);
-            }
-        }
+        self.data = RleIterator::next_run(&mut self.decoder)?;
         Ok(())
     }
 

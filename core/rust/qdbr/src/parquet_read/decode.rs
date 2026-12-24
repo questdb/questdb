@@ -29,7 +29,10 @@ use crate::parquet_read::slicer::rle::RleDictionarySlicer;
 use crate::parquet_read::slicer::{
     DataPageFixedSlicer, DeltaBytesArraySlicer, DeltaLengthArraySlicer, PlainVarSlicer,
 };
-use crate::parquet_read::{ColumnChunkBuffers, ExternalColumnView, PageBufferPool};
+use crate::parquet_read::varchar_entries::AUX_ENTRY_SIZE;
+use crate::parquet_read::varchar_window::VarcharWindowStream;
+use crate::parquet_read::{ColumnChunkBuffers, ColumnWindow, ExternalColumnView, PageBufferPool};
+use crate::parquet_write::varchar::SLICE_NULL_HEADER;
 use parquet2::deserialize::{HybridDecoderBitmapIter, HybridEncoded};
 
 use parquet2::encoding::{hybrid_rle, Encoding};
@@ -52,6 +55,7 @@ impl ColumnChunkBuffers {
             data_ptr: ptr::null_mut(),
             data_size: 0,
             aux_vec: AcVec::new_in(allocator.clone()),
+            leaves_gaps: false,
             aux_ptr: ptr::null_mut(),
             aux_size: 0,
             page_buffers_size: 0,
@@ -62,6 +66,7 @@ impl ColumnChunkBuffers {
             page_buffers_capacity: 0,
             page_buffers_charged: 0,
             page_buffers_counted: 0,
+            window: None,
         }
     }
 
@@ -135,6 +140,151 @@ impl ColumnChunkBuffers {
         // just an equality check. A net growth from a non-decode caller is still
         // checked, and a net shrink is always credited.
         self.reconcile_page_buffers_charge()
+    }
+
+    pub(super) fn has_window_stream(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|window| window.stream.is_some())
+    }
+
+    pub(super) fn set_window_stream(&mut self, stream: VarcharWindowStream) {
+        let window = self.window.get_or_insert_with(|| {
+            Box::new(ColumnWindow {
+                stream: None,
+                retained_aux: AcVec::new_in(self.data_vec.allocator().clone()),
+            })
+        });
+        window.stream = Some(stream);
+    }
+
+    pub(super) fn take_window_stream(&mut self) -> Option<VarcharWindowStream> {
+        self.window.as_mut()?.stream.take()
+    }
+
+    /// Publishes the window that the open page decoded last. The aux address is shifted back so
+    /// that the entry of row `row_lo + i` sits at index `i`, which `row_lo` makes the first row of
+    /// the frame; only the entries of the window are valid.
+    pub(super) fn publish_window(&mut self, row_lo: usize, window_lo: usize) -> ParquetResult<()> {
+        self.refresh_ptrs()?;
+        let shift = (window_lo - row_lo) * AUX_ENTRY_SIZE;
+        self.aux_ptr = self.aux_ptr.wrapping_sub(shift);
+        self.aux_size += shift;
+        Ok(())
+    }
+
+    /// Allocates a buffer for `page_buffers` that has room for `size` bytes and charges the
+    /// per-query tracker for it.
+    pub(super) fn allocate_page_buffer(&mut self, size: usize) -> ParquetResult<Vec<u8>> {
+        self.reserve_page_buffer(size)?;
+        let mut buffer = Vec::new();
+        if buffer.try_reserve_exact(size).is_err() {
+            self.cancel_page_buffer_reservation(size);
+            return Err(fmt_err!(
+                OutOfMemory(None),
+                "cannot allocate {} bytes for filtered strings",
+                size
+            ));
+        }
+        Ok(buffer)
+    }
+
+    /// Copies the strings of `rows` out of the window that the open page decoded last, so that
+    /// they outlive it. The rows are relative to the first row of the frame, which has
+    /// `frame_row_count` of them, and lie in the window.
+    pub(super) fn retain_window_rows(
+        &mut self,
+        rows: &[i64],
+        frame_row_count: usize,
+    ) -> ParquetResult<()> {
+        // `publish_window` shifted aux_ptr so that the window ends at aux_size.
+        let window_hi = self.aux_size / AUX_ENTRY_SIZE;
+        let window_lo = window_hi - self.aux_vec.len() / AUX_ENTRY_SIZE;
+        if window_hi > frame_row_count {
+            return Err(fmt_err!(
+                InvalidType,
+                "the decoded window [{},{}) exceeds the {} rows of the frame",
+                window_lo,
+                window_hi,
+                frame_row_count
+            ));
+        }
+        let mut size = 0usize;
+        for &row in rows {
+            let row = usize::try_from(row).unwrap_or(usize::MAX);
+            if row < window_lo || row >= window_hi {
+                return Err(fmt_err!(
+                    InvalidType,
+                    "row {} out of the decoded window [{},{})",
+                    row,
+                    window_lo,
+                    window_hi
+                ));
+            }
+            let entry = &self.aux_vec[(row - window_lo) * AUX_ENTRY_SIZE..][..4];
+            let header = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+            size += (header >> 4) as usize;
+        }
+
+        let Some(window) = &mut self.window else {
+            return Err(fmt_err!(InvalidType, "no window is open"));
+        };
+        let retained_size = frame_row_count * AUX_ENTRY_SIZE;
+        if window.retained_aux.is_empty() {
+            window.retained_aux.reserve(retained_size)?;
+            // SAFETY: the capacity is reserved. The entries that no call writes stay
+            // uninitialized: only the rows of the filter are read, and all of them pass here.
+            unsafe { window.retained_aux.set_len(retained_size) };
+        } else if window.retained_aux.len() != retained_size {
+            return Err(fmt_err!(
+                InvalidType,
+                "the frame has {} rows, but had {} in the last window",
+                frame_row_count,
+                window.retained_aux.len() / AUX_ENTRY_SIZE
+            ));
+        }
+        let retained = window.retained_aux.as_mut_ptr();
+        let mut strings = self.allocate_page_buffer(size)?;
+        for &row in rows {
+            let row = row as usize;
+            // SAFETY: the first loop checked that the row lies in the window, whose entries point
+            // at strings in `data_vec`, and summed the string sizes that `strings` has room for.
+            // The window lies in the frame, which `retained_aux` has room for.
+            unsafe {
+                let from = self
+                    .aux_vec
+                    .as_ptr()
+                    .add((row - window_lo) * AUX_ENTRY_SIZE)
+                    .cast::<u64>();
+                let to = retained.add(row * AUX_ENTRY_SIZE).cast::<u64>();
+                let header = from.read_unaligned();
+                to.write_unaligned(header);
+                if header & u64::from(SLICE_NULL_HEADER) != 0 {
+                    to.add(1).write_unaligned(0);
+                    continue;
+                }
+                let string_size = (header as u32 >> 4) as usize;
+                let string = from.add(1).read_unaligned() as *const u8;
+                let at = strings.len();
+                ptr::copy_nonoverlapping(string, strings.as_mut_ptr().add(at), string_size);
+                to.add(1).write_unaligned(strings.as_ptr().add(at) as u64);
+                strings.set_len(at + string_size);
+            }
+        }
+        self.page_buffers.push(strings);
+        Ok(())
+    }
+
+    /// Ends a window decode whose filtered rows `retain_window_rows` kept: publishes the entries
+    /// of these rows and closes the page.
+    pub(super) fn publish_retained_rows(&mut self) -> ParquetResult<()> {
+        self.refresh_ptrs()?;
+        if let Some(window) = &mut self.window {
+            window.stream = None;
+            self.aux_ptr = window.retained_aux.as_mut_ptr();
+            self.aux_size = window.retained_aux.len();
+        }
+        Ok(())
     }
 
     // Cancels bytes synchronously reserved for a retained VarcharSlice page when
@@ -229,6 +379,11 @@ impl ColumnChunkBuffers {
         self.page_buffers_capacity = 0;
         self.page_buffers.clear();
         self.page_buffers_counted = 0;
+        if let Some(window) = &mut self.window {
+            window.stream = None;
+            window.retained_aux.clear();
+        }
+        self.leaves_gaps = false;
         self.top_rows.clear();
         self.refresh_top_rows_ptr();
     }
@@ -302,6 +457,7 @@ struct FilterDecodeContext<'a> {
     page_row_count: usize,
     row_group_lo: usize,
     rows_filter: &'a [i64],
+    leaves_gaps: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -372,6 +528,7 @@ fn decode_page0_mode<T: Pushable, const FILTERED: bool, const FILL_NULLS: bool>(
             mode.row_lo,
             mode.row_hi,
             filter.rows_filter,
+            filter.leaves_gaps,
             sink,
         )
     } else {
@@ -455,6 +612,16 @@ impl<T: Pushable, const FILL_NULLS: bool> Pushable for TopRowRecorder<'_, '_, T,
     }
 
     #[inline]
+    fn push_gap(&mut self, count: usize) -> ParquetResult<()> {
+        let lo = self.row;
+        self.row += count;
+        if self.top_rows.last().is_some_and(|run| run[1] == lo as u64) {
+            push_top_rows(self.top_rows, lo, self.row)?;
+        }
+        self.sink.push_gap(count)
+    }
+
+    #[inline]
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
         self.sink.skip(count)
     }
@@ -462,7 +629,8 @@ impl<T: Pushable, const FILL_NULLS: bool> Pushable for TopRowRecorder<'_, '_, T,
 
 /// Decode a filtered data page.
 /// - `FILL_NULLS = false`: skip rows not in filter
-/// - `FILL_NULLS = true`: fill nulls for rows not in filter
+/// - `FILL_NULLS = true`: fill nulls for rows not in filter, or leave them unwritten when
+///   `ColumnChunkBuffers::leaves_gaps` is set
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_page_filtered<const FILL_NULLS: bool>(
     page: &DataPage,
@@ -489,6 +657,7 @@ pub(super) fn decode_page_filtered<const FILL_NULLS: bool>(
             page_row_count,
             row_group_lo,
             rows_filter,
+            leaves_gaps: bufs.leaves_gaps,
         },
     );
     decode_page_dispatch::<true, FILL_NULLS>(page, dict, bufs, col_info, mode, top_rows)
@@ -2850,6 +3019,20 @@ fn decode_bitmap_runs<T: Pushable>(
     Ok(())
 }
 
+/// Pushes rows that do not pass the filter: a gap or NULLs.
+#[inline(always)]
+fn push_unread_rows<T: Pushable>(
+    sink: &mut T,
+    count: usize,
+    leaves_gaps: bool,
+) -> ParquetResult<()> {
+    if leaves_gaps {
+        sink.push_gap(count)
+    } else {
+        sink.push_nulls(count)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::while_let_on_iterator)]
 pub(super) fn decode_page0_filtered<T: Pushable, const FILL_NULLS: bool>(
@@ -2860,6 +3043,7 @@ pub(super) fn decode_page0_filtered<T: Pushable, const FILL_NULLS: bool>(
     row_lo: usize,
     row_hi: usize,
     rows_filter: &[i64],
+    leaves_gaps: bool,
     sink: &mut T,
 ) -> ParquetResult<()> {
     if FILL_NULLS {
@@ -2867,7 +3051,7 @@ pub(super) fn decode_page0_filtered<T: Pushable, const FILL_NULLS: bool>(
         sink.reserve(output_count)?;
 
         if rows_filter.is_empty() {
-            sink.push_nulls(output_count)?;
+            push_unread_rows(sink, output_count, leaves_gaps)?;
             return Ok(());
         }
     } else {
@@ -2939,7 +3123,7 @@ pub(super) fn decode_page0_filtered<T: Pushable, const FILL_NULLS: bool>(
                                 .min(run_end_in_page - (current_row + bit_offset));
                             if bulk > 0 {
                                 sink.skip(count_ones_in_bitmap(values, bit_offset, bulk))?;
-                                sink.push_nulls(bulk)?;
+                                push_unread_rows(sink, bulk, leaves_gaps)?;
                                 bit_offset += bulk;
                                 output_row += bulk;
                                 continue;
@@ -3053,7 +3237,7 @@ pub(super) fn decode_page0_filtered<T: Pushable, const FILL_NULLS: bool>(
                                 if is_set {
                                     sink.skip(bulk)?;
                                 }
-                                sink.push_nulls(bulk)?;
+                                push_unread_rows(sink, bulk, leaves_gaps)?;
                                 row_offset += bulk;
                                 output_row += bulk;
                                 continue;
@@ -3124,7 +3308,7 @@ pub(super) fn decode_page0_filtered<T: Pushable, const FILL_NULLS: bool>(
                 let bulk = gap.min(row_hi - output_row);
                 if bulk > 0 {
                     sink.skip(bulk)?;
-                    sink.push_nulls(bulk)?;
+                    push_unread_rows(sink, bulk, leaves_gaps)?;
                     page_row += bulk;
                     output_row += bulk;
                     continue;
@@ -3257,7 +3441,7 @@ fn get_bit_at(values: &[u8], bit_offset: usize) -> bool {
         .is_some_and(|byte| (byte >> bit_idx) & 1 == 1)
 }
 
-fn decode_null_bitmap<'a>(
+pub(super) fn decode_null_bitmap<'a>(
     page: &DataPage<'a>,
     count: usize,
 ) -> ParquetResult<Option<HybridDecoderBitmapIter<'a>>> {
@@ -3439,7 +3623,7 @@ fn v2_levels_offset(
 
 /// Splits a compressed data page into its uncompressed levels, which V2 pages store ahead of
 /// the compressed values, and the compressed bytes.
-fn split_levels<'a>(page: &SlicedDataPage<'a>) -> ParquetResult<(&'a [u8], &'a [u8])> {
+pub(super) fn split_levels<'a>(page: &SlicedDataPage<'a>) -> ParquetResult<(&'a [u8], &'a [u8])> {
     Ok(match &page.header {
         DataPageHeader::V1(_) => page.buffer.split_at(0),
         DataPageHeader::V2(header) => page.buffer.split_at(v2_levels_offset(
@@ -6091,9 +6275,8 @@ mod tests {
     fn decode_page_dict_index_bitwidth_over_32_errors_not_panics() {
         // End-to-end through decode_page: a dictionary-encoded String column whose
         // index bit width (40) exceeds the 32-bit u32 the indices unpack into. The
-        // RLE_DICTIONARY index decode reaches bitpacked::Decoder::<u32>::try_new,
-        // whose num_bits guard must surface a clean error rather than reaching
-        // unreachable!("invalid num_bits 40") and aborting the JVM. Proves the
+        // RLE_DICTIONARY index decode reaches `PackedValues`, whose bit width guard
+        // must surface a clean error rather than panic and abort the JVM. Proves the
         // guard propagates through the full decode dispatch. Values-buffer wire
         // format: [40 = bit width, 0x03 = bitpacked indicator (1 group of 8), then
         // 40 data bytes = 8 * 40 bits].
@@ -6743,7 +6926,7 @@ mod tests {
             original <= 32,
             "expected a small real bit width at the located offset, got {original}"
         );
-        file[bitwidth_offset] = 40; // > 32: trips bitpacked::Decoder::<u32>::try_new
+        file[bitwidth_offset] = 40; // > 32: trips the guard of `PackedValues`
 
         // The patched bytes must trip the guard with a clean error, not abort.
         {

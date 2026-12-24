@@ -132,6 +132,37 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
         );
     }
 
+    @Override
+    public int decodeRowGroupWindow(
+            RowGroupBuffers rowGroupBuffers,
+            DirectIntList columns,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            int windowLo,
+            int windowSize
+    ) {
+        if (parquetAddr == 0) {
+            // A decoder that reads its column chunks from elsewhere overrides decodeRowGroup().
+            return ParquetDecoder.super.decodeRowGroupWindow(rowGroupBuffers, columns, rowGroupIndex, rowLo, rowHi, windowLo, windowSize);
+        }
+        ensureDecodeContext();
+        return decodeRowGroupWindow(
+                decodeContextPtr,
+                parquetAddr,
+                parquetSize,
+                parquetMetaReader.getOrCreateNativeReaderPtr(),
+                rowGroupBuffers.ptr(),
+                columns.getAddress(),
+                (int) (columns.size() >>> 1),
+                rowGroupIndex,
+                rowLo,
+                rowHi,
+                windowLo,
+                windowSize
+        );
+    }
+
     public void decodeRowGroupWithRowFilter(
             RowGroupBuffers rowGroupBuffers,
             int columnOffset,
@@ -440,6 +471,21 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             int columnCount,
             int rowGroupLo,
             int rowGroupHi
+    ) throws CairoException;
+
+    private static native int decodeRowGroupWindow(
+            long decodeContextPtr,
+            long parquetFilePtr,
+            long parquetFileSize,
+            long parquetMetaReaderPtr,
+            long rowGroupBufsPtr,
+            long columnsPtr,
+            int columnCount,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            int windowLo,
+            int windowSize
     ) throws CairoException;
 
     private static native int decodeRowGroupFromBuffers(

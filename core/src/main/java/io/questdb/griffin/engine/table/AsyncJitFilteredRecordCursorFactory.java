@@ -28,7 +28,9 @@ import io.questdb.MessageBus;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PageFrameMemory;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -102,7 +104,6 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
             @NotNull SqlExecutionCircuitBreaker circuitBreaker,
             @Nullable PageFrameSequence<?> stealingFrameSequence
     ) {
-        long frameRowCount = task.getFrameRowCount();
         final PageFrameSequence<AsyncJitFilterAtom> frameSequence = task.getFrameSequence(AsyncJitFilterAtom.class);
         final AsyncJitFilterAtom atom = frameSequence.getAtom();
         final DirectLongList rows = task.getFilteredRows();
@@ -111,101 +112,81 @@ public class AsyncJitFilteredRecordCursorFactory extends AbstractAsyncFilteredRe
         final int filterId = atom.maybeAcquireFilter(workerId, owner, circuitBreaker);
 
         try {
-            final boolean isParquetFrame = task.isParquetFrame();
-            final boolean useLateMaterialization = atom.shouldUseLateMaterialization(filterId, isParquetFrame, task.isCountOnly());
+            final boolean useLateMaterialization = atom.shouldUseLateMaterialization(filterId, task);
 
+            // The collector reads the rows of a task that is not count-only, so a frame decodes in windows only when
+            // the task counts the rows, or adds the columns of the rows that pass once it has filtered them.
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
-                frameMemory = task.populateFrameMemory(atom.getFilterUsedColumnIndexes());
-                // A frame whose row count is inexact reports its decoded count once populated.
-                frameRowCount = task.getFrameRowCount();
+                frameMemory = task.populateFrameMemoryWindow(atom.getFilterUsedColumnIndexes());
             } else {
                 frameMemory = task.populateFrameMemory();
-                // A frame whose row count is inexact reports its decoded count once populated.
-                frameRowCount = task.getFrameRowCount();
             }
+            // A frame whose row count is inexact reports its decoded count once populated.
+            final long frameRowCount = task.getFrameRowCount();
             record.init(frameMemory);
 
             if (frameMemory.hasColumnTops(atom.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
                 // Fall back to the Java filter when a filter column has a column top
                 // or the frame has type-cast columns, which the JIT does not handle.
-                final Function filter = atom.getFilter(filterId);
-
-                if (task.isCountOnly()) {
-                    long count = 0;
-                    for (long r = 0; r < frameRowCount; r++) {
-                        record.setRowIndex(r);
-                        if (filter.getBool(record)) {
-                            count++;
-                        }
-                    }
-                    task.setFilteredRowCount(count);
-                } else { // normal filter task
-                    for (long r = 0; r < frameRowCount; r++) {
-                        record.setRowIndex(r);
-                        if (filter.getBool(record)) {
-                            rows.add(r);
-                        }
-                    }
-
-                    if (isParquetFrame) {
-                        atom.getSelectivityStats(filterId).update(rows.size(), frameRowCount);
-                    }
-                    if (useLateMaterialization && task.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), rows, true)) {
-                        record.init(frameMemory);
-                    }
-                    task.setFilteredRowCount(rows.size());
-                }
+                atom.filterWithJavaFilter(task, record, filterId, useLateMaterialization);
                 return;
             }
 
             // Use JIT-compiled filter.
-            task.populateJitData();
+            final PageFrameAddressCache addressCache = frameSequence.getPageFrameAddressCache();
             final DirectLongList dataAddresses = task.getDataAddresses();
             final DirectLongList auxAddresses = task.getAuxAddresses();
             final CompiledFilter compiledFilter = atom.getCompiledFilter();
+            final PageFrameMemoryPool frameMemoryPool = frameMemory.getPool();
+            long rowLo = 0;
 
             // A partial compiled filter has no count-only variant: the rows it keeps must pass the Java filter too.
             if (task.isCountOnly() && !compiledFilter.isPartial()) {
-                final long filteredRowCount = atom.compiledCountOnlyFilter.call(
-                        dataAddresses.getAddress(),
-                        dataAddresses.size(),
-                        auxAddresses.getAddress(),
-                        atom.getBindVarMemory().getAddress(),
-                        atom.getBindVarFunctions().size(),
-                        frameRowCount
-                );
+                long filteredRowCount = 0;
+                do {
+                    final long rowHi = frameMemory.getWindowRowHi();
+                    PageFrameReduceTask.populateJitAddresses(frameMemory, addressCache, dataAddresses, auxAddresses, rowLo);
+                    filteredRowCount += atom.compiledCountOnlyFilter.call(
+                            dataAddresses.getAddress(),
+                            dataAddresses.size(),
+                            auxAddresses.getAddress(),
+                            atom.getBindVarMemory().getAddress(),
+                            atom.getBindVarFunctions().size(),
+                            rowHi - rowLo
+                    );
+                    rowLo = rowHi;
+                } while (frameMemoryPool.nextWindow());
                 task.setFilteredRowCount(filteredRowCount);
             } else { // normal filter task, or a count-only task of a partial compiled filter
-                // populateJitData() sizes the rows of a task that is not count-only.
-                if (rows.getCapacity() < frameRowCount) {
-                    rows.setCapacity(frameRowCount);
-                }
-                rows.setPos(compiledFilter.call(
-                        dataAddresses.getAddress(),
-                        dataAddresses.size(),
-                        auxAddresses.getAddress(),
-                        atom.getBindVarMemory().getAddress(),
-                        atom.getBindVarFunctions().size(),
-                        rows.getAddress(),
-                        frameRowCount
-                ));
-                if (compiledFilter.isPartial()) {
-                    AsyncFilterUtils.applyResidualFilter(atom.getResidualFilter(filterId), rows, record);
-                }
+                do {
+                    final long rowHi = frameMemory.getWindowRowHi();
+                    final long filteredRowsLo = rows.size();
+                    AsyncFilterUtils.applyCompiledFilter(
+                            compiledFilter,
+                            atom.getBindVarMemory(),
+                            atom.getBindVarFunctions(),
+                            frameMemory,
+                            addressCache,
+                            dataAddresses,
+                            auxAddresses,
+                            rows,
+                            rowLo,
+                            rowHi
+                    );
+                    if (compiledFilter.isPartial()) {
+                        AsyncFilterUtils.applyResidualFilter(atom.getResidualFilter(filterId), rows, record, filteredRowsLo);
+                    }
+                    if (!task.isCountOnly()) {
+                        frameMemoryPool.retainWindowRows(rows, filteredRowsLo);
+                    }
+                    rowLo = rowHi;
+                } while ((task.isCountOnly() || atom.hasMoreRowsToFilter(task, rows.size())) && frameMemoryPool.nextWindow());
                 if (task.isCountOnly()) {
                     task.setFilteredRowCount(rows.size());
                     return;
                 }
-                final long filteredRowCount = rows.size();
-                if (isParquetFrame) {
-                    atom.getSelectivityStats(filterId).update(filteredRowCount, frameRowCount);
-                }
-                if (useLateMaterialization && task.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), rows, true)) {
-                    record.init(frameMemory);
-                }
-
-                task.setFilteredRowCount(rows.size());
+                atom.materializeRows(task, record, filterId, rowLo, useLateMaterialization);
 
                 // Pre-touch native columns, if asked.
                 if (frameMemory.getFrameFormat() == PartitionFormat.NATIVE) {

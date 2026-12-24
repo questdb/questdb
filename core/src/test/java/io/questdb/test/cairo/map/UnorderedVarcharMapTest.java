@@ -55,6 +55,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.TestDirectUtf8String;
+import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -608,6 +609,85 @@ public class UnorderedVarcharMapTest extends AbstractCairoTest {
                 for (int i = keyCountA; i < keyCountB; i++) {
                     Assert.assertEquals(i, get("foo" + i, mapA));
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testMergeAndClose() throws Exception {
+        // the arena of the source moves to the destination, or the keys are copied when another tracker accounts for it
+        for (boolean hasOtherTracker : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                final int keyCountA = 100;
+                final int keyCountB = 200;
+                SingleColumnType valueType = new SingleColumnType(ColumnType.INT);
+                try (
+                        LimitedMemoryTracker tracker = new LimitedMemoryTracker(1024 * 1024);
+                        UnorderedVarcharMap mapA = newDefaultMap(valueType);
+                        UnorderedVarcharMap mapB = newDefaultMap(valueType);
+                        DirectUtf8Sink sink = new DirectUtf8Sink(1024 * 1024)
+                ) {
+                    if (hasOtherTracker) {
+                        mapB.close();
+                        mapB.setMemoryTracker(tracker);
+                        mapB.reopen();
+                    }
+                    for (int i = 0; i < keyCountA; i++) {
+                        putUnstable("foo" + i, i, mapA, true);
+                    }
+                    // the second merge reopens the map that the first one closed
+                    for (int merges = 1; merges < 3; merges++) {
+                        for (int i = 0; i < keyCountB; i++) {
+                            if ((i & 1) == 0) {
+                                putUnstable("foo" + i, i, mapB, true);
+                            } else {
+                                putStable("foo" + i, i, mapB, sink, true);
+                            }
+                        }
+                        putUnstable(null, 1, mapB, true);
+                        putUnstable("", 2, mapB, true);
+                        mapA.mergeAndClose(mapB, (dstValue, srcValue) -> dstValue.putInt(0, dstValue.getInt(0) + srcValue.getInt(0)));
+                        Assert.assertFalse(mapB.isOpen());
+                        Assert.assertEquals(0, tracker.getUsed());
+
+                        // new keys in the source must not overwrite the merged ones
+                        mapB.reopen();
+                        for (int i = 0; i < keyCountB; i++) {
+                            putUnstable("bar" + i, i, mapB, true);
+                        }
+                        mapB.clear();
+
+                        Assert.assertEquals(keyCountB + 2, mapA.size());
+                        for (int i = 0; i < keyCountA; i++) {
+                            Assert.assertEquals(i * (merges + 1), get("foo" + i, mapA));
+                        }
+                        for (int i = keyCountA; i < keyCountB; i++) {
+                            Assert.assertEquals(i * merges, get("foo" + i, mapA));
+                        }
+                        Assert.assertEquals(merges, get(null, mapA));
+                        Assert.assertEquals(2 * merges, get("", mapA));
+                        Assert.assertNull(findValue("bar0", mapA));
+                    }
+                    putUnstable("bar0", 7, mapA, true);
+                    Assert.assertEquals(7, get("bar0", mapA));
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testMergeAndCloseEmptySource() throws Exception {
+        assertMemoryLeak(() -> {
+            SingleColumnType valueType = new SingleColumnType(ColumnType.INT);
+            try (
+                    UnorderedVarcharMap mapA = newDefaultMap(valueType);
+                    UnorderedVarcharMap mapB = newDefaultMap(valueType)
+            ) {
+                putUnstable("foo", 42, mapA, true);
+                mapA.mergeAndClose(mapB, (dstValue, srcValue) -> Assert.fail());
+                Assert.assertFalse(mapB.isOpen());
+                Assert.assertEquals(1, mapA.size());
+                Assert.assertEquals(42, get("foo", mapA));
             }
         });
     }

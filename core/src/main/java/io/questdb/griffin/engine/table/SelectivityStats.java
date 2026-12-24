@@ -59,6 +59,13 @@ public class SelectivityStats implements Mutable {
     // Packed [sampleCount:32][avgSelectivity float bits:32].
     private volatile long state = 0;
 
+    /**
+     * Whether few enough of the rows are read for late materialization to pay off.
+     */
+    public static boolean isSelective(long readRowCount, long totalRowCount) {
+        return readRowCount < SELECTIVITY_THRESHOLD * totalRowCount;
+    }
+
     @Override
     public void clear() {
         state = 0;

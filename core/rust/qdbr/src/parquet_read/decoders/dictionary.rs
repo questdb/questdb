@@ -3,10 +3,10 @@
 //! The types in this module parse dictionary pages and provide typed dictionary
 //! lookup traits consumed by `RleDictionaryDecoder`.
 
-use crate::parquet::error::{fmt_err, ParquetResult};
-use crate::parquet_read::decoders::{try_reserve_dict_values, Converter};
+use crate::parquet::error::{fmt_err, ParquetError, ParquetResult};
+use crate::parquet_read::decoders::{try_reserve_dict_values, Converter, PackedValues};
 use crate::parquet_read::page::DictPage;
-use std::mem::size_of;
+use std::mem::{size_of, MaybeUninit};
 
 use std::ptr;
 
@@ -153,6 +153,93 @@ pub trait PrimitiveDictDecoder<T> {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Writes the values at the next `count` indexes to `output`.
+    ///
+    /// # Safety
+    /// At least `count` indexes must remain, and `output` must be valid for writing `count` values.
+    unsafe fn decode_packed(
+        &self,
+        indexes: &mut PackedValues<'_>,
+        count: usize,
+        output: *mut T,
+    ) -> ParquetResult<()> {
+        // SAFETY: the caller vouches for `count` indexes and values.
+        unsafe {
+            for_each_packed_index(indexes, count, self.len(), |i, index| {
+                output.add(i).write(self.get_dict_value(index));
+            })
+        }
+    }
+}
+
+/// Calls `write` with the position and the value of each of the next `count` indexes, all of which
+/// are below `dict_len`.
+///
+/// # Safety
+/// At least `count` indexes must remain.
+#[inline(always)]
+pub(super) unsafe fn for_each_packed_index(
+    indexes: &mut PackedValues<'_>,
+    count: usize,
+    dict_len: u32,
+    mut write: impl FnMut(usize, u32),
+) -> ParquetResult<()> {
+    const CHUNK_SIZE: usize = 256;
+    /// Short runs between NULLs are common, and unpacking has a fixed cost.
+    const MIN_UNPACKED: usize = 8;
+
+    if count < MIN_UNPACKED {
+        for i in 0..count {
+            match indexes.next() {
+                Some(index) if index < dict_len => write(i, index),
+                index => return Err(index_out_of_bounds(index.unwrap_or(u32::MAX), dict_len)),
+            }
+        }
+        return Ok(());
+    }
+    if let Some(bytes) = indexes.take_bytes(count) {
+        let max = u32::from(bytes.iter().fold(0, |max, &index| index.max(max)));
+        if max >= dict_len {
+            return Err(index_out_of_bounds(max, dict_len));
+        }
+        for_each_unrolled(bytes, |i, index| write(i, u32::from(index)));
+        return Ok(());
+    }
+    let mut chunk = [MaybeUninit::<u32>::uninit(); CHUNK_SIZE];
+    let mut done = 0;
+    while done < count {
+        let n = CHUNK_SIZE.min(count - done);
+        // SAFETY: the caller vouches for the indexes, and `chunk` has room for `n`.
+        let max = unsafe { indexes.unpack(chunk.as_mut_ptr().cast(), n) };
+        if max >= dict_len {
+            return Err(index_out_of_bounds(max, dict_len));
+        }
+        // SAFETY: `unpack` wrote the first `n` indexes.
+        let chunk = unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast::<u32>(), n) };
+        for_each_unrolled(chunk, |i, index| write(done + i, index));
+        done += n;
+    }
+    Ok(())
+}
+
+/// Calls `f` with each item and its position, eight per iteration: a loop with little work per
+/// item is limited by the one iteration per cycle that some CPUs start.
+#[inline(always)]
+fn for_each_unrolled<T: Copy>(items: &[T], mut f: impl FnMut(usize, T)) {
+    let (groups, rest) = items.as_chunks::<8>();
+    for (group, items) in groups.iter().enumerate() {
+        for (i, &item) in items.iter().enumerate() {
+            f(group * 8 + i, item);
+        }
+    }
+    for (i, &item) in rest.iter().enumerate() {
+        f(groups.len() * 8 + i, item);
+    }
+}
+
+pub(super) fn index_out_of_bounds(index: u32, dict_len: u32) -> ParquetError {
+    fmt_err!(Layout, "index {} is out of dict bounds {}", index, dict_len)
 }
 
 /// A dictionary decoder for primitive types.
@@ -234,6 +321,20 @@ impl PrimitiveDictDecoder<i32> for RleLocalIsGlobalSymbolDictDecoder {
     #[inline]
     fn get_dict_value(&self, idx: u32) -> i32 {
         idx as i32
+    }
+
+    unsafe fn decode_packed(
+        &self,
+        indexes: &mut PackedValues<'_>,
+        count: usize,
+        output: *mut i32,
+    ) -> ParquetResult<()> {
+        // The indexes are the values. SAFETY: the caller vouches for `count` of them.
+        let max = unsafe { indexes.unpack(output.cast(), count) };
+        if count > 0 && max >= self.len {
+            return Err(index_out_of_bounds(max, self.len));
+        }
+        Ok(())
     }
 }
 

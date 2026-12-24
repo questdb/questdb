@@ -1560,6 +1560,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public int getSqlParquetDecodeWindowSize() {
+        return getDelegate().getSqlParquetDecodeWindowSize();
+    }
+
+    @Override
     public int getSqlPivotMaxProducedColumns() {
         return getDelegate().getSqlPivotMaxProducedColumns();
     }

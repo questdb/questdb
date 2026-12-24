@@ -32,7 +32,6 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameAddressCache;
-import io.questdb.cairo.sql.PageFrameFilteredMemoryRecord;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
@@ -365,25 +364,13 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             if (!frameSequence.isActive()) {
                 return;
             }
-            final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
+            final PageFrameMemory frameMemory = frameMemoryPool.navigateToWindow(frameIndex, null);
             // A frame whose row count is inexact reports its decoded count once decoded.
-            frameRowCount = frameMemory.getRowCount();
-            if (frameRowCount == 0) {
+            if (frameMemory.getRowCount() == 0) {
                 return;
             }
             record.init(frameMemory);
-
-            record.setRowIndex(0);
-            long rowId = record.getRowId();
-            for (long r = 0; r < frameRowCount; r++) {
-                record.setRowIndex(r);
-                if (value.isNew()) {
-                    functionUpdater.updateNew(value, record, rowId++);
-                    value.setNew(false);
-                } else {
-                    functionUpdater.updateExisting(value, record, rowId++);
-                }
-            }
+            aggregateWindows(record, frameMemory, frameMemoryPool, value, functionUpdater);
         } catch (Throwable th) {
             frameSequence.onReducerError(th);
             throw th;
@@ -415,6 +402,61 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         }
     }
 
+    /**
+     * Aggregates the rows {@code [rowLo, rowHi)}. Do not inline this into the loop over the windows: C2 compiles the
+     * nested loops to slower code.
+     */
+    private static void aggregateRows(
+            PageFrameMemoryRecord record,
+            long rowLo,
+            long rowHi,
+            SimpleMapValue value,
+            GroupByFunctionsUpdater functionUpdater
+    ) {
+        record.setRowIndex(rowLo);
+        long rowId = record.getRowId();
+        for (long r = rowLo; r < rowHi; r++) {
+            record.setRowIndex(r);
+            if (value.isNew()) {
+                functionUpdater.updateNew(value, record, rowId++);
+                value.setNew(false);
+            } else {
+                functionUpdater.updateExisting(value, record, rowId++);
+            }
+        }
+    }
+
+    // Feeds the rows [rowLo, rowHi) to the functions that take no batches.
+    private static void aggregateRowsNonBatch(
+            PageFrameMemoryRecord record,
+            long rowLo,
+            long rowHi,
+            long rowId,
+            SimpleMapValue value,
+            ObjList<GroupByFunction> functions,
+            int[] batchColumnIndexes
+    ) {
+        final int functionCount = functions.size();
+        for (long r = rowLo; r < rowHi; r++) {
+            record.setRowIndex(r);
+            for (int i = 0; i < functionCount; i++) {
+                if (batchColumnIndexes[i] != AsyncGroupByNotKeyedAtom.BATCH_NOT_ELIGIBLE) {
+                    continue;
+                }
+                final GroupByFunction func = functions.getQuick(i);
+                if (value.isNew()) {
+                    func.computeFirst(value, record, rowId);
+                } else {
+                    func.computeNext(value, record, rowId);
+                }
+            }
+            if (value.isNew()) {
+                value.setNew(false);
+            }
+            rowId++;
+        }
+    }
+
     private static void aggregateVect(
             int workerId,
             @NotNull PageFrameMemoryRecord record,
@@ -442,7 +484,7 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             if (!frameSequence.isActive()) {
                 return;
             }
-            final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
+            final PageFrameMemory frameMemory = frameMemoryPool.navigateToWindow(frameIndex, null);
             // A frame whose row count is inexact reports its decoded count once decoded.
             frameRowCount = frameMemory.getRowCount();
             if (frameRowCount == 0) {
@@ -453,24 +495,14 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             if (frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
                 // Fall back to row-by-row for the entire frame.
                 record.init(frameMemory);
-                final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
-                record.setRowIndex(0);
-                long rowId = record.getRowId();
-                for (long r = 0; r < frameRowCount; r++) {
-                    record.setRowIndex(r);
-                    if (value.isNew()) {
-                        functionUpdater.updateNew(value, record, rowId++);
-                        value.setNew(false);
-                    } else {
-                        functionUpdater.updateExisting(value, record, rowId++);
-                    }
-                }
+                aggregateWindows(record, frameMemory, frameMemoryPool, value, atom.getFunctionUpdater(slotId));
             } else {
                 record.init(frameMemory);
                 record.setRowIndex(0);
                 final long startRowId = record.getRowId();
 
-                // Phase 1: batch-eligible functions.
+                // Phase 1: batch-eligible functions. They read fixed-size columns, which the first window of the
+                // frame holds whole.
                 final int count = (int) frameRowCount;
                 for (int i = 0; i < functionCount; i++) {
                     final int colIdx = batchColumnIndexes[i];
@@ -487,25 +519,12 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
 
                 // Phase 2: non-batch functions (row-by-row).
                 if (atom.hasNonBatchFunctions()) {
-                    long rowId = startRowId;
-                    for (long r = 0; r < frameRowCount; r++) {
-                        record.setRowIndex(r);
-                        for (int i = 0; i < functionCount; i++) {
-                            if (batchColumnIndexes[i] != AsyncGroupByNotKeyedAtom.BATCH_NOT_ELIGIBLE) {
-                                continue;
-                            }
-                            final GroupByFunction func = functions.getQuick(i);
-                            if (value.isNew()) {
-                                func.computeFirst(value, record, rowId);
-                            } else {
-                                func.computeNext(value, record, rowId);
-                            }
-                        }
-                        if (value.isNew()) {
-                            value.setNew(false);
-                        }
-                        rowId++;
-                    }
+                    long rowLo = 0;
+                    do {
+                        final long rowHi = frameMemory.getWindowRowHi();
+                        aggregateRowsNonBatch(record, rowLo, rowHi, startRowId + rowLo, value, functions, batchColumnIndexes);
+                        rowLo = rowHi;
+                    } while (frameMemoryPool.nextWindow());
                 }
 
                 // Ensure isNew is false for the merge phase.
@@ -523,6 +542,21 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
                 atom.release(slotId);
             }
         }
+    }
+
+    private static void aggregateWindows(
+            PageFrameMemoryRecord record,
+            PageFrameMemory frameMemory,
+            PageFrameMemoryPool frameMemoryPool,
+            SimpleMapValue value,
+            GroupByFunctionsUpdater functionUpdater
+    ) {
+        long rowLo = 0;
+        do {
+            final long rowHi = frameMemory.getWindowRowHi();
+            aggregateRows(record, rowLo, rowHi, value, functionUpdater);
+            rowLo = rowHi;
+        } while (frameMemoryPool.nextWindow());
     }
 
     static int computeBatchColumnIndex(GroupByFunction func, RecordMetadata baseMetadata) {
@@ -568,8 +602,6 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         final boolean useLateMaterialization = filterCtx.shouldUseLateMaterialization(slotId, isParquetFrame, false);
         final PageFrameMemoryPool frameMemoryPool = filterCtx.getMemoryPool(slotId);
 
-        final DirectLongList rows = filterCtx.getFilteredRows(slotId);
-
         final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
         final SimpleMapValue value = atom.getMapValue(slotId);
         // navigateTo() can throw; it must sit inside the try that releases the slot. See
@@ -578,28 +610,27 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             if (!frameSequence.isActive()) {
                 return;
             }
-            final PageFrameMemory frameMemory;
+            final long baseRowId = Rows.toRowID(frameIndex, 0);
             if (useLateMaterialization) {
-                frameMemory = frameMemoryPool.navigateTo(frameIndex, filterCtx.getFilterUsedColumnIndexes());
-            } else {
-                frameMemory = frameMemoryPool.navigateTo(frameIndex);
-            }
-            // A frame whose row count is inexact reports its decoded count once decoded.
-            frameRowCount = frameMemory.getRowCount();
-            if (frameRowCount == 0) {
+                record = filterCtx.filter(record, addressCache, slotId, frameIndex);
+                aggregateFiltered(record, filterCtx.getFilteredRows(slotId), baseRowId, value, functionUpdater);
                 return;
             }
+            final PageFrameMemory frameMemory = frameMemoryPool.navigateToWindow(frameIndex, null);
             record.init(frameMemory);
-
-            filterCtx.filterFrame(slotId, frameMemory, record, addressCache, frameRowCount);
-
-            if (useLateMaterialization && frameMemory.populateRemainingColumns(filterCtx.getFilterUsedColumnIndexes(), rows, false)) {
-                PageFrameFilteredMemoryRecord filteredMemoryRecord = filterCtx.getPageFrameFilteredMemoryRecord(slotId);
-                filteredMemoryRecord.of(frameMemory, record, filterCtx.getFilterUsedColumnIndexes());
-                record = filteredMemoryRecord;
+            long filteredRowCount = 0;
+            long rowLo = 0;
+            do {
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                final long rowHi = frameMemory.getWindowRowHi();
+                final DirectLongList rows = filterCtx.filterWindow(slotId, frameMemory, record, addressCache, rowLo, rowHi);
+                filteredRowCount += rows.size();
+                aggregateFiltered(record, rows, baseRowId, value, functionUpdater);
+                rowLo = rowHi;
+            } while (frameMemoryPool.nextWindow());
+            if (isParquetFrame) {
+                filterCtx.getSelectivityStats(slotId).update(filteredRowCount, rowLo);
             }
-            long baseRowId = Rows.toRowID(frameIndex, 0);
-            aggregateFiltered(record, rows, baseRowId, value, functionUpdater);
         } catch (Throwable th) {
             frameSequence.onReducerError(th);
             throw th;

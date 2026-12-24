@@ -86,6 +86,32 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
     );
 
     /**
+     * Decodes the rows {@code [rowLo, rowHi)} of a row group a window at a time: the strings of its large VARCHAR
+     * columns go through a small buffer that stays in the CPU cache, rather than through memory. The first call takes
+     * {@code windowLo == rowLo} and each further call the end of the window before, with the other arguments the same
+     * and no other decode into the buffers in between. A window overwrites the strings of the window before. A decoder
+     * may decode all rows at once.
+     * <p>
+     * The addresses of all columns are relative to row {@code rowLo} in every window.
+     *
+     * @param windowSize bytes of strings and their entries to decode in a window
+     * @return exclusive end of the decoded window, {@code rowHi} for the last one
+     */
+    default int decodeRowGroupWindow(
+            RowGroupBuffers buffers,
+            DirectIntList columns,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            int windowLo,
+            int windowSize
+    ) {
+        assert windowLo == rowLo;
+        decodeRowGroup(buffers, columns, rowGroup, rowLo, rowHi);
+        return rowHi;
+    }
+
+    /**
      * Decodes a row group applying a row filter. Rows not in the filter are skipped.
      *
      * @param buffers      target buffers

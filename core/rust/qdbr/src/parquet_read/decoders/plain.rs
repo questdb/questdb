@@ -179,6 +179,11 @@ where
         Ok(())
     }
 
+    fn push_gap(&mut self, count: usize) -> ParquetResult<()> {
+        self.buffers_offset += count;
+        Ok(())
+    }
+
     fn push_nulls(&mut self, count: usize) -> ParquetResult<()> {
         // SAFETY: destination pointer stays in-bounds because decode paths reserve output upfront.
         let out = unsafe { self.buffers_ptr.add(self.buffers_offset) };
@@ -271,6 +276,11 @@ impl Pushable for PlainBooleanDecoder<'_> {
             *self.buffers_ptr.add(self.buffers_offset) = self.null_value;
         }
         self.buffers_offset += 1;
+        Ok(())
+    }
+
+    fn push_gap(&mut self, count: usize) -> ParquetResult<()> {
+        self.buffers_offset += count;
         Ok(())
     }
 

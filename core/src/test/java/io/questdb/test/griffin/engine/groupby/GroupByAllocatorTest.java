@@ -30,9 +30,12 @@ import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.griffin.engine.groupby.FastGroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByAllocatorFactory;
+import io.questdb.std.LongList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.bytes.Bytes;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.LimitedMemoryTracker;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -308,6 +311,114 @@ public class GroupByAllocatorTest extends AbstractCairoTest {
                         Unsafe.putByte(ptr + j, (byte) j);
                     }
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testTakeChunks() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    FastGroupByAllocator dst = new FastGroupByAllocator(64, 1024);
+                    FastGroupByAllocator src = new FastGroupByAllocator(64, 1024)
+            ) {
+                final LongList ptrs = new LongList();
+                // more chunks than the index of dst has room for
+                for (int i = 0; i < 100; i++) {
+                    final long ptr = src.malloc(64);
+                    Unsafe.putLong(ptr, i);
+                    ptrs.add(ptr);
+                }
+                Unsafe.putLong(dst.malloc(64), -1);
+                Assert.assertTrue(dst.takeChunks(src));
+                Assert.assertEquals(101 * 64, dst.allocated());
+                Assert.assertEquals(0, src.allocated());
+                for (int i = 0; i < 100; i++) {
+                    Assert.assertEquals(i, Unsafe.getLong(ptrs.getQuick(i)));
+                }
+
+                // src allocates new memory instead of writing to what it handed over
+                for (int i = 0; i < 10; i++) {
+                    final long ptr = src.malloc(8);
+                    Assert.assertTrue(ptrs.indexOf(ptr) < 0);
+                    Unsafe.putLong(ptr, 42);
+                }
+                src.clear();
+                for (int i = 0; i < 100; i++) {
+                    Assert.assertEquals(i, Unsafe.getLong(ptrs.getQuick(i)));
+                }
+
+                // dst owns the chunks: it can free a single one, and frees the rest when it closes
+                dst.free(ptrs.getQuick(0), 64);
+                Assert.assertEquals(100 * 64, dst.allocated());
+
+                Assert.assertTrue(dst.takeChunks(src));
+                Assert.assertEquals(100 * 64, dst.allocated());
+            }
+        });
+    }
+
+    @Test
+    public void testTakeChunksFailsToGrowIndex() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    FastGroupByAllocator dst = new FastGroupByAllocator(64, 1024);
+                    FastGroupByAllocator src = new FastGroupByAllocator(64, 1024)
+            ) {
+                final LongList ptrs = new LongList();
+                for (int i = 0; i < 100; i++) {
+                    final long ptr = src.malloc(64);
+                    Unsafe.putLong(ptr, i);
+                    ptrs.add(ptr);
+                }
+                final long dstPtr = dst.malloc(64);
+                Unsafe.putLong(dstPtr, -1);
+
+                Unsafe.setRssMemLimit(Unsafe.getRssMemUsed());
+                try {
+                    dst.takeChunks(src);
+                    Assert.fail();
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "global RSS memory limit exceeded");
+                } finally {
+                    Unsafe.setRssMemLimit(0);
+                }
+
+                // Each allocator still owns its memory.
+                Assert.assertEquals(64, dst.allocated());
+                Assert.assertEquals(100 * 64, src.allocated());
+                dst.clear();
+                for (int i = 0; i < 100; i++) {
+                    Assert.assertEquals(i, Unsafe.getLong(ptrs.getQuick(i)));
+                }
+                Assert.assertTrue(dst.takeChunks(src));
+                Assert.assertEquals(100 * 64, dst.allocated());
+            }
+        });
+    }
+
+    @Test
+    public void testTakeChunksOfAnotherMemoryTracker() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    LimitedMemoryTracker tracker = new LimitedMemoryTracker(1024);
+                    FastGroupByAllocator dst = new FastGroupByAllocator(64, 1024);
+                    FastGroupByAllocator src = new FastGroupByAllocator(64, 1024)
+            ) {
+                src.setMemoryTracker(tracker);
+                Unsafe.putLong(src.malloc(64), 42);
+                Assert.assertFalse(dst.takeChunks(src));
+                Assert.assertEquals(0, dst.allocated());
+                Assert.assertEquals(64, src.allocated());
+                Assert.assertEquals(64, tracker.getUsed());
+
+                dst.setMemoryTracker(tracker);
+                Assert.assertTrue(dst.takeChunks(src));
+                Assert.assertEquals(64, tracker.getUsed());
+                src.close();
+                Assert.assertEquals(64, tracker.getUsed());
+                dst.close();
+                Assert.assertEquals(0, tracker.getUsed());
             }
         });
     }
