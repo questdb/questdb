@@ -26,6 +26,7 @@ package io.questdb.test.mp;
 
 import io.questdb.Metrics;
 import io.questdb.metrics.FiberMetrics;
+import io.questdb.mp.Job;
 import io.questdb.mp.Worker;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
@@ -317,11 +318,119 @@ public class FiberAffinitySchedulingTest {
     }
 
     @Test
+    public void testNapAdviceDoesNotPutWorkerWithoutNapPhaseToSleep() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final NapAdvisingSession session = new NapAdvisingSession();
+            // The sleep phase starts where the nap phase would, so this Worker never naps, and its idle spin reaches neither.
+            final WorkerPool pool = new WorkerPool(napAdviceConfiguration(runtime -> session, 1, Long.MAX_VALUE / 2));
+            final FiberRuntime runtime = pool.getFiberRuntime();
+            final DispatchYieldTask task = new DispatchYieldTask();
+            final CountDownLatch spins = new CountDownLatch(10);
+            pool.assign(0, workerContext -> {
+                if (session.isHolding()) {
+                    spins.countDown();
+                }
+                return false;
+            });
+            pool.start();
+            try {
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(task));
+                Assert.assertTrue("the Worker went to sleep", spins.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                Assert.assertTrue(session.grantHeld());
+                awaitOutstanding(runtime, 0);
+                Assert.assertTrue(task.isResumed);
+            } finally {
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
+    public void testNapAdviceFromFiberMountedBeforeParkParksWorker() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final NapAdvisingSession session = new NapAdvisingSession();
+            // This pool's idle spin never reaches its nap or sleep phase, so only an advice brings a Worker there.
+            final WorkerPool pool = new WorkerPool(napAdviceConfiguration(runtime -> session, 3, Long.MAX_VALUE));
+            final FiberRuntime runtime = pool.getFiberRuntime();
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            final AtomicBoolean isMountedBeforePark = new AtomicBoolean();
+            final CountDownLatch blockedSiblings = new CountDownLatch(2);
+            final CountDownLatch release = new CountDownLatch(1);
+            final FiberTask task = new FiberTask() {
+                @Override
+                protected void onError(Throwable th) {
+                    error.compareAndSet(null, th);
+                }
+
+                @Override
+                protected boolean runStep() {
+                    // Only the drain before a park mounts a Fiber without any mount budget left.
+                    do {
+                        Assert.assertTrue(Fiber.yieldForDispatch());
+                    } while (runtime.consumeCurrentMountBudget() >= 0);
+                    isMountedBeforePark.set(true);
+                    Assert.assertTrue(Fiber.yieldForDispatch());
+                    return true;
+                }
+            };
+            pool.assign(0, new Job() {
+                private boolean isLaunched;
+                private int siblingId = 1;
+
+                @Override
+                public boolean run(WorkerContext workerContext) {
+                    try {
+                        if (!isLaunched) {
+                            isLaunched = true;
+                            Assert.assertTrue(blockedSiblings.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                            Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(task));
+                        } else if (!isMountedBeforePark.get() && session.grantHeld()) {
+                            // The regular drain looks into one sibling's queue at a time, the drain before a park into
+                            // both. Changing the sibling makes the regular one look into the wrong queue.
+                            final Fiber fiber = Objects.requireNonNull(runtime.tryDequeueLocalForTesting(0));
+                            Assert.assertTrue(runtime.offerLocalForTesting(siblingId, fiber));
+                            siblingId = 3 - siblingId;
+                        }
+                    } catch (Throwable th) {
+                        error.compareAndSet(null, th);
+                    }
+                    return false;
+                }
+            });
+            for (int workerId = 1; workerId < 3; workerId++) {
+                pool.assign(workerId, workerContext -> {
+                    blockedSiblings.countDown();
+                    awaitRelease(release, error);
+                    return false;
+                });
+            }
+            pool.start();
+            try {
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(AWAIT_SECONDS);
+                while (!isMountedBeforePark.get() || !pool.isWorkerReadyForTesting(0)) {
+                    rethrow(error);
+                    Assert.assertTrue(
+                            "the Worker did not park [isMountedBeforePark=" + isMountedBeforePark.get() + ']',
+                            System.nanoTime() < deadline
+                    );
+                    Os.pause();
+                }
+                Assert.assertTrue(session.grantHeld());
+                awaitOutstanding(runtime, 0);
+                rethrow(error);
+            } finally {
+                release.countDown();
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
     public void testNapAdviceParksWorkerUntilGrantWakesIt() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final NapAdvisingSession session = new NapAdvisingSession();
             // This pool's idle spin never reaches its nap or sleep phase, so only the advice can park the Worker.
-            final WorkerPool pool = new WorkerPool(napAdviceConfiguration(runtime -> session));
+            final WorkerPool pool = new WorkerPool(napAdviceConfiguration(runtime -> session, 1, Long.MAX_VALUE));
             final FiberRuntime runtime = pool.getFiberRuntime();
             final DispatchYieldTask task = new DispatchYieldTask();
             pool.start();
@@ -1791,6 +1900,10 @@ public class FiberAffinitySchedulingTest {
             return null;
         }
 
+        private synchronized boolean isHolding() {
+            return heldRequest != null;
+        }
+
         private synchronized boolean grantHeld() {
             final FiberDispatchRequest request = heldRequest;
             if (request == null) {
@@ -2083,7 +2196,11 @@ public class FiberAffinitySchedulingTest {
         }
     }
 
-    private static WorkerPoolConfiguration napAdviceConfiguration(FiberDispatchController controller) {
+    private static WorkerPoolConfiguration napAdviceConfiguration(
+            FiberDispatchController controller,
+            int workerCount,
+            long sleepThreshold
+    ) {
         return new WorkerPoolConfiguration() {
             @Override
             public FiberDispatchController getFiberDispatchController() {
@@ -2107,12 +2224,17 @@ public class FiberAffinitySchedulingTest {
 
             @Override
             public long getSleepThreshold() {
-                return Long.MAX_VALUE;
+                return sleepThreshold;
+            }
+
+            @Override
+            public long getSleepTimeout() {
+                return TimeUnit.SECONDS.toMillis(60);
             }
 
             @Override
             public int getWorkerCount() {
-                return 1;
+                return workerCount;
             }
 
             @Override
