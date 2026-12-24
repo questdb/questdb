@@ -174,8 +174,8 @@ public class LineHttpTudCache implements QuietCloseable {
                 // Table was renamed or its writer is outdated, we need to evict this TUD from cache
                 tableUpdateDetails.removeAt(key);
                 Misc.free(tud);
-                // continue and re-create the tud
-                key = -key - 1;
+                // continue and re-create the tud; the removal may have moved another table's entry to this index
+                key = tableUpdateDetails.keyIndex(parser.getMeasurementName());
             }
         }
 

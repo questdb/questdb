@@ -43,11 +43,13 @@ import io.questdb.cutlass.line.tcp.SymbolCache;
 import io.questdb.cutlass.line.tcp.WalTableUpdateDetails;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.LowerCaseUtf8SequenceObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.WeakClosableObjectPool;
 import io.questdb.std.datetime.CommonUtils;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
@@ -496,6 +498,60 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
                     a\t1.0\t2024-09-10T09:00:00.000000Z
                     a\t2.0\t2024-09-10T12:00:00.000000Z
                     """);
+        });
+    }
+
+    @Test
+    public void testReplacedEntryKeepsEntryOfCollidingTable() throws Exception {
+        // Two table names share a slot of the connection's table map, and the entry of the first one is replaced: its
+        // table was dropped and created again, or renamed. The removal moves the entry of the second table into the freed
+        // slot, together with the rows that the request has already appended to it. Both entries must stay.
+        assertMemoryLeak(() -> {
+            final LowerCaseUtf8SequenceObjHashMap<Object> emptyMap = new LowerCaseUtf8SequenceObjHashMap<>();
+            final String first = "t0";
+            final int slot = emptyMap.keyIndex(new Utf8String(first));
+            int suffix = 1;
+            while (emptyMap.keyIndex(new Utf8String("t" + suffix)) != slot) {
+                suffix++;
+            }
+            final String second = "t" + suffix;
+            final String columns = " (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL";
+            final long ts = micros("2024-09-10T00:00");
+            for (boolean isRenamed : new boolean[]{false, true}) {
+                // With a later row of the second table, the request commits without the lost one.
+                for (boolean hasLaterRow : new boolean[]{false, true}) {
+                    execute("CREATE TABLE " + first + columns);
+                    execute("CREATE TABLE " + second + columns);
+                    try (IlpRequest request = new IlpRequest()) {
+                        // the first table takes the slot, the second one the next free slot
+                        request.append(AllowAllSecurityContext.INSTANCE, first + " x=1i " + ts);
+                        request.append(AllowAllSecurityContext.INSTANCE, second + " x=1i " + ts);
+                        request.commitAll();
+                        request.clear();
+
+                        execute(isRenamed ? "RENAME TABLE " + first + " TO renamed" : "DROP TABLE " + first);
+                        execute("CREATE TABLE " + first + columns);
+
+                        request.append(AllowAllSecurityContext.INSTANCE, second + " x=2i " + (ts + 1));
+                        request.append(AllowAllSecurityContext.INSTANCE, first + " x=2i " + (ts + 1));
+                        if (hasLaterRow) {
+                            request.append(AllowAllSecurityContext.INSTANCE, second + " x=3i " + (ts + 2));
+                        }
+                        request.commitAll();
+                    }
+                    Assert.assertEquals(0, engine.getBusyWalWriterCount());
+                    drainWalQueue();
+                    assertQuery("SELECT x FROM " + first).noLeakCheck().expectSize().returns("x\n2\n");
+                    assertQuery("SELECT x FROM " + second).noLeakCheck().expectSize().returns(hasLaterRow ? "x\n1\n2\n3\n" : "x\n1\n2\n");
+                    if (isRenamed) {
+                        assertQuery("SELECT x FROM renamed").noLeakCheck().expectSize().returns("x\n1\n");
+                        execute("DROP TABLE renamed");
+                    }
+                    execute("DROP TABLE " + first);
+                    execute("DROP TABLE " + second);
+                    drainWalQueue();
+                }
+            }
         });
     }
 
