@@ -32,6 +32,8 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.Hash;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.NativeMemoryBudget;
@@ -39,6 +41,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -52,30 +55,33 @@ import org.jetbrains.annotations.TestOnly;
  * materialized-view symbol keys across refreshes.
  * <p>
  * Owned by {@link MatViewState} and accessed strictly under {@link MatViewState}'s latch.
- * Each cached view column holds a 64-byte-aligned, growable 8-way set-associative off-heap
- * LRU table (64 bytes per set = 1 CPU cache line, 8 bytes per entry) keyed by the base table's
- * integer symbol ID and storing only committed view symbol IDs strictly below the writer's
+ * Each cached view column holds a growable 32-way set-associative off-heap table
+ * (256 bytes per bucket, 8 bytes per entry) placed by the top bits of
+ * {@link Hash#hashInt64(int)} to match {@code StreamGroupByMap}'s shard iteration order.
+ * Keys map base symbol IDs to committed view symbol IDs strictly below the writer's
  * {@code initialSymbolCount} watermark. Any base or view dictionary identity change
  * (different table id, table dir, column name, column name txn, truncate version, or
  * shrunken base symbol count) clears and reinitializes that column's cache.
  * <p>
  * Native allocations are view-lived (not charged to per-refresh {@code MemoryTracker}),
- * start lazily on first insert, grow at 50% load factor, and are bounded by both a per-column
- * byte cap and a shared global {@link NativeMemoryBudget}. Once either cap or OS/RSS OOM is
- * reached, the table stops growing and evicts least-recently-used entries in place per 8-way
- * set; if even initial allocation cannot obtain budget, misses fall back to
+ * start lazily on first insert, grow in place via {@link Unsafe#realloc} driven by a
+ * committed-admission countdown so collision pressure still triggers growth, and are
+ * bounded by both a per-column byte cap and a shared global {@link NativeMemoryBudget}.
+ * Hits in the younger half of a bucket ({@code 0..15}) are read-only; hits in the older
+ * half ({@code 16..31}) promote to the front, and full buckets evict a pseudo-random slot
+ * from the older half to avoid cyclic scan lockstep on rotating working sets. If even
+ * initial allocation cannot obtain budget, misses fall back to
  * {@link TableWriter.Row#putSym(int, CharSequence)} so {@link WalWriter}'s per-transaction
- * symbol map still deduplicates repeated symbols. Memory is released back to the global budget
- * when {@link MatViewState} closes, invalidates, or stops translating a view column.
+ * symbol map still deduplicates repeated symbols. Memory is released back to the global
+ * budget when {@link MatViewState} closes, invalidates, or stops translating a view column.
  */
 public final class MatViewSymbolTranslationCache implements QuietCloseable {
     static final long DEFAULT_COLUMN_MAX_BYTES = 64L * Numbers.SIZE_1MB;
     private static final Log LOG = LogFactory.getLog(MatViewSymbolTranslationCache.class);
-    private final DirectString baseValueView = new DirectString();
+    private long closedHits;
     private final ObjList<ColumnCache> columnCaches = new ObjList<>();
     private final long columnMaxBytes;
     private final @Nullable NativeMemoryBudget globalBudget;
-    private long hits;
     private long misses;
     private long resets;
 
@@ -137,7 +143,14 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
 
     @TestOnly
     public long getHitCount() {
-        return hits;
+        long total = closedHits;
+        for (int i = 0, n = columnCaches.size(); i < n; i++) {
+            final ColumnCache cache = columnCaches.getQuick(i);
+            if (cache != null) {
+                total += cache.getHitCount();
+            }
+        }
+        return total;
     }
 
     @TestOnly
@@ -152,13 +165,13 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
 
     @TestOnly
     public void resetStats() {
-        hits = 0;
+        closedHits = 0;
         misses = 0;
         resets = 0;
         for (int i = 0, n = columnCaches.size(); i < n; i++) {
             final ColumnCache cache = columnCaches.getQuick(i);
             if (cache != null) {
-                cache.resetEvictionCount();
+                cache.resetStats();
             }
         }
     }
@@ -167,6 +180,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         if (viewWriterColIndex >= 0 && viewWriterColIndex < columnCaches.size()) {
             final ColumnCache cache = columnCaches.getQuick(viewWriterColIndex);
             if (cache != null) {
+                closedHits += cache.getHitCount();
                 cache.close();
                 columnCaches.setQuick(viewWriterColIndex, null);
             }
@@ -178,8 +192,8 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
     }
 
     boolean isEnabled() {
-        return columnMaxBytes >= ColumnCache.SET_BYTES
-                && (globalBudget == null || globalBudget.getLimit() >= ColumnCache.SET_BYTES);
+        return columnMaxBytes >= ColumnCache.BUCKET_BYTES
+                && (globalBudget == null || globalBudget.getLimit() >= ColumnCache.BUCKET_BYTES);
     }
 
     ColumnCache prepareColumn(
@@ -198,28 +212,27 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         return cache;
     }
 
-    void pruneUnusedColumns(int[] activeViewWriterCols) {
+    void pruneUnusedColumns(IntList activeViewWriterCols) {
         for (int i = 0, n = columnCaches.size(); i < n; i++) {
             final ColumnCache cache = columnCaches.getQuick(i);
             if (cache != null && !contains(activeViewWriterCols, i)) {
+                closedHits += cache.getHitCount();
                 cache.close();
                 columnCaches.setQuick(i, null);
             }
         }
     }
 
-    void recordHit() {
-        hits++;
-    }
-
     void translateAndPutSlow(
             SymbolMapReaderImpl baseReader,
             int baseKey,
+            long hash,
             WalWriter walWriter,
             TableWriter.Row row,
             int viewWriterColIndex,
             int viewInitialSymbolCount,
-            ColumnCache colCache
+            ColumnCache colCache,
+            DirectString baseValueView
     ) {
         misses++;
         final CharSequence value = baseReader.valueOf(baseKey, baseValueView);
@@ -231,13 +244,13 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         }
         final int viewKey = walWriter.putSymResolved(viewWriterColIndex, value);
         if (viewKey >= 0 && viewKey < viewInitialSymbolCount) {
-            colCache.put(baseKey, viewKey);
+            colCache.put(baseKey, viewKey, hash);
         }
     }
 
-    private static boolean contains(int[] values, int target) {
-        for (int value : values) {
-            if (value == target) {
+    private static boolean contains(IntList values, int target) {
+        for (int i = 0, n = values.size(); i < n; i++) {
+            if (values.getQuick(i) == target) {
                 return true;
             }
         }
@@ -245,60 +258,71 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
     }
 
     /**
-     * Growable 64-byte-aligned 8-way set-associative off-heap LRU cache for one translated SYMBOL column.
+     * Growable 32-way set-associative off-heap cache for one translated SYMBOL column.
      * <p>
-     * Each 64-byte set holds 8 packed {@code long} entries ({@code ((long) baseKey << 32) | (~viewKey & 0xFFFFFFFFL)}).
+     * Each 256-byte bucket holds 32 packed {@code long} entries
+     * ({@code ((long) baseKey << 32) | (~viewKey & 0xFFFFFFFFL)}).
      * Because {@code ~viewKey} is always negative (non-zero) for {@code viewKey >= 0}, {@code 0L} uniquely marks
-     * an empty slot. Occupied slots stay packed at {@code 0..count-1} in MRU-to-LRU order, so lookups stop at the
-     * first empty slot and evictions overwrite slot {@code WAYS - 1}.
+     * an empty slot. Occupied slots stay packed at {@code 0..count-1}, so lookups stop at the first empty slot.
+     * Buckets are indexed by the top bits of {@link Hash#hashInt64(int)} so shards produced by
+     * {@code StreamGroupByMap} stay localized to contiguous sub-regions of the table.
      */
     static final class ColumnCache implements QuietCloseable {
         static final int GROWTH_RETRY_INTERVAL = 4_096;
         static final int NO_ENTRY_VALUE = -1;
-        static final int SET_BYTES_SHIFT = 6;
-        static final int SET_BYTES = 1 << SET_BYTES_SHIFT;
-        // Padding added to raw malloc so tablePtr aligns to a 64-byte CPU cache line.
-        private static final long ALIGN_PAD = SET_BYTES - 1;
-        // 32 sets * 64 bytes = 2 KB (256 entries) initial allocation.
-        private static final int INITIAL_SETS = 32;
+        static final int WAYS_SHIFT = 5;
+        static final int WAYS = 1 << WAYS_SHIFT;
+        static final int BUCKET_BYTES_SHIFT = WAYS_SHIFT + 3;
+        static final int BUCKET_BYTES = 1 << BUCKET_BYTES_SHIFT;
+        // Slots [0..15] form the protected younger half (read-only hits); slots [16..31] are the eviction zone.
+        private static final int EVICT_START = WAYS >>> 1;
+        private static final int EVICT_MASK = (WAYS - EVICT_START) - 1;
+        // 8 buckets * 256 bytes = 2 KiB (256 entries) initial allocation.
+        private static final int INITIAL_BUCKETS = 8;
         private static final long KEY_MASK = 0xFFFF_FFFF_0000_0000L;
-        // 2^27 sets = 8 GiB max per column (1B entries), avoiding int/long overflow in shifts.
-        private static final int MAX_SETS = 1 << 27;
-        private static final int WAYS = 8;
+        // 2^25 buckets = 8 GiB max per column (1B entries), avoiding int/long overflow in shifts.
+        private static final int MAX_BUCKETS = 1 << 25;
 
         private final StringSink baseColumnName = new StringSink();
         private final Utf8StringSink baseTableDir = new Utf8StringSink();
         private final @Nullable NativeMemoryBudget globalBudget;
-        private final int maxSets;
+        private final int maxBuckets;
         private final StringSink viewColumnName = new StringSink();
         private long allocatedBytes;
         private long baseColumnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
         private int baseTableId = -1;
         private long baseTruncateVersion = -1;
-        private int effectiveMaxSets;
+        private int bucketMask;
+        private int bucketShift;
+        private int effectiveMaxBuckets;
+        private int evictionHand;
         private long evictions;
         private int growthRetryCountdown;
+        private boolean hasGrowthFailed;
         private boolean hasLoggedGrowthStopped;
+        private long hits;
+        private int insertsUntilGrowth;
         private boolean isInitialized;
         private int maxCachedBaseKey = -1;
-        private int numSets;
-        private long rawAllocatedBytes;
-        private long rawPtr;
-        private int setMask;
+        private int numBuckets;
         private int size;
         private long tablePtr;
         private long viewSymbolTableNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
 
         ColumnCache(@Nullable NativeMemoryBudget globalBudget, long columnMaxBytes) {
             this.globalBudget = globalBudget;
-            this.maxSets = clampSets(columnMaxBytes);
+            this.maxBuckets = clampBuckets(columnMaxBytes);
+            this.effectiveMaxBuckets = computeEffectiveMaxBuckets();
+            this.bucketShift = computeBucketShift(effectiveMaxBuckets);
         }
 
         @Override
         public void close() {
             freeTable();
             growthRetryCountdown = 0;
+            hasGrowthFailed = false;
             hasLoggedGrowthStopped = false;
+            evictionHand = 0;
             isInitialized = false;
             maxCachedBaseKey = -1;
         }
@@ -307,23 +331,28 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             return tablePtr != 0 || tryAllocateInitialTable();
         }
 
-        int get(int baseKey) {
+        int get(int baseKey, long hash, int initialSymCount) {
             assert baseKey >= 0;
-            if (tablePtr == 0) {
+            final long ptr = tablePtr;
+            if (ptr == 0) {
                 return NO_ENTRY_VALUE;
             }
-            final long setAddr = tablePtr + ((long) (hashKey(baseKey) & setMask) << SET_BYTES_SHIFT);
+            final long bucketAddr = ptr + (((hash >>> bucketShift) & bucketMask) << BUCKET_BYTES_SHIFT);
             final long keyPrefix = (long) baseKey << 32;
             for (int i = 0; i < WAYS; i++) {
-                final long entry = Unsafe.getUnsafe().getLong(setAddr + ((long) i << 3));
+                final long entry = Unsafe.getUnsafe().getLong(bucketAddr + ((long) i << 3));
                 if (entry == 0) {
                     return NO_ENTRY_VALUE;
                 }
                 if ((entry & KEY_MASK) == keyPrefix) {
-                    if (i > 0) {
-                        promoteSlot(setAddr, i, entry);
+                    final int viewKey = ~(int) entry;
+                    if (viewKey < initialSymCount) {
+                        if (i >= EVICT_START) {
+                            promoteToFront(bucketAddr, i, entry);
+                        }
+                        return viewKey;
                     }
-                    return ~(int) entry;
+                    return NO_ENTRY_VALUE;
                 }
             }
             return NO_ENTRY_VALUE;
@@ -337,8 +366,13 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             return evictions;
         }
 
+        long getHitCount() {
+            return hits;
+        }
+
         boolean prepare(SymbolMapReaderImpl baseReader, WalWriter walWriter, int viewWriterColIndex) {
-            effectiveMaxSets = computeEffectiveMaxSets();
+            final int newEffectiveMaxBuckets = computeEffectiveMaxBuckets();
+            final boolean isBudgetCapChanged = effectiveMaxBuckets != newEffectiveMaxBuckets;
 
             final int currentBaseTableId = baseReader.getTableId();
             final Utf8Sequence currentBaseDir = baseReader.getTableDir();
@@ -351,6 +385,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             final long currentViewTxn = walWriter.getSymbolTableNameTxn(viewWriterColIndex);
 
             if (isInitialized
+                    && !isBudgetCapChanged
                     && baseTableId == currentBaseTableId
                     && baseColumnNameTxn == currentBaseTxn
                     && baseTruncateVersion == currentBaseTrunc
@@ -359,11 +394,20 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                     && Utf8s.equals(baseTableDir, currentBaseDir)
                     && Chars.equals(baseColumnName, currentBaseCol)
                     && Chars.equals(viewColumnName, currentViewCol)) {
+                // Retry budget-blocked allocation/growth once on the next refresh in case budget freed up.
+                if (tablePtr == 0) {
+                    growthRetryCountdown = 0;
+                } else if (hasGrowthFailed && numBuckets < effectiveMaxBuckets) {
+                    insertsUntilGrowth = 1;
+                    hasGrowthFailed = false;
+                }
                 return false;
             }
 
             final boolean isPreviouslyInitialized = isInitialized;
             freeTable();
+            effectiveMaxBuckets = newEffectiveMaxBuckets;
+            bucketShift = computeBucketShift(newEffectiveMaxBuckets);
             baseTableId = currentBaseTableId;
             baseTableDir.clear();
             baseTableDir.put(currentBaseDir);
@@ -377,105 +421,97 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             viewSymbolTableNameTxn = currentViewTxn;
 
             growthRetryCountdown = 0;
+            hasGrowthFailed = false;
             hasLoggedGrowthStopped = false;
+            evictionHand = 0;
             maxCachedBaseKey = -1;
             isInitialized = true;
             return isPreviouslyInitialized;
         }
 
-        void put(int baseKey, int viewKey) {
+        void put(int baseKey, int viewKey, long hash) {
             assert baseKey >= 0 && viewKey >= 0 && tablePtr != 0;
             final long newEntry = encodeEntry(baseKey, viewKey);
             final long keyPrefix = (long) baseKey << 32;
-            long setAddr = tablePtr + ((long) (hashKey(baseKey) & setMask) << SET_BYTES_SHIFT);
+            final long bucketAddr = tablePtr + (((hash >>> bucketShift) & bucketMask) << BUCKET_BYTES_SHIFT);
 
             for (int i = 0; i < WAYS; i++) {
-                final long entry = Unsafe.getUnsafe().getLong(setAddr + ((long) i << 3));
+                final long entry = Unsafe.getUnsafe().getLong(bucketAddr + ((long) i << 3));
                 if (entry == 0) {
-                    promoteSlot(setAddr, i, newEntry);
+                    promoteToFront(bucketAddr, i, newEntry);
                     size++;
                     if (baseKey > maxCachedBaseKey) {
                         maxCachedBaseKey = baseKey;
                     }
-                    // Grow proactively at 50% load factor (4 entries/set) while under both caps.
-                    if (size >= (numSets << 2)) {
-                        tryGrow();
-                    }
+                    onAdmission();
                     return;
                 }
                 if ((entry & KEY_MASK) == keyPrefix) {
-                    promoteSlot(setAddr, i, newEntry);
+                    promoteToFront(bucketAddr, i, newEntry);
                     return;
                 }
             }
 
-            // Set is full (all 8 ways occupied): double once if load is already >= 50% and under cap,
-            // otherwise evict LRU slot (WAYS - 1) in place to prevent premature memory blowup.
-            if (size >= (numSets << 2) && tryGrow()) {
-                setAddr = tablePtr + ((long) (hashKey(baseKey) & setMask) << SET_BYTES_SHIFT);
-                for (int i = 0; i < WAYS; i++) {
-                    final long entry = Unsafe.getUnsafe().getLong(setAddr + ((long) i << 3));
-                    if (entry == 0) {
-                        promoteSlot(setAddr, i, newEntry);
-                        size++;
-                        if (baseKey > maxCachedBaseKey) {
-                            maxCachedBaseKey = baseKey;
-                        }
-                        return;
-                    }
-                }
-            }
-
-            promoteSlot(setAddr, WAYS - 1, newEntry);
+            // Bucket is full: evict a pseudo-random slot from the older half [EVICT_START .. WAYS-1]
+            // to break cyclic scan lockstep while keeping the younger half [0 .. EVICT_START-1] protected.
+            final int victim = EVICT_START + ((int) (hash ^ evictionHand++) & EVICT_MASK);
+            promoteToFront(bucketAddr, victim, newEntry);
             evictions++;
             if (baseKey > maxCachedBaseKey) {
                 maxCachedBaseKey = baseKey;
             }
+            onAdmission();
         }
 
-        void resetEvictionCount() {
+        void recordHit() {
+            hits++;
+        }
+
+        void resetStats() {
             evictions = 0;
+            hits = 0;
         }
 
         int size() {
             return size;
         }
 
-        private static int clampSets(long maxBytes) {
-            if (maxBytes < SET_BYTES) {
+        private static int clampBuckets(long maxBytes) {
+            if (maxBytes < BUCKET_BYTES) {
                 return 0;
             }
-            final long sets = maxBytes >>> SET_BYTES_SHIFT;
-            final long pow2 = Long.highestOneBit(sets);
-            return (int) Math.min(pow2, MAX_SETS);
+            final long buckets = maxBytes >>> BUCKET_BYTES_SHIFT;
+            final long pow2 = Long.highestOneBit(buckets);
+            return (int) Math.min(pow2, MAX_BUCKETS);
+        }
+
+        private static int computeBucketShift(int effectiveMaxBuckets) {
+            return effectiveMaxBuckets > 1
+                    ? 64 - Integer.numberOfTrailingZeros(effectiveMaxBuckets)
+                    : 63;
+        }
+
+        private int computeEffectiveMaxBuckets() {
+            return globalBudget == null
+                    ? maxBuckets
+                    : Math.min(maxBuckets, clampBuckets(globalBudget.getLimit()));
         }
 
         private static long encodeEntry(int baseKey, int viewKey) {
             return ((long) baseKey << 32) | (~viewKey & 0xFFFF_FFFFL);
         }
 
-        // Murmur3 32-bit finalizer: mixes sequential and strided symbol keys uniformly across sets.
-        private static int hashKey(int key) {
-            int h = key;
-            h ^= h >>> 16;
-            h *= 0x85EB_CA6B;
-            h ^= h >>> 13;
-            h *= 0xC2B2_AE35;
-            h ^= h >>> 16;
-            return h;
-        }
-
-        private static void promoteSlot(long setAddr, int slot, long entry) {
+        private static void promoteToFront(long bucketAddr, int slot, long entry) {
             for (int j = slot; j > 0; j--) {
                 Unsafe.getUnsafe().putLong(
-                        setAddr + ((long) j << 3),
-                        Unsafe.getUnsafe().getLong(setAddr + ((long) (j - 1) << 3))
+                        bucketAddr + ((long) j << 3),
+                        Unsafe.getUnsafe().getLong(bucketAddr + ((long) (j - 1) << 3))
                 );
             }
-            Unsafe.getUnsafe().putLong(setAddr, entry);
+            Unsafe.getUnsafe().putLong(bucketAddr, entry);
         }
 
-        private boolean checkGrowthRetryReady() {
+        private boolean checkInitialRetryReady() {
             if (growthRetryCountdown > 0) {
                 growthRetryCountdown--;
                 return false;
@@ -483,31 +519,34 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             return true;
         }
 
-        private int computeEffectiveMaxSets() {
-            if (globalBudget == null) {
-                return maxSets;
-            }
-            return Math.min(maxSets, clampSets(globalBudget.getLimit()));
-        }
-
         private void freeTable() {
-            if (rawPtr != 0) {
-                Unsafe.free(rawPtr, rawAllocatedBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
+            if (tablePtr != 0) {
+                Unsafe.free(tablePtr, allocatedBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
                 if (globalBudget != null) {
                     globalBudget.release(allocatedBytes);
                 }
-                rawPtr = 0;
-                rawAllocatedBytes = 0;
                 tablePtr = 0;
-                numSets = 0;
-                setMask = 0;
+                numBuckets = 0;
+                bucketMask = 0;
                 allocatedBytes = 0;
             }
             size = 0;
+            insertsUntilGrowth = 0;
+        }
+
+        private void onAdmission() {
+            if (numBuckets < effectiveMaxBuckets && --insertsUntilGrowth <= 0) {
+                tryGrow();
+            }
         }
 
         private void onGrowthStopped(String reason) {
-            growthRetryCountdown = GROWTH_RETRY_INTERVAL;
+            if (tablePtr == 0) {
+                growthRetryCountdown = GROWTH_RETRY_INTERVAL;
+            } else {
+                hasGrowthFailed = true;
+                insertsUntilGrowth = GROWTH_RETRY_INTERVAL;
+            }
             if (!hasLoggedGrowthStopped) {
                 hasLoggedGrowthStopped = true;
                 final long budgetUsed = globalBudget != null ? globalBudget.getUsedBytes() : 0;
@@ -522,44 +561,52 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             }
         }
 
-        private void rehashInto(long newTablePtr, int newNumSets) {
-            final int oldNumSets = numSets;
-            assert newNumSets == (oldNumSets << 1);
-            for (int s = 0; s < oldNumSets; s++) {
-                final long oldSetAddr = tablePtr + ((long) s << SET_BYTES_SHIFT);
-                final long newLoAddr = newTablePtr + ((long) s << SET_BYTES_SHIFT);
-                final long newHiAddr = newTablePtr + ((long) (s + oldNumSets) << SET_BYTES_SHIFT);
+        private void splitBucketsInPlace(int oldNumBuckets) {
+            final long basePtr = tablePtr;
+            final int shift = bucketShift;
+            final long splitBit = oldNumBuckets;
+            for (int b = 0; b < oldNumBuckets; b++) {
+                final long loAddr = basePtr + ((long) b << BUCKET_BYTES_SHIFT);
+                final long hiAddr = basePtr + ((long) (b + oldNumBuckets) << BUCKET_BYTES_SHIFT);
                 int loCount = 0;
                 int hiCount = 0;
+                int oldCount = 0;
                 for (int i = 0; i < WAYS; i++) {
-                    final long entry = Unsafe.getUnsafe().getLong(oldSetAddr + ((long) i << 3));
+                    final long entry = Unsafe.getUnsafe().getLong(loAddr + ((long) i << 3));
                     if (entry == 0) {
                         break;
                     }
+                    oldCount++;
                     final int baseKey = (int) (entry >>> 32);
-                    if ((hashKey(baseKey) & oldNumSets) == 0) {
-                        Unsafe.getUnsafe().putLong(newLoAddr + ((long) loCount++ << 3), entry);
+                    if (((Hash.hashInt64(baseKey) >>> shift) & splitBit) == 0) {
+                        if (loCount != i) {
+                            Unsafe.getUnsafe().putLong(loAddr + ((long) loCount << 3), entry);
+                        }
+                        loCount++;
                     } else {
-                        Unsafe.getUnsafe().putLong(newHiAddr + ((long) hiCount++ << 3), entry);
+                        Unsafe.getUnsafe().putLong(hiAddr + ((long) hiCount << 3), entry);
+                        hiCount++;
                     }
+                }
+                for (int j = loCount; j < oldCount; j++) {
+                    Unsafe.getUnsafe().putLong(loAddr + ((long) j << 3), 0L);
                 }
             }
         }
 
         private boolean tryAllocateInitialTable() {
-            if (effectiveMaxSets <= 0 || !checkGrowthRetryReady()) {
+            if (effectiveMaxBuckets <= 0 || !checkInitialRetryReady()) {
                 return false;
             }
-            final int initialSets = Math.min(INITIAL_SETS, effectiveMaxSets);
-            final long tableBytes = (long) initialSets << SET_BYTES_SHIFT;
+            final int initialBuckets = Math.min(INITIAL_BUCKETS, effectiveMaxBuckets);
+            final long tableBytes = (long) initialBuckets << BUCKET_BYTES_SHIFT;
             if (globalBudget != null && !globalBudget.tryReserve(tableBytes)) {
                 onGrowthStopped("budget");
                 return false;
             }
-            final long allocBytes = tableBytes + ALIGN_PAD;
             final long ptr;
             try {
-                ptr = Unsafe.calloc(allocBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
+                ptr = Unsafe.calloc(tableBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
             } catch (Throwable th) {
                 if (globalBudget != null) {
                     globalBudget.release(tableBytes);
@@ -570,54 +617,53 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                 }
                 throw th;
             }
-            rawPtr = ptr;
-            rawAllocatedBytes = allocBytes;
-            tablePtr = (ptr + ALIGN_PAD) & ~ALIGN_PAD;
-            assert (tablePtr & ALIGN_PAD) == 0;
-            numSets = initialSets;
-            setMask = initialSets - 1;
+            tablePtr = ptr;
+            numBuckets = initialBuckets;
+            bucketMask = initialBuckets - 1;
             allocatedBytes = tableBytes;
+            insertsUntilGrowth = initialBuckets < effectiveMaxBuckets
+                    ? initialBuckets << (WAYS_SHIFT - 1)
+                    : Integer.MAX_VALUE;
+            hasGrowthFailed = false;
             hasLoggedGrowthStopped = false;
             return true;
         }
 
-        private boolean tryGrow() {
-            if (numSets >= effectiveMaxSets || !checkGrowthRetryReady()) {
-                return false;
-            }
-            final int newNumSets = numSets << 1;
-            final long newTableBytes = (long) newNumSets << SET_BYTES_SHIFT;
-            final long deltaBytes = newTableBytes - allocatedBytes;
+        private void tryGrow() {
+            assert numBuckets < effectiveMaxBuckets;
+            final int oldNumBuckets = numBuckets;
+            final int newNumBuckets = oldNumBuckets << 1;
+            final long oldBytes = allocatedBytes;
+            final long newBytes = (long) newNumBuckets << BUCKET_BYTES_SHIFT;
+            final long deltaBytes = newBytes - oldBytes;
             if (globalBudget != null && !globalBudget.tryReserve(deltaBytes)) {
                 onGrowthStopped("budget");
-                return false;
+                return;
             }
-            final long newAllocBytes = newTableBytes + ALIGN_PAD;
-            final long newRawPtr;
+            final long newPtr;
             try {
-                newRawPtr = Unsafe.calloc(newAllocBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
+                newPtr = Unsafe.realloc(tablePtr, oldBytes, newBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
             } catch (Throwable th) {
                 if (globalBudget != null) {
                     globalBudget.release(deltaBytes);
                 }
                 if (th instanceof CairoException e && CairoException.isCairoOomError(e)) {
                     onGrowthStopped("oom");
-                    return false;
+                    return;
                 }
                 throw th;
             }
-            final long newTablePtr = (newRawPtr + ALIGN_PAD) & ~ALIGN_PAD;
-            assert (newTablePtr & ALIGN_PAD) == 0;
-            rehashInto(newTablePtr, newNumSets);
-            Unsafe.free(rawPtr, rawAllocatedBytes, MemoryTag.NATIVE_SYMBOL_CACHE);
-            rawPtr = newRawPtr;
-            rawAllocatedBytes = newAllocBytes;
-            tablePtr = newTablePtr;
-            numSets = newNumSets;
-            setMask = newNumSets - 1;
-            allocatedBytes = newTableBytes;
+            Vect.memset(newPtr + oldBytes, oldBytes, 0);
+            tablePtr = newPtr;
+            splitBucketsInPlace(oldNumBuckets);
+            numBuckets = newNumBuckets;
+            bucketMask = newNumBuckets - 1;
+            allocatedBytes = newBytes;
+            insertsUntilGrowth = newNumBuckets < effectiveMaxBuckets
+                    ? oldNumBuckets << (WAYS_SHIFT - 1)
+                    : Integer.MAX_VALUE;
+            hasGrowthFailed = false;
             hasLoggedGrowthStopped = false;
-            return true;
         }
     }
 }

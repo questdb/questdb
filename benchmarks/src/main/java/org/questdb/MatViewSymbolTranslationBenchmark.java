@@ -69,7 +69,7 @@ import java.util.concurrent.TimeUnit;
  *     <li>{@code steady_10k}: 10,000 distinct symbols in the refreshed hour, warm cache;</li>
  *     <li>{@code steady_200k}: 200,000 distinct symbols in the refreshed hour, warm cache;</li>
  *     <li>{@code evicting_200k}: 200,000 distinct symbols with a 256 KiB per-column cap
- *     (32,768 slots, forcing continuous 8-way LRU eviction);</li>
+ *     (32,768 slots, forcing continuous 32-way eviction);</li>
  *     <li>{@code cold_10k}: 10,000 brand-new unseen symbols per invocation in a new hour bucket
  *     (0% cache hits, worst-case miss path).</li>
  * </ul>
