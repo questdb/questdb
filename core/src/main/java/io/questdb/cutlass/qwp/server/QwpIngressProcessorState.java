@@ -1692,6 +1692,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         // Drop any durable-ack state; the connection is going away, so even if
         // uploads complete later, there is nobody left to notify.
         durableAckEnabled = false;
+        if (tudCache != null) {
+            tudCache.setAwaitBufferedCommit(false);
+        }
         durableAckTiers = DurabilityTier.NONE;
         pendingAckSeqTxns.clear();
         pendingAckSchemaFeedback.clear();
@@ -2071,6 +2074,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     public void setDurableAckEnabled(boolean durableAckEnabled) {
         this.durableAckEnabled = durableAckEnabled;
+        if (tudCache != null) {
+            tudCache.setAwaitBufferedCommit(durableAckEnabled);
+        }
     }
 
     public void setDurableAckTiers(int tiers) {

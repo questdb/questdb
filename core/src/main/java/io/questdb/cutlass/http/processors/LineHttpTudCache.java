@@ -105,7 +105,7 @@ public class LineHttpTudCache implements QuietCloseable {
             removeDroppedTuds();
             checkClientConnected();
             validatePreCommit();
-            commitLoop();
+            commitLoop(false);
         }
     };
     private final StringSink tableNameUtf16 = new StringSink();
@@ -193,7 +193,9 @@ public class LineHttpTudCache implements QuietCloseable {
             commitAllWithStagedWriters();
             return;
         }
-        commitLoop();
+        // Commit buffered staged tables before WAL tables so full-buffer busy refusals happen first.
+        commitLoop(true);
+        commitLoop(false);
     }
 
     public WalTableUpdateDetails getTableUpdateDetails(
@@ -313,13 +315,13 @@ public class LineHttpTudCache implements QuietCloseable {
         }
         if (stagedBatch.size() == 0) {
             removeDroppedTuds();
-            commitLoop();
+            commitLoop(false);
             return;
         }
         stagedBatch.execute(engine, true, droppedTuds, false, stagedCommitCallback);
     }
 
-    private void commitLoop() throws Throwable {
+    private void commitLoop(boolean stagedOnly) throws Throwable {
         boolean droppedTableFound;
         do {
             droppedTableFound = false;
@@ -327,17 +329,25 @@ public class LineHttpTudCache implements QuietCloseable {
             for (int i = 0, n = keys.size(); i < n; i++) {
                 Utf8Sequence tableName = keys.getQuick(i);
                 WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
+                final TableWriterAPI writer = tud.getWriter();
+                if (!tud.isDropped() && (writer instanceof StagedTableWriter) != stagedOnly) {
+                    continue;
+                }
                 try {
                     if (!tud.isDropped()) {
-                        final boolean hadRows = tud.getWriter() != null && tud.getWriter().getUncommittedRowCount() > 0;
+                        final boolean hadRows = writer != null && writer.getUncommittedRowCount() > 0;
                         tud.commit(false);
                         if (hadRows) {
                             committedAnyInLastBatch = true;
                         }
                     }
                 } catch (CommitFailedException e) {
+                    final boolean accepted = writer instanceof StagedTableWriter sw && sw.hasAcceptedStagedCommit();
+                    if (accepted) {
+                        committedAnyInLastBatch = true;
+                    }
                     // We can ignore dropped tables and simply roll back the transaction
-                    if (!e.isTableDropped()) {
+                    if (accepted || !e.isTableDropped()) {
                         // This real commit error, abort the batch commit
                         throw e.getReason();
                     } else {
@@ -345,6 +355,11 @@ public class LineHttpTudCache implements QuietCloseable {
                         // and repeat the commit procedure
                         tud.setIsDropped();
                     }
+                } catch (Throwable th) {
+                    if (writer instanceof StagedTableWriter sw && sw.hasAcceptedStagedCommit()) {
+                        committedAnyInLastBatch = true;
+                    }
+                    throw th;
                 }
 
                 if (tud.isDropped()) {
@@ -432,8 +447,9 @@ public class LineHttpTudCache implements QuietCloseable {
         for (int i = 0, n = keys.size(); i < n; i++) {
             final WalTableUpdateDetails tud = tableUpdateDetails.get(keys.getQuick(i));
             if (!tud.isDropped()
-                    && tud.getWriter() instanceof StagedTableWriter
-                    && tud.getWriter().getUncommittedRowCount() > 0) {
+                    && tud.getWriter() instanceof StagedTableWriter sw
+                    && tud.getWriter().getUncommittedRowCount() > 0
+                    && sw.prefersStagedCommit()) {
                 return true;
             }
         }

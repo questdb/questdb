@@ -172,6 +172,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // tud.commitIfMaxUncommittedRowsCountReached()) also has no direct consumer
     // hook; the commit entry points reconcile that advance through
     // reportCommittedTxn() before acknowledging the frame.
+    private boolean awaitBufferedCommit;
     private CommittedTxnConsumer committedTxnConsumer;
     private MemoryMARW ddlMem;
     private LowerCaseCharSequenceObjHashMap<String> failedSchemaFeedback;
@@ -496,7 +497,10 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     // may have left work that is committed but unreported.
                     if (hadBufferedRows) {
                         tud.commitIfMaxUncommittedRowsCountReached();
-                        stagedCommitted = tud.getWriter() instanceof StagedTableWriter;
+                        stagedCommitted = tud.getWriter() instanceof StagedTableWriter && tud.isFirstRow();
+                        if (stagedCommitted) {
+                            hasCommittedAnyInLastBatch = true;
+                        }
                         advanceStructureCheckGate(tud);
                     }
                     reportCommittedTxn(tud, consumer);
@@ -540,6 +544,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     .put("dropped table discarded buffered rows, cannot acknowledge: ")
                     .put(discardedTableName);
         }
+        hasCommittedAnyInLastBatch = false;
         return hasUncommittedRows;
     }
 
@@ -784,6 +789,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     false,
                     maxUncommittedRows
             );
+            if (awaitBufferedCommit) {
+                tud.setAwaitBufferedCommit(true);
+            }
             tableUpdateDetails.putAt(key, tableNameCopy, tud);
             cachedTableCount = tableUpdateDetails.size();
             return tud;
@@ -874,6 +882,14 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * {@link #salvageBufferedRows}, called from both {@link #evictStaleTud}
      * and {@link #applyPendingStructureChanges}. See {@link #committedTxnConsumer}.
      */
+    public void setAwaitBufferedCommit(boolean await) {
+        this.awaitBufferedCommit = await;
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            tableUpdateDetails.valueQuick(i).setAwaitBufferedCommit(await);
+        }
+    }
+
     public void setCommittedTxnConsumer(CommittedTxnConsumer consumer) {
         this.committedTxnConsumer = consumer;
     }
@@ -1125,12 +1141,34 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     }
 
     private void commitAllSinglePass(CommittedTxnConsumer consumer) throws Throwable {
-        ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         Utf8Sequence discardedTableName = activeDiscardedTableName;
+        // Commit buffered staged tables before WAL tables so full-buffer busy refusals happen first;
+        // once any staged table commits or crosses acceptance, hasCommittedAnyInLastBatch stays latched
+        // for any subsequent failure in this pass so QWP answers terminally instead of replaying.
+        discardedTableName = commitAllSinglePass0(consumer, true, discardedTableName);
+        discardedTableName = commitAllSinglePass0(consumer, false, discardedTableName);
+        if (discardedTableName != null) {
+            throw CairoException.nonCritical()
+                    .put("dropped table discarded buffered rows, cannot acknowledge: ")
+                    .put(discardedTableName);
+        }
+        hasCommittedAnyInLastBatch = false;
+    }
+
+    private @Nullable Utf8Sequence commitAllSinglePass0(
+            CommittedTxnConsumer consumer,
+            boolean stagedOnly,
+            @Nullable Utf8Sequence discardedTableName
+    ) throws Throwable {
+        ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         for (int i = 0; i < keys.size(); ) {
             Utf8Sequence tableName = keys.getQuick(i);
             int keyIndex = tableUpdateDetails.keyIndex(tableName);
             WalTableUpdateDetails tud = tableUpdateDetails.valueAt(keyIndex);
+            if (!tud.isDropped() && (tud.getWriter() instanceof StagedTableWriter) != stagedOnly) {
+                i++;
+                continue;
+            }
             // Capture before the commit: a table-dropped commit fails without
             // committing, and freeing a commitOnClose=false TUD below rolls its
             // buffered rows back, so we must remember whether rows are about to
@@ -1141,6 +1179,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 if (!tud.isDropped()) {
                     tud.commit(false);
                     stagedCommitted = hadBufferedRows && tud.getWriter() instanceof StagedTableWriter;
+                    if (stagedCommitted) {
+                        hasCommittedAnyInLastBatch = true;
+                    }
                     advanceStructureCheckGate(tud);
                     reportCommittedTxn(tud, consumer);
                 }
@@ -1177,11 +1218,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                 i++;
             }
         }
-        if (discardedTableName != null) {
-            throw CairoException.nonCritical()
-                    .put("dropped table discarded buffered rows, cannot acknowledge: ")
-                    .put(discardedTableName);
-        }
+        return discardedTableName;
     }
 
     private void commitAllWithStagedWriters(CommittedTxnConsumer consumer) throws Throwable {
@@ -1424,7 +1461,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             final WalTableUpdateDetails tud = tableUpdateDetails.valueQuick(i);
             if (!tud.isDropped() && !tud.isFirstRow()) {
                 bufferedCount++;
-                if (tud.getWriter() instanceof StagedTableWriter) {
+                if (tud.getWriter() instanceof StagedTableWriter sw && sw.prefersStagedCommit()) {
                     stagedCount++;
                 }
             }

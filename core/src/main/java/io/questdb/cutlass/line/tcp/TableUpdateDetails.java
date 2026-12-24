@@ -90,7 +90,6 @@ public class TableUpdateDetails implements Closeable {
     private final long writerTickRowsCountMod;
     protected TableWriterAPI writerAPI;
     private boolean assignedToJob = false;
-    private long deferredBytes;
     // Number of rows processed since the last reshuffle, this is an estimate because it is incremented by
     // multiple threads without synchronisation
     private long eventsProcessedSinceReshuffle = 0;
@@ -100,7 +99,6 @@ public class TableUpdateDetails implements Closeable {
     private MetadataService metadataService;
     private int networkIOOwnerCount = 0;
     private long nextCommitTime;
-    private long nextDeferredCommitMillis;
     // Set only for WAL tables, i.e. when writerThreadId == -1. Identifies who the commit is
     // authorized as; rebound by updateSecurityContext() on paths where one cached entry can
     // serve requests that authenticate separately (ILP over HTTP).
@@ -221,6 +219,9 @@ public class TableUpdateDetails implements Closeable {
                 try {
                     if (commitOnClose && writerAPI.hasPendingDataToCommit()) {
                         if (!engine.isReadOnlyMode()) {
+                            if (tableToken.isDelta()) {
+                                followRename();
+                            }
                             authorizeCommit();
                             writerAPI.commitWithRoleFence(engine, false);
                         }
@@ -268,6 +269,12 @@ public class TableUpdateDetails implements Closeable {
             }
             try {
                 authorizeCommit();
+                if (isRenameFollowed && tableToken.isDelta()
+                        && !engine.isTableDropped(tableToken)
+                        && engine.getTableTokenIfExists(tableToken.getTableName()) != tableToken) {
+                    followRename();
+                    return false;
+                }
                 if (waitOnContention) {
                     writerAPI.commitWithRoleFence(engine, withLag);
                 } else if (!writerAPI.tryCommitWithRoleFence(engine, withLag)) {
@@ -415,31 +422,12 @@ public class TableUpdateDetails implements Closeable {
         return lastMeasurementMillis;
     }
 
-    /**
-     * The bytes that this entry's rows held when its close was deferred.
-     */
-    long getDeferredBytes() {
-        return deferredBytes;
-    }
-
-    long getNextDeferredCommitMillis() {
-        return nextDeferredCommitMillis;
-    }
-
     SecurityContext getOwnSecurityContext() {
         return ownSecurityContext;
     }
 
-    void setDeferredBytes(long deferredBytes) {
-        this.deferredBytes = deferredBytes;
-    }
-
     void setLastMeasurementMillis(long lastMeasurementMillis) {
         this.lastMeasurementMillis = lastMeasurementMillis;
-    }
-
-    void setNextDeferredCommitMillis(long nextDeferredCommitMillis) {
-        this.nextDeferredCommitMillis = nextDeferredCommitMillis;
     }
 
     /**

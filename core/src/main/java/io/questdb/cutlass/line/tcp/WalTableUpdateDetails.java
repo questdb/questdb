@@ -209,6 +209,12 @@ public class WalTableUpdateDetails extends TableUpdateDetails {
         return isRenamedAtLookup;
     }
 
+    public void setAwaitBufferedCommit(boolean await) {
+        if (writerAPI != null) {
+            writerAPI.setAwaitBufferedCommit(await);
+        }
+    }
+
     public void setLastReportedSeqTxn(long seqTxn) {
         this.lastReportedSeqTxn = seqTxn;
     }

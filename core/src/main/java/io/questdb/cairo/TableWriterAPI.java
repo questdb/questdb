@@ -89,8 +89,8 @@ public interface TableWriterAPI extends Closeable {
 
     /**
      * Waits outside a shared role-switch fence for any table-level barrier required before
-     * executing a fenced operation (such as waiting for an exclusive table writer before a
-     * DDL command).
+     * executing a fenced operation (such as draining a write buffer or waiting for an
+     * exclusive table writer before a DDL command).
      */
     default void awaitPublicationReady() {
     }
@@ -192,13 +192,6 @@ public interface TableWriterAPI extends Closeable {
     @NotNull
     TableToken getTableToken();
 
-    /**
-     * Returns the native bytes that the uncommitted rows hold, or 0 for a writer without a byte limit.
-     */
-    default long getUncommittedBytes() {
-        return 0;
-    }
-
     long getUncommittedRowCount();
 
     /**
@@ -237,10 +230,10 @@ public interface TableWriterAPI extends Closeable {
     }
 
     /**
-     * Returns whether one more row may take the uncommitted rows over the writer's byte limit, which they share with
-     * {@code otherBytes} that other writers of the table hold. A commit past the limit fails and loses the rows.
+     * Returns whether one more row may take the uncommitted rows over the writer's transaction or
+     * write-buffer byte/row limit. A commit past the limit fails and loses the rows.
      */
-    default boolean isUncommittedBytesLimitNear(long otherBytes) {
+    default boolean isUncommittedBytesLimitNear() {
         return false;
     }
 
@@ -257,6 +250,14 @@ public interface TableWriterAPI extends Closeable {
     }
 
     void rollback();
+
+    /**
+     * When write buffering is active on this writer, controls whether {@link #commit()} waits for
+     * the flush that publishes the handed-off rows (so {@link #getLastSeqTxn()} reflects that flush
+     * immediately, e.g. for durable-ack QWP connections). Writers without write buffering ignore this.
+     */
+    default void setAwaitBufferedCommit(boolean await) {
+    }
 
     /**
      * Enables transaction-budget-aware retries for a producer whose existing
