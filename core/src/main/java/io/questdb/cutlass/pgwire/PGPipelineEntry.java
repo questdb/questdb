@@ -1052,28 +1052,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         rollbackPendingWriters(pendingWriters);
     }
 
-    static void rollbackPendingWriters(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters) {
-        try {
-            for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
-                // Closing a pooled writer rolls back uncommitted rows and expels distressed writers.
-                // Isolate per-writer close failures so every sibling writer still closes and callers
-                // keep their own error-reporting path (such as kaput() in commit() or outError()).
-                final TableWriterAPI w = pendingWriter.value;
-                if (w != null) {
-                    try {
-                        w.close();
-                    } catch (Throwable th) {
-                        LOG.error().$("could not roll back pending writer [table=").$(pendingWriter.key)
-                                .$(", ex=").$(th)
-                                .I$();
-                    }
-                }
-            }
-        } finally {
-            pendingWriters.clear();
-        }
-    }
-
     public void setErrorMessagePosition(int errorMessagePosition) {
         this.errorMessagePosition = errorMessagePosition;
     }
@@ -1146,6 +1124,28 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     @TestOnly
     public static void setSyncCommitObserver(Runnable observer) {
         syncCommitObserver = observer;
+    }
+
+    static void rollbackPendingWriters(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters) {
+        try {
+            for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
+                // Closing a pooled writer rolls back uncommitted rows and expels distressed writers.
+                // Isolate per-writer close failures so every sibling writer still closes and callers
+                // keep their own error-reporting path (such as kaput() in commit() or outError()).
+                final TableWriterAPI w = pendingWriter.value;
+                if (w != null) {
+                    try {
+                        w.close();
+                    } catch (Throwable th) {
+                        LOG.error().$("could not roll back pending writer [table=").$(pendingWriter.key)
+                                .$(", ex=").$(th)
+                                .I$();
+                    }
+                }
+            }
+        } finally {
+            pendingWriters.clear();
+        }
     }
 
     private static void fireParkedUpdateMintObserver() {
@@ -1251,6 +1251,26 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             recordSize += columnValueSize;
         }
         return recordSize;
+    }
+
+    private PGMessageProcessingException commitKaput(Throwable th) {
+        final boolean hadError = isError();
+        final PGMessageProcessingException ex = kaput();
+        if (!hadError) {
+            ex.put(th);
+        } else {
+            // msgSync() flushes an implicit batch even when the trailing statement already
+            // recorded an error. Suppress only a duplicate of that error; log and append
+            // distinct commit failures so rolled-back writes are never silently hidden.
+            final CharSequence msg = th instanceof FlyweightMessageContainer fmc
+                    ? fmc.getFlyweightMessage()
+                    : Misc.getMessageOrClassName(th);
+            if (!Chars.contains(errorMessageSink, msg)) {
+                LOG.error().$("implicit batch commit failed [ex=").$(th).I$();
+                errorMessageSink.putAscii("; ").put(msg);
+            }
+        }
+        return ex;
     }
 
     private void completePendingMessageOnError(SqlExecutionContext sqlExecutionContext, PGResponseSink utf8Sink)
@@ -1630,17 +1650,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     private boolean isTextFormat() {
         return msgBindSelectFormatCodeCount == 0 || (msgBindSelectFormatCodeCount == 1 && !msgBindSelectFormatCodes.get(0));
-    }
-
-    private PGMessageProcessingException commitKaput(Throwable th) {
-        final boolean hadError = isError();
-        final PGMessageProcessingException ex = kaput();
-        // Preserve the existing error when msgSync() flushes an implicit batch whose last
-        // statement already failed, rather than concatenating a second message onto it.
-        if (!hadError) {
-            ex.put(th);
-        }
-        return ex;
     }
 
     private PGMessageProcessingException kaput() {

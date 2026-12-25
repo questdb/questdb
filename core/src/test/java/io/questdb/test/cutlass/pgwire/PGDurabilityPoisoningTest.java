@@ -131,9 +131,9 @@ public class PGDurabilityPoisoningTest extends BasePGTest {
             connection.setAutoCommit(false);
             try (Statement st = connection.createStatement()) {
                 Assert.assertEquals(1, st.executeUpdate("INSERT INTO t_wal VALUES (1, '2026-01-01T00:00:00.000000Z')"));
-                // Parked UPDATE implicitly commits t_wal under ADAPTIVE, leaving pendingDurableSeqTxn >= 0
-                // on the still-parked, undistressed WalWriterTenant.
-                Assert.assertTrue(st.executeUpdate("UPDATE t_wal SET a = 2 WHERE a = 999") >= 0);
+                // Parked UPDATE commits t_wal's insert and sequences the UPDATE under ADAPTIVE,
+                // leaving pendingDurableSeqTxn >= 0 on the still-parked, undistressed WalWriterTenant.
+                Assert.assertEquals(2, st.executeUpdate("UPDATE t_wal SET a = 2 WHERE a = 999"));
                 Assert.assertEquals(1, st.executeUpdate("INSERT INTO t_other_1 VALUES (1, '2026-01-01T00:00:00.000000Z')"));
                 Assert.assertEquals(1, st.executeUpdate("INSERT INTO t_other_2 VALUES (1, '2026-01-01T00:00:00.000000Z')"));
             }
@@ -186,7 +186,7 @@ public class PGDurabilityPoisoningTest extends BasePGTest {
                 // Case 1: explicit COMMIT on poisoned ADAPTIVE engine with parked WalWriter (pendingDurableSeqTxn >= 0)
                 // and two sibling non-WAL writers. Neither sibling may leak regardless of hash map iteration order.
                 Assert.assertEquals(1, st.executeUpdate("INSERT INTO t_wal VALUES (1, '2026-01-01T00:00:00.000000Z')"));
-                Assert.assertTrue(st.executeUpdate("UPDATE t_wal SET a = 2 WHERE a = 999") >= 0);
+                Assert.assertEquals(2, st.executeUpdate("UPDATE t_wal SET a = 2 WHERE a = 999"));
                 Assert.assertEquals(1, st.executeUpdate("INSERT INTO t_other_1 VALUES (1, '2026-01-01T00:00:00.000000Z')"));
                 Assert.assertEquals(1, st.executeUpdate("INSERT INTO t_other_2 VALUES (1, '2026-01-01T00:00:00.000000Z')"));
                 Assert.assertEquals(baseBusyWriters + 2, engine.getBusyWriterCount());
@@ -211,7 +211,7 @@ public class PGDurabilityPoisoningTest extends BasePGTest {
 
                 // Case 2: parked UPDATE on t_wal on poisoned ADAPTIVE engine with sibling non-WAL writers.
                 Assert.assertEquals(1, st.executeUpdate("INSERT INTO t_wal VALUES (3, '2026-01-02T00:00:00.000000Z')"));
-                Assert.assertTrue(st.executeUpdate("UPDATE t_wal SET a = 4 WHERE a = 999") >= 0);
+                Assert.assertEquals(4, st.executeUpdate("UPDATE t_wal SET a = 4 WHERE a = 999"));
                 Assert.assertEquals(1, st.executeUpdate("INSERT INTO t_other_1 VALUES (2, '2026-01-02T00:00:00.000000Z')"));
                 Assert.assertEquals(1, st.executeUpdate("INSERT INTO t_other_2 VALUES (2, '2026-01-02T00:00:00.000000Z')"));
 
@@ -305,6 +305,50 @@ public class PGDurabilityPoisoningTest extends BasePGTest {
     }
 
     @Test
+    public void testAutocommitBatchWithDistinctTrailingErrorSurfacesCommitFailure() throws Exception {
+        assertWithPgServer(CONN_AWARE_SIMPLE, (connection, _, _, _) -> {
+            execute("CREATE TABLE t_distinct (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final int baseBusyWriters = engine.getBusyWriterCount();
+
+            engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                if (factoryType == PoolListener.SRC_WRITER
+                        && (event == PoolListener.EV_GET || event == PoolListener.EV_CREATE)
+                        && tableToken != null
+                        && "t_distinct".equals(tableToken.getTableName())
+                        && !engine.isDurabilityFailed()) {
+                    Assert.assertNotNull(poisonEngine());
+                }
+            });
+            try (Statement st = connection.createStatement()) {
+                try {
+                    st.execute(
+                            "INSERT INTO t_distinct VALUES (1, '2026-01-01T00:00:00.000000Z');" +
+                                    "SELECT * FROM does_not_exist;"
+                    );
+                    Assert.fail("autocommit batch with trailing error and poisoned commit must fail");
+                } catch (SQLException e) {
+                    final String msg = e.getMessage();
+                    TestUtils.assertContains(msg, "table does not exist");
+                    TestUtils.assertContains(msg, "; " + DURABILITY_POISONED_MSG);
+                }
+                Assert.assertEquals(baseBusyWriters, engine.getBusyWriterCount());
+            } finally {
+                engine.setPoolListener(null);
+                engine.resetDurabilityFailure();
+            }
+
+            assertQuery("SELECT count() FROM t_distinct")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+        }, SYNC_MODE_SETUP);
+    }
+
+    @Test
     public void testCommitPrecedenceOverReadOnlyMidLoopPoisonAndRollbackIsolation() throws Exception {
         assertMemoryLeak(() -> {
             final String dir = temp.newFolder().getAbsolutePath();
@@ -379,10 +423,36 @@ public class PGDurabilityPoisoningTest extends BasePGTest {
                 Assert.assertEquals(0, pendingWriters.size());
             }
 
-            // Verify tryAcquireRoleSwitchPrimaryWriteLock() refusal uses commitKaput() without
-            // overwriting a pre-existing entry error and reports read-only on a fresh entry.
+            // Verify all five commitKaput() refusal sites handle both duplicate-error suppression
+            // and distinct-error preservation (with "; " separator and intact error position):
+            // 1. Early durability failure
             final String dir3 = temp.newFolder().getAbsolutePath();
-            try (CairoEngine lockRefusingEngine = new CairoEngine(syncConfig(dir3), false) {
+            try (CairoEngine poisonedEngine = new CairoEngine(syncConfig(dir3), false)) {
+                Assert.assertNotNull(poisonedEngine.poisonOnDataSyncFailure(
+                        CairoException.dataSyncFailureCarry(5, "fsync").put("injected EIO")
+                ));
+                assertCommitKaputDuplicateAndDistinct(
+                        poisonedEngine,
+                        DURABILITY_POISONED_MSG + " [operation=fsync, errno=5, message=injected EIO]",
+                        null,
+                        11
+                );
+            }
+
+            // 2. Early-out isReadOnlyMode()
+            final String dir4 = temp.newFolder().getAbsolutePath();
+            try (CairoEngine earlyReadOnlyEngine = new CairoEngine(syncConfig(dir4), false) {
+                @Override
+                public boolean isReadOnlyMode() {
+                    return true;
+                }
+            }) {
+                assertCommitKaputDuplicateAndDistinct(earlyReadOnlyEngine, "replica access is read-only", null, 13);
+            }
+
+            // 3. tryAcquireRoleSwitchPrimaryWriteLock() refusal (fresh + duplicate + distinct)
+            final String dir5 = temp.newFolder().getAbsolutePath();
+            try (CairoEngine lockRefusingEngine = new CairoEngine(syncConfig(dir5), false) {
                 @Override
                 public boolean tryAcquireRoleSwitchPrimaryWriteLock() {
                     return false;
@@ -405,18 +475,40 @@ public class PGDurabilityPoisoningTest extends BasePGTest {
                 Assert.assertEquals(1, closeCount.get());
                 Assert.assertEquals(0, pendingWriters.size());
 
-                pendingWriters.put(t1, proxyWriter(t1, commitCount, closeCount, null, null));
-                final PGPipelineEntry erroredEntry = new PGPipelineEntry(lockRefusingEngine);
-                erroredEntry.getErrorMessageSink().put("earlier statement error");
-                try {
-                    erroredEntry.commit(pendingWriters);
-                    Assert.fail("commit() must still throw PGMessageProcessingException on lock refusal");
-                } catch (PGMessageProcessingException e) {
-                    Assert.assertEquals("earlier statement error", e.getFlyweightMessage().toString());
+                assertCommitKaputDuplicateAndDistinct(lockRefusingEngine, "replica access is read-only", null, 17);
+            }
+
+            // 4. In-lock isReadOnlyMode() re-check (flips to read-only on 2nd call per commit)
+            final String dir6 = temp.newFolder().getAbsolutePath();
+            final AtomicInteger inLockReadOnlyCalls = new AtomicInteger();
+            try (CairoEngine inLockFlipEngine = new CairoEngine(syncConfig(dir6), false) {
+                @Override
+                public boolean isReadOnlyMode() {
+                    return (inLockReadOnlyCalls.incrementAndGet() % 2) == 0;
                 }
-                Assert.assertEquals(0, commitCount.get());
-                Assert.assertEquals(2, closeCount.get());
-                Assert.assertEquals(0, pendingWriters.size());
+            }) {
+                assertCommitKaputDuplicateAndDistinct(inLockFlipEngine, "replica access is read-only", null, 19);
+            }
+
+            // 5. Commit-loop catch (both non-FlyweightMessageContainer RuntimeException and CairoException)
+            final String dir7 = temp.newFolder().getAbsolutePath();
+            try (CairoEngine loopFailureEngine = new CairoEngine(syncConfig(dir7), false)) {
+                assertCommitKaputDuplicateAndDistinct(
+                        loopFailureEngine,
+                        "injected commit boom",
+                        () -> {
+                            throw new RuntimeException("injected commit boom");
+                        },
+                        23
+                );
+                assertCommitKaputDuplicateAndDistinct(
+                        loopFailureEngine,
+                        "injected cairo commit failure",
+                        () -> {
+                            throw CairoException.nonCritical().put("injected cairo commit failure");
+                        },
+                        29
+                );
             }
         });
     }
@@ -841,6 +933,105 @@ public class PGDurabilityPoisoningTest extends BasePGTest {
                             10
                             """);
         }, SYNC_MODE_SETUP);
+    }
+
+    @Test
+    public void testMidTransactionParkedWalUpdatePoisonBeatsValidateError() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED_LIMITED, (connection, _, _, _) -> {
+            execute("CREATE TABLE t_wal_val (a INT, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final int baseBusyWalWriters = engine.getBusyWalWriterCount();
+
+            connection.setAutoCommit(false);
+            try (
+                    Statement st = connection.createStatement();
+                    PreparedStatement upd = connection.prepareStatement("UPDATE t_wal_val SET a = 20 WHERE s ~ ?")
+            ) {
+                // Positive control on a healthy engine: invalid regex in ? fails inside updateOperation.validate().
+                Assert.assertEquals(1, st.executeUpdate("INSERT INTO t_wal_val VALUES (1, 'abc', '2026-01-01T00:00:00.000000Z')"));
+                Assert.assertEquals(baseBusyWalWriters + 1, engine.getBusyWalWriterCount());
+                upd.setString(1, "[");
+                try {
+                    upd.executeUpdate();
+                    Assert.fail("invalid regex bind parameter must fail inside updateOperation.validate()");
+                } catch (SQLException e) {
+                    TestUtils.assertContains(e.getMessage(), "Unclosed character class");
+                }
+                connection.rollback();
+                Assert.assertEquals(baseBusyWalWriters, engine.getBusyWalWriterCount());
+
+                // Poisoned engine with the same invalid regex bind parameter: msgExecuteUpdate()'s
+                // pre-validation durability guard must fail closed ahead of updateOperation.validate().
+                Assert.assertEquals(1, st.executeUpdate("INSERT INTO t_wal_val VALUES (2, 'def', '2026-01-02T00:00:00.000000Z')"));
+                Assert.assertEquals(baseBusyWalWriters + 1, engine.getBusyWalWriterCount());
+                Assert.assertNotNull(poisonEngine());
+                try {
+                    upd.setString(1, "[");
+                    try {
+                        upd.executeUpdate();
+                        Assert.fail("durability poisoning must fire ahead of updateOperation.validate()");
+                    } catch (SQLException e) {
+                        TestUtils.assertContains(e.getMessage(), DURABILITY_POISONED_MSG);
+                    }
+                    Assert.assertEquals(baseBusyWalWriters, engine.getBusyWalWriterCount());
+                } finally {
+                    engine.resetDurabilityFailure();
+                }
+                connection.rollback();
+            }
+            connection.setAutoCommit(true);
+
+            drainWalQueue();
+            assertQuery("SELECT count() FROM t_wal_val")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            0
+                            """);
+        }, SYNC_MODE_SETUP);
+    }
+
+    private static void assertCommitKaputDuplicateAndDistinct(
+            CairoEngine testEngine,
+            String expectedCommitMsg,
+            Runnable onCommit,
+            int errorPosition
+    ) {
+        final AtomicInteger commitCount = new AtomicInteger();
+        final AtomicInteger closeCount = new AtomicInteger();
+        final TableToken t1 = new TableToken("t1", "t1~1", null, 1, false, false, false);
+        final ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters = new ObjObjHashMap<>();
+
+        // Duplicate error: commitKaput() suppresses the repeated message and keeps position intact.
+        pendingWriters.put(t1, proxyWriter(t1, commitCount, closeCount, onCommit, null));
+        final PGPipelineEntry dupEntry = new PGPipelineEntry(testEngine);
+        dupEntry.getErrorMessageSink().put(expectedCommitMsg);
+        dupEntry.setErrorMessagePosition(errorPosition);
+        try {
+            dupEntry.commit(pendingWriters);
+            Assert.fail("commit() must throw PGMessageProcessingException on refusal");
+        } catch (PGMessageProcessingException e) {
+            Assert.assertEquals(expectedCommitMsg, e.getFlyweightMessage().toString());
+            Assert.assertEquals(errorPosition, dupEntry.getErrorMessagePosition());
+        }
+        Assert.assertEquals(1, closeCount.get());
+        Assert.assertEquals(0, pendingWriters.size());
+
+        // Distinct error: commitKaput() appends "; <commit failure>" and keeps original position intact.
+        pendingWriters.put(t1, proxyWriter(t1, commitCount, closeCount, onCommit, null));
+        final PGPipelineEntry distinctEntry = new PGPipelineEntry(testEngine);
+        distinctEntry.getErrorMessageSink().put("earlier statement error");
+        distinctEntry.setErrorMessagePosition(errorPosition);
+        try {
+            distinctEntry.commit(pendingWriters);
+            Assert.fail("commit() must throw PGMessageProcessingException on refusal");
+        } catch (PGMessageProcessingException e) {
+            Assert.assertEquals("earlier statement error; " + expectedCommitMsg, e.getFlyweightMessage().toString());
+            Assert.assertEquals(errorPosition, distinctEntry.getErrorMessagePosition());
+        }
+        Assert.assertEquals(2, closeCount.get());
+        Assert.assertEquals(0, pendingWriters.size());
     }
 
     private static void assertDurabilityPoisoned(Runnable action) {
