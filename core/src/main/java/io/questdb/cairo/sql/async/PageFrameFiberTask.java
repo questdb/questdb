@@ -166,16 +166,6 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
         this.unorderedFrameSequence = frameSequence;
     }
 
-    // Binds an unordered lane frame that a reducer fiber took after its batch was spent, see
-    // PageFrameReduceDispatcher.tryLaunchUnorderedLaneTask(). It holds no queue slot.
-    void ofUnorderedLane(int workerId, UnorderedPageFrameSequence<?> frameSequence, int frameIndex) {
-        this.workerId = workerId;
-        this.unorderedQueue = null;
-        this.unorderedSubSeq = null;
-        this.unorderedFrameIndex = frameIndex;
-        this.unorderedFrameSequence = frameSequence;
-    }
-
     @Override
     protected void onAbandoned() {
         cancelFrameSequence();
@@ -268,19 +258,8 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
         } else if (unorderedFrameSequence != null) {
             final RingQueue<UnorderedPageFrameReduceTask> queue = unorderedQueue;
             final MCSequence subSeq = unorderedSubSeq;
-            final UnorderedPageFrameSequence<?> firstFrameSequence = unorderedFrameSequence;
-            firstFrameSequence.enterReducerCancellationScope(false);
-            if (subSeq == null) {
-                final int laneFrame = unorderedFrameIndex;
-                unorderedFrameIndex = -1;
-                unorderedFrameSequence = null;
-                reduceUnorderedLane(laneFrame, firstFrameSequence);
-                return true;
-            }
-            reduceUnorderedLane(
-                    reduceUnorderedFrame(unorderedFrameIndex, firstFrameSequence),
-                    firstFrameSequence
-            );
+            unorderedFrameSequence.enterReducerCancellationScope(false);
+            reduceUnorderedFrame(unorderedFrameIndex, unorderedFrameSequence);
             while (!hasNoPendingTasks(subSeq) && batch.shouldContinue()) {
                 final long cursor;
                 while (true) {
@@ -312,7 +291,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                 unorderedFrameSequence = frameSequence;
                 frameSequence.enterReducerCancellationScope(false);
                 batch.switchTo(frameSequence.getDispatchContext());
-                reduceUnorderedLane(reduceUnorderedFrame(frameIndex, frameSequence), frameSequence);
+                reduceUnorderedFrame(frameIndex, frameSequence);
             }
         }
         return true;
@@ -487,17 +466,7 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
         }
     }
 
-    private void endUnorderedFrame(int frameIndex, UnorderedPageFrameSequence<?> frameSequence) {
-        try {
-            frameSequence.onQueuedFrameDone(frameIndex);
-        } finally {
-            dispatcher.signalProgress(frameSequence);
-        }
-    }
-
-    private int reduceUnorderedFrame(int frameIndex, UnorderedPageFrameSequence<?> frameSequence) {
-        int nextFrame = -1;
-        boolean isLaneContinued = true;
+    private void reduceUnorderedFrame(int frameIndex, UnorderedPageFrameSequence<?> frameSequence) {
         this.unorderedFrameIndex = frameIndex;
         this.unorderedFrameSequence = frameSequence;
         batch.addRows(frameSequence.getFrameRowCount(frameIndex));
@@ -517,7 +486,6 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
                         .I$();
             }
             if (th instanceof Error error) {
-                isLaneContinued = false;
                 throw error;
             }
         } finally {
@@ -526,26 +494,12 @@ final class PageFrameFiberTask extends FiberTask implements QuietCloseable {
             try {
                 MemoryTracker.detachResourceMemoryCurrentThread();
             } finally {
-                if (isLaneContinued) {
-                    nextFrame = frameSequence.nextLaneFrame(frameIndex);
-                }
-                if (nextFrame < 0) {
-                    endUnorderedFrame(frameIndex, frameSequence);
+                try {
+                    frameSequence.onQueuedFrameDone(frameIndex);
+                } finally {
+                    dispatcher.signalProgress(frameSequence);
                 }
             }
-        }
-        return nextFrame;
-    }
-
-    private void reduceUnorderedLane(int laneFrame, UnorderedPageFrameSequence<?> frameSequence) {
-        while (laneFrame > -1) {
-            if (!batch.shouldContinue() && dispatcher.tryLaunchUnorderedLaneTask(workerId, frameSequence, laneFrame)) {
-                return;
-            }
-            unorderedFrameIndex = laneFrame;
-            unorderedFrameSequence = frameSequence;
-            batch.switchTo(frameSequence.getDispatchContext());
-            laneFrame = reduceUnorderedFrame(laneFrame, frameSequence);
         }
     }
 

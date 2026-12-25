@@ -145,10 +145,6 @@ public class GroupByMapFragment implements QuietCloseable {
     }
 
     public Map reopenMap() {
-        return reopenMap(groupByFunctionsUpdater);
-    }
-
-    public Map reopenMap(GroupByFunctionsUpdater updater) {
         if (!map.isOpen()) {
             final boolean owner = slotId == -1;
             int keyCapacity = targetKeyCapacity(configuration, workerCount, ownerStats, owner);
@@ -157,7 +153,7 @@ public class GroupByMapFragment implements QuietCloseable {
             map.reopen(keyCapacity, heapSize);
             try {
                 // Set up the empty value pattern used by the batched dispatch path.
-                map.setBatchEmptyValue(updater);
+                map.setBatchEmptyValue(groupByFunctionsUpdater);
             } catch (Throwable th) {
                 map.close();
                 throw th;

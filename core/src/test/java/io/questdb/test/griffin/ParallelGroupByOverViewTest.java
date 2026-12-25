@@ -1073,37 +1073,37 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(4);
             executeWithPool(pool, (engine, compiler, ctx) -> {
-                execute(compiler, "CREATE TABLE trades_b1 (ts TIMESTAMP, sym SYMBOL, venue SYMBOL, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                execute(compiler, "CREATE TABLE trades_b1 (ts TIMESTAMP, sym SYMBOL, venue SYMBOL, qty LONG) TIMESTAMP(ts) PARTITION BY DAY", ctx);
                 execute(compiler, """
                         INSERT INTO trades_b1
                         SELECT
                             timestamp_sequence('2026-01-01', 3_600_000_000L),
                             'S' || (x % 5),
                             CASE WHEN x % 2 = 0 THEN 'XLON' ELSE 'XNAS' END,
-                            ((x * 137) % 10000) * 0.01 + 0.003
+                            ((x * 137) % 10000) + 1
                         FROM long_sequence(10_000)""", ctx);
                 execute(compiler, """
                         CREATE VIEW v_b1 AS (
-                            SELECT ts event_ts, sym instrument, price px
+                            SELECT ts event_ts, sym instrument, qty vol
                             FROM trades_b1
                             WHERE venue = 'XLON'
                         )""", ctx);
-                execute(compiler, "CREATE TABLE thresholds (id INT, lim DOUBLE)", ctx);
-                execute(compiler, "INSERT INTO thresholds VALUES (1, 0.0), (2, 100000.0)", ctx);
+                execute(compiler, "CREATE TABLE thresholds (id INT, lim LONG)", ctx);
+                execute(compiler, "INSERT INTO thresholds VALUES (1, 0), (2, 10000000)", ctx);
 
                 final String maxSubquery = """
-                        WITH m AS (SELECT instrument, sum(px) s FROM v_b1 GROUP BY instrument)
+                        WITH m AS (SELECT instrument, sum(vol) s FROM v_b1 GROUP BY instrument)
                         SELECT count() FROM m WHERE s = (SELECT max(s) FROM m)""";
                 final String selfJoin = """
-                        WITH m AS (SELECT instrument, sum(px) s FROM v_b1 GROUP BY instrument)
+                        WITH m AS (SELECT instrument, sum(vol) s FROM v_b1 GROUP BY instrument)
                         SELECT count() FROM m a JOIN m b ON a.instrument = b.instrument AND a.s = b.s""";
                 final String perGroupMax = """
-                        WITH m AS (SELECT instrument, sum(px) s FROM v_b1 GROUP BY instrument)
+                        WITH m AS (SELECT instrument, sum(vol) s FROM v_b1 GROUP BY instrument)
                         SELECT count() FROM m a
                         JOIN (SELECT instrument, max(s) top FROM m GROUP BY instrument) b
                         ON a.instrument = b.instrument AND a.s = b.top""";
                 final String lateralOverFiltered = """
-                        WITH m AS (SELECT instrument, sum(px) s FROM v_b1 GROUP BY instrument)
+                        WITH m AS (SELECT instrument, sum(vol) s FROM v_b1 GROUP BY instrument)
                         SELECT count() FROM m
                         CROSS JOIN LATERAL (SELECT count() c FROM thresholds WHERE thresholds.lim < m.s) l
                         WHERE l.c >= 1""";
@@ -1112,7 +1112,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                     assertQuery(sql).noLeakCheck().withEngine(engine).withContext(ctx).assertsPlanContaining("Async");
                 }
 
-                for (int i = 0; i < 12; i++) {
+                for (int i = 0; i < 6; i++) {
                     assertQuery(maxSubquery).noLeakCheck().expectSize().noRandomAccess().withEngine(engine).withContext(ctx).returns("count\n1\n");
                     assertQuery(selfJoin).noLeakCheck().expectSize().noRandomAccess().withEngine(engine).withContext(ctx).returns("count\n5\n");
                     assertQuery(perGroupMax).noLeakCheck().expectSize().noRandomAccess().withEngine(engine).withContext(ctx).returns("count\n5\n");

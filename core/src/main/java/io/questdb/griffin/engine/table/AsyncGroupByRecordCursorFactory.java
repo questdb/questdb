@@ -128,7 +128,6 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
                     hasFilter ? FILTER_AND_AGGREGATE : AGGREGATE,
                     workerCount
             );
-            this.frameSequence.setLaneCount(workerCount + 1);
             this.cursor = new AsyncGroupByRecordCursor(engine, messageBus, recordFunctions);
             this.workerCount = workerCount;
         } catch (Throwable th) {
@@ -289,15 +288,9 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         final AsyncFilterContext filterCtx = atom.getFilterContext();
         final PageFrameMemoryPool frameMemoryPool = filterCtx.getMemoryPool(slotId);
 
-        final int laneCount = frameSequence.getLaneCount();
-        assert laneCount > 0;
-        final int laneSlot = (frameIndex % laneCount) - 1;
         final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
-        final GroupByMapFragment fragment = atom.getFragment(laneSlot);
+        final GroupByMapFragment fragment = atom.getFragment(slotId);
         final RecordSink mapSink = atom.getMapSink(slotId);
-        if (slotId != laneSlot) {
-            atom.bindLaneAllocator(slotId, laneSlot);
-        }
         // navigateTo() decodes the frame and can throw, so it must sit inside the try that
         // releases the slot, see PerWorkerLocks.acquireSlot().
         try {
@@ -319,19 +312,16 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             long baseRowId = record.getRowId();
 
             if (fragment.isNotSharded()) {
-                aggregateNonShardedBatched(record, frameRowCount, baseRowId, atom, slotId, functionUpdater, fragment, mapSink);
+                aggregateNonShardedBatched(record, frameRowCount, baseRowId, atom, slotId, fragment, mapSink);
             } else {
                 aggregateSharded(record, frameRowCount, baseRowId, functionUpdater, fragment, mapSink);
             }
 
-            atom.maybeEnableSharding(fragment, slotId);
+            atom.maybeEnableSharding(fragment);
         } catch (Throwable th) {
             frameSequence.onReducerError(th);
             throw th;
         } finally {
-            if (slotId != laneSlot) {
-                atom.bindLaneAllocator(slotId, slotId);
-            }
             try {
                 frameMemoryPool.releaseDecodedFrameBuffers();
             } finally {
@@ -348,7 +338,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             GroupByMapFragment fragment,
             RecordSink mapSink
     ) {
-        final Map map = fragment.reopenMap(functionUpdater);
+        final Map map = fragment.reopenMap();
         for (long p = 0, n = rows.size(); p < n; p++) {
             long r = rows.get(p);
             record.setFilteredRowIndex(r, p);
@@ -370,11 +360,10 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             long baseRowId,
             AsyncGroupByAtom atom,
             int slotId,
-            GroupByFunctionsUpdater functionUpdater,
             GroupByMapFragment fragment,
             RecordSink mapSink
     ) {
-        final Map map = fragment.reopenMap(functionUpdater);
+        final Map map = fragment.reopenMap();
         final ObjList<GroupByFunction> functions = atom.getGroupByFunctions(slotId);
         final DirectLongList batchList = atom.getBatchList(slotId);
         final FlyweightPackedMapValue mapValue = atom.getBatchMapValue(slotId);
@@ -437,11 +426,10 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             long baseRowId,
             AsyncGroupByAtom atom,
             int slotId,
-            GroupByFunctionsUpdater functionUpdater,
             GroupByMapFragment fragment,
             RecordSink mapSink
     ) {
-        final Map map = fragment.reopenMap(functionUpdater);
+        final Map map = fragment.reopenMap();
         final ObjList<GroupByFunction> functions = atom.getGroupByFunctions(slotId);
         final DirectLongList batchList = atom.getBatchList(slotId);
         final FlyweightPackedMapValue mapValue = atom.getBatchMapValue(slotId);
@@ -505,12 +493,6 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         @SuppressWarnings("unchecked") final AsyncGroupByAtom atom = ((UnorderedPageFrameSequence<AsyncGroupByAtom>) frameSequence).getAtom();
         final int slotId = atom.maybeAcquire(workerId, stealingFrameSequence == frameSequence, circuitBreaker);
         final AsyncFilterContext filterCtx = atom.getFilterContext();
-        final int laneCount = frameSequence.getLaneCount();
-        assert laneCount > 0;
-        final int laneSlot = (frameIndex % laneCount) - 1;
-        if (slotId != laneSlot) {
-            atom.bindLaneAllocator(slotId, laneSlot);
-        }
         try {
             if (!frameSequence.isActive()) {
                 return;
@@ -519,7 +501,7 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
             atom.resetLocalStats(slotId);
             final DirectLongList rows = filterCtx.getFilteredRows(slotId);
             final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
-            final GroupByMapFragment fragment = atom.getFragment(laneSlot);
+            final GroupByMapFragment fragment = atom.getFragment(slotId);
             final RecordSink mapSink = atom.getMapSink(slotId);
             if (atom.isSharded()) {
                 fragment.shard();
@@ -529,19 +511,16 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
                 if (record instanceof PageFrameFilteredMemoryRecord) {
                     aggregateFilteredNonSharded(record, rows, baseRowId, functionUpdater, fragment, mapSink);
                 } else {
-                    aggregateFilteredNonShardedBatched(record, rows, baseRowId, atom, slotId, functionUpdater, fragment, mapSink);
+                    aggregateFilteredNonShardedBatched(record, rows, baseRowId, atom, slotId, fragment, mapSink);
                 }
             } else {
                 aggregateFilteredSharded(record, rows, baseRowId, functionUpdater, fragment, mapSink);
             }
-            atom.maybeEnableSharding(fragment, slotId);
+            atom.maybeEnableSharding(fragment);
         } catch (Throwable th) {
             frameSequence.onReducerError(th);
             throw th;
         } finally {
-            if (slotId != laneSlot) {
-                atom.bindLaneAllocator(slotId, slotId);
-            }
             try {
                 filterCtx.getMemoryPool(slotId).releaseDecodedFrameBuffers();
             } finally {
