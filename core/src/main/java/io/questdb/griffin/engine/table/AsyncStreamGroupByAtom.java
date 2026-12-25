@@ -64,9 +64,11 @@ import org.jetbrains.annotations.TestOnly;
 import static io.questdb.griffin.engine.table.GroupByMapFragment.NUM_SHARDS;
 
 public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner, GroupByShardMerger {
+    private static final long DEFAULT_RESULT_BYTE_BUDGET = 128L * 1024 * 1024;
     // The span flags of a frame's segments, see frameSegments.
     private static final long FIRST_KEY_IN_SPAN = 1;
     private static final long LAST_KEY_IN_SPAN = 2;
+    private static final long MIN_RESULT_BYTE_BUDGET = 4L * 1024 * 1024;
     private static final int SEGMENT_COUNT = 0;
     private static final int SEGMENT_FIRST_KEY = 1;
     private static final int SEGMENT_LAST_KEY = 2;
@@ -109,9 +111,12 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
     // threads that reduce frames, the workers and the owner. A worker that ends a frame reduces the next frame of its
     // lane itself, see PageFrameSequence.stagedTasks, so a lane does not wait for the owner to dispatch its frames.
     private final ObjList<SpanMaps> spanMaps;
+    private final long stateRowBytes;
     private final ArrayColumnTypes stateTypes;
     private final GroupByFunctionsUpdater updater;
     private final FlyweightPackedMapValue value;
+    private long lastFrameResultBytes;
+    private long lastFrameRowCount;
     private MemoryTracker memoryTracker;
     private int shardMergeCount;
     private int spanMapMergeCount;
@@ -163,6 +168,7 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
             final Class<? extends GroupByFunctionsUpdater> updaterClass = GroupByFunctionsUpdaterFactory.getInstanceClass(asm, groupByFunctions.size());
             updater = GroupByFunctionsUpdaterFactory.getInstance(updaterClass, groupByFunctions);
             value = new FlyweightPackedMapValue(stateTypes);
+            stateRowBytes = Math.max(Long.BYTES, ((value.getSizeInBytes() + 7L) / 8L) * Long.BYTES);
             perWorkerValues = new ObjList<>(workerCount);
             perWorkerUpdaters = new ObjList<>(workerCount);
             for (int i = 0; i < workerCount; i++) {
@@ -207,6 +213,8 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
 
     @Override
     public void clear() {
+        lastFrameResultBytes = 0;
+        lastFrameRowCount = 0;
         releaseAllResults();
         Throwable th = closeMaps(null);
         th = Misc.clearBestEffort(th, filterContext);
@@ -264,7 +272,58 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
 
     // A LIMIT that the first frame satisfies keeps the small window, which holds a frame for each worker and the owner.
     public int getDispatchLimit(int collectedFrameCount) {
-        return collectedFrameCount == 0 ? Math.min(initialDispatchLimit, frameRecords.size()) : frameRecords.size();
+        return getDispatchLimit(collectedFrameCount, 0);
+    }
+
+    public int getDispatchLimit(int collectedFrameCount, long nextFrameRows) {
+        final int maxDispatchLimit = frameRecords.size();
+        final int initialCap = Math.min(initialDispatchLimit, maxDispatchLimit);
+        final long budget = getResultByteBudget();
+        if (collectedFrameCount == 0) {
+            if (nextFrameRows <= 0) {
+                return initialCap;
+            }
+            final long maxRowsForBudget = budget / stateRowBytes;
+            final int worstFrames = (int) Math.max(1L, Math.min(initialCap, maxRowsForBudget / nextFrameRows));
+            if ((memoryTracker == null || memoryTracker.getLimit() <= 0) && worstFrames < 2) {
+                return Math.min(initialCap, 2);
+            }
+            return worstFrames;
+        }
+        if (lastFrameResultBytes <= 0) {
+            return maxDispatchLimit;
+        }
+        final long estimatedFrameBytes;
+        if (nextFrameRows > lastFrameRowCount && lastFrameRowCount > 0) {
+            final double bytesPerRow = (double) lastFrameResultBytes / lastFrameRowCount;
+            final double scaled = Math.ceil(bytesPerRow * nextFrameRows);
+            estimatedFrameBytes = scaled >= budget ? budget : Math.max(lastFrameResultBytes, (long) scaled);
+        } else {
+            estimatedFrameBytes = lastFrameResultBytes;
+        }
+        return (int) Math.max(1L, Math.min(maxDispatchLimit, budget / Math.max(1L, estimatedFrameBytes)));
+    }
+
+    public boolean isLocalPrefixAllowed() {
+        return initialDispatchLimit < Integer.MAX_VALUE;
+    }
+
+    public void recordFrameResultBytes(int frameIndex, long frameRowCount) {
+        final int slot = frameIndex % frameRecords.size();
+        long bytes = 0;
+        final DirectLongList values = frameValues.getQuick(slot);
+        if (values != null) {
+            bytes += values.size() * Long.BYTES;
+        }
+        final RecordChain records = frameRecords.getQuick(slot);
+        if (records != null) {
+            bytes += records.getAppendOffset();
+        }
+        if (spanMaps != null) {
+            bytes += spanMaps.getQuick(frameIndex % spanMaps.size()).estimatedOpenBytes(stateRowBytes);
+        }
+        lastFrameResultBytes = bytes;
+        lastFrameRowCount = frameRowCount;
     }
 
     public ObjList<GroupByFunction> getFunctions(int slot) {
@@ -427,6 +486,9 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
 
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+        memoryTracker = executionContext.getMemoryTracker();
+        lastFrameResultBytes = 0;
+        lastFrameRowCount = 0;
         if (filterContext != null) {
             filterContext.initFilters(symbolTableSource, executionContext);
         }
@@ -450,7 +512,6 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
         }
         if (ownerMap != null) {
             try {
-                memoryTracker = executionContext.getMemoryTracker();
                 ownerMap.reopen(memoryTracker);
                 collectorMap.reopen(memoryTracker);
                 for (int i = 0, n = perWorkerMaps.size(); i < n; i++) {
@@ -568,6 +629,8 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
     }
 
     public void toTop() {
+        lastFrameResultBytes = 0;
+        lastFrameRowCount = 0;
         releaseAllResults();
         if (filterContext != null) {
             filterContext.toTop();
@@ -623,6 +686,14 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
             }
         }
         return th;
+    }
+
+    private long getResultByteBudget() {
+        final MemoryTracker tracker = memoryTracker;
+        if (tracker != null && tracker.getLimit() > 0) {
+            return Math.min(DEFAULT_RESULT_BYTE_BUDGET, Math.max(MIN_RESULT_BYTE_BUDGET, tracker.getLimit() / 4));
+        }
+        return DEFAULT_RESULT_BYTE_BUDGET;
     }
 
     // Merges the second half of a bucket's span maps, which the caller sorts largest first, into the first half, a pair per task.
@@ -700,6 +771,18 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
             freeMaps.clear();
             freeMaps.addAll(maps);
             return th;
+        }
+
+        private synchronized long estimatedOpenBytes(long stateRowBytes) {
+            final long maxKeys = DEFAULT_RESULT_BYTE_BUDGET / stateRowBytes;
+            long totalKeys = 0;
+            for (int i = 0, n = openMaps.size(); i < n; i++) {
+                totalKeys += openMaps.getQuick(i).size();
+                if (totalKeys >= maxKeys) {
+                    return DEFAULT_RESULT_BYTE_BUDGET;
+                }
+            }
+            return totalKeys * stateRowBytes;
         }
 
         private synchronized int getKeyCapacity() {

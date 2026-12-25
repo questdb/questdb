@@ -73,6 +73,7 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     private final SOUnboundedCountDownLatch postAggregationDoneLatch = new SOUnboundedCountDownLatch();
     private final AtomicInteger postAggregationStartedCounter = new AtomicInteger();
     private final VirtualRecord record;
+    private final int rampStartRowCount;
     private final StreamGroupByMap segmentMap;
     private final FlyweightPackedMapValue source;
     private final IntList spanLanes = new IntList();
@@ -89,9 +90,11 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     private StreamGroupByMap emitMap;
     private int emitShardIndex;
     private ObjList<Map> emitShards;
+    private boolean filterPoolsInitialized;
     private int frameIndex = -1;
     private int frameLimit = -1;
     private PageFrameSequence<AsyncStreamGroupByAtom> frameSequence;
+    private boolean hasLimitAbove;
     private boolean hasOpenKey;
     private boolean hasOpenSpans;
     // The task whose frame the cursor reads, from nextFrame() to collect().
@@ -102,8 +105,8 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     private boolean isFirstKeyInSpanPending;
     private boolean isOpenCollected;
     private boolean isShardMerged;
+    private long locallyReducedRowCount;
     private long openKey;
-    private boolean prepared;
     private long resultOffset;
     private RecordChain resultRecords;
     private DirectLongList results;
@@ -114,11 +117,13 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
             ColumnTypes stateTypes,
             ObjList<Function> functions,
             StreamGroupByMap segmentMap,
-            WorkStealingStrategy workStealingStrategy
+            WorkStealingStrategy workStealingStrategy,
+            int rampStartRowCount
     ) {
         this.messageBus = messageBus;
         this.workStealingStrategy = workStealingStrategy;
         this.segmentMap = segmentMap;
+        this.rampStartRowCount = rampStartRowCount;
         postAggregationCircuitBreaker = new PostAggregationCircuitBreaker(engine);
         keyIndex = stateTypes.getColumnCount() - 1;
         isIntKey = stateTypes.getColumnType(keyIndex) == ColumnType.INT;
@@ -139,7 +144,7 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
                     frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
                 }
                 collect();
-                if (prepared) {
+                if (frameSequence.getFrameCount() > 0) {
                     frameSequence.await();
                 }
                 frameSequence.reset();
@@ -157,6 +162,11 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
             memory.close();
             Function.cursorClosed(nonGroupByFunctions);
         }
+    }
+
+    @Override
+    public void expectLimitedIteration() {
+        hasLimitAbove = true;
     }
 
     @Override
@@ -193,10 +203,14 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     @Override
     public void toTop() {
         collect();
+        if (!done && frameSequence.getFrameCount() > 0) {
+            frameSequence.cancel(SqlExecutionCircuitBreaker.STATE_OK);
+        }
         frameSequence.toTop();
         frameSequence.getAtom().toTop();
         releaseSpanMaps();
         frameIndex = -1;
+        locallyReducedRowCount = 0;
         done = false;
         resetSegments();
     }
@@ -204,7 +218,10 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     void of(PageFrameSequence<AsyncStreamGroupByAtom> frameSequence, SqlExecutionContext executionContext) throws SqlException {
         this.frameSequence = frameSequence;
         circuitBreaker = executionContext.getCircuitBreaker();
-        prepared = done = false;
+        filterPoolsInitialized = false;
+        hasLimitAbove = false;
+        locallyReducedRowCount = 0;
+        done = false;
         frameIndex = frameLimit = -1;
         heldTaskIndex = -1;
         results = null;
@@ -375,7 +392,9 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     // Frees the atom slot of the frame that nextFrame() returned, once the cursor has read its output.
     private void collect() {
         if (heldTaskIndex >= 0) {
-            frameSequence.getAtom().releaseResults(frameIndex);
+            final AsyncStreamGroupByAtom atom = frameSequence.getAtom();
+            atom.recordFrameResultBytes(frameIndex, frameSequence.getFrameRowCount(frameIndex));
+            atom.releaseResults(frameIndex);
             frameSequence.collect(heldTaskIndex, false);
             heldTaskIndex = -1;
         }
@@ -529,22 +548,53 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
         return true;
     }
 
-    // Returns the next frame in scan order once it is reduced, or -1 after the last one. The frame stays held until
-    // the next call, toTop() or close().
-    private int nextFrame() {
-        collect();
-        if (!prepared) {
-            frameSequence.prepareForDispatch();
+    private void initFilterMemoryPools() {
+        if (!filterPoolsInitialized) {
             final AsyncFilterContext filterContext = frameSequence.getAtom().getFilterContext();
             if (filterContext != null) {
                 filterContext.initMemoryPools(frameSequence.getPageFrameAddressCache(), frameSequence.getMemoryTracker());
             }
-            prepared = true;
+            filterPoolsInitialized = true;
+        }
+    }
+
+    private boolean isReducedLocally() {
+        return rampStartRowCount > 0
+                && hasLimitAbove
+                && frameSequence.getAtom().isLocalPrefixAllowed()
+                && locallyReducedRowCount < rampStartRowCount;
+    }
+
+    // Returns the next frame in scan order once it is reduced, or -1 after the last one. The frame stays held until
+    // the next call, toTop() or close().
+    private int nextFrame() {
+        collect();
+        final AsyncStreamGroupByAtom atom = frameSequence.getAtom();
+        if (!frameSequence.isReadyToDispatch()) {
+            initFilterMemoryPools();
+            if (isReducedLocally()) {
+                if (frameSequence.getFrameCount() == 0) {
+                    frameSequence.rampUpFrameSizes(rampStartRowCount, true);
+                }
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                final long taskIndex = frameSequence.nextLocal(false);
+                frameLimit = frameSequence.getFrameCount() - 1;
+                if (taskIndex >= 0) {
+                    heldTaskIndex = (int) taskIndex;
+                    frameIndex = frameSequence.getTaskFirstFrame(heldTaskIndex);
+                    locallyReducedRowCount += frameSequence.getFrameRowCount(frameIndex);
+                    return frameIndex;
+                }
+                assert taskIndex == -2;
+                return -1;
+            }
+            frameSequence.prepareForDispatch();
             frameLimit = frameSequence.getFrameCount() - 1;
         }
         while (frameIndex < frameLimit) {
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-            final long taskIndex = frameSequence.next(frameSequence.getAtom().getDispatchLimit(frameIndex + 1), false);
+            final long nextFrameRows = frameSequence.getFrameRowCount(frameIndex + 1);
+            final long taskIndex = frameSequence.next(atom.getDispatchLimit(frameIndex + 1, nextFrameRows), false);
             if (taskIndex >= 0) {
                 heldTaskIndex = (int) taskIndex;
                 // A stream GROUP BY task holds a single frame.

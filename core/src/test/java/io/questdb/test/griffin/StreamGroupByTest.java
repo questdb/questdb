@@ -4283,6 +4283,212 @@ public class StreamGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFineBucketDispatchBoundedUnderQueryMemoryLimit() throws Exception {
+        Assume.assumeTrue(parallel && workers > 0);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 32);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 50_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 50_000);
+        // Tight per-query limit (12 MiB) where 32 in-flight frames of 50k 1-row buckets * 72 bytes (~115 MiB) would OOM,
+        // while byte-bounded dispatch (budget = 4 MiB) keeps peak under ~8 MiB.
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 12L * 1024 * 1024);
+        run((engine, compiler, context) -> {
+            engine.execute(
+                    "CREATE TABLE fine AS ("
+                            + "SELECT (x * 1_000_000L)::TIMESTAMP ts, x::DOUBLE v "
+                            + "FROM long_sequence(200_000)"
+                            + ") TIMESTAMP(ts) PARTITION BY YEAR",
+                    context
+            );
+            final String fullSql = """
+                    SELECT
+                        ts,
+                        sum(v) s1, sum(v + 1) s2, sum(v + 2) s3, sum(v + 3) s4,
+                        sum(v + 4) s5, sum(v + 5) s6, sum(v + 6) s7, sum(v + 7) s8
+                    FROM fine
+                    SAMPLE BY 1s""";
+            final String limitSql = fullSql + " LIMIT 3";
+
+            try (RecordCursorFactory factory = compiler.compile(limitSql, context).getRecordCursorFactory()) {
+                final AsyncStreamGroupByRecordCursorFactory stream = (AsyncStreamGroupByRecordCursorFactory) getGroupBy(factory);
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    int rows = 0;
+                    while (cursor.hasNext()) {
+                        rows++;
+                    }
+                    Assert.assertEquals(3, rows);
+                    Assert.assertEquals(1, stream.getDispatchedFrameCount());
+                    Assert.assertEquals(1, stream.getLocallyReducedFrameCount());
+                }
+            }
+
+            try (RecordCursorFactory factory = compiler.compile(fullSql, context).getRecordCursorFactory()) {
+                final AsyncStreamGroupByRecordCursorFactory stream = (AsyncStreamGroupByRecordCursorFactory) getGroupBy(factory);
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    int rows = 0;
+                    while (cursor.hasNext()) {
+                        rows++;
+                    }
+                    Assert.assertEquals(200_000, rows);
+                    Assert.assertTrue(
+                            "expected byte-bounded dispatch limit < 32, got " + stream.getAtom().getDispatchLimit(1, 50_000),
+                            stream.getAtom().getDispatchLimit(1, 50_000) < 32
+                    );
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLimitLocalPrefixAndToTopNativeAndParquet() throws Exception {
+        Assume.assumeTrue(parallel && workers > 0);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 4_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 500);
+        run((engine, compiler, context) -> {
+            for (boolean parquet : new boolean[]{false, true}) {
+                engine.execute("DROP TABLE IF EXISTS lim_t", context);
+                engine.execute(
+                        "CREATE TABLE lim_t AS ("
+                                + "SELECT (x * 1_000_000L)::TIMESTAMP ts, x v "
+                                + "FROM long_sequence(20_000)"
+                                + ") TIMESTAMP(ts) PARTITION BY DAY",
+                        context
+                );
+                if (parquet) {
+                    engine.execute("ALTER TABLE lim_t CONVERT PARTITION TO PARQUET WHERE ts >= 0", context);
+                }
+
+                // Forward SAMPLE BY LIMIT 3: must satisfy locally without dispatching any frames, and survive toTop().
+                final String fwdSql = "SELECT ts, sum(v) s, first(v) f, last(v) l FROM lim_t SAMPLE BY 10s LIMIT 3";
+                try (RecordCursorFactory factory = compiler.compile(fwdSql, context).getRecordCursorFactory()) {
+                    final AsyncStreamGroupByRecordCursorFactory stream = (AsyncStreamGroupByRecordCursorFactory) getGroupBy(factory);
+                    final StringSink pass1 = new StringSink();
+                    final StringSink pass2 = new StringSink();
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        CursorPrinter.println(cursor, factory.getMetadata(), pass1, true, false);
+                        Assert.assertEquals(1, stream.getDispatchedFrameCount());
+                        Assert.assertEquals(1, stream.getLocallyReducedFrameCount());
+                        cursor.toTop();
+                        CursorPrinter.println(cursor, factory.getMetadata(), pass2, true, false);
+                        Assert.assertEquals(1, stream.getDispatchedFrameCount());
+                        Assert.assertEquals(1, stream.getLocallyReducedFrameCount());
+                    }
+                    TestUtils.assertEquals(pass1, pass2);
+                    TestUtils.assertEquals(
+                            """
+                                    ts\ts\tf\tl
+                                    1970-01-01T00:00:00.000000Z\t45\t1\t9
+                                    1970-01-01T00:00:10.000000Z\t145\t10\t19
+                                    1970-01-01T00:00:20.000000Z\t245\t20\t29
+                                    """,
+                            pass1
+                    );
+                }
+
+                // Descending GROUP BY timestamp_floor LIMIT 3 with first()/last(): verifies descending baseRowId
+                // stays monotonic across local prefix and matches full scan.
+                final String descSql = """
+                        SELECT timestamp_floor('10s', ts) bucket, sum(v) s, first(v) f, last(v) l
+                        FROM lim_t
+                        GROUP BY timestamp_floor('10s', ts)
+                        ORDER BY bucket DESC
+                        LIMIT 3""";
+                try (RecordCursorFactory factory = compiler.compile(descSql, context).getRecordCursorFactory()) {
+                    final AsyncStreamGroupByRecordCursorFactory stream = (AsyncStreamGroupByRecordCursorFactory) getGroupBy(factory);
+                    final StringSink pass1 = new StringSink();
+                    final StringSink pass2 = new StringSink();
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        CursorPrinter.println(cursor, factory.getMetadata(), pass1, true, false);
+                        Assert.assertEquals(1, stream.getDispatchedFrameCount());
+                        Assert.assertEquals(1, stream.getLocallyReducedFrameCount());
+                        cursor.toTop();
+                        CursorPrinter.println(cursor, factory.getMetadata(), pass2, true, false);
+                        Assert.assertEquals(1, stream.getDispatchedFrameCount());
+                        Assert.assertEquals(1, stream.getLocallyReducedFrameCount());
+                    }
+                    TestUtils.assertEquals(pass1, pass2);
+                    TestUtils.assertEquals(
+                            """
+                                    bucket\ts\tf\tl
+                                    1970-01-01T05:33:20.000000Z\t20000\t20000\t20000
+                                    1970-01-01T05:33:10.000000Z\t199945\t19990\t19999
+                                    1970-01-01T05:33:00.000000Z\t199845\t19980\t19989
+                                    """,
+                            pass1
+                    );
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLimitLocalPrefixBypassedWhenDispatchLimitIsMaxValue() throws Exception {
+        Assume.assumeTrue(parallel && workers > 0);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, Integer.MAX_VALUE);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 500);
+        run((engine, compiler, context) -> {
+            engine.execute(
+                    "CREATE TABLE max_lim AS ("
+                            + "SELECT (x * 1_000_000L)::TIMESTAMP ts, x v "
+                            + "FROM long_sequence(10_000)"
+                            + ") TIMESTAMP(ts) PARTITION BY YEAR",
+                    context
+            );
+            final String sql = "SELECT ts, sum(v) s FROM max_lim SAMPLE BY 10s LIMIT 3";
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                final AsyncStreamGroupByRecordCursorFactory stream = (AsyncStreamGroupByRecordCursorFactory) getGroupBy(factory);
+                Assert.assertFalse(stream.getAtom().isLocalPrefixAllowed());
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    int rows = 0;
+                    while (cursor.hasNext()) {
+                        rows++;
+                    }
+                    Assert.assertEquals(3, rows);
+                    Assert.assertTrue("expected parallel dispatch when dispatch limit is MAX_VALUE", stream.getDispatchedFrameCount() > 0);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByFillLimitForwardsExpectLimitedIteration() throws Exception {
+        Assume.assumeTrue(parallel && workers > 0);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 4_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 500);
+        run((engine, compiler, context) -> {
+            engine.execute(
+                    "CREATE TABLE fill_lim AS ("
+                            + "SELECT (x * 2_000_000L)::TIMESTAMP ts, x v "
+                            + "FROM long_sequence(10_000)"
+                            + ") TIMESTAMP(ts) PARTITION BY YEAR",
+                    context
+            );
+            final String sql = "SELECT ts, sum(v) s FROM fill_lim SAMPLE BY 1s FILL(NULL) LIMIT 5";
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                final AsyncStreamGroupByRecordCursorFactory stream = (AsyncStreamGroupByRecordCursorFactory) getGroupBy(factory);
+                final StringSink sink = new StringSink();
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), sink, true, false);
+                    Assert.assertEquals(1, stream.getDispatchedFrameCount());
+                    Assert.assertEquals(1, stream.getLocallyReducedFrameCount());
+                }
+                TestUtils.assertEquals(
+                        """
+                                ts\ts
+                                1970-01-01T00:00:02.000000Z\t1
+                                1970-01-01T00:00:03.000000Z\tnull
+                                1970-01-01T00:00:04.000000Z\t2
+                                1970-01-01T00:00:05.000000Z\tnull
+                                1970-01-01T00:00:06.000000Z\t3
+                                """,
+                        sink
+                );
+            }
+        });
+    }
+
+    @Test
     public void testBindVariableReuse() throws Exception {
         run((engine, compiler, context) -> {
             createTable(compiler, context);

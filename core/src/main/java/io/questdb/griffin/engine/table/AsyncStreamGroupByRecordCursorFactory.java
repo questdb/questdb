@@ -68,6 +68,7 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
 public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorFactory {
     private static final long CHAIN_SAMPLE_BYTES = 128 * 1024;
     private static final int GROUP_SAMPLE_SIZE = 4096;
+    private static final int MAX_DESC_FRAME_INDEX = (1 << 19) - 1;
     private final int order;
     private final int workerCount;
     private RecordCursorFactory base;
@@ -126,9 +127,11 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
                     PageFrameReduceTask.TYPE_GROUP_BY
             );
             frameSequence.setLaneCount(frameSequence.getAtom().getLaneCount());
+            final int rampStartRowCount = base.producesMaterializedPageFrames() ? configuration.getSqlPageFrameRampStartRows() : 0;
             cursor = new AsyncStreamGroupByRecordCursor(engine, messageBus, frameSequence.getAtom().getStateTypes(), recordFunctions,
                     frameSequence.getAtom().getCollectorMap(),
-                    configuration.getFactoryProvider().getWorkStealingStrategy(configuration, workerCount, frameSequence.getAtom()));
+                    configuration.getFactoryProvider().getWorkStealingStrategy(configuration, workerCount, frameSequence.getAtom()),
+                    rampStartRowCount);
         } catch (Throwable th) {
             if (!isAtomEntered) {
                 Misc.freeObjList(keyFunctions, th);
@@ -275,8 +278,10 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
                 rows = filterContext.getFilteredRows(slot);
             }
             final boolean isDescending = atom.isDescending();
-            // first() and last() compare row ids, so the ids grow with the timestamp in both scan directions
-            final long baseRowId = Rows.toRowID(isDescending ? sequence.getFrameCount() - 1 - task.getFrameIndex() : task.getFrameIndex(), 0);
+            // first() and last() compare row ids, so the ids grow with the timestamp in both scan directions.
+            // Using MAX_DESC_FRAME_INDEX keeps descending ids monotonic even when a leading prefix reduces locally
+            // before prepareForDispatch() lists the remaining frames.
+            final long baseRowId = Rows.toRowID(isDescending ? MAX_DESC_FRAME_INDEX - task.getFrameIndex() : task.getFrameIndex(), 0);
             final long rowCount = rows == null ? task.getFrameRowCount() : rows.size();
             final Function keyFunction = atom.getKey(slot);
             final boolean isBatch = !(record instanceof PageFrameFilteredMemoryRecord);
