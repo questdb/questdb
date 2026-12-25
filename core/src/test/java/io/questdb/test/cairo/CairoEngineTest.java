@@ -1301,58 +1301,64 @@ public class CairoEngineTest extends AbstractCairoTest {
                 engine.resetDurabilityFailure();
             }
 
-            // Case 2: TxWriter.rollbackTornLiveArea() fsync and msync EIO during getReader() torn-_txn repair.
-            // TableWriter.<init> must convert fatal data-sync CairoException to CairoError so tryRepairTable
-            // never swallows it into rethrow.
+            // Case 2: TxWriter.rollbackTornLiveArea() fsync and msync EIO on both direct getWriter()
+            // and getReader() torn-_txn repair. TableWriter.<init> must convert fatal data-sync
+            // CairoException directly to CairoError, and tryRepairTable must propagate it instead of rethrow.
             for (boolean isFailFsync : new boolean[]{true, false}) {
-                final String tableName = isFailFsync ? "t_torn_fsync" : "t_torn_msync";
-                execute("CREATE TABLE " + tableName + " (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-                execute("INSERT INTO " + tableName + " VALUES (1, '2024-01-01T00:00:00.000000Z')");
-                execute("INSERT INTO " + tableName + " VALUES (2, '2024-01-02T00:00:00.000000Z')");
-                final TableToken tornToken = engine.verifyTableName(tableName);
-                engine.clear();
-                TableReadFailTest.tearLiveTxnArea(tornToken);
+                for (boolean isDirectWriter : new boolean[]{true, false}) {
+                    final String tableName = (isDirectWriter ? "t_torn_writer_" : "t_torn_reader_")
+                            + (isFailFsync ? "fsync" : "msync");
+                    execute("CREATE TABLE " + tableName + " (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("INSERT INTO " + tableName + " VALUES (1, '2024-01-01T00:00:00.000000Z')");
+                    execute("INSERT INTO " + tableName + " VALUES (2, '2024-01-02T00:00:00.000000Z')");
+                    final TableToken tornToken = engine.verifyTableName(tableName);
+                    engine.clear();
+                    TableReadFailTest.tearLiveTxnArea(tornToken);
 
-                final AtomicBoolean isRollbackSyncFailArmed = new AtomicBoolean(true);
-                final AtomicReference<Long> txnFd = new AtomicReference<>(-1L);
-                AbstractCairoTest.ff = new TestFilesFacadeImpl() {
-                    @Override
-                    public void fsync(long fd) {
-                        if (isFailFsync && fd == txnFd.get() && isRollbackSyncFailArmed.compareAndSet(true, false)) {
-                            throw CairoException.dataSyncFailureOfFd(this, fd, 5, "fsync", "injected rollback EIO");
+                    final AtomicBoolean isRollbackSyncFailArmed = new AtomicBoolean(true);
+                    final AtomicReference<Long> txnFd = new AtomicReference<>(-1L);
+                    AbstractCairoTest.ff = new TestFilesFacadeImpl() {
+                        @Override
+                        public void fsync(long fd) {
+                            if (isFailFsync && fd == txnFd.get() && isRollbackSyncFailArmed.compareAndSet(true, false)) {
+                                throw CairoException.dataSyncFailureOfFd(this, fd, 5, "fsync", "injected rollback EIO");
+                            }
+                            super.fsync(fd);
                         }
-                        super.fsync(fd);
-                    }
 
-                    @Override
-                    public void msync(long addr, long len, boolean async) {
-                        if (!isFailFsync && !async && txnFd.get() != -1L && isRollbackSyncFailArmed.compareAndSet(true, false)) {
-                            throw CairoException.dataSyncFailureOfMapping(this, addr, 5, "msync", "injected rollback EIO");
+                        @Override
+                        public void msync(long addr, long len, boolean async) {
+                            if (!isFailFsync && !async && txnFd.get() != -1L && isRollbackSyncFailArmed.compareAndSet(true, false)) {
+                                throw CairoException.dataSyncFailureOfMapping(this, addr, 5, "msync", "injected rollback EIO");
+                            }
+                            super.msync(addr, len, async);
                         }
-                        super.msync(addr, len, async);
-                    }
 
-                    @Override
-                    public long openRW(LPSZ name, int opts) {
-                        final long fd = super.openRW(name, opts);
-                        if (Utf8s.endsWithAscii(name, TableUtils.TXN_FILE_NAME)) {
-                            txnFd.set(fd);
+                        @Override
+                        public long openRW(LPSZ name, int opts) {
+                            final long fd = super.openRW(name, opts);
+                            if (Utf8s.endsWithAscii(name, TableUtils.TXN_FILE_NAME)) {
+                                txnFd.set(fd);
+                            }
+                            return fd;
                         }
-                        return fd;
+                    };
+                    try {
+                        Assert.assertFalse(engine.isDurabilityFailed());
+                        try (AutoCloseable ignored = isDirectWriter
+                                ? engine.getWriter(tornToken, "test")
+                                : engine.getReader(tornToken)) {
+                            Assert.fail("expected CairoError when torn-_txn rollback hits data sync failure");
+                        } catch (CairoError expected) {
+                            TestUtils.assertContains(expected.getMessage(), "injected rollback EIO");
+                        }
+                        Assert.assertFalse(isRollbackSyncFailArmed.get());
+                        Assert.assertTrue(engine.isDurabilityFailed());
+                        Assert.assertEquals(0, engine.getBusyWriterCount());
+                    } finally {
+                        AbstractCairoTest.ff = prevFf;
+                        engine.resetDurabilityFailure();
                     }
-                };
-                try {
-                    Assert.assertFalse(engine.isDurabilityFailed());
-                    try (TableReader ignored = engine.getReader(tornToken)) {
-                        Assert.fail("expected CairoError when torn-_txn rollback hits data sync failure");
-                    } catch (CairoError expected) {
-                        TestUtils.assertContains(expected.getMessage(), "injected rollback EIO");
-                    }
-                    Assert.assertTrue(engine.isDurabilityFailed());
-                    Assert.assertEquals(0, engine.getBusyWriterCount());
-                } finally {
-                    AbstractCairoTest.ff = prevFf;
-                    engine.resetDurabilityFailure();
                 }
             }
 
@@ -1373,14 +1379,21 @@ public class CairoEngineTest extends AbstractCairoTest {
                     return super.rename(from, to);
                 }
             };
+            final LogCapture nonFatalCapture = new LogCapture();
+            nonFatalCapture.start();
             try {
                 try (TableReader ignored = engine.getReaderWithRepair(nonFatalToken)) {
                     Assert.fail("expected original CairoException when repair fails with non-fatal error");
                 } catch (CairoException expected) {
                     Assert.assertFalse(engine.isDurabilityFailed());
+                    TestUtils.assertContains(expected.getFlyweightMessage(), TableUtils.META_FILE_NAME);
                 }
+                nonFatalCapture.drain();
+                nonFatalCapture.assertLogged("table repair failed [table=");
+                Assert.assertFalse(isRenameFailArmed.get());
                 Assert.assertEquals(0, engine.getBusyWriterCount());
             } finally {
+                nonFatalCapture.stop();
                 AbstractCairoTest.ff = prevFf;
             }
         });
