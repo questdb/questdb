@@ -77,7 +77,8 @@ import static io.questdb.test.cairo.crash.FsyncFailureFacade.isCalledFrom;
  *   <li>SYNC and ADAPTIVE fsync each column file ALTER COLUMN TYPE converts, data before aux, before the commit
  *   that publishes it, each file a parquet conversion writes, and the {@code data.parquet} and {@code _pm} of a
  *   partition that a commit creates in parquet. A failed one poisons the engine too; under ASYNC it only fails the
- *   statement.</li>
+ *   statement. SYNC also msyncs the index files of such a partition, and a failed one poisons the engine as well;
+ *   ADAPTIVE leaves them to the durable epoch.</li>
  *   <li>ADAPTIVE takes no directory barrier in {@code TableWriter.openPartition}: the durable epoch makes
  *   directory entries durable, and recovery re-creates the later ones when it replays the WAL. That holds
  *   also when {@code syncfs} is not filesystem-wide (macOS, Windows), where the epoch fsyncs the dirty
@@ -587,6 +588,23 @@ public class DirectoryBarrierCrashTest extends AbstractAdaptiveCrashTest {
     }
 
     @Test
+    public void testSyncCreateParquetPartitionFailedIndexMsyncIsFailStop() throws Exception {
+        // The commit msyncs the values, then the keys, of the BITMAP index on s, then those of the POSTING index on p.
+        // The fourth msync fails, so the test also notices when the commit stops taking any of them.
+        assertSyncFailure(
+                "sync",
+                true,
+                () -> {
+                    execute("ALTER TABLE x ADD COLUMN p SYMBOL INDEX TYPE POSTING");
+                    execute("ALTER TABLE x SET FORMAT PARQUET");
+                },
+                () -> execute("INSERT INTO x (ts, s, p) VALUES ('2024-01-05T00:00:00.000000Z', 'c', 'd')"),
+                new FsyncFailureFacade("updateParquetIndexes", 3, true),
+                true
+        );
+    }
+
+    @Test
     public void testSyncCreateParquetPartitionFailedPmFsyncIsFailStop() throws Exception {
         assertCreateParquetPartitionFsyncFailureIsFailStop("sync", 1);
     }
@@ -955,8 +973,8 @@ public class DirectoryBarrierCrashTest extends AbstractAdaptiveCrashTest {
     /**
      * A commit that creates a partition of a {@code FORMAT PARQUET} table fsyncs its {@code data.parquet}, then its
      * {@code _pm}. The fsync after the first {@code skipCount} of them fails: the engine must be poisoned.
-     * {@link io.questdb.test.cairo.DataSyncFailurePropagationTest} covers ASYNC and the index files, but it only fails
-     * the flushes that a commit takes, so it does not notice a missing one.
+     * {@link io.questdb.test.cairo.DataSyncFailurePropagationTest} covers ASYNC too, but it only fails the flushes that
+     * a commit takes, so it does not notice a missing one.
      */
     private void assertCreateParquetPartitionFsyncFailureIsFailStop(String commitMode, int skipCount) throws Exception {
         assertFsyncFailureIsFailStop(

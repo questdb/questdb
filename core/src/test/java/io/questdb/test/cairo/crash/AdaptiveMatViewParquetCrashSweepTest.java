@@ -28,12 +28,15 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.RecoveryCoordinator;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.griffin.SqlException;
 import io.questdb.test.cairo.fuzz.O3ParquetPathCounts;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.io.File;
 
 /**
  * Does a materialized view keep the days that its WAL apply creates in Parquet after a power loss at every durability
@@ -54,16 +57,19 @@ import org.junit.Test;
  *       may say Parquet.</li>
  *   <li><b>A new day, kill.</b> The phase takes no save point, so {@code _txn} goes back to the one before it, while
  *       the files of the day stay as the kill left them. The restarted writer keeps the directory of the first commit
- *       past the save point, which the pin of the save point covers, so the replay creates the day, index included,
- *       over the files that it finds. In one sweep a refresh creates the day and the next one adds late rows in place,
- *       so those files can be longer than what the replay writes at first. In the other one an INSERT creates the first
- *       day of the empty view, and a second INSERT arrives before the restarted server applies the first one. The apply
- *       takes both as one block, so the replay writes other content.</li>
+ *       past the save point, which only the pin of the save point before that one covers, so the replay creates the
+ *       day, index included, over the files that it finds. Each sweep checks that the last replay finds them. In one
+ *       sweep a refresh creates the day and the next one adds late rows in place, so those files can be longer than
+ *       what the replay writes at first. In the other one an INSERT creates the first day of the empty view, and a
+ *       second INSERT arrives before the restarted server applies the first one. The apply takes both as one block, so
+ *       the replay writes other content.</li>
  *   <li><b>An incremental refresh, kill.</b> The phase takes no save point either. The refresh brings a late row into
  *       2024-01-03 and creates 2024-01-04. 2024-01-03 has one row group, so the apply rewrites it into a new directory,
  *       and must keep the old one, which the save point names. The commit also carries the refresh state, which the
- *       apply writes to {@code _mv.s} after {@code _txn}, so a kill can leave that file ahead of the save point. The
- *       refresh has a sweep of its own because the apply skips every commit that a later refresh replaces.</li>
+ *       apply writes to {@code _mv.s} after {@code _txn}, so a kill can leave that file ahead of the save point. A state
+ *       event of the refresh comes before that commit, which makes it the second one past the save point: the restarted
+ *       writer removes the directories that it created, and the replay does not find them. The refresh has a sweep of
+ *       its own because the apply skips every commit that a later refresh replaces.</li>
  * </ul>
  *
  * <h3>The oracle</h3>
@@ -96,6 +102,10 @@ public class AdaptiveMatViewParquetCrashSweepTest extends AbstractAdaptiveCrashS
             2024-01-03T12:00:00.000000Z\tb\t13.0
             2024-01-04T00:00:00.000000Z\ta\t14.0
             """;
+    // whether the writer opened after the last restart, before the WAL apply, kept data.parquet of leftoverDay
+    private boolean hasLeftoverDay;
+    // the day that the replay must create over the files that the kill left, null for none
+    private String leftoverDay;
     // the view's applied transaction that the last restart found in _txn, before the WAL apply
     private long recoveredSeqTxn;
     // a statement that every restart runs before the WAL apply, null for none
@@ -119,7 +129,9 @@ public class AdaptiveMatViewParquetCrashSweepTest extends AbstractAdaptiveCrashS
         workload.followUpSql = "INSERT INTO mv VALUES ('2024-01-01T16:00:00.000000Z', 'a', 104.0)";
         workload.followUpRows = workload.rows + "2024-01-01T16:00:00.000000Z\ta\t104.0\n";
         workload.followUpDays = workload.days;
+        leftoverDay = "2024-01-01";
         assertSurvivesKill(workload);
+        Assert.assertTrue("the last replay must find data.parquet of the lost 2024-01-01", hasLeftoverDay);
     }
 
     @Test
@@ -155,8 +167,10 @@ public class AdaptiveMatViewParquetCrashSweepTest extends AbstractAdaptiveCrashS
         workload.followUpSql = "REFRESH MATERIALIZED VIEW mv RANGE FROM '2024-01-02T14:00:00.000000Z' TO '2024-01-03T11:59:59.999999Z'";
         workload.followUpRows = workload.rows + DAY3_ROWS;
         workload.followUpDays = workload.days + "2024-01-03\ttrue\n";
+        leftoverDay = "2024-01-02";
         assertSurvivesKill(workload);
         Assert.assertEquals("the late rows must update 2024-01-02 in place", 1, workload.inPlaceUpdateCount);
+        Assert.assertTrue("the last replay must find data.parquet of the lost 2024-01-02", hasLeftoverDay);
     }
 
     @Test
@@ -182,6 +196,14 @@ public class AdaptiveMatViewParquetCrashSweepTest extends AbstractAdaptiveCrashS
         engine.getMatViewStateStore().removeViewState(viewToken);
         engine.buildViewGraphs();
         recoveredSeqTxn = readOnDiskTxnSeqTxn(viewToken, PartitionBy.DAY);
+        if (leftoverDay != null) {
+            // The open removes the partition directories that nothing needs. The WAL apply reuses this writer.
+            getWriter(viewToken).close();
+            final File[] dirs = new File(root, viewToken.getDirName()).listFiles(dir ->
+                    dir.getName().startsWith(leftoverDay) && new File(dir, TableUtils.PARQUET_PARTITION_NAME).exists());
+            Assert.assertNotNull(dirs);
+            hasLeftoverDay = dirs.length > 0;
+        }
         if (restartSql != null) {
             try {
                 execute(restartSql);
