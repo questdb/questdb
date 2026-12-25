@@ -1559,6 +1559,117 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2026-12-09T09:00:00.000000Z\t1
                             2026-12-09T10:00:00.000000Z\t4
                             """);
+            // single-key covering posting index under LIMIT and FILL(NULL) LIMIT must skip nextLocal()
+            assertQuery("SELECT ts, sum(qty) s FROM v_single SAMPLE BY 1h LIMIT 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Async Stream Group By workers: 1", "Covering")
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
+                            ts\ts
+                            2026-12-09T09:00:00.000000Z\t1
+                            """);
+            assertQuery("SELECT ts, sum(qty) s FROM v_single SAMPLE BY 1h FILL(NULL) LIMIT 1")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Async Stream Group By workers: 1", "Covering")
+                    .returns("""
+                            ts\ts
+                            2026-12-09T09:00:00.000000Z\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testExplicitTimestampOverNonScanLatestByPreservedUnderGrouping() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE latest_src (ts TIMESTAMP, sym SYMBOL, val DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO latest_src VALUES
+                    ('2026-01-01T00:00:00Z', 'A', 10.0),
+                    ('2026-01-01T00:30:00Z', 'A', 20.0),
+                    ('2026-01-01T00:45:00Z', 'B', 40.0),
+                    ('2026-01-01T01:15:00Z', 'C', 60.0),
+                    ('2026-01-01T01:30:00Z', 'D', -5.0)""");
+
+            // Explicit TIMESTAMP(ts) over non-scan LATEST ON (filtered and unfiltered) must not be absorbed
+            // beneath SAMPLE BY or twap() because the light LatestBy factory drops the designated timestamp.
+            assertQuery("""
+                    SELECT ts, avg(val) a
+                    FROM (((SELECT ts, sym, val FROM latest_src WHERE val > 0) LATEST ON ts PARTITION BY sym) TIMESTAMP(ts))
+                    SAMPLE BY 1h""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ta
+                            2026-01-01T00:00:00.000000Z\t30.0
+                            2026-01-01T01:00:00.000000Z\t60.0
+                            """);
+
+            assertQuery("""
+                    SELECT ts, avg(val) a
+                    FROM (((SELECT ts, sym, val FROM latest_src) LATEST ON ts PARTITION BY sym) TIMESTAMP(ts))
+                    SAMPLE BY 1h FILL(0)""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ta
+                            2026-01-01T00:00:00.000000Z\t30.0
+                            2026-01-01T01:00:00.000000Z\t27.5
+                            """);
+
+            execute("CREATE VIEW v_latest_ts AS (((SELECT ts, sym, val FROM latest_src WHERE val > 0) LATEST ON ts PARTITION BY sym) TIMESTAMP(ts))");
+            assertQuery("SELECT ts, sum(val) s FROM v_latest_ts SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ts
+                            2026-01-01T00:00:00.000000Z\t60.0
+                            2026-01-01T01:00:00.000000Z\t60.0
+                            """);
+
+            assertQuery("SELECT twap(val, ts) t FROM v_latest_ts")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            t
+                            33.333333333333336
+                            """);
+
+            // WHERE / LIMIT between non-scan LATEST ON and TIMESTAMP(ts)
+            assertQuery("""
+                    SELECT ts, sum(val) s
+                    FROM ((SELECT ts, sym, val FROM ((SELECT ts, sym, val FROM latest_src) LATEST ON ts PARTITION BY sym) WHERE val > 0 LIMIT 10) TIMESTAMP(ts))
+                    SAMPLE BY 1h""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ts
+                            2026-01-01T00:00:00.000000Z\t60.0
+                            2026-01-01T01:00:00.000000Z\t60.0
+                            """);
+
+            // EXCEPT over non-scan LATEST ON with explicit TIMESTAMP(ts)
+            assertQuery("""
+                    SELECT ts, sum(val) s
+                    FROM ((((SELECT ts, sym, val FROM latest_src WHERE val > 0) LATEST ON ts PARTITION BY sym)
+                           EXCEPT
+                           (SELECT ts, sym, val FROM latest_src WHERE sym = 'C')) TIMESTAMP(ts))
+                    SAMPLE BY 1h""")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\ts
+                            2026-01-01T00:00:00.000000Z\t60.0
+                            """);
         });
     }
 

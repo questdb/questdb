@@ -923,11 +923,15 @@ public final class LogicalPlans {
         if (!isColumnProjection(project)) {
             return false;
         }
-        final OutputSchema input = project.getChild().getOutput();
+        final LogicalPlan child = project.getChild();
+        final OutputSchema input = child.getOutput();
         if (project.hasTimestampDeclaration()) {
             final int index = project.getOutput().getTimestampIndex();
-            if (!isOwnTimestampAllowed || index < 0 || input.getTimestampColumnId() < 0
-                    || ((ColumnExpression) project.getExpressions().getQuick(index)).getColumnId() != input.getTimestampColumnId()) {
+            if (!isOwnTimestampAllowed || index < 0 || input.getTimestampColumnId() < 0) {
+                return false;
+            }
+            final int declaredColumnId = ((ColumnExpression) project.getExpressions().getQuick(index)).getColumnId();
+            if (declaredColumnId != input.getTimestampColumnId() || !hasPreservedDesignatedTimestamp(child, declaredColumnId)) {
                 return false;
             }
         }
@@ -1852,6 +1856,35 @@ public final class LogicalPlans {
             }
         }
         return keyCount == 0 || inputStability == SEQUENCE_STABLE && !isParallelGroupByEnabled ? SEQUENCE_STABLE : RESULT_STABLE;
+    }
+
+    /**
+     * True when {@code plan}'s physical factory is guaranteed by logical structure alone to keep {@code columnId}
+     * as its designated timestamp without needing an outer {@code TIMESTAMP(...)} declaration. Plans whose physical
+     * factory may drop the designated timestamp (such as non-scan {@link LatestByPlan}, {@link ReadPlan},
+     * {@link SortPlan}, {@link JoinPlan}, {@link AggregatePlan}, or set unions) return {@code false}.
+     */
+    private static boolean hasPreservedDesignatedTimestamp(LogicalPlan plan, int columnId) {
+        return switch (plan) {
+            case ScanPlan _, FunctionSourcePlan _, SampleByPlan _, FillPlan _ ->
+                    plan.getOutput().getTimestampColumnId() == columnId;
+            case FilterPlan _, LimitPlan _, WindowPlan _, DistinctPlan _ ->
+                    hasPreservedDesignatedTimestamp(plan.inputAt(0), columnId);
+            case ProjectPlan project -> {
+                if (project.hasTimestampDeclaration()) {
+                    yield project.getOutput().getTimestampColumnId() == columnId;
+                }
+                final int idx = project.getOutput().getColumnIndexById(columnId);
+                if (idx < 0 || !(project.getExpressions().getQuick(idx) instanceof ColumnExpression col) || col.isCast()) {
+                    yield false;
+                }
+                yield hasPreservedDesignatedTimestamp(project.getChild(), col.getColumnId());
+            }
+            case SetOperationPlan op -> !op.getOperation().isUnion() && !op.isCastRequired()
+                    && hasPreservedDesignatedTimestamp(op.getLeft(), columnId);
+            case AggregatePlan _, GuardedReadPlan _, HorizonJoinPlan _, JoinPlan _, LatestByPlan _, ReadPlan _,
+                 SortPlan _, WindowJoinPlan _ -> false;
+        };
     }
 
     private static boolean holdsDecorrelatedStep(JoinPlan join) {
