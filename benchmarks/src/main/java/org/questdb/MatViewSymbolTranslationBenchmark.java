@@ -31,6 +31,7 @@ import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.CheckWalTransactionsJob;
+import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -64,16 +65,22 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Measures incremental refresh of a {@code SAMPLE BY 1h} materialized view grouped by a
- * {@code SYMBOL} column across four workloads:
+ * {@code SYMBOL} column across seven workloads:
  * <ul>
  *     <li>{@code steady_10k}: 10,000 distinct symbols in the refreshed hour, warm cache;</li>
  *     <li>{@code steady_200k}: 200,000 distinct symbols in the refreshed hour, warm cache;</li>
  *     <li>{@code evicting_200k}: 200,000 distinct symbols with a 256 KiB per-column cap
- *     (32,768 slots, forcing continuous 32-way eviction);</li>
+ *     (32,768 slots, forcing continuous 32-way eviction), each read once per refresh;</li>
+ *     <li>{@code evicting_repeats_50k}: 50,000 distinct symbols in each of 20 refreshed hours with the same cap, so
+ *     that the refresh reads every symbol 20 times;</li>
  *     <li>{@code cold_10k}: 10,000 brand-new unseen symbols per invocation in a new hour bucket
- *     (0% cache hits, worst-case miss path).</li>
+ *     (0% cache hits, every symbol new to the view);</li>
+ *     <li>{@code first_1k} and {@code first_10k}: the first refresh of a new view, with 1,000 distinct symbols in
+ *     each of 1,000 hours, and 10,000 in each of 100, and names of 61 to 65 chars. The view has not committed any
+ *     symbols, so the cache cannot keep them and {@code isCacheEnabled} makes no difference.</li>
  * </ul>
- * Set {@code isCacheEnabled=false} to compare against the disabled (text-lookup) path.
+ * Set {@code isCacheEnabled=false} to compare against the path without a cache. It resolves symbols from their text, but
+ * only once or twice per refresh, so the workloads that repeat symbols within a refresh look up few of their rows.
  */
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.AverageTime)
@@ -83,13 +90,15 @@ import java.util.concurrent.TimeUnit;
 @Fork(value = 1, jvmArgsAppend = {"--add-opens=java.base/java.lang=ALL-UNNAMED", "--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED"})
 public class MatViewSymbolTranslationBenchmark {
     private static final long HOUR_MICROS = 3_600_000_000L;
+    private static final int LARGE_REFRESH_ROWS = 1_000_000;
+    private static final String LONG_NAME_PREFIX = "x".repeat(60);
     // 2024-01-01T00:00:00Z
     private static final long START_MICROS = 1_704_067_200_000_000L;
 
     @Param({"false", "true"})
     public boolean isCacheEnabled;
 
-    @Param({"steady_10k", "steady_200k", "evicting_200k", "cold_10k"})
+    @Param({"steady_10k", "steady_200k", "evicting_200k", "evicting_repeats_50k", "cold_10k", "first_1k", "first_10k"})
     public String workload;
 
     private long coldBatch;
@@ -97,6 +106,9 @@ public class MatViewSymbolTranslationBenchmark {
     private Path dbRoot;
     private CairoEngine engine;
     private MatViewRefreshJob refreshJob;
+    private int refreshedHours;
+    private int symbolCapacity;
+    private int symbols;
     private ApplyWal2TableJob walApplyJob;
 
     public static void main(String[] args) throws RunnerException {
@@ -123,6 +135,22 @@ public class MatViewSymbolTranslationBenchmark {
                             "'c_' || (" + keyBase + " + x), " +
                             "x::double " +
                             "FROM long_sequence(10_000)",
+                    context
+            );
+        } else if (isFirstRefresh()) {
+            // Replace the view, so that every invocation is a first refresh and the dropped views leave no files.
+            engine.execute("DROP MATERIALIZED VIEW mv", context);
+            drainWal();
+            purgeWal();
+            createView();
+        } else if (refreshedHours > 1) {
+            // Append 1 row into each hour to trigger full recomputation of all hours.
+            engine.execute(
+                    "INSERT INTO base SELECT " +
+                            "(" + (START_MICROS + HOUR_MICROS / 2) + " + (x - 1) * " + HOUR_MICROS + ")::timestamp, " +
+                            "'s_1', " +
+                            "1.0 " +
+                            "FROM long_sequence(" + refreshedHours + ")",
                     context
             );
         } else {
@@ -161,7 +189,7 @@ public class MatViewSymbolTranslationBenchmark {
         final long columnMaxBytes;
         if (!isCacheEnabled) {
             columnMaxBytes = 0;
-        } else if ("evicting_200k".equals(workload)) {
+        } else if (workload.startsWith("evicting_")) {
             columnMaxBytes = 256L * 1024L;
         } else {
             columnMaxBytes = 64L * Numbers.SIZE_1MB;
@@ -195,39 +223,41 @@ public class MatViewSymbolTranslationBenchmark {
         refreshJob = new MatViewRefreshJob(0, engine, 1);
         walApplyJob = new ApplyWal2TableJob(engine, 0);
 
-        final int initialSymbols = switch (workload) {
-            case "steady_10k", "cold_10k" -> 10_000;
+        symbols = switch (workload) {
+            case "steady_10k", "cold_10k", "first_10k" -> 10_000;
+            case "first_1k" -> 1_000;
+            case "evicting_repeats_50k" -> 50_000;
             case "steady_200k", "evicting_200k" -> 200_000;
             default -> throw new IllegalArgumentException("unknown workload: " + workload);
         };
-        final int capacity = "cold_10k".equals(workload) ? 16_777_216 : 262_144;
+        refreshedHours = isFirstRefresh() || "evicting_repeats_50k".equals(workload) ? LARGE_REFRESH_ROWS / symbols : 1;
+        symbolCapacity = "cold_10k".equals(workload) ? 16_777_216 : 262_144;
 
         engine.execute(
-                "CREATE TABLE base (ts TIMESTAMP, sym SYMBOL CAPACITY " + capacity + ", price DOUBLE) " +
+                "CREATE TABLE base (ts TIMESTAMP, sym SYMBOL CAPACITY " + symbolCapacity + ", price DOUBLE) " +
                         "TIMESTAMP(ts) PARTITION BY DAY WAL",
                 context
         );
         engine.execute(
                 "INSERT INTO base SELECT " +
-                        "(" + START_MICROS + " + x)::timestamp, " +
-                        "'s_' || x, " +
+                        "(" + START_MICROS + " + ((x - 1) / " + symbols + ") * " + HOUR_MICROS + " + x)::timestamp, " +
+                        "'" + (isFirstRefresh() ? LONG_NAME_PREFIX : "s_") + "' || ((x - 1) % " + symbols + " + 1), " +
                         "x::double " +
-                        "FROM long_sequence(" + initialSymbols + ")",
+                        "FROM long_sequence(" + (long) symbols * refreshedHours + ")",
                 context
         );
         drainWal();
-
-        engine.execute(
-                "CREATE MATERIALIZED VIEW mv (ts TIMESTAMP, sym SYMBOL CAPACITY " + capacity + ", total DOUBLE) AS (" +
-                        "SELECT ts, sym, sum(price) AS total FROM base SAMPLE BY 1h" +
-                        ") TIMESTAMP(ts) PARTITION BY DAY",
-                context
-        );
-        // Initial build commits view symbols; releaseIdleWalWriters() closes the view's WalWriter so the
-        // next refresh reopens it with initialSymbolCount == initialSymbols, then two follow-up refreshes
-        // warm the translation cache.
+        createView();
+        // The initial build leaves the view's WalWriter on its first segment.
         refresh();
         drainWal();
+        coldBatch = 0;
+        if (isFirstRefresh()) {
+            return;
+        }
+        // The initial build commits view symbols; releaseIdleWalWriters() closes the view's WalWriter so the
+        // next refresh reopens it with initialSymbolCount == initialSymbols, then two follow-up refreshes
+        // warm the translation cache.
         engine.releaseIdleWalWriters();
         for (int i = 0; i < 2; i++) {
             engine.execute("INSERT INTO base VALUES ('2024-01-01T00:40:00.000000Z', 's_1', 1.0)", context);
@@ -235,7 +265,6 @@ public class MatViewSymbolTranslationBenchmark {
             refresh();
             drainWal();
         }
-        coldBatch = 0;
     }
 
     @TearDown(Level.Trial)
@@ -267,12 +296,32 @@ public class MatViewSymbolTranslationBenchmark {
         });
     }
 
+    private void createView() throws SqlException {
+        engine.execute(
+                "CREATE MATERIALIZED VIEW mv (ts TIMESTAMP, sym SYMBOL CAPACITY " + symbolCapacity + ", total DOUBLE) AS (" +
+                        "SELECT ts, sym, sum(price) AS total FROM base SAMPLE BY 1h" +
+                        ") TIMESTAMP(ts) PARTITION BY DAY",
+                context
+        );
+    }
+
     private void drainWal() {
         //noinspection StatementWithEmptyBody
         while (walApplyJob.run()) ;
         if (new CheckWalTransactionsJob(engine).run()) {
             //noinspection StatementWithEmptyBody
             while (walApplyJob.run()) ;
+        }
+    }
+
+    private boolean isFirstRefresh() {
+        return workload.startsWith("first_");
+    }
+
+    private void purgeWal() {
+        engine.releaseInactive();
+        try (WalPurgeJob walPurgeJob = new WalPurgeJob(engine)) {
+            walPurgeJob.drain(0);
         }
     }
 }

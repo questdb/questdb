@@ -47,6 +47,7 @@ import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.table.SelectedRecord;
+import io.questdb.std.BitSet;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal256;
@@ -57,7 +58,7 @@ import io.questdb.std.Long256FromCharSequenceDecoder;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Uuid;
-import io.questdb.std.str.DirectString;
+import io.questdb.std.str.HashCachingDirectString;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
@@ -182,7 +183,7 @@ public final class MatViewColumnMapping {
         final IntList queryColumnIndexes = new IntList(queryColumnCount);
         final ListColumnFilter viewColumnFilter = new ListColumnFilter(queryColumnCount);
         ObjList<SymbolColumnBinding> symbolBindings = null;
-        IntList symbolViewWriterCols = null;
+        BitSet symbolViewWriterCols = null;
         // a positional copy writes every view column, so the slots past the last one it writes are dropped columns'
         boolean isIdentity = isPositional || queryColumnCount == viewMetadata.getColumnCount();
         int viewColumnIndex = -1;
@@ -205,11 +206,11 @@ public final class MatViewColumnMapping {
                     && queryMetadata.isSymbolTableStatic(i)) {
                 if (symbolBindings == null) {
                     symbolBindings = new ObjList<>(2);
-                    symbolViewWriterCols = new IntList(2);
+                    symbolViewWriterCols = new BitSet();
                 }
                 final int writerCol = viewMetadata.getWriterIndex(viewColumnIndex);
                 symbolBindings.add(new SymbolColumnBinding(i, writerCol));
-                symbolViewWriterCols.add(writerCol);
+                symbolViewWriterCols.set(writerCol);
             }
         }
 
@@ -610,7 +611,7 @@ public final class MatViewColumnMapping {
         private final @Nullable IntList queryColumnIndexes;
         private final @Nullable SymbolColumnBinding singleSymbolBinding;
         private final @Nullable ObjList<SymbolColumnBinding> symbolBindings;
-        private final @Nullable IntList symbolViewWriterCols;
+        private final @Nullable BitSet symbolViewWriterCols;
         private final @Nullable ListColumnFilter viewColumnFilter;
         private @Nullable MatViewSymbolTranslationCache translationCache;
         private @Nullable WalWriter walWriter;
@@ -621,7 +622,7 @@ public final class MatViewColumnMapping {
                 @Nullable IntList queryColumnIndexes,
                 @Nullable ListColumnFilter viewColumnFilter,
                 @Nullable ObjList<SymbolColumnBinding> symbolBindings,
-                @Nullable IntList symbolViewWriterCols
+                @Nullable BitSet symbolViewWriterCols
         ) {
             this.copier = copier;
             this.fromTypes = fromTypes;
@@ -657,7 +658,8 @@ public final class MatViewColumnMapping {
         private void copySymbol(SymbolColumnBinding binding, Record record, TableWriter.Row row) {
             final int mode = binding.mode;
             if (mode == SymbolColumnBinding.MODE_CACHED_TRANSLATE) {
-                assert walWriter != null && translationCache != null && binding.baseReader != null && binding.columnCache != null;
+                assert walWriter != null && translationCache != null && binding.baseReader != null
+                        && binding.columnCache != null && binding.transactionKeys != null;
                 final int baseKey = record.getInt(binding.queryCol);
                 if (baseKey == SymbolTable.VALUE_IS_NULL) {
                     walWriter.putSymNull(binding.viewWriterCol);
@@ -678,18 +680,27 @@ public final class MatViewColumnMapping {
                                 binding.viewWriterCol,
                                 binding.viewInitialSymCount,
                                 binding.columnCache,
+                                binding.transactionKeys,
                                 binding.baseValueView
                         );
                     }
                 }
-            } else if (mode == SymbolColumnBinding.MODE_DIRECT_TEXT) {
-                assert walWriter != null && binding.baseReader != null;
+            } else if (mode == SymbolColumnBinding.MODE_TRANSACTION_TRANSLATE) {
+                assert walWriter != null && translationCache != null && binding.baseReader != null && binding.transactionKeys != null;
                 final int baseKey = record.getInt(binding.queryCol);
                 if (baseKey == SymbolTable.VALUE_IS_NULL) {
                     walWriter.putSymNull(binding.viewWriterCol);
                 } else {
                     assert baseKey >= 0 : "negative symbol key from key-value symbol table: " + baseKey;
-                    row.putSym(binding.viewWriterCol, binding.baseReader.valueOf(baseKey, binding.baseValueView));
+                    translationCache.translateAndPut(
+                            binding.baseReader,
+                            baseKey,
+                            walWriter,
+                            row,
+                            binding.viewWriterCol,
+                            binding.transactionKeys,
+                            binding.baseValueView
+                    );
                 }
             } else {
                 row.putSym(binding.viewWriterCol, record.getSymA(binding.queryCol));
@@ -715,7 +726,7 @@ public final class MatViewColumnMapping {
                     cache.pruneUnusedColumns(symbolViewWriterCols);
                 }
                 this.walWriter = walWriter;
-                this.translationCache = isCacheEnabled ? cache : null;
+                this.translationCache = cache;
                 for (int i = 0, n = symbolBindings.size(); i < n; i++) {
                     final SymbolColumnBinding binding = symbolBindings.getQuick(i);
                     binding.reset();
@@ -729,6 +740,7 @@ public final class MatViewColumnMapping {
                             && sourceSt.supportsKeyValueAccess()
                             && sourceSt.getBackingSymbolMapReader() instanceof SymbolMapReaderImpl baseReader) {
                         binding.baseReader = baseReader;
+                        binding.transactionKeys = cache.prepareTransactionKeys(binding.viewWriterCol, baseReader, walWriter);
                         final int initialSymCount = isCacheEnabled
                                 ? walWriter.getSymbolCountWatermark(binding.viewWriterCol)
                                 : 0;
@@ -741,9 +753,10 @@ public final class MatViewColumnMapping {
                             binding.viewInitialSymCount = initialSymCount;
                             binding.mode = SymbolColumnBinding.MODE_CACHED_TRANSLATE;
                         } else {
-                            // No committed view keys yet (or caching disabled): read source text directly
-                            // via a caller-owned flyweight so initial refreshes do not populate base's text cache.
-                            binding.mode = SymbolColumnBinding.MODE_DIRECT_TEXT;
+                            // No committed view keys yet (or caching disabled): resolve symbols from their text and
+                            // reuse the keys within the transaction. A caller-owned flyweight reads the text
+                            // directly, so that refreshes do not populate base's text cache.
+                            binding.mode = SymbolColumnBinding.MODE_TRANSACTION_TRANSLATE;
                         }
                         continue;
                     }
@@ -769,15 +782,17 @@ public final class MatViewColumnMapping {
 
     private static final class SymbolColumnBinding {
         private static final int MODE_FALLBACK_TEXT = 0;
-        private static final int MODE_DIRECT_TEXT = 1;
+        private static final int MODE_TRANSACTION_TRANSLATE = 1;
         private static final int MODE_CACHED_TRANSLATE = 2;
 
-        final DirectString baseValueView = new DirectString();
+        // A text lookup hashes the value for the writer's symbol map and for the view's dictionary.
+        final HashCachingDirectString baseValueView = new HashCachingDirectString();
         final int queryCol;
         final int viewWriterCol;
         @Nullable SymbolMapReaderImpl baseReader;
         @Nullable MatViewSymbolTranslationCache.ColumnCache columnCache;
         int mode;
+        @Nullable MatViewSymbolTranslationCache.TransactionKeys transactionKeys;
         int viewInitialSymCount;
 
         SymbolColumnBinding(int queryCol, int viewWriterCol) {
@@ -790,6 +805,7 @@ public final class MatViewColumnMapping {
             columnCache = null;
             baseValueView.clear();
             mode = MODE_FALLBACK_TEXT;
+            transactionKeys = null;
             viewInitialSymCount = 0;
         }
     }

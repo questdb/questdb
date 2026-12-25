@@ -337,10 +337,6 @@ public class SymbolMapReaderImpl implements Closeable, SymbolMapReader {
         return keyOf(value);
     }
 
-    public boolean needsReopen(long columnNameTxn) {
-        return this.columnNameTxn != columnNameTxn;
-    }
-
     public boolean needsReopen(long columnNameTxn, long truncateVersion) {
         return this.columnNameTxn != columnNameTxn
                 || this.truncateVersion != truncateVersion

@@ -26,14 +26,17 @@ package io.questdb.cairo.mv;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SymbolMapReaderImpl;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.BitSet;
 import io.questdb.std.Chars;
+import io.questdb.std.DirectIntIntPagedMap;
 import io.questdb.std.Hash;
-import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.NativeMemoryBudget;
@@ -42,9 +45,8 @@ import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
-import io.questdb.std.str.DirectString;
+import io.questdb.std.str.HashCachingDirectString;
 import io.questdb.std.str.StringSink;
-import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.Nullable;
@@ -72,34 +74,61 @@ import org.jetbrains.annotations.TestOnly;
  * bounded by both a per-column byte cap and a shared global {@link NativeMemoryBudget}.
  * Hits in the younger half of a bucket ({@code 0..15}) are read-only; hits in the older
  * half ({@code 16..31}) promote to the front, and full buckets evict a pseudo-random slot
- * from the older half to avoid cyclic scan lockstep on rotating working sets. If even
- * initial allocation cannot obtain budget, misses fall back to
- * {@link TableWriter.Row#putSym(int, CharSequence)} so {@link WalWriter}'s per-transaction
- * symbol map still deduplicates repeated symbols. Memory is released back to the global
- * budget when {@link MatViewState} closes, invalidates, or stops translating a view column.
+ * from the older half to avoid cyclic scan lockstep on rotating working sets. Memory is
+ * released back to the global budget when {@link MatViewState} closes, invalidates, or stops
+ * translating a view column.
+ * <p>
+ * A column cache cannot hold the key of a symbol that the view has not committed yet, and holds nothing while caching
+ * is disabled or the budget has no room for its first table. {@link TransactionKeys} remembers the keys of these
+ * symbols for the current WAL transaction, and of those that compete for the slots of a full column cache. A
+ * transaction that reads symbols repeatedly then usually reads and hashes the text of a symbol once or twice rather
+ * than once per row. These keys live until the transaction commits or the refresh ends. Neither the budget nor the
+ * per-refresh {@code MemoryTracker} charges them, as they do not charge the symbol map of {@link WalWriter}, which
+ * holds the text of the symbols that the view has not committed yet.
  */
 public final class MatViewSymbolTranslationCache implements QuietCloseable {
     static final long DEFAULT_COLUMN_MAX_BYTES = 64L * Numbers.SIZE_1MB;
+    // About the rows of a refresh transaction at the default batch size. The keys of a column take 4 to 8 MiB at the
+    // limit when they are dense, and about 32 MiB when they are sparse: one more key would double their hash table. In
+    // an unfavorable order, sparse keys take about 40 MiB for the moment in which that table grows to its last size.
+    static final int DEFAULT_MAX_TRANSACTION_KEYS = (1 << 20) - 1;
     private static final Log LOG = LogFactory.getLog(MatViewSymbolTranslationCache.class);
     private long closedHits;
     private final ObjList<ColumnCache> columnCaches = new ObjList<>();
     private final long columnMaxBytes;
     private final @Nullable NativeMemoryBudget globalBudget;
+    private final int maxTransactionKeys;
     private long misses;
     private long resets;
+    private long textLookups;
+    // Indexed by the view's writer column index, as columnCaches is.
+    private final ObjList<TransactionKeys> transactionKeys = new ObjList<>();
 
     public MatViewSymbolTranslationCache() {
         this(null, DEFAULT_COLUMN_MAX_BYTES);
     }
 
     public MatViewSymbolTranslationCache(@Nullable NativeMemoryBudget globalBudget, long columnMaxBytes) {
+        this(globalBudget, columnMaxBytes, DEFAULT_MAX_TRANSACTION_KEYS);
+    }
+
+    /**
+     * @param maxTransactionKeys the number of keys per column at which {@link TransactionKeys} stops taking memory
+     */
+    public MatViewSymbolTranslationCache(
+            @Nullable NativeMemoryBudget globalBudget,
+            long columnMaxBytes,
+            int maxTransactionKeys
+    ) {
         this.globalBudget = globalBudget;
         this.columnMaxBytes = Math.max(0, columnMaxBytes);
+        this.maxTransactionKeys = maxTransactionKeys;
     }
 
     @Override
     public void close() {
         Misc.freeObjListAndClear(columnCaches);
+        Misc.freeObjListAndClear(transactionKeys);
     }
 
     @TestOnly
@@ -121,6 +150,15 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         }
         final ColumnCache cache = columnCaches.getQuick(viewColumnIndex);
         return cache != null ? cache.getAllocatedBytes() : 0;
+    }
+
+    /**
+     * Returns the number of misses that searched a bucket for the key. The other misses cost no search.
+     */
+    @TestOnly
+    public long getBucketMissCount(int viewColumnIndex) {
+        final ColumnCache cache = columnCaches.getQuiet(viewColumnIndex);
+        return cache != null ? cache.getBucketMissCount() : 0;
     }
 
     @TestOnly
@@ -166,11 +204,27 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         return resets;
     }
 
+    /**
+     * Returns how often a translated column resolved a symbol key from the symbol text. Values that the fallback path
+     * copies as text do not count.
+     */
+    @TestOnly
+    public long getTextLookupCount() {
+        return textLookups;
+    }
+
+    @TestOnly
+    public int getTransactionKeyCount(int viewColumnIndex) {
+        final TransactionKeys keys = transactionKeys.getQuiet(viewColumnIndex);
+        return keys != null ? keys.size() : 0;
+    }
+
     @TestOnly
     public void resetStats() {
         closedHits = 0;
         misses = 0;
         resets = 0;
+        textLookups = 0;
         for (int i = 0, n = columnCaches.size(); i < n; i++) {
             final ColumnCache cache = columnCaches.getQuick(i);
             if (cache != null) {
@@ -215,10 +269,24 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         return cache;
     }
 
-    void pruneUnusedColumns(IntList activeViewWriterCols) {
+    TransactionKeys prepareTransactionKeys(
+            int viewWriterColIndex,
+            SymbolMapReaderImpl baseReader,
+            WalWriter walWriter
+    ) {
+        TransactionKeys keys = transactionKeys.getQuiet(viewWriterColIndex);
+        if (keys == null) {
+            keys = new TransactionKeys(maxTransactionKeys);
+            transactionKeys.extendAndSet(viewWriterColIndex, keys);
+        }
+        keys.prepare(baseReader, walWriter);
+        return keys;
+    }
+
+    void pruneUnusedColumns(BitSet activeViewWriterCols) {
         for (int i = 0, n = columnCaches.size(); i < n; i++) {
             final ColumnCache cache = columnCaches.getQuick(i);
-            if (cache != null && !contains(activeViewWriterCols, i)) {
+            if (cache != null && !activeViewWriterCols.get(i)) {
                 closedHits += cache.getHitCount();
                 cache.close();
                 columnCaches.setQuick(i, null);
@@ -226,6 +294,38 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         }
     }
 
+    /**
+     * Frees the keys that the refresh resolved from the symbol text. The refresh calls it when it ends.
+     */
+    void releaseTransactionKeys() {
+        Misc.freeObjListAndKeepObjects(transactionKeys);
+    }
+
+    /**
+     * Writes the view key of a base symbol to the row when no column cache takes part in the translation.
+     */
+    void translateAndPut(
+            SymbolMapReaderImpl baseReader,
+            int baseKey,
+            WalWriter walWriter,
+            TableWriter.Row row,
+            int viewWriterColIndex,
+            TransactionKeys transactionKeys,
+            HashCachingDirectString baseValueView
+    ) {
+        final int viewKey = transactionKeys.get(baseKey);
+        if (viewKey >= 0) {
+            row.putSymIndex(viewWriterColIndex, viewKey);
+        } else {
+            transactionKeys.put(baseKey, putText(baseReader, baseKey, walWriter, viewWriterColIndex, baseValueView));
+        }
+    }
+
+    /**
+     * Writes the view key of a base symbol that {@code colCache} does not hold to the row, and caches the key: in
+     * {@code colCache} when the view has committed it, unless the bucket is full and the transaction holds the key, and
+     * for the transaction when {@code colCache} cannot hold it or had to evict another key for it.
+     */
     void translateAndPutSlow(
             SymbolMapReaderImpl baseReader,
             int baseKey,
@@ -235,29 +335,43 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             int viewWriterColIndex,
             int viewInitialSymbolCount,
             ColumnCache colCache,
-            DirectString baseValueView
+            TransactionKeys transactionKeys,
+            HashCachingDirectString baseValueView
     ) {
         misses++;
-        final CharSequence value = baseReader.valueOf(baseKey, baseValueView);
-        if (!colCache.ensureAllocated()) {
-            // Budget or OOM prevented allocating even the initial table: use Row.putSym() so
-            // WalWriter's per-transaction symbolMaps still deduplicates repeated symbols within this batch.
-            row.putSym(viewWriterColIndex, value);
-            return;
+        // Every miss counts towards the next attempt to allocate the first table after the budget or OOM prevented it.
+        // Growth counts only the symbols that the view has committed, see onAdmission().
+        final boolean isColumnCacheAllocated = colCache.ensureAllocated();
+        int viewKey = transactionKeys.get(baseKey);
+        final boolean isTransactionKey = viewKey >= 0;
+        if (isTransactionKey) {
+            row.putSymIndex(viewWriterColIndex, viewKey);
+        } else {
+            viewKey = putText(baseReader, baseKey, walWriter, viewWriterColIndex, baseValueView);
         }
-        final int viewKey = walWriter.putSymResolved(viewWriterColIndex, value);
-        if (viewKey >= 0 && viewKey < viewInitialSymbolCount) {
-            colCache.put(baseKey, viewKey, hash);
+        if (isColumnCacheAllocated && viewKey >= 0 && viewKey < viewInitialSymbolCount) {
+            if (isTransactionKey) {
+                // The transaction holds the key already, so another key keeps its place in a full bucket.
+                colCache.putIfRoom(baseKey, viewKey, hash);
+            } else if (colCache.put(baseKey, viewKey, hash)) {
+                // The bucket was full, so it is likely to evict this key before the transaction reads it again.
+                transactionKeys.put(baseKey, viewKey);
+            }
+        } else if (!isTransactionKey) {
+            transactionKeys.put(baseKey, viewKey);
         }
     }
 
-    private static boolean contains(IntList values, int target) {
-        for (int i = 0, n = values.size(); i < n; i++) {
-            if (values.getQuick(i) == target) {
-                return true;
-            }
-        }
-        return false;
+    // Resolves the view key from the symbol text, writes it to the current row and returns it.
+    private int putText(
+            SymbolMapReaderImpl baseReader,
+            int baseKey,
+            WalWriter walWriter,
+            int viewWriterColIndex,
+            HashCachingDirectString baseValueView
+    ) {
+        textLookups++;
+        return walWriter.putSymResolved(viewWriterColIndex, baseReader.valueOf(baseKey, baseValueView));
     }
 
     /**
@@ -286,16 +400,13 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         // 2^25 buckets = 8 GiB max per column (1B entries), avoiding int/long overflow in shifts.
         private static final int MAX_BUCKETS = 1 << 25;
 
-        private final StringSink baseColumnName = new StringSink();
-        private final Utf8StringSink baseTableDir = new Utf8StringSink();
+        private final DictionaryIdentity baseIdentity = new DictionaryIdentity();
         private final @Nullable NativeMemoryBudget globalBudget;
         private final int maxBuckets;
         private final StringSink viewColumnName = new StringSink();
         private long allocatedBytes;
-        private long baseColumnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
-        private long baseDataVersion = -1;
-        private int baseTableId = -1;
         private int bucketMask;
+        private long bucketMisses;
         private int bucketShift;
         private int effectiveMaxBuckets;
         private int evictionHand;
@@ -311,6 +422,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         private int size;
         private long tablePtr;
         private long viewSymbolTableNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
+        private TableToken viewToken;
 
         ColumnCache(@Nullable NativeMemoryBudget globalBudget, long columnMaxBytes) {
             this.globalBudget = globalBudget;
@@ -336,16 +448,18 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
 
         int get(int baseKey, long hash, int initialSymCount) {
             assert baseKey >= 0;
-            final long ptr = tablePtr;
-            if (ptr == 0) {
+            // Symbols that are new to the base table have larger keys than all cached ones, so they need no lookup.
+            // Without a table, no key passes.
+            if (baseKey > maxCachedBaseKey) {
                 return NO_ENTRY_VALUE;
             }
-            final long bucketAddr = ptr + (((hash >>> bucketShift) & bucketMask) << BUCKET_BYTES_SHIFT);
+            assert tablePtr != 0;
+            final long bucketAddr = tablePtr + (((hash >>> bucketShift) & bucketMask) << BUCKET_BYTES_SHIFT);
             final long keyPrefix = (long) baseKey << 32;
             for (int i = 0; i < WAYS; i++) {
                 final long entry = Unsafe.getUnsafe().getLong(bucketAddr + ((long) i << 3));
                 if (entry == 0) {
-                    return NO_ENTRY_VALUE;
+                    break;
                 }
                 if ((entry & KEY_MASK) == keyPrefix) {
                     final int viewKey = ~(int) entry;
@@ -355,14 +469,19 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                         }
                         return viewKey;
                     }
-                    return NO_ENTRY_VALUE;
+                    break;
                 }
             }
+            bucketMisses++;
             return NO_ENTRY_VALUE;
         }
 
         long getAllocatedBytes() {
             return allocatedBytes;
+        }
+
+        long getBucketMissCount() {
+            return bucketMisses;
         }
 
         long getEvictionCount() {
@@ -377,25 +496,15 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             final int newEffectiveMaxBuckets = computeEffectiveMaxBuckets();
             final boolean isBudgetCapChanged = effectiveMaxBuckets != newEffectiveMaxBuckets;
 
-            final int currentBaseTableId = baseReader.getTableId();
-            final Utf8Sequence currentBaseDir = baseReader.getTableDir();
-            final CharSequence currentBaseCol = baseReader.getColumnName();
-            final long currentBaseTxn = baseReader.getColumnNameTxn();
-            final long currentBaseDataVersion = baseReader.getDataVersion();
-            final int currentBaseCount = baseReader.getSymbolCount();
-
             final CharSequence currentViewCol = walWriter.getMetadata().getColumnName(viewWriterColIndex);
             final long currentViewTxn = walWriter.getSymbolTableNameTxn(viewWriterColIndex);
+            viewToken = walWriter.getTableToken();
 
             if (isInitialized
                     && !isBudgetCapChanged
-                    && baseTableId == currentBaseTableId
-                    && baseColumnNameTxn == currentBaseTxn
-                    && baseDataVersion == currentBaseDataVersion
                     && viewSymbolTableNameTxn == currentViewTxn
-                    && currentBaseCount > maxCachedBaseKey
-                    && Utf8s.equals(baseTableDir, currentBaseDir)
-                    && Chars.equals(baseColumnName, currentBaseCol)
+                    && baseReader.getSymbolCount() > maxCachedBaseKey
+                    && baseIdentity.isSame(baseReader)
                     && Chars.equals(viewColumnName, currentViewCol)) {
                 // Retry budget-blocked allocation/growth once on the next refresh in case budget freed up.
                 if (tablePtr == 0) {
@@ -411,13 +520,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             freeTable();
             effectiveMaxBuckets = newEffectiveMaxBuckets;
             bucketShift = computeBucketShift(newEffectiveMaxBuckets);
-            baseTableId = currentBaseTableId;
-            baseTableDir.clear();
-            baseTableDir.put(currentBaseDir);
-            baseColumnName.clear();
-            baseColumnName.put(currentBaseCol);
-            baseColumnNameTxn = currentBaseTxn;
-            baseDataVersion = currentBaseDataVersion;
+            baseIdentity.of(baseReader);
 
             viewColumnName.clear();
             viewColumnName.put(currentViewCol);
@@ -432,7 +535,10 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             return isPreviouslyInitialized;
         }
 
-        void put(int baseKey, int viewKey, long hash) {
+        /**
+         * Returns true when the cache evicted another key to make room.
+         */
+        boolean put(int baseKey, int viewKey, long hash) {
             assert baseKey >= 0 && viewKey >= 0 && tablePtr != 0;
             final long newEntry = encodeEntry(baseKey, viewKey);
             final long keyPrefix = (long) baseKey << 32;
@@ -447,11 +553,11 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                         maxCachedBaseKey = baseKey;
                     }
                     onAdmission();
-                    return;
+                    return false;
                 }
                 if ((entry & KEY_MASK) == keyPrefix) {
                     promoteToFront(bucketAddr, i, newEntry);
-                    return;
+                    return false;
                 }
             }
 
@@ -464,6 +570,23 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                 maxCachedBaseKey = baseKey;
             }
             onAdmission();
+            return true;
+        }
+
+        /**
+         * Caches the key unless this would evict another one. The attempt counts towards the growth of the table either
+         * way.
+         */
+        void putIfRoom(int baseKey, int viewKey, long hash) {
+            // Occupied slots stay packed, so the last one tells whether the bucket is full.
+            final long lastSlotAddr = tablePtr
+                    + (((hash >>> bucketShift) & bucketMask) << BUCKET_BYTES_SHIFT)
+                    + BUCKET_BYTES - Long.BYTES;
+            if (Unsafe.getUnsafe().getLong(lastSlotAddr) == 0) {
+                put(baseKey, viewKey, hash);
+            } else {
+                onAdmission();
+            }
         }
 
         void recordHit() {
@@ -471,6 +594,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         }
 
         void resetStats() {
+            bucketMisses = 0;
             evictions = 0;
             hits = 0;
         }
@@ -554,8 +678,8 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                 hasLoggedGrowthStopped = true;
                 final long budgetUsed = globalBudget != null ? globalBudget.getUsedBytes() : 0;
                 final long budgetLimit = globalBudget != null ? globalBudget.getLimit() : 0;
-                LOG.info().$("materialized view symbol translation cache stopped growing [column=")
-                        .$safe(viewColumnName)
+                LOG.info().$("materialized view symbol translation cache stopped growing [view=").$(viewToken)
+                        .$(", column=").$safe(viewColumnName)
                         .$(", reason=").$(reason)
                         .$(", size=").$(size)
                         .$(", allocatedBytes=").$(allocatedBytes)
@@ -667,6 +791,168 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                     : Integer.MAX_VALUE;
             hasGrowthFailed = false;
             hasLoggedGrowthStopped = false;
+        }
+    }
+
+    /**
+     * Identifies the dictionary of a base symbol column, in which a symbol key keeps its value while the table only
+     * gains symbols. Two readers with the same identity read the same dictionary. The reverse does not hold: a TRUNCATE
+     * that keeps the symbols, FORCE DROP PARTITION of every partition and a rename of a non-WAL table change the
+     * identity too, which only costs another lookup of each symbol.
+     */
+    private static final class DictionaryIdentity {
+        private final StringSink columnName = new StringSink();
+        private final Utf8StringSink tableDir = new Utf8StringSink();
+        private long columnNameTxn = TableUtils.COLUMN_NAME_TXN_NONE;
+        private long dataVersion = -1;
+        private int tableId = -1;
+
+        boolean isSame(SymbolMapReaderImpl reader) {
+            return tableId == reader.getTableId()
+                    && columnNameTxn == reader.getColumnNameTxn()
+                    && dataVersion == reader.getDataVersion()
+                    && Utf8s.equals(tableDir, reader.getTableDir())
+                    && Chars.equals(columnName, reader.getColumnName());
+        }
+
+        void of(SymbolMapReaderImpl reader) {
+            tableId = reader.getTableId();
+            columnNameTxn = reader.getColumnNameTxn();
+            dataVersion = reader.getDataVersion();
+            tableDir.clear();
+            tableDir.put(reader.getTableDir());
+            columnName.clear();
+            columnName.put(reader.getColumnName());
+        }
+    }
+
+    /**
+     * Maps the base symbol keys of one translated SYMBOL column to the view keys that {@link WalWriter} resolved from
+     * the symbol text, including the keys of symbols that the view has not committed yet. The map outlives the
+     * cursors of a refresh, since a refresh can read the base table in many small steps that see each symbol once.
+     * It starts over when the writer drops its local symbol keys, see {@link WalWriter#getLocalSymbolEpoch()}, and
+     * when the base dictionary changes.
+     * <p>
+     * The map is of no use to a transaction that reads each symbol once, and must not slow it down. So once it holds
+     * {@link #UNSAMPLED_KEYS} keys and the transaction has read none of them again, it takes and looks up only a
+     * sample, one key in {@link #SAMPLE_SIZE}. When the transaction reads one of these again, the map goes back to all
+     * keys, and the next transaction starts with all keys and stays with them. The few symbols that repeat may all lie
+     * outside of the sample, so the map also takes and looks up one in {@link #SAMPLE_SIZE} of the other reads.
+     * <p>
+     * The map only saves work, so it never fails the refresh: once it holds {@code maxKeys} keys, or an allocation
+     * runs out of memory, it stores only the keys that cost no memory, and the refresh resolves the other symbols from
+     * the text on every row.
+     */
+    static final class TransactionKeys implements QuietCloseable {
+        private static final int INITIAL_HASH_CAPACITY = 16;
+        private static final int INITIAL_PAGE_TABLE_CAPACITY = 32;
+        private static final double LOAD_FACTOR = 0.5;
+        private static final int NO_ENTRY_VALUE = -1;
+        // A power of two. The smaller it is, the sooner the map notices a repeat, and the more a transaction without
+        // repeats pays.
+        private static final int SAMPLE_SIZE = 32;
+        private static final int UNSAMPLED_KEYS = 1_024;
+        private final DictionaryIdentity baseIdentity = new DictionaryIdentity();
+        // Closed until the first put().
+        private final DirectIntIntPagedMap keys = new DirectIntIntPagedMap(
+                INITIAL_PAGE_TABLE_CAPACITY,
+                INITIAL_HASH_CAPACITY,
+                LOAD_FACTOR,
+                SymbolTable.VALUE_IS_NULL,
+                NO_ENTRY_VALUE,
+                MemoryTag.NATIVE_SYMBOL_CACHE
+        );
+        private final int maxKeys;
+        private boolean hasRepeats;
+        private boolean isEveryKeyTaken;
+        private boolean isFull;
+        private boolean isSampling;
+        // The last get() did not look its key up, so put() does not store the key either.
+        private boolean isSkipped;
+        private long localSymbolEpoch;
+        private int unsampledReads;
+        // Null when the map holds no keys of any transaction.
+        private @Nullable WalWriter walWriter;
+
+        TransactionKeys(int maxKeys) {
+            this.maxKeys = maxKeys;
+        }
+
+        @Override
+        public void close() {
+            keys.close();
+            // The next prepare() starts over.
+            walWriter = null;
+        }
+
+        /**
+         * Returns the view key, or a negative number when the map does not hold the base key, or skipped the read
+         * because it samples. The caller passes a key that this method did not find to {@link #put(int, int)} before it
+         * asks for another one, or drops it.
+         */
+        int get(int baseKey) {
+            if (isSampling) {
+                isSkipped = !isInSample(baseKey) && (++unsampledReads & (SAMPLE_SIZE - 1)) != 0;
+                if (isSkipped) {
+                    return NO_ENTRY_VALUE;
+                }
+            }
+            final int viewKey = keys.get(baseKey);
+            if (viewKey >= 0 && !hasRepeats) {
+                hasRepeats = true;
+                isEveryKeyTaken = true;
+                isSampling = false;
+            }
+            return viewKey;
+        }
+
+        void prepare(SymbolMapReaderImpl baseReader, WalWriter walWriter) {
+            final long localSymbolEpoch = walWriter.getLocalSymbolEpoch();
+            if (this.walWriter == walWriter
+                    && this.localSymbolEpoch == localSymbolEpoch
+                    && baseIdentity.isSame(baseReader)) {
+                return;
+            }
+            // The keys of this transaction can lie elsewhere, so the pages of the previous one must not stay.
+            keys.close();
+            // The previous transaction tells what to expect of this one. close() keeps the flags for this reason.
+            isEveryKeyTaken = hasRepeats;
+            hasRepeats = false;
+            isFull = false;
+            isSampling = false;
+            this.walWriter = walWriter;
+            this.localSymbolEpoch = localSymbolEpoch;
+            baseIdentity.of(baseReader);
+        }
+
+        void put(int baseKey, int viewKey) {
+            if (isSampling && isSkipped) {
+                return;
+            }
+            if (isFull) {
+                keys.putIfPageExists(baseKey, viewKey);
+                return;
+            }
+            try {
+                keys.reopen();
+                keys.put(baseKey, viewKey);
+                final int size = keys.size();
+                isFull = size >= maxKeys;
+                isSampling = !isEveryKeyTaken && size >= UNSAMPLED_KEYS;
+            } catch (CairoException e) {
+                if (!CairoException.isCairoOomError(e)) {
+                    throw e;
+                }
+                isFull = true;
+            }
+        }
+
+        int size() {
+            return keys.size();
+        }
+
+        private static boolean isInSample(int baseKey) {
+            return (Hash.hashInt64(baseKey) & (SAMPLE_SIZE - 1)) == 0;
         }
     }
 }

@@ -187,6 +187,8 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private long lastReplaceRangeLowTs = 0;
     private long lastTxnMaxTimestamp = -1;
     private byte lastTxnType = WalTxnType.DATA;
+    // Identifies the symbol keys that symbolMaps and localSymbolIds hold, see getLocalSymbolEpoch().
+    private long localSymbolEpoch;
     // The backlog-lost marker that the next view state event carries, see resetMatViewState().
     private CharSequence matViewBacklogLostReason;
     // The base table id that the next view state event carries, see resetMatViewState().
@@ -666,6 +668,16 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
      */
     public long getSegmentRowCount() {
         return segmentRowCount;
+    }
+
+    /**
+     * Returns a number that changes whenever this writer drops the symbol keys that it assigned to values the table
+     * does not hold yet: when it commits, opens a new segment, or adds, removes or reopens a symbol column. While the
+     * number stays the same, the key that {@link #putSymResolved(int, CharSequence)} returned for a value remains the
+     * key of that value. {@link #rollback()} drops rows but keeps the keys, so it does not change the number.
+     */
+    public long getLocalSymbolEpoch() {
+        return localSymbolEpoch;
     }
 
     @Override
@@ -2056,6 +2068,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     private void configureEmptySymbol(int columnWriterIndex) {
+        localSymbolEpoch++;
         symbolMapReaders.extendAndSet(columnWriterIndex, EmptySymbolMapReader.INSTANCE);
         initialSymbolCounts.extendAndSet(columnWriterIndex, 0);
         localSymbolIds.extendAndSet(columnWriterIndex, 0);
@@ -2152,6 +2165,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 symbolCount
         );
 
+        localSymbolEpoch++;
         symbolMapReaders.extendAndSet(columnWriterIndex, symbolMapReader);
         symbolMaps.extendAndSet(columnWriterIndex, new DirectCharSequenceIntHashMap(8, 0.5, SymbolTable.VALUE_NOT_FOUND));
         utf8SymbolMaps.extendAndSet(columnWriterIndex, new Utf8StringIntHashMap(8, 0.5, SymbolTable.VALUE_NOT_FOUND));
@@ -2579,6 +2593,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         // Flush the pending batch before the segment roll, under the writer monitor, so a flusher that takes
         // it afterwards finds nothing pending. A no-op when nothing is pending.
         flushPendingDurable();
+        localSymbolEpoch++;
         boolean refreshed = refreshSymbolWatermarks();
         final int newSegmentId = segmentId + 1;
         final long oldLastSegmentTxn = lastSegmentTxn;
@@ -2805,6 +2820,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     private void removeSymbolMapReader(int index) {
+        localSymbolEpoch++;
         Misc.freeIfCloseable(symbolMapReaders.getAndSetQuick(index, null));
         Misc.free(symbolMaps.getAndSetQuick(index, null));
         utf8SymbolMaps.setQuick(index, null);
@@ -2867,6 +2883,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     private void resetSymbolMaps() {
+        localSymbolEpoch++;
         final int numOfColumns = symbolMaps.size();
         for (int i = 0; i < numOfColumns; i++) {
             final var symbolMap = symbolMaps.getQuick(i);

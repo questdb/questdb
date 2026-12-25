@@ -1,0 +1,815 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.cairo.mv;
+
+import io.questdb.PropertyKey;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.mv.MatViewColumnMapping;
+import io.questdb.cairo.mv.MatViewRefreshJob;
+import io.questdb.cairo.mv.MatViewState;
+import io.questdb.cairo.mv.MatViewSymbolTranslationCache;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.RecordToRowCopier;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
+import io.questdb.std.IntList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.NativeMemoryBudget;
+import io.questdb.std.Numbers;
+import io.questdb.std.Unsafe;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.LogCapture;
+import org.junit.Assert;
+import org.junit.Test;
+
+/**
+ * Covers the symbols that the committed-key caches of {@link MatViewSymbolTranslationCache} cannot translate: a refresh
+ * transaction must resolve each of them from its text a few times at most, however many rows, buckets and refresh steps
+ * repeat it.
+ */
+public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
+    private static final String LONG_NAME_PREFIX = "an_instrument_with_a_descriptive_name_of_more_than_sixty_chars_";
+
+    @Test
+    public void testBatchCommitDropsKeysOfPreviousTransaction() throws Exception {
+        assertMemoryLeak(() -> {
+            // Every hour makes a refresh step and a transaction, and all transactions share one WAL segment. Each
+            // transaction numbers its new symbols from 0 in the order of arrival, so a key of an earlier transaction
+            // names another symbol.
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_STEP, 3_600_000_000L);
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_INSERT_AS_SELECT_BATCH_SIZE, 2);
+            createBase();
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-01T00:10:00.000000Z', 'A', 1),
+                        ('2024-01-01T00:20:00.000000Z', 'B', 2),
+                        ('2024-01-01T01:10:00.000000Z', 'C', 3),
+                        ('2024-01-01T01:20:00.000000Z', 'A', 4),
+                        ('2024-01-01T02:10:00.000000Z', 'B', 5),
+                        ('2024-01-01T02:20:00.000000Z', 'D', 6),
+                        ('2024-01-01T03:10:00.000000Z', 'D', 7),
+                        ('2024-01-01T03:20:00.000000Z', 'C', 8)
+                    """);
+            createViewAndRefresh();
+
+            Assert.assertEquals("2 symbols in each of 4 transactions", 8, getCache().getTextLookupCount());
+            assertQuery("SELECT ts, sym, total FROM mv ORDER BY ts, sym").timestamp("ts").expectSize().noLeakCheck().returns("""
+                    ts\tsym\ttotal
+                    2024-01-01T00:00:00.000000Z\tA\t1
+                    2024-01-01T00:00:00.000000Z\tB\t2
+                    2024-01-01T01:00:00.000000Z\tA\t4
+                    2024-01-01T01:00:00.000000Z\tC\t3
+                    2024-01-01T02:00:00.000000Z\tB\t5
+                    2024-01-01T02:00:00.000000Z\tD\t6
+                    2024-01-01T03:00:00.000000Z\tC\t8
+                    2024-01-01T03:00:00.000000Z\tD\t7
+                    """);
+        });
+    }
+
+    @Test
+    public void testBatchCommitFreesKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            // Every hour makes a refresh step and a transaction. The query of the next step must not run next to keys
+            // that no row can use any more.
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_STEP, 3_600_000_000L);
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_INSERT_AS_SELECT_BATCH_SIZE, 5);
+            createBase();
+            insertFourHoursOfFourSymbolsAndNull();
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, sym, sum(v) AS total FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            final IntList keyCounts = new IntList();
+            try (MatViewRefreshJob job = createMatViewRefreshJob()) {
+                job.setOnBatchCommittedForTesting(() -> keyCounts.add(getCache().getTransactionKeyCount(1)));
+                drainMatViewQueue(job);
+                drainWalQueue();
+                Assert.assertEquals("3 batches, before the commit that ends the refresh", "[0,0,0]", keyCounts.toString());
+                Assert.assertEquals("4 symbols in each of 4 transactions", 16, getCache().getTextLookupCount());
+
+                // Two transactions of the base table with a day between them make two refresh intervals, and the refresh
+                // commits at the gap.
+                keyCounts.clear();
+                setProperty(PropertyKey.CAIRO_MAT_VIEW_INSERT_AS_SELECT_BATCH_SIZE, 1_000_000);
+                execute("INSERT INTO base VALUES ('2024-01-01T00:55:00.000000Z', 'X', 1)");
+                execute("INSERT INTO base VALUES ('2024-01-03T00:55:00.000000Z', 'X', 1)");
+                drainWalQueue();
+                drainMatViewQueue(job);
+                drainWalQueue();
+                Assert.assertEquals("[0]", keyCounts.toString());
+            }
+            assertViewMatchesBase();
+        });
+    }
+
+    @Test
+    public void testDisabledCacheResolvesEachSymbolOncePerRefresh() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_SYMBOL_TRANSLATION_CACHE_COLUMN_MAX_SIZE, 0);
+            // The first refresh commits 20 rows and rolls the segment, so the later ones find committed symbols.
+            setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 4);
+            createBase();
+            insertFourHoursOfFourSymbolsAndNull();
+            createViewAndRefresh();
+            final MatViewSymbolTranslationCache cache = getCache();
+            Assert.assertEquals(4, cache.getTextLookupCount());
+
+            for (int i = 0; i < 2; i++) {
+                cache.resetStats();
+                insertFourHoursOfFourSymbolsAndNull();
+                drainWalAndMatViewQueues();
+                Assert.assertEquals(4, cache.getTextLookupCount());
+                Assert.assertEquals(0, cache.getHitCount());
+                Assert.assertEquals(0, cache.getAllocatedBytes());
+            }
+            assertViewMatchesBase();
+        });
+    }
+
+    @Test
+    public void testEvictingCacheResolvesEachSymbolAtMostTwice() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            createTarget();
+            insertNumberedSymbols("base", 600);
+            insertNumberedSymbols("target", 600);
+            drainWalQueue();
+            engine.releaseInactive();
+
+            // The cache has 256 slots of 8 bytes for the 600 symbols, which the view holds already.
+            final NativeMemoryBudget budget = new NativeMemoryBudget(Numbers.SIZE_1MB);
+            try (
+                    MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(budget, 256 * 8L);
+                    WalWriter walWriter = getWalWriter("target")
+            ) {
+                Assert.assertEquals(600, walWriter.getSymbolCountWatermark(1));
+                for (int i = 0; i < 10; i++) {
+                    copyBaseToTarget(walWriter, cache);
+                }
+                Assert.assertEquals(6_000, cache.getHitCount() + cache.getMissCount());
+                // A symbol costs a lookup when the transaction first reads it, and another one when the cache evicts
+                // a key that entered it without evicting any.
+                final long lookups = cache.getTextLookupCount();
+                assertBetween(600, 1_200, lookups);
+                // A key that the transaction holds does not evict another one.
+                assertBetween(1, lookups, cache.getEvictionCount());
+                walWriter.commit();
+            }
+            drainWalQueue();
+            assertNumberedSymbolsInTarget(600, 11);
+        });
+    }
+
+    @Test
+    public void testFailedRefreshFreesKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            // Every hour makes a refresh step with its own cursor.
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_STEP, 3_600_000_000L);
+            createBase();
+            execute("CREATE MATERIALIZED VIEW mv REFRESH MANUAL AS (SELECT ts, sym, last(1.00m / v) AS total FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base VALUES ('2024-01-01T00:10:00.000000Z', 'A', 1), ('2024-01-01T01:10:00.000000Z', 'B', 0)");
+            drainWalQueue();
+
+            // The second step divides by zero. The view stays valid after a failed RANGE, so its cache stays open.
+            execute("REFRESH MATERIALIZED VIEW mv RANGE FROM '2024-01-01' TO '2024-01-02'");
+            drainWalAndMatViewQueues();
+            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("mv"));
+            Assert.assertFalse(state.isInvalid());
+            Assert.assertEquals("[-1]: '/' operation failed: Division by zero", state.getLastRefreshError());
+            Assert.assertEquals("the first step resolves its symbol from the text", 1, getCache().getTextLookupCount());
+            Assert.assertEquals("the failed refresh frees its keys", 0, getCache().getTransactionKeyCount(1));
+        });
+    }
+
+    @Test
+    public void testFirstRefreshResolvesEachSymbolOnceInManySteps() throws Exception {
+        // Every hour makes a refresh step with its own cursor over the base table.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_ROWS_PER_QUERY_ESTIMATE, 1);
+        final LogCapture capture = new LogCapture();
+        capture.start();
+        try {
+            assertFirstRefreshResolvesEachSymbolOnce();
+        } finally {
+            capture.stop();
+        }
+        capture.assertLoggedRE("refreshing materialized view \\[view=mv[^\\]]*iteratorStep=1\\]");
+    }
+
+    @Test
+    public void testFirstRefreshResolvesEachSymbolOnceInOneStep() throws Exception {
+        assertFirstRefreshResolvesEachSymbolOnce();
+    }
+
+    @Test
+    public void testFullMapStoresOnlyKeysThatCostNoMemory() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            createTarget();
+            insertNumberedSymbols("base", 300);
+            drainWalQueue();
+
+            try (
+                    MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(null, 0, 2);
+                    WalWriter walWriter = getWalWriter("target")
+            ) {
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(300, cache.getTextLookupCount());
+                // The map holds 2 keys when it stops taking memory. Their page has slots for the keys 0 to 255.
+                Assert.assertEquals(256, cache.getTransactionKeyCount(1));
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals("keys 256 to 299 need another lookup", 300 + 44, cache.getTextLookupCount());
+                walWriter.commit();
+
+                // The limit applies to each transaction anew.
+                cache.resetStats();
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(300, cache.getTextLookupCount());
+                Assert.assertEquals(256, cache.getTransactionKeyCount(1));
+                walWriter.commit();
+            }
+            drainWalQueue();
+            assertNumberedSymbolsInTarget(300, 3);
+        });
+    }
+
+    @Test
+    public void testKeysFollowDictionaryOfNonWalTable() throws Exception {
+        assertMemoryLeak(() -> {
+            createTarget();
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO base VALUES ('2024-01-01T00:00:00.000000Z', 'A', 1), ('2024-01-01T00:00:01.000000Z', 'B', 2)");
+            try (
+                    MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache();
+                    WalWriter walWriter = getWalWriter("target")
+            ) {
+                copyBaseToTarget(walWriter, cache);
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(2, cache.getTextLookupCount());
+
+                // More rows and symbols leave the known keys valid.
+                execute("INSERT INTO base VALUES ('2024-01-01T00:00:02.000000Z', 'C', 3)");
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(3, cache.getTextLookupCount());
+
+                // So does the removal of a partition.
+                execute("INSERT INTO base VALUES ('2024-01-02T00:00:00.000000Z', 'A', 1)");
+                execute("ALTER TABLE base DROP PARTITION LIST '2024-01-02'");
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(3, cache.getTextLookupCount());
+
+                // The next three changes give the keys 0 and 1 to other symbols while the WAL transaction stays open.
+                execute("TRUNCATE TABLE base");
+                execute("INSERT INTO base VALUES ('2024-01-01T00:00:00.000000Z', 'D', 4), ('2024-01-01T00:00:01.000000Z', 'A', 1)");
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(5, cache.getTextLookupCount());
+
+                execute("DROP TABLE base");
+                execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                execute("INSERT INTO base VALUES ('2024-01-01T00:00:00.000000Z', 'B', 2), ('2024-01-01T00:00:01.000000Z', 'E', 5)");
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(7, cache.getTextLookupCount());
+
+                execute("ALTER TABLE base DROP COLUMN sym");
+                execute("ALTER TABLE base ADD COLUMN sym SYMBOL");
+                execute("INSERT INTO base (ts, sym, v) VALUES ('2024-01-01T00:00:02.000000Z', 'F', 6), ('2024-01-01T00:00:03.000000Z', 'B', 2)");
+                copyToTarget("SELECT ts, sym, v AS total FROM base WHERE sym IS NOT NULL", walWriter, cache);
+                Assert.assertEquals(9, cache.getTextLookupCount());
+
+                // The table keeps its id but moves to another directory. The keys stay the same, and the cache
+                // resolves them again, since it tells dictionaries apart by their location too.
+                execute("RENAME TABLE base TO renamed");
+                copyToTarget("SELECT ts, sym, v AS total FROM renamed WHERE sym IS NOT NULL", walWriter, cache);
+                Assert.assertEquals(11, cache.getTextLookupCount());
+                Assert.assertEquals(2, cache.getTransactionKeyCount(1));
+                Assert.assertEquals("not a symbol column", 0, cache.getTransactionKeyCount(2));
+                walWriter.commit();
+            }
+            drainWalQueue();
+            assertQuery("SELECT sym, total, count() FROM target ORDER BY sym").expectSize().noLeakCheck().returns("""
+                    sym\ttotal\tcount
+                    A\t1\t5
+                    B\t2\t7
+                    C\t3\t2
+                    D\t4\t1
+                    E\t5\t1
+                    F\t6\t2
+                    """);
+        });
+    }
+
+    @Test
+    public void testKeysOfAnotherWriterDoNotApply() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            createTarget();
+            execute("INSERT INTO base VALUES ('2024-01-01T00:00:00.000000Z', 'A', 1), ('2024-01-01T00:00:01.000000Z', 'B', 2)");
+            drainWalQueue();
+            try (
+                    MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache();
+                    WalWriter writer1 = getWalWriter("target");
+                    WalWriter writer2 = getWalWriter("target")
+            ) {
+                Assert.assertEquals(writer1.getLocalSymbolEpoch(), writer2.getLocalSymbolEpoch());
+                // The local key of A is 0 in writer1 and 1 in writer2.
+                final TableWriter.Row row = writer2.newRow(0);
+                row.putSym(1, "Z");
+                row.putLong(2, 26);
+                row.append();
+                copyBaseToTarget(writer1, cache);
+                copyBaseToTarget(writer2, cache);
+                Assert.assertEquals(4, cache.getTextLookupCount());
+                writer1.commit();
+                writer2.commit();
+            }
+            drainWalQueue();
+            assertQuery("SELECT sym, total, count() FROM target ORDER BY sym").expectSize().noLeakCheck().returns("""
+                    sym\ttotal\tcount
+                    A\t1\t2
+                    B\t2\t2
+                    Z\t26\t1
+                    """);
+        });
+    }
+
+    @Test
+    public void testKeysSurviveRollback() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            createTarget();
+            insertNumberedSymbols("base", 3);
+            drainWalQueue();
+            try (
+                    MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache();
+                    WalWriter walWriter = getWalWriter("target")
+            ) {
+                // A refresh rolls back when a step returns too many rows, and repeats it in smaller steps.
+                copyBaseToTarget(walWriter, cache);
+                walWriter.rollback();
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(3, cache.getTextLookupCount());
+                walWriter.commit();
+            }
+            drainWalQueue();
+            assertNumberedSymbolsInTarget(3, 1);
+        });
+    }
+
+    @Test
+    public void testMemoryDoesNotGrowWithTransactions() throws Exception {
+        assertMemoryLeak(() -> {
+            final int symbolsPerTransaction = 1_024;
+            createBase();
+            createTarget();
+            insertNumberedSymbols("base", 10 * symbolsPerTransaction);
+            drainWalQueue();
+            final long[] keyBytes = new long[2];
+            for (int i = 0; i < 2; i++) {
+                final int transactionCount = i == 0 ? 1 : 10;
+                try (
+                        MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(null, 0);
+                        WalWriter walWriter = getWalWriter("target")
+                ) {
+                    // No transaction reads the symbols of another one.
+                    for (int t = 0; t < transactionCount; t++) {
+                        final int lo = t * symbolsPerTransaction;
+                        copyToTarget(
+                                "SELECT ts, sym, v AS total FROM base WHERE v > " + lo + " AND v <= " + (lo + symbolsPerTransaction),
+                                walWriter,
+                                cache
+                        );
+                        Assert.assertEquals(symbolsPerTransaction, cache.getTransactionKeyCount(1));
+                        walWriter.commit();
+                    }
+                    final long usedBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE);
+                    cache.close();
+                    keyBytes[i] = usedBytes - Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE);
+                }
+            }
+            // The keys take 4 bytes each. Larger ones need a larger page table, and a few of them a hash map.
+            assertBetween(4 * symbolsPerTransaction, 6 * symbolsPerTransaction, keyBytes[0]);
+            assertBetween(4 * symbolsPerTransaction, 6 * symbolsPerTransaction, keyBytes[1]);
+        });
+    }
+
+    @Test
+    public void testNewSymbolInWarmCacheResolvesOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 4);
+            createBase();
+            insertFourHoursOfFourSymbolsAndNull();
+            createViewAndRefresh();
+            insertFourHoursOfFourSymbolsAndNull();
+            drainWalAndMatViewQueues();
+            final MatViewSymbolTranslationCache cache = getCache();
+            Assert.assertEquals(4, cache.getCachedSymbolCount(1));
+
+            cache.resetStats();
+            execute("""
+                    INSERT INTO base VALUES
+                        ('2024-01-01T00:50:00.000000Z', 'NEW', 1),
+                        ('2024-01-01T01:50:00.000000Z', 'NEW', 2),
+                        ('2024-01-01T02:50:00.000000Z', 'NEW', 3),
+                        ('2024-01-01T03:50:00.000000Z', 'NEW', 4)
+                    """);
+            drainWalAndMatViewQueues();
+            Assert.assertEquals("4 known symbols in 4 hours", 16, cache.getHitCount());
+            Assert.assertEquals("the new symbol in 4 hours", 4, cache.getMissCount());
+            Assert.assertEquals(1, cache.getTextLookupCount());
+            assertViewMatchesBase();
+        });
+    }
+
+    @Test
+    public void testNewSymbolsSearchNoBucket() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            createTarget();
+            insertNumberedSymbols("base", 600);
+            insertNumberedSymbols("target", 300);
+            drainWalQueue();
+            engine.releaseInactive();
+            try (
+                    MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache();
+                    WalWriter walWriter = getWalWriter("target")
+            ) {
+                Assert.assertEquals(300, walWriter.getSymbolCountWatermark(1));
+                copyToTarget("SELECT ts, sym, v AS total FROM base WHERE v <= 300 AND v != 100", walWriter, cache);
+                Assert.assertEquals(299, cache.getCachedSymbolCount(1));
+
+                // The symbols that the view does not hold yet are newer than all cached ones.
+                cache.resetStats();
+                copyToTarget("SELECT ts, sym, v AS total FROM base WHERE v > 300", walWriter, cache);
+                Assert.assertEquals(300, cache.getMissCount());
+                Assert.assertEquals(0, cache.getBucketMissCount(1));
+
+                // An older symbol can be in the cache, so it takes a search.
+                copyToTarget("SELECT ts, sym, v AS total FROM base WHERE v <= 300", walWriter, cache);
+                Assert.assertEquals(299, cache.getHitCount());
+                Assert.assertEquals(301, cache.getMissCount());
+                Assert.assertEquals(1, cache.getBucketMissCount(1));
+                Assert.assertEquals(300, cache.getCachedSymbolCount(1));
+                walWriter.commit();
+            }
+            drainWalQueue();
+            assertQuery("SELECT count(), count_distinct(sym) AS symbols, sum(total) AS total FROM target WHERE sym = 'sym_' || total")
+                    .expectSize().noRandomAccess().noLeakCheck().returns("""
+                            count\tsymbols\ttotal
+                            1199\t600\t270500
+                            """);
+        });
+    }
+
+    @Test
+    public void testOutOfMemoryFallsBackToSymbolText() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            createTarget();
+            insertNumberedSymbols("base", 300);
+            drainWalQueue();
+            try (
+                    MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(null, 0);
+                    WalWriter walWriter = getWalWriter("target")
+            ) {
+                // Give the writer the memory that it needs for the symbols and the rows.
+                copyBaseToTarget(walWriter, cache);
+                walWriter.rollback();
+                cache.close();
+
+                // 1) No memory to open the map.
+                cache.resetStats();
+                copyBaseToTargetWithoutMemoryFrom(0, walWriter, cache);
+                Assert.assertEquals(300, cache.getTextLookupCount());
+                Assert.assertEquals(0, cache.getTransactionKeyCount(1));
+                walWriter.rollback();
+                cache.close();
+
+                // 2) No memory for the second page of keys: the map keeps the keys 0 to 255.
+                cache.resetStats();
+                copyBaseToTargetWithoutMemoryFrom(1, walWriter, cache);
+                Assert.assertEquals(256, cache.getTransactionKeyCount(1));
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(300 + 44, cache.getTextLookupCount());
+                Assert.assertEquals("the map must not allocate again in this transaction", 256, cache.getTransactionKeyCount(1));
+                walWriter.commit();
+
+                // 3) The next transaction allocates again.
+                cache.resetStats();
+                copyBaseToTarget(walWriter, cache);
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(300, cache.getTextLookupCount());
+                Assert.assertEquals(300, cache.getTransactionKeyCount(1));
+                walWriter.commit();
+            }
+            drainWalQueue();
+            assertNumberedSymbolsInTarget(300, 4);
+        });
+    }
+
+    @Test
+    public void testRepeatsAmongLaterSymbolsAreNoticed() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            createTarget();
+            insertNumberedSymbols("base", 5_000);
+            drainWalQueue();
+            try (
+                    MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(null, 0);
+                    WalWriter walWriter = getWalWriter("target")
+            ) {
+                // The map takes the first 1,024 keys, and a sample of the others until it sees one of them again.
+                copyToTarget("SELECT ts, sym, v AS total FROM base WHERE v <= 1_024", walWriter, cache);
+                for (int i = 0; i < 5; i++) {
+                    copyToTarget("SELECT ts, sym, v AS total FROM base WHERE v > 1_024", walWriter, cache);
+                }
+                final long lookups = cache.getTextLookupCount();
+                assertBetween(5_000, 1_024 + 2 * 3_976, lookups);
+                for (int i = 0; i < 4; i++) {
+                    copyToTarget("SELECT ts, sym, v AS total FROM base WHERE v <= 1_024", walWriter, cache);
+                }
+                Assert.assertEquals(lookups, cache.getTextLookupCount());
+                walWriter.commit();
+            }
+            drainWalQueue();
+            assertNumberedSymbolsInTarget(5_000, 5);
+        });
+    }
+
+    @Test
+    public void testRepeatsOutsideOfSampleAreNoticed() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            createTarget();
+            insertNumberedSymbols("base", 5_000);
+            drainWalQueue();
+            try (
+                    MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(null, 0);
+                    WalWriter walWriter = getWalWriter("target")
+            ) {
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(5_000, cache.getTextLookupCount());
+                // Five symbols repeat, and none of them is in the sample.
+                for (int i = 0; i < 200; i++) {
+                    copyToTarget("SELECT ts, sym, v AS total FROM base WHERE v >= 2 AND v <= 6", walWriter, cache);
+                }
+                assertBetween(5_000, 5_000 + 32, cache.getTextLookupCount());
+                walWriter.commit();
+            }
+            drainWalQueue();
+            assertSqlCursors(
+                    "SELECT ('sym_' || x)::VARCHAR AS sym, x AS lo, x AS hi, CASE WHEN x >= 2 AND x <= 6 THEN 201L ELSE 1L END AS c FROM long_sequence(5_000)",
+                    "SELECT sym::VARCHAR AS sym, min(total) AS lo, max(total) AS hi, count() AS c FROM target ORDER BY lo"
+            );
+        });
+    }
+
+    @Test
+    public void testRollbackAndRetryInSmallerSteps() throws Exception {
+        assertMemoryLeak(() -> {
+            // The first step returns 20 rows, over the batch size, so the refresh rolls it back and shrinks its steps
+            // until each reads one hour of 5 rows. Two of these steps then make a transaction.
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_INSERT_AS_SELECT_BATCH_SIZE, 6);
+            createBase();
+            // Every hour has a NULL and 4 symbols: 1 to 4 in the first two hours, 3 to 6 in the last two.
+            execute("""
+                    INSERT INTO base
+                    SELECT
+                        timestamp_sequence('2024-01-01T00:00:00.000000Z', 720_000_000),
+                        CASE WHEN x % 5 > 0 THEN 'sym_' || (x % 5 + CASE WHEN x > 10 THEN 2 ELSE 0 END) END,
+                        x
+                    FROM long_sequence(20)
+                    """);
+            createViewAndRefresh();
+            // The rolled back steps resolve all 6 symbols, and the first transaction uses their keys. The second one
+            // resolves its 4 symbols again. Without a rollback, the count is 8 in two transactions and 6 in one.
+            Assert.assertEquals(6 + 4, getCache().getTextLookupCount());
+            Assert.assertEquals(0, getCache().getTransactionKeyCount(1));
+            assertViewMatchesBase();
+        });
+    }
+
+    @Test
+    public void testStarvedCacheResolvesEachSymbolOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            createTarget();
+            insertNumberedSymbols("base", 3);
+            insertNumberedSymbols("target", 3);
+            drainWalQueue();
+            engine.releaseInactive();
+            // Other views hold the whole budget.
+            final NativeMemoryBudget budget = new NativeMemoryBudget(Numbers.SIZE_1MB);
+            Assert.assertTrue(budget.tryReserve(Numbers.SIZE_1MB));
+            try (
+                    MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(budget, Numbers.SIZE_1MB);
+                    WalWriter walWriter = getWalWriter("target")
+            ) {
+                Assert.assertEquals(3, walWriter.getSymbolCountWatermark(1));
+                copyBaseToTarget(walWriter, cache);
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(0, cache.getHitCount());
+                Assert.assertEquals(6, cache.getMissCount());
+                Assert.assertEquals(0, cache.getAllocatedBytes());
+                Assert.assertEquals(3, cache.getTextLookupCount());
+                walWriter.commit();
+            }
+            drainWalQueue();
+            assertNumberedSymbolsInTarget(3, 3);
+        });
+    }
+
+    @Test
+    public void testTransactionWithoutRepeatsKeepsFewKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            createTarget();
+            insertNumberedSymbols("base", 5_000);
+            drainWalQueue();
+            try (
+                    MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(null, 0);
+                    WalWriter walWriter = getWalWriter("target")
+            ) {
+                // The first 1,024 keys, and about 124 of the other 3,976.
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(5_000, cache.getTextLookupCount());
+                assertBetween(1_030, 1_300, cache.getTransactionKeyCount(1));
+
+                // The map holds these keys, but looks up only the sample, which has none of them.
+                copyToTarget("SELECT ts, sym, v AS total FROM base WHERE v >= 2 AND v <= 6", walWriter, cache);
+                Assert.assertEquals(5_005, cache.getTextLookupCount());
+
+                // The transaction reads all symbols again, among them the sample, so the map takes every key.
+                cache.resetStats();
+                copyBaseToTarget(walWriter, cache);
+                assertBetween(3_700, 3_976, cache.getTextLookupCount());
+                Assert.assertEquals(5_000, cache.getTransactionKeyCount(1));
+                cache.resetStats();
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(0, cache.getTextLookupCount());
+                walWriter.commit();
+
+                // So does the next transaction, from its start. It reads each symbol once.
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(5_000, cache.getTextLookupCount());
+                Assert.assertEquals(5_000, cache.getTransactionKeyCount(1));
+                walWriter.commit();
+
+                // The one after that takes a sample again.
+                copyBaseToTarget(walWriter, cache);
+                Assert.assertEquals(10_000, cache.getTextLookupCount());
+                assertBetween(1_030, 1_300, cache.getTransactionKeyCount(1));
+                walWriter.commit();
+            }
+            drainWalQueue();
+            assertSqlCursors(
+                    "SELECT ('sym_' || x)::VARCHAR AS sym, x AS lo, x AS hi, CASE WHEN x >= 2 AND x <= 6 THEN 6L ELSE 5L END AS c FROM long_sequence(5_000)",
+                    "SELECT sym::VARCHAR AS sym, min(total) AS lo, max(total) AS hi, count() AS c FROM target ORDER BY lo"
+            );
+        });
+    }
+
+    private static void assertBetween(long lo, long hi, long actual) {
+        Assert.assertTrue("expected " + lo + " to " + hi + ", but got " + actual, actual >= lo && actual <= hi);
+    }
+
+    private static void assertNumberedSymbolsInTarget(int symbolCount, int rowsPerSymbol) throws Exception {
+        assertSqlCursors(
+                "SELECT ('sym_' || x)::VARCHAR AS sym, x AS lo, x AS hi, " + rowsPerSymbol + "L AS c FROM long_sequence(" + symbolCount + ")",
+                "SELECT sym::VARCHAR AS sym, min(total) AS lo, max(total) AS hi, count() AS c FROM target ORDER BY lo"
+        );
+    }
+
+    private static void assertViewMatchesBase() throws SqlException {
+        assertSqlCursors(
+                "SELECT ts, sym, sum(v) AS total FROM base SAMPLE BY 1h ORDER BY ts, sym",
+                "SELECT ts, sym, total FROM mv ORDER BY ts, sym"
+        );
+    }
+
+    private static void copyBaseToTarget(WalWriter walWriter, MatViewSymbolTranslationCache cache) throws SqlException {
+        copyToTarget("SELECT ts, sym, v AS total FROM base", walWriter, cache);
+    }
+
+    // Copies the rows as copyBaseToTarget() does, and fails every allocation from the given row on.
+    private static void copyBaseToTargetWithoutMemoryFrom(
+            int rowIndex,
+            WalWriter walWriter,
+            MatViewSymbolTranslationCache cache
+    ) throws SqlException {
+        copyToTarget("SELECT ts, sym, v AS total FROM base", walWriter, cache, rowIndex);
+    }
+
+    private static void copyToTarget(String sql, WalWriter walWriter, MatViewSymbolTranslationCache cache) throws SqlException {
+        copyToTarget(sql, walWriter, cache, Integer.MAX_VALUE);
+    }
+
+    private static void copyToTarget(
+            String sql,
+            WalWriter walWriter,
+            MatViewSymbolTranslationCache cache,
+            int outOfMemoryRowIndex
+    ) throws SqlException {
+        try (
+                SqlCompiler compiler = engine.getSqlCompiler();
+                RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            final RecordToRowCopier copier = MatViewColumnMapping.newRecordToRowCopier(
+                    compiler.getAsm(), factory.getMetadata(), walWriter.getMetadata(), false, configuration
+            );
+            final long rssMemLimit = Unsafe.getRssMemLimit();
+            MatViewColumnMapping.prepareSymbolTranslation(copier, cursor, walWriter, cache);
+            try {
+                for (int i = 0; cursor.hasNext(); i++) {
+                    if (i == outOfMemoryRowIndex) {
+                        Unsafe.setRssMemLimit(Unsafe.getRssMemUsed());
+                    }
+                    final TableWriter.Row row = walWriter.newRow(cursor.getRecord().getTimestamp(0));
+                    copier.copy(sqlExecutionContext, cursor.getRecord(), row);
+                    row.append();
+                }
+            } finally {
+                Unsafe.setRssMemLimit(rssMemLimit);
+                MatViewColumnMapping.resetSymbolTranslation(copier);
+            }
+        }
+    }
+
+    private static void createBase() throws SqlException {
+        execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL CAPACITY 1_024, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+    }
+
+    private static void createTarget() throws SqlException {
+        execute("CREATE TABLE target (ts TIMESTAMP, sym SYMBOL CAPACITY 1_024, total LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+    }
+
+    private static MatViewSymbolTranslationCache getCache() {
+        final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("mv"));
+        Assert.assertNotNull(state);
+        return state.getSymbolTranslationCacheForTesting();
+    }
+
+    private static void insertFourHoursOfFourSymbolsAndNull() throws SqlException {
+        // Two long names, an empty one and one of 4-byte UTF-8 chars.
+        execute("""
+                INSERT INTO base
+                SELECT
+                    timestamp_sequence('2024-01-01T00:00:00.000000Z', 720_000_000),
+                    CASE x % 5
+                        WHEN 0 THEN '$PREFIXA'
+                        WHEN 1 THEN '$PREFIXB'
+                        WHEN 2 THEN ''
+                        WHEN 3 THEN '\uD83D\uDE00\uD83D\uDE01'
+                    END,
+                    x
+                FROM long_sequence(20)
+                """.replace("$PREFIX", LONG_NAME_PREFIX));
+    }
+
+    private static void insertNumberedSymbols(String tableName, int symbolCount) throws SqlException {
+        execute("INSERT INTO " + tableName + " SELECT timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000), 'sym_' || x, x FROM long_sequence(" + symbolCount + ")");
+    }
+
+    private void assertFirstRefreshResolvesEachSymbolOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            insertFourHoursOfFourSymbolsAndNull();
+            final long usedBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE);
+            createViewAndRefresh();
+            Assert.assertEquals(4, getCache().getTextLookupCount());
+            Assert.assertEquals("the refresh frees its keys", usedBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE));
+            assertViewMatchesBase();
+            assertQuery("SELECT count() FROM mv").noRandomAccess().expectSize().noLeakCheck().returns("count\n20\n");
+        });
+    }
+
+    private void createViewAndRefresh() throws SqlException {
+        drainWalQueue();
+        execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, sym, sum(v) AS total FROM base SAMPLE BY 1h) PARTITION BY DAY");
+        drainWalAndMatViewQueues();
+        engine.releaseInactive();
+    }
+}

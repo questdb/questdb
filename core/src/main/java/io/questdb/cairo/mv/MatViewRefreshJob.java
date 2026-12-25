@@ -3165,6 +3165,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                                         WAL_DEDUP_MODE_REPLACE_RANGE
                                 );
                                 viewState.recordCommitNanos(System.nanoTime() - commitStart);
+                                // The commit ended the transaction, so its keys are of no use to the next step's query.
+                                viewState.getSymbolTranslationCache().releaseTransactionKeys();
                                 runBatchCommittedSeamForTesting();
                                 if (walWriter.getMetadata().getMetadataVersion() != copierMetadataVersion) {
                                     copier = rebuildRecordToRowCopier(
@@ -3288,6 +3290,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                                             hi,
                                             WAL_DEDUP_MODE_REPLACE_RANGE
                                     );
+                                    viewState.getSymbolTranslationCache().releaseTransactionKeys();
                                     runBatchCommittedSeamForTesting();
                                     if (walWriter.getMetadata().getMetadataVersion() != copierMetadataVersion) {
                                         copier = rebuildRecordToRowCopier(
@@ -3441,6 +3444,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
             failRefresh(failureMode, viewDefinition, viewState, walWriter, prevRefreshStartTimestamp, th);
             return false;
+        } finally {
+            viewState.getSymbolTranslationCache().releaseTransactionKeys();
         }
 
         refreshSucceeded(viewState, failureMode);
