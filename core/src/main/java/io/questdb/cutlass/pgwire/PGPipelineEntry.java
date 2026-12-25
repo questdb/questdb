@@ -84,6 +84,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.ObjectPool;
@@ -448,11 +449,19 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             return;
         }
         fireSyncCommitObserver();
+        // Fail closed on durability poisoning ahead of read-only, lock, and pre-commit checks,
+        // rolling back parked writers so a poisoned engine never flushes or masks the error.
+        try {
+            engine.throwIfDurabilityFailed();
+        } catch (Throwable th) {
+            rollback(pendingWriters);
+            throw commitKaput(th);
+        }
         // Cheap early-out: if the node is already read-only before we attempt to acquire the lock, skip
         // the lock entirely. This is NOT the authoritative refusal -- the in-lock re-check below is.
         if (engine.isReadOnlyMode()) {
             rollback(pendingWriters);
-            throw kaput().put((Throwable) CairoException.readOnlyAccess());
+            throw commitKaput(CairoException.readOnlyAccess());
         }
         // Hold the role-switch READ lock across the authoritative re-check and the actual commit. The
         // role-flip path in EntCairoEngine acquires the WRITE side of this lock around the REPLICA flag
@@ -460,8 +469,11 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         // without committing; or (b) we run first: we commit as PRIMARY and the flip's write acquire
         // waits for this read hold to release. This closes the TOCTOU window between the gate-read and
         // writerAPI.commit(), while concurrent commits on other protocols share the read side.
+        if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+            rollback(pendingWriters);
+            throw commitKaput(CairoException.readOnlyAccess());
+        }
         final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
         try {
             // Authoritative in-lock re-check. The refusal is thrown wrapped as a processing exception (via
             // kaput()) carrying the standard read-only authorization message, so the implicit-commit-at-SYNC
@@ -471,33 +483,41 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             // unaffected. The parked writers are rolled back so nothing lands on the demoting node.
             if (engine.isReadOnlyMode()) {
                 rollback(pendingWriters);
-                throw kaput().put((Throwable) CairoException.readOnlyAccess());
+                throw commitKaput(CairoException.readOnlyAccess());
             }
             try {
                 // The loop below commits one table at a time and undoes none, so a materialized view whose commit
                 // refuses the transaction's rows would refuse them after the tables ahead of it committed. Run the
                 // check the view's commit runs on every pending writer first, so that a refusal fails COMMIT before
-                // any table commits. The check does nothing on writers without a pre-commit validator.
+                // any table commits. The check does nothing on writers without a pre-commit validator. A writer that
+                // the transaction holds since before a promotion of this node refuses the same way.
                 for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
                     if (pendingWriter.value instanceof WalWriter walWriter) {
+                        if (walWriter.isWalIdOutdated()) {
+                            throw CairoException.readOnlyAccess();
+                        }
                         walWriter.validateUncommittedUserRows();
                     }
                 }
                 for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
                     final TableWriterAPI w = pendingWriter.value;
                     if (w != null) {
+                        engine.throwIfDurabilityFailed();
                         w.commit();
                     }
+                    // Clear the backing slot before returning the writer to the pool so catch-path
+                    // rollback(pendingWriters) cannot double-close an already-released writer.
+                    pendingWriters.put(pendingWriter.key, null);
                     // We rely on the fact that writer will roll back itself when it is returned to the pool.
                     // The pool will also handle a case, when rollback fails. This will release the writer object
                     // fully and force next writer to load its state from disk.
-                    pendingWriter.value = Misc.free(w);
+                    Misc.free(w);
                 }
                 pendingWriters.clear();
             } catch (Throwable th) {
                 // free remaining writers
                 rollback(pendingWriters);
-                throw kaput().put(th);
+                throw commitKaput(th);
             }
         } finally {
             lock.unlock();
@@ -1030,16 +1050,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     public void rollback(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters) {
-        try {
-            for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
-                // We rely on the fact that writer will roll back itself when it is returned to the pool.
-                // The pool will also handle a case, when rollback fails. This will release the writer object
-                // fully and force next writer to load its state from disk.
-                pendingWriter.value = Misc.free(pendingWriter.value);
-            }
-        } finally {
-            pendingWriters.clear();
-        }
+        rollbackPendingWriters(pendingWriters);
     }
 
     public void setErrorMessagePosition(int errorMessagePosition) {
@@ -1116,6 +1127,25 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         syncCommitObserver = observer;
     }
 
+    static void rollbackPendingWriters(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters) {
+        try {
+            for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
+                // Closing a pooled writer rolls back uncommitted rows and expels distressed writers.
+                // Isolate per-writer close failures so every sibling writer still closes and callers
+                // keep their own error-reporting path (such as kaput() in commit() or outError()).
+                try {
+                    Misc.free(pendingWriter.value);
+                } catch (Throwable th) {
+                    LOG.error().$("could not roll back pending writer [table=").$(pendingWriter.key)
+                            .$(", ex=").$(th)
+                            .I$();
+                }
+            }
+        } finally {
+            pendingWriters.clear();
+        }
+    }
+
     private static void fireParkedUpdateMintObserver() {
         final Runnable observer = parkedUpdateMintObserver;
         if (observer != null) {
@@ -1128,6 +1158,28 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         if (observer != null) {
             observer.run();
         }
+    }
+
+    private static boolean isSameErrorMessage(CharSequence existing, CharSequence incoming) {
+        final int existingLen = existing.length();
+        final int incomingLen = incoming.length();
+        if (existingLen == incomingLen) {
+            return Chars.equals(existing, incoming);
+        }
+        // msgExecute() prefixes critical CairoException messages with "[<errno>] ".
+        final int prefixEnd = existingLen - incomingLen;
+        if (prefixEnd < 4
+                || existing.charAt(0) != '['
+                || existing.charAt(prefixEnd - 2) != ']'
+                || existing.charAt(prefixEnd - 1) != ' ') {
+            return false;
+        }
+        try {
+            Numbers.parseInt(existing, 1, prefixEnd - 2);
+        } catch (NumericException e) {
+            return false;
+        }
+        return Chars.equals(existing, prefixEnd, existingLen, incoming, 0, incomingLen);
     }
 
     private static void outBindComplete(PGResponseSink utf8Sink) {
@@ -1219,6 +1271,25 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             recordSize += columnValueSize;
         }
         return recordSize;
+    }
+
+    private PGMessageProcessingException commitKaput(Throwable th) {
+        final boolean hasError = isError();
+        final PGMessageProcessingException ex = kaput();
+        if (!hasError) {
+            ex.put(th);
+        } else {
+            // msgSync() flushes an implicit batch even when the trailing statement already
+            // recorded an error. Suppress only a duplicate of that error; log and append
+            // distinct commit failures so rolled-back writes are never silently hidden.
+            final CharSequence fmcMsg = th instanceof FlyweightMessageContainer fmc ? fmc.getFlyweightMessage() : null;
+            final CharSequence msg = fmcMsg != null && !fmcMsg.isEmpty() ? fmcMsg : Misc.getMessageOrClassName(th);
+            if (!isSameErrorMessage(errorMessageSink, msg)) {
+                LOG.error().$("implicit batch commit failed [ex=").$(th).I$();
+                errorMessageSink.putAscii("; ").put(msg);
+            }
+        }
+        return ex;
     }
 
     private void completePendingMessageOnError(SqlExecutionContext sqlExecutionContext, PGResponseSink utf8Sink)
@@ -1496,27 +1567,32 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             SCSequence tempSequence,
             boolean reportAffectedRows
     ) throws SqlException {
-        if (engine.isReadOnlyMode()
-                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+        final boolean refusedOnReadOnly = ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration());
+        if (refusedOnReadOnly && engine.isReadOnlyMode()) {
             throw CairoException.readOnlyAccess();
         }
         long affectedRowCount = 0;
         engine.getMetrics().pgWireMetrics().markStart();
         try {
-            final Lock lock = engine.getRoleSwitchReadLock();
             final OperationFuture future;
-            lock.lock();
-            try {
-                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-                // lock around the REPLICA flag publish. The execute runs inside the read hold so the flip
-                // cannot interleave (its write acquire waits), while other commits share the read side.
-                if (engine.isReadOnlyMode()
-                        && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+            if (!refusedOnReadOnly) {
+                future = operation.execute(sqlExecutionContext, tempSequence);
+            } else {
+                if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
                     throw CairoException.readOnlyAccess();
                 }
-                future = operation.execute(sqlExecutionContext, tempSequence);
-            } finally {
-                lock.unlock();
+                final Lock lock = engine.getRoleSwitchReadLock();
+                try {
+                    // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
+                    // lock around the REPLICA flag publish. The execute runs inside the read hold so the flip
+                    // cannot interleave (its write acquire waits), while other commits share the read side.
+                    if (engine.isReadOnlyMode()) {
+                        throw CairoException.readOnlyAccess();
+                    }
+                    future = operation.execute(sqlExecutionContext, tempSequence);
+                } finally {
+                    lock.unlock();
+                }
             }
             try (future) {
                 future.await();
@@ -1546,12 +1622,23 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
      * blanket isReadOnlyMode() -- so the gate set and fence set cannot drift apart.
      */
     private void executeFenced(SqlExecutionContext sqlExecutionContext) throws SqlException {
+        final boolean refusedOnReadOnly = ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration());
         engine.getMetrics().pgWireMetrics().markStart();
+        if (!refusedOnReadOnly) {
+            try {
+                engine.execute(sqlText, sqlExecutionContext);
+            } finally {
+                engine.getMetrics().pgWireMetrics().markComplete();
+            }
+            return;
+        }
+        if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+            engine.getMetrics().pgWireMetrics().markComplete();
+            throw CairoException.readOnlyAccess();
+        }
         final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
         try {
-            if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+            if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();
             }
             engine.execute(sqlText, sqlExecutionContext);
@@ -1767,6 +1854,15 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         TableToken tableToken = updateOperation.getTableToken();
                         final int index = pendingWriters.keyIndex(tableToken);
                         if (index < 0) {
+                            // Fail closed on durability poisoning ahead of validation and local
+                            // read-only checks, rolling back parked writers so nothing survives a
+                            // poisoned engine.
+                            try {
+                                engine.throwIfDurabilityFailed();
+                            } catch (Throwable th) {
+                                rollback(pendingWriters);
+                                throw th;
+                            }
                             updateOperation.withContext(sqlExecutionContext);
                             // A statement that fails here leaves the parked writer and its rows to the
                             // transaction, as any statement that fails before it writes does.
@@ -1787,8 +1883,11 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                 rollback(pendingWriters);
                                 throw CairoException.readOnlyAccess();
                             }
+                            if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                                rollback(pendingWriters);
+                                throw CairoException.readOnlyAccess();
+                            }
                             final Lock lock = engine.getRoleSwitchReadLock();
-                            lock.lock();
                             try {
                                 if (engine.isReadOnlyMode()) {
                                     rollback(pendingWriters);
@@ -1796,6 +1895,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                 }
                                 // Update implicitly commits. WAL table cannot do 2 commits in 1 call and require commits to be made upfront.
                                 fireParkedUpdateMintObserver();
+                                try {
+                                    engine.throwIfDurabilityFailed();
+                                } catch (Throwable th) {
+                                    rollback(pendingWriters);
+                                    throw th;
+                                }
                                 tableWriterAPI.commit();
                                 sqlAffectedRowCount = tableWriterAPI.apply(updateOperation);
                             } finally {

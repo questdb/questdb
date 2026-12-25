@@ -52,6 +52,7 @@ abstract class WalWriterBase implements AutoCloseable {
     final TableSequencerAPI sequencer;
     final WalDirectoryPolicy walDirectoryPolicy;
     final int walId;
+    final int walIdEpoch;
     final WalLocker walLocker;
     final String walName;
     boolean distressed;
@@ -70,6 +71,7 @@ abstract class WalWriterBase implements AutoCloseable {
             WalDirectoryPolicy walDirectoryPolicy,
             WalLocker walLocker
     ) {
+        tableSequencerAPI.throwIfDurabilityFailed();
         this.sequencer = tableSequencerAPI;
         this.configuration = configuration;
         this.walDirectoryPolicy = walDirectoryPolicy;
@@ -78,6 +80,8 @@ abstract class WalWriterBase implements AutoCloseable {
 
         mkDirMode = configuration.getMkDirMode();
         ff = configuration.getFilesFacade();
+        // Before the ID: an epoch that starts in between outdates this writer too early, never too late.
+        walIdEpoch = tableSequencerAPI.getWalIdEpoch();
         walId = tableSequencerAPI.getNextWalId(tableToken);
         walName = WAL_NAME_BASE + walId;
         path = new Path();
@@ -115,6 +119,13 @@ abstract class WalWriterBase implements AutoCloseable {
 
     public boolean isOpen() {
         return open;
+    }
+
+    /**
+     * Whether the node was promoted after this writer took its WAL ID, so that the writer commits nothing any more.
+     */
+    public boolean isWalIdOutdated() {
+        return sequencer.isWalIdOutdated(tableToken, walIdEpoch);
     }
 
     int createSegmentDir(int segmentId) {
@@ -189,6 +200,7 @@ abstract class WalWriterBase implements AutoCloseable {
      */
     long nextSeqTxn(long structureVersion, long txnMinTimestamp, long txnMaxTimestamp, long txnRowCount) {
         syncBeforeSequencing();
+        discardRecordIfOutdated();
         return sequencer.nextTxn(tableToken, walId, structureVersion, segmentId, lastSegmentTxn, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
     }
 
@@ -199,6 +211,7 @@ abstract class WalWriterBase implements AutoCloseable {
      */
     long nextSeqTxnIfLastTxn(long expectedLastTxn, long structureVersion, long txnMinTimestamp, long txnMaxTimestamp, long txnRowCount) {
         syncBeforeSequencing();
+        discardRecordIfOutdated();
         return sequencer.nextTxnIfLastTxn(tableToken, expectedLastTxn, walId, structureVersion, segmentId, lastSegmentTxn, txnMinTimestamp, txnMaxTimestamp, txnRowCount);
     }
 
@@ -233,6 +246,16 @@ abstract class WalWriterBase implements AutoCloseable {
      * power loss, and does nothing for a file that has not changed since its last flush.
      */
     abstract void syncSegmentFilesBeforeSequencing(int commitMode);
+
+    // Asked right before the sequencer, so that no kind of record and no holder of a writer can miss it. The
+    // segment's closure must not count the refused record: a segment without transactions gives up its upload marker.
+    private void discardRecordIfOutdated() {
+        if (isWalIdOutdated()) {
+            lastSegmentTxn--;
+            distressed = true;
+            throw CairoException.readOnlyAccess();
+        }
+    }
 
     private void syncBeforeSequencing() {
         // Local WAL commits keep the configured grade; a replica does not upload them.

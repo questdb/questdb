@@ -51,7 +51,6 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.Timeout;
 
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -311,6 +310,8 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
                 }
 
                 final long crashAt = ops / 2 + rnd.nextLong(Math.max(1, ops / 2));
+                long ackHits = 0;
+                long lastEmittedAckSeqTxn = -1;
                 for (long op = 0; op < ops; op++) {
                     final int roll = rnd.nextInt(100);
                     if (roll < 65) {
@@ -325,6 +326,7 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
                         latestCommittedByWal.put(w.getWalId(), seqTxn);
                         committedRows.add(new long[]{ts, v, seqTxn});
                         maxSeqTxn = Math.max(maxSeqTxn, seqTxn);
+                        ackState.recordCommittedTableForTest(table, tt.getDirName(), tt.getTableId(), seqTxn);
                     } else if (roll < 80) {
                         // Background sweep past the window: flush every writer whose oldest pending is >= W old.
                         clock += WINDOW_US + 1000L;
@@ -354,11 +356,20 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
                     // The same invariant one layer up: the snapshot the ack frame is serialized from never covers a
                     // seqTxn beyond the device-durable frontier. onDurableAckSent() simulates a completed send, so
                     // successive collects also exercise lastSent de-duplication and pending-set pruning between ops.
-                    recordAckCommittedTable(ackState, table, tt.getDirName(), maxSeqTxn);
                     final CharSequenceLongHashMap ackSnapshot = ackState.collectDurableProgress(ackRegistry);
                     final int ackKey = ackSnapshot.keyIndex(table);
                     if (ackKey < 0) {
                         final long ackSeqTxn = ackSnapshot.valueAt(ackKey);
+                        Assert.assertTrue(
+                                seedMsg("ack-snapshot RE-EMIT at op " + op + ": STATUS_LOCAL_DURABLE_ACK value ("
+                                        + ackSeqTxn + ") did not advance past last emitted ("
+                                        + lastEmittedAckSeqTxn + ")"),
+                                ackSeqTxn > lastEmittedAckSeqTxn
+                        );
+                        lastEmittedAckSeqTxn = ackSeqTxn;
+                        if (ackSeqTxn > baseDurableSeqTxn) {
+                            ackHits++;
+                        }
                         Assert.assertTrue(
                                 seedMsg("ack-snapshot OVER-CLAIM at op " + op + ": STATUS_LOCAL_DURABLE_ACK value ("
                                         + ackSeqTxn + ") exceeded the true contiguous device-durable frontier ("
@@ -375,6 +386,14 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
 
                 // Power loss: the durable-ack frontier recorded here must survive the crash.
                 preCrashDurable = tracker.getLocalDurableSeqTxn();
+                if (maxSeqTxn > baseDurableSeqTxn) {
+                    Assert.assertTrue(
+                            seedMsg("ack snapshot never reported durable progress (ackHits=" + ackHits
+                                    + ", maxSeqTxn=" + maxSeqTxn + ", baseDurableSeqTxn=" + baseDurableSeqTxn
+                                    + ", preCrashDurable=" + preCrashDurable + ")"),
+                            ackHits > 0
+                    );
+                }
                 powerLossDroppingPending(writers); // mark, then distress + drop pending WITHOUT a device flush
                 reachedCrash = true;
             } finally {
@@ -596,20 +615,5 @@ public class AdaptiveMultiWriterDurableAckCrashFuzzTest extends AbstractCrashCon
             }
             return fd;
         }
-    }
-
-    private static Method recordCommittedTableMethod;
-
-    // Seeds the ack state's pending-durable set through the private consumer the commit path runs per committed
-    // table, as AdaptiveQwpDurableAckNoLossCrashTest does.
-    private static void recordAckCommittedTable(
-            QwpIngressProcessorState state, String tableName, String dirName, long seqTxn
-    ) throws Exception {
-        if (recordCommittedTableMethod == null) {
-            recordCommittedTableMethod = QwpIngressProcessorState.class.getDeclaredMethod(
-                    "recordCommittedTable", String.class, String.class, long.class);
-            recordCommittedTableMethod.setAccessible(true);
-        }
-        recordCommittedTableMethod.invoke(state, tableName, dirName, seqTxn);
     }
 }

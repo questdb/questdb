@@ -309,6 +309,10 @@ public class TableSequencerAPI implements QuietCloseable {
         return engine.getWalGroupCommitFlushQueue();
     }
 
+    public int getWalIdEpoch() {
+        return engine.getWalIdEpoch();
+    }
+
     public void handleDataSyncFailure(Throwable failure) {
         engine.handleDataSyncFailure(failure);
     }
@@ -360,6 +364,10 @@ public class TableSequencerAPI implements QuietCloseable {
 
     public boolean isTxnTrackerInitialised(final TableToken tableToken) {
         return getSeqTxnTracker(tableToken).isInitialised();
+    }
+
+    public boolean isWalIdOutdated(TableToken tableToken, int walIdEpoch) {
+        return engine.isWalIdOutdated(tableToken, walIdEpoch);
     }
 
     public long lastTxn(final TableToken tableToken) {
@@ -696,6 +704,10 @@ public class TableSequencerAPI implements QuietCloseable {
 
     public void suspendTable(final TableToken tableToken, ErrorTag errorTag, String errorMessage) {
         getSeqTxnTracker(tableToken).setSuspended(errorTag, errorMessage);
+    }
+
+    public void throwIfDurabilityFailed() {
+        engine.throwIfDurabilityFailed();
     }
 
     /**

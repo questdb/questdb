@@ -312,6 +312,7 @@ public class TableSequencerImpl implements TableSequencer {
 
     @Override
     public int getNextWalId() {
+        checkLogNotLost();
         // A local writer can start before the first WAL scan after a restart.
         seqTxnTracker.initWalRowCountFloor(engine.getRecentWriteTracker(), tableToken, seqTxnTracker.getWriterTxn(), lastTxn());
         return (int) walIdGenerator.getNextId();
@@ -593,23 +594,13 @@ public class TableSequencerImpl implements TableSequencer {
 
     @Override
     public TableToken reload() {
-        walIdGenerator.resync();
-        tableTransactionLog.reload(path);
-        if (tableTransactionLog.isDropped()) {
-            return null;
+        try {
+            return reload0();
+        } catch (Throwable th) {
+            // The log may be closed, with the last txn from before the reload: the next use opens it again.
+            distressed = true;
+            throw th;
         }
-        // The reload may have cut torn records the tracker already holds: a promote rescans under the durable policy.
-        seqTxnTracker.lowerSeqTxn(tableTransactionLog.lastTxn());
-
-        reconcileMetadataWithCommittedLog(tableTransactionLog.getMaxMetadataVersion());
-        seqTxnTracker.setStructureVersion(metadata.getMetadataVersion());
-        long lastTxn = tableTransactionLog.lastTxn();
-        LOG.info()
-                .$("reloaded table sequencer [table=").$(tableToken)
-                .$(", lastTxn=").$(lastTxn)
-                .I$();
-        seqTxnTracker.notifyOnCommit(lastTxn);
-        return tableToken = metadata.getTableToken();
     }
 
     @Override
@@ -704,6 +695,20 @@ public class TableSequencerImpl implements TableSequencer {
         // commits at the sequencer.
         if (engine.getConfiguration().isWalApplySuspendedWriteDenied() && engine.isWalApplySuspended(tableToken)) {
             throw CairoException.tableSuspended(tableToken);
+        }
+    }
+
+    // An empty log hands out seqTxns from 1 again, and the table skips the ones it has already applied.
+    private void checkLogNotLost() {
+        if (lastTxn() > 0 || seqTxnTracker.getWriterTxn() == 0) {
+            return;
+        }
+        final long[] tableTxn = readCommittedTableTxn();
+        final String advice = tableTxn != null && tableTxn[0] > 0 ? engine.getLostLogAdvice(tableToken) : null;
+        if (advice != null) {
+            throw CairoException.critical(CairoException.SEQUENCER_LOG_LOST)
+                    .put("the transaction log is empty, but the table has applied transactions, so new ones would not appear; ").put(advice)
+                    .put(" [table=").put(tableToken).put(", appliedTxn=").put(tableTxn[0]).put(']');
         }
     }
 
@@ -811,10 +816,11 @@ public class TableSequencerImpl implements TableSequencer {
     }
 
     /**
-     * One read of the table's {@code _txn}, taken only when an open of the log finds a torn record: its committed
-     * seqTxn, which the apply never reads from the log again, and its column structure version. Not its saved lag
-     * txns: every writer open drops them and applies them again from the log. Null when {@code _txn} does not load,
-     * or when its live area does not lie whole inside the file, as after a lost file extension, which maps as zeros:
+     * One read of the table's {@code _txn}, taken only when an open of the log finds a torn record, or when a new WAL
+     * writer finds the log empty: its committed seqTxn, which the apply never reads from the log again, and its column
+     * structure version. Not its saved lag txns: every writer open drops them and applies them again from the log.
+     * Null when {@code _txn} does not load, or when its live area does not lie whole inside the file, as after a lost
+     * file extension, which maps as zeros:
      * an unknown answer is never taken as "nothing committed".
      */
     private long[] readCommittedTableTxn() {
@@ -858,6 +864,26 @@ public class TableSequencerImpl implements TableSequencer {
 
         // _meta is ahead of the committed txn log. Discard it and rebuild from _meta.0.
         rebuildMetadataFromCommittedLog(committedStructureVersion);
+    }
+
+    private TableToken reload0() {
+        walIdGenerator.resync();
+        tableTransactionLog.reload(path);
+        if (tableTransactionLog.isDropped()) {
+            return null;
+        }
+        // The reload may have cut torn records the tracker already holds: a promote rescans under the durable policy.
+        seqTxnTracker.lowerSeqTxn(tableTransactionLog.lastTxn());
+
+        reconcileMetadataWithCommittedLog(tableTransactionLog.getMaxMetadataVersion());
+        seqTxnTracker.setStructureVersion(metadata.getMetadataVersion());
+        long lastTxn = tableTransactionLog.lastTxn();
+        LOG.info()
+                .$("reloaded table sequencer [table=").$(tableToken)
+                .$(", lastTxn=").$(lastTxn)
+                .I$();
+        seqTxnTracker.notifyOnCommit(lastTxn);
+        return tableToken = metadata.getTableToken();
     }
 
     private void replayCommittedMetadataChange(TableMetadataChange change, boolean applyRenameSidecars) {

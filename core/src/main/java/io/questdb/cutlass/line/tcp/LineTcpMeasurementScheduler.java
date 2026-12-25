@@ -68,6 +68,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 import java.util.Arrays;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 
 public class LineTcpMeasurementScheduler implements Closeable {
@@ -320,7 +321,9 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 if (tud == null) {
                     tud = getTableUpdateDetailsFromSharedArea(securityContext, netIoJob, ctx, parser);
                 }
-            } else if (tud.isWriterInError() || tud.getWriter() == null) {
+            } else if (tud.isWriterInError() || tud.getWriter() == null || tud.isWriterOutdated()) {
+                // An outdated writer goes even with rows: nothing can commit them, close() logs their loss, and this
+                // line must not join them.
                 TableUpdateDetails removed = ctx.removeTableUpdateDetails(measurementName);
                 assert tud == removed;
                 removed.close();
@@ -558,7 +561,12 @@ public class LineTcpMeasurementScheduler implements Closeable {
                                         .put(']');
                             }
                         }
-                        engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+                        final Lock lock = engine.acquireWriteFence();
+                        try {
+                            engine.createTable(securityContext, ddlMem, path, true, tsa, false, TableUtils.TABLE_KIND_REGULAR_TABLE);
+                        } finally {
+                            lock.unlock();
+                        }
                     }
                     // by the time we get here, the table should exist on disk
                     // check the global idle cache - TUD can be there

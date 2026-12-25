@@ -1434,13 +1434,15 @@ public class LegacyPlannerTest extends AbstractCairoTest {
     @Test
     public void testSharedCodeTypeChecksNoForkedClass() throws Exception {
         // A class the legacy planner forks has a legacy copy of another type, so a type check on the shared class in
-        // code both planners reach misses what the legacy planner builds. The new planner's own packages, and shared
+        // code both planners reach misses what the legacy planner builds, unless the copy is a subtype of the shared
+        // class. The new planner's own packages, and shared
         // code the legacy planner forks as well, only meet the shared class.
         final Path root = mainSources();
         final Path legacy = root.resolve("legacy");
         final Map<String, String> forkedByFqn = new HashMap<>();
         final Map<String, List<String>> forkedByPackage = new HashMap<>();
         final Set<String> forkedPaths = new HashSet<>();
+        final Set<String> forkedSubtypes = new HashSet<>();
         try (Stream<Path> files = Files.walk(legacy)) {
             for (Path file : (Iterable<Path>) files.filter(f -> f.toString().endsWith(".java"))::iterator) {
                 final String path = legacy.relativize(file).toString().replace(File.separatorChar, '/');
@@ -1449,6 +1451,11 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                     final String name = path.substring(path.lastIndexOf('/') + 1, path.length() - ".java".length());
                     final String pkg = "io.questdb." + path.substring(0, path.lastIndexOf('/')).replace('/', '.');
                     forkedByFqn.put(pkg + '.' + name, name);
+                    final ClassLoader loader = getClass().getClassLoader();
+                    final Class<?> shared = Class.forName(pkg + '.' + name, false, loader);
+                    if (shared.isAssignableFrom(Class.forName("io.questdb.legacy." + pkg.substring("io.questdb.".length()) + '.' + name, false, loader))) {
+                        forkedSubtypes.add(name);
+                    }
                     forkedByPackage.computeIfAbsent(pkg, k -> new ArrayList<>()).add(name);
                 }
             }
@@ -1482,7 +1489,7 @@ public class LegacyPlannerTest extends AbstractCairoTest {
                     if (!source.contains(name)) {
                         continue;
                     }
-                    if (isTypeChecked(source, name) && !TYPE_CHECKS_OF_NEW_PLANNER_OBJECTS.contains(path + '#' + name)) {
+                    if (isTypeChecked(source, name) && !forkedSubtypes.contains(name) && !TYPE_CHECKS_OF_NEW_PLANNER_OBJECTS.contains(path + '#' + name)) {
                         violations.put(path).put(" checks ").put(name).put('\n');
                     }
                     final String subclass = subclassOf(source, name);

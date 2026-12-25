@@ -62,6 +62,10 @@ public interface HttpRequestHeader {
 
     DirectUtf8Sequence getUrlParam(Utf8Sequence name);
 
+    default boolean hasDuplicateHeader(Utf8Sequence name) {
+        return false;
+    }
+
     boolean isGetRequest();
 
     boolean isPostRequest();

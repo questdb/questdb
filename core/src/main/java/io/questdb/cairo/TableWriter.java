@@ -762,6 +762,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         this.lastWalCommitTimestampMicros = configuration.getMicrosecondClock().getTicks();
         this.isInCtorRecovery = true;
         try {
+            this.lockFd = -1;
+            cairoEngine.throwIfDurabilityFailed();
             this.path = new Path();
             path.of(root);
             this.pathRootSize = configuration.getDbLogName() == null ? path.size() : 0;
@@ -772,8 +774,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             this.pathSize = path.size();
             if (lock) {
                 lock();
-            } else {
-                this.lockFd = -1;
             }
 
             this.ddlMem = Vm.getCMARWInstance();
@@ -980,7 +980,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // populated. Anything that throws above reaches doClose(false) with them only partly built.
             this.fullyConstructed = true;
         } catch (Throwable e) {
+            CairoError fatal = null;
+            if (engine.isDataSyncFailureFatal(e)) {
+                distressed = true;
+                // Poison now, throw after doClose(): fail-stop must not strand the table lock, fds and memory.
+                fatal = engine.poisonOnDataSyncFailure(e);
+            }
             doClose(false);
+            if (fatal != null) {
+                throw fatal;
+            }
             throw e;
         } finally {
             this.isInCtorRecovery = false;

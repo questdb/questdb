@@ -110,6 +110,17 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
     }
 
     @Override
+    public void registerDropped(TableToken tableToken) {
+        // No ADD record before it: a registerName() that failed may have left one, and a second one for the name
+        // makes a reload take the file for corrupt.
+        nameStore.logDropTable(tableToken);
+        dirNameToTableTokenMap.put(tableToken.getDirName(), ReverseTableMapItem.ofDropped(tableToken));
+        try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
+            metadataRW.dropTable(tableToken);
+        }
+    }
+
+    @Override
     public void registerName(TableToken tableToken) {
         String tableName = tableToken.getTableName();
         if (tableNameToTableTokenMap.get(tableName) != LOCKED_TOKEN) {

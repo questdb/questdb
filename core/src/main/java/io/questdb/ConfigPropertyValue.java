@@ -26,6 +26,7 @@ package io.questdb;
 
 public interface ConfigPropertyValue {
     int VALUE_SOURCE_CONF = 1;
+    int VALUE_SOURCE_COORDINATOR = 4;
     int VALUE_SOURCE_DEFAULT = 0;
     int VALUE_SOURCE_ENV = 2;
     int VALUE_SOURCE_FILE = 3;
@@ -39,5 +40,29 @@ public interface ConfigPropertyValue {
      */
     int getValueSource();
 
+    /**
+     * Human-readable source label reported by {@code SHOW PARAMETERS}
+     * ({@code default}, {@code conf}, {@code env}, {@code file}, or {@code coordinator:<scope>}).
+     */
+    default CharSequence getValueSourceName() {
+        return switch (getValueSource()) {
+            case VALUE_SOURCE_DEFAULT -> "default";
+            case VALUE_SOURCE_CONF -> "conf";
+            case VALUE_SOURCE_ENV -> "env";
+            case VALUE_SOURCE_FILE -> "file";
+            case VALUE_SOURCE_COORDINATOR -> "coordinator";
+            default -> "unknown";
+        };
+    }
+
     boolean isDynamic();
+
+    /**
+     * Returns {@code true} when this value originated from a write-only secret plane (such as
+     * coordinator {@code node_secrets}) and must be masked in {@code SHOW PARAMETERS} regardless
+     * of {@link ConfigPropertyKey#isSensitive()}.
+     */
+    default boolean isSensitive() {
+        return false;
+    }
 }

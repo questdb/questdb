@@ -24,6 +24,7 @@
 
 package io.questdb.cairo.view;
 
+import io.questdb.cairo.TableToken;
 import io.questdb.std.SimpleReadWriteLock;
 import io.questdb.std.str.MutableUtf16Sink;
 import io.questdb.std.str.StringSink;
@@ -103,5 +104,19 @@ public class ViewState {
             this.viewMetadata = viewMetadata;
         }
         this.updateTimestamp = updateTimestamp;
+    }
+
+    /**
+     * Gives the view's metadata its new name after a rename. The timestamp makes a compile that started under the old
+     * name drop its result, see {@code ViewCompilerJob.updateViewState()}.
+     */
+    public void updateToken(TableToken updatedToken, long updateTimestamp) {
+        lockForWrite();
+        try {
+            this.viewMetadata = ViewMetadata.newInstance(updatedToken, viewMetadata);
+            this.updateTimestamp = updateTimestamp;
+        } finally {
+            unlockAfterWrite();
+        }
     }
 }

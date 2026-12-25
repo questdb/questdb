@@ -57,6 +57,8 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     // psync_cvcontinue sets two bits in the error code to indicate whether the wait timed out (0x100) or there were no waiters (0x200).
     // Error #316 (0x13C) is the timed out bit bitwise OR'd with ETIMEDOUT (60).
     public static final int ERRNO_FILE_READ_TIMEOUT_MACOS = 316;
+    // Linux, macOS and FreeBSD; Windows reports ERRNO_FILE_DOES_NOT_EXIST_WIN
+    public static final int ERRNO_NOT_A_DIRECTORY = 20;
     public static final int METADATA_VALIDATION = -100;
     public static final int ILLEGAL_OPERATION = METADATA_VALIDATION - 1;
     private static final int TABLE_DROPPED = ILLEGAL_OPERATION - 1;
@@ -104,6 +106,8 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     // everything intact rather than resetting.
     public static final int LV_CHECKPOINT_FORMAT_BLOCKED = CV_TORN - 1;
     public static final int DELTA_BLOCK_REPLAY_REQUIRED = LV_CHECKPOINT_FORMAT_BLOCKED - 1;
+    // The table has applied transactions, but its sequencer log is empty: a WAL writer is refused.
+    public static final int SEQUENCER_LOG_LOST = DELTA_BLOCK_REPLAY_REQUIRED - 1;
     public static final int NON_CRITICAL = -1;
     // Single source of truth for the write-refusal message a read-only node emits. Both a static
     // read-only OSS instance and an enterprise node acting as a read-only replica reach this

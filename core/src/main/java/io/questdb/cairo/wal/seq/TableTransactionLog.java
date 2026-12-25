@@ -25,10 +25,15 @@
 package io.questdb.cairo.wal.seq;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CairoKeywords;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.MemorySerializer;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.vm.MemoryFCRImpl;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
@@ -45,6 +50,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
@@ -59,6 +65,8 @@ import static io.questdb.cairo.TableUtils.openSmallFile;
 import static io.questdb.cairo.wal.WalUtils.*;
 
 public class TableTransactionLog implements Closeable {
+    // The header's version, max txn, creation time and part size. An open writes to the reserved bytes after them.
+    private static final long HEADER_FIELDS_SIZE = TableTransactionLogFile.HEADER_SEQ_PART_SIZE_32 + Integer.BYTES;
     private static final Log LOG = LogFactory.getLog(TableTransactionLog.class);
     private static final CarrierLocal<AlterOperation> tlAlterOperation = new CarrierLocal<>();
     private static final CarrierLocal<TableMetadataChangeLogImpl> tlStructChangeCursor = new CarrierLocal<>();
@@ -90,6 +98,116 @@ public class TableTransactionLog implements Closeable {
         this.ff = configuration.getFilesFacade();
         this.walDirectoryPolicy = walDirectoryPolicy;
         this.committedTableTxn = committedTableTxn;
+    }
+
+    /**
+     * Whether {@code _txn} shows seqTxn 0 and no transaction in the lag. The table can have rows from before it became a
+     * WAL table. A {@code _txn} that is missing, unwritten, damaged or can't be read answers false.
+     *
+     * @param tableDir the table's directory; restored on return
+     */
+    public static boolean hasNoAppliedTransactions(FilesFacade ff, Path tableDir) {
+        final int pathLen = tableDir.size();
+        try {
+            final LPSZ txnPath = tableDir.concat(TableUtils.TXN_FILE_NAME).$();
+            return !isTxnUnwritten(ff, txnPath) && hasNoAppliedTransactions(ff, txnPath, true);
+        } finally {
+            tableDir.trimTo(pathLen);
+        }
+    }
+
+    /**
+     * Whether the table holds nothing: its log is unwritten ({@link #isUnwritten(FilesFacade, Path)}), so is the rest
+     * of it ({@link #isTableEmpty(FilesFacade, Path)}), and it has no {@code wal<N>} directory. An unwritten log beside
+     * data is a log that was lost, and rows that were committed but not applied are only in the WAL.
+     *
+     * @param tableDir the table's directory; restored on return
+     */
+    public static boolean holdsNothing(FilesFacade ff, Path tableDir) {
+        final int pathLen = tableDir.size();
+        try {
+            return isUnwritten(ff, tableDir.concat(SEQ_DIR))
+                    && isTableEmpty(ff, tableDir.trimTo(pathLen))
+                    && !hasWal(ff, tableDir.trimTo(pathLen));
+        } finally {
+            tableDir.trimTo(pathLen);
+        }
+    }
+
+    /**
+     * Whether the creation of the log was cut off before the log was complete, so that the CREATE of its table never
+     * returned: the log is unwritten ({@link #isUnwritten(FilesFacade, Path)}), or it counts no transaction and lacks
+     * the parts directory its format needs, which can also be lost later, see {@link #isPartsDirLost}. An I/O error
+     * answers false.
+     *
+     * @param tableTxnSeqDir the table's {@code txn_seq} directory; restored on return
+     */
+    public static boolean isCreationUnfinished(FilesFacade ff, Path tableTxnSeqDir) {
+        final int pathLen = tableTxnSeqDir.size();
+        try {
+            if (isUnwritten(ff, tableTxnSeqDir)) {
+                // The creation writes the WAL id counter after the header. Zeros beside the counter are a header that a
+                // power loss took after the CREATE returned: the table is there, and the log still opens as an empty one.
+                if (ff.length(tableTxnSeqDir.concat(TXNLOG_FILE_NAME).$()) > 0
+                        && !isMissing(ff, tableTxnSeqDir.trimTo(pathLen).concat(WAL_INDEX_FILE_NAME).$())) {
+                    return false;
+                }
+            } else {
+                final long fd = ff.openRONoCache(tableTxnSeqDir.concat(TXNLOG_FILE_NAME).$());
+                if (fd < 0) {
+                    return false;
+                }
+                try {
+                    if (ff.readNonNegativeInt(fd, 0) != WAL_SEQUENCER_FORMAT_VERSION_V2
+                            || ff.readNonNegativeLong(fd, TableTransactionLogFile.MAX_TXN_OFFSET_64) != 0) {
+                        return false;
+                    }
+                } finally {
+                    ff.close(fd);
+                }
+            }
+            // The creation makes it last, so beside an unwritten log it names a log that was lost.
+            return isMissing(ff, tableTxnSeqDir.trimTo(pathLen).concat(TXNLOG_PARTS_DIR).$());
+        } finally {
+            tableTxnSeqDir.trimTo(pathLen);
+        }
+    }
+
+    /**
+     * Whether a log that {@link #isCreationUnfinished} names was complete once and lost only its parts directory, as in
+     * a copy of the database that drops empty directories: its header is there, and so is the WAL id counter, which the
+     * creation writes after both. An open writes the counter too, so it can also be a creation that was cut off before
+     * the directory and opened since. An I/O error answers true.
+     *
+     * @param tableTxnSeqDir the table's {@code txn_seq} directory; restored on return
+     */
+    public static boolean isPartsDirLost(FilesFacade ff, Path tableTxnSeqDir) {
+        final int pathLen = tableTxnSeqDir.size();
+        try {
+            return !isUnwritten(ff, tableTxnSeqDir) && !isMissing(ff, tableTxnSeqDir.concat(WAL_INDEX_FILE_NAME).$());
+        } finally {
+            tableTxnSeqDir.trimTo(pathLen);
+        }
+    }
+
+    /**
+     * Whether no transaction and no row reached the table: {@code _txn} is missing or was never written, or shows
+     * seqTxn 0, no rows and no transaction in the lag, and no type conversion is pending, which can leave a table full
+     * of rows beside a missing log. An I/O error or a damaged {@code _txn} answers false.
+     *
+     * @param tableDir the table's directory; restored on return
+     */
+    public static boolean isTableEmpty(FilesFacade ff, Path tableDir) {
+        final int pathLen = tableDir.size();
+        try {
+            if (!isMissing(ff, tableDir.concat(CONVERT_FILE_NAME).$())) {
+                return false;
+            }
+            final LPSZ txnPath = tableDir.trimTo(pathLen).concat(TableUtils.TXN_FILE_NAME).$();
+            return isTxnUnwritten(ff, txnPath) || hasNoAppliedTransactions(ff, txnPath, false);
+        } finally {
+            tableDir.trimTo(pathLen);
+        }
     }
 
     /**
@@ -131,6 +249,23 @@ public class TableTransactionLog implements Closeable {
             );
             default -> true;
         };
+    }
+
+    /**
+     * Whether nothing was ever written to the log: {@code _txnlog} is missing or empty, or its version, max txn,
+     * creation time and part size, the first 24 bytes, are zeros. The bytes after them do not count: an open of such a
+     * log writes its flushed-through txn there. An I/O error answers false.
+     *
+     * @param tableTxnSeqDir the table's {@code txn_seq} directory; restored on return
+     */
+    public static boolean isUnwritten(FilesFacade ff, Path tableTxnSeqDir) {
+        final int pathLen = tableTxnSeqDir.size();
+        try {
+            final LPSZ logPath = tableTxnSeqDir.concat(TXNLOG_FILE_NAME).$();
+            return isMissing(ff, logPath) || TableUtils.isZeroFilled(ff, logPath, HEADER_FIELDS_SIZE);
+        } finally {
+            tableTxnSeqDir.trimTo(pathLen);
+        }
     }
 
     public static long readMaxStructureVersion(FilesFacade ff, Path path) {
@@ -230,6 +365,73 @@ public class TableTransactionLog implements Closeable {
             ff.close(logFileFd);
         }
         return formatVersion;
+    }
+
+    private static boolean hasNoAppliedTransactions(FilesFacade ff, LPSZ txnPath, boolean canHaveRows) {
+        try (TxReader txReader = new TxReader(ff)) {
+            // None of the values below depends on the partitioning or the timestamp type.
+            txReader.ofRO(txnPath, ColumnType.TIMESTAMP, PartitionBy.NONE);
+            return txReader.unsafeLoadAll()
+                    && !txReader.unsafeIsLiveAreaTorn()
+                    // A header without an offset leads to its own zeros, not to a record.
+                    && txReader.getBaseOffset() >= TableUtils.TX_BASE_HEADER_SIZE
+                    && txReader.getSeqTxn() == 0
+                    // The apply job can leave the first transactions in the lag, and seqTxn at 0.
+                    && txReader.getLagTxnCount() == 0
+                    && (canHaveRows || (txReader.getRowCount() == 0 && txReader.getLagRowCount() == 0));
+        } catch (CairoException | CairoError e) {
+            return false;
+        }
+    }
+
+    // An I/O error answers true.
+    private static boolean hasWal(FilesFacade ff, Path tableDir) {
+        final int pathLen = tableDir.size();
+        try {
+            final long findPtr = ff.findFirst(tableDir.$());
+            if (findPtr <= 0) {
+                return false;
+            }
+            try {
+                do {
+                    final long pUtf8NameZ = ff.findName(findPtr);
+                    if (isWalName(pUtf8NameZ) && ff.isDirOrSoftLinkDirNoDots(tableDir, pathLen, pUtf8NameZ, ff.findType(findPtr))) {
+                        return true;
+                    }
+                } while (ff.findNext(findPtr) > 0);
+                return false;
+            } finally {
+                ff.findClose(findPtr);
+            }
+        } catch (CairoException e) {
+            return !isMissingErrno(e.getErrno());
+        }
+    }
+
+    // Not FilesFacade.exists(): that answers false on every error.
+    private static boolean isMissing(FilesFacade ff, LPSZ path) {
+        return ff.length(path) < 0 && isMissingErrno(ff.errno());
+    }
+
+    private static boolean isMissingErrno(int errno) {
+        return Files.isErrnoFileDoesNotExist(errno) || (!Os.isWindows() && errno == CairoException.ERRNO_NOT_A_DIRECTORY);
+    }
+
+    // A CREATE sizes the file before it writes it.
+    private static boolean isTxnUnwritten(FilesFacade ff, LPSZ txnPath) {
+        return isMissing(ff, txnPath) || TableUtils.isZeroFilled(ff, txnPath, Long.MAX_VALUE);
+    }
+
+    private static boolean isWalName(long pUtf8NameZ) {
+        if (!CairoKeywords.isWal(pUtf8NameZ)) {
+            return false;
+        }
+        final long pDigits = pUtf8NameZ + WAL_NAME_BASE.length();
+        long p = pDigits;
+        while (Unsafe.getByte(p) >= '0' && Unsafe.getByte(p) <= '9') {
+            p++;
+        }
+        return p > pDigits && Unsafe.getByte(p) == 0;
     }
 
     private static long openFileRO(final FilesFacade ff, final Path path, final String fileName, boolean bypassFdCache) {

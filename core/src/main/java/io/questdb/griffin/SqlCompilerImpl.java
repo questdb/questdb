@@ -1524,7 +1524,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 copier.copy(context, record, row);
                 row.append();
                 if (++rowCount >= commitTarget) {
-                    writer.ic(o3MaxLag);
+                    context.getCairoEngine().commitCopiedRows(writer, true, o3MaxLag);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1538,7 +1538,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 copier.copy(context, record, row);
                 row.append();
                 if (++rowCount >= commitTarget) {
-                    writer.ic(o3MaxLag);
+                    context.getCairoEngine().commitCopiedRows(writer, true, o3MaxLag);
                     commitTarget = rowCount + batchSize;
                 }
                 if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
@@ -1586,7 +1586,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             copier.copy(context, record, row);
             row.append();
             if (++rowCount >= commitTarget) {
-                writer.ic(o3MaxLag);
+                context.getCairoEngine().commitCopiedRows(writer, true, o3MaxLag);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -1621,7 +1621,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             copier.copy(context, record, row);
             row.append();
             if (++rowCount >= commitTarget) {
-                writer.ic(o3MaxLag);
+                context.getCairoEngine().commitCopiedRows(writer, true, o3MaxLag);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -3477,8 +3477,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // ran first (refuse) or this runs fully as PRIMARY while the flip's write acquire
                 // waits. The fence is a no-op for pure-OSS deployments (uncontended read lock, static
                 // flag).
+                if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                    throw CairoException.readOnlyAccess();
+                }
                 final Lock lock = engine.getRoleSwitchReadLock();
-                lock.lock();
                 try {
                     if (engine.isReadOnlyMode()) {
                         throw CairoException.readOnlyAccess();
@@ -6392,8 +6394,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             if (engine.isReadOnlyMode()) {
                                 throw CairoException.readOnlyAccess();
                             }
+                            if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                                throw CairoException.readOnlyAccess();
+                            }
                             final Lock lock = engine.getRoleSwitchReadLock();
-                            lock.lock();
                             try {
                                 if (engine.isReadOnlyMode()) {
                                     throw CairoException.readOnlyAccess();
@@ -6776,7 +6780,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         } else {
             rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, Long.MAX_VALUE, o3MaxLag, reporter, configuration.getParquetExportCopyReportFrequencyLines());
         }
-        writer.commit();
+        engine.commitCopiedRows(writer, false, o3MaxLag);
         return rowCount;
     }
 
@@ -7148,6 +7152,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         final SuspensionScope.Mode previousMode = keepLock ? SuspensionScope.enterBlocking(suspensionScope) : null;
                         try {
                             final CreateTableResult result;
+                            // A replica creates temporary tables to export parquet.
+                            final Lock lock = createTableOp.getTableKind() != TableUtils.TABLE_KIND_TEMP_PARQUET_EXPORT
+                                    ? engine.acquireWriteFence() : null;
                             try {
                                 result = engine.createTable(
                                         executionContext.getSecurityContext(),
@@ -7161,6 +7168,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 );
                             } catch (EntryUnavailableException e) {
                                 throw createTableUnavailableError(createTableOp, e);
+                            } finally {
+                                if (lock != null) {
+                                    lock.unlock();
+                                }
                             }
 
                             final TableToken tableToken = result.tableToken();

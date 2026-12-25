@@ -49,6 +49,12 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
     }
 
     @Override
+    public WalWriterTenant get(TableToken tableToken) {
+        engine.throwIfDurabilityFailed();
+        return super.get(tableToken);
+    }
+
+    @Override
     protected byte getListenerSrc() {
         return PoolListener.SRC_WAL_WRITER;
     }
@@ -82,7 +88,7 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
 
     @Override
     protected boolean shouldReturnToPool(WalWriterTenant tenant) {
-        return engine.shouldPoolWalWriter(tenant.getTableToken());
+        return engine.shouldPoolWalWriter(tenant.getTableToken()) && !tenant.isWalIdOutdated();
     }
 
     public static class WalWriterTenant extends WalWriter implements PoolTenant<WalWriterTenant> {

@@ -1603,7 +1603,8 @@ public class QwpIngressUpgradeProcessorResumeRecvTest extends AbstractCairoTest 
         // SEND_STATE_RESUME_DURABLE_ACK throws AssertionError. In production
         // (no -ea), it would run collectDurableProgress and clobber the
         // retained durableProgressSnapshot that onResumeDurableAckComplete
-        // depends on to update lastDurableSeqTxns for the in-flight frame.
+        // depends on to update each table's last-reported durable watermark
+        // for the in-flight frame.
         //
         // Scenario: a durable-ack send was blocked (state = 4), and the
         // client sends a PING. handlePing -> flushPendingAck -> without the

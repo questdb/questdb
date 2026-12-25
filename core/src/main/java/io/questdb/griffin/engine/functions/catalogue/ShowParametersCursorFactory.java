@@ -88,7 +88,7 @@ public class ShowParametersCursorFactory extends AbstractRecordCursorFactory {
             @Override
             public boolean getBool(int col) {
                 return switch (col) {
-                    case 4 -> entry.key.isSensitive();
+                    case 4 -> entry.key.isSensitive() || entry.value.isSensitive();
                     case 5 -> entry.value.isDynamic();
                     default -> false;
                 };
@@ -100,18 +100,12 @@ public class ShowParametersCursorFactory extends AbstractRecordCursorFactory {
                     case 0 -> entry.key.getPropertyPath();
                     case 1 -> entry.key.getEnvVarName();
                     case 2 -> {
-                        if (entry.key.isSensitive()) {
+                        if (entry.key.isSensitive() || entry.value.isSensitive()) {
                             yield "****";
                         }
                         yield entry.value.getValue();
                     }
-                    case 3 -> switch (entry.value.getValueSource()) {
-                        case ConfigPropertyValue.VALUE_SOURCE_DEFAULT -> "default";
-                        case ConfigPropertyValue.VALUE_SOURCE_CONF -> "conf";
-                        case ConfigPropertyValue.VALUE_SOURCE_ENV -> "env";
-                        case ConfigPropertyValue.VALUE_SOURCE_FILE -> "file";
-                        default -> "unknown";
-                    };
+                    case 3 -> entry.value.getValueSourceName();
                     default -> null;
                 };
             }

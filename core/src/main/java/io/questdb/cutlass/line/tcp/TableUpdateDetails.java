@@ -44,6 +44,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.MetadataService;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
@@ -175,6 +176,19 @@ public class TableUpdateDetails implements Closeable {
         this.tableNameUtf8 = tableNameUtf8;
     }
 
+    /**
+     * Adds a column to this entry's WAL table. The table's log takes the column at once, so a replica refuses it as it
+     * refuses a commit.
+     */
+    public void addColumn(CharSequence columnName, int columnType, SecurityContext securityContext) {
+        final Lock lock = engine.acquireWriteFence();
+        try {
+            writerAPI.addColumn(columnName, columnType, securityContext);
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public void addReference(int workerId) {
         if (!isWal()) {
             networkIOOwnerCount++;
@@ -216,11 +230,10 @@ public class TableUpdateDetails implements Closeable {
             closeLocals();
             if (writerAPI != null) {
                 try {
-                    if (commitOnClose) {
+                    if (commitOnClose && engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
                         final Lock lock = engine.getRoleSwitchReadLock();
-                        lock.lock();
                         try {
-                            if (!engine.isReadOnlyMode()) {
+                            if (!engine.isReadOnlyMode() && isCommitAdmitted()) {
                                 authorizeCommit();
                                 writerAPI.commit();
                             }
@@ -246,10 +259,11 @@ public class TableUpdateDetails implements Closeable {
 
     public void commit(boolean withLag) throws CommitFailedException {
         if (writerAPI.getUncommittedRowCount() > 0) {
-            // Cheap early-out: if the node is already read-only before we attempt to
-            // acquire the lock, skip the lock acquire entirely. This is NOT the
+            // Cheap early-out: if the node is already read-only (or a managed
+            // session's execution gate is closed) before we attempt to acquire
+            // the lock, skip the lock acquire entirely. This is NOT the
             // authoritative refusal -- the in-lock re-check below is.
-            if (engine.isReadOnlyMode()) {
+            if (engine.isReadOnlyMode() || !isCommitAdmitted()) {
                 throw CairoException.readOnlyAccess();
             }
             // Hold the role-switch lock across the authoritative re-check and the
@@ -261,15 +275,17 @@ public class TableUpdateDetails implements Closeable {
             //       flip publishes REPLICA afterwards the row is already safely committed
             //       on the (still-PRIMARY-at-that-moment) node.
             // This closes the TOCTOU window between the gate-read and writerAPI.commit().
+            if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                throw CairoException.readOnlyAccess();
+            }
             final Lock lock = engine.getRoleSwitchReadLock();
-            lock.lock();
             try {
                 // Authoritative in-lock re-check. The read-only refusal is thrown from outside
                 // the commit try/catch below so it propagates as-is (ILP-TCP disconnects, ILP-HTTP
                 // returns SECURITY_ERROR) and is never confused with a genuine ACL denial from
                 // authorizeCommit(): a real authorization failure must still roll back the writer
                 // and surface as a wrapped CommitFailedException, exactly as before this gate existed.
-                if (engine.isReadOnlyMode()) {
+                if (engine.isReadOnlyMode() || !isCommitAdmitted()) {
                     throw CairoException.readOnlyAccess();
                 }
                 try {
@@ -300,15 +316,20 @@ public class TableUpdateDetails implements Closeable {
     /**
      * {@link #commit(boolean)} without lag for a caller that already holds the role-switch
      * read lock and checked {@link CairoEngine#isReadOnlyMode()} under it, as a QWP commit
-     * batch does once for all its tables: the role cannot change while the lock is held, so
-     * this skips the lock and the re-check. It also skips the renamed-table check that marks
-     * this entry's writer in error, which only the commit loops of the table caches act on.
-     * The writer holds rows to commit, as a commit batch's table always does. Authorizes the
-     * commit and reports a failure like {@code commit(false)}.
+     * batch does once for all its tables: the engine role cannot change while the lock is held,
+     * so this skips the lock and engine read-only re-check, while still re-checking
+     * {@link #isCommitAdmitted()} per table because managed session revocation does not acquire
+     * the role-switch write lock. It also skips the renamed-table check that marks this entry's
+     * writer in error, which only the commit loops of the table caches act on. The writer holds
+     * rows to commit, as a commit batch's table always does. Authorizes the commit and reports a
+     * failure like {@code commit(false)}.
      */
     public void commitUnderRoleSwitchFence() throws CommitFailedException {
         assert SuspensionScope.hasAnyRoleSwitchLock() : "the caller must hold the role-switch read lock";
         assert writerAPI.getUncommittedRowCount() > 0 : "a fenced commit has no rows to commit";
+        if (!isCommitAdmitted()) {
+            throw CairoException.readOnlyAccess();
+        }
         try {
             authorizeCommit();
             writerAPI.commit();
@@ -407,6 +428,17 @@ public class TableUpdateDetails implements Closeable {
         return writerAPI.getUncommittedRowCount() == 0;
     }
 
+    /**
+     * Whether this entry's WAL writer is outdated, see {@link #isWriterOutdated()}, and can be replaced without the
+     * loss of a row. A protocol that reports a failed commit to the client keeps a writer with rows, so that their
+     * commit is refused.
+     */
+    public boolean isIdleWriterOutdated() {
+        return isWriterOutdated()
+                && writerAPI.getUncommittedRowCount() == 0
+                && !((WalWriter) writerAPI).isDistressed();
+    }
+
     public boolean isTableRenamed() {
         var currentTableToken = writerAPI.getTableToken();
         var newTableToken = engine.getUpdatedTableToken(currentTableToken);
@@ -419,6 +451,13 @@ public class TableUpdateDetails implements Closeable {
 
     public boolean isWriterInError() {
         return writerInError;
+    }
+
+    /**
+     * Whether this entry's WAL writer commits nothing any more, see {@link WalWriter#isWalIdOutdated()}.
+     */
+    public boolean isWriterOutdated() {
+        return writerAPI instanceof WalWriter walWriter && walWriter.isWalIdOutdated();
     }
 
     public void markMeasurement() {
@@ -488,6 +527,15 @@ public class TableUpdateDetails implements Closeable {
 
     protected CairoEngine getEngine() {
         return engine;
+    }
+
+    /**
+     * Live connection-scoped write-admission gate checked alongside
+     * {@link CairoEngine#isReadOnlyMode()} under the role-switch read lock
+     * whenever this entry has uncommitted rows to commit.
+     */
+    protected boolean isCommitAdmitted() {
+        return true;
     }
 
     // A clean row refusal is the sender's bad data: the record takes its message alone. Any other failure takes its stack
@@ -589,15 +637,16 @@ public class TableUpdateDetails implements Closeable {
             try {
                 if (commit) {
                     LOG.debug().$("release commit [table=").$(tableToken).I$();
-                    final Lock lock = engine.getRoleSwitchReadLock();
-                    lock.lock();
-                    try {
-                        if (!engine.isReadOnlyMode()) {
-                            authorizeCommit();
-                            writerAPI.commit();
+                    if (engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+                        final Lock lock = engine.getRoleSwitchReadLock();
+                        try {
+                            if (!engine.isReadOnlyMode() && isCommitAdmitted()) {
+                                authorizeCommit();
+                                writerAPI.commit();
+                            }
+                        } finally {
+                            lock.unlock();
                         }
-                    } finally {
-                        lock.unlock();
                     }
                 }
             } catch (Throwable ex) {

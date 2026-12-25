@@ -53,6 +53,7 @@ import io.questdb.cairo.lv.NoOpLiveViewStateStore;
 import io.questdb.cairo.mig.EngineMigration;
 import io.questdb.cairo.mv.DependentViewGraph;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
+import io.questdb.cairo.mv.MatViewCommitFence;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewRefreshTask;
 import io.questdb.cairo.mv.MatViewState;
@@ -121,9 +122,11 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.SequencerMetadata;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
+import io.questdb.cairo.wal.seq.TableTransactionLog;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
+import io.questdb.cutlass.qwp.server.QwpManagedUpgradeValidator;
 import io.questdb.cutlass.text.CopyExportContext;
 import io.questdb.cutlass.text.CopyImportContext;
 import io.questdb.griffin.CompiledQuery;
@@ -162,6 +165,7 @@ import io.questdb.mp.SCSequence;
 import io.questdb.mp.Sequence;
 import io.questdb.mp.SimpleWaitingLock;
 import io.questdb.mp.continuation.FiberCancellationSignal;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.mp.continuation.TimerShards;
 import io.questdb.preferences.SettingsStore;
 import io.questdb.std.BoolList;
@@ -413,6 +417,7 @@ public class CairoEngine implements Closeable, WriterSource {
     // volatile: assigned by completeInit() on the orchestrator thread, read by worker threads
     // and hydration threads; volatile ensures safe cross-thread publication after completeInit.
     private volatile MetadataCache metadataCache;
+    private volatile @Nullable QwpManagedUpgradeValidator qwpManagedUpgradeValidator;
     private volatile Runnable recentWriteTrackerHydrationCallback;
     // volatile: see metadataCache comment above.
     private volatile SettingsStore settingsStore;
@@ -848,12 +853,21 @@ public class CairoEngine implements Closeable, WriterSource {
         if (updatedTableToken.isMatView() && dependentViewGraph.getViewDefinition(updatedTableToken) == null) {
             throw CairoException.nonCritical().put("materialized view has not been registered yet [name=").put(updatedTableToken.getTableName()).put(']');
         }
+        // The state follows the definition when a view is loaded: a rename before it would leave both under the old name.
+        final ViewState viewState = updatedTableToken.isView() ? viewStateStore.getViewState(updatedTableToken) : null;
+        if (updatedTableToken.isView() && viewState == null) {
+            throw CairoException.nonCritical().put("view has not been registered yet [name=").put(updatedTableToken.getTableName()).put(']');
+        }
         tableNameRegistry.rename(token.getTableName(), updatedTableToken.getTableName(), token);
         if (token.isWal()) {
             tableSequencerAPI.applyRename(updatedTableToken);
         }
         if (updatedTableToken.isMatView()) {
             dependentViewGraph.updateToken(updatedTableToken);
+        }
+        if (viewState != null) {
+            viewGraph.updateToken(updatedTableToken);
+            viewState.updateToken(updatedTableToken, configuration.getMicrosecondClock().getTicks());
         }
         if (updatedTableToken.isLiveView()) {
             // A live view is renamed only by the replication apply path: a downloaded view whose
@@ -1573,6 +1587,58 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     /**
+     * Takes the role-switch fence for a client's write that a replica must not store: a commit, a new table or a new
+     * column. Until the caller unlocks the returned lock, a demote waits for the write.
+     *
+     * @throws CairoException a read-only refusal when the node is, or just became, read-only
+     */
+    public Lock acquireWriteFence() {
+        // A caller that holds the lock was admitted with its whole statement, also when a managed demote has closed
+        // writes since.
+        if (SuspensionScope.hasAnyRoleSwitchLock()) {
+            roleSwitchReadLock.lock();
+            return roleSwitchReadLock;
+        }
+        return MatViewCommitFence.acquire(this);
+    }
+
+    /**
+     * Permanently closes primary write admission for an irreversible PRIMARY-to-REPLICA demotion
+     * until an explicit {@link #openRoleSwitchPrimaryWriteAdmission()} reopens it on promotion.
+     * Non-reentrant primary writes fail fast with read-only access without blocking on
+     * {@code writerGate}, eliminating 3-thread lock-inversion deadlocks by construction.
+     */
+    public void closeRoleSwitchPrimaryWriteAdmission() {
+        roleSwitchLock.closePrimaryWriteAdmission();
+    }
+
+    /**
+     * Commits rows that a running statement or import has copied: one of its batches, or its last commit. A WAL commit
+     * takes the role-switch fence, for this commit only: a demote waits for the commit, not for the statement, and the
+     * next commit is refused with a read-only error. Batches committed before stay.
+     *
+     * @param isBatch whether more rows can follow, which makes a non-WAL table commit with {@code o3MaxLag}
+     */
+    public void commitCopiedRows(TableWriterAPI writer, boolean isBatch, long o3MaxLag) {
+        // Rows of a non-WAL table are not replicated, and a replica fills such tables to export parquet. Without rows,
+        // the last commit writes no transaction, and all rows are stored.
+        if (!writer.getTableToken().isWal() || writer.getUncommittedRowCount() == 0) {
+            if (isBatch) {
+                writer.ic(o3MaxLag);
+            } else {
+                writer.commit();
+            }
+            return;
+        }
+        final Lock lock = acquireWriteFence();
+        try {
+            writer.commit();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
      * Runs the post-restore engine initialization that historically lived inside the constructor.
      * MUST be called after
      * BackupRestoreEnvelope.start() reaches READY when the orchestrator boots the engine envelope.
@@ -1593,9 +1659,12 @@ public class CairoEngine implements Closeable, WriterSource {
         // Initialize settings store after checkpoint recovery so it reads the restored file
         settingsStore.init();
         // Migrate database files.
-        EngineMigration.migrateEngineTo(this, ColumnType.VERSION, ColumnType.MIGRATION_VERSION, false);
+        migrateTableFiles();
         tableNameRegistry = createTableNameRegistry(configuration, tableFlagResolver);
         tableNameRegistry.reload();
+        if (UnfinishedCreates.remove(configuration, tableNameRegistry)) {
+            tableNameRegistry.reload();
+        }
         // Adaptive recovery runs after the table registry loads, so tables are enumerable, and before any WAL
         // apply or table open. For each WAL table with a save point it restores _txn, _cv and _meta from it, and
         // WAL apply then replays (epoch.seqTxn, frontier]. Outside adaptive it removes the save point.
@@ -2647,6 +2716,17 @@ public class CairoEngine implements Closeable, WriterSource {
         return localDurabilityPolicyVersion.get();
     }
 
+    /**
+     * What to do with an object that has applied transactions but lost its sequencer log, for the error that refuses it
+     * a WAL writer. Null lets the writer go on.
+     */
+    public @Nullable String getLostLogAdvice(TableToken tableToken) {
+        return tableToken.isView() || tableToken.isMatView() || tableToken.isLiveView()
+                ? "drop the view and create it again"
+                : "copy the rows into a new table, drop this one and rename the copy, or use SUSPEND WAL and REBASE WAL, "
+                  + "which needs cairo.wal.apply.suspended.write.denied=true";
+    }
+
     public @NotNull MatViewStateStore getMatViewStateStore() {
         return matViewStateStore;
     }
@@ -2700,6 +2780,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     public QueryRegistry getQueryRegistry() {
         return queryRegistry;
+    }
+
+    public @Nullable QwpManagedUpgradeValidator getQwpManagedUpgradeValidator() {
+        return qwpManagedUpgradeValidator;
     }
 
     public @NotNull QwpServerInfoProvider getQwpServerInfoProvider() {
@@ -2993,7 +3077,10 @@ public class CairoEngine implements Closeable, WriterSource {
 
     @Override
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
+        throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
+        rejectLiveViewWrite(tableToken);
         if (!tableToken.isWal()) {
             return writerPool.get(tableToken, lockReason);
         }
@@ -3005,9 +3092,12 @@ public class CairoEngine implements Closeable, WriterSource {
 
     @Override
     public TableWriterAPI getTableWriterAPI(CharSequence tableName, @NotNull String lockReason) {
+        throwIfDurabilityFailed();
         TableToken tableToken = verifyTableNameForRead(tableName);
         // Do not call getTableWriterAPI(TableToken tableToken, String lockReason),
         // it will do unnecessary token verification
+        rejectViewWrite(tableToken);
+        rejectLiveViewWrite(tableToken);
         if (!tableToken.isWal()) {
             return writerPool.get(tableToken, lockReason);
         }
@@ -3064,6 +3154,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public @NotNull ViewWalWriter getViewWalWriter(TableToken viewToken) {
         throwIfDurabilityFailed();
         verifyTableToken(viewToken);
+        ViewWalWriter.requireViewToken(viewToken);
         try {
             return viewWalWriterPool.get(viewToken);
         } catch (CairoException e) {
@@ -3093,6 +3184,14 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     public @NotNull WalGroupCommitFlushQueue getWalGroupCommitFlushQueue() {
         return walGroupCommitFlushQueue;
+    }
+
+    /**
+     * The period in which this node hands out WAL IDs. A WAL writer remembers the one it took its ID in, see
+     * {@link #isWalIdOutdated(TableToken, int)}.
+     */
+    public int getWalIdEpoch() {
+        return 0;
     }
 
     public @NotNull WalLocker getWalLocker() {
@@ -3134,6 +3233,10 @@ public class CairoEngine implements Closeable, WriterSource {
     public @NotNull WalWriter getWalWriterUnsafe(TableToken tableToken) {
         throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
+        if (!tableToken.isWal()) {
+            throw CairoException.nonCritical().put("table is not WAL enabled [table=").put(tableToken.getTableName()).put(']');
+        }
         if (configuration.isWalApplySuspendedWriteDenied() && isWalApplySuspended(tableToken)) {
             throw CairoException.tableSuspended(tableToken);
         }
@@ -3149,6 +3252,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public TableWriter getWriter(TableToken tableToken, @NotNull String lockReason) {
         throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
         return writerPool.get(tableToken, lockReason);
     }
 
@@ -3159,6 +3263,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public TableWriter getWriterOrPublishCommand(TableToken tableToken, @NotNull AsyncWriterCommand asyncWriterCommand) {
         throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
         return writerPool.getWriterOrPublishCommand(tableToken, asyncWriterCommand.getCommandName(), asyncWriterCommand);
     }
 
@@ -3167,7 +3272,9 @@ public class CairoEngine implements Closeable, WriterSource {
             @NotNull AsyncWriterCommand asyncWriterCommand,
             @NotNull LongConsumer publishedWriterIdSink
     ) {
+        throwIfDurabilityFailed();
         verifyTableToken(tableToken);
+        rejectViewWrite(tableToken);
         return writerPool.getWriterOrPublishCommand(
                 tableToken,
                 asyncWriterCommand.getCommandName(),
@@ -3621,6 +3728,10 @@ public class CairoEngine implements Closeable, WriterSource {
         return configuration.isReadOnlyInstance();
     }
 
+    public boolean isRoleSwitchPrimaryWriteAdmissionClosed() {
+        return roleSwitchLock.isPrimaryWriteAdmissionClosed();
+    }
+
     /**
      * Returns true when the calling execution holds the role-switch read lock while a role switch, such as a demote,
      * waits for the write lock. The role switch cannot proceed until that read hold goes away, and every fenced commit
@@ -3663,6 +3774,14 @@ public class CairoEngine implements Closeable, WriterSource {
         }
         final ObjHashSet<String> configured = configuration.getWalApplySuspendedTables();
         return configured != null && configured.contains(tableToken.getDirName());
+    }
+
+    /**
+     * Whether a WAL ID that the table handed out in {@code walIdEpoch} must name no further transactions. The base
+     * engine never outdates one.
+     */
+    public boolean isWalIdOutdated(TableToken tableToken, int walIdEpoch) {
+        return false;
     }
 
     @TestOnly
@@ -3937,6 +4056,13 @@ public class CairoEngine implements Closeable, WriterSource {
      * boundary to consult execution state owned by the currently mounted Fiber segment.
      */
     public void onSqlExecutionCooperativePoll() {
+    }
+
+    /**
+     * Opens primary write admission after a REPLICA-to-PRIMARY promotion publishes the primary role.
+     */
+    public void openRoleSwitchPrimaryWriteAdmission() {
+        roleSwitchLock.openPrimaryWriteAdmission();
     }
 
     /**
@@ -4395,6 +4521,10 @@ public class CairoEngine implements Closeable, WriterSource {
         this.viewWalWriterPool.setPoolListener(poolListener);
     }
 
+    public void setQwpManagedUpgradeValidator(@Nullable QwpManagedUpgradeValidator qwpManagedUpgradeValidator) {
+        this.qwpManagedUpgradeValidator = qwpManagedUpgradeValidator;
+    }
+
     @TestOnly
     public void setReaderListener(ReaderPool.ReaderListener readerListener) {
         readerPool.setTableReaderListener(readerListener);
@@ -4522,6 +4652,24 @@ public class CairoEngine implements Closeable, WriterSource {
             return state.getViewDefinition();
         }
         return stateDef;
+    }
+
+    /**
+     * Non-blocking primary-write acquisition of the role-switch read lock. Reentrant callers that
+     * already hold the read lock succeed even while a demote drains; new non-reentrant callers
+     * return {@code false} immediately when primary write admission is closed or a role-switch
+     * writer is pending/active, never blocking on {@code writerGate}.
+     *
+     * @return {@code true} if the read lock was acquired (caller must unlock
+     * {@link #getRoleSwitchReadLock()}), {@code false} if primary writes are closed or draining
+     */
+    public boolean tryAcquireRoleSwitchPrimaryWriteLock() {
+        final Lock lock = getRoleSwitchReadLock();
+        if (lock == roleSwitchReadLock) {
+            return roleSwitchLock.tryLockPrimaryWrite();
+        }
+        lock.lock();
+        return true;
     }
 
     public boolean tryLockWalPurgeJob(long timeout, TimeUnit timeUnit) {
@@ -4695,8 +4843,10 @@ public class CairoEngine implements Closeable, WriterSource {
             Path path
     ) {
         path.of(configuration.getDbRoot());
-        if (viewGraph.updateView(viewToken, viewSql, dependencies, formatVersion, seqTxn, blockFileWriter, path)) {
-            viewStateStore.enqueueCompile(viewToken);
+        // under the current name, so that the views that read this one are compiled too
+        final TableToken currentToken = viewGraph.updateView(viewToken, viewSql, dependencies, formatVersion, seqTxn, blockFileWriter, path);
+        if (currentToken != null) {
+            viewStateStore.enqueueCompile(currentToken);
         }
     }
 
@@ -4860,6 +5010,18 @@ public class CairoEngine implements Closeable, WriterSource {
             rec.$(", msg=").$safe(th.getMessage());
         }
         rec.I$();
+    }
+
+    private static void rejectLiveViewWrite(TableToken tableToken) {
+        if (tableToken.isLiveView()) {
+            throw CairoException.nonCritical().put("cannot modify live view [view=").put(tableToken.getTableName()).put(']');
+        }
+    }
+
+    private static void rejectViewWrite(TableToken tableToken) {
+        if (tableToken.isView()) {
+            throw CairoException.nonCritical().put("cannot modify view [view=").put(tableToken.getTableName()).put(']');
+        }
     }
 
     /**
@@ -5139,13 +5301,12 @@ public class CairoEngine implements Closeable, WriterSource {
     // off to the caller. The registry commit is the atomic visibility cut:
     // before this returns, concurrent name lookups fail with
     // "table does not exist"; after it returns the table is queryable.
+    // When the commit fails, the locks stay for rollbackDeferredLiveViewCreate:
+    // its clean-up goes by name, and must not meet another CREATE of the name.
     private void commitDeferredTableNameAndRelease(TableToken tableToken) {
-        try {
-            tableNameRegistry.registerName(tableToken);
-        } finally {
-            tableNameRegistry.unlockTableName(tableToken);
-            unlockTableCreate(tableToken);
-        }
+        tableNameRegistry.registerName(tableToken);
+        tableNameRegistry.unlockTableName(tableToken);
+        unlockTableCreate(tableToken);
         enqueueCompileView(tableToken);
     }
 
@@ -5280,6 +5441,7 @@ public class CairoEngine implements Closeable, WriterSource {
             // outer finally unwinds the locks the same way as a non-deferred
             // create.
             boolean deferredHandoff = false;
+            boolean isCreatedEventSent = false;
             try {
                 final String lockedReason = lockAllOfNewTable(tableToken);
                 boolean locked = true;
@@ -5329,6 +5491,7 @@ public class CairoEngine implements Closeable, WriterSource {
                             LOG.info().$("unlocked [table=").$(tableToken).$("]").$();
                         }
                         onTableOrViewOrMatViewCreated(securityContext, struct, tableToken, tableKind);
+                        isCreatedEventSent = true;
                         if (deferRegisterName) {
                             deferredHandoff = true;
                         } else {
@@ -5347,38 +5510,12 @@ public class CairoEngine implements Closeable, WriterSource {
                     throw CairoException.nonCritical().put("table busy [reason=").put(lockedReason).put(']');
                 }
             } catch (Throwable th) {
-                if (struct.isWalEnabled()) {
-                    // tableToken.getLoggingName() === tableName, table cannot be renamed while creation hasn't finished
-                    try {
-                        tableSequencerAPI.dropTable(tableToken, true);
-                    } catch (Throwable cleanupEx) {
-                        // A failed flush of the log stops the engine; its error carries the create's own.
-                        cleanupEx.addSuppressed(th);
-                        throw cleanupEx;
-                    }
-                } else if (filesystemCreated) {
-                    final FilesFacade ff = configuration.getFilesFacade();
-                    try {
-                        path.of(configuration.getDbRoot()).concat(tableToken).$();
-                        Path volumeTarget = null;
-                        if (ff.isSoftLink(path.$())) {
-                            volumeTarget = Path.getThreadLocal2("");
-                            if (!ff.readLink(path, volumeTarget)) {
-                                volumeTarget = null;
-                            }
-                        }
-                        if (!ff.unlinkOrRemove(path, LOG)) {
-                            LOG.error().$("could not clean up partial table after failed create [table=").$(tableToken)
-                                    .$(", errno=").$(ff.errno()).I$();
-                        }
-                        if (volumeTarget != null && !ff.unlinkOrRemove(volumeTarget, LOG)) {
-                            LOG.error().$("could not clean up partial table in volume [table=").$(tableToken)
-                                    .$(", errno=").$(ff.errno()).I$();
-                        }
-                    } catch (Throwable cleanupEx) {
-                        LOG.error().$("cleanup after failed create threw [table=").$(tableToken)
-                                .$(", err=").$(cleanupEx).I$();
-                    }
+                if (isCreatedEventSent) {
+                    revokeCreatedEvent(tableToken);
+                }
+                // A failure before this has removed its files itself, or found a directory that is not this statement's.
+                if (filesystemCreated) {
+                    removeFailedCreate(path, tableToken, th);
                 }
                 throw th;
             } finally {
@@ -6529,6 +6666,42 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    /**
+     * Removes what a CREATE leaves that fails after it wrote the table's files. No client knows the table, as the
+     * statement still holds its name. {@link UnfinishedCreates} removes at the next start what this could not.
+     */
+    private void removeFailedCreate(Path path, TableToken tableToken, Throwable failure) {
+        final FilesFacade ff = configuration.getFilesFacade();
+        if (tableToken.isWal()
+                && !TableTransactionLog.isCreationUnfinished(ff, path.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR))) {
+            // The WAL listener learned of the table once its log was complete, so the table goes the way of a dropped
+            // one: the listener gets the drop, and WalPurgeJob deletes the directory when nothing needs it any more.
+            try {
+                tableNameRegistry.registerDropped(tableToken);
+            } catch (Throwable th) {
+                LOG.error().$("could not register the table of a failed create as dropped [table=").$(tableToken)
+                        .$(", err=").$(th).I$();
+            }
+            // tableToken.getLoggingName() === tableName, table cannot be renamed while creation hasn't finished
+            try {
+                tableSequencerAPI.dropTable(tableToken, true);
+            } catch (Throwable cleanupEx) {
+                // A failed flush of the log stops the engine; its error carries the create's own.
+                cleanupEx.addSuppressed(failure);
+                throw cleanupEx;
+            }
+            return;
+        }
+        try {
+            if (UnfinishedCreates.removeTableDirectory(ff, path.of(configuration.getDbRoot()).concat(tableToken)) && tableToken.isWal()) {
+                removeTableToken(tableToken);
+            }
+        } catch (Throwable cleanupEx) {
+            LOG.error().$("cleanup after failed create threw [table=").$(tableToken)
+                    .$(", err=").$(cleanupEx).I$();
+        }
+    }
+
     private TableToken rename0(Path fromPath, TableToken fromTableToken, Path toPath, CharSequence toTableName) {
 
         // !!! we do not care what is inside the path1 & path2, we will reset them anyway
@@ -6598,7 +6771,9 @@ public class CairoEngine implements Closeable, WriterSource {
             try {
                 tryRepairTable(tableToken, e);
             } finally {
-                notifyWalTxnCommitted(tableToken);
+                if (!isDurabilityFailed()) {
+                    notifyWalTxnCommitted(tableToken);
+                }
             }
             return;
         }
@@ -6620,6 +6795,18 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    // Takes back what onTableOrViewOrMatViewCreated() recorded for a table whose CREATE fails after it, such as the
+    // owner's permissions: they go by name, and the next table of the name can have another owner. As a drop does, it
+    // also takes what an admin granted on the name before the table existed.
+    private void revokeCreatedEvent(TableToken tableToken) {
+        try {
+            getDdlListener(tableToken).onTableOrViewOrMatViewDropped(tableToken);
+        } catch (Throwable th) {
+            LOG.error().$("could not take back the created event of a failed create [table=").$(tableToken)
+                    .$(", err=").$(th).I$();
+        }
+    }
+
     // Best-effort cleanup for a live view CREATE that failed between
     // createTableOrViewOrMatViewUnsecure(deferRegisterName=true) and
     // commitDeferredTableNameAndRelease. dropTableOrViewOrMatView cannot run
@@ -6629,6 +6816,7 @@ public class CairoEngine implements Closeable, WriterSource {
     // because the caller's outer throw carries the original cause.
     private void rollbackDeferredLiveViewCreate(Path path, TableToken tableToken) {
         try {
+            revokeCreatedEvent(tableToken);
             try {
                 tableSequencerAPI.dropTable(tableToken, true);
             } catch (Throwable th) {
@@ -6638,7 +6826,7 @@ public class CairoEngine implements Closeable, WriterSource {
             try {
                 final FilesFacade ff = configuration.getFilesFacade();
                 path.of(configuration.getDbRoot()).concat(tableToken).$();
-                if (ff.exists(path.$()) && !ff.unlinkOrRemove(path, LOG)) {
+                if (ff.exists(path.$()) && !UnfinishedCreates.removeTableDirectory(ff, path)) {
                     LiveViewEvent.PARTIAL_CREATE_CLEANUP_FAILED.error(LOG).$("could not clean up partial live view fs [view=").$(tableToken)
                             .$(", errno=").$(ff.errno()).I$();
                 }
@@ -6648,7 +6836,7 @@ public class CairoEngine implements Closeable, WriterSource {
             }
         } finally {
             // Both unlocks are safe to call after commitDeferredTableNameAndRelease
-            // already released them: unlockTableName is remove(name, LOCKED_TOKEN),
+            // released them and failed later: unlockTableName is remove(name, LOCKED_TOKEN),
             // unlockTableCreate is remove(name, token) - both no-op when absent.
             try {
                 tableNameRegistry.unlockTableName(tableToken);
@@ -6677,6 +6865,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     private void tryRepairTable(TableToken tableToken, CairoException rethrow) {
+        throwIfDurabilityFailed();
         LOG.info()
                 .$("starting table repair [table=").$(tableToken)
                 .$(", cause=").$safe(rethrow.getFlyweightMessage())
@@ -6688,11 +6877,18 @@ public class CairoEngine implements Closeable, WriterSource {
             // This is fine, writer is busy. Throw back origin error.
             LOG.info().$("writer is busy, skipping repair [table=").$(tableToken).I$();
             throw rethrow;
+        } catch (CairoError e) {
+            LOG.critical()
+                    .$("table repair failed [table=").$(tableToken)
+                    .$(", error=").$safe(e.getFlyweightMessage())
+                    .I$();
+            throw e;
         } catch (Throwable th) {
             LOG.critical()
                     .$("table repair failed [table=").$(tableToken)
                     .$(", error=").$safe(th.getMessage())
                     .I$();
+            handleDataSyncFailure(th);
             throw rethrow;
         }
     }
@@ -6826,6 +7022,13 @@ public class CairoEngine implements Closeable, WriterSource {
             final Rnd rnd = configuration.getRandom();
             this.dataID.initialize(rnd.nextLong(), rnd.nextLong());
         }
+    }
+
+    /**
+     * Startup migration hook; dormant engine implementations may defer disk mutations.
+     */
+    protected void migrateTableFiles() {
+        EngineMigration.migrateEngineTo(this, ColumnType.VERSION, ColumnType.MIGRATION_VERSION, false);
     }
 
     protected TableFlagResolver newTableFlagResolver(CairoConfiguration configuration) {

@@ -160,12 +160,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     private final StringSink error = new StringSink();
     // Released TableIncarnation objects, reused so steady-state durable-ack tracking allocates nothing.
     private final ObjList<TableIncarnation> incarnationPool = new ObjList<>();
-    private final CharSequenceLongHashMap lastDurableSeqTxns = new CharSequenceLongHashMap();
-    // Watermark of the additive LOCAL stream (LOCAL|REPLICATED grants only):
-    // highest local-fsync seqTxn already reported per table via
-    // STATUS_LOCAL_DURABLE_ACK. Never consulted for coverage and never pruned
-    // by the local stream itself -- see onDurableAckSent.
-    private final CharSequenceLongHashMap lastLocalDurableSeqTxns = new CharSequenceLongHashMap();
     // Snapshot of the additive LOCAL stream's progress, sibling of
     // durableProgressSnapshot; populated by collectDurableProgress when both
     // tiers are granted.
@@ -189,9 +183,10 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     // scratch for the table name decoded from a DESCRIBE control message
     private final StringSink schemaControlTableName = new StringSink();
     private final ConnectionSymbolCache symbolCache = new ConnectionSymbolCache();
-    // Per table name, the directory this connection last committed to and how that incarnation's
-    // seqTxns map onto the wire. Kept for the connection's lifetime -- the client keeps its per-name
-    // watermarks just as long -- and populated only when durable ack is enabled.
+    // Per table name, the directory this connection last committed to, how that incarnation's
+    // seqTxns map onto the wire, and the highest wire seqTxns already reported by the primary
+    // and additive LOCAL durable-ack streams. Kept for the connection's lifetime -- the client
+    // keeps its per-name watermarks just as long -- and populated only when durable ack is enabled.
     private final CharSequenceObjHashMap<TableIncarnation> tableIncarnations = new CharSequenceObjHashMap<>();
     private long bufferAddress;
     private int bufferPosition;
@@ -234,6 +229,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     private long lastAckedSequence = -1;
     // Completion time of the last receive pass containing data; handlePing checks the idle threshold.
     private long lastDataPassEndMicros;
+    private QwpManagedUpgradeValidator.ManagedQwpSession managedSession;
+    private boolean managedSessionSuppliesWatermarks;
     private long messageSequence;
     private byte negotiatedVersion = QwpConstants.VERSION;
     // Bytes that onHeadersReady staged in the raw response buffer waiting to
@@ -499,24 +496,31 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     @Override
     public void close() {
-        clearPreparedMessage();
-        final var tudCacheToFree = tudCache;
-        tudCache = null;
-        Throwable cleanupFailure = Misc.freeBestEffort(null, tudCacheToFree);
-        final var streamingDecoderToFree = streamingDecoder;
-        streamingDecoder = null;
-        cleanupFailure = Misc.freeBestEffort(cleanupFailure, streamingDecoderToFree);
-        final var walAppenderToFree = walAppender;
-        walAppender = null;
-        cleanupFailure = Misc.freeBestEffort(cleanupFailure, walAppenderToFree);
-        // The native buffer free cannot throw and must run even when a free
-        // above failed -- previously a tudCache close failure leaked it.
-        if (bufferAddress != 0) {
-            Unsafe.free(bufferAddress, bufferSize, MemoryTag.NATIVE_HTTP_CONN);
-            bufferAddress = 0;
+        try {
+            clearPreparedMessage();
+            final var tudCacheToFree = tudCache;
+            tudCache = null;
+            Throwable cleanupFailure = Misc.freeBestEffort(null, tudCacheToFree);
+            final var streamingDecoderToFree = streamingDecoder;
+            streamingDecoder = null;
+            cleanupFailure = Misc.freeBestEffort(cleanupFailure, streamingDecoderToFree);
+            final var walAppenderToFree = walAppender;
+            walAppender = null;
+            cleanupFailure = Misc.freeBestEffort(cleanupFailure, walAppenderToFree);
+            // The native buffer free cannot throw and must run even when a free
+            // above failed -- previously a tudCache close failure leaked it.
+            if (bufferAddress != 0) {
+                Unsafe.free(bufferAddress, bufferSize, MemoryTag.NATIVE_HTTP_CONN);
+                bufferAddress = 0;
+            }
+            freeStagedFrame();
+            // Release the managed execution-gate work token AFTER all WalWriters in
+            // tudCache have been rolled back and returned to the pool (O-01 / D-09 drain barrier).
+            closeManagedSession();
+            CairoException.rethrowCleanupFailure(cleanupFailure);
+        } finally {
+            closeManagedSession();
         }
-        freeStagedFrame();
-        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     /**
@@ -574,12 +578,12 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             if (coveredSeqTxn < pendingSeqTxn) {
                 isDurableProgressSnapshotFullyUploaded = false;
             }
-            if (coveredSeqTxn > lastDurableSeqTxns.get(tableName)) {
+            if (coveredSeqTxn > incarnation.lastDurableSeqTxn) {
                 durableProgressSnapshot.put(tableName, coveredSeqTxn);
             }
             if (hasAdditiveLocalStream) {
                 final long localSeqTxn = resolveCoveredSeqTxn(registry, false, tableName, incarnation, pendingSeqTxn);
-                if (localSeqTxn > lastLocalDurableSeqTxns.get(tableName)) {
+                if (localSeqTxn > incarnation.lastLocalDurableSeqTxn) {
                     localDurableProgressSnapshot.put(tableName, localSeqTxn);
                 }
             }
@@ -750,8 +754,16 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             return false;
         }
         // A boundary commit may separate preparation from engine access, as on the
-        // normal path. Frames that join a pending batch follow their preparation directly.
-        if (!isCommitBatchPending() && !isLiveWriteAllowed()) {
+        // normal path. Frames that join a pending batch follow their preparation directly,
+        // except managed revocation does not acquire the role-switch lock and must be
+        // rechecked before looking up/creating tables or appending rows.
+        if (!isCommitBatchPending()) {
+            if (!isLiveWriteAllowed()) {
+                return false;
+            }
+        } else if (managedSession != null && !managedSession.isWriteAdmitted()) {
+            roleChangeClosePending = true;
+            reject(Status.NOT_ACCEPTING_WRITES, "managed execution gate closed or superseded", fd);
             return false;
         }
         QwpTableBlockCursor block = preparedTableBlock;
@@ -1186,6 +1198,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         if (closeEchoDeadline == -1) {
             closeEchoDeadline = configuration.getMicrosecondClock().getTicks()
                     + CLOSE_ECHO_WAIT_GRACE_MICROS;
+            releaseManagedSessionAndWritersForPostCloseWait();
         }
     }
 
@@ -1203,6 +1216,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             if (reason != null) {
                 roleChangeCloseReason.put(reason);
             }
+            releaseWritersAndDelegatingManagedSessionForClosing();
         }
     }
 
@@ -1260,6 +1274,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         if (closeDrainDeadline == -1) {
             closeDrainDeadline = configuration.getMicrosecondClock().getTicks()
                     + CLOSE_DRAIN_TIMEOUT_MICROS;
+            releaseManagedSessionAndWritersForPostCloseWait();
         }
     }
 
@@ -1332,6 +1347,14 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             }
         }
         return true;
+    }
+
+    /**
+     * True when this connection carries a managed session whose execution gate
+     * has revoked write admission (primary demote / fence closure).
+     */
+    public boolean isManagedWriteRevoked() {
+        return managedSession != null && !managedSession.isWriteAdmitted();
     }
 
     public boolean isSendReady() {
@@ -1555,6 +1578,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
      */
     public void onCloseResponseSendBlocked() {
         sendState = SEND_STATE_RESUME_CLOSE_RESPONSE;
+        releaseManagedSessionAndWritersForPostCloseWait();
     }
 
     /**
@@ -1573,6 +1597,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         } else if (sendState == SEND_STATE_RESUME_DURABLE_ACK) {
             sendState = SEND_STATE_RESUME_DURABLE_ACK_THEN_CLOSE_RESPONSE;
         }
+        releaseWritersAndDelegatingManagedSessionForClosing();
     }
 
     public int getPendingCloseResponseCode() {
@@ -1582,7 +1607,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     /**
      * Records that a durable-ack send was blocked by a full OS buffer.
      * Transitions from READY to RESUME_DURABLE_ACK. The durableProgressSnapshot
-     * is retained so onDurableAckSent() can update lastDurableSeqTxns on resume.
+     * is retained so onDurableAckSent() can update each table's last-reported
+     * durable watermark on resume.
      */
     public void onDurableAckBlocked() {
         sendState = SEND_STATE_RESUME_DURABLE_ACK;
@@ -1598,8 +1624,8 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     /**
-     * Records a successful durable-ack send. Updates lastDurableSeqTxns
-     * from the current durableProgressSnapshot so that the next
+     * Records a successful durable-ack send. Updates each reported table's
+     * last-reported durable watermark from the current snapshot so that the next
      * collectDurableProgress() only reports further advances. Removes
      * tables from the pending set when the durable watermark has caught
      * up to or exceeded the committed seqTxn.
@@ -1612,52 +1638,62 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             ObjList<CharSequence> localKeys = localDurableProgressSnapshot.keys();
             for (int i = 0, n = localKeys.size(); i < n; i++) {
                 CharSequence tableName = localKeys.getQuick(i);
-                lastLocalDurableSeqTxns.put(tableName, localDurableProgressSnapshot.get(tableName));
+                TableIncarnation incarnation = tableIncarnations.get(tableName);
+                assert incarnation != null;
+                incarnation.lastLocalDurableSeqTxn = localDurableProgressSnapshot.get(tableName);
             }
             isSendingLocalDurableAck = false;
             return;
         }
         ObjList<CharSequence> keys = durableProgressSnapshot.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
+        for (int i = keys.size() - 1; i > -1; i--) {
             CharSequence tableName = keys.getQuick(i);
             long durableSeqTxn = durableProgressSnapshot.get(tableName);
             if (retiredIncarnations.size() > 0) {
                 releaseReportedIncarnations(tableName, durableSeqTxn);
             }
-            if (durableSeqTxn >= pendingDurableSeqTxns.get(tableName)) {
-                // Watermark caught up: prune the per-table pending
-                // tracking so these maps don't grow one entry per unique
-                // table name for the connection's lifetime. A later commit
-                // to the same table re-populates via recordCommittedTable.
-                // tableIncarnations keeps its entry: it anchors the name's
-                // wire seqTxns for as long as the client keeps its watermark.
-                int seqIdx = pendingDurableSeqTxns.keyIndex(tableName);
-                if (seqIdx < 0) {
-                    pendingDurableSeqTxns.removeAt(seqIdx);
+            TableIncarnation incarnation = tableIncarnations.get(tableName);
+            assert incarnation != null;
+            incarnation.lastDurableSeqTxn = durableSeqTxn;
+            int seqIdx = pendingDurableSeqTxns.keyIndex(tableName);
+            if (seqIdx < 0 && durableSeqTxn >= pendingDurableSeqTxns.valueAt(seqIdx)) {
+                // Watermark caught up: prune the pending entry in O(1) so
+                // collectDurableProgress only visits tables with outstanding
+                // durable work. tableIncarnations keeps its entry (including
+                // lastDurableSeqTxn / lastLocalDurableSeqTxn) for the
+                // connection's lifetime, matching the client's per-name
+                // watermarks, so a later deferred commit does not re-emit the
+                // already-acknowledged frontier.
+                int listIdx = incarnation.pendingListIndex;
+                pendingDurableSeqTxns.removeAtQuick(seqIdx, listIdx);
+                incarnation.pendingListIndex = -1;
+                if (listIdx < pendingDurableSeqTxns.size()) {
+                    TableIncarnation swapped = tableIncarnations.get(pendingDurableSeqTxns.keys().getQuick(listIdx));
+                    assert swapped != null;
+                    swapped.pendingListIndex = listIdx;
                 }
-                int ldsIdx = lastDurableSeqTxns.keyIndex(tableName);
-                if (ldsIdx < 0) {
-                    lastDurableSeqTxns.removeAt(ldsIdx);
-                }
-                int llsIdx = lastLocalDurableSeqTxns.keyIndex(tableName);
-                if (llsIdx < 0) {
-                    lastLocalDurableSeqTxns.removeAt(llsIdx);
-                }
-            } else {
-                // Pending still ahead of durable watermark — remember
-                // what we reported so the next collectDurableProgress
-                // only reports further advances.
-                lastDurableSeqTxns.put(tableName, durableSeqTxn);
             }
+        }
+        if ((hasUnresolvedSequence() || isRoleChangeCloseDeferred())
+                && !hasPendingDurableWork()
+                && managedSession != null) {
+            releaseWritersAndDelegatingManagedSessionForClosing();
         }
     }
 
     @Override
     public void onDisconnected() {
-        clear();
-        streamingDecoder.reset();
-        tudCache.reset();
-        connectionSymbolDict.clear();  // Reset delta symbol dictionary on disconnect
+        try {
+            clear();
+            streamingDecoder.reset();
+            tudCache.reset();
+            connectionSymbolDict.clear();  // Reset delta symbol dictionary on disconnect
+        } finally {
+            // Release the managed execution-gate work token ONLY AFTER clear() and
+            // tudCache.reset() have rolled back uncommitted rows and returned every
+            // checked-out WalWriter to the pool (O-01 / D-09 drain barrier).
+            closeManagedSession();
+        }
 
         // Reset WebSocket connection state
         highestProcessedSequence = -1;
@@ -1697,8 +1733,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         deferredSchemaFeedback.clear();
         pendingDurableSeqTxns.clear();
         resumeAckSeqTxns.clear();
-        lastDurableSeqTxns.clear();
-        lastLocalDurableSeqTxns.clear();
         durableProgressSnapshot.clear();
         localDurableProgressSnapshot.clear();
         isDurableProgressSnapshotFullyUploaded = false;
@@ -1739,6 +1773,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         } else {
             sendState = SEND_STATE_RESUME_ERROR;
         }
+        releaseWritersAndDelegatingManagedSessionForClosing();
     }
 
     public void onErrorSent() {
@@ -1756,6 +1791,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     public void onFatalCloseSendBlocked() {
         clearDeferredClose();
         sendState = SEND_STATE_RESUME_CLOSE;
+        releaseManagedSessionAndWritersForPostCloseWait();
     }
 
     /**
@@ -1806,6 +1842,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             clearDeferredError();
             sendState = SEND_STATE_RESUME_DRAIN_THEN_CLOSE;
         }
+        releaseWritersAndDelegatingManagedSessionForClosing();
     }
 
     /**
@@ -2025,6 +2062,16 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
     }
 
+    /**
+     * Records a committed table transaction directly on this state, bypassing {@link QwpTudCache}.
+     * Lets crash tests that drive {@link WalWriter} directly exercise durable-ack derivation
+     * without reflection.
+     */
+    @TestOnly
+    public void recordCommittedTableForTest(String tableName, String tableDirName, int tableId, long seqTxn) {
+        recordCommittedTable(tableName, tableDirName, tableId, seqTxn);
+    }
+
     public void reject(Status status, CharSequence errorText, long fd) {
         currentStatus = status;
         error.clear();
@@ -2039,6 +2086,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     public void releaseIdleWriters() {
         tudCache.releaseIdleWriters();
+    }
+
+    /**
+     * Releases checked-out {@code WalWriter}s and any managed session that no
+     * longer needs to supply durable watermarks once the connection pipeline is
+     * permanently broken by an error frame (no subsequent writes can execute).
+     */
+    public void releaseManagedResourcesForBrokenPipeline() {
+        releaseWritersAndDelegatingManagedSessionForClosing();
     }
 
     /**
@@ -2122,6 +2178,18 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
         this.highestProcessedSequence = highestProcessedSequence;
         tudCache.clearCommittedMatViewRows();
+    }
+
+    public void setManagedSession(QwpManagedUpgradeValidator.ManagedQwpSession managedSession) {
+        final boolean suppliesWatermarks = managedSession != null && managedSession.suppliesDurableWatermarks();
+        if (this.managedSession != managedSession) {
+            closeManagedSession();
+        }
+        this.managedSession = managedSession;
+        this.managedSessionSuppliesWatermarks = suppliesWatermarks;
+        if (this.tudCache != null) {
+            this.tudCache.setManagedSession(managedSession);
+        }
     }
 
     public void setNegotiatedVersion(byte negotiatedVersion) {
@@ -2341,12 +2409,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         messageSchemaFeedback.put(feedbackName, feedbackName);
     }
 
-    private static long readFrontier(DurableAckRegistry registry, boolean isReplicatedTier, CharSequence tableDirName) {
-        return isReplicatedTier
-                ? registry.getReplicatedDurableSeqTxn(tableDirName)
-                : registry.getLocalDurableSeqTxn(tableDirName);
-    }
-
     /**
      * The wire seqTxn of one incarnation that a registry frontier covers: its pending value when the
      * frontier reaches it or the directory is gone, the frontier shifted into wire space while it is
@@ -2418,8 +2480,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             }
         }
         boolean isCommitted = false;
+        if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
+            final CairoException th = CairoException.readOnlyAccess();
+            LOG.error().$('[').$(fd).$("] commit batch refused [firstSeq=").$(firstCommitBatchSequence)
+                    .$(", lastSeq=").$(lastCommitBatchSequence)
+                    .$("]: ").$((Throwable) th).$();
+            rejectCommitError(th);
+            return onCommitBatchFailed(commitBatchEntries.getQuick(0));
+        }
         final Lock roleSwitchLock = engine.getRoleSwitchReadLock();
-        roleSwitchLock.lock();
         try {
             isCommitted = commitBatchEntriesUnderFence(n);
         } finally {
@@ -2621,6 +2690,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         if (engine.isReadOnlyMode()) {
             throw CairoException.readOnlyAccess();
         }
+        if (managedSession != null && !managedSession.isWriteAdmitted()) {
+            throw CairoException.readOnlyAccess();
+        }
     }
 
     private boolean hasCommittedMatViewAtOrAfter(int committedCount, long failedFirstSequence) {
@@ -2671,6 +2743,11 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             reject(Status.NOT_ACCEPTING_WRITES, CairoException.READ_ONLY_ACCESS_MESSAGE, fd);
             return false;
         }
+        if (managedSession != null && !managedSession.isWriteAdmitted()) {
+            roleChangeClosePending = true;
+            reject(Status.NOT_ACCEPTING_WRITES, "managed execution gate closed or superseded", fd);
+            return false;
+        }
         return true;
     }
 
@@ -2713,6 +2790,22 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         deferredErrorStatus = 0;
     }
 
+    private void closeManagedSession() {
+        final QwpManagedUpgradeValidator.ManagedQwpSession session = managedSession;
+        managedSessionSuppliesWatermarks = false;
+        if (session != null) {
+            managedSession = null;
+            if (tudCache != null) {
+                tudCache.setManagedSession(null);
+            }
+            try {
+                session.close();
+            } catch (Throwable th) {
+                LOG.error().$('[').$(fd).$("] failed to close managed QWP session: ").$(th).$();
+            }
+        }
+    }
+
     private void ensureCapacity(int required) {
         if (required > bufferSize) {
             int cappedDoubling = (int) Math.min(bufferSize * 2L, Integer.MAX_VALUE);
@@ -2732,6 +2825,20 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         stagedFrameSize = 0;
     }
 
+    private long readFrontier(DurableAckRegistry registry, boolean isReplicatedTier, CharSequence tableDirName, int tableId) {
+        if (isReplicatedTier) {
+            final QwpManagedUpgradeValidator.ManagedQwpSession session = managedSession;
+            if (session != null && managedSessionSuppliesWatermarks) {
+                final long managedTxn = session.durableUploadedTxn(tableDirName, tableId);
+                if (managedTxn != QwpManagedUpgradeValidator.ManagedQwpSession.DELEGATE_TO_REGISTRY) {
+                    return managedTxn;
+                }
+            }
+            return registry.getReplicatedDurableSeqTxn(tableDirName);
+        }
+        return registry.getLocalDurableSeqTxn(tableDirName);
+    }
+
     /**
      * Records a committed seqTxn for the OK ack and, when durable ack is enabled, for the durable ack.
      * <p>
@@ -2747,7 +2854,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
      * durable ack moves to {@link #retiredIncarnations}, and {@link #resolveCoveredSeqTxn} reports it before
      * the new one. The offsets live as long as the connection, like the client's watermarks.
      */
-    private void recordCommittedTable(String tableName, String tableDirName, long seqTxn) {
+    private void recordCommittedTable(String tableName, String tableDirName, int tableId, long seqTxn) {
         if (seqTxn < 0) {
             return;
         }
@@ -2755,9 +2862,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             pendingAckSeqTxns.put(tableName, seqTxn);
             return;
         }
-        final long wireSeqTxn = toWireSeqTxn(tableName, tableDirName, seqTxn);
+        final TableIncarnation incarnation = resolveIncarnation(tableName, tableDirName, tableId, seqTxn);
+        final long wireSeqTxn = seqTxn + incarnation.seqTxnOffset;
+        incarnation.highestWireSeqTxn = Math.max(incarnation.highestWireSeqTxn, wireSeqTxn);
         pendingAckSeqTxns.put(tableName, wireSeqTxn);
-        pendingDurableSeqTxns.put(tableName, wireSeqTxn);
+        final int pendingIdx = pendingDurableSeqTxns.keyIndex(tableName);
+        if (pendingIdx > -1) {
+            incarnation.pendingListIndex = pendingDurableSeqTxns.size();
+        }
+        pendingDurableSeqTxns.putAt(pendingIdx, tableName, wireSeqTxn);
     }
 
     /**
@@ -2860,7 +2973,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         // was going to be refused under the fence anyway: the role-change refusal is the right answer. A demote
         // that reverts between the failure and this read only turns the error NACK into a reconnect-eligible
         // close, never into a terminal error, so reading the live role is safe here.
-        if (engine.isReadOnlyMode()) {
+        if (engine.isReadOnlyMode() || (managedSession != null && !managedSession.isWriteAdmitted())) {
             rejectCairoError(CairoException.readOnlyAccess());
             return;
         }
@@ -2901,6 +3014,20 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         retiredIncarnations.clear();
     }
 
+    // Releases checked-out WalWriters and the managed ExecutionGate work token once a
+    // fatal/role-change CLOSE has already been flushed and no further writes or durable-ACK
+    // polls can run, so a silent/partitioned peer cannot pin the drain barrier until idle timeout.
+    private void releaseManagedSessionAndWritersForPostCloseWait() {
+        if (managedSession != null) {
+            try {
+                clear();
+                tudCache.reset();
+            } finally {
+                closeManagedSession();
+            }
+        }
+    }
+
     // Drops the retired incarnations of tableName that a sent durable ack of reportedSeqTxn covered.
     private void releaseReportedIncarnations(CharSequence tableName, long reportedSeqTxn) {
         for (int i = retiredIncarnations.size() - 1; i > -1; i--) {
@@ -2908,6 +3035,25 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             if (retired.highestWireSeqTxn <= reportedSeqTxn && Chars.equals(retired.tableName, tableName)) {
                 retiredIncarnations.remove(i);
                 incarnationPool.add(retired.clear());
+            }
+        }
+    }
+
+    // Releases checked-out WalWriters immediately once a connection enters a terminal closing
+    // path where no further writes can occur (deferred role-change close, broken pipeline, or
+    // send-blocked pre-CLOSE flush). Closes the managed session immediately unless a
+    // direct-watermark session still has pending durable work to query; otherwise it stays open
+    // only until durable work drains (onDurableAckSent) or the CLOSE frame is written
+    // (releaseManagedSessionAndWritersForPostCloseWait).
+    private void releaseWritersAndDelegatingManagedSessionForClosing() {
+        if (managedSession != null) {
+            try {
+                clear();
+                tudCache.reset();
+            } finally {
+                if (!managedSessionSuppliesWatermarks || !hasPendingDurableWork()) {
+                    closeManagedSession();
+                }
             }
         }
     }
@@ -2931,7 +3077,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             final TableIncarnation retired = retiredIncarnations.getQuick(i);
             if (Chars.equals(retired.tableName, tableName)) {
                 final long retiredCoveredSeqTxn = toCoveredSeqTxn(
-                        readFrontier(registry, isReplicatedTier, retired.dirName),
+                        readFrontier(registry, isReplicatedTier, retired.dirName, retired.tableId),
                         retired.seqTxnOffset,
                         retired.highestWireSeqTxn
                 );
@@ -2943,16 +3089,16 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
         return Math.max(
                 coveredSeqTxn,
-                toCoveredSeqTxn(readFrontier(registry, isReplicatedTier, current.dirName), current.seqTxnOffset, pendingSeqTxn)
+                toCoveredSeqTxn(readFrontier(registry, isReplicatedTier, current.dirName, current.tableId), current.seqTxnOffset, pendingSeqTxn)
         );
     }
 
-    // Maps a committed seqTxn of tableDirName to its wire seqTxn under tableName; see recordCommittedTable.
-    private long toWireSeqTxn(String tableName, String tableDirName, long seqTxn) {
+    // Resolves or retargets tableName's current incarnation for tableDirName; see recordCommittedTable.
+    private TableIncarnation resolveIncarnation(String tableName, String tableDirName, int tableId, long seqTxn) {
         final int index = tableIncarnations.keyIndex(tableName);
         final TableIncarnation incarnation;
         if (index > -1) {
-            incarnation = acquireIncarnation().of(null, tableDirName, 0);
+            incarnation = acquireIncarnation().of(null, tableDirName, tableId, 0);
             tableIncarnations.putAt(index, tableName, incarnation);
         } else {
             incarnation = tableIncarnations.valueAtQuick(index);
@@ -2962,17 +3108,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 final int pendingIndex = pendingDurableSeqTxns.keyIndex(tableName);
                 if (pendingIndex < 0) {
                     final TableIncarnation retired = acquireIncarnation()
-                            .of(tableName, incarnation.dirName, incarnation.seqTxnOffset);
+                            .of(tableName, incarnation.dirName, incarnation.tableId, incarnation.seqTxnOffset);
                     retired.highestWireSeqTxn = pendingDurableSeqTxns.valueAt(pendingIndex);
                     retiredIncarnations.add(retired);
                 }
                 // Place the new directory's values above every value reported for the name so far.
-                incarnation.of(null, tableDirName, Math.max(0, incarnation.highestWireSeqTxn + 1 - seqTxn));
+                incarnation.of(null, tableDirName, tableId, Math.max(0, incarnation.highestWireSeqTxn + 1 - seqTxn));
             }
         }
-        final long wireSeqTxn = seqTxn + incarnation.seqTxnOffset;
-        incarnation.highestWireSeqTxn = Math.max(incarnation.highestWireSeqTxn, wireSeqTxn);
-        return wireSeqTxn;
+        return incarnation;
     }
 
     public enum Status {
@@ -3016,24 +3160,40 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     /**
-     * One table directory written under a table name on this connection, and where its seqTxns sit on
-     * the wire. {@code highestWireSeqTxn} is the highest wire value recorded for it -- for a retired
+     * One table directory written under a table name on this connection, where its seqTxns sit on
+     * the wire, its slot in {@code pendingDurableSeqTxns.keys()} while pending, and the highest
+     * wire seqTxns already reported for the name on the primary and additive LOCAL durable-ack
+     * streams. {@code highestWireSeqTxn} is the highest wire value recorded for it -- for a retired
      * incarnation, the pending value it is still owed an ack for.
+     * The last-reported watermarks and {@code pendingListIndex} belong to the table name for the
+     * connection's lifetime: {@link #of} preserves them across directory transitions, and only
+     * {@link #clear()} resets them on disconnect.
      */
     private static final class TableIncarnation {
         String dirName;
         long highestWireSeqTxn;
+        long lastDurableSeqTxn = -1;
+        long lastLocalDurableSeqTxn = -1;
+        int pendingListIndex = -1;
         long seqTxnOffset;
+        int tableId;
         // Set only on retired incarnations, which live outside the per-name map.
         CharSequence tableName;
 
         TableIncarnation clear() {
-            return of(null, null, 0);
+            this.lastDurableSeqTxn = -1;
+            this.lastLocalDurableSeqTxn = -1;
+            this.pendingListIndex = -1;
+            return of(null, null, -1, 0);
         }
 
-        TableIncarnation of(CharSequence tableName, String dirName, long seqTxnOffset) {
+        // Retargets this incarnation to a table directory without resetting the per-name
+        // last-reported watermarks or pendingListIndex, which belong to the table name across
+        // directory transitions.
+        TableIncarnation of(CharSequence tableName, String dirName, int tableId, long seqTxnOffset) {
             this.tableName = tableName;
             this.dirName = dirName;
+            this.tableId = tableId;
             this.seqTxnOffset = seqTxnOffset;
             this.highestWireSeqTxn = -1;
             return this;

@@ -229,4 +229,86 @@ public class CharSequenceLongHashMapTest {
             Assert.assertFalse(map.excludes(cs, 1, 9));
         }
     }
+
+    @Test
+    public void testRemoveAtQuick() {
+        CharSequenceLongHashMap map = new CharSequenceLongHashMap();
+        map.put("a", 1L);
+        map.put("b", 2L);
+        map.put("c", 3L);
+        map.put("d", 4L);
+        map.put("e", 5L);
+
+        // Non-negative keyIndex (absent key, including the 0 boundary) is a no-op matching removeAt().
+        int missingIdx = map.keyIndex("missing");
+        Assert.assertTrue(missingIdx > 0);
+        map.removeAtQuick(missingIdx, 0);
+        Assert.assertEquals(0, map.keyIndex(""));
+        map.removeAtQuick(0, 0);
+        Assert.assertEquals(5, map.size());
+        Assert.assertEquals(5, map.keys().size());
+
+        // Remove middle key ("b" at index 1): swaps tail "e" into index 1.
+        map.removeAtQuick(map.keyIndex("b"), 1);
+        Assert.assertEquals(4, map.size());
+        Assert.assertEquals(4, map.keys().size());
+        Assert.assertEquals(CharSequenceLongHashMap.NO_ENTRY_VALUE, map.get("b"));
+        Assert.assertEquals("a", map.keys().getQuick(0));
+        Assert.assertEquals("e", map.keys().getQuick(1));
+        Assert.assertEquals("c", map.keys().getQuick(2));
+        Assert.assertEquals("d", map.keys().getQuick(3));
+        Assert.assertEquals(5L, map.get("e"));
+        Assert.assertTrue(map.keys().hasOnlyNullsBeyondSizeForTesting());
+
+        // Remove tail key ("d" at index 3): popLast() alone without swap.
+        map.removeAtQuick(map.keyIndex("d"), 3);
+        Assert.assertEquals(3, map.size());
+        Assert.assertEquals(CharSequenceLongHashMap.NO_ENTRY_VALUE, map.get("d"));
+        Assert.assertEquals("a", map.keys().getQuick(0));
+        Assert.assertEquals("e", map.keys().getQuick(1));
+        Assert.assertEquals("c", map.keys().getQuick(2));
+        Assert.assertTrue(map.keys().hasOnlyNullsBeyondSizeForTesting());
+
+        // Drain remaining entries from the head to empty.
+        while (map.size() > 0) {
+            CharSequence head = map.keys().getQuick(0);
+            map.removeAtQuick(map.keyIndex(head), 0);
+            Assert.assertEquals(CharSequenceLongHashMap.NO_ENTRY_VALUE, map.get(head));
+        }
+        Assert.assertEquals(0, map.size());
+        Assert.assertEquals(0, map.keys().size());
+        Assert.assertTrue(map.keys().hasOnlyNullsBeyondSizeForTesting());
+    }
+
+    @Test
+    public void testRemoveAtQuickRelocatesCollidingKeys() {
+        CharSequenceLongHashMap probe = new CharSequenceLongHashMap();
+        ObjList<String> colliding = new ObjList<>();
+        int targetSlot = probe.keyIndex("k0");
+        colliding.add("k0");
+        for (int i = 1; colliding.size() < 3; i++) {
+            String candidate = "k" + i;
+            if (probe.keyIndex(candidate) == targetSlot) {
+                colliding.add(candidate);
+            }
+        }
+        String head = colliding.getQuick(0);
+        String middle = colliding.getQuick(1);
+        String tail = colliding.getQuick(2);
+
+        CharSequenceLongHashMap map = new CharSequenceLongHashMap();
+        map.put(head, 10L);
+        map.put(middle, 20L);
+        map.put(tail, 30L);
+
+        map.removeAtQuick(map.keyIndex(head), 0);
+
+        Assert.assertEquals(2, map.size());
+        Assert.assertEquals(CharSequenceLongHashMap.NO_ENTRY_VALUE, map.get(head));
+        Assert.assertEquals(20L, map.get(middle));
+        Assert.assertEquals(30L, map.get(tail));
+        Assert.assertEquals(tail, map.keys().getQuick(0));
+        Assert.assertEquals(middle, map.keys().getQuick(1));
+        Assert.assertTrue(map.keys().hasOnlyNullsBeyondSizeForTesting());
+    }
 }

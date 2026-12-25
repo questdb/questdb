@@ -25,9 +25,13 @@
 package io.questdb.test.cairo.wal;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.file.BlockFileReader;
+import io.questdb.cairo.file.BlockFileWriter;
+import io.questdb.cairo.pool.ViewWalWriterPool;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
 import io.questdb.cairo.wal.DefaultWalListener;
@@ -48,6 +52,7 @@ import org.jetbrains.annotations.NotNull;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 import static org.junit.Assert.*;
 
@@ -227,6 +232,179 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                 assertEquals(viewToken.getTableName(), retrievedToken.getTableName());
                 assertTrue(retrievedToken.isView());
             }
+        });
+    }
+
+    @Test
+    public void testGetViewWalWriterRejectsNonViewTokens() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_wal (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE TABLE t_nonwal (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            execute("CREATE MATERIALIZED VIEW mv_v AS (SELECT ts, count() cnt FROM t_wal SAMPLE BY 1h) PARTITION BY DAY");
+            execute("""
+                    CREATE LIVE VIEW lv_v FLUSH EVERY 1s START FROM NOW AS
+                    SELECT ts, a, row_number() OVER w AS rn FROM t_wal
+                    WINDOW w AS (PARTITION BY a ORDER BY ts ANCHOR DAILY '00:00')
+                    """);
+            execute("CREATE VIEW v_ok AS (SELECT a, ts FROM t_wal)");
+            execute("CREATE VIEW v_cached AS (SELECT a, ts FROM t_wal)");
+            execute("CREATE TABLE t_dropped (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE TABLE t_stale (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE VIEW v_dropped AS (SELECT a, ts FROM t_wal)");
+            execute("CREATE VIEW v_stale AS (SELECT a, ts FROM t_wal)");
+            drainViewQueue();
+
+            final TableToken walToken = engine.verifyTableName("t_wal");
+            final TableToken nonWalToken = engine.verifyTableName("t_nonwal");
+            final TableToken mvToken = engine.verifyTableName("mv_v");
+            final TableToken lvToken = engine.verifyTableName("lv_v");
+            final TableToken viewToken = engine.verifyTableName("v_ok");
+            final TableToken cachedViewToken = engine.verifyTableName("v_cached");
+            final TableToken droppedTableToken = engine.verifyTableName("t_dropped");
+            final TableToken staleTableToken = engine.verifyTableName("t_stale");
+            final TableToken droppedViewToken = engine.verifyTableName("v_dropped");
+            final TableToken staleViewToken = engine.verifyTableName("v_stale");
+
+            execute("DROP TABLE t_dropped");
+            execute("DROP TABLE t_stale");
+            execute("CREATE TABLE t_stale (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("DROP VIEW v_dropped");
+            execute("DROP VIEW v_stale");
+            execute("CREATE VIEW v_stale AS (SELECT a, ts FROM t_wal)");
+            drainViewQueue();
+
+            final TableToken[] nonViewTokens = {walToken, nonWalToken, mvToken, lvToken};
+            final long[] seqTxnBefore = new long[nonViewTokens.length];
+            final int[] walDirsBefore = new int[nonViewTokens.length];
+            for (int i = 0; i < nonViewTokens.length; i++) {
+                final TableToken token = nonViewTokens[i];
+                seqTxnBefore[i] = token.isWal() ? engine.getTableSequencerAPI().lastTxn(token) : -1L;
+                walDirsBefore[i] = ReplicaSkipAnchorTest.countWalDirs(token);
+            }
+
+            try (
+                    ViewWalWriterPool directPool = new ViewWalWriterPool(configuration, engine);
+                    BlockFileWriter blockFileWriter = new BlockFileWriter(configuration.getFilesFacade(), configuration.getCommitMode());
+                    Path path = new Path()
+            ) {
+                // Every non-view token kind (WAL table, BYPASS WAL table, mat view, live view)
+                // must fail cleanly across engine.getViewWalWriter, engine.replaceViewDefinition,
+                // direct ViewWalWriterPool.get, and direct ViewWalWriter construction.
+                for (int i = 0; i < nonViewTokens.length; i++) {
+                    final TableToken token = nonViewTokens[i];
+                    final String expectedMessage = "table is not a view [table=" + token.getTableName() + ']';
+
+                    assertNotAViewRejection(() -> engine.getViewWalWriter(token), expectedMessage);
+                    assertNotAViewRejection(() -> directPool.get(token), expectedMessage);
+                    assertNotAViewRejection(
+                            () -> new ViewWalWriter(
+                                    configuration,
+                                    token,
+                                    engine.getTableSequencerAPI(),
+                                    DefaultWalDirectoryPolicy.INSTANCE,
+                                    engine.getWalLocker()
+                            ),
+                            expectedMessage
+                    );
+
+                    try {
+                        engine.replaceViewDefinition(token, "SELECT 1", getDependencies(), blockFileWriter, path);
+                        fail("expected replaceViewDefinition rejection for " + token.getTableName());
+                    } catch (CairoException e) {
+                        WalWriterTest.assertNonCriticalRejection(e, expectedMessage);
+                    }
+
+                    assertEquals(walDirsBefore[i], ReplicaSkipAnchorTest.countWalDirs(token));
+                    if (token.isWal()) {
+                        assertEquals(seqTxnBefore[i], engine.getTableSequencerAPI().lastTxn(token));
+                    }
+                    assertNull(engine.getViewGraph().getViewDefinition(token));
+                }
+                assertTrue("direct ViewWalWriterPool must not allocate entries for non-view tokens", directPool.entries().isEmpty());
+
+                // Precedence: dropped tokens throw tableDoesNotExist, stale tokens throw TableReferenceOutOfDateException.
+                for (TableToken dropped : new TableToken[]{droppedTableToken, droppedViewToken}) {
+                    try (ViewWalWriter ignored = engine.getViewWalWriter(dropped)) {
+                        fail("expected tableDoesNotExist for " + dropped.getTableName());
+                    } catch (CairoException e) {
+                        assertTrue("expected tableDoesNotExist, got: " + e.getFlyweightMessage(), e.isTableDoesNotExist());
+                    }
+                }
+                for (TableToken stale : new TableToken[]{staleTableToken, staleViewToken}) {
+                    try (ViewWalWriter ignored = engine.getViewWalWriter(stale)) {
+                        fail("expected TableReferenceOutOfDateException for " + stale.getTableName());
+                    } catch (TableReferenceOutOfDateException expected) {
+                        // expected
+                    }
+                }
+
+                // Warm one cached entry in directPool so poisoning tests both cached and uncached pool acquires.
+                try (ViewWalWriter cached = directPool.get(cachedViewToken)) {
+                    assertNotNull(cached);
+                }
+                assertEquals(1, directPool.entries().size());
+
+                // Precedence: durability poisoning beats verifyTableToken and requireViewToken on every door.
+                final int viewWalDirsBeforePoison = ReplicaSkipAnchorTest.countWalDirs(viewToken);
+                final CairoError poisoned = engine.poisonOnDataSyncFailure(
+                        CairoException.dataSyncFailureCarry(5, "fsync").put("injected EIO")
+                );
+                assertNotNull(poisoned);
+                try {
+                    for (TableToken tok : new TableToken[]{
+                            viewToken, walToken, nonWalToken, mvToken, lvToken,
+                            droppedTableToken, staleTableToken, droppedViewToken, staleViewToken
+                    }) {
+                        TestUtils.assertDurabilityPoisoned(() -> engine.getViewWalWriter(tok));
+                    }
+                    TestUtils.assertDurabilityPoisoned(() -> directPool.get(cachedViewToken));
+                    for (TableToken tok : new TableToken[]{viewToken, walToken, nonWalToken}) {
+                        TestUtils.assertDurabilityPoisoned(() -> directPool.get(tok));
+                        TestUtils.assertDurabilityPoisoned(() -> new ViewWalWriter(
+                                configuration,
+                                tok,
+                                engine.getTableSequencerAPI(),
+                                DefaultWalDirectoryPolicy.INSTANCE,
+                                engine.getWalLocker()
+                        ));
+                    }
+                    assertEquals("direct ViewWalWriterPool must not allocate new entries while poisoned", 1, directPool.entries().size());
+                    assertEquals(viewWalDirsBeforePoison, ReplicaSkipAnchorTest.countWalDirs(viewToken));
+                } finally {
+                    engine.resetDurabilityFailure();
+                }
+
+                // Positive controls after reset: regular view works across engine, pool, and direct ctor;
+                // non-view tables remain healthy and writable.
+                final long viewSeqBefore = engine.getTableSequencerAPI().lastTxn(viewToken);
+                try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                    final long seqTxn = writer.replaceViewDefinition(
+                            "SELECT a + 1 AS a, ts FROM t_wal",
+                            getDependencies(),
+                            ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION
+                    );
+                    assertTrue(seqTxn > viewSeqBefore);
+                }
+                try (ViewWalWriter pooled = directPool.get(viewToken)) {
+                    assertNotNull(pooled);
+                }
+                try (ViewWalWriter direct = new ViewWalWriter(
+                        configuration,
+                        viewToken,
+                        engine.getTableSequencerAPI(),
+                        DefaultWalDirectoryPolicy.INSTANCE,
+                        engine.getWalLocker()
+                )) {
+                    assertNotNull(direct);
+                }
+            }
+
+            execute("INSERT INTO t_wal VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            execute("INSERT INTO t_nonwal VALUES (2, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+            assertQuery("SELECT a FROM t_wal").noLeakCheck().expectSize().returns("a\n1\n");
+            assertQuery("SELECT a FROM t_nonwal").noLeakCheck().expectSize().returns("a\n2\n");
         });
     }
 
@@ -708,6 +886,14 @@ public class ViewWalWriterTest extends AbstractCairoTest {
             assertEquals(viewSql, stored.getViewSql());
             assertEquals(seqTxn, stored.getSeqTxn());
             assertEquals(formatVersion, stored.getFormatVersion());
+        }
+    }
+
+    private static void assertNotAViewRejection(Supplier<ViewWalWriter> acquire, String expectedMessage) {
+        try (ViewWalWriter ignored = acquire.get()) {
+            fail("expected non-view rejection: " + expectedMessage);
+        } catch (CairoException e) {
+            WalWriterTest.assertNonCriticalRejection(e, expectedMessage);
         }
     }
 

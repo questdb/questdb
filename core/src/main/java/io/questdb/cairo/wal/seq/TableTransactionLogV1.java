@@ -435,6 +435,12 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
         final long size;
         try {
             size = ff.length(fd);
+            if (size < HEADER_SIZE) {
+                throw CairoException.critical(0).put("transaction log is shorter than its header [path=").put(path)
+                        .put(", size=").put(size)
+                        .put(", headerSize=").put(HEADER_SIZE)
+                        .put(']');
+            }
         } catch (Throwable th) {
             ff.close(fd);
             throw th;

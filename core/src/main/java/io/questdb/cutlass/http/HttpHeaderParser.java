@@ -63,6 +63,7 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
     private final ObjectPool<HttpCookie> cookiePool;
     private final Utf8SequenceObjHashMap<HttpCookie> cookies = new Utf8SequenceObjHashMap<>();
     private final ObjectPool<DirectUtf8String> csPool;
+    private final ObjList<DirectUtf8String> duplicateHeaders = new ObjList<>();
     private final LowerCaseUtf8SequenceObjHashMap<DirectUtf8String> headers = new LowerCaseUtf8SequenceObjHashMap<>();
     private final HttpHeaderParameterValue parameterValue = new HttpHeaderParameterValue();
     private final DirectUtf8Sink sink; // see boundaryAugmenter
@@ -154,6 +155,9 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
         this._wptr = this._lo = this.headerPtr;
         this.incomplete = true;
         this.headers.clear();
+        if (this.duplicateHeaders.size() > 0) {
+            this.duplicateHeaders.clear();
+        }
         this.method = null;
         this.methodLine = null;
         this.url = null;
@@ -308,6 +312,16 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
     }
 
     @Override
+    public boolean hasDuplicateHeader(Utf8Sequence name) {
+        for (int i = 0, n = duplicateHeaders.size(); i < n; i++) {
+            if (Utf8s.equalsIgnoreCaseAscii(duplicateHeaders.getQuick(i), name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
     public boolean isGetRequest() {
         return getRequest;
     }
@@ -383,8 +397,8 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
                         if (isCookieParsingEnabled) {
                             cookieParse(_lo, _wptr - 1);
                         }
-                    } else {
-                        headers.putImmutable(headerName, csPool.next().of(_lo, _wptr - 1));
+                    } else if (!headers.putImmutable(headerName, csPool.next().of(_lo, _wptr - 1))) {
+                        duplicateHeaders.add(headerName);
                     }
                     headerName = null;
                     _lo = _wptr;
