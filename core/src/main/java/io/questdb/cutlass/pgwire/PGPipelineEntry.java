@@ -84,6 +84,7 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
 import io.questdb.std.ObjectPool;
@@ -1132,15 +1133,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 // Closing a pooled writer rolls back uncommitted rows and expels distressed writers.
                 // Isolate per-writer close failures so every sibling writer still closes and callers
                 // keep their own error-reporting path (such as kaput() in commit() or outError()).
-                final TableWriterAPI w = pendingWriter.value;
-                if (w != null) {
-                    try {
-                        w.close();
-                    } catch (Throwable th) {
-                        LOG.error().$("could not roll back pending writer [table=").$(pendingWriter.key)
-                                .$(", ex=").$(th)
-                                .I$();
-                    }
+                try {
+                    Misc.free(pendingWriter.value);
+                } catch (Throwable th) {
+                    LOG.error().$("could not roll back pending writer [table=").$(pendingWriter.key)
+                            .$(", ex=").$(th)
+                            .I$();
                 }
             }
         } finally {
@@ -1160,6 +1158,28 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         if (observer != null) {
             observer.run();
         }
+    }
+
+    private static boolean isSameErrorMessage(CharSequence existing, CharSequence incoming) {
+        final int existingLen = existing.length();
+        final int incomingLen = incoming.length();
+        if (existingLen == incomingLen) {
+            return Chars.equals(existing, incoming);
+        }
+        // msgExecute() prefixes critical CairoException messages with "[<errno>] ".
+        final int prefixEnd = existingLen - incomingLen;
+        if (prefixEnd < 4
+                || existing.charAt(0) != '['
+                || existing.charAt(prefixEnd - 2) != ']'
+                || existing.charAt(prefixEnd - 1) != ' ') {
+            return false;
+        }
+        try {
+            Numbers.parseInt(existing, 1, prefixEnd - 2);
+        } catch (NumericException e) {
+            return false;
+        }
+        return Chars.equals(existing, prefixEnd, existingLen, incoming, 0, incomingLen);
     }
 
     private static void outBindComplete(PGResponseSink utf8Sink) {
@@ -1254,18 +1274,17 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     private PGMessageProcessingException commitKaput(Throwable th) {
-        final boolean hadError = isError();
+        final boolean hasError = isError();
         final PGMessageProcessingException ex = kaput();
-        if (!hadError) {
+        if (!hasError) {
             ex.put(th);
         } else {
             // msgSync() flushes an implicit batch even when the trailing statement already
             // recorded an error. Suppress only a duplicate of that error; log and append
             // distinct commit failures so rolled-back writes are never silently hidden.
-            final CharSequence msg = th instanceof FlyweightMessageContainer fmc
-                    ? fmc.getFlyweightMessage()
-                    : Misc.getMessageOrClassName(th);
-            if (!Chars.contains(errorMessageSink, msg)) {
+            final CharSequence fmcMsg = th instanceof FlyweightMessageContainer fmc ? fmc.getFlyweightMessage() : null;
+            final CharSequence msg = fmcMsg != null && !fmcMsg.isEmpty() ? fmcMsg : Misc.getMessageOrClassName(th);
+            if (!isSameErrorMessage(errorMessageSink, msg)) {
                 LOG.error().$("implicit batch commit failed [ex=").$(th).I$();
                 errorMessageSink.putAscii("; ").put(msg);
             }
