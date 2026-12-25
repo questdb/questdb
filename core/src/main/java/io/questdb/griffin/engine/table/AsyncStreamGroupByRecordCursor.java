@@ -54,8 +54,10 @@ import io.questdb.mp.SOUnboundedCountDownLatch;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.Vect;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -85,6 +87,7 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     private long chainFirstKey;
     private long chainLastKey;
     private SqlExecutionCircuitBreaker circuitBreaker;
+    private DirectLongList descPartials;
     private boolean done;
     private MapRecordCursor emitCursor;
     private StreamGroupByMap emitMap;
@@ -159,6 +162,7 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
             isShardMerged = false;
             spanMaps.clear();
             spanLanes.clear();
+            descPartials = Misc.free(descPartials);
             memory.close();
             Function.cursorClosed(nonGroupByFunctions);
         }
@@ -212,6 +216,9 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
         frameIndex = -1;
         locallyReducedRowCount = 0;
         done = false;
+        if (descPartials != null) {
+            descPartials.clear();
+        }
         resetSegments();
     }
 
@@ -222,6 +229,9 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
         hasLimitAbove = false;
         locallyReducedRowCount = 0;
         done = false;
+        if (descPartials != null) {
+            descPartials.clear();
+        }
         frameIndex = frameLimit = -1;
         heldTaskIndex = -1;
         results = null;
@@ -402,26 +412,68 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
         resultRecords = null;
     }
 
+    private void appendDescPartial(long srcAddress) {
+        final long offset = descPartials.size();
+        descPartials.ensureCapacity(stride);
+        descPartials.setPos(offset + stride);
+        Vect.memcpy(descPartials.getAddress() + offset * Long.BYTES, srcAddress, stride * Long.BYTES);
+    }
+
     private boolean hasNextNotKeyed() {
         if (done) {
             return false;
         }
         circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+        final boolean isDescending = frameSequence.getAtom().isDescending();
         boolean found = false;
+        long descCount = 0;
         while (nextPartial()) {
-            source.of(results.getAddress() + resultOffset * Long.BYTES);
+            final long srcAddress = results.getAddress() + resultOffset * Long.BYTES;
+            source.of(srcAddress);
             if (!found) {
                 value.copyFrom(source);
                 found = true;
             } else if (isIntKey ? value.getInt(keyIndex) == source.getInt(keyIndex) : value.getLong(keyIndex) == source.getLong(keyIndex)) {
-                frameSequence.getAtom().getUpdater(-1).merge(value, source);
+                if (isDescending) {
+                    if (descCount == 0) {
+                        if (descPartials == null) {
+                            descPartials = new DirectLongList(stride * 4, MemoryTag.NATIVE_FAST_MAP, true);
+                        } else {
+                            descPartials.clear();
+                        }
+                        appendDescPartial(memory.getAddress());
+                        descCount = 1;
+                    }
+                    appendDescPartial(srcAddress);
+                    descCount++;
+                } else {
+                    frameSequence.getAtom().getUpdater(-1).merge(value, source);
+                }
             } else {
+                if (descCount > 0) {
+                    mergeDescPartials(descCount);
+                }
                 return true;
             }
             resultOffset += stride;
         }
+        if (descCount > 0) {
+            mergeDescPartials(descCount);
+        }
         done = true;
         return found;
+    }
+
+    private void mergeDescPartials(long count) {
+        final long base = descPartials.getAddress();
+        source.of(base + (count - 1) * stride * Long.BYTES);
+        value.copyFrom(source);
+        final GroupByFunctionsUpdater updater = frameSequence.getAtom().getUpdater(-1);
+        for (long i = count - 2; i >= 0; i--) {
+            source.of(base + i * stride * Long.BYTES);
+            updater.merge(value, source);
+        }
+        descPartials.clear();
     }
 
     private boolean hasNextSegment() {

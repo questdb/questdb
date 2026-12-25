@@ -147,6 +147,11 @@ final class SampleByLowering implements OptimiserPass {
         final ObjList<BoundExpression> keys = sample.getGroupingExpressions();
         final BoundExpression bucket = keys.getQuick(bucketKeyIndex);
         if (!(bucket instanceof ColumnExpression)) {
+            if (!sample.isSampleByCursorRequired() && sample.getBucket() == null
+                    && (context.getExecutionContext().allowNonDeterministicFunctions()
+                    || (bucket.getFunctionFlags() & BoundExpression.NON_DETERMINISTIC) == 0)) {
+                sample.setBucket(bucket);
+            }
             keys.setQuick(bucketKeyIndex, context.column(sample.getTimestampColumnId(), bucket.getDataType(), bucket.getPosition()));
         }
         sample.getOutput().setTimestampIndex(bucketKeyIndex);

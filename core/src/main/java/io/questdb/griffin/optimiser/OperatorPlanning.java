@@ -638,7 +638,7 @@ final class OperatorPlanning implements Mutable {
     }
 
     static void validateConsumedTimestamp(LogicalPlan input) throws SqlException {
-        if (!(input instanceof ProjectPlan) || PhysicalProperties.timestampIndex(input) != -1) {
+        if (PhysicalProperties.timestampIndex(input) != -1) {
             return;
         }
         final LogicalPlan source = LogicalPlans.skipProjects(input);
@@ -1231,8 +1231,17 @@ final class OperatorPlanning implements Mutable {
         proof.pin();
         sample.setAlgorithm(sampleByAlgorithm(sample, base));
         proof.open();
-        final AggregatePlan.Algorithm preAggregation = sample.getAlgorithm() == SampleByPlan.Algorithm.INTERPOLATE
-                ? preAggregation(sample, base, proof) : null;
+        final AggregatePlan.Algorithm preAggregation;
+        if (sample.getAlgorithm() == SampleByPlan.Algorithm.INTERPOLATE) {
+            preAggregation = preAggregation(sample, base, proof);
+        } else if (sample.getAlgorithm() == SampleByPlan.Algorithm.FILL_NONE) {
+            preAggregation = streamGroupByAlgorithm(sample, base, proof);
+            if (preAggregation != null) {
+                sample.setAlgorithm(SampleByPlan.Algorithm.STREAM_GROUP_BY);
+            }
+        } else {
+            preAggregation = null;
+        }
         proof.pinIf(preAggregation != null);
         sample.setPreAggregation(preAggregation);
     }
@@ -1464,6 +1473,50 @@ final class OperatorPlanning implements Mutable {
             return AggregatePlan.Algorithm.PARALLEL;
         }
         return isStolenFilter(base, FilterConsumer.FRAME_REDUCER) ? AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER : AggregatePlan.Algorithm.SERIAL;
+    }
+
+    /**
+     * How a forward parallel stream GROUP BY executes an unkeyed calendar-aligned SAMPLE BY directly, see
+     * {@link SampleByPlan.Algorithm#STREAM_GROUP_BY}; null when the SAMPLE BY cursor handles it instead. Skips
+     * multi-key covering index scans because their page-frame cursor materializes every matched row upfront.
+     */
+    private @Nullable AggregatePlan.Algorithm streamGroupByAlgorithm(SampleByPlan sample, LogicalPlan base, OrderProof proof) throws SqlException {
+        final ObjList<BoundExpression> keys = sample.getGroupingExpressions();
+        if (keys.size() > 1 || keys.size() == 1 && sample.getBucketKeyIndex() != 0) {
+            return null;
+        }
+        final BoundExpression bucket = sample.getBucket();
+        if (bucket == null
+                || !LogicalPlans.isStableWithinExecution(bucket)
+                || (bucket.getFunctionFlags() & BoundExpression.NO_PARALLELISM) != 0
+                || !context.isParallelGroupByEnabled()
+                || !hasParallelFunctions(sample)
+                || !isStreamable(sample, base)
+                || !PhysicalProperties.isAscendingKey(sample, bucket, true, proof)) {
+            return null;
+        }
+        if (sample.isFillInput()) {
+            final ObjList<FunctionExpression> aggregates = sample.getAggregates();
+            for (int i = 0, n = aggregates.size(); i < n; i++) {
+                if (!PlanToFactoryRules.isPrevSlotEligible(ColumnType.tagOf(aggregates.getQuick(i).getDataType()))) {
+                    return null;
+                }
+            }
+        }
+        final ScanPlan scan = LogicalPlans.scanThroughFilter(PlanToFactoryRules.generatedPlan(base));
+        if (scan != null
+                && scan.getAccessPath() == ScanPlan.AccessPath.SYMBOL_INDEX
+                && scan.getIndexRead() == ScanPlan.IndexRead.COVERING
+                && scan.getIndexKeys().size() != 1) {
+            return null;
+        }
+        if (LogicalPlans.expiringScan(base) != null) {
+            return null;
+        }
+        if (isPageFrameSource(base)) {
+            return AggregatePlan.Algorithm.PARALLEL;
+        }
+        return isStolenFilter(base, FilterConsumer.FRAME_REDUCER) ? AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER : null;
     }
 
     /**

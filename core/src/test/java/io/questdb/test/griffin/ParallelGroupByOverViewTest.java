@@ -977,6 +977,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
             final String[] streamed = {
                     "SELECT ts, sum(qty) s FROM %s SAMPLE BY 1h",
                     "SELECT ts, first(px) o, max(px) h, last(px) c FROM %s SAMPLE BY 1h",
+                    "SELECT ts, first(px) f, last(px) l FROM %s SAMPLE BY 1h",
                     "SELECT ts, sum(qty) s FROM %s SAMPLE BY 1h FROM '2026-12-09' TO '2026-12-10'",
                     "SELECT ts, sum(qty) s FROM %s SAMPLE BY 1h FILL(NULL)",
                     "SELECT ts, 'x' k, sum(qty) s FROM %s SAMPLE BY 1h FILL(PREV)",
@@ -986,7 +987,6 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                     "SELECT ts, sym, sum(qty) s FROM %s SAMPLE BY 1h",
                     "SELECT ts, lower(sym) k, sum(qty) s FROM %s SAMPLE BY 1h",
                     "SELECT ts, sym, sum(qty) s FROM %s SAMPLE BY 1h FILL(NULL)",
-                    "SELECT ts, first(px) f, last(px) l FROM %s SAMPLE BY 1h",
                     "SELECT ts, sum(qty) s, count_distinct(sym) c FROM %s SAMPLE BY 1h",
                     "SELECT ts, twap(px, ts) t FROM %s SAMPLE BY 1h",
                     "SELECT ts, string_agg(sym::STRING, ',') a FROM %s SAMPLE BY 1h",
@@ -995,13 +995,15 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                     "SELECT ts, sum(qty) s FROM (SELECT * FROM %s WHERE ts <= systimestamp()) SAMPLE BY 1h",
                     "SELECT ts, sum(qty) s FROM (SELECT * FROM %s WHERE rnd_double() >= 0) SAMPLE BY 1h"
             };
-            for (String source : sources) {
+            for (int s = 0; s < sources.length; s++) {
+                final String source = sources[s];
+                final boolean isMultiKeyCovering = s == 1;
                 for (boolean isParallel : new boolean[]{true, false}) {
                     for (boolean isStreamEnabled : new boolean[]{true, false}) {
                         sqlExecutionContext.setParallelGroupByEnabled(isParallel);
                         sqlExecutionContext.setStreamGroupByEnabled(isStreamEnabled);
                         for (String query : streamed) {
-                            assertStreamOrCursor(query.formatted(source), isStreamEnabled);
+                            assertStreamOrCursor(query.formatted(source), !isMultiKeyCovering && isParallel && isStreamEnabled);
                         }
                         for (String query : sampled) {
                             assertStreamOrCursor(query.formatted(source), false);
@@ -1039,7 +1041,8 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
 
             assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain WHERE client = 'CL0' SAMPLE BY 1h ORDER BY ts DESC LIMIT 2")
                     .noLeakCheck()
-                    .noRandomAccess()
+                    .inferRandomAccess()
+                    .expectSize()
                     .timestampDesc("ts")
                     .withPlanContaining("Async Stream Group By workers: 1", "filter: (venue='XLON' and client='CL0')")
                     .withPlanNotContaining("SelectedRecord")
@@ -1151,7 +1154,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                         2026-02-01T00:00:00.000000Z\t2026-02-01T00:00:00.000000Z
                         2026-01-01T00:00:00.000000Z\t2026-01-01T00:00:00.000000Z
                         """;
-                final String[][] queries = {
+                final String[][] streamedQueries = {
                         {sums + join, months},
                         {"SELECT a.ts, b.ts ts2 FROM monthly a JOIN monthly b ON (s) ORDER BY a.ts DESC", months},
                         // every row of a month has the same qty, so any oid of the month ties
@@ -1161,16 +1164,6 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                                 """
                                 ts
                                 2026-02-01T00:00:00.000000Z
-                                """
-                        },
-                        {
-                                "WITH m AS (SELECT ts, sym, sum(px) s FROM fills_view SAMPLE BY 1M) "
-                                        + "SELECT a.ts, a.sym FROM m a JOIN (SELECT ts, max(s) top FROM m) b ON a.ts = b.ts AND a.s = b.top ORDER BY a.ts DESC",
-                                """
-                                ts\tsym
-                                2026-03-01T00:00:00.000000Z\tA
-                                2026-02-01T00:00:00.000000Z\tB
-                                2026-01-01T00:00:00.000000Z\tA
                                 """
                         },
                         {
@@ -1213,15 +1206,19 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                                 """
                         },
                         // binding runs the IN list, before it binds the source that must return the same sums
+                        // per-day frames sum each day first, then merge in ascending day order:
+                        // Mar: (110000000.2 + 440000000.8) + 220000000.4 = 7.700000014E8
+                        // Feb: (110000000.2 + 550000001.0) + 330000000.6 = 9.900000018000001E8
+                        // Jan: (110000000.2 + 110000000.2) + 440000000.8 = 6.600000011999999E8
                         {
                                 "SELECT * FROM monthly PIVOT (count() FOR s IN (SELECT s FROM monthly ORDER BY ts DESC))",
                                 """
-                                7.700000014000001E8\t9.900000018E8\t6.600000011999999E8
+                                7.700000014E8\t9.900000018000001E8\t6.600000011999999E8
                                 1\t1\t1
                                 """
                         }
                 };
-                for (String[] query : queries) {
+                for (String[] query : streamedQueries) {
                     assertQuery(query[0])
                             .noLeakCheck()
                             .inferRandomAccess()
@@ -1229,11 +1226,28 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             .sizeMayVary()
                             .withEngine(engine)
                             .withContext(ctx)
-                            .withPlanContaining("Sample By\n")
-                            .withPlanNotContaining("Stream Group By workers")
+                            .withPlanContaining("Stream Group By workers: 4")
+                            .withPlanNotContaining("Sample By\n")
                             .returns(query[1]);
                 }
-                // with its own TIMESTAMP clause the SAMPLE BY is a GROUP BY, a serial one over the projection that drops qty
+                // keyed SAMPLE BY over a view keeps the Sample By cursor
+                assertQuery("WITH m AS (SELECT ts, sym, sum(px) s FROM fills_view SAMPLE BY 1M) "
+                        + "SELECT a.ts, a.sym FROM m a JOIN (SELECT ts, max(s) top FROM m) b ON a.ts = b.ts AND a.s = b.top ORDER BY a.ts DESC")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .inferTimestamp()
+                        .sizeMayVary()
+                        .withEngine(engine)
+                        .withContext(ctx)
+                        .withPlanContaining("Sample By\n")
+                        .withPlanNotContaining("Stream Group By workers")
+                        .returns("""
+                                ts\tsym
+                                2026-03-01T00:00:00.000000Z\tA
+                                2026-02-01T00:00:00.000000Z\tB
+                                2026-01-01T00:00:00.000000Z\tA
+                                """);
+                // with its own TIMESTAMP clause the SAMPLE BY lowers to a deterministic parallel stream GROUP BY
                 assertQuery("WITH m AS (SELECT ts, sum(px) s FROM (SELECT ts, px FROM fills WHERE qty > 0) TIMESTAMP(ts) SAMPLE BY 1M) " + join)
                         .noLeakCheck()
                         .inferRandomAccess()
@@ -1241,7 +1255,8 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withEngine(engine)
                         .withContext(ctx)
-                        .withPlanNotContaining("Sample By\n", "Group By workers")
+                        .withPlanContaining("Stream Group By workers: 4")
+                        .withPlanNotContaining("Sample By\n")
                         .returns(months);
             });
         });
@@ -1254,24 +1269,26 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
             createXlonPlainView();
             execute("CREATE VIEW chix_plain AS (SELECT ts, client, last_qty FROM trades WHERE venue = 'CHIX')");
             final String hourly = "SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h";
-            final String[] queries = {
-                    "SELECT a.ts, a.s, b.s s2 FROM (" + hourly + ") a JOIN (SELECT ts, sum(last_qty) s FROM chix_plain SAMPLE BY 1h) b ON (ts)",
+            final String chixHourly = "SELECT ts, sum(last_qty) s FROM chix_plain SAMPLE BY 1h";
+            final String[] multi = {
+                    "SELECT a.ts, a.s, b.s s2 FROM (" + hourly + ") a JOIN (" + chixHourly + ") b ON (ts)",
+                    "SELECT a.ts, a.s, b.s s2 FROM (" + hourly + ") a ASOF JOIN (" + chixHourly + ") b",
+                    "(" + hourly + ") UNION ALL (" + chixHourly + ")",
                     "SELECT ts, sum(s) s FROM (" + hourly + ") SAMPLE BY 1d",
                     "SELECT ts, sum(CASE WHEN client IN (SELECT client FROM (SELECT ts, client, sum(last_qty) s FROM chix_plain SAMPLE BY 1h)) "
                             + "THEN last_qty ELSE 0 END) s FROM xlon_plain SAMPLE BY 1h",
-                    "SELECT * FROM (" + hourly + ") PIVOT (count() FOR s IN (SELECT DISTINCT s FROM (" + hourly + ")))"
+                    "SELECT * FROM (" + hourly + ") PIVOT (count() FOR s IN (SELECT DISTINCT s FROM (" + hourly + ")))",
+                    "SELECT m.ts, l.c FROM (" + hourly + ") m CROSS JOIN LATERAL (SELECT count() c FROM trades WHERE trades.last_qty > m.s) l"
             };
             final String unknownColumn = "SELECT nope FROM (" + hourly + ") a JOIN (" + hourly + ") b ON (ts)";
-            // each evaluates one SAMPLE BY over a view: beside one on a table by name, a PIVOT IN list and a comma group without one
             final String[] single = {
                     "SELECT a.ts, a.s, b.s s2 FROM (" + hourly + ") a JOIN (SELECT ts, sum(last_qty) s FROM trades SAMPLE BY 1h) b ON (ts)",
                     "SELECT * FROM (" + hourly + ") PIVOT (count() FOR s IN (SELECT DISTINCT last_qty FROM trades))",
                     "SELECT m.ts, v FROM (" + hourly + ") m, UNNEST(ARRAY[1.0]) a(v) JOIN trades ON trades.last_px > v"
             };
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                for (String query : queries) {
-                    assertQuery(query).noLeakCheck().withCompiler(compiler).assertsPlanContaining("Sample By\n");
-                    assertQuery(query).noLeakCheck().withCompiler(compiler).assertsPlanNotContaining("Async Stream Group By");
+                for (String query : multi) {
+                    assertQuery(query).noLeakCheck().withCompiler(compiler).assertsPlanContaining("Async Stream Group By");
                     assertQuery(hourly).noLeakCheck().withCompiler(compiler).assertsPlanContaining("Async Stream Group By");
                 }
                 try {
@@ -1356,15 +1373,19 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                     XLON_HOURLY
             );
             assertSampleByCursor("SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h ALIGN TO FIRST OBSERVATION", XLON_HOURLY);
-            assertSampleByCursor(
-                    "SELECT ts, sum(last_qty) s FROM xlon_plain WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(LINEAR)",
-                    """
+            // FILL(LINEAR) keeps the interpolating Sample By cursor, with parallel stream pre-aggregation below it
+            assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(LINEAR)")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .timestamp("ts")
+                    .withPlanContaining("Sample By\n  fill: linear", "Async Stream Group By workers: 1")
+                    .returns("""
                             ts\ts
                             2026-12-09T09:00:00.000000Z\t40
                             2026-12-09T09:30:00.000000Z\t70
                             2026-12-09T10:00:00.000000Z\t100
-                            """
-            );
+                            """);
         });
     }
 
@@ -1430,25 +1451,34 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSampleByWithKeysThatIsGroupByStaysSerial() throws Exception {
+    public void testSampleByLoweredToGroupByOverView() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
             createXlonView();
             createXlonPlainView();
-            final String[][] queries = {
-                    {
-                            "SELECT ts, client, sum(last_qty) s FROM (SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON') TIMESTAMP(ts) SAMPLE BY 1h ORDER BY ts, client",
-                            """
+            // TIMESTAMP(ts) lowers to AggregatePlan and streams in parallel
+            assertQuery("SELECT ts, client, sum(last_qty) s FROM (SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON') TIMESTAMP(ts) SAMPLE BY 1h ORDER BY ts, client")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .inferTimestamp()
+                    .sizeMayVary()
+                    .withPlanContaining("Async Stream Group By workers: 1")
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
                             ts\tclient\ts
                             2026-12-08T10:00:00.000000Z\tCL0\t100
                             2026-12-09T09:00:00.000000Z\tCL0\t10
                             2026-12-09T09:00:00.000000Z\tCL1\t30
                             2026-12-09T10:00:00.000000Z\tCL0\t100
-                            """
-                    },
-                    {
-                            "SELECT event_ts, account, sum(volume) s FROM xlon SAMPLE BY 1h ROLLUP(account) ORDER BY event_ts, account",
-                            """
+                            """);
+            // ROLLUP and sub-millisecond strides lower to AggregatePlan
+            assertQuery("SELECT event_ts, account, sum(volume) s FROM xlon SAMPLE BY 1h ROLLUP(account) ORDER BY event_ts, account")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .inferTimestamp()
+                    .sizeMayVary()
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
                             event_ts\taccount\ts
                             2026-12-08T10:00:00.000000Z\t\t100
                             2026-12-08T10:00:00.000000Z\tCL0\t100
@@ -1457,13 +1487,15 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2026-12-09T09:00:00.000000Z\tCL1\t30
                             2026-12-09T10:00:00.000000Z\t\t100
                             2026-12-09T10:00:00.000000Z\tCL0\t100
-                            """
-                    },
-                    // no renaming, but a sub-query in an aggregate: only CL1 traded at 2.5
-                    {
-                            "SELECT ts, client, sum(CASE WHEN client IN (SELECT client FROM trades WHERE last_px = 2.5) THEN last_qty ELSE 0 END) s "
-                                    + "FROM xlon_plain SAMPLE BY 1h ROLLUP(client) ORDER BY ts, client",
-                            """
+                            """);
+            assertQuery("SELECT ts, client, sum(CASE WHEN client IN (SELECT client FROM trades WHERE last_px = 2.5) THEN last_qty ELSE 0 END) s "
+                    + "FROM xlon_plain SAMPLE BY 1h ROLLUP(client) ORDER BY ts, client")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .inferTimestamp()
+                    .sizeMayVary()
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
                             ts\tclient\ts
                             2026-12-08T10:00:00.000000Z\t\t0
                             2026-12-08T10:00:00.000000Z\tCL0\t0
@@ -1472,31 +1504,164 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2026-12-09T09:00:00.000000Z\tCL1\t30
                             2026-12-09T10:00:00.000000Z\t\t0
                             2026-12-09T10:00:00.000000Z\tCL0\t0
-                            """
-                    },
-                    // no sampler steps through this stride, so the SAMPLE BY groups by its bucket, here by a sub-query as well
-                    {
-                            "SELECT ts, CASE WHEN client IN (SELECT client FROM trades WHERE last_px = 2.5) THEN 'x' ELSE 'y' END k, sum(last_qty) s "
-                                    + "FROM xlon_plain SAMPLE BY 1500n ORDER BY ts, k",
-                            """
+                            """);
+            assertQuery("SELECT ts, CASE WHEN client IN (SELECT client FROM trades WHERE last_px = 2.5) THEN 'x' ELSE 'y' END k, sum(last_qty) s "
+                    + "FROM xlon_plain SAMPLE BY 1500n ORDER BY ts, k")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .inferTimestamp()
+                    .sizeMayVary()
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
                             ts\tk\ts
                             2026-12-08T10:00:00.000000Z\ty\t100
                             2026-12-09T09:00:00.000000Z\ty\t10
                             2026-12-09T09:10:00.000000Z\tx\t30
                             2026-12-09T10:00:00.000000Z\ty\t40
                             2026-12-09T10:07:00.000000Z\ty\t60
-                            """
-                    }
-            };
-            for (String[] query : queries) {
-                assertQuery(query[0])
-                        .noLeakCheck()
-                        .inferRandomAccess()
-                        .inferTimestamp()
-                        .sizeMayVary()
-                        .withPlanNotContaining("Sample By\n", "Group By workers")
-                        .returns(query[1]);
-            }
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByMultiKeyCoveringIndexKeepsCursor() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ticks (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING INCLUDE (qty), qty LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO ticks VALUES
+                    ('2026-12-09T09:00:00Z', 'A', 1),
+                    ('2026-12-09T09:30:00Z', 'B', 2),
+                    ('2026-12-09T10:00:00Z', 'C', 3),
+                    ('2026-12-09T10:30:00Z', 'A', 4)""");
+            execute("CREATE VIEW v_multi AS (SELECT ts, qty FROM ticks WHERE sym IN ('A', 'B'))");
+            execute("CREATE VIEW v_single AS (SELECT ts, qty FROM ticks WHERE sym = 'A')");
+            // multi-key covering posting index stays on the Sample By cursor to avoid materializing every matched row
+            assertQuery("SELECT ts, sum(qty) s FROM v_multi SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Sample By\n", "Covering")
+                    .withPlanNotContaining("Async Stream Group By", "Materialize")
+                    .returns("""
+                            ts\ts
+                            2026-12-09T09:00:00.000000Z\t3
+                            2026-12-09T10:00:00.000000Z\t4
+                            """);
+            // single-key covering posting index streams in parallel without materialization
+            assertQuery("SELECT ts, sum(qty) s FROM v_single SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Async Stream Group By workers: 1", "Covering")
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
+                            ts\ts
+                            2026-12-09T09:00:00.000000Z\t1
+                            2026-12-09T10:00:00.000000Z\t4
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByUnreadBucketOverViewStreams() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            createTradesDash();
+            assertQuery("SELECT sum(size) s FROM trades_dash SAMPLE BY 5m")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Async Stream Group By workers: 1")
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
+                            s
+                            10
+                            20
+                            30
+                            90
+                            60
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByLimitFillRangeAndTimestampOverView() throws Exception {
+        assertMemoryLeak(() -> {
+            createTrades();
+            createXlonView();
+            createXlonPlainView();
+            // negative LIMIT
+            assertQuery("SELECT event_ts, sum(volume) s FROM xlon SAMPLE BY 1h LIMIT -2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .timestamp("event_ts")
+                    .withPlanContaining("Async Stream Group By workers: 1")
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
+                            event_ts\ts
+                            2026-12-09T09:00:00.000000Z\t40
+                            2026-12-09T10:00:00.000000Z\t100
+                            """);
+            // ORDER BY ts DESC LIMIT 2
+            assertQuery("SELECT event_ts, sum(volume) s FROM xlon SAMPLE BY 1h ORDER BY event_ts DESC LIMIT 2")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .expectSize()
+                    .timestampDesc("event_ts")
+                    .withPlanContaining("Async Stream Group By workers: 1")
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
+                            event_ts\ts
+                            2026-12-09T10:00:00.000000Z\t100
+                            2026-12-09T09:00:00.000000Z\t40
+                            """);
+            // FILL(NULL)
+            assertQuery("SELECT event_ts, sum(volume) s FROM xlon WHERE event_ts IN '2026-12-09' SAMPLE BY 30m FILL(NULL)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("event_ts")
+                    .withPlanContaining("Async Stream Group By workers: 1")
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
+                            event_ts\ts
+                            2026-12-09T09:00:00.000000Z\t40
+                            2026-12-09T09:30:00.000000Z\tnull
+                            2026-12-09T10:00:00.000000Z\t100
+                            """);
+            // FILL(PREV)
+            assertQuery("SELECT event_ts, sum(volume) s FROM xlon WHERE event_ts IN '2026-12-09' SAMPLE BY 30m FILL(PREV)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("event_ts")
+                    .withPlanContaining("Async Stream Group By workers: 1")
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
+                            event_ts\ts
+                            2026-12-09T09:00:00.000000Z\t40
+                            2026-12-09T09:30:00.000000Z\t40
+                            2026-12-09T10:00:00.000000Z\t100
+                            """);
+            // FROM/TO
+            assertQuery("SELECT event_ts, sum(volume) s FROM xlon SAMPLE BY 1h FROM '2026-12-09T08:00:00Z' TO '2026-12-09T11:00:00Z' FILL(0)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("event_ts")
+                    .withPlanContaining("Async Stream Group By workers: 1")
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
+                            event_ts\ts
+                            2026-12-09T08:00:00.000000Z\t0
+                            2026-12-09T09:00:00.000000Z\t40
+                            2026-12-09T10:00:00.000000Z\t100
+                            """);
+            // TIMESTAMP(event_ts) over renaming view
+            assertQuery("SELECT event_ts, sum(volume) s FROM (SELECT event_ts, volume FROM xlon) TIMESTAMP(event_ts) SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("event_ts")
+                    .withPlanContaining("Async Stream Group By workers: 1")
+                    .withPlanNotContaining("Sample By\n")
+                    .returns(XLON_HOURLY.replace("ts\ts", "event_ts\ts"));
         });
     }
 
@@ -1527,7 +1692,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                     "SELECT ts, first(q) f, last(q) l FROM (SELECT ts, client, last_qty q FROM trades) WHERE q > 0 "
                             + "LATEST ON ts PARTITION BY client SAMPLE BY 1d FILL(NULL)",
                     0,
-                    "base query does not provide designated TIMESTAMP column"
+                    "TIMESTAMP column is required but not provided"
             );
         });
     }

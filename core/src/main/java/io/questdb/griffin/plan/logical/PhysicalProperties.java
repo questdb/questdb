@@ -1926,6 +1926,7 @@ public final class PhysicalProperties {
         }
         return switch (plan) {
             case AggregatePlan aggregate when isStream(aggregate) -> Capability.YES;
+            case SampleByPlan sample when sample.getAlgorithm() == SampleByPlan.Algorithm.STREAM_GROUP_BY -> Capability.YES;
             case ReadPlan targetRead -> switch (targetRead.getAlgorithm()) {
                 case SHARED -> Capability.NO;
                 case REGENERATED -> streamInput(targetRead.getTarget(), read);

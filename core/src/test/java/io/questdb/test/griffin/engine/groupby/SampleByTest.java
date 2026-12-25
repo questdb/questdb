@@ -5877,7 +5877,7 @@ public class SampleByTest extends AbstractCairoTest {
                                         2024-01-01T18:30:00.000000Z\ta\t4.0
                                         2024-01-01T18:30:00.000000Z\tb\t8.0
                                         """);
-                        assertQuery("SELECT ts, sum(price) FROM (SELECT ts, price FROM trades ORDER BY ts)" + sampleBy + limit)
+                        assertQuery("SELECT ts, sum(price) FROM (SELECT ts, price FROM trades LIMIT 1_000_000)" + sampleBy + limit)
                                 .noLeakCheck()
                                 .timestamp("ts")
                                 .noRandomAccess()
@@ -7734,22 +7734,35 @@ public class SampleByTest extends AbstractCairoTest {
         // first() and last() read them in row order.
         assertMemoryLeak(() -> {
             execute(SUB_DAY_TIME_ZONE_DDL);
+            final String expected = """
+                    ts\tc\tf\tl
+                    2021-10-30T22:00:00.000000Z\t2\t101.0\t102.0
+                    2021-10-30T23:00:00.000000Z\t1\t103.0\t103.0
+                    2021-10-31T00:00:00.000000Z\t2\t104.0\t105.0
+                    2021-10-31T01:00:00.000000Z\t2\t106.0\t100.0
+                    2021-10-31T02:00:00.000000Z\t1\t101.0\t101.0
+                    2021-10-31T03:00:00.000000Z\t1\t102.0\t102.0
+                    """;
             for (String fill : new String[]{"", " FILL(PREV)", " FILL(NULL)", " FILL(42, 42, 42)"}) {
-                assertQuery("SELECT ts, count() c, first(price) f, last(price) l FROM " + DST_FALL_BACK_ROWS
-                        + " SAMPLE BY 1h" + fill + " ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+                final String sql = "SELECT ts, count() c, first(price) f, last(price) l FROM " + DST_FALL_BACK_ROWS
+                        + " SAMPLE BY 1h" + fill + " ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'";
+                assertQuery(sql)
                         .noLeakCheck()
                         .timestamp("ts")
                         .noRandomAccess()
-                        .withPlanContaining("Sample By\n", "values: [count(*),first(price),last(price)]")
-                        .returns("""
-                                ts\tc\tf\tl
-                                2021-10-30T22:00:00.000000Z\t2\t101.0\t102.0
-                                2021-10-30T23:00:00.000000Z\t1\t103.0\t103.0
-                                2021-10-31T00:00:00.000000Z\t2\t104.0\t105.0
-                                2021-10-31T01:00:00.000000Z\t2\t106.0\t100.0
-                                2021-10-31T02:00:00.000000Z\t1\t101.0\t101.0
-                                2021-10-31T03:00:00.000000Z\t1\t102.0\t102.0
-                                """);
+                        .withPlanContaining("Async Stream Group By workers: 1")
+                        .returns(expected);
+                sqlExecutionContext.setStreamGroupByEnabled(false);
+                try {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .noRandomAccess()
+                            .withPlanContaining("Sample By\n", "values: [count(*),first(price),last(price)]")
+                            .returns(expected);
+                } finally {
+                    sqlExecutionContext.setStreamGroupByEnabled(true);
+                }
             }
         });
     }
@@ -17781,7 +17794,7 @@ public class SampleByTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .noRandomAccess()
                     .returns(filled);
-            assertQuery("SELECT ts, first(val) fv FROM (SELECT * FROM x ORDER BY ts) SAMPLE BY 1_200s FILL(NULL)")
+            assertQuery("SELECT ts, first(val) fv FROM (SELECT * FROM x LIMIT 1_000_000) SAMPLE BY 1_200s FILL(NULL)")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -28215,10 +28228,9 @@ public class SampleByTest extends AbstractCairoTest {
                     Sample By
                       keys: [sym]
                       values: [sum(price)]
-                        SelectedRecord
-                            PageFrame
-                                Row forward scan
-                                Frame forward scan on: trades
+                        PageFrame
+                            Row forward scan
+                            Frame forward scan on: trades
                     """;
         }
         return "SelectedRecord\n" +
@@ -28229,10 +28241,9 @@ public class SampleByTest extends AbstractCairoTest {
                                 Sample By
                                   keys: [sym,]
                                   values: [sum(price)]
-                                    SelectedRecord
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: trades
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: trades
                         """;
     }
 
