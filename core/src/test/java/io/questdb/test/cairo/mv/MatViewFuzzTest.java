@@ -3901,14 +3901,15 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     // Asserts that no refresh passes over a sealed partition of the view past the end of the sealed zone, which an
     // earlier one found and MatViewState.recordSealedZone() keeps: a refresh that starts there or later does not look
     // for read-only partitions until the view's WAL applies another event. So while none came after the look, every
-    // read-only partition of the view's _txn must end there or before.
-    private static void assertSealedZoneEnd(String viewName) {
+    // read-only partition of the view's _txn must end there or before. Returns false when one came, which leaves
+    // nothing to compare.
+    private static boolean assertSealedZoneEnd(String viewName) {
         final TableToken viewToken = engine.verifyTableName(viewName);
         final MatViewState state = opsViewState(viewName);
         try (TableReader reader = engine.getReader(viewToken)) {
             // The WAL apply records an event before it commits it. So the _txn comes first here, then the event.
             if (engine.getTableSequencerAPI().getTxnTracker(viewToken).getDownstreamEventSeqTxn() > state.getSealedZoneSeqTxn()) {
-                return;
+                return false;
             }
             final TimestampDriver.TimestampCeilMethod partitionCeil = PartitionBy.getPartitionCeilMethod(
                     reader.getMetadata().getTimestampType(),
@@ -3927,15 +3928,16 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 );
             }
         }
+        return true;
     }
 
     // As assertSealedZoneEnd(), while a refresh job runs on another thread: the view's latch, which a refresh holds,
     // protects what the view's state keeps.
-    private static void assertSealedZoneEndUnderLatch(String viewName) throws Exception {
+    private static boolean assertSealedZoneEndUnderLatch(String viewName) throws Exception {
         final MatViewState state = opsViewState(viewName);
         TestUtils.assertEventually(() -> Assert.assertTrue("the latch of view " + viewName + " is held", state.tryLock()));
         try {
-            assertSealedZoneEnd(viewName);
+            return assertSealedZoneEnd(viewName);
         } finally {
             MatViewRefreshJob.finalizeAndUnlock(engine, engine.getMatViewStateStore(), engine.verifyTableName(viewName), state, false);
         }
@@ -3997,6 +3999,10 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     // now, and the view has to keep the sealed one. The bucket is the first view's, since a chained view reads the one
     // that its parent keeps. The refresh of that row starts where the view's last refresh ended, so it would repair a
     // view that missed a refresh of the last batch, and hide that. So the views catch up with the last batch first.
+    // No seal follows, so what the last look for a view's read-only partitions recorded must hold now: each view has a
+    // sealed one, so its tracker must not say that there is none, and none may lie past the end of the sealed zone. The
+    // refresh of that row reaches a sealed partition of the first view, so it looks, and the first view always has an
+    // end to check. A chained view has none when its parent did not change after the chained view's last seal.
     private static void insertRowIntoSealedBucket(BaseRowsReplay baseRowsReplay, ObjList<SealedViewPartitions> sealedPartitions, String... mvNamesAndSqls) throws Exception {
         for (int i = 0, n = sealedPartitions.size(); i < n; i++) {
             Assert.assertFalse("no partition of view " + mvNamesAndSqls[2 * i] + " was sealed", sealedPartitions.getQuick(i).rows.isEmpty());
@@ -4008,6 +4014,15 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             final TreeMap<Long, String> sqlRows = readRowsByTimestamp(compiler, mvNamesAndSqls[1]);
             Assert.assertNotEquals("the late base row changed no sealed row", sealedRow.getValue(), sqlRows.get(sealedRow.getKey()));
+        }
+        for (int i = 0, n = mvNamesAndSqls.length; i < n; i += 2) {
+            final String mvName = mvNamesAndSqls[i];
+            Assert.assertTrue(
+                    "the refreshes do not look for a read-only view partition [view=" + mvName + ']',
+                    engine.getTableSequencerAPI().getTxnTracker(engine.verifyTableName(mvName)).isReadOnlyPartitionPossible()
+            );
+            final boolean isEndChecked = assertSealedZoneEndUnderLatch(mvName);
+            Assert.assertTrue("the refresh of the late row kept no end of the sealed zone of view " + mvName, isEndChecked || i > 0);
         }
     }
 
@@ -4113,6 +4128,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     }
                 }
             }
+            // The seals outdate the end that a refresh kept before, so there is rarely one to compare here. This fails
+            // when such an end still counts and a seal lies past it, as when a refresh that raced the seals kept its end
+            // under the seqTxn of one that it did not see.
             assertSealedZoneEndUnderLatch(mvName);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 for (Map.Entry<Long, String> e : readRowsByTimestamp(compiler, mvName).entrySet()) {
