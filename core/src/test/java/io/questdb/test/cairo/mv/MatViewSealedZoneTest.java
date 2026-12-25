@@ -3065,6 +3065,30 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRefreshPublishesStartOfItsLowestBucket() throws Exception {
+        // A refresh commits its range in batches. A storage policy that sealed a partition between two of them would lose
+        // the rows of the later ones, so it first asks the view, see MatViewState.hasRunningRefreshBelow(). After each
+        // commit, the view reports the lowest bucket that the refresh replaces, whatever started the refresh. A REFRESH
+        // LIMIT whose boundary lies far below that bucket does not lower it. The last refresh, a RANGE under that limit,
+        // publishes no frozen-zone floor. It leaves out the sealed 2024-01-02, so it replaces two ranges, and the view
+        // reports the start of the first one until the refresh ends.
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_ROWS_PER_QUERY_ESTIMATE, 1);
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_INSERT_AS_SELECT_BATCH_SIZE, 1);
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            final String lateRows = "INSERT INTO base VALUES ('b', 22.0, '2024-01-02T03:20:00.000000Z'), ('c', 33.0, '2024-01-03T05:20:00.000000Z')";
+            assertRunningRefreshLo("2024-01-02T03:00:00", lateRows);
+            assertRunningRefreshLo("2024-01-02T03:00:00", "REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-02T03:20' TO '2024-01-03T05:20'");
+            assertRunningRefreshLo("2024-01-01T00:00:00", "REFRESH MATERIALIZED VIEW price_1h FULL");
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 30 DAYS");
+            drainWalAndMatViewQueues();
+            assertRunningRefreshLo("2024-01-02T03:00:00", lateRows);
+            seal("price_1h", "2024-01-02");
+            assertRunningRefreshLo("2024-01-01T00:00:00", "REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-01T00:00' TO '2024-01-03T05:20'");
+        });
+    }
+
+    @Test
     public void testRefreshReadsViewWalUpToUnappliedDrop() throws Exception {
         // The view's unapplied transactions lie in three WALs when a late row of the sealed 2024-01-02 is refreshed. The
         // refresh reads them to find a statement, and no further than the first one: behind the DROP PARTITION of the day
@@ -4858,6 +4882,24 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         execute("DROP MATERIALIZED VIEW price_1h");
         execute("DROP TABLE base");
         drainWalQueue();
+    }
+
+    // Runs the statement, which changes the base or refreshes price_1h, and the refresh it triggers. After each commit of
+    // the refresh but the last, the view must report that the refresh replaces nothing below expectedLo, and something
+    // below the timestamp after it: the bucket that starts at expectedLo.
+    private void assertRunningRefreshLo(String expectedLo, String refreshTrigger) throws Exception {
+        final MatViewState viewState = getViewState(engine.verifyTableName("price_1h"));
+        final long lo = ts(expectedLo);
+        final TreeSet<String> answers = new TreeSet<>();
+        execute(refreshTrigger);
+        drainWalQueue();
+        try (MatViewRefreshJob job = createMatViewRefreshJob(engine)) {
+            job.setOnBatchCommittedForTesting(() -> answers.add(viewState.hasRunningRefreshBelow(lo) + " " + viewState.hasRunningRefreshBelow(lo + 1)));
+            drainMatViewQueue(job);
+        }
+        drainWalQueue();
+        Assert.assertEquals(refreshTrigger, "[false true]", answers.toString());
+        assertViewCaughtUp("price_1h");
     }
 
     // Late base rows into 2024-01-02 and 2024-01-03, see insertLateRows(): their refresh opens the view's reader as
