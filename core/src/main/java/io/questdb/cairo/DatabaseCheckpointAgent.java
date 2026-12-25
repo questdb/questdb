@@ -947,6 +947,8 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                             );
                         }
 
+                        circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+
                         path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(TableUtils.CHECKPOINT_META_FILE_NAME);
                         mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
                         mem.putStr(configuration.getSnapshotInstanceId());
@@ -959,8 +961,6 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                             settingsStore.persistTo(path.$(), ff, configuration.getCommitMode());
                             LOG.info().$("_preferences~store included in the checkpoint").$();
                         }
-
-                        circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
 
                         // Flush dirty pages and filesystem metadata to disk
                         if (!isIncrementalBackup && ff.sync() != 0) {
@@ -997,6 +997,13 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                 startedAtTimestamp.set(Numbers.LONG_NULL);
                 deltaCheckpoint.close();
                 releaseScoreboardTxns(false);
+                // Remove partial checkpoint contents (including any _checkpoint_meta) so a
+                // failed or cancelled checkpoint cannot trigger recovery rollback on restart.
+                try {
+                    removeCheckpointDbDir(checkpointRoot);
+                } catch (Throwable suppressed) {
+                    e.addSuppressed(suppressed);
+                }
                 throw e;
             }
         } finally {
@@ -1037,18 +1044,22 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
     }
 
     private void recreateCheckpointDbDir(CharSequence checkpointRoot, int checkpointDbLen) {
+        removeCheckpointDbDir(checkpointRoot);
+        // recreate the checkpoint's "db" dir.
+        path.of(checkpointRoot).concat(configuration.getDbDirectory()).slash$();
+        if (ff.mkdirs(path, configuration.getMkDirMode()) != 0) {
+            throw CairoException.critical(ff.errno()).put("Could not create [dir=").put(path).put(']');
+        }
+    }
+
+    private void removeCheckpointDbDir(CharSequence checkpointRoot) {
         path.of(checkpointRoot).concat(configuration.getDbDirectory());
-        // delete contents of the checkpoint's "db" dir.
+        final int checkpointDbLen = path.size();
         if (ff.exists(path.slash$())) {
             path.trimTo(checkpointDbLen).$();
             if (!ff.rmdir(path)) {
                 throw CairoException.critical(ff.errno()).put("Could not remove checkpoint dir [dir=").put(path).put(']');
             }
-        }
-        // recreate the checkpoint's "db" dir.
-        path.trimTo(checkpointDbLen).slash$();
-        if (ff.mkdirs(path, configuration.getMkDirMode()) != 0) {
-            throw CairoException.critical(ff.errno()).put("Could not create [dir=").put(path).put(']');
         }
     }
 

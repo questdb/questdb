@@ -7438,6 +7438,118 @@ public class CheckpointTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCheckpointCancelRemovesPartialCheckpointDirAndMeta() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES (1, '2025-01-01T00:00:00')");
+            drainWalQueue();
+
+            final AtomicBoolean tripOnNext = new AtomicBoolean();
+            final SqlExecutionCircuitBreaker cancelAfterTableCopy = new SqlExecutionCircuitBreaker() {
+                @Override
+                public void cancel() {
+                }
+
+                @Override
+                public boolean checkIfTripped() {
+                    return tripOnNext.get();
+                }
+
+                @Override
+                public AtomicBoolean getCancelledFlag() {
+                    return null;
+                }
+
+                @Override
+                public long getFd() {
+                    return -1;
+                }
+
+                @Override
+                public int getState() {
+                    return tripOnNext.get() ? STATE_CANCELLED : STATE_OK;
+                }
+
+                @Override
+                public int getState(long millis, long fd) {
+                    return getState();
+                }
+
+                @Override
+                public long getTimeout() {
+                    return 0;
+                }
+
+                @Override
+                public boolean isThreadSafe() {
+                    return true;
+                }
+
+                @Override
+                public boolean isTimerSet() {
+                    return false;
+                }
+
+                @Override
+                public void resetTimer() {
+                }
+
+                @Override
+                public void setCancelledFlag(AtomicBoolean cancelledFlag) {
+                }
+
+                @Override
+                public void statefulThrowExceptionIfTripped() {
+                    if (tripOnNext.get()) {
+                        throw CairoException.nonCritical().put("cancelled checkpoint");
+                    }
+                }
+
+                @Override
+                public void statefulThrowExceptionIfTrippedNoThrottle() {
+                    statefulThrowExceptionIfTripped();
+                }
+
+                @Override
+                public void unsetTimer() {
+                }
+            };
+
+            DatabaseCheckpointAgent.setOnTableCheckpointedForTesting(token -> {
+                if ("t".equals(token.getTableName())) {
+                    tripOnNext.set(true);
+                }
+            });
+            try {
+                try {
+                    engine.checkpointCreate(cancelAfterTableCopy, true);
+                    Assert.fail("expected cancelled checkpoint to throw");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "cancelled checkpoint");
+                }
+            } finally {
+                DatabaseCheckpointAgent.setOnTableCheckpointedForTesting(null);
+            }
+
+            Assert.assertFalse(engine.getCheckpointStatus().isInProgress());
+            try (Path checkpointDb = new Path()) {
+                checkpointDb.of(configuration.getCheckpointRoot()).concat(configuration.getDbDirectory());
+                Assert.assertFalse(
+                        "failed/cancelled checkpoint must not leave _checkpoint_meta behind",
+                        TestFilesFacadeImpl.INSTANCE.exists(
+                                checkpointDb.concat(TableUtils.CHECKPOINT_META_FILE_NAME).$()
+                        )
+                );
+                checkpointDb.of(configuration.getCheckpointRoot()).concat(configuration.getDbDirectory());
+                Assert.assertFalse(
+                        "failed/cancelled checkpoint must remove partial checkpoint db directory",
+                        TestFilesFacadeImpl.INSTANCE.exists(checkpointDb.slash$())
+                );
+            }
+        });
+    }
+
+    @Test
     public void testCheckpointDeltaFailsFastWhenSuspendedAndHonorsBreakerOnTransientMismatch() throws Exception {
         assertMemoryLeak(() -> {
             final DeltaCheckpoint stubDeltaCheckpoint = new DeltaCheckpoint() {
