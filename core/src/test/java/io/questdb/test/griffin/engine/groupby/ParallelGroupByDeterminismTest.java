@@ -90,6 +90,16 @@ public class ParallelGroupByDeterminismTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testShardedMatchesNonShardedBitForBitFiberHost() throws Exception {
+        assertShardedMatchesNonShardedBitForBit(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testShardedMatchesNonShardedBitForBitLegacy() throws Exception {
+        assertShardedMatchesNonShardedBitForBit(WorkerPoolMode.LEGACY);
+    }
+
+    @Test
     public void testMidLaneErrorAndRecoveryFiberHost() throws Exception {
         assertMidLaneErrorAndRecovery(WorkerPoolMode.FIBER_HOST);
     }
@@ -252,6 +262,66 @@ public class ParallelGroupByDeterminismTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .returns("count\n4\n");
         });
+    }
+
+    private void assertShardedMatchesNonShardedBitForBit(WorkerPoolMode mode) throws Exception {
+        final String createSql = """
+                CREATE TABLE sharded_cmp (
+                    ts TIMESTAMP,
+                    k SYMBOL,
+                    px DOUBLE,
+                    val DOUBLE,
+                    payload VARCHAR
+                ) TIMESTAMP(ts) PARTITION BY DAY""";
+        final String insertSql = """
+                INSERT INTO sharded_cmp
+                SELECT
+                    timestamp_sequence('2025-01-01', 60_000_000L),
+                    'K' || lpad((x % 32)::VARCHAR, 2, '0'),
+                    ((x * 137) % 10000) * 0.01 + 0.003,
+                    100.0 + (x % 3)::DOUBLE,
+                    'row_' || x
+                FROM long_sequence(12_800)""";
+        final String querySql = """
+                SELECT
+                    k,
+                    count() c,
+                    sum(px) spx,
+                    avg(px) apx,
+                    arg_max(payload, val) amax,
+                    arg_min(payload, val) amin
+                FROM sharded_cmp
+                GROUP BY k
+                ORDER BY k""";
+
+        final StringSink nonSharded = new StringSink();
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 1_000_000);
+        runWithPool(mode, (eng, ctx) -> {
+            eng.execute("DROP TABLE IF EXISTS sharded_cmp", ctx);
+            eng.execute(createSql, ctx);
+            eng.execute(insertSql, ctx);
+            assertQuery(querySql).withEngine(eng).withContext(ctx).assertsPlanContaining("Async Group By");
+            TestUtils.printSql(eng, ctx, querySql, nonSharded);
+        });
+
+        final StringSink sharded = new StringSink();
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 4);
+        runWithPool(mode, (eng, ctx) -> {
+            eng.execute("DROP TABLE IF EXISTS sharded_cmp", ctx);
+            eng.execute(createSql, ctx);
+            eng.execute(insertSql, ctx);
+            assertQuery(querySql).withEngine(eng).withContext(ctx).assertsPlanContaining("Async Group By");
+            TestUtils.printSql(eng, ctx, querySql, sharded);
+        });
+
+        TestUtils.assertEquals(nonSharded, sharded);
+        // Independently verify key count (32 keys * 400 rows each = 12,800 rows) and exact count column.
+        final String[] lines = sharded.toString().split("\n");
+        Assert.assertEquals(33, lines.length);
+        for (int i = 1; i < lines.length; i++) {
+            final String[] cols = lines[i].split("\t");
+            Assert.assertEquals("400", cols[1]);
+        }
     }
 
     private void assertUnkeyedDoubleAggregatesDeterministic(WorkerPoolMode mode) throws Exception {
