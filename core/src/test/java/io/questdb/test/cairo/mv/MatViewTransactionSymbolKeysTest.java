@@ -47,6 +47,7 @@ import io.questdb.std.NativeMemoryBudget;
 import io.questdb.std.Numbers;
 import io.questdb.std.PerQueryMemoryTrackerProvider;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.LogCapture;
 import org.junit.Assert;
@@ -141,19 +142,38 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
     @Test
     public void testConcurrentMemoryTrackerReclaimDuringTranslation() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE base (ts TIMESTAMP, sym1 SYMBOL CAPACITY 1_024, sym2 SYMBOL CAPACITY 1_024, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("CREATE TABLE target (ts TIMESTAMP, sym1 SYMBOL CAPACITY 1_024, sym2 SYMBOL CAPACITY 1_024, total LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE base1 (ts TIMESTAMP, sym1 SYMBOL CAPACITY 1_024, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE target1 (ts TIMESTAMP, sym1 SYMBOL CAPACITY 1_024, total LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("""
-                    INSERT INTO base
+                    INSERT INTO base1
+                    SELECT
+                        timestamp_sequence('2024-01-02T00:00:00.000000Z', 1_000),
+                        'a_' || (x % 300),
+                        x
+                    FROM long_sequence(1_200)
+                    """);
+            execute("""
+                    INSERT INTO target1
                     SELECT
                         timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000),
+                        'a_' || x,
+                        x
+                    FROM long_sequence(300)
+                    """);
+
+            execute("CREATE TABLE base2 (ts TIMESTAMP, sym1 SYMBOL CAPACITY 1_024, sym2 SYMBOL CAPACITY 1_024, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE target2 (ts TIMESTAMP, sym1 SYMBOL CAPACITY 1_024, sym2 SYMBOL CAPACITY 1_024, total LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base2
+                    SELECT
+                        timestamp_sequence('2024-01-02T00:00:00.000000Z', 1_000),
                         'a_' || (x % 300),
                         'b_' || ((x * 7) % 300),
                         x
                     FROM long_sequence(1_200)
                     """);
             execute("""
-                    INSERT INTO target
+                    INSERT INTO target2
                     SELECT
                         timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000),
                         'a_' || x,
@@ -164,93 +184,38 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
             drainWalQueue();
             engine.releaseInactive();
 
-            final int iterations = 20;
             try (PerQueryMemoryTrackerProvider provider = new PerQueryMemoryTrackerProvider(configuration) {
                 @Override
                 protected long limitFor(SecurityContext securityContext, MemoryTrackerWorkload workload) {
                     return 6_144;
                 }
             }) {
-                // Exercise both MODE_TRANSACTION_TRANSLATE (columnMaxBytes=0, 2 SYMBOL cols -> multi-column lock path)
-                // and MODE_CACHED_TRANSLATE (columnMaxBytes=256*8L, evicting -> translateAndPutSlow lock path).
-                for (long colMaxBytes : new long[]{0L, 256 * 8L}) {
-                    try (
-                            MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(null, colMaxBytes);
-                            WalWriter walWriter = getWalWriter("target");
-                            SqlCompiler compiler = engine.getSqlCompiler();
-                            RecordCursorFactory factory = compiler.compile("SELECT ts, sym1, sym2, v AS total FROM base", sqlExecutionContext).getRecordCursorFactory();
-                            MemoryTracker tracker = provider.acquire(AllowAllSecurityContext.INSTANCE, 1, MemoryTrackerWorkload.MAT_VIEW_REFRESH)
-                    ) {
-                        final RecordToRowCopier copier = MatViewColumnMapping.newRecordToRowCopier(
-                                compiler.getAsm(), factory.getMetadata(), walWriter.getMetadata(), false, configuration
-                        );
-                        final CyclicBarrier startBarrier = new CyclicBarrier(2);
-                        final CountDownLatch doneLatch = new CountDownLatch(1);
-                        final AtomicBoolean isDone = new AtomicBoolean();
-                        final AtomicReference<Throwable> workerError = new AtomicReference<>();
-
-                        final Thread reclaimerThread = new Thread(() -> {
-                            try {
-                                startBarrier.await(10, TimeUnit.SECONDS);
-                                while (!isDone.get()) {
-                                    // Allocating near the limit triggers MemoryTracker.reclaim() concurrently
-                                    // with the owner thread's prepare, copy, and close/release calls.
-                                    long ptr = 0;
-                                    try {
-                                        ptr = Unsafe.malloc(5_120, MemoryTag.NATIVE_DEFAULT, tracker);
-                                    } catch (CairoException e) {
-                                        if (!CairoException.isCairoOomError(e)) {
-                                            throw e;
-                                        }
-                                    } finally {
-                                        if (ptr != 0) {
-                                            Unsafe.free(ptr, 5_120, MemoryTag.NATIVE_DEFAULT, tracker);
-                                        }
-                                    }
-                                    Thread.yield();
-                                }
-                            } catch (Throwable th) {
-                                workerError.compareAndSet(null, th);
-                            } finally {
-                                doneLatch.countDown();
-                            }
-                        });
-                        reclaimerThread.start();
-
-                        try {
-                            startBarrier.await(10, TimeUnit.SECONDS);
-                            for (int iter = 0; iter < iterations; iter++) {
-                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                                    MatViewColumnMapping.prepareSymbolTranslation(copier, cursor, walWriter, cache, tracker);
-                                    try {
-                                        while (cursor.hasNext()) {
-                                            final TableWriter.Row row = walWriter.newRow(cursor.getRecord().getTimestamp(0));
-                                            copier.copy(sqlExecutionContext, cursor.getRecord(), row);
-                                            row.append();
-                                        }
-                                    } finally {
-                                        MatViewColumnMapping.resetSymbolTranslation(copier);
-                                    }
-                                }
-                                if (colMaxBytes > 0) {
-                                    Assert.assertTrue("expected ColumnCache hits in MODE_CACHED_TRANSLATE", cache.getHitCount() > 0);
-                                }
-                                walWriter.rollback();
-                                cache.close();
-                                Assert.assertEquals(0, tracker.getReclaimerCount());
-                            }
-                        } finally {
-                            isDone.set(true);
-                            Assert.assertTrue("reclaimer thread did not finish", doneLatch.await(10, TimeUnit.SECONDS));
-                        }
-
-                        if (workerError.get() != null) {
-                            throw new AssertionError("worker thread failed", workerError.get());
-                        }
-                        Assert.assertEquals(0, tracker.getUsed());
-                        Assert.assertEquals(0, tracker.getReclaimerCount());
-                    }
-                }
+                // 1) Single-SYMBOL MODE_TRANSACTION_TRANSLATE -> MatViewSymbolTranslationCache.translateAndPut() lock path.
+                assertConcurrentMemoryTrackerReclaim(
+                        provider,
+                        "SELECT ts, sym1, v AS total FROM base1",
+                        "target1",
+                        "SELECT ts, sym1, total FROM target1 WHERE ts >= '2024-01-02T00:00:00.000000Z'",
+                        0L
+                );
+                // 2) Two-SYMBOL MODE_TRANSACTION_TRANSLATE -> MappedRecordToRowCopier.copy() batched lock path.
+                assertConcurrentMemoryTrackerReclaim(
+                        provider,
+                        "SELECT ts, sym1, sym2, v AS total FROM base2",
+                        "target2",
+                        "SELECT ts, sym1, sym2, total FROM target2 WHERE ts >= '2024-01-02T00:00:00.000000Z'",
+                        0L
+                );
+                // 3) Two-SYMBOL MODE_CACHED_TRANSLATE (evicting) -> translateAndPutSlow() lock path.
+                execute("ALTER TABLE target2 DROP PARTITION LIST '2024-01-02'");
+                drainWalQueue();
+                assertConcurrentMemoryTrackerReclaim(
+                        provider,
+                        "SELECT ts, sym1, sym2, v AS total FROM base2",
+                        "target2",
+                        "SELECT ts, sym1, sym2, total FROM target2 WHERE ts >= '2024-01-02T00:00:00.000000Z'",
+                        256 * 8L
+                );
             }
         });
     }
@@ -1269,6 +1234,137 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testResourceGroupMemoryTrackerPublishesOnPrepareResetAndRelease() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL CAPACITY 4_096, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            createTarget();
+            execute("""
+                    INSERT INTO base
+                    SELECT
+                        timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000),
+                        's_' || x,
+                        x
+                    FROM long_sequence(1_500)
+                    """);
+            drainWalQueue();
+
+            final long limit = 64L * Numbers.SIZE_1MB;
+            final long groupBlock = Unsafe.malloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            final long processBlock = Unsafe.malloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            Vect.memset(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
+            Vect.memset(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
+            final ResourceMemoryTestTracker tracker = new ResourceMemoryTestTracker();
+            boolean isResourceMemoryConfigured = false;
+            long baselinePtr = 0;
+            long baselineSize = 0;
+            try {
+                tracker.setLimit(limit);
+                tracker.bindResourceMemory(groupBlock, processBlock);
+                isResourceMemoryConfigured = true;
+
+                try (
+                        MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(null, 0);
+                        WalWriter walWriter = getWalWriter("target");
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        RecordCursorFactory factory = compiler.compile("SELECT ts, sym, v AS total FROM base", sqlExecutionContext).getRecordCursorFactory()
+                ) {
+                    final RecordToRowCopier copier = MatViewColumnMapping.newRecordToRowCopier(
+                            compiler.getAsm(), factory.getMetadata(), walWriter.getMetadata(), false, configuration
+                    );
+
+                    // 1) Populate TransactionKeys (< 64 KiB threshold) and verify TransactionKeys.prepare()
+                    // publishes the owner carrier's Resource Group credit when base dictionary identity changes.
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        MatViewColumnMapping.prepareSymbolTranslation(copier, cursor, walWriter, cache, tracker);
+                        try {
+                            while (cursor.hasNext()) {
+                                final TableWriter.Row row = walWriter.newRow(cursor.getRecord().getTimestamp(0));
+                                copier.copy(sqlExecutionContext, cursor.getRecord(), row);
+                                row.append();
+                            }
+                        } finally {
+                            MatViewColumnMapping.resetSymbolTranslation(copier);
+                        }
+                    }
+                    MemoryTracker.publishResourceMemoryCurrentThread();
+                    final long txKeysBytes = tracker.getUsed();
+                    Assert.assertTrue("expected TransactionKeys to allocate below 64 KiB threshold", txKeysBytes > 0 && txKeysBytes < 65_536);
+
+                    // Reserve baseline memory so a worker allocation of requestBytes requires txKeysBytes to be published.
+                    final long headroomBeforeFree = 4_096;
+                    final long requestBytes = headroomBeforeFree + txKeysBytes - 512;
+                    baselineSize = limit - txKeysBytes - headroomBeforeFree;
+                    baselinePtr = Unsafe.malloc(baselineSize, MemoryTag.NATIVE_DEFAULT, tracker);
+                    MemoryTracker.publishResourceMemoryCurrentThread();
+                    Assert.assertEquals(limit - headroomBeforeFree, tracker.getUsed());
+
+                    // Truncating non-WAL base changes dataVersion without changing metadataVersion.
+                    execute("TRUNCATE TABLE base");
+                    execute("INSERT INTO base VALUES ('2024-01-01T00:00:00.000000Z', 'fresh_0', 1)");
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        MatViewColumnMapping.prepareSymbolTranslation(copier, cursor, walWriter, cache, tracker);
+                        MatViewColumnMapping.resetSymbolTranslation(copier);
+                    }
+                    // Freed TransactionKeys bytes must already be published so another thread can allocate immediately.
+                    Assert.assertEquals(baselineSize, tracker.getUsed());
+                    assertWorkerAllocationSucceeds(tracker, requestBytes);
+
+                    // 2) Re-populate TransactionKeys and verify releaseTransactionKeys() (via cache.close())
+                    // also publishes the owner carrier's Resource Group credit immediately.
+                    Unsafe.free(baselinePtr, baselineSize, MemoryTag.NATIVE_DEFAULT, tracker);
+                    baselinePtr = 0;
+                    execute("""
+                            INSERT INTO base
+                            SELECT
+                                timestamp_sequence('2024-01-01T00:01:00.000000Z', 1_000),
+                                'r_' || x,
+                                x
+                            FROM long_sequence(1_500)
+                            """);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        MatViewColumnMapping.prepareSymbolTranslation(copier, cursor, walWriter, cache, tracker);
+                        try {
+                            while (cursor.hasNext()) {
+                                final TableWriter.Row row = walWriter.newRow(cursor.getRecord().getTimestamp(0));
+                                copier.copy(sqlExecutionContext, cursor.getRecord(), row);
+                                row.append();
+                            }
+                        } finally {
+                            MatViewColumnMapping.resetSymbolTranslation(copier);
+                        }
+                    }
+                    MemoryTracker.publishResourceMemoryCurrentThread();
+                    final long txKeysBytes2 = tracker.getUsed();
+                    Assert.assertTrue("expected TransactionKeys to allocate below 64 KiB threshold", txKeysBytes2 > 0 && txKeysBytes2 < 65_536);
+
+                    final long requestBytes2 = headroomBeforeFree + txKeysBytes2 - 512;
+                    baselineSize = limit - txKeysBytes2 - headroomBeforeFree;
+                    baselinePtr = Unsafe.malloc(baselineSize, MemoryTag.NATIVE_DEFAULT, tracker);
+                    MemoryTracker.publishResourceMemoryCurrentThread();
+
+                    walWriter.rollback();
+                    cache.close();
+                    Assert.assertEquals(baselineSize, tracker.getUsed());
+                    assertWorkerAllocationSucceeds(tracker, requestBytes2);
+                }
+            } finally {
+                if (baselinePtr != 0) {
+                    Unsafe.free(baselinePtr, baselineSize, MemoryTag.NATIVE_DEFAULT, tracker);
+                }
+                try {
+                    if (isResourceMemoryConfigured) {
+                        tracker.detachAndClearResourceMemory();
+                    }
+                } finally {
+                    tracker.destroy();
+                }
+                Unsafe.free(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+                Unsafe.free(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            }
+        });
+    }
+
+    @Test
     public void testRollbackAndRetryInSmallerSteps() throws Exception {
         assertMemoryLeak(() -> {
             // The first step returns 20 rows, over the batch size, so the refresh rolls it back and shrinks its steps
@@ -1396,6 +1492,29 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
     }
 
     // Copies the rows as copyBaseToTarget() does, and fails every allocation from the given row on.
+    private static void assertWorkerAllocationSucceeds(MemoryTracker tracker, long bytes) throws Exception {
+        final AtomicReference<Throwable> error = new AtomicReference<>();
+        final Thread worker = new Thread(() -> {
+            long ptr = 0;
+            try {
+                ptr = Unsafe.malloc(bytes, MemoryTag.NATIVE_DEFAULT, tracker);
+            } catch (Throwable th) {
+                error.set(th);
+            } finally {
+                if (ptr != 0) {
+                    Unsafe.free(ptr, bytes, MemoryTag.NATIVE_DEFAULT, tracker);
+                }
+                MemoryTracker.detachResourceMemoryCurrentThread();
+            }
+        });
+        worker.start();
+        worker.join(10_000);
+        Assert.assertFalse("worker thread timed out", worker.isAlive());
+        if (error.get() != null) {
+            throw new AssertionError("worker allocation failed", error.get());
+        }
+    }
+
     private static void copyBaseToTargetWithoutMemoryFrom(
             int rowIndex,
             WalWriter walWriter,
@@ -1485,6 +1604,110 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
         execute("INSERT INTO " + tableName + " SELECT timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000), 'sym_' || x, x FROM long_sequence(" + symbolCount + ")");
     }
 
+    private void assertConcurrentMemoryTrackerReclaim(
+            PerQueryMemoryTrackerProvider provider,
+            String sourceSql,
+            String targetTable,
+            String verifyTargetSql,
+            long colMaxBytes
+    ) throws Exception {
+        final int minIterations = 20;
+        final int maxIterations = 200;
+        try (
+                MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(null, colMaxBytes);
+                WalWriter walWriter = getWalWriter(targetTable);
+                SqlCompiler compiler = engine.getSqlCompiler();
+                RecordCursorFactory factory = compiler.compile(sourceSql, sqlExecutionContext).getRecordCursorFactory();
+                MemoryTracker tracker = provider.acquire(AllowAllSecurityContext.INSTANCE, 1, MemoryTrackerWorkload.MAT_VIEW_REFRESH)
+        ) {
+            final RecordToRowCopier copier = MatViewColumnMapping.newRecordToRowCopier(
+                    compiler.getAsm(), factory.getMetadata(), walWriter.getMetadata(), false, configuration
+            );
+            final CyclicBarrier startBarrier = new CyclicBarrier(2);
+            final CountDownLatch doneLatch = new CountDownLatch(1);
+            final AtomicBoolean isDone = new AtomicBoolean();
+            final AtomicReference<Throwable> workerError = new AtomicReference<>();
+
+            final Thread reclaimerThread = new Thread(() -> {
+                try {
+                    startBarrier.await(10, TimeUnit.SECONDS);
+                    while (!isDone.get()) {
+                        // Allocating near the limit triggers MemoryTracker.reclaim() concurrently
+                        // with the owner thread's prepare, copy, and close/release calls.
+                        long ptr = 0;
+                        try {
+                            ptr = Unsafe.malloc(5_120, MemoryTag.NATIVE_DEFAULT, tracker);
+                        } catch (CairoException e) {
+                            if (!CairoException.isCairoOomError(e)) {
+                                throw e;
+                            }
+                        } finally {
+                            if (ptr != 0) {
+                                Unsafe.free(ptr, 5_120, MemoryTag.NATIVE_DEFAULT, tracker);
+                            }
+                        }
+                        Thread.yield();
+                    }
+                } catch (Throwable th) {
+                    workerError.compareAndSet(null, th);
+                } finally {
+                    doneLatch.countDown();
+                }
+            });
+            reclaimerThread.start();
+
+            int crossThreadReclaims = 0;
+            try {
+                startBarrier.await(10, TimeUnit.SECONDS);
+                for (int iter = 0; iter < minIterations || (crossThreadReclaims == 0 && iter < maxIterations); iter++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        MatViewColumnMapping.prepareSymbolTranslation(copier, cursor, walWriter, cache, tracker);
+                        try {
+                            while (cursor.hasNext()) {
+                                final TableWriter.Row row = walWriter.newRow(cursor.getRecord().getTimestamp(0));
+                                copier.copy(sqlExecutionContext, cursor.getRecord(), row);
+                                row.append();
+                            }
+                        } finally {
+                            MatViewColumnMapping.resetSymbolTranslation(copier);
+                        }
+                    }
+                    // The owner thread holds isOwnerUsingTransactionKeys=true during every allocation it makes,
+                    // so only reclaimerThread can unregister the reclaimer before cache.close().
+                    if (tracker.getReclaimerCount() == 0) {
+                        crossThreadReclaims++;
+                    }
+                    if (colMaxBytes > 0) {
+                        Assert.assertTrue("expected ColumnCache hits in MODE_CACHED_TRANSLATE", cache.getHitCount() > 0);
+                    }
+                    final boolean isFinalCommit = iter >= minIterations - 1 && crossThreadReclaims > 0;
+                    if (isFinalCommit) {
+                        walWriter.commit();
+                    } else {
+                        walWriter.rollback();
+                    }
+                    cache.close();
+                    Assert.assertEquals(0, tracker.getReclaimerCount());
+                    if (isFinalCommit) {
+                        break;
+                    }
+                }
+            } finally {
+                isDone.set(true);
+                Assert.assertTrue("reclaimer thread did not finish", doneLatch.await(10, TimeUnit.SECONDS));
+            }
+
+            if (workerError.get() != null) {
+                throw new AssertionError("worker thread failed", workerError.get());
+            }
+            Assert.assertTrue("expected concurrent cross-thread reclamation", crossThreadReclaims > 0);
+            Assert.assertEquals(0, tracker.getUsed());
+            Assert.assertEquals(0, tracker.getReclaimerCount());
+        }
+        drainWalQueue();
+        assertSqlCursors(sourceSql, verifyTargetSql);
+    }
+
     private void assertFirstRefreshResolvesEachSymbolOnce() throws Exception {
         assertMemoryLeak(() -> {
             createBase();
@@ -1503,5 +1726,38 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
         execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, sym, sum(v) AS total FROM base SAMPLE BY 1h) PARTITION BY DAY");
         drainWalAndMatViewQueues();
         engine.releaseInactive();
+    }
+
+    private static final class ResourceMemoryTestTracker extends MemoryTracker {
+        @Override
+        public void close() {
+        }
+
+        @Override
+        public long getQueryId() {
+            return 1L;
+        }
+
+        @Override
+        public MemoryTrackerWorkload getWorkload() {
+            return MemoryTrackerWorkload.MAT_VIEW_REFRESH;
+        }
+
+        void bindResourceMemory(long groupAddress, long processAddress) {
+            configureResourceMemory(groupAddress, processAddress);
+        }
+
+        void destroy() {
+            destroyNativeBlock();
+        }
+
+        void detachAndClearResourceMemory() {
+            closeResourceMemory();
+            clearResourceMemory();
+        }
+
+        void setLimit(long limit) {
+            Unsafe.putLongVolatile(nativeAddress() + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, limit);
+        }
     }
 }

@@ -334,6 +334,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                 isTransactionKeysReclaimable = false;
                 isTransactionKeysReclaimed = false;
                 Misc.freeObjListAndKeepObjects(transactionKeys);
+                MemoryTracker.publishResourceMemoryCurrentThread();
                 transactionKeysTracker = null;
             }
         } else {
@@ -1047,7 +1048,11 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                 return;
             }
             // The keys of this transaction can lie elsewhere, so the pages of the previous one must not stay.
+            final boolean isOpen = keys.isOpen();
             keys.close();
+            if (isOpen) {
+                MemoryTracker.publishResourceMemoryCurrentThread();
+            }
             keys.setMemoryTracker(memoryTracker);
             // The previous transaction tells what to expect of this one. close() keeps the flags for this reason.
             isEveryKeyTaken = hasRepeats;

@@ -101,10 +101,10 @@ public class MatViewSymbolTranslationBenchmark {
     @Param({"steady_10k", "steady_200k", "evicting_200k", "evicting_repeats_50k", "cold_10k", "first_1k", "first_10k"})
     public String workload;
 
-    private long coldBatch;
     private SqlExecutionContext context;
     private Path dbRoot;
     private CairoEngine engine;
+    private boolean isColdSeeded;
     private MatViewRefreshJob refreshJob;
     private int refreshedHours;
     private int symbolCapacity;
@@ -126,13 +126,21 @@ public class MatViewSymbolTranslationBenchmark {
     @Setup(Level.Invocation)
     public void prepareRefresh() throws SqlException {
         if ("cold_10k".equals(workload)) {
-            coldBatch++;
-            final long bucketStart = START_MICROS + coldBatch * HOUR_MICROS;
-            final long keyBase = coldBatch * 10_000L;
+            if (isColdSeeded) {
+                // Reset base and view on each invocation so every cold_10k measurement runs against the
+                // same dictionary size and single-day partition without cross-invocation drift.
+                engine.execute("DROP MATERIALIZED VIEW mv", context);
+                engine.execute("DROP TABLE base", context);
+                drainWal();
+                purgeWal();
+                seedBaseAndWarmView();
+            }
+            isColdSeeded = true;
+            final long bucketStart = START_MICROS + HOUR_MICROS;
             engine.execute(
                     "INSERT INTO base SELECT " +
                             "(" + bucketStart + " + x)::timestamp, " +
-                            "'c_' || (" + keyBase + " + x), " +
+                            "'c_' || x, " +
                             "x::double " +
                             "FROM long_sequence(10_000)",
                     context
@@ -231,40 +239,9 @@ public class MatViewSymbolTranslationBenchmark {
             default -> throw new IllegalArgumentException("unknown workload: " + workload);
         };
         refreshedHours = isFirstRefresh() || "evicting_repeats_50k".equals(workload) ? LARGE_REFRESH_ROWS / symbols : 1;
-        symbolCapacity = "cold_10k".equals(workload) ? 16_777_216 : 262_144;
-
-        engine.execute(
-                "CREATE TABLE base (ts TIMESTAMP, sym SYMBOL CAPACITY " + symbolCapacity + ", price DOUBLE) " +
-                        "TIMESTAMP(ts) PARTITION BY DAY WAL",
-                context
-        );
-        engine.execute(
-                "INSERT INTO base SELECT " +
-                        "(" + START_MICROS + " + ((x - 1) / " + symbols + ") * " + HOUR_MICROS + " + x)::timestamp, " +
-                        "'" + (isFirstRefresh() ? LONG_NAME_PREFIX : "s_") + "' || ((x - 1) % " + symbols + " + 1), " +
-                        "x::double " +
-                        "FROM long_sequence(" + (long) symbols * refreshedHours + ")",
-                context
-        );
-        drainWal();
-        createView();
-        // The initial build leaves the view's WalWriter on its first segment.
-        refresh();
-        drainWal();
-        coldBatch = 0;
-        if (isFirstRefresh()) {
-            return;
-        }
-        // The initial build commits view symbols; releaseIdleWalWriters() closes the view's WalWriter so the
-        // next refresh reopens it with initialSymbolCount == initialSymbols, then two follow-up refreshes
-        // warm the translation cache.
-        engine.releaseIdleWalWriters();
-        for (int i = 0; i < 2; i++) {
-            engine.execute("INSERT INTO base VALUES ('2024-01-01T00:40:00.000000Z', 's_1', 1.0)", context);
-            drainWal();
-            refresh();
-            drainWal();
-        }
+        symbolCapacity = 262_144;
+        isColdSeeded = false;
+        seedBaseAndWarmView();
     }
 
     @TearDown(Level.Trial)
@@ -322,6 +299,40 @@ public class MatViewSymbolTranslationBenchmark {
         engine.releaseInactive();
         try (WalPurgeJob walPurgeJob = new WalPurgeJob(engine)) {
             walPurgeJob.drain(0);
+        }
+    }
+
+    private void seedBaseAndWarmView() throws SqlException {
+        engine.execute(
+                "CREATE TABLE base (ts TIMESTAMP, sym SYMBOL CAPACITY " + symbolCapacity + ", price DOUBLE) " +
+                        "TIMESTAMP(ts) PARTITION BY DAY WAL",
+                context
+        );
+        engine.execute(
+                "INSERT INTO base SELECT " +
+                        "(" + START_MICROS + " + ((x - 1) / " + symbols + ") * " + HOUR_MICROS + " + x)::timestamp, " +
+                        "'" + (isFirstRefresh() ? LONG_NAME_PREFIX : "s_") + "' || ((x - 1) % " + symbols + " + 1), " +
+                        "x::double " +
+                        "FROM long_sequence(" + (long) symbols * refreshedHours + ")",
+                context
+        );
+        drainWal();
+        createView();
+        // The initial build leaves the view's WalWriter on its first segment.
+        refresh();
+        drainWal();
+        if (isFirstRefresh()) {
+            return;
+        }
+        // The initial build commits view symbols; releaseIdleWalWriters() closes the view's WalWriter so the
+        // next refresh reopens it with initialSymbolCount == initialSymbols, then two follow-up refreshes
+        // warm the translation cache.
+        engine.releaseIdleWalWriters();
+        for (int i = 0; i < 2; i++) {
+            engine.execute("INSERT INTO base VALUES ('2024-01-01T00:40:00.000000Z', 's_1', 1.0)", context);
+            drainWal();
+            refresh();
+            drainWal();
         }
     }
 }
