@@ -46,7 +46,6 @@ import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.cairo.CairoEngineTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
@@ -357,12 +356,12 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                             viewToken, walToken, nonWalToken, mvToken, lvToken,
                             droppedTableToken, staleTableToken, droppedViewToken, staleViewToken
                     }) {
-                        CairoEngineTest.assertDurabilityPoisoned(() -> engine.getViewWalWriter(tok));
+                        TestUtils.assertDurabilityPoisoned(() -> engine.getViewWalWriter(tok));
                     }
-                    CairoEngineTest.assertDurabilityPoisoned(() -> directPool.get(cachedViewToken));
+                    TestUtils.assertDurabilityPoisoned(() -> directPool.get(cachedViewToken));
                     for (TableToken tok : new TableToken[]{viewToken, walToken, nonWalToken}) {
-                        CairoEngineTest.assertDurabilityPoisoned(() -> directPool.get(tok));
-                        CairoEngineTest.assertDurabilityPoisoned(() -> new ViewWalWriter(
+                        TestUtils.assertDurabilityPoisoned(() -> directPool.get(tok));
+                        TestUtils.assertDurabilityPoisoned(() -> new ViewWalWriter(
                                 configuration,
                                 tok,
                                 engine.getTableSequencerAPI(),

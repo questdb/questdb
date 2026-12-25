@@ -91,7 +91,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
-import java.util.function.Supplier;
 
 import static io.questdb.cairo.TableUtils.TABLE_EXISTS;
 import static io.questdb.cairo.TableUtils.TABLE_RESERVED;
@@ -99,16 +98,8 @@ import static org.junit.Assert.*;
 
 public class CairoEngineTest extends AbstractCairoTest {
 
-    private static Path otherPath = new Path();
-    private static Path path = new Path();
-
-    public static void assertDurabilityPoisoned(Supplier<? extends AutoCloseable> acquire) throws Exception {
-        try (AutoCloseable ignored = acquire.get()) {
-            Assert.fail("expected CairoError on durability-poisoned engine");
-        } catch (CairoError expected) {
-            TestUtils.assertContains(expected.getMessage(), "engine is poisoned by a failed durability barrier");
-        }
-    }
+    private static Path otherPath;
+    private static Path path;
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
@@ -240,10 +231,10 @@ public class CairoEngineTest extends AbstractCairoTest {
                     Assert.assertNotNull(poisoned);
                     try {
                         // Direct WriterPool: uncached get, cached get, and both publish overloads on a held writer.
-                        assertDurabilityPoisoned(() -> directWriterPool.get(nonWalToken, "test"));
-                        assertDurabilityPoisoned(() -> directWriterPool.get(cachedToken, "test"));
-                        assertDurabilityPoisoned(() -> directWriterPool.getWriterOrPublishCommand(heldToken, "test", heldCmd));
-                        assertDurabilityPoisoned(() -> directWriterPool.getWriterOrPublishCommand(
+                        TestUtils.assertDurabilityPoisoned(() -> directWriterPool.get(nonWalToken, "test"));
+                        TestUtils.assertDurabilityPoisoned(() -> directWriterPool.get(cachedToken, "test"));
+                        TestUtils.assertDurabilityPoisoned(() -> directWriterPool.getWriterOrPublishCommand(heldToken, "test", heldCmd));
+                        TestUtils.assertDurabilityPoisoned(() -> directWriterPool.getWriterOrPublishCommand(
                                 heldToken,
                                 "test",
                                 heldCmd,
@@ -252,8 +243,8 @@ public class CairoEngineTest extends AbstractCairoTest {
                         Assert.assertEquals(0, sinkCalls.get());
 
                         // Direct WalWriterPool: cached and uncached acquires must refuse without allocating entries.
-                        assertDurabilityPoisoned(() -> directWalPool.get(walToken));
-                        assertDurabilityPoisoned(() -> directWalPool.get(walFreshToken));
+                        TestUtils.assertDurabilityPoisoned(() -> directWalPool.get(walToken));
+                        TestUtils.assertDurabilityPoisoned(() -> directWalPool.get(walFreshToken));
                         Assert.assertEquals(1, directWalPool.entries().size());
 
                         // Direct TableWriter construction must fail before repairing _meta on disk and must
@@ -270,7 +261,7 @@ public class CairoEngineTest extends AbstractCairoTest {
                             }
                         };
                         try {
-                            assertDurabilityPoisoned(() -> new TableWriter(
+                            TestUtils.assertDurabilityPoisoned(() -> new TableWriter(
                                     configuration,
                                     crashedToken,
                                     engine.getMessageBus(),
@@ -289,7 +280,7 @@ public class CairoEngineTest extends AbstractCairoTest {
                         Assert.assertTrue(isPresentInTableDir(crashedToken, TableUtils.META_PREV_FILE_NAME));
 
                         // Direct WalWriter construction must fail before allocating a WAL directory.
-                        assertDurabilityPoisoned(() -> new WalWriter(
+                        TestUtils.assertDurabilityPoisoned(() -> new WalWriter(
                                 configuration,
                                 walToken,
                                 engine.getTableSequencerAPI(),
@@ -331,9 +322,9 @@ public class CairoEngineTest extends AbstractCairoTest {
             final LogCapture capture = new LogCapture();
             capture.start();
             try {
-                assertDurabilityPoisoned(() -> engine.getReaderWithRepair(repairToken));
-                assertDurabilityPoisoned(() -> engine.getTableMetadata(repairToken));
-                assertDurabilityPoisoned(() -> engine.getTableMetadata(repairToken, TableUtils.ANY_TABLE_VERSION));
+                TestUtils.assertDurabilityPoisoned(() -> engine.getReaderWithRepair(repairToken));
+                TestUtils.assertDurabilityPoisoned(() -> engine.getTableMetadata(repairToken));
+                TestUtils.assertDurabilityPoisoned(() -> engine.getTableMetadata(repairToken, TableUtils.ANY_TABLE_VERSION));
                 capture.drain();
                 capture.assertNotLogged("starting table repair");
                 Assert.assertFalse(isPresentInTableDir(repairToken, TableUtils.META_FILE_NAME));
@@ -425,12 +416,12 @@ public class CairoEngineTest extends AbstractCairoTest {
             );
             Assert.assertNotNull(poisoned);
             try {
-                assertDurabilityPoisoned(() -> engine.getReader(txnToken));
-                assertDurabilityPoisoned(() -> engine.getReader("t_txn"));
-                assertDurabilityPoisoned(() -> engine.getReader(txnToken, null));
-                assertDurabilityPoisoned(() -> engine.getReader(txnToken, TableUtils.ANY_TABLE_VERSION, null));
-                assertDurabilityPoisoned(() -> engine.getReader(cvNonWalToken));
-                assertDurabilityPoisoned(() -> engine.getReader(cvWalToken));
+                TestUtils.assertDurabilityPoisoned(() -> engine.getReader(txnToken));
+                TestUtils.assertDurabilityPoisoned(() -> engine.getReader("t_txn"));
+                TestUtils.assertDurabilityPoisoned(() -> engine.getReader(txnToken, null));
+                TestUtils.assertDurabilityPoisoned(() -> engine.getReader(txnToken, TableUtils.ANY_TABLE_VERSION, null));
+                TestUtils.assertDurabilityPoisoned(() -> engine.getReader(cvNonWalToken));
+                TestUtils.assertDurabilityPoisoned(() -> engine.getReader(cvWalToken));
 
                 // Torn files stay unmodified and poisoned WAL torn-_cv read does not notify WAL apply.
                 Assert.assertArrayEquals(tornTxnSnapshot, java.nio.file.Files.readAllBytes(txnFilePath));
@@ -520,38 +511,38 @@ public class CairoEngineTest extends AbstractCairoTest {
                 Assert.assertNotNull(poisoned);
                 Assert.assertTrue(engine.isDurabilityFailed());
                 try {
-                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI(walToken, "test"));
-                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI("t_wal", "test"));
-                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI(nonWalToken, "test"));
-                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI("t_nonwal", "test"));
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getTableWriterAPI(walToken, "test"));
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getTableWriterAPI("t_wal", "test"));
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getTableWriterAPI(nonWalToken, "test"));
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getTableWriterAPI("t_nonwal", "test"));
                     // Precedence: durability poisoning beats view, live-view, dropped, stale, and missing-table checks.
-                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI(viewToken, "test"));
-                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI("v_dur", "test"));
-                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI(lvToken, "test"));
-                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI("lv_dur", "test"));
-                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI(droppedToken, "test"));
-                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI(staleToken, "test"));
-                    assertDurabilityPoisoned(() -> engine.getTableWriterAPI("does_not_exist", "test"));
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getTableWriterAPI(viewToken, "test"));
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getTableWriterAPI("v_dur", "test"));
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getTableWriterAPI(lvToken, "test"));
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getTableWriterAPI("lv_dur", "test"));
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getTableWriterAPI(droppedToken, "test"));
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getTableWriterAPI(staleToken, "test"));
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getTableWriterAPI("does_not_exist", "test"));
 
                     // Both getWriterOrPublishCommand overloads refuse even when a writer is held,
                     // and 3-arg precedence beats verifyTableToken (dropped/stale) and rejectViewWrite.
-                    assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(heldToken, heldCmd));
-                    assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(heldToken, heldCmd));
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
                             heldToken,
                             heldCmd,
                             id -> sinkCalls.incrementAndGet()
                     ));
-                    assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
                             droppedToken,
                             droppedCmd,
                             id -> sinkCalls.incrementAndGet()
                     ));
-                    assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
                             staleToken,
                             staleCmd,
                             id -> sinkCalls.incrementAndGet()
                     ));
-                    assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
+                    TestUtils.assertDurabilityPoisoned(() -> engine.getWriterOrPublishCommand(
                             viewToken,
                             viewCmd,
                             id -> sinkCalls.incrementAndGet()
