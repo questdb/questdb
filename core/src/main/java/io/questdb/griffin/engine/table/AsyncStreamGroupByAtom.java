@@ -280,15 +280,11 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
         final int initialCap = Math.min(initialDispatchLimit, maxDispatchLimit);
         final long budget = getResultByteBudget();
         if (collectedFrameCount == 0) {
-            if (nextFrameRows <= 0) {
+            if (nextFrameRows <= 0 || memoryTracker == null || memoryTracker.getLimit() <= 0) {
                 return initialCap;
             }
             final long maxRowsForBudget = budget / stateRowBytes;
-            final int worstFrames = (int) Math.max(1L, Math.min(initialCap, maxRowsForBudget / nextFrameRows));
-            if ((memoryTracker == null || memoryTracker.getLimit() <= 0) && worstFrames < 2) {
-                return Math.min(initialCap, 2);
-            }
-            return worstFrames;
+            return (int) Math.max(1L, Math.min(initialCap, maxRowsForBudget / nextFrameRows));
         }
         if (lastFrameResultBytes <= 0) {
             return maxDispatchLimit;
