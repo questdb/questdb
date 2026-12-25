@@ -551,22 +551,13 @@ public class TableReadFailTest extends AbstractCairoTest {
         });
     }
 
-    private void commitOneRow(String table, int seq) {
-        try (TableWriter writer = newOffPoolWriter(configuration, table)) {
-            TableWriter.Row r = writer.newRow(seq * 1_000_000L);
-            r.putInt(0, seq);
-            r.append();
-            writer.commit();
-        }
-    }
-
     /**
      * Pokes a checksum-covered scalar in the version-selected (live) area of {@code _txn} without restamping
      * the body checksum, leaving the area torn as a partial writeback would. The area's internal txn guard
      * still matches, so only the body checksum catches this, which sends TxReader to the intact previous A/B
      * area and the reader into its retry loop.
      */
-    private void tearLiveTxnArea(TableToken tableToken) {
+    static void tearLiveTxnArea(TableToken tableToken) {
         try (Path path = new Path()) {
             path.of(configuration.getDbRoot()).concat(tableToken).concat(TableUtils.TXN_FILE_NAME);
             try (MemoryCMARW mem = Vm.getCMARWInstance()) {
@@ -578,6 +569,15 @@ public class TableReadFailTest extends AbstractCairoTest {
                 mem.putLong(recOffset + TableUtils.TX_OFFSET_MAX_TIMESTAMP_64, 987_654_321L);
                 mem.close(false);
             }
+        }
+    }
+
+    private void commitOneRow(String table, int seq) {
+        try (TableWriter writer = newOffPoolWriter(configuration, table)) {
+            TableWriter.Row r = writer.newRow(seq * 1_000_000L);
+            r.putInt(0, seq);
+            r.append();
+            writer.commit();
         }
     }
 }

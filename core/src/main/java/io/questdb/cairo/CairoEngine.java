@@ -6888,6 +6888,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     .$("table repair failed [table=").$(tableToken)
                     .$(", error=").$safe(th.getMessage())
                     .I$();
+            handleDataSyncFailure(th);
             throw rethrow;
         }
     }

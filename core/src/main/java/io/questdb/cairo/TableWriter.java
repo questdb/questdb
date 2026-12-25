@@ -980,7 +980,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // populated. Anything that throws above reaches doClose(false) with them only partly built.
             this.fullyConstructed = true;
         } catch (Throwable e) {
+            CairoError fatal = null;
+            if (engine.isDataSyncFailureFatal(e)) {
+                distressed = true;
+                // Poison now, throw after doClose(): fail-stop must not strand the table lock, fds and memory.
+                fatal = engine.poisonOnDataSyncFailure(e);
+            }
             doClose(false);
+            if (fatal != null) {
+                throw fatal;
+            }
             throw e;
         } finally {
             this.isInCtorRecovery = false;

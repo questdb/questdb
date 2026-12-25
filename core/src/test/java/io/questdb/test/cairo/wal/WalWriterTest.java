@@ -8116,16 +8116,6 @@ public class WalWriterTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertNonCriticalRejection(CairoException e, String expectedMessage) {
-        Assert.assertFalse("expected non-critical error: " + e.getFlyweightMessage(), e.isCritical());
-        Assert.assertEquals(CairoException.NON_CRITICAL, e.getErrno());
-        Assert.assertFalse("unexpected file-cannot-read error: " + e.getFlyweightMessage(), e.isFileCannotRead());
-        Assert.assertFalse("unexpected table-suspended error: " + e.getFlyweightMessage(), e.isTableSuspended());
-        Assert.assertFalse("unexpected table-dropped error: " + e.getFlyweightMessage(), e.isTableDropped());
-        Assert.assertFalse("unexpected table-does-not-exist error: " + e.getFlyweightMessage(), e.isTableDoesNotExist());
-        TestUtils.assertEquals(expectedMessage, e.getFlyweightMessage());
-    }
-
     private static void assertViewWriteRejected(TableToken viewToken, String expectedViewName) {
         final String expectedMessage = "cannot modify view [view=" + expectedViewName + ']';
         final AlterOperation viewCmd = new AlterOperationBuilder()
@@ -9058,6 +9048,16 @@ public class WalWriterTest extends AbstractCairoTest {
                     sa == null ? null : Chars.toString(sa)
             );
         }
+    }
+
+    static void assertNonCriticalRejection(CairoException e, String expectedMessage) {
+        Assert.assertFalse("expected non-critical error: " + e.getFlyweightMessage(), e.isCritical());
+        Assert.assertEquals(CairoException.NON_CRITICAL, e.getErrno());
+        Assert.assertFalse("unexpected file-cannot-read error: " + e.getFlyweightMessage(), e.isFileCannotRead());
+        Assert.assertFalse("unexpected table-suspended error: " + e.getFlyweightMessage(), e.isTableSuspended());
+        Assert.assertFalse("unexpected table-dropped error: " + e.getFlyweightMessage(), e.isTableDropped());
+        Assert.assertFalse("unexpected table-does-not-exist error: " + e.getFlyweightMessage(), e.isTableDoesNotExist());
+        TestUtils.assertEquals(expectedMessage, e.getFlyweightMessage());
     }
 
     static TableToken createTable(String tableName) {
