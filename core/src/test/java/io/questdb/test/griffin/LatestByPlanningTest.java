@@ -276,7 +276,7 @@ public class LatestByPlanningTest extends AbstractCairoTest {
             assertLatest(
                     "SELECT ts,max(id) id FROM (" + latest + ") SAMPLE BY 1s ALIGN TO FIRST OBSERVATION",
                     "LatestBy",
-                    "Sample By > SelectedRecord > LatestBy > Sample By > PageFrame > Row forward scan > Frame forward scan on: lp_latest",
+                    "Sample By > LatestBy > Sample By > PageFrame > Row forward scan > Frame forward scan on: lp_latest",
                     """
                             ts	id
                             2020-01-02T00:00:00.000000Z	5

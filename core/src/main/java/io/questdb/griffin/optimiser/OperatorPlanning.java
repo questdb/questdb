@@ -642,7 +642,7 @@ final class OperatorPlanning implements Mutable {
             return;
         }
         final LogicalPlan source = LogicalPlans.skipProjects(input);
-        if (source instanceof LatestByPlan latest && latest.isTimestampOrderInherited()) {
+        if (source instanceof LatestByPlan latest && latest.isTimestampOrderInherited() && latest.isSubQueryOutput()) {
             throw SqlException.$(latest.getPosition(), "TIMESTAMP column is required but not provided");
         }
     }

@@ -1705,7 +1705,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                     "SELECT ts, first(q) f, last(q) l FROM (SELECT ts, client, last_qty q FROM trades) WHERE q > 0 "
                             + "LATEST ON ts PARTITION BY client SAMPLE BY 1d FILL(NULL)",
                     0,
-                    "TIMESTAMP column is required but not provided"
+                    "base query does not provide designated TIMESTAMP column"
             );
         });
     }

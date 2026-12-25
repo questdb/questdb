@@ -324,6 +324,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
             case LatestByPlan latest -> {
                 final LatestByPlan latestClone = planNodes.latestByPlans.next().of(latest.getChild(), latest.getTimestampColumnId(), latest.getPosition());
                 latestClone.getKeyColumnIds().addAll(latest.getKeyColumnIds());
+                latestClone.setSubQueryOutput(latest.isSubQueryOutput());
                 latestClone.setTimestampOrderInherited(latest.isTimestampOrderInherited());
                 yield latestClone;
             }

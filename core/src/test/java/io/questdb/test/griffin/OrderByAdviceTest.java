@@ -466,7 +466,7 @@ public class OrderByAdviceTest extends AbstractCairoTest {
 
     @Test
     public void testNoKeyGroupBy() throws Exception {
-        assertQuery("select sum(price) / count() from x where price > 0")
+        assertQuery("select round(sum(price) / count(), 12) from x where price > 0")
                 .ddl("""
                         create table x (
                             sym symbol index,
@@ -480,9 +480,9 @@ public class OrderByAdviceTest extends AbstractCairoTest {
                             from long_sequence(1000)) timestamp (ts)""")
                 .noRandomAccess()
                 .expectSize()
-                .returns("column\nnull\n", """
-                        column
-                        0.48510032025339733
+                .returns("round\nnull\n", """
+                        round
+                        0.485100320253
                         """);
     }
 
