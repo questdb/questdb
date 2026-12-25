@@ -458,9 +458,18 @@ public class CompiledFilterIRSerializer implements Mutable {
         return this;
     }
 
+    /**
+     * The arguments of a call of three or more, see {@link #argCount}, in the order {@link #traverse} visits them: the
+     * conjuncts of an AND from the last to the first, as it visits nested ANDs of two, and the elements of an IN list
+     * before its key.
+     */
     private static BoundExpression argAt(BoundExpression node, int index) {
         final FunctionExpression call = (FunctionExpression) node;
-        return resolve(call.argumentAt(index < call.getArgumentCount() - 1 ? index + 1 : 0));
+        final int last = call.getArgumentCount() - 1;
+        if (call.isAnd()) {
+            return resolve(call.argumentAt(last - index));
+        }
+        return resolve(call.argumentAt(index < last ? index + 1 : 0));
     }
 
     private static int argCount(BoundExpression node) {
@@ -599,6 +608,10 @@ public class CompiledFilterIRSerializer implements Mutable {
 
     private static BoundExpression lhs(BoundExpression node) {
         return node instanceof FunctionExpression call && call.getArgumentCount() == 2 ? resolve(call.argumentAt(0)) : null;
+    }
+
+    private static BoundExpression operandAt(BoundExpression node, int index) {
+        return resolve(((FunctionExpression) node).argumentAt(index));
     }
 
     /**
@@ -960,7 +973,7 @@ public class CompiledFilterIRSerializer implements Mutable {
             return false;
         }
         final boolean isUnary = count == 1 && ("-".equals(name) || SqlKeywords.isNotKeyword(name));
-        if (!isUnary && (count != 2 || !isJitOperator(name)) && (count < 2 || !SqlKeywords.isInKeyword(name))) {
+        if (!isUnary && (count != 2 || !isJitOperator(name)) && (count < 2 || !call.isAnd() && !SqlKeywords.isInKeyword(name))) {
             return false;
         }
         for (int i = 0; i < count; i++) {
@@ -986,7 +999,12 @@ public class CompiledFilterIRSerializer implements Mutable {
         }
         if (kind(node) == OPERATION
                 && (SqlKeywords.isAndKeyword(operator(node)) || SqlKeywords.isOrKeyword(operator(node)))) {
-            return isWideLaneEligible(lhs(node)) && isWideLaneEligible(rhs(node));
+            for (int i = 0, n = paramCount(node); i < n; i++) {
+                if (!isWideLaneEligible(operandAt(node, i))) {
+                    return false;
+                }
+            }
+            return true;
         }
         if (kind(node) == OPERATION && SqlKeywords.isNotKeyword(operator(node))) {
             return isWideLaneEligible(rhs(node));
@@ -1258,7 +1276,12 @@ public class CompiledFilterIRSerializer implements Mutable {
             return false;
         }
         if (SqlKeywords.isAndKeyword(operator(node)) || SqlKeywords.isOrKeyword(operator(node))) {
-            return requiresWideLane(lhs(node)) || requiresWideLane(rhs(node));
+            for (int i = 0, n = paramCount(node); i < n; i++) {
+                if (requiresWideLane(operandAt(node, i))) {
+                    return true;
+                }
+            }
+            return false;
         }
         if (SqlKeywords.isNotKeyword(operator(node))) {
             return requiresWideLane(rhs(node));
@@ -2388,8 +2411,9 @@ public class CompiledFilterIRSerializer implements Mutable {
             return;
         }
         if (kind(node) == OPERATION && SqlKeywords.isAndKeyword(operator(node))) {
-            collectAndPredicates(lhs(node), predicates);
-            collectAndPredicates(rhs(node), predicates);
+            for (int i = 0, n = paramCount(node); i < n; i++) {
+                collectAndPredicates(operandAt(node, i), predicates);
+            }
         } else {
             predicates.add(node);
         }
@@ -2927,7 +2951,12 @@ public class CompiledFilterIRSerializer implements Mutable {
         }
         if (kind(node) == OPERATION
                 && (SqlKeywords.isAndKeyword(operator(node)) || SqlKeywords.isOrKeyword(operator(node)))) {
-            return hasWideLaneConversionSource(lhs(node)) || hasWideLaneConversionSource(rhs(node));
+            for (int i = 0, n = paramCount(node); i < n; i++) {
+                if (hasWideLaneConversionSource(operandAt(node, i))) {
+                    return true;
+                }
+            }
+            return false;
         }
         // Within one predicate these are the conversion sources. markFloatCmpConst fires for
         // an F4 leaf against a constant that no 32-bit float reproduces; maybeEmitI64Widening
@@ -3457,7 +3486,12 @@ public class CompiledFilterIRSerializer implements Mutable {
         }
         if (kind(node) == OPERATION) {
             if (SqlKeywords.isAndKeyword(operator(node))) {
-                return isPureAndChain(lhs(node)) && isPureAndChain(rhs(node));
+                for (int i = 0, n = paramCount(node); i < n; i++) {
+                    if (!isPureAndChain(operandAt(node, i))) {
+                        return false;
+                    }
+                }
+                return true;
             }
             return !SqlKeywords.isOrKeyword(operator(node));
         }
@@ -5707,7 +5741,9 @@ public class CompiledFilterIRSerializer implements Mutable {
             return;
         }
         if (SqlKeywords.isAndKeyword(token)) {
-            putOperator(AND);
+            for (int i = 1; i < argCount; i++) {
+                putOperator(AND);
+            }
             return;
         }
         if (SqlKeywords.isOrKeyword(token)) {
