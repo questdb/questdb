@@ -33,6 +33,7 @@ import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LeafPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
@@ -42,6 +43,7 @@ import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.UnaryPlan;
@@ -94,7 +96,7 @@ final class ProjectionMerge implements OptimiserPass {
     }
 
     private static ProjectPlan absorbableProject(LogicalPlan input, boolean isOwnTimestampAllowed) {
-        return input instanceof ProjectPlan inner && LogicalPlans.isPassThroughProjection(inner, isOwnTimestampAllowed) ? inner : null;
+        return input instanceof ProjectPlan inner && LogicalPlans.isAbsorbableColumnProjection(inner, isOwnTimestampAllowed) ? inner : null;
     }
 
     /**
@@ -162,20 +164,6 @@ final class ProjectionMerge implements OptimiserPass {
         final ColumnExpression column = equatedColumn(predicate);
         final int index = column != null ? project.getOutput().getColumnIndexById(column.getColumnId()) : -1;
         return index > -1 && !(project.getExpressions().getQuick(index) instanceof ColumnExpression);
-    }
-
-    /**
-     * True when the column projection gives a column of its input another name.
-     */
-    private static boolean isRenaming(ProjectPlan project) {
-        final OutputSchema input = project.getChild().getOutput();
-        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            final int columnId = ((ColumnExpression) project.getExpressions().getQuick(i)).getColumnId();
-            if (!Chars.equals(project.getOutput().getColumnName(i), input.getColumnName(input.getColumnIndexById(columnId)))) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -268,32 +256,33 @@ final class ProjectionMerge implements OptimiserPass {
     }
 
     /**
-     * An aggregate reads the input of a column projection beneath it directly. A SAMPLE BY over a sub-query that must
-     * not become parallel, see {@link OptimiserContext#isUnkeyedSampleByReadOnce}, keeps a projection that declares the
-     * timestamp or renames a column, or over which it evaluates a sub-query: its aggregate stays serial there.
+     * A grouping reads the input of a column projection beneath it directly, including projections that rename columns
+     * or redundantly declare the input's own designated timestamp.
      */
-    private void absorbColumnProject(AggregatePlan aggregate) {
-        final boolean isSerialSampleBy = aggregate.hasSampleBySubQueryInput() && !context.isUnkeyedSampleByReadOnce(aggregate);
-        final ProjectPlan inner = absorbableProject(aggregate.getChild(), !isSerialSampleBy);
+    private void absorbColumnProject(GroupingPlan grouping) {
+        final ProjectPlan inner = absorbableProject(grouping.getChild(), true);
         // The binder never groups by one column twice, and grouping sets roll each of two such keys up alone.
-        if (inner == null || LogicalPlans.hasRepeatedColumn(inner, tmpIds) || isSerialSampleBy && isRenaming(inner)) {
+        if (inner == null || LogicalPlans.hasRepeatedColumn(inner, tmpIds)) {
             return;
         }
-        final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();
-        final ObjList<FunctionExpression> calls = aggregate.getAggregates();
+        final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
+        final ObjList<FunctionExpression> calls = grouping.getAggregates();
         // A sub-query binds in a scope of its own, so it reads no column of the projection.
-        final int rejectedReads = isSerialSampleBy ? ~LogicalPlans.READS_OUTPUT_COLUMN : LogicalPlans.READS_OTHER_COLUMN;
         for (int i = 0, n = keys.size(); i < n; i++) {
-            if ((LogicalPlans.columnReads(keys.getQuick(i), inner.getOutput()) & rejectedReads) != 0) {
+            if ((LogicalPlans.columnReads(keys.getQuick(i), inner.getOutput()) & LogicalPlans.READS_OTHER_COLUMN) != 0) {
                 return;
             }
         }
         for (int i = 0, n = calls.size(); i < n; i++) {
-            if ((LogicalPlans.columnReads(calls.getQuick(i), inner.getOutput()) & rejectedReads) != 0) {
+            if ((LogicalPlans.columnReads(calls.getQuick(i), inner.getOutput()) & LogicalPlans.READS_OTHER_COLUMN) != 0) {
                 return;
             }
         }
-        absorbColumnProject(aggregate, inner, null);
+        if (grouping instanceof SampleByPlan sample && sample.getBucket() != null
+                && (LogicalPlans.columnReads(sample.getBucket(), inner.getOutput()) & LogicalPlans.READS_OTHER_COLUMN) != 0) {
+            return;
+        }
+        absorbColumnProject(grouping, inner, null);
     }
 
     /**
@@ -318,8 +307,8 @@ final class ProjectionMerge implements OptimiserPass {
     }
 
     private LogicalPlan collapseColumnProject(LogicalPlan plan) throws SqlException {
-        if (plan instanceof AggregatePlan aggregate) {
-            absorbColumnProject(aggregate);
+        if (plan instanceof GroupingPlan grouping) {
+            absorbColumnProject(grouping);
             return plan;
         }
         if (!(plan instanceof ProjectPlan project)) {
@@ -508,24 +497,27 @@ final class ProjectionMerge implements OptimiserPass {
      * of a chain of LIMITs between the aggregate and the projection, or null when the aggregate reads the projection
      * itself.
      */
-    void absorbColumnProject(AggregatePlan aggregate, ProjectPlan project, @Nullable UnaryPlan boundary) {
-        final ObjList<BoundExpression> keys = aggregate.getGroupingExpressions();
-        final ObjList<FunctionExpression> calls = aggregate.getAggregates();
+    void absorbColumnProject(GroupingPlan grouping, ProjectPlan project, @Nullable UnaryPlan boundary) {
+        final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
+        final ObjList<FunctionExpression> calls = grouping.getAggregates();
         for (int i = 0, n = keys.size(); i < n; i++) {
             keys.setQuick(i, context.getRewriter().remapColumns(keys.getQuick(i), project));
         }
         for (int i = 0, n = calls.size(); i < n; i++) {
             calls.setQuick(i, (FunctionExpression) context.getRewriter().remapColumns(calls.getQuick(i), project));
         }
-        final int timestampIndex = project.getOutput().getColumnIndexById(aggregate.getTimestampColumnId());
+        if (grouping instanceof SampleByPlan sample && sample.getBucket() != null) {
+            sample.setBucket(context.getRewriter().remapColumns(sample.getBucket(), project));
+        }
+        final int timestampIndex = project.getOutput().getColumnIndexById(grouping.getTimestampColumnId());
         if (timestampIndex >= 0) {
-            aggregate.setTimestampColumnId(((ColumnExpression) project.getExpressions().getQuick(timestampIndex)).getColumnId());
+            grouping.setTimestampColumnId(((ColumnExpression) project.getExpressions().getQuick(timestampIndex)).getColumnId());
         }
         if (boundary == null) {
-            aggregate.replaceInput(0, project.getChild());
+            grouping.replaceInput(0, project.getChild());
         } else {
             boundary.replaceInput(0, project.getChild());
-            LogicalPlans.deriveLimits(aggregate.getChild());
+            LogicalPlans.deriveLimits(grouping.getChild());
         }
     }
 

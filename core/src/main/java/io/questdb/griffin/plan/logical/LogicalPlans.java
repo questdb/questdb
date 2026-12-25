@@ -913,7 +913,11 @@ public final class LogicalPlans {
                 || plan instanceof ProjectPlan project && !project.hasTimestampDeclaration() && !project.hasUpdateConversions();
     }
 
-    public static boolean isPassThroughProjection(ProjectPlan project, boolean isOwnTimestampAllowed) {
+    /**
+     * True when {@code project} selects uncast columns from its child without qualifiers, allowing column renames
+     * and optionally a redundant declaration of the child's own designated timestamp.
+     */
+    public static boolean isAbsorbableColumnProjection(ProjectPlan project, boolean isOwnTimestampAllowed) {
         if (!isColumnProjection(project)) {
             return false;
         }
@@ -1388,18 +1392,6 @@ public final class LogicalPlans {
     public static ColumnExpression passedColumn(ProjectPlan project, int columnId) {
         final int index = project.getOutput().getColumnIndexById(columnId);
         return index >= 0 && project.getExpressions().getQuick(index) instanceof ColumnExpression column ? column : null;
-    }
-
-    /**
-     * Accepts only what the optimiser lets an aggregate read past, so that a SAMPLE BY over anything else keeps its
-     * cursor.
-     */
-    public static @Nullable ScanPlan passThroughScan(LogicalPlan plan, IntHashSet columnIds) {
-        while (plan instanceof FilterPlan
-                || plan instanceof ProjectPlan project && isPassThroughProjection(project, true) && !hasRepeatedColumn(project, columnIds)) {
-            plan = plan.inputAt(0);
-        }
-        return plan instanceof ScanPlan scan ? scan : null;
     }
 
     public static int projectedColumnIndex(ProjectPlan project, int columnId) {

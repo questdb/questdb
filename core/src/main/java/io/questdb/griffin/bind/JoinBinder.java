@@ -548,9 +548,6 @@ final class JoinBinder implements Mutable {
         final JoinInput step = ctx.planNodes.joinInputs.next().of(group, JoinKind.CROSS, null, sources.getQuick(lo).getJoinKeywordPosition());
         addLateralDependencies(join, join.getInputs().size(), outerColumnBase);
         step.setDependent(lateralDependencyInputs.size() > dependencyBase);
-        if (step.isDependent()) {
-            ctx.planNodes.addSampleByRead();
-        }
         join.getInputs().add(step);
         join.getOutput().addColumnsFrom(group.getOutput());
     }
@@ -822,7 +819,6 @@ final class JoinBinder implements Mutable {
                 final boolean isDependent = QueryModel.isLateralJoin(occurrence.getJoinType());
                 final LogicalPlan input;
                 if (isDependent) {
-                    ctx.planNodes.addSampleByRead();
                     final int outerColumnBase = ctx.scope().outerColumnCount();
                     input = lateralBinder.bindLateral(occurrence, join, index, prefix, executionContext);
                     addLateralDependencies(join, index, outerColumnBase);

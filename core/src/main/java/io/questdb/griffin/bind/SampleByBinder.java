@@ -57,16 +57,13 @@ import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
-import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
-import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.Chars;
-import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.Numbers;
@@ -89,7 +86,6 @@ final class SampleByBinder {
     private final BindContext ctx;
     private final Long256Impl fillLong256 = new Long256Impl();
     private final Uuid fillUuid = new Uuid();
-    private final IntHashSet tmpColumnIds = new IntHashSet();
     private final WindowBinder windowBinder;
 
     SampleByBinder(
@@ -121,6 +117,11 @@ final class SampleByBinder {
             return source.getTableNameExpr().position;
         }
         return source.getNestedModel() != null ? source.getNestedModel().getModelPosition() : source.getModelPosition();
+    }
+
+    private static boolean isPlainTableRead(QueryModel source, LogicalPlan input) {
+        return source.getTableNameExpr() != null
+                && LogicalPlans.expiringScan(input instanceof JoinPlan join ? join.getInputs().getQuick(0).getInput() : input) == null;
     }
 
     private static boolean hasLinearFill(QueryModel source) {
@@ -222,6 +223,22 @@ final class SampleByBinder {
         final int unitIndex = TimestampSamplerFactory.periodUnitIndex(period.token);
         grouping.setPeriod(period.token, TimestampSamplerFactory.parsePeriodStride(period.token, period.position), period.position,
                 period.token.charAt(unitIndex), period.position + unitIndex);
+    }
+
+    /**
+     * Records on {@code sampleBy} the facts of the SAMPLE BY of {@code source} and of its input from which the
+     * optimiser picks the operator, see {@link GroupingPlan#isSampleByCursorRequired()}.
+     */
+    private static void setSampleByFacts(
+            QueryModel source, LogicalPlan sourcePlan, GroupingPlan sampleBy, boolean isCursorRequired, int timestampType
+    ) {
+        sampleBy.setSampleByCursorRequired(isCursorRequired);
+        sampleBy.setSampleByDesignatedInput(sourcePlan.getOutput().getTimestampColumnId() >= 0);
+        sampleBy.setSampleByFill(hasFill(source));
+        sampleBy.setSampleByRange(source.getSampleByFrom() != null || source.getSampleByTo() != null);
+        sampleBy.setSampleBySteppableStride(TimestampSamplerFactory.isSteppableStride(timestampType, sampleBy.getStride(), sampleBy.getPeriodUnit()));
+        sampleBy.setSampleByTableInput(isPlainTableRead(source, sourcePlan));
+        sampleBy.setSampleByTimestampDeclaration(source.getTimestamp() != null);
     }
 
     private static SqlException fillTypeMismatch(int position, int fillType, int targetType) {
@@ -451,18 +468,6 @@ final class SampleByBinder {
     }
 
     /**
-     * True when the SAMPLE BY reads a table, see {@link GroupingPlan#hasSampleByTableInput()}.
-     */
-    private boolean isPlainTableRead(QueryModel source, LogicalPlan input) {
-        if (source.getTableNameExpr() == null) {
-            // input is the source below LATEST ON, which emits its rows in no timestamp order over a sub-query
-            final ScanPlan scan = source.getLatestBy().size() > 0 ? null : LogicalPlans.passThroughScan(input, tmpColumnIds);
-            return scan != null && !scan.isExpiringRead();
-        }
-        return LogicalPlans.expiringScan(input instanceof JoinPlan join ? join.getInputs().getQuick(0).getInput() : input) == null;
-    }
-
-    /**
      * Scalar sub-query bounds bind as runtime-constant timestamps on every SAMPLE BY path: the bucket, the cursor,
      * the fill and the range filter.
      */
@@ -611,27 +616,6 @@ final class SampleByBinder {
      */
     private BoundExpression sampleByZone(QueryModel source, GroupingPlan sampleBy) {
         return sampleByTimezone(source) == null ? null : sampleBy.getTimezone();
-    }
-
-    /**
-     * Records on {@code sampleBy} the facts of the SAMPLE BY of {@code source} and of its input from which the
-     * optimiser picks the operator, see {@link GroupingPlan#isSampleByCursorRequired()}, and counts a SAMPLE BY over a
-     * sub-query, see {@link PlanNodePools#getSampleByReadCount()}.
-     */
-    private void setSampleByFacts(
-            QueryModel source, LogicalPlan sourcePlan, GroupingPlan sampleBy, boolean isCursorRequired, int timestampType
-    ) {
-        sampleBy.setSampleByCursorRequired(isCursorRequired);
-        sampleBy.setSampleByDesignatedInput(sourcePlan.getOutput().getTimestampColumnId() >= 0);
-        sampleBy.setSampleByFill(hasFill(source));
-        sampleBy.setSampleByRange(source.getSampleByFrom() != null || source.getSampleByTo() != null);
-        if (source.getTableNameExpr() == null) {
-            sampleBy.setSampleBySubQueryInput(true);
-            ctx.planNodes.addSampleByRead();
-        }
-        sampleBy.setSampleBySteppableStride(TimestampSamplerFactory.isSteppableStride(timestampType, sampleBy.getStride(), sampleBy.getPeriodUnit()));
-        sampleBy.setSampleByTableInput(isPlainTableRead(source, sourcePlan));
-        sampleBy.setSampleByTimestampDeclaration(source.getTimestamp() != null);
     }
 
     private int subsampleTimestamp(LogicalPlan plan) {

@@ -883,7 +883,6 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
         }
         final int first = subqueries.size();
         final int keyMark = binder.keyMark();
-        final int sampleByReadCount = planNodePools.getSampleByReadCount();
         final Subquery subquery;
         if (isConsumed) {
             binder.enterConsumedSubquery();
@@ -896,10 +895,6 @@ final class QueryPlanner implements StatementExpressionBinder, SubqueryCompiler,
             }
         }
         binder.validateKeys(keyMark);
-        if (planNodePools.getSampleByReadCount() > sampleByReadCount) {
-            // the rest of the statement, which binds after this sub-query is optimised, may read another SAMPLE BY
-            planNodePools.addSampleByRead();
-        }
         optimiseSubqueries(first, executionContext);
         subqueries.setPos(first);
         nonDeterministicCalls.reject(subquery.getRoot(), executionContext);

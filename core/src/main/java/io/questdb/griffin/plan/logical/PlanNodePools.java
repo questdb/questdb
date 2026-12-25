@@ -102,7 +102,6 @@ public final class PlanNodePools implements Mutable {
     private int nextColumnId;
     private int outerColumnPoolPeak;
     private int parameterPoolPeak;
-    private int sampleByReadCount;
     private int subqueryPoolPeak;
     private int typePoolPeak;
 
@@ -158,13 +157,6 @@ public final class PlanNodePools implements Mutable {
      */
     public static int minRetainedJoinNodes(CairoConfiguration configuration) {
         return configuration.getSqlJoinContextPoolCapacity();
-    }
-
-    /**
-     * Counts one evaluation of a SAMPLE BY over a sub-query, see {@link #getSampleByReadCount()}.
-     */
-    public void addSampleByRead() {
-        sampleByReadCount++;
     }
 
     @Override
@@ -248,7 +240,6 @@ public final class PlanNodePools implements Mutable {
         releasePool(windowPlans, isEndOfStatement);
         releasePool(windowSpecs, isEndOfStatement);
         nextColumnId = 0;
-        sampleByReadCount = 0;
         if (isParanoia) {
             verifyCleared();
         }
@@ -320,15 +311,6 @@ public final class PlanNodePools implements Mutable {
     @TestOnly
     public int getCheckedObjectCount() {
         return checkedObjectCount;
-    }
-
-    /**
-     * How many times the statement may evaluate a SAMPLE BY over a view, a sub-query or a CTE. The binder counts each
-     * such SAMPLE BY it binds, and each dependent join step, such as a LATERAL, whose decorrelation may read the inputs
-     * of its join again. The count is complete once the whole statement is bound.
-     */
-    public int getSampleByReadCount() {
-        return sampleByReadCount;
     }
 
     /**
