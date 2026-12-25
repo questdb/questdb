@@ -30,9 +30,11 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.CommitFailedException;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.StagedTableWriter;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
@@ -68,7 +70,6 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
-import java.util.concurrent.locks.Lock;
 
 import static io.questdb.cairo.TableUtils.ANY_TABLE_VERSION;
 import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
@@ -89,6 +90,7 @@ public class TableUpdateDetails implements Closeable {
     private final long writerTickRowsCountMod;
     protected TableWriterAPI writerAPI;
     private boolean assignedToJob = false;
+    private long deferredBytes;
     // Number of rows processed since the last reshuffle, this is an estimate because it is incremented by
     // multiple threads without synchronisation
     private long eventsProcessedSinceReshuffle = 0;
@@ -98,6 +100,7 @@ public class TableUpdateDetails implements Closeable {
     private MetadataService metadataService;
     private int networkIOOwnerCount = 0;
     private long nextCommitTime;
+    private long nextDeferredCommitMillis;
     // Set only for WAL tables, i.e. when writerThreadId == -1. Identifies who the commit is
     // authorized as; rebound by updateSecurityContext() on paths where one cached entry can
     // serve requests that authenticate separately (ILP over HTTP).
@@ -216,16 +219,10 @@ public class TableUpdateDetails implements Closeable {
             closeLocals();
             if (writerAPI != null) {
                 try {
-                    if (commitOnClose) {
-                        final Lock lock = engine.getRoleSwitchReadLock();
-                        lock.lock();
-                        try {
-                            if (!engine.isReadOnlyMode()) {
-                                authorizeCommit();
-                                writerAPI.commit();
-                            }
-                        } finally {
-                            lock.unlock();
+                    if (commitOnClose && writerAPI.hasPendingDataToCommit()) {
+                        if (!engine.isReadOnlyMode()) {
+                            authorizeCommit();
+                            writerAPI.commitWithRoleFence(engine, false);
                         }
                     }
                 } catch (CairoException ex) {
@@ -245,56 +242,122 @@ public class TableUpdateDetails implements Closeable {
     }
 
     public void commit(boolean withLag) throws CommitFailedException {
+        commit(withLag, true);
+    }
+
+    /**
+     * Commits the rows that wait in a Delta writer, as a new column would be filled for each of them, and that could
+     * take them over a byte limit. Only an entry that commits on close does so: a request over ILP/HTTP or QWP stores
+     * all of its rows or none. A dropped table refuses the new column.
+     */
+    void commitBeforeNewColumn() throws CommitFailedException {
+        if (commitOnClose && tableToken.isDelta() && writerAPI.getUncommittedRowCount() > 0
+                && !engine.isTableDropped(tableToken) && !tryCommitBeforeLine()) {
+            throw EntryUnavailableException.instance("Delta publication");
+        }
+    }
+
+    boolean tryCommit(boolean withLag) throws CommitFailedException {
+        return commit(withLag, false);
+    }
+
+    private boolean commit(boolean withLag, boolean waitOnContention) throws CommitFailedException {
         if (writerAPI.getUncommittedRowCount() > 0) {
-            // Cheap early-out: if the node is already read-only before we attempt to
-            // acquire the lock, skip the lock acquire entirely. This is NOT the
-            // authoritative refusal -- the in-lock re-check below is.
             if (engine.isReadOnlyMode()) {
                 throw CairoException.readOnlyAccess();
             }
-            // Hold the role-switch lock across the authoritative re-check and the
-            // actual commit. The role-flip path in EntCairoEngine acquires the same
-            // lock around the REPLICA flag publish, so either:
-            //   (a) the flip runs first: we see REPLICA on the in-lock re-check and
-            //       refuse without committing; or
-            //   (b) we run first: we commit as PRIMARY and the flip waits; when the
-            //       flip publishes REPLICA afterwards the row is already safely committed
-            //       on the (still-PRIMARY-at-that-moment) node.
-            // This closes the TOCTOU window between the gate-read and writerAPI.commit().
-            final Lock lock = engine.getRoleSwitchReadLock();
-            lock.lock();
             try {
-                // Authoritative in-lock re-check. The read-only refusal is thrown from outside
-                // the commit try/catch below so it propagates as-is (ILP-TCP disconnects, ILP-HTTP
-                // returns SECURITY_ERROR) and is never confused with a genuine ACL denial from
-                // authorizeCommit(): a real authorization failure must still roll back the writer
-                // and surface as a wrapped CommitFailedException, exactly as before this gate existed.
-                if (engine.isReadOnlyMode()) {
-                    throw CairoException.readOnlyAccess();
+                authorizeCommit();
+                if (waitOnContention) {
+                    writerAPI.commitWithRoleFence(engine, withLag);
+                } else if (!writerAPI.tryCommitWithRoleFence(engine, withLag)) {
+                    return false;
                 }
-                try {
-                    authorizeCommit();
-                    if (withLag) {
-                        writerAPI.ic();
-                    } else {
-                        writerAPI.commit();
-                    }
-                } catch (CairoException ex) {
-                    if (!ex.isTableDropped()) {
-                        handleCommitException(ex);
-                    }
-                    throw CommitFailedException.instance(ex, ex.isTableDropped());
-                } catch (Throwable ex) {
+            } catch (CairoException ex) {
+                // A role refusal remains a protocol-level read-only error; ACL failures retain commit handling.
+                if (ex.isReadOnlyAccessRefusal()) {
+                    throw ex;
+                }
+                if (!ex.isTableDropped()) {
                     handleCommitException(ex);
-                    throw CommitFailedException.instance(ex, false);
                 }
-            } finally {
-                lock.unlock();
+                throw CommitFailedException.instance(ex, ex.isTableDropped());
+            } catch (Throwable ex) {
+                handleCommitException(ex);
+                throw CommitFailedException.instance(ex, false);
             }
         }
         if (isWal() && tableToken != engine.getTableTokenIfExists(tableToken.getTableName())) {
             setWriterInError();
         }
+        return true;
+    }
+
+    /**
+     * Commits the rows before a line of a Delta table. Returns false when the line has to be tried again later.
+     */
+    boolean tryCommitBeforeLine() throws CommitFailedException {
+        if (writerAPI.isCommitContended(engine)) {
+            return false;
+        }
+        if (!commit(false, false)) {
+            // The connection's next commit by time finds out when the table is free.
+            nextCommitTime = millisecondClock.getTicks() + LineTcpMeasurementScheduler.DEFERRED_CLOSE_RETRY_DELAY_MS;
+            return false;
+        }
+        return !writerInError;
+    }
+
+    /**
+     * Non-blocking close-time commit with the same error-logging and release contract as
+     * {@link #closeNoLock()}. Returns {@code false} only when the commit is contended or hit
+     * a retryable condition and the caller should keep or defer closing this entry.
+     */
+    boolean tryCommitOnClose() {
+        // A refused line marks the entry in error, but leaves the rows before it valid in a Delta writer.
+        if (writerAPI == null || !commitOnClose || (writerInError && !tableToken.isDelta()) || !writerAPI.hasPendingDataToCommit()) {
+            return true;
+        }
+        try {
+            if (engine.isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
+            }
+            authorizeCommit();
+            return writerAPI.tryCommitWithRoleFence(engine, false);
+        } catch (EntryUnavailableException retryable) {
+            if (!writerAPI.isDistressed() && writerAPI.getUncommittedRowCount() > 0) {
+                return false;
+            }
+            putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), retryable).I$();
+        } catch (CairoException ex) {
+            if (ex.isReadOnlyAccessRefusal()) {
+                if (tableToken.isDelta()) {
+                    dropRows("node is read-only");
+                }
+            } else if (!ex.isTableDropped()) {
+                putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), ex).I$();
+            } else if (tableToken.isDelta()) {
+                final long droppedRows = writerAPI.getUncommittedRowCount();
+                LOG.info().$("dropping uncommitted ILP/TCP rows, the table was dropped [table=").$(tableToken).$(", uncommittedRows=").$(droppedRows).I$();
+            }
+        } catch (Throwable ex) {
+            LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex=").$(ex).I$();
+        }
+        releaseWriter(false);
+        return true;
+    }
+
+    /**
+     * Gives up on the uncommitted rows, with a log line, and releases the writer.
+     */
+    void dropRows(CharSequence reason) {
+        final long droppedRows = writerAPI != null ? writerAPI.getUncommittedRowCount() : 0;
+        if (droppedRows > 0) {
+            LOG.error().$("dropping uncommitted ILP/TCP rows [table=").$(tableToken)
+                    .$(", uncommittedRows=").$(droppedRows)
+                    .$(", reason=").$(reason).I$();
+        }
+        releaseWriter(false);
     }
 
     /**
@@ -309,6 +372,7 @@ public class TableUpdateDetails implements Closeable {
     public void commitUnderRoleSwitchFence() throws CommitFailedException {
         assert SuspensionScope.hasAnyRoleSwitchLock() : "the caller must hold the role-switch read lock";
         assert writerAPI.getUncommittedRowCount() > 0 : "a fenced commit has no rows to commit";
+        assert !(writerAPI instanceof StagedTableWriter) : "staged writers must use StagedTableWriterBatch";
         try {
             authorizeCommit();
             writerAPI.commit();
@@ -329,6 +393,33 @@ public class TableUpdateDetails implements Closeable {
 
     public long getLastMeasurementMillis() {
         return lastMeasurementMillis;
+    }
+
+    /**
+     * The bytes that this entry's rows held when its close was deferred.
+     */
+    long getDeferredBytes() {
+        return deferredBytes;
+    }
+
+    long getNextDeferredCommitMillis() {
+        return nextDeferredCommitMillis;
+    }
+
+    SecurityContext getOwnSecurityContext() {
+        return ownSecurityContext;
+    }
+
+    void setDeferredBytes(long deferredBytes) {
+        this.deferredBytes = deferredBytes;
+    }
+
+    void setLastMeasurementMillis(long lastMeasurementMillis) {
+        this.lastMeasurementMillis = lastMeasurementMillis;
+    }
+
+    void setNextDeferredCommitMillis(long nextDeferredCommitMillis) {
+        this.nextDeferredCommitMillis = nextDeferredCommitMillis;
     }
 
     /**
@@ -519,7 +610,16 @@ public class TableUpdateDetails implements Closeable {
             LOG.debug().$("time-based commit ").$(withLag ? "with lag " : "")
                     .$("[rows=").$(writerAPI.getUncommittedRowCount())
                     .$(", table=").$(tableToken).I$();
-            commit(withLag);
+            if (isWal()) {
+                if (!tryCommit(withLag)) {
+                    // Another operation holds the Delta table; keep buffered rows intact
+                    // and retry shortly without stalling the network I/O worker.
+                    nextCommitTime = wallClockMillis + Math.min(commitInterval, 50L);
+                    return nextCommitTime;
+                }
+            } else {
+                commit(withLag);
+            }
             // Do not commit row by row if the commit takes longer than commitInterval.
             // Exclude time to commit from the commit interval.
             nextCommitTime += commitInterval + millisecondClock.getTicks() - start;
@@ -541,7 +641,15 @@ public class TableUpdateDetails implements Closeable {
         LOG.debug().$("max-uncommitted-rows commit with lag [rows=").$(writerAPI.getUncommittedRowCount())
                 .$(", table=").$(tableToken).I$();
         try {
-            commit(true);
+            if (isWal()) {
+                if (!tryCommit(true)) {
+                    // Another operation holds the Delta table; defer commit without rolling back rows.
+                    nextCommitTime = millisecondClock.getTicks() + Math.min(commitInterval, 50L);
+                    return;
+                }
+            } else {
+                commit(true);
+            }
         } catch (CommitFailedException ex) {
             throw ex;
         } catch (Throwable th) {
@@ -589,15 +697,9 @@ public class TableUpdateDetails implements Closeable {
             try {
                 if (commit) {
                     LOG.debug().$("release commit [table=").$(tableToken).I$();
-                    final Lock lock = engine.getRoleSwitchReadLock();
-                    lock.lock();
-                    try {
-                        if (!engine.isReadOnlyMode()) {
-                            authorizeCommit();
-                            writerAPI.commit();
-                        }
-                    } finally {
-                        lock.unlock();
+                    if (!engine.isReadOnlyMode()) {
+                        authorizeCommit();
+                        writerAPI.commitWithRoleFence(engine, false);
                     }
                 }
             } catch (Throwable ex) {

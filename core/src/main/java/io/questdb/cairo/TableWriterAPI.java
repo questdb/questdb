@@ -31,6 +31,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
+import java.util.concurrent.locks.Lock;
 
 public interface TableWriterAPI extends Closeable {
 
@@ -86,10 +87,59 @@ public interface TableWriterAPI extends Closeable {
      */
     long apply(UpdateOperation operation);
 
+    /**
+     * Waits outside a shared role-switch fence for any table-level barrier required before
+     * executing a fenced operation (such as waiting for an exclusive table writer before a
+     * DDL command).
+     */
+    default void awaitPublicationReady() {
+    }
+
     @Override
     void close();
 
     void commit();
+
+    /**
+     * Commits ingress data while excluding a role change. Writers that wait for a
+     * mode transition must perform that wait before acquiring the role fence.
+     */
+    default void commitWithRoleFence(CairoEngine engine, boolean withLag) {
+        // Cheap early-out: if the node is already read-only before we attempt to acquire the lock, skip the
+        // lock acquire entirely. This is NOT the authoritative refusal -- the in-lock re-check below is.
+        if (engine.isReadOnlyMode()) {
+            throw CairoException.readOnlyAccess();
+        }
+        // Hold the role-switch READ lock across the authoritative re-check and the actual commit. The role-flip
+        // path in EntCairoEngine acquires the WRITE side of this lock around the REPLICA flag publish, so either:
+        //   (a) the flip runs first: we see REPLICA on the in-lock re-check and refuse without committing; or
+        //   (b) we run first: we commit as PRIMARY and the flip waits; when the flip publishes REPLICA
+        //       afterwards the row is already safely committed on the (still-PRIMARY-at-that-moment) node.
+        // This closes the TOCTOU window between the gate-read and the commit, while concurrent commits on other
+        // tables/protocols share the read side and never serialize against each other.
+        final Lock lock = engine.getRoleSwitchReadLock();
+        lock.lock();
+        try {
+            if (engine.isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
+            }
+            if (withLag) {
+                ic();
+            } else {
+                commit();
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Returns this writer's optional synchronous columnar append capability.
+     * Batches share the existing transaction and never commit implicitly.
+     */
+    default @Nullable ColumnarRowAppender getColumnarRowAppender() {
+        return null;
+    }
 
     /**
      * Returns the sequencer txn assigned to the most recent commit on this writer,
@@ -135,7 +185,22 @@ public interface TableWriterAPI extends Closeable {
     @NotNull
     TableToken getTableToken();
 
+    /**
+     * Returns the native bytes that the uncommitted rows hold, or 0 for a writer without a byte limit.
+     */
+    default long getUncommittedBytes() {
+        return 0;
+    }
+
     long getUncommittedRowCount();
+
+    /**
+     * Returns whether this writer holds uncommitted rows or pending out-of-order lag that should be
+     * committed before closing.
+     */
+    default boolean hasPendingDataToCommit() {
+        return getUncommittedRowCount() > 0;
+    }
 
     /**
      * Intermediate commit. It provides the best effort guarantee to commit as much data from the RSS to storage.
@@ -148,11 +213,66 @@ public interface TableWriterAPI extends Closeable {
 
     void ic(long o3MaxLag);
 
+    /**
+     * Returns true when committing this writer would currently block on exclusive table writer
+     * contention (for example, a Delta table with an active DDL/index build).
+     */
+    default boolean isCommitContended(CairoEngine engine) {
+        return false;
+    }
+
+    /**
+     * Returns true when this writer encountered an unrecoverable error and must be discarded
+     * rather than reused.
+     */
+    default boolean isDistressed() {
+        return false;
+    }
+
+    /**
+     * Returns whether one more row may take the uncommitted rows over the writer's byte limit, which they share with
+     * {@code otherBytes} that other writers of the table hold. A commit past the limit fails and loses the rows.
+     */
+    default boolean isUncommittedBytesLimitNear(long otherBytes) {
+        return false;
+    }
+
     TableWriter.Row newRow();
 
     TableWriter.Row newRow(long timestamp);
 
+    /**
+     * Brings a cached writer's metadata in line with committed table structure changes
+     * when no uncommitted rows are open. Returns true when metadata is up to date.
+     */
+    default boolean refreshMetadata() {
+        return true;
+    }
+
     void rollback();
+
+    /**
+     * Enables transaction-budget-aware retries for a producer whose existing
+     * contract permits independent intermediate commits. Call only with no
+     * uncommitted rows. Writers without adaptive batching ignore this hint.
+     */
+    default void setBatchAdaptive(boolean isAdaptive) {
+    }
+
+    /**
+     * Selects preparation for a producer that guarantees nondecreasing designated
+     * timestamps across the next transaction. Call only with no uncommitted rows.
+     * The default preserves existing writers' behavior. Equal timestamps are valid.
+     */
+    default void setBatchOrdered(boolean isOrdered) {
+    }
+
+    /**
+     * Applies {@code waitLimit} to every later wait for a busy table, until the writer returns to its pool. Null leaves
+     * only the writer's own timeout. Writers that never wait ignore it.
+     */
+    default void setWaitLimit(@Nullable WaitLimit waitLimit) {
+    }
 
     /**
      * Declares type of behavior of the implementing class.
@@ -176,4 +296,39 @@ public interface TableWriterAPI extends Closeable {
      * {@link CairoEngine#lockReaders(TableToken)} lock is held, i.e. when there are no readers reading from the table.
      */
     void truncateSoft();
+
+    /**
+     * Attempts to commit ingress data while excluding a role change without blocking on
+     * exclusive table writer contention. Returns {@code true} if committed, or {@code false}
+     * if the writer is currently contended and buffered rows were kept intact for retry.
+     */
+    default boolean tryCommitWithRoleFence(CairoEngine engine, boolean withLag) {
+        commitWithRoleFence(engine, withLag);
+        return true;
+    }
+
+    /**
+     * Runs any pre-commit validation on user rows in {@code [minTimestamp, maxTimestamp]}
+     * without committing or mutating the writer. No-op for writers without a pre-commit validator.
+     */
+    default void validateUserRows(long minTimestamp, long maxTimestamp) {
+    }
+
+    /**
+     * Limits the waits of a writer for a busy table on behalf of the client whose rows it holds.
+     */
+    @FunctionalInterface
+    interface WaitLimit {
+        /**
+         * Returns the {@link System#nanoTime()} at which a wait that starts now has to end, given the time at which
+         * the writer itself would end it.
+         */
+        long getDeadlineNanos(long writerDeadlineNanos);
+
+        /**
+         * Called after each few milliseconds of waiting, right before the writer tries again. Throws to end the wait.
+         */
+        default void onWaited(long nanos) {
+        }
+    }
 }

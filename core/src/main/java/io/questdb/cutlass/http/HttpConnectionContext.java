@@ -45,6 +45,7 @@ import io.questdb.cutlass.qwp.server.QwpIngressHttpProcessor;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.network.HeartBeatException;
@@ -136,6 +137,21 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         throw RetryOperationException.INSTANCE;
     };
     private final AssociativeCache<RecordCursorFactory> selectCache;
+    // Ends the waits of a connection that switched to another protocol once its client is gone. The socket itself is
+    // no help: a TLS socket knows only whether this side closed it.
+    private final CancellationBinding.Source switchedProtocolCancellationSource = new CancellationBinding.Source() {
+        @Override
+        public void copyCancelledFlagTo(CancellationBinding target) {
+            target.clear();
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedNoThrottle() {
+            if (nf.testConnection(getFd(), 0, 0)) {
+                throw CairoException.queryDisconnected(getFd());
+            }
+        }
+    };
     private final StringSink sessionIdSink = new StringSink();
     private final HttpSessionStore sessionStore;
     private long authenticationNanos = 0L;
@@ -543,18 +559,17 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
     public boolean handleClientOperation(int operation, HttpRequestProcessorSelector selector, RescheduleContext rescheduleContext)
             throws HeartBeatException, PeerIsSlowToReadException, ServerDisconnectException, PeerIsSlowToWriteException {
-        beginRecvTurn();
-        boolean keepGoing = switch (operation) {
-            case IOOperation.READ -> handleClientRecv(selector, rescheduleContext);
-            case IOOperation.WRITE -> handleClientSend(selector);
-            case IOOperation.HEARTBEAT -> throw registerDispatcherHeartBeat();
-            default -> throw registerDispatcherDisconnect(DISCONNECT_REASON_UNKNOWN_OPERATION);
-        };
-
-        if (keepGoing) {
-            serveNextRequests(selector, rescheduleContext);
+        if (!isProtocolSwitched) {
+            return handleClientOperation0(operation, selector, rescheduleContext);
         }
-        return keepGoing;
+        // Both reads and writes can commit rows that the client sent.
+        final CancellationBinding.Source previousSource = SuspensionScope.getCancellationSource();
+        SuspensionScope.enterCancellationSource(switchedProtocolCancellationSource);
+        try {
+            return handleClientOperation0(operation, selector, rescheduleContext);
+        } finally {
+            SuspensionScope.enterCancellationSource(previousSource);
+        }
     }
 
     /**
@@ -1351,6 +1366,22 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         final HttpRequestProcessor processor = selector.select(headerParser);
         this.currentHandlerId = selector.getLastSelectedHandlerId();
         return requestValidator.validateRequestType(processor, rejectProcessor);
+    }
+
+    private boolean handleClientOperation0(int operation, HttpRequestProcessorSelector selector, RescheduleContext rescheduleContext)
+            throws HeartBeatException, PeerIsSlowToReadException, ServerDisconnectException, PeerIsSlowToWriteException {
+        beginRecvTurn();
+        boolean keepGoing = switch (operation) {
+            case IOOperation.READ -> handleClientRecv(selector, rescheduleContext);
+            case IOOperation.WRITE -> handleClientSend(selector);
+            case IOOperation.HEARTBEAT -> throw registerDispatcherHeartBeat();
+            default -> throw registerDispatcherDisconnect(DISCONNECT_REASON_UNKNOWN_OPERATION);
+        };
+
+        if (keepGoing) {
+            serveNextRequests(selector, rescheduleContext);
+        }
+        return keepGoing;
     }
 
     private boolean handleClientRecv(HttpRequestProcessorSelector selector, RescheduleContext rescheduleContext) throws PeerIsSlowToReadException, PeerIsSlowToWriteException, ServerDisconnectException {

@@ -831,6 +831,50 @@ public class TableNameRegistryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDropCollidingWithRenameReleasesNames() throws Exception {
+        final AtomicBoolean isArmed = new AtomicBoolean();
+        final SOCountDownLatch renameStarted = new SOCountDownLatch(1);
+        final SOCountDownLatch dropFinished = new SOCountDownLatch(1);
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                // The rename has reserved the new name here and still holds the old one.
+                if (Utf8s.endsWithAscii(name, TableUtils.TABLE_NAME_FILE) && isArmed.compareAndSet(true, false)) {
+                    renameStarted.countDown();
+                    dropFinished.await();
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE a (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            isArmed.set(true);
+            final Thread renamer = executeInThread("RENAME TABLE a TO b", failure);
+            try {
+                Assert.assertTrue("the rename never started", renameStarted.await(TimeUnit.SECONDS.toNanos(30)));
+                execute("DROP TABLE a");
+            } finally {
+                dropFinished.countDown();
+                renamer.join();
+            }
+
+            // A name that stays locked makes CREATE TABLE IF NOT EXISTS spin until a restart.
+            for (String name : new String[]{"a", "b"}) {
+                final Thread creator = executeInThread(
+                        "CREATE TABLE IF NOT EXISTS " + name + " (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL",
+                        failure
+                );
+                creator.join(TimeUnit.SECONDS.toMillis(30));
+                Assert.assertFalse("the name is still locked [name=" + name + ']', creator.isAlive());
+            }
+            if (failure.get() != null) {
+                throw new AssertionError(failure.get());
+            }
+        });
+    }
+
+    @Test
     public void testDropNonWalTable() throws Exception {
         assertMemoryLeak(() -> {
             createTableNonWal("tab1");
@@ -1055,6 +1099,21 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                 .timestamp();
         tt1 = createTable(model);
         return tt1;
+    }
+
+    private static Thread executeInThread(String sql, AtomicReference<Throwable> failure) {
+        final Thread thread = new Thread(() -> {
+            try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
+                execute(sql, executionContext);
+            } catch (Throwable th) {
+                failure.compareAndSet(null, th);
+            } finally {
+                Path.clearThreadLocals();
+            }
+        });
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
     }
 
     private static int getNonDroppedSize(TableNameRegistry ro) {

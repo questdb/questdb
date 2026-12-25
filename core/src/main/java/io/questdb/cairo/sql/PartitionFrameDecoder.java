@@ -53,8 +53,8 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
     long decodeFilteredSubframe(
             RowGroupBuffers buffers,
             int columnOffset,
-            int rowLo,
-            int rowHi,
+            long rowLo,
+            long rowHi,
             long survivorRowsAddress,
             long survivorRowCount,
             boolean fillNulls
@@ -64,7 +64,7 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
      * Decode a full subframe, install its output views into {@code buffers}, and
      * return the owning, non-zero decode-resource handle.
      */
-    long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi);
+    long decodeSubframe(RowGroupBuffers buffers, long rowLo, long rowHi);
 
     /**
      * Decode leading rows starting at {@code rowLo} up to {@code rowHi}, stopping once
@@ -72,7 +72,7 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
      * Install the output views into {@code buffers} and return the owning, non-zero
      * decode-resource handle.
      */
-    default long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows) {
+    default long decodeSubframe(RowGroupBuffers buffers, long rowLo, long rowHi, int maxRows) {
         return decodeSubframe(buffers, rowLo, rowHi);
     }
 
@@ -83,7 +83,7 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
      * {@code retainRuns} is true, the decoder retains the resolved row plan for a
      * follow-up {@link #materializeRetainedWithBase} call.
      */
-    default long decodeTrailingSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows, boolean retainRuns) {
+    default long decodeTrailingSubframe(RowGroupBuffers buffers, long rowLo, long rowHi, int maxRows, boolean retainRuns) {
         return decodeSubframe(buffers, rowLo, rowHi);
     }
 
@@ -114,8 +114,8 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
      */
     default long materializeRetainedWithBase(
             RowGroupBuffers buffers,
-            int rowLo,
-            int rowHi,
+            long rowLo,
+            long rowHi,
             DirectIntList projectionPairs,
             long baseViewsAddress,
             int baseViewCount
@@ -152,8 +152,8 @@ public interface PartitionFrameDecoder extends DecodeResourceReleaser, QuietClos
             RowGroupBuffers buffers,
             int columnOffset,
             DirectIntList columns,
-            int rowLo,
-            int rowHi,
+            long rowLo,
+            long rowHi,
             long survivorRowsAddress,
             long survivorRowCount,
             boolean fillNulls

@@ -25,6 +25,7 @@
 package io.questdb.cairo;
 
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.vm.MemoryCMRImpl;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.cairo.vm.api.MemoryMA;
@@ -69,6 +70,7 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
     private MemoryMR transitionMeta;
     private int ttlHoursOrMonths;
     private boolean walEnabled;
+    private int writeMode;
     private int writerColumnCount;
 
     public TableReaderMetadata(CairoConfiguration configuration, TableToken tableToken) {
@@ -135,6 +137,7 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
         expiryPredicate = null;
         expiryCleanupIntervalMicros = 0;
         tableFormat = TableUtils.TABLE_FORMAT_NATIVE;
+        writeMode = TableWriteMode.WAL_SEGMENTS;
         dedupMode = TableUtils.DEDUP_MODE_UPSERT;
         writerColumnCount = 0;
     }
@@ -146,6 +149,20 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
         transitionMeta = Misc.free(transitionMeta);
         path = Misc.free(path);
         isCopy = false;
+    }
+
+    /**
+     * Fills a writer's metadata from the _meta this reader holds. Unlike a load from the table directory,
+     * it cannot see a file that another writer has put there since.
+     */
+    public void copyTo(TableWriterMetadata target) {
+        if (!isCopy) {
+            target.reload(path, metaMem);
+        } else {
+            try (CopiedMetaMemory mem = new CopiedMetaMemory(metaCopyMem)) {
+                target.reload(path, mem);
+            }
+        }
     }
 
     /**
@@ -281,6 +298,11 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
         return ttlHoursOrMonths;
     }
 
+    @Override
+    public int getWriteMode() {
+        return writeMode;
+    }
+
     public int getWriterColumnCount() {
         return writerColumnCount;
     }
@@ -393,6 +415,7 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
         this.expiryPredicate = null;
         this.expiryCleanupIntervalMicros = 0;
         this.tableFormat = TableUtils.getTableFormat(mem);
+        this.writeMode = TableUtils.getWriteMode(mem);
         this.dedupMode = TableUtils.getDedupMode(mem);
         this.dedupVersion = mem.getLong(TableUtils.META_OFFSET_DEDUP_VERSION);
         this.columnMetadata.clear();
@@ -467,6 +490,7 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
         this.walEnabled = newMetaMem.getBool(TableUtils.META_OFFSET_WAL_ENABLED);
         this.ttlHoursOrMonths = TableUtils.getTtlHoursOrMonths(newMetaMem);
         this.tableFormat = TableUtils.getTableFormat(newMetaMem);
+        this.writeMode = TableUtils.getWriteMode(newMetaMem);
         this.dedupMode = TableUtils.getDedupMode(newMetaMem);
         this.dedupVersion = newMetaMem.getLong(TableUtils.META_OFFSET_DEDUP_VERSION);
 
@@ -679,6 +703,23 @@ public class TableReaderMetadata extends AbstractRecordMetadata implements Table
                     break;
                 }
             }
+        }
+    }
+
+    /**
+     * Presents a copied _meta as mapped memory, which is what metadata validation takes.
+     */
+    private static final class CopiedMetaMemory extends MemoryCMRImpl {
+        CopiedMetaMemory(MemoryCARW copy) {
+            pageAddress = copy.addressOf(0);
+            size = copy.getAppendOffset();
+        }
+
+        @Override
+        public void close() {
+            // The reader owns the memory.
+            pageAddress = 0;
+            size = 0;
         }
     }
 }

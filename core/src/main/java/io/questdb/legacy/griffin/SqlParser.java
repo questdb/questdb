@@ -5512,6 +5512,7 @@ public class SqlParser {
             tok = tok(lexer, "table name or 'if'");
         } else if (isBatchKeyword(tok)) {
             batchSpecified = true;
+            builder.setBatchExplicit(true);
 
             long val = expectLong(lexer);
             if (val > 0) {
@@ -7983,6 +7984,7 @@ public class SqlParser {
         }
 
         if (isBatchKeyword(tok)) {
+            model.setBatchExplicit(true);
             long val = expectLong(lexer);
             if (val > 0) {
                 model.setBatchSize(val);

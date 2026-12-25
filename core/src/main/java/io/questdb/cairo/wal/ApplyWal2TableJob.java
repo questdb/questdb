@@ -42,6 +42,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.mv.DependentViewGraph;
 import io.questdb.cairo.mv.MatViewRefreshTask;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewBareNameGuard;
@@ -564,19 +565,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                     .put("unexpected sequencer transaction, expected ").put(writer.getAppliedSeqTxn() + 1)
                                     .put(" but was ").put(seqTxn);
                         }
+                        WalUtils.checkWalId(walId, tableToken, seqTxn);
 
                         switch (walId) {
                             case METADATA_WALID:
                                 // This is metadata change
                                 // to be taken from Sequencer directly
                                 final long newStructureVersion = transactionLogCursor.getStructureVersion();
-                                if (writer.getColumnStructureVersion() != newStructureVersion - 1) {
-                                    throw CairoException.critical(0)
-                                            .put("unexpected new WAL structure version [walStructure=").put(newStructureVersion)
-                                            .put(", tableStructureVersion=").put(writer.getColumnStructureVersion())
-                                            .put(']');
-                                }
-
                                 boolean hasNext;
                                 if (structuralChangeCursor == null || !(hasNext = structuralChangeCursor.hasNext())) {
                                     Misc.free(structuralChangeCursor);
@@ -597,40 +592,33 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 if (hasNext) {
                                     final long start = microClock.getTicks();
                                     walTelemetryFacade.store(WAL_TXN_APPLY_START, tableToken, walId, seqTxn, -1L, -1L, start - commitTimestamp, Numbers.LONG_NULL, Numbers.LONG_NULL);
-                                    writer.setSeqTxn(seqTxn);
-                                    try {
-                                        final TableMetadataChange metadataChangeOp = structuralChangeCursor.next();
-                                        // A column change under the name of a zero-argument function can switch a
-                                        // dependent mat view's bare name between a column and a call. The guard
-                                        // publishes such a view's invalidation before the change applies, so no
-                                        // refresh whose base reader sees the change compiles the switched reading.
-                                        matViewBareNameGuard.beforeColumnChange(writer.getTableToken(), metadataChangeOp, seqTxn);
-                                        metadataChangeOp.apply(writer, true);
-                                        // A view created, or given a new SQL, while the change applied missed the
-                                        // guard's check above, and its refreshes may have read the base without
-                                        // the change: the guard checks it now that the change is visible.
-                                        matViewBareNameGuard.afterColumnChange(writer.getTableToken(), seqTxn);
-                                        // No column change invalidates a mat view here: its next refresh that
-                                        // recomputes rows compiles its SQL and decides. Live views keep their
-                                        // invalidation on a column they read.
-                                        final String liveViewInvalidationReason = metadataChangeOp.liveViewInvalidationReason();
-                                        if (liveViewInvalidationReason != null) {
-                                            // Narrow live-view invalidation: only views that read a
-                                            // column missing from the post-change writer metadata
-                                            // need to be invalidated.
-                                            engine.invalidateLiveViewsForBaseSchemaChange(
-                                                    tableToken,
-                                                    writer.getMetadata(),
-                                                    liveViewInvalidationReason
-                                            );
-                                        }
-                                        if (metadataChangeOp.shouldCompileDependentViews()) {
-                                            engine.enqueueCompileView(tableToken);
-                                        }
-                                    } catch (Throwable th) {
-                                        // Don't mark transaction as applied if exception occurred
-                                        writer.setSeqTxn(seqTxn - 1);
-                                        throw th;
+                                    final TableMetadataChange metadataChangeOp = structuralChangeCursor.next();
+                                    // A column change under the name of a zero-argument function can switch a
+                                    // dependent mat view's bare name between a column and a call. The guard
+                                    // publishes such a view's invalidation before the change applies, so no
+                                    // refresh whose base reader sees the change compiles the switched reading.
+                                    matViewBareNameGuard.beforeColumnChange(writer.getTableToken(), metadataChangeOp, seqTxn);
+                                    writer.applySequencedMetadataChange(seqTxn, newStructureVersion, metadataChangeOp);
+                                    // A view created, or given a new SQL, while the change applied missed the
+                                    // guard's check above, and its refreshes may have read the base without
+                                    // the change: the guard checks it now that the change is visible.
+                                    matViewBareNameGuard.afterColumnChange(writer.getTableToken(), seqTxn);
+                                    // No column change invalidates a mat view here: its next refresh that
+                                    // recomputes rows compiles its SQL and decides. Live views keep their
+                                    // invalidation on a column they read.
+                                    final String liveViewInvalidationReason = metadataChangeOp.liveViewInvalidationReason();
+                                    if (liveViewInvalidationReason != null) {
+                                        // Narrow live-view invalidation: only views that read a
+                                        // column missing from the post-change writer metadata
+                                        // need to be invalidated.
+                                        engine.invalidateLiveViewsForBaseSchemaChange(
+                                                tableToken,
+                                                writer.getMetadata(),
+                                                liveViewInvalidationReason
+                                        );
+                                    }
+                                    if (metadataChangeOp.shouldCompileDependentViews()) {
+                                        engine.enqueueCompileView(tableToken);
                                     }
                                     walTelemetryFacade.store(WAL_TXN_STRUCTURE_CHANGE_APPLIED, tableToken, walId, seqTxn, -1L, -1L, microClock.getTicks() - start, Numbers.LONG_NULL, Numbers.LONG_NULL);
                                 } else {
@@ -644,14 +632,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 break;
 
                             case DROP_TABLE_WAL_ID:
-                                engine.notifyDropped(tableToken);
-                                purgeTableFiles(tableToken, writer, engine, tempPath);
+                                final TableToken dropToken = engine.getUpdatedTableTokenIfSameTable(tableToken);
+                                final TableToken effectiveDropToken = dropToken != null ? dropToken : tableToken;
+                                engine.notifyDropped(effectiveDropToken);
+                                purgeTableFiles(effectiveDropToken, writer, engine, tempPath);
                                 return;
-
-                            case 0:
-                                throw CairoException.critical(0)
-                                        .put("broken table transaction record in sequencer log, walId cannot be 0 [table=")
-                                        .put(tableToken).put(", seqTxn=").put(seqTxn).put(']');
 
                             default:
                                 // Always set full path when using thread static path
@@ -940,7 +925,8 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             // that the table we work on is already dropped. In this case, we can ignore the exception.
             // WARNING: do not treat "table does not exist" same as "table is dropped"
             // table can be renamed, not dropped and deleting table files is not the right thing to do.
-            purgeTableFiles(tableToken, null, engine, Path.PATH.get());
+            final TableToken updated = engine.getUpdatedTableTokenIfSameTable(tableToken);
+            purgeTableFiles(updated != null ? updated : tableToken, null, engine, Path.PATH.get());
             return;
         }
 
@@ -1373,24 +1359,45 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         .$(", baseTable=").$safe(currentDefinition.getBaseTableName())
                         .I$();
             } else {
-                writer.setMatViewSql(currentDefinition, Chars.toString(info.getBaseTableName()), Chars.toString(info.getMatViewSql()), seqTxn);
-                if (state != null) {
-                    state.recordAppliedColumnMappingDefinition(seqTxn);
+                boolean appliedDefinition = true;
+                if (info.isBaseTableChange()) {
+                    final String targetBaseName = Chars.toString(info.getBaseTableName());
+                    final TableToken targetBaseToken = engine.getTableTokenIfExists(targetBaseName);
+                    if (targetBaseToken != null && targetBaseToken.isDelta()) {
+                        appliedDefinition = false;
+                        if (state != null) {
+                            state.recordSkippedColumnMappingDefinition(seqTxn);
+                            state.markAsInvalid("base table is a Delta table");
+                        }
+                        LOG.error().$("skipping materialized view base table change to Delta table [view=").$(viewToken)
+                                .$(", seqTxn=").$(seqTxn)
+                                .$(", baseTable=").$safe(targetBaseName)
+                                .I$();
+                    } else {
+                        writer.setMatViewSql(currentDefinition, targetBaseName, Chars.toString(info.getMatViewSql()), seqTxn);
+                    }
+                } else {
+                    writer.setMatViewSql(currentDefinition, Chars.toString(info.getBaseTableName()), Chars.toString(info.getMatViewSql()), seqTxn);
                 }
-                LOG.info().$("applied materialized view definition [view=").$(viewToken)
-                        .$(", seqTxn=").$(seqTxn)
-                        .$(", baseTable=").$safe(info.getBaseTableName())
-                        .$(", baseTableChange=").$(info.isBaseTableChange())
-                        .I$();
-                // A base column change that applied after the statement validated the SQL can switch a bare name of
-                // the SQL, and nothing checked the SQL against it yet. The guard checks it before the refreshes that
-                // wait for the definition wake below.
-                matViewBareNameGuard.afterDefinitionApplied(
-                        viewToken,
-                        info.getBaseTableName(),
-                        info.getBaseTableId(),
-                        info.getBaseStructureVersion()
-                );
+                if (appliedDefinition) {
+                    if (state != null) {
+                        state.recordAppliedColumnMappingDefinition(seqTxn);
+                    }
+                    LOG.info().$("applied materialized view definition [view=").$(viewToken)
+                            .$(", seqTxn=").$(seqTxn)
+                            .$(", baseTable=").$safe(info.getBaseTableName())
+                            .$(", baseTableChange=").$(info.isBaseTableChange())
+                            .I$();
+                    // A base column change that applied after the statement validated the SQL can switch a bare name of
+                    // the SQL, and nothing checked the SQL against it yet. The guard checks it before the refreshes that
+                    // wait for the definition wake below.
+                    matViewBareNameGuard.afterDefinitionApplied(
+                            viewToken,
+                            info.getBaseTableName(),
+                            info.getBaseTableId(),
+                            info.getBaseStructureVersion()
+                    );
+                }
             }
             // The refreshes that deferred on the event, and a FULL that parked on it, can run now. They are woken here,
             // before the rest of the batch, which can fail, or end without the batch end's redelivery.
@@ -1965,14 +1972,14 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         this.lastAttemptSeqTxn = -1;
         try {
             // security context is checked on writing to the WAL and can be ignored here
-            final TableToken updatedToken = engine.getUpdatedTableToken(tableToken);
+            final TableToken updatedToken = engine.getUpdatedTableTokenIfSameTable(tableToken);
             if (engine.isTableDropped(tableToken) || updatedToken == null) {
                 if (engine.isTableDropped(tableToken)) {
-                    purgeTableFiles(tableToken, null, engine, tempPath);
+                    purgeTableFiles(updatedToken != null ? updatedToken : tableToken, null, engine, tempPath);
                 }
                 // else: table is dropped and fully cleaned, this is late notification.
             } else {
-                long writerTxn, dirtyWriterTxn;
+                long writerTxn = -1, dirtyWriterTxn = -1;
                 txnTracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
                 if (queueDriven && txnTracker.isSuspended() && txnTracker.consumeIdleEpochRequest()) {
                     // The idle save point request raced a suspension: a suspended table gets no run, so its
@@ -1985,28 +1992,68 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 // normal one: the request is asked again at a later purge pass.
                 final boolean idleRunOnly = txnTracker.isIdleEpochRequested() && txnTracker.getSeqTxn() <= txnTracker.getWriterTxn();
                 TableWriterPressureControlImpl pressureControl = txnTracker.getMemPressureControl();
+                final boolean isDeltaReady = updatedToken.isDelta();
+                if (isDeltaReady) {
+                    final TableSequencerAPI sequencer = engine.getTableSequencerAPI();
+                    if (txnTracker.isSuspended() || (!txnTracker.isInitialised() && sequencer.isSuspended(updatedToken))) {
+                        return;
+                    }
+                    if (!txnTracker.isInitialised() || txnTracker.getWriterTxn() < txnTracker.getSeqTxn()) {
+                        // Publish Delta commits accepted before their publication failed.
+                        // DeltaTableWriter.recover() updates SeqTxnTracker under the exclusive TableWriter lock.
+                        final long recoveredTxn = engine.getWalTxnTypeHandler().recoverDeltaTable(engine, updatedToken);
+                        if (recoveredTxn > -1 && txnTracker.getWriterTxn() < txnTracker.getSeqTxn()) {
+                            engine.notifyWalTxnCommitted(updatedToken);
+                        }
+                    }
+                    if (txnTracker.isSuspended()
+                            || (!txnTracker.isDurableEpochCompletionRequired()
+                            && !txnTracker.isDurableEpochOwed()
+                            && !txnTracker.isIdleEpochRequested())) {
+                        return;
+                    }
+                }
                 TableWriter writer = null;
                 try {
                     writer = engine.getWriterUnsafe(updatedToken, WAL_2_TABLE_WRITE_REASON);
                     assert writer.getMetadata().getTableId() == tableToken.getTableId();
-                    if (!pressureControl.isReadyToProcess()) {
-                        // rely on CheckWalTransactionsJob to notify us when to apply transactions
-                        return;
+                    if (isDeltaReady) {
+                        if (txnTracker.isSuspended()) {
+                            return;
+                        }
+                        writer.reconcileDurableEpochAnchor();
+                        final boolean idleEpochRequested = txnTracker.consumeIdleEpochRequest();
+                        if (idleEpochRequested || txnTracker.isDurableEpochOwed() || txnTracker.isDurableEpochCompletionRequired()) {
+                            maybeAdvanceDurableEpoch(updatedToken, writer, 0);
+                        }
+                        if (!txnTracker.isInitialised()) {
+                            final long seq = writer.getSeqTxn();
+                            final TableSequencerAPI sequencer = engine.getTableSequencerAPI();
+                            sequencer.initTxnTracker(updatedToken, seq, Math.max(seq, sequencer.lastTxn(updatedToken)));
+                        }
+                        // Do not fall through to post-release updateWriterTxns: DeltaTableWriter maintains
+                        // writerTxn under the exclusive TableWriter lock, and updating after Misc.free(writer)
+                        // could regress writerTxn against a concurrent direct commit.
+                    } else {
+                        if (!pressureControl.isReadyToProcess()) {
+                            // rely on CheckWalTransactionsJob to notify us when to apply transactions
+                            return;
+                        }
+                        pressureControl.onApplyStart();
+                        applyOutstandingWalTransactions(tableToken, writer, engine, operationExecutor, tempPath, runStatus, pressureControl);
+                        // A role switch during the batch is reconciled before the writer goes back to the pool: the
+                        // table may get no next batch, and a notification dropped while the writer was busy is not
+                        // republished.
+                        writer.reconcileDurableEpochAnchor();
+                        // A Delta stop says nothing about memory.
+                        if (!isLastApplyStoppedByDeltaPressure && pressureControl.onEnoughMemory()) {
+                            LOG.info().$("table writing memory pressure is easing up [table=").$(tableToken)
+                                    .$(", parallelMemoryLimit=").$(pressureControl.getMemoryPressureRegulationValue())
+                                    .I$();
+                        }
+                        writerTxn = writer.getSeqTxn();
+                        dirtyWriterTxn = writer.getAppliedSeqTxn();
                     }
-                    pressureControl.onApplyStart();
-                    applyOutstandingWalTransactions(tableToken, writer, engine, operationExecutor, tempPath, runStatus, pressureControl);
-                    // A role switch during the batch is reconciled before the writer goes back to the pool: the
-                    // table may get no next batch, and a notification dropped while the writer was busy is not
-                    // republished.
-                    writer.reconcileDurableEpochAnchor();
-                    // A Delta stop says nothing about memory.
-                    if (!isLastApplyStoppedByDeltaPressure && pressureControl.onEnoughMemory()) {
-                        LOG.info().$("table writing memory pressure is easing up [table=").$(tableToken)
-                                .$(", parallelMemoryLimit=").$(pressureControl.getMemoryPressureRegulationValue())
-                                .I$();
-                    }
-                    writerTxn = writer.getSeqTxn();
-                    dirtyWriterTxn = writer.getAppliedSeqTxn();
                 } catch (EntryUnavailableException tableBusy) {
                     // Nothing applied this notification, and the queue slot it came on is already consumed.
                     // SeqTxnTracker.notifyOnCommit publishes only while the table is exactly caught up, so
@@ -2032,14 +2079,18 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                 engine.notifyWalTxnRepublisher(tableToken);
                             }
                         }
-                    } else if (queueDriven && !WAL_2_TABLE_WRITE_REASON.equals(tableBusy.getReason())) {
+                    } else if (queueDriven
+                            && !WAL_2_TABLE_WRITE_REASON.equals(tableBusy.getReason())
+                            && !(isDeltaReady && TableUtils.DELTA_PUBLICATION_WRITE_REASON.equals(tableBusy.getReason()))) {
                         // A partition swap or a storage policy command: it lands one writer operation and
                         // gives the writer straight back, so put the notification back on the queue rather
                         // than marking the table for CheckWalTransactionsJob, which walks every table off disk
                         // and paces itself - the table would sit un-applied for a whole scan interval.
                         //
                         // Another WAL apply needs neither: it re-notifies on its own way out, below, also for a
-                        // save point request made after its check for one.
+                        // save point request made after its check for one. A Delta commit/command holding
+                        // DELTA_PUBLICATION_WRITE_REASON likewise re-notifies on release when a save point is
+                        // requested or owed, so re-queueing here would spin a worker until it releases.
                         engine.notifyWalTxnCommitted(tableToken);
                     }
                     // Do not suspend table. Perhaps writer will be unlocked with no transaction applied.
@@ -2063,21 +2114,27 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 } finally {
                     Misc.free(writer);
                 }
-                if (engine.getTableSequencerAPI().updateWriterTxns(tableToken, writerTxn, dirtyWriterTxn)) {
+                if (isDeltaReady) {
+                    if (queueDriven && txnTracker.isIdleEpochRequested()) {
+                        engine.notifyWalTxnCommitted(updatedToken);
+                    }
+                    return;
+                }
+                if (engine.getTableSequencerAPI().updateWriterTxns(updatedToken, writerTxn, dirtyWriterTxn)) {
                     if (isLastApplyStoppedByDeltaPressure) {
                         if (queueDriven) {
                             // The paced scan will re-notify the table while its writer still lags.
                             engine.notifyWalTxnRepublisher();
                         }
                     } else {
-                        engine.notifyWalTxnCommitted(tableToken);
+                        engine.notifyWalTxnCommitted(updatedToken);
                     }
                 } else if (queueDriven && txnTracker.isIdleEpochRequested()) {
                     // A save point request made after this run checked for one came with a notification that
                     // another apply worker may have taken and dropped on the busy writer. The writer is free now,
                     // so a caught-up table gets its run for the request. A direct caller is a live view, whose
                     // refresh worker takes the save point itself.
-                    engine.notifyWalTxnCommitted(tableToken);
+                    engine.notifyWalTxnCommitted(updatedToken);
                 }
                 if (updatedToken.isMatView()) {
                     // Passes the transactions that no per-transaction record covers, such as a boot claim on a record

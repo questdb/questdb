@@ -42,6 +42,7 @@ import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.sql.ExecutionCircuitBreaker;
@@ -800,7 +801,11 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
     private void cleanUp() {
         if (targetTableStatus == TableUtils.TABLE_EXISTS && writer != null) {
-            writer.truncate();
+            if (writer.getMetadata().getWriteMode() != TableWriteMode.DELTA_RUNS) {
+                writer.truncate();
+            } else {
+                writer.markDistressed();
+            }
         }
         closeWriter();
         if (targetTableStatus == TableUtils.TABLE_DOES_NOT_EXIST && targetTableCreated) {
@@ -954,6 +959,10 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
             SecurityContext securityContext
     ) throws TextException {
         final TableWriter writer = cairoEngine.getWriter(tableToken, LOCK_REASON);
+        if (writer.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS) {
+            writer.close();
+            throw TextException.$("parallel COPY is not supported for Delta tables [table=").put(tableName).put(']');
+        }
         final RecordMetadata metadata = GenericRecordMetadata.copyDense(writer.getMetadata());
 
         if (metadata.getColumnCount() < types.size()) {

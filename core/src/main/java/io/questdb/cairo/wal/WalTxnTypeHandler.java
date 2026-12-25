@@ -24,8 +24,27 @@
 
 package io.questdb.cairo.wal;
 
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 
 public interface WalTxnTypeHandler {
     int applyUnknownWalTxn(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn);
+
+    /**
+     * Reclaims direct-write metadata through the same safe prefix used for WAL segments.
+     */
+    default void purgeDeltaEvents(CairoEngine engine, TableToken tableToken, long safeSeqTxn) {
+    }
+
+    /**
+     * Publishes accepted but unpublished Delta transactions. Returns the applied seqTxn, or -1 when skipped.
+     * Implementations that return a non-negative seqTxn must advance the table's {@code SeqTxnTracker}
+     * (under the exclusive {@code TableWriter} lock) before returning so {@code ApplyWal2TableJob} does not
+     * re-notify the table in a loop.
+     */
+    default long recoverDeltaTable(CairoEngine engine, TableToken tableToken) {
+        throw CairoException.critical(0).put("Delta transaction recovery is unavailable [table=").put(tableToken).put(']');
+    }
 }

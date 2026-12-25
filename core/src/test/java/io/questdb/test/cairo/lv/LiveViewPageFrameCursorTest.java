@@ -833,11 +833,11 @@ public class LiveViewPageFrameCursorTest extends AbstractCairoTest {
                     Assert.assertEquals(0, frame.getAuxPageSize(COL_TS));
 
                     // A var-size column's aux vector rebases onto this frame's first entry,
-                    // and its extent is relative to that base - not the slot's own auxSize,
-                    // which counts from entry 0 and carries the trailing terminator on top.
+                    // and its extent is relative to that base - including the closing aux offset
+                    // entry that bounds the frame's last row, not the whole slot's auxSize.
                     final ColumnTypeDriver driver = ColumnType.getDriver(ColumnType.STRING);
                     Assert.assertEquals(slot.auxAddress(COL_S) + driver.getAuxVectorOffset(4), frame.getAuxPageAddress(COL_S));
-                    Assert.assertEquals(driver.getAuxVectorOffset(8) - driver.getAuxVectorOffset(4), frame.getAuxPageSize(COL_S));
+                    Assert.assertEquals(driver.getAuxVectorSize(4), frame.getAuxPageSize(COL_S));
                     Assert.assertTrue(
                             "a rebased frame must not publish the whole slot's aux extent",
                             frame.getAuxPageSize(COL_S) < slot.auxSize(COL_S)

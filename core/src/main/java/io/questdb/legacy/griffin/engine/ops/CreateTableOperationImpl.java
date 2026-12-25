@@ -91,6 +91,7 @@ public class CreateTableOperationImpl implements CreateTableOperation {
     private long expiryCleanupIntervalMicros;
     private String expiryPredicate;
     private boolean ignoreIfExists;
+    private boolean isBatchExplicit;
     private String likeTableName;
     // position of the "like" table name in the SQL text, for error reporting
     private int likeTableNamePosition;
@@ -296,6 +297,7 @@ public class CreateTableOperationImpl implements CreateTableOperation {
             int maxUncommittedRows,
             long o3MaxLag,
             @Transient LowerCaseCharSequenceObjHashMap<CreateTableColumnModel> createColumnModelMap,
+            boolean isBatchExplicit,
             long batchSize,
             long batchO3MaxLag,
             int tableKind,
@@ -321,6 +323,7 @@ public class CreateTableOperationImpl implements CreateTableOperation {
         this.tableFormat = tableFormat;
         this.dedupMode = dedupMode;
         this.defaultSymbolCapacity = defaultSymbolCapacity;
+        this.isBatchExplicit = isBatchExplicit;
         this.batchSize = batchSize;
         this.batchO3MaxLag = batchO3MaxLag;
         this.o3MaxLag = o3MaxLag;
@@ -595,6 +598,11 @@ public class CreateTableOperationImpl implements CreateTableOperation {
             }
             augmentedColumnMetadata.put(columnNameStr, columnMetadata);
         }
+    }
+
+    @Override
+    public boolean isBatchExplicit() {
+        return isBatchExplicit;
     }
 
     @Override

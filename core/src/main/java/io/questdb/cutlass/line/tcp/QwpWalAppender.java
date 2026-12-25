@@ -26,14 +26,13 @@ package io.questdb.cutlass.line.tcp;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnarRowAppender;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.sql.TableRecordMetadata;
-import io.questdb.cairo.wal.ColumnarRowAppender;
-import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cutlass.qwp.protocol.QwpArrayColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpBooleanColumnCursor;
 import io.questdb.cutlass.qwp.protocol.QwpColumnCursor;
@@ -144,7 +143,7 @@ public class QwpWalAppender implements QuietCloseable {
             QwpTableBlockCursor tableBlock,
             WalTableUpdateDetails tud
     ) throws CommitFailedException, QwpParseException {
-        appendToWalStreaming(securityContext, tableBlock, tud, true);
+        appendToWalStreaming(securityContext, tableBlock, tud, true, false);
     }
 
     /**
@@ -160,11 +159,22 @@ public class QwpWalAppender implements QuietCloseable {
             WalTableUpdateDetails tud,
             boolean isColumnCreationAllowed
     ) throws CommitFailedException, QwpParseException {
+        return appendToWalStreaming(securityContext, tableBlock, tud, isColumnCreationAllowed, false);
+    }
+
+    public boolean appendToWalStreaming(
+            SecurityContext securityContext,
+            QwpTableBlockCursor tableBlock,
+            WalTableUpdateDetails tud,
+            boolean isColumnCreationAllowed,
+            boolean closesTransaction
+    ) throws CommitFailedException, QwpParseException {
         for (int retryCount = 0; !tud.isDropped(); retryCount++) {
             try {
-                return appendToWalStreaming0(securityContext, tableBlock, tud, isColumnCreationAllowed);
+                return appendToWalStreaming0(securityContext, tableBlock, tud, isColumnCreationAllowed, closesTransaction);
             } catch (MetadataChangedException e) {
-                if (retryCount == maxMetadataChangeRetries) {
+                // Each retry finds at least one more of the block's new columns in a Delta table that others also change.
+                if (retryCount == maxMetadataChangeRetries + (tud.getWriter().getTableToken().isDelta() ? tableBlock.getColumnCount() : 0)) {
                     throw CairoException.nonCritical().put("metadata changed too many times during WAL append");
                 }
                 tableBlock.resetRowIteration();
@@ -175,7 +185,7 @@ public class QwpWalAppender implements QuietCloseable {
 
     @Override
     public void close() {
-        // No resources to clean up - columnar path uses WalColumnarRowAppender's own resources
+        // No resources to clean up - columnar path uses the ColumnarRowAppender's own resources
     }
 
     /**
@@ -255,11 +265,11 @@ public class QwpWalAppender implements QuietCloseable {
             securityContext.authorizeAutoCreateOwner();
         } catch (CairoException e) {
             // a read-only node refuses whatever the table's structure, and its writer is left as it is
-            if (e.isReadOnlyAccessRefusal() || !(writer instanceof WalWriter walWriter)) {
+            if (e.isReadOnlyAccessRefusal()) {
                 throw e;
             }
-            walWriter.goActive();
-            final int columnIndex = metadata.getColumnIndexQuiet(columnName);
+            writer.refreshMetadata();
+            final int columnIndex = writer.getMetadata().getColumnIndexQuiet(columnName);
             if (columnIndex < 0) {
                 throw e;
             }
@@ -525,25 +535,27 @@ public class QwpWalAppender implements QuietCloseable {
      */
     private void appendToWalColumnar(
             QwpTableBlockCursor tableBlock,
-            WalWriter walWriter,
+            TableWriterAPI walWriter,
+            ColumnarRowAppender appender,
             ColumnMapping mapping,
             int timestampColumnInBlock,
             int columnCount,
             int rowCount,
             TableUpdateDetails tud,
-            long metadataVersion
+            long metadataVersion,
+            TableRecordMetadata expectedMetadata,
+            boolean closesTransaction
     ) throws QwpParseException, CommitFailedException, MetadataChangedException {
         final int[] columnIndexMap = mapping.columnIndexMap;
         final int[] columnTypeMap = mapping.columnTypeMap;
         final byte[] qwpTypes = mapping.qwpTypes;
-        ColumnarRowAppender appender = walWriter.getColumnarRowAppender();
         appender.beginColumnarWrite(rowCount);
 
         try {
             // beginColumnarWrite may trigger a segment roll if the WAL writer
             // detects a pending ALTER TABLE. Re-check metadata version to avoid
             // writing with stale column types (e.g., SYMBOL after conversion to VARCHAR).
-            if (walWriter.getMetadataVersion() != metadataVersion) {
+            if (walWriter.getMetadataVersion() != metadataVersion || walWriter.getMetadata() != expectedMetadata) {
                 appender.cancelColumnarWrite();
                 throw MetadataChangedException.INSTANCE;
             }
@@ -641,6 +653,12 @@ public class QwpWalAppender implements QuietCloseable {
                 long now = tud.getTimestampDriver().getTicks();
                 minTimestamp = maxTimestamp = now;
                 serverTimestamp = now;
+            }
+
+            if (walWriter.getUncommittedRowCount() == 0) {
+                // Only the last block of a commit frame can prove the whole next transaction's order.
+                // A block in a deferred group never makes that claim.
+                walWriter.setBatchOrdered(closesTransaction && !outOfOrder);
             }
 
             // Write each column
@@ -1085,7 +1103,7 @@ public class QwpWalAppender implements QuietCloseable {
             if (timestampColumnInBlock < 0) {
                 int timestampIndex = walWriter.getMetadata().getTimestampIndex();
                 if (timestampIndex >= 0) {
-                    walWriter.putServerAssignedTimestampColumnar(rowCount, serverTimestamp);
+                    appender.putServerAssignedTimestamp(rowCount, serverTimestamp);
                 }
             }
 
@@ -1124,7 +1142,8 @@ public class QwpWalAppender implements QuietCloseable {
             SecurityContext securityContext,
             QwpTableBlockCursor tableBlock,
             WalTableUpdateDetails tud,
-            boolean isColumnCreationAllowed
+            boolean isColumnCreationAllowed,
+            boolean closesTransaction
     ) throws CommitFailedException, MetadataChangedException, QwpParseException {
         int columnCount = tableBlock.getColumnCount();
         int rowCount = tableBlock.getRowCount();
@@ -1146,15 +1165,29 @@ public class QwpWalAppender implements QuietCloseable {
                     .put(tud.getTableNameUtf16())
                     .put(']');
         }
+        // A held WAL handle may adopt dense Delta metadata without changing the schema version.
+        final ColumnarRowAppender appender = writer.getColumnarRowAppender();
         TableRecordMetadata metadata = writer.getMetadata();
-        int timestampIndex = tud.getTimestampIndex();
+        int timestampIndex = metadata.getTimestampIndex();
         long metadataVersion = writer.getMetadataVersion();
 
         final ObjList<QwpColumnDef> schema = tableBlock.getSchema();
         // Array columns check their dimensions against each block's data, so a schema
         // with one goes through Phase 1 every time.
         if (!mapping.hasArrayColumn && mapping.isResolvedFor(schema, metadataVersion)) {
-            appendToWalColumnar(tableBlock, (WalWriter) writer, mapping, mapping.timestampColumnInBlock, columnCount, rowCount, tud, metadataVersion);
+            appendToWalColumnar(
+                    tableBlock,
+                    writer,
+                    appender,
+                    mapping,
+                    mapping.timestampColumnInBlock,
+                    columnCount,
+                    rowCount,
+                    tud,
+                    metadataVersion,
+                    metadata,
+                    closesTransaction
+            );
             return true;
         }
         mapping.schema = null;
@@ -1289,10 +1322,8 @@ public class QwpWalAppender implements QuietCloseable {
             mapping.hasArrayColumn = hasArrayColumn;
         }
 
-        // Phase 2: Write data - always use columnar path
-        // Writer is always a WalWriter in this context (QWP v1 only supports WAL tables)
-        WalWriter walWriter = (WalWriter) writer;
-        appendToWalColumnar(tableBlock, walWriter, mapping, timestampColumnInBlock, columnCount, rowCount, tud, metadataVersion);
+        // Phase 2: use the writer's columnar capability with the same wire coercions.
+        appendToWalColumnar(tableBlock, writer, writer.getColumnarRowAppender(), mapping, timestampColumnInBlock, columnCount, rowCount, tud, metadataVersion, metadata, closesTransaction);
         return true;
     }
 

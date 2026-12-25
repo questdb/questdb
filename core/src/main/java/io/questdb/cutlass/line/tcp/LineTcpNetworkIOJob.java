@@ -30,6 +30,7 @@ import io.questdb.network.IODispatcher;
 import io.questdb.network.IOOperation;
 import io.questdb.network.IORequestProcessor;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Pool;
 import io.questdb.std.Utf8StringObjHashMap;
 import io.questdb.std.WeakClosableObjectPool;
@@ -42,7 +43,12 @@ import static io.questdb.network.IODispatcher.DISCONNECT_REASON_RETRY_FAILED;
 import static io.questdb.network.IODispatcher.DISCONNECT_REASON_UNKNOWN_OPERATION;
 
 class LineTcpNetworkIOJob implements NetworkIOJob {
+    private static final int IO_DONE = 0;
+    private static final int IO_QUEUE_FULL = 1;
+    private static final int IO_TABLE_BUSY = 2;
     private final static Log LOG = LogFactory.getLog(LineTcpNetworkIOJob.class);
+    private static final long TABLE_BUSY_RETRY_DELAY_MS = 2;
+    private final ObjList<LineTcpConnectionContext> deferredContexts = new ObjList<>();
     private final IODispatcher<LineTcpConnectionContext> dispatcher;
     private final long maintenanceInterval;
     private final MillisecondClock millisecondClock;
@@ -53,6 +59,7 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
     // Context blocked on LineTcpMeasurementScheduler queue
     private LineTcpConnectionContext busyContext = null;
     private final IORequestProcessor<LineTcpConnectionContext> onRequest = this::onRequest;
+    private long deferredCloseRetryAfterMillis;
     private long maintenanceJobDeadline;
 
     LineTcpNetworkIOJob(
@@ -87,6 +94,10 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
             dispatcher.disconnect(busyContext, DISCONNECT_REASON_RETRY_FAILED);
             busyContext = null;
         }
+        for (int i = deferredContexts.size() - 1; i >= 0; i--) {
+            dispatcher.disconnect(deferredContexts.getQuick(i), DISCONNECT_REASON_RETRY_FAILED);
+        }
+        deferredContexts.clear();
         Misc.free(unusedSymbolCaches);
     }
 
@@ -118,13 +129,41 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
         // array-indexing below uses this.workerId.
         boolean busy = false;
         if (busyContext != null) {
-            if (handleIO(busyContext, dispatcher)) {
+            final int res = handleIO(busyContext, dispatcher);
+            if (res == IO_QUEUE_FULL) {
                 // queue is still full
                 return true;
             }
-            LOG.debug().$("context is no longer waiting on a full queue [fd=").$(busyContext.getFd()).$(']').$();
+            if (res == IO_TABLE_BUSY) {
+                busyContext.setTableBusyRetryAfterMillis(millisecondClock.getTicks() + TABLE_BUSY_RETRY_DELAY_MS);
+                deferredContexts.add(busyContext);
+            } else {
+                LOG.debug().$("context is no longer waiting on a full queue [fd=").$(busyContext.getFd()).$(']').$();
+                busy = true;
+            }
             busyContext = null;
-            busy = true;
+        }
+
+        if (deferredContexts.size() > 0) {
+            final long now = millisecondClock.getTicks();
+            for (int i = 0; i < deferredContexts.size(); ) {
+                final LineTcpConnectionContext deferred = deferredContexts.getQuick(i);
+                if (now >= deferred.getTableBusyRetryAfterMillis()) {
+                    final int res = handleIO(deferred, dispatcher);
+                    if (res == IO_DONE) {
+                        deferredContexts.remove(i);
+                        busy = true;
+                        continue;
+                    } else if (res == IO_QUEUE_FULL) {
+                        deferredContexts.remove(i);
+                        busyContext = deferred;
+                        return true;
+                    } else {
+                        deferred.setTableBusyRetryAfterMillis(now + TABLE_BUSY_RETRY_DELAY_MS);
+                    }
+                }
+                i++;
+            }
         }
 
         if (dispatcher.processIOQueue(onRequest)) {
@@ -132,9 +171,14 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
         }
 
         final long millis = millisecondClock.getTicks();
+        if (scheduler.hasDeferredClosingWalTuds() && millis >= deferredCloseRetryAfterMillis) {
+            busy = scheduler.drainDeferredClosingWalTuds() || busy;
+            deferredCloseRetryAfterMillis = millis + TABLE_BUSY_RETRY_DELAY_MS;
+        }
         if (millis > maintenanceJobDeadline) {
-            busy = scheduler.doMaintenance(tableUpdateDetailsUtf8, workerId, millis);
-            if (!busy) {
+            if (scheduler.doMaintenance(tableUpdateDetailsUtf8, workerId, millis)) {
+                busy = true;
+            } else {
                 maintenanceJobDeadline = millis + maintenanceInterval;
             }
         }
@@ -142,23 +186,25 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
         return busy;
     }
 
-    private boolean handleIO(LineTcpConnectionContext context, IODispatcher<LineTcpConnectionContext> dispatcher) {
+    private int handleIO(LineTcpConnectionContext context, IODispatcher<LineTcpConnectionContext> dispatcher) {
         if (!context.invalid()) {
             switch (context.handleIO(this)) {
                 case NEEDS_READ:
                     dispatcher.registerChannel(context, IOOperation.READ);
-                    return false;
+                    return IO_DONE;
                 case NEEDS_WRITE:
                     dispatcher.registerChannel(context, IOOperation.WRITE);
-                    return false;
+                    return IO_DONE;
                 case QUEUE_FULL:
-                    return true;
+                    return IO_QUEUE_FULL;
+                case TABLE_BUSY:
+                    return IO_TABLE_BUSY;
                 case NEEDS_DISCONNECT:
                     dispatcher.disconnect(context, DISCONNECT_REASON_UNKNOWN_OPERATION);
-                    return false;
+                    return IO_DONE;
             }
         }
-        return false;
+        return IO_DONE;
     }
 
     private boolean onRequest(int operation, LineTcpConnectionContext context, IODispatcher<LineTcpConnectionContext> dispatcher) {
@@ -167,10 +213,16 @@ class LineTcpNetworkIOJob implements NetworkIOJob {
             dispatcher.registerChannel(context, IOOperation.HEARTBEAT);
             return false;
         }
-        if (handleIO(context, dispatcher)) {
+        final int res = handleIO(context, dispatcher);
+        if (res == IO_QUEUE_FULL) {
             busyContext = context;
             LOG.debug().$("context is waiting on a full queue [fd=").$(context.getFd()).$(']').$();
             return false;
+        }
+        if (res == IO_TABLE_BUSY) {
+            context.setTableBusyRetryAfterMillis(millisecondClock.getTicks() + TABLE_BUSY_RETRY_DELAY_MS);
+            deferredContexts.add(context);
+            return true;
         }
         return true;
     }
