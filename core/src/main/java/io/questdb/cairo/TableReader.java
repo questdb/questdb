@@ -143,6 +143,8 @@ public class TableReader implements Closeable, SymbolTableSource {
     private long txTruncateVersion;
     private long txn = TableUtils.INITIAL_TXN;
     private boolean txnAcquired = false;
+    // Changes each time the reader lets go of its txn, see IndexReader.setTxnHoldId()
+    private long txnHoldId;
     private long txnScoreboardSeqTxn = TxnScoreboard.UNKNOWN_SEQ_TXN;
 
     public TableReader(
@@ -509,6 +511,7 @@ public class TableReader implements Closeable, SymbolTableSource {
             // Single choke point for refreshing the scoreboard pin on cached
             // readers. TableReader.txn advances through several paths
             // (goActive / reload / ...); setting it here covers all of them.
+            indexReader.setTxnHoldId(txnHoldId);
             indexReader.setPinnedTableTxn(txn);
             if (
                     !indexReader.isOpen()
@@ -1636,6 +1639,7 @@ public class TableReader implements Closeable, SymbolTableSource {
                         partitionTimestamp,
                         txn
                 );
+                reader.setTxnHoldId(txnHoldId);
                 if (direction == IndexReader.DIR_BACKWARD) {
                     indexes.setQuick(globalIndex, reader);
                 } else {
@@ -2636,6 +2640,7 @@ public class TableReader implements Closeable, SymbolTableSource {
         if (txnAcquired) {
             long readerCount = txnScoreboard.releaseTxn(id, txn);
             txnAcquired = false;
+            txnHoldId++;
             txnScoreboardSeqTxn = TxnScoreboard.UNKNOWN_SEQ_TXN;
             return readerCount == 0;
         }

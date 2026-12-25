@@ -139,6 +139,8 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
     // (V2_NO_HEAD if the chain is empty / no visible entry).
     private long headEntryOffset = PostingIndexUtils.V2_NO_HEAD;
     private CharSequence indexColumnName;
+    // Set by a new hold on the same table txn: the next reloadConditionally() checks the chain, see setTxnHoldId()
+    private boolean isChainCheckDue;
     private int keyCountIncludingNulls;
     // Pin value used at the most recent successful pick. reloadConditionally
     // compares against pinnedTableTxn to force a re-pick on pin change even
@@ -156,6 +158,8 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
     // is "unpinned"; production callers replace it via setPinnedTableTxn.
     private long pinnedTableTxn = Long.MAX_VALUE;
     private long spinLockTimeoutMs;
+    // The table reader's hold on its txn, or -1 before the table reader names one; see setTxnHoldId()
+    private long txnHoldId = -1;
     private long valueFileTxn;
     private long valueMemSize = -1;
 
@@ -610,6 +614,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         // no-op reloadConditionally() and miss writer republishes). genLookup.reopen()
         // clears the mirrored genLookup freeze. See setFrozen().
         this.frozen = false;
+        this.isChainCheckDue = false;
         this.lastPickedPinnedTxn = Long.MIN_VALUE;
         genLookup.reopen();
         final int pLen = path.size();
@@ -690,11 +695,14 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             return;
         }
         final boolean pinChanged = lastPickedPinnedTxn != pinnedTableTxn;
-        if (!pinChanged && pinnedTableTxn != Long.MAX_VALUE) {
-            // Complete already: the writer publishes before it commits, and the purge keeps the files for as long as a
-            // reader holds this txn. A remap would break the open cursors.
+        if (!pinChanged && !isChainCheckDue && pinnedTableTxn != Long.MAX_VALUE) {
+            // Keep the pick for as long as the table reader holds this txn: the purge keeps its files, and a remap would
+            // break the open cursors. The pick has every row a commit published, but can miss rows of a REINDEX that was
+            // still running: it publishes at a txn already committed. The next hold on the txn finds them.
             return;
         }
+        // Before the check, so that no outcome of it leaves a second one to a later key of the query
+        isChainCheckDue = false;
         // Cheap pre-check: peek at the header's seqlock. If the writer
         // hasn't republished since our last pick, nothing to do. The
         // sequence advances on every publish — both appendNewEntry (new
@@ -837,6 +845,15 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
     @Override
     public void setPinnedTableTxn(long pinnedTableTxn) {
         this.pinnedTableTxn = pinnedTableTxn;
+    }
+
+    @Override
+    public void setTxnHoldId(long txnHoldId) {
+        if (this.txnHoldId != txnHoldId) {
+            // The first id names the hold that this reader was created and picked in
+            isChainCheckDue = this.txnHoldId != -1;
+            this.txnHoldId = txnHoldId;
+        }
     }
 
     private static boolean deltaKeyHasValueInRange(long baseAddr, long encodedOffset, long rowLo, long rowHi) {
