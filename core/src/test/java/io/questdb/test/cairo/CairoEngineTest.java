@@ -1386,7 +1386,7 @@ public class CairoEngineTest extends AbstractCairoTest {
                     Assert.fail("expected original CairoException when repair fails with non-fatal error");
                 } catch (CairoException expected) {
                     Assert.assertFalse(engine.isDurabilityFailed());
-                    TestUtils.assertContains(expected.getFlyweightMessage(), TableUtils.META_FILE_NAME);
+                    TestUtils.assertContains(expected.getFlyweightMessage(), "could not open, file does not exist");
                 }
                 nonFatalCapture.drain();
                 nonFatalCapture.assertLogged("table repair failed [table=");
