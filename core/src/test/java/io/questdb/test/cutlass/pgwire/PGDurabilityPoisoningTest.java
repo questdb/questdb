@@ -443,16 +443,19 @@ public class PGDurabilityPoisoningTest extends BasePGTest {
                 assertCommitKaputErroredEntry(loopFailureEngine, "[-105] " + commitMsg, throwCommitBoom, "[-105] " + commitMsg, 32);
                 // Same length but different text appends:
                 assertCommitKaputErroredEntry(loopFailureEngine, "other error", throwCommitBoom, "other error; " + commitMsg, 33);
-                // Shorter '['-prefixed message (prefixEnd < 4), non-'[' prefix with valid "] ", short non-'['
-                // prefix, missing ']', missing ' ', non-numeric prefix, and valid numeric prefix with different
-                // body all append instead of throwing or falsely suppressing:
+                // Shorter '['-prefixed message (prefixEnd < 4 across negative and 1..3), non-'[' prefix with
+                // valid "] ", short non-'[' prefix, missing ']', missing ' ', non-numeric prefix, and valid
+                // numeric prefix with different body all append instead of throwing or falsely suppressing:
                 assertCommitKaputErroredEntry(loopFailureEngine, "[5] x", throwCommitBoom, "[5] x; " + commitMsg, 34);
-                assertCommitKaputErroredEntry(loopFailureEngine, "(5] " + commitMsg, throwCommitBoom, "(5] " + commitMsg + "; " + commitMsg, 35);
-                assertCommitKaputErroredEntry(loopFailureEngine, "x " + commitMsg, throwCommitBoom, "x " + commitMsg + "; " + commitMsg, 36);
-                assertCommitKaputErroredEntry(loopFailureEngine, "[5) " + commitMsg, throwCommitBoom, "[5) " + commitMsg + "; " + commitMsg, 37);
-                assertCommitKaputErroredEntry(loopFailureEngine, "[5]:" + commitMsg, throwCommitBoom, "[5]:" + commitMsg + "; " + commitMsg, 38);
-                assertCommitKaputErroredEntry(loopFailureEngine, "[x] " + commitMsg, throwCommitBoom, "[x] " + commitMsg + "; " + commitMsg, 39);
-                assertCommitKaputErroredEntry(loopFailureEngine, "[5] other error", throwCommitBoom, "[5] other error; " + commitMsg, 40);
+                assertCommitKaputErroredEntry(loopFailureEngine, "[" + commitMsg, throwCommitBoom, "[" + commitMsg + "; " + commitMsg, 35);
+                assertCommitKaputErroredEntry(loopFailureEngine, "[]" + commitMsg, throwCommitBoom, "[]" + commitMsg + "; " + commitMsg, 36);
+                assertCommitKaputErroredEntry(loopFailureEngine, "[] " + commitMsg, throwCommitBoom, "[] " + commitMsg + "; " + commitMsg, 37);
+                assertCommitKaputErroredEntry(loopFailureEngine, "(5] " + commitMsg, throwCommitBoom, "(5] " + commitMsg + "; " + commitMsg, 38);
+                assertCommitKaputErroredEntry(loopFailureEngine, "x " + commitMsg, throwCommitBoom, "x " + commitMsg + "; " + commitMsg, 39);
+                assertCommitKaputErroredEntry(loopFailureEngine, "[5) " + commitMsg, throwCommitBoom, "[5) " + commitMsg + "; " + commitMsg, 40);
+                assertCommitKaputErroredEntry(loopFailureEngine, "[5]:" + commitMsg, throwCommitBoom, "[5]:" + commitMsg + "; " + commitMsg, 41);
+                assertCommitKaputErroredEntry(loopFailureEngine, "[x] " + commitMsg, throwCommitBoom, "[x] " + commitMsg + "; " + commitMsg, 42);
+                assertCommitKaputErroredEntry(loopFailureEngine, "[5] other error", throwCommitBoom, "[5] other error; " + commitMsg, 43);
             }
         });
     }
@@ -820,89 +823,37 @@ public class PGDurabilityPoisoningTest extends BasePGTest {
             // Case 1: discriminates msgExecuteUpdate()'s pre-validation guard ahead of its local
             // read-only gate. Call 1 of isReadOnlyMode() is msgExecute()'s pre-gate (false);
             // call 2+ is msgExecuteUpdate()'s local check (true).
-            final String dir1 = temp.newFolder().getAbsolutePath();
-            final CairoConfiguration cfg1 = syncConfig(dir1);
             final AtomicInteger readOnlyCalls = new AtomicInteger();
-            try (CairoEngine flipEngine = new CairoEngine(cfg1) {
+            try (CairoEngine flipEngine = new CairoEngine(syncConfig(temp.newFolder().getAbsolutePath())) {
                 @Override
                 public boolean isReadOnlyMode() {
                     return readOnlyCalls.incrementAndGet() >= 2;
                 }
             }) {
-                final SqlExecutionContextImpl execCtx = new SqlExecutionContextImpl(flipEngine, 1);
-                execCtx.with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(cfg1), null);
-                try {
-                    flipEngine.execute("CREATE TABLE t_upd (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", execCtx);
-                    final TableToken token = flipEngine.verifyTableName("t_upd");
-                    Assert.assertNotNull(flipEngine.poisonOnDataSyncFailure(
-                            CairoException.dataSyncFailureCarry(5, "fsync").put("injected EIO")
-                    ));
-
-                    final AtomicInteger commitCount = new AtomicInteger();
-                    final AtomicInteger closeCount = new AtomicInteger();
-                    final ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters = new ObjObjHashMap<>();
-                    pendingWriters.put(token, proxyWriter(token, commitCount, closeCount, null, null));
-
-                    final WeakSelfReturningObjectPool<TypesAndInsert> taiPool = new WeakSelfReturningObjectPool<>(TypesAndInsert::new, 1);
-                    final CharacterStore bindCharStore = new CharacterStore(64, 1);
-                    final DirectUtf8String directUtf8 = new DirectUtf8String();
-                    final ObjectPool<DirectBinarySequence> binPool = new ObjectPool<>(DirectBinarySequence::new, 1);
-                    final SCSequence tempSeq = new SCSequence();
-                    try (PGPipelineEntry entry = new PGPipelineEntry(flipEngine)) {
-                        entry.compileNewSQL("UPDATE t_upd SET a = 20 WHERE a = 1", flipEngine, execCtx, taiPool, false);
-                        entry.msgExecute(execCtx, 1, taiPool, pendingWriters, flipEngine, bindCharStore, directUtf8, binPool, tempSeq, _ -> {
-                        });
-                        Assert.assertTrue("msgExecute must record durability error", entry.isError());
-                        TestUtils.assertContains(entry.getErrorMessageSink().toString(), DURABILITY_POISONED_MSG);
-                    }
-                    Assert.assertEquals("proxy commit() must not be called", 0, commitCount.get());
-                    Assert.assertEquals("parked writer must be closed", 1, closeCount.get());
-                    Assert.assertEquals("pendingWriters must be cleared immediately", 0, pendingWriters.size());
-                } finally {
-                    Misc.free(execCtx);
-                }
+                assertParkedUpdateGuardRefusesPoisonedEngine(
+                        flipEngine,
+                        "UPDATE t_upd SET a = 20 WHERE a = 1",
+                        () -> Assert.assertNotNull(flipEngine.poisonOnDataSyncFailure(
+                                CairoException.dataSyncFailureCarry(5, "fsync").put("injected EIO")
+                        ))
+                );
             }
 
             // Case 2: discriminates msgExecuteUpdate()'s in-lock guard after fireParkedUpdateMintObserver().
             // Uses a proxy writer whose commit() would otherwise succeed (and count as 1) if the guard were absent.
-            final String dir2 = temp.newFolder().getAbsolutePath();
-            final CairoConfiguration cfg2 = syncConfig(dir2);
-            try (CairoEngine lockPoisonEngine = new CairoEngine(cfg2)) {
-                final SqlExecutionContextImpl execCtx = new SqlExecutionContextImpl(lockPoisonEngine, 1);
-                execCtx.with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(cfg2), null);
+            try (CairoEngine lockPoisonEngine = new CairoEngine(syncConfig(temp.newFolder().getAbsolutePath()))) {
                 try {
-                    lockPoisonEngine.execute("CREATE TABLE t_upd (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", execCtx);
-                    final TableToken token = lockPoisonEngine.verifyTableName("t_upd");
-
-                    final AtomicInteger commitCount = new AtomicInteger();
-                    final AtomicInteger closeCount = new AtomicInteger();
-                    final ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters = new ObjObjHashMap<>();
-                    pendingWriters.put(token, proxyWriter(token, commitCount, closeCount, null, null));
-
-                    PGPipelineEntry.setParkedUpdateMintObserver(() -> Assert.assertNotNull(
-                            lockPoisonEngine.poisonOnDataSyncFailure(
-                                    CairoException.dataSyncFailureCarry(5, "fsync").put("in-lock EIO")
-                            )
-                    ));
-                    final WeakSelfReturningObjectPool<TypesAndInsert> taiPool = new WeakSelfReturningObjectPool<>(TypesAndInsert::new, 1);
-                    final CharacterStore bindCharStore = new CharacterStore(64, 1);
-                    final DirectUtf8String directUtf8 = new DirectUtf8String();
-                    final ObjectPool<DirectBinarySequence> binPool = new ObjectPool<>(DirectBinarySequence::new, 1);
-                    final SCSequence tempSeq = new SCSequence();
-                    try (PGPipelineEntry entry = new PGPipelineEntry(lockPoisonEngine)) {
-                        entry.compileNewSQL("UPDATE t_upd SET a = 30 WHERE a = 1", lockPoisonEngine, execCtx, taiPool, false);
-                        entry.msgExecute(execCtx, 1, taiPool, pendingWriters, lockPoisonEngine, bindCharStore, directUtf8, binPool, tempSeq, _ -> {
-                        });
-                        Assert.assertTrue("msgExecute must record in-lock durability error", entry.isError());
-                        TestUtils.assertContains(entry.getErrorMessageSink().toString(), DURABILITY_POISONED_MSG);
-                    } finally {
-                        PGPipelineEntry.setParkedUpdateMintObserver(null);
-                    }
-                    Assert.assertEquals("proxy commit() must not be entered once poisoned in-lock", 0, commitCount.get());
-                    Assert.assertEquals("parked writer must be closed immediately", 1, closeCount.get());
-                    Assert.assertEquals("pendingWriters must be cleared immediately", 0, pendingWriters.size());
+                    assertParkedUpdateGuardRefusesPoisonedEngine(
+                            lockPoisonEngine,
+                            "UPDATE t_upd SET a = 30 WHERE a = 1",
+                            () -> PGPipelineEntry.setParkedUpdateMintObserver(() -> Assert.assertNotNull(
+                                    lockPoisonEngine.poisonOnDataSyncFailure(
+                                            CairoException.dataSyncFailureCarry(5, "fsync").put("in-lock EIO")
+                                    )
+                            ))
+                    );
                 } finally {
-                    Misc.free(execCtx);
+                    PGPipelineEntry.setParkedUpdateMintObserver(null);
                 }
             }
         });
@@ -1081,6 +1032,43 @@ public class PGDurabilityPoisoningTest extends BasePGTest {
             Assert.fail("expected CairoError on a durability-poisoned engine");
         } catch (CairoError e) {
             TestUtils.assertContains(e.getFlyweightMessage().toString(), DURABILITY_POISONED_MSG);
+        }
+    }
+
+    private static void assertParkedUpdateGuardRefusesPoisonedEngine(
+            CairoEngine testEngine,
+            String updateSql,
+            Runnable armPoison
+    ) throws Exception {
+        final SqlExecutionContextImpl execCtx = new SqlExecutionContextImpl(testEngine, 1);
+        execCtx.with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(testEngine.getConfiguration()), null);
+        try {
+            testEngine.execute("CREATE TABLE t_upd (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL", execCtx);
+            final TableToken token = testEngine.verifyTableName("t_upd");
+            armPoison.run();
+
+            final AtomicInteger commitCount = new AtomicInteger();
+            final AtomicInteger closeCount = new AtomicInteger();
+            final ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters = new ObjObjHashMap<>();
+            pendingWriters.put(token, proxyWriter(token, commitCount, closeCount, null, null));
+
+            final WeakSelfReturningObjectPool<TypesAndInsert> taiPool = new WeakSelfReturningObjectPool<>(TypesAndInsert::new, 1);
+            final CharacterStore bindCharStore = new CharacterStore(64, 1);
+            final DirectUtf8String directUtf8 = new DirectUtf8String();
+            final ObjectPool<DirectBinarySequence> binPool = new ObjectPool<>(DirectBinarySequence::new, 1);
+            final SCSequence tempSeq = new SCSequence();
+            try (PGPipelineEntry entry = new PGPipelineEntry(testEngine)) {
+                entry.compileNewSQL(updateSql, testEngine, execCtx, taiPool, false);
+                entry.msgExecute(execCtx, 1, taiPool, pendingWriters, testEngine, bindCharStore, directUtf8, binPool, tempSeq, _ -> {
+                });
+                Assert.assertTrue("msgExecute must record durability error", entry.isError());
+                TestUtils.assertContains(entry.getErrorMessageSink().toString(), DURABILITY_POISONED_MSG);
+            }
+            Assert.assertEquals("proxy commit() must not be called", 0, commitCount.get());
+            Assert.assertEquals("parked writer must be closed immediately", 1, closeCount.get());
+            Assert.assertEquals("pendingWriters must be cleared immediately", 0, pendingWriters.size());
+        } finally {
+            Misc.free(execCtx);
         }
     }
 
