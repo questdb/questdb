@@ -416,9 +416,15 @@ public class Worker extends Thread {
             int jobIndex = jobStartIndex;
             for (int i = 0; i < n; i++) {
                 final Job job = jobs.get(jobIndex);
+                // A nap advice from an earlier Job outlives only Jobs that find no work.
+                final boolean isNapAdvised = suspensionScope != null && SuspensionScope.takeCarrierNapAdvice(suspensionScope);
                 Unsafe.loadFence();
                 try {
-                    isRunAsap |= job.run(workerContext);
+                    if (job.run(workerContext)) {
+                        isRunAsap = true;
+                    } else if (isNapAdvised) {
+                        SuspensionScope.adviseCarrierNap();
+                    }
                 } catch (Throwable e) {
                     if (!haltOnError && metrics.isEnabled()) {
                         try {
