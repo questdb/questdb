@@ -338,5 +338,13 @@ public interface TableWriterAPI extends Closeable {
          */
         default void onWaited(long nanos) {
         }
+
+        /**
+         * Records elapsed wait time against the caller's request budget without running peer-disconnect
+         * checks (used post-handoff when rows cannot roll back and a valid half-closed HTTP client
+         * would look like EOF to {@code testConnection}).
+         */
+        default void onWaitedBudgetOnly(long nanos) {
+        }
     }
 }

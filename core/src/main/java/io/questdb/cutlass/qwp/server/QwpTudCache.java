@@ -159,6 +159,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
             waitedNanos += nanos;
             checkClientConnected();
         }
+
+        @Override
+        public void onWaitedBudgetOnly(long nanos) {
+            waitedNanos += nanos;
+        }
     };
     private CommittedTxnConsumer activeCommitConsumer;
     private Utf8Sequence activeDiscardedTableName;

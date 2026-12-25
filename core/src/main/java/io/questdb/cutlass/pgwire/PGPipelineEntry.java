@@ -850,12 +850,15 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         // decision consults the shared ReadOnlyStatementGate predicate, not a second
                         // hand-built case list.
                         // TRUNCATE fences each table individually inside SqlCompilerImpl.compileTruncate
-                        // so a multi-table TRUNCATE can retry table B without re-truncating table A.
+                        // so a multi-table TRUNCATE can retry table B without re-truncating table A;
+                        // RENAME_TABLE owns its own role-switch fence and retry barrier inside EntCairoEngine.rename.
                         if (this.sqlType != CompiledQuery.TRUNCATE
+                                && this.sqlType != CompiledQuery.RENAME_TABLE
                                 && ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine.getConfiguration())) {
                             executeFenced(sqlExecutionContext);
                         } else {
-                            if (this.sqlType == CompiledQuery.TRUNCATE && engine.isReadOnlyMode()) {
+                            if ((this.sqlType == CompiledQuery.TRUNCATE || this.sqlType == CompiledQuery.RENAME_TABLE)
+                                    && engine.isReadOnlyMode()) {
                                 throw CairoException.readOnlyAccess();
                             }
                             engine.getMetrics().pgWireMetrics().markStart();
@@ -1647,8 +1650,8 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     /**
      * Demote write-fence for the default-arm statements that carry no compiled Operation and so
-     * re-execute via engine.execute(sqlText) -- TRUNCATE, RENAME_TABLE, CREATE_VIEW, ALTER_VIEW,
-     * ALTER_STORAGE_POLICY, REFRESH_MAT_VIEW. Like executeDdlFenced, these externalize during execute()
+     * re-execute via engine.execute(sqlText) -- CREATE_VIEW, ALTER_VIEW, ALTER_STORAGE_POLICY,
+     * REFRESH_MAT_VIEW (TRUNCATE and RENAME_TABLE own their own role-switch fences). Like executeDdlFenced, these externalize during execute()
      * with no separable commit chokepoint, so the pre-execution gate in msgExecute is check-then-act: a
      * flip landing after that gate but during the re-compile/execute would otherwise run unfenced. Some
      * of these types have an eager EntCairoEngine acquire-gate backstop (getTableWriterAPI/rename/

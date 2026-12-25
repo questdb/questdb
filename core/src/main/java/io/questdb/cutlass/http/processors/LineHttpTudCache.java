@@ -124,6 +124,11 @@ public class LineHttpTudCache implements QuietCloseable {
             waitedNanos += nanos;
             checkClientConnected();
         }
+
+        @Override
+        public void onWaitedBudgetOnly(long nanos) {
+            waitedNanos += nanos;
+        }
     };
     private boolean committedAnyInLastBatch = false;
     private boolean distressed = false;
