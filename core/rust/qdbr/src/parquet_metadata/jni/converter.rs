@@ -32,6 +32,7 @@ use crate::parquet::qdb_metadata::extract_qdb_meta;
 use crate::parquet_read::decode_column::{decode_single_timestamp_value, reconstruct_descriptor};
 use crate::parquet_write::update::publish_parquet_meta_with_sync;
 use jni::objects::JClass;
+use jni::sys::jboolean;
 use jni::JNIEnv;
 use memmap2::Mmap;
 use parquet2::metadata::FileMetaData;
@@ -196,7 +197,8 @@ where
 }
 
 /// Stamps `seq_txn` as the base seqTxn of the `_pm` footer that describes `parquet_file_size`,
-/// appending a footer and committing it through the header. Throws a `CairoException` on error.
+/// appending a footer and committing it through the header (skipping fsync barriers when `sync` is
+/// `0`). Throws a `CairoException` on error.
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetMetadataWriter_setBaseSeqTxn(
     mut env: JNIEnv,
@@ -204,6 +206,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetMetad
     parquet_meta_fd: i32,
     parquet_file_size: i64,
     seq_txn: i64,
+    sync: jboolean,
 ) {
     let env = &mut env;
     if parquet_file_size < 0 || seq_txn < 0 {
@@ -217,21 +220,30 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetMetad
     }
     // Java owns the fd: ManuallyDrop keeps Rust from closing it.
     let mut file = ManuallyDrop::new(unsafe { File::from_raw_fd_i32(parquet_meta_fd) });
-    if let Err(mut err) = set_base_seq_txn(&mut file, parquet_file_size as u64, seq_txn) {
+    if let Err(mut err) = set_base_seq_txn(&mut file, parquet_file_size as u64, seq_txn, sync != 0)
+    {
         err.add_context("error in ParquetMetadataWriter.setBaseSeqTxn");
         err.into_cairo_exception().throw::<()>(env)
     }
 }
 
-fn set_base_seq_txn(file: &mut File, parquet_file_size: u64, seq_txn: i64) -> ParquetResult<()> {
+fn set_base_seq_txn(
+    file: &mut File,
+    parquet_file_size: u64,
+    seq_txn: i64,
+    sync: bool,
+) -> ParquetResult<()> {
     let seq_txn = SeqTxn::new(seq_txn);
-    append_footer(
+    append_footer_with_sync(
         file,
         parquet_file_size,
+        sync,
         |reader| reader.seq_txn() == Some(seq_txn),
         |update| {
             update.seq_txn(seq_txn);
         },
+        File::sync_data,
+        File::sync_all,
     )
 }
 
@@ -252,13 +264,21 @@ fn resolved_footer_size(offset: u64, crc_offset: usize) -> ParquetResult<u64> {
 }
 
 /// Appends a copy of the footer that describes `parquet_file_size`, changed by `update`, and commits
-/// it through the header. Appends nothing when `is_done` holds for that footer.
-fn append_footer(
+/// it through the header. Appends nothing when `is_done` holds for that footer; when `sync` is
+/// false (`CommitMode.NOSYNC`), skips all fsync barriers and returns immediately on replay.
+fn append_footer_with_sync<SD, SA>(
     file: &mut File,
     parquet_file_size: u64,
+    sync: bool,
     is_done: impl FnOnce(&ParquetMetaReader) -> bool,
     update: impl FnOnce(&mut ParquetMetaUpdateWriter),
-) -> ParquetResult<()> {
+    sync_data: SD,
+    sync_all: SA,
+) -> ParquetResult<()>
+where
+    SD: FnMut(&File) -> std::io::Result<()>,
+    SA: FnMut(&File) -> std::io::Result<()>,
+{
     // 1. Resolve the footer of `parquet_file_size` below the committed size the header holds.
     // SAFETY: Java holds the writer lock over the partition, and the map is dropped before any write.
     let mmap = unsafe { Mmap::map(&*file) }.map_err(ParquetError::from)?;
@@ -277,11 +297,15 @@ fn append_footer(
     let reader = ParquetMetaReader::from_file_size(&mmap[..], resolved_size)?;
     reader.verify_checksum()?;
 
-    // 2. A replay after the header write keeps the footer it finds. That write's final fsync may
-    // have failed and left the page clean: dirty it with the same bytes so this fsync reaches disk.
+    // 2. A replay after the header write keeps the footer it finds. In sync modes, that write's
+    // final fsync may have failed and left the page clean: dirty it with the same bytes so this
+    // fsync reaches disk. In NOSYNC mode, do zero writes and zero syncs.
     if is_done(&reader) {
         drop(mmap);
-        return publish_parquet_meta_with_sync(file, committed_size, true, false, File::sync_all);
+        if !sync {
+            return Ok(());
+        }
+        return publish_parquet_meta_with_sync(file, committed_size, true, false, sync_all);
     }
 
     // 3. Append the changed footer, preserving any newer footer past the resolved one.
@@ -292,13 +316,7 @@ fn append_footer(
     file.seek(SeekFrom::Start(committed_size))?;
     file.write_all(&append_bytes)
         .context("could not append _pm footer")?;
-    publish_parquet_meta_with_sync(
-        file,
-        new_parquet_meta_file_size,
-        true,
-        true,
-        File::sync_data,
-    )
+    publish_parquet_meta_with_sync(file, new_parquet_meta_file_size, sync, true, sync_data)
 }
 
 #[allow(clippy::explicit_auto_deref)]
@@ -843,13 +861,72 @@ mod tests {
                 .write(true)
                 .open(pm.path())
                 .unwrap();
-            set_base_seq_txn(&mut file, parquet_size, new).unwrap();
+            set_base_seq_txn(&mut file, parquet_size, new, true).unwrap();
             assert_eq!(stamp(&pm, parquet_size), Some(SeqTxn::new(new)));
             // A replay finds its own stamp and appends nothing.
             let len = std::fs::metadata(pm.path()).unwrap().len();
-            set_base_seq_txn(&mut file, parquet_size, new).unwrap();
+            set_base_seq_txn(&mut file, parquet_size, new, true).unwrap();
             assert_eq!(std::fs::metadata(pm.path()).unwrap().len(), len);
         }
+    }
+
+    #[test]
+    fn set_base_seq_txn_sync_flag_controls_fsync_and_replay_writes() {
+        use super::append_footer_with_sync;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. sync=false: appends and commits with 0 syncs; replay does 0 writes & 0 syncs
+        //    (succeeding even on a read-only fd).
+        let (pm, parquet_size) = write_pm(7);
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .open(pm.path())
+            .unwrap();
+        let data_syncs = AtomicUsize::new(0);
+        let all_syncs = AtomicUsize::new(0);
+        let run_stamp = |target: &mut File, seq: SeqTxn, sync: bool| {
+            append_footer_with_sync(
+                target,
+                parquet_size,
+                sync,
+                |r| r.seq_txn() == Some(seq),
+                |u| {
+                    u.seq_txn(seq);
+                },
+                |_| {
+                    data_syncs.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                |_| {
+                    all_syncs.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        };
+
+        let seq = SeqTxn::new(19);
+        run_stamp(&mut file, seq, false);
+        assert_eq!(stamp(&pm, parquet_size), Some(seq));
+        assert_eq!(data_syncs.load(Ordering::Relaxed), 0);
+        assert_eq!(all_syncs.load(Ordering::Relaxed), 0);
+
+        let mut read_only = File::open(pm.path()).unwrap();
+        run_stamp(&mut read_only, seq, false);
+        assert_eq!(data_syncs.load(Ordering::Relaxed), 0);
+        assert_eq!(all_syncs.load(Ordering::Relaxed), 0);
+
+        // 2. sync=true: append runs 2 sync_data barriers; replay runs 1 sync_all barrier.
+        let seq2 = SeqTxn::new(23);
+        run_stamp(&mut file, seq2, true);
+        assert_eq!(stamp(&pm, parquet_size), Some(seq2));
+        assert_eq!(data_syncs.load(Ordering::Relaxed), 2);
+        assert_eq!(all_syncs.load(Ordering::Relaxed), 0);
+
+        run_stamp(&mut file, seq2, true);
+        assert_eq!(data_syncs.load(Ordering::Relaxed), 2);
+        assert_eq!(all_syncs.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -863,11 +940,11 @@ mod tests {
             .open(pm.path())
             .unwrap();
 
-        set_base_seq_txn(&mut file, parquet_size, 7).unwrap();
+        set_base_seq_txn(&mut file, parquet_size, 7, true).unwrap();
         assert!(mark(&parquet_file, parquet_size, &pm) > 0);
         assert_eq!(stamp(&pm, parquet_size), Some(SeqTxn::new(7)));
 
-        set_base_seq_txn(&mut file, parquet_size, 8).unwrap();
+        set_base_seq_txn(&mut file, parquet_size, 8, true).unwrap();
         assert_eq!(stamp(&pm, parquet_size), Some(SeqTxn::new(8)));
         assert!(committed_footer_is_written_by_questdb(&read_pm(&pm)));
     }
@@ -889,7 +966,7 @@ mod tests {
             .open(pm.path())
             .unwrap();
 
-        set_base_seq_txn(&mut file, parquet_size, 7).unwrap();
+        set_base_seq_txn(&mut file, parquet_size, 7, true).unwrap();
 
         assert_eq!(std::fs::read(pm.path()).unwrap(), bytes);
     }
@@ -901,14 +978,14 @@ mod tests {
 
         // A read-only handle fsyncs fine on Linux but cannot dirty the header page.
         let mut read_only = File::open(pm.path()).unwrap();
-        assert!(set_base_seq_txn(&mut read_only, parquet_size, 7).is_err());
+        assert!(set_base_seq_txn(&mut read_only, parquet_size, 7, true).is_err());
 
         let mut file = File::options()
             .read(true)
             .write(true)
             .open(pm.path())
             .unwrap();
-        set_base_seq_txn(&mut file, parquet_size, 7).unwrap();
+        set_base_seq_txn(&mut file, parquet_size, 7, true).unwrap();
         assert_eq!(std::fs::read(pm.path()).unwrap(), bytes);
     }
 
@@ -920,7 +997,7 @@ mod tests {
             .write(true)
             .open(pm.path())
             .unwrap();
-        assert!(set_base_seq_txn(&mut file, parquet_size + 1, 9).is_err());
+        assert!(set_base_seq_txn(&mut file, parquet_size + 1, 9, true).is_err());
         assert_eq!(stamp(&pm, parquet_size), Some(SeqTxn::new(7)));
     }
 

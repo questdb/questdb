@@ -1085,7 +1085,7 @@ public class ParquetPartitionCompactionTest extends AbstractCairoTest {
                     final long fd = ff.openRW(path.$(), CairoConfiguration.O_NONE);
                     Assert.assertTrue(fd > -1);
                     try {
-                        ParquetMetadataWriter.setBaseSeqTxn(Files.toOsFd(fd), tx.getPartitionParquetFileSize(partitionIndex), sealSeqTxn);
+                        ParquetMetadataWriter.setBaseSeqTxn(Files.toOsFd(fd), tx.getPartitionParquetFileSize(partitionIndex), sealSeqTxn, true);
                     } finally {
                         ff.close(fd);
                     }

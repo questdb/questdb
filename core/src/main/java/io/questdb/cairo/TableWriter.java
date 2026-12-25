@@ -7872,7 +7872,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             return false;
         }
         try {
-            ParquetMetadataWriter.setBaseSeqTxn(Files.toOsFd(parquetMetaFd), parquetFileSize, seqTxn);
+            ParquetMetadataWriter.setBaseSeqTxn(
+                    Files.toOsFd(parquetMetaFd),
+                    parquetFileSize,
+                    seqTxn,
+                    getFlushCommitMode() != CommitMode.NOSYNC
+            );
             return true;
         } catch (CairoException e) {
             LOG.error().$("could not stamp parquet metadata file [path=").$(path).$(", msg=").$safe(e.getFlyweightMessage()).I$();
@@ -23550,21 +23555,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
 
         // 2. Write it to the staged copy.
-        final int stagedDirLen = other.size();
-        other.concat(PARQUET_METADATA_FILE_NAME);
-        final long parquetMetaFd = ff.openRW(other.$(), CairoConfiguration.O_NONE);
-        try {
-            if (parquetMetaFd < 0) {
-                throw CairoException.critical(ff.errno())
-                        .put("could not open staged parquet compaction metadata [path=").put(other).put(']');
-            }
-            ParquetMetadataWriter.setBaseSeqTxn(Files.toOsFd(parquetMetaFd), newParquetFileSize, seqTxn);
-        } finally {
-            if (parquetMetaFd > -1) {
-                ff.close(parquetMetaFd);
-            }
-            other.trimTo(stagedDirLen);
-        }
+        stampParquetSeqTxn(other.size(), newParquetFileSize, seqTxn);
     }
 
     /**
@@ -23580,7 +23571,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         .put("could not open parquet metadata to stamp it [path=").put(other).put(']');
             }
             try {
-                ParquetMetadataWriter.setBaseSeqTxn(Files.toOsFd(parquetMetaFd), parquetFileSize, seqTxn);
+                ParquetMetadataWriter.setBaseSeqTxn(
+                        Files.toOsFd(parquetMetaFd),
+                        parquetFileSize,
+                        seqTxn,
+                        getFlushCommitMode() != CommitMode.NOSYNC
+                );
             } finally {
                 ff.close(parquetMetaFd);
             }

@@ -575,7 +575,7 @@ public class Mig941Test extends AbstractCairoTest {
                 TableUtils.setPathForParquetPartitionMetadata(path, ColumnType.TIMESTAMP, PartitionBy.DAY, partitionTs, partitionNameTxn);
                 final long fd = ff.openRW(path.$(), CairoConfiguration.O_NONE);
                 try {
-                    ParquetMetadataWriter.setBaseSeqTxn(toOsFd(fd), parquetFileSize, 777);
+                    ParquetMetadataWriter.setBaseSeqTxn(toOsFd(fd), parquetFileSize, 777, true);
                 } finally {
                     ff.close(fd);
                 }
