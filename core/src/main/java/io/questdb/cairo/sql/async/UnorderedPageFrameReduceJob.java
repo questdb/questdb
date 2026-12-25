@@ -75,7 +75,7 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
             SqlExecutionCircuitBreakerWrapper circuitBreaker,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        return consumeQueue(-1, queue, subSeq, record, circuitBreaker, stealingFrameSequence, null);
+        return consumeQueue(-1, queue, subSeq, record, circuitBreaker, stealingFrameSequence, null, false);
     }
 
     static boolean consumeQueue(
@@ -84,9 +84,10 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
             PageFrameMemoryRecord record,
             SqlExecutionCircuitBreakerWrapper circuitBreaker,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence,
-            @Nullable PageFrameReduceDispatcher dispatcher
+            @Nullable PageFrameReduceDispatcher dispatcher,
+            boolean isDispatching
     ) {
-        return consumeQueue(-1, queue, subSeq, record, circuitBreaker, stealingFrameSequence, dispatcher);
+        return consumeQueue(-1, queue, subSeq, record, circuitBreaker, stealingFrameSequence, dispatcher, isDispatching);
     }
 
     @Override
@@ -122,7 +123,8 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                 record,
                 circuitBreaker,
                 null,
-                null
+                null,
+                false
         ));
     }
 
@@ -133,7 +135,8 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
             PageFrameMemoryRecord record,
             SqlExecutionCircuitBreakerWrapper circuitBreaker,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence,
-            @Nullable PageFrameReduceDispatcher dispatcher
+            @Nullable PageFrameReduceDispatcher dispatcher,
+            boolean isDispatching
     ) {
         boolean hasRetriedOwnerClaim = false;
         do {
@@ -176,8 +179,13 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                         if (next < 0) {
                             break;
                         }
-                        final boolean isForeignSteal = stealingFrameSequence != null && stealingFrameSequence != frameSequence;
-                        if (isForeignSteal || (laneRowBudget > 0 && laneRows >= laneRowBudget)) {
+                        final boolean isOwnSteal = stealingFrameSequence == frameSequence;
+                        final boolean isForeignSteal = stealingFrameSequence != null && !isOwnSteal;
+                        final boolean shouldHandoff = isForeignSteal
+                                || (isOwnSteal
+                                ? isDispatching || !AbstractPageFrameSequence.isStealingAllowed()
+                                : laneRowBudget > 0 && laneRows >= laneRowBudget);
+                        if (shouldHandoff) {
                             if (dispatcher != null) {
                                 if (dispatcher.tryLaunchUnorderedLaneTask(workerId, frameSequence, next)) {
                                     break;

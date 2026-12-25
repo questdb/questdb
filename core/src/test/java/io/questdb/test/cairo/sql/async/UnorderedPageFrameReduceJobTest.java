@@ -94,6 +94,192 @@ public class UnorderedPageFrameReduceJobTest extends AbstractCairoTest {
         assertLaneChainingOrder(WorkerPoolMode.LEGACY);
     }
 
+    @Test
+    public void testLanedReduceLocallyAndHelperPermits() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 4);
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool("lanePermits", 2, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+            pool.start(LOG);
+            try (
+                    SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 2)
+                            .with(securityContext, bindVariableService, null, -1, circuitBreaker)
+            ) {
+                ctx.initNow();
+                engine.execute("CREATE TABLE lane_perm_t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                engine.execute(
+                        "INSERT INTO lane_perm_t SELECT timestamp_sequence('2025-01-01', 3_600_000_000L), x::INT FROM long_sequence(120)",
+                        ctx
+                );
+                final int laneCount = 5;
+                // Case 1: 0 permits -> every lane runs via reduceLocally() with hasLanes() == true.
+                // Case 2: 2 permits -> lanes 0..1 take helper permits (helperPermitFrameLo == 0 < laneCount)
+                // and release them on lane end, while lanes 2..4 run via reduceLocally().
+                for (int maxPermits : new int[]{0, 2}) {
+                    final AtomicInteger acquired = new AtomicInteger();
+                    final AtomicInteger released = new AtomicInteger();
+                    final FiberDispatchContext limitedContext = new FiberDispatchContext() {
+                        @Override
+                        public boolean isParallelWorkLimited() {
+                            return true;
+                        }
+
+                        @Override
+                        public void releaseHelperPermit() {
+                            released.incrementAndGet();
+                        }
+
+                        @Override
+                        public boolean tryAcquireHelperPermit() {
+                            while (true) {
+                                final int cur = acquired.get();
+                                if (cur >= maxPermits) {
+                                    return false;
+                                }
+                                if (acquired.compareAndSet(cur, cur + 1)) {
+                                    return true;
+                                }
+                            }
+                        }
+                    };
+                    final IntList[] laneHistory = new IntList[laneCount];
+                    for (int i = 0; i < laneCount; i++) {
+                        laneHistory[i] = new IntList();
+                    }
+                    try (
+                            RecordCursorFactory base = engine.select("SELECT * FROM lane_perm_t", ctx);
+                            UnorderedPageFrameSequence<StatefulAtom> sequence = new UnorderedPageFrameSequence<>(
+                                    engine,
+                                    configuration,
+                                    engine.getMessageBus(),
+                                    new StatefulAtom() {
+                                    },
+                                    (_, _, frameIndex, _, _, _) -> laneHistory[frameIndex % laneCount].add(frameIndex),
+                                    2
+                            ) {
+                                @Override
+                                public FiberDispatchContext getDispatchContext() {
+                                    return limitedContext;
+                                }
+                            }
+                    ) {
+                        sequence.setLaneCount(laneCount);
+                        sequence.of(base, ctx, ORDER_ASC);
+                        sequence.prepareForDispatch();
+                        final int totalFrames = sequence.getFrameCount();
+                        Assert.assertTrue(totalFrames > laneCount * 3);
+                        sequence.dispatchAndAwait();
+                        sequence.reset();
+
+                        Assert.assertEquals(maxPermits, acquired.get());
+                        Assert.assertEquals(acquired.get(), released.get());
+                        int seen = 0;
+                        for (int lane = 0; lane < laneCount; lane++) {
+                            int expectedFrame = lane;
+                            for (int j = 0, n = laneHistory[lane].size(); j < n; j++) {
+                                Assert.assertEquals(expectedFrame, laneHistory[lane].getQuick(j));
+                                expectedFrame += laneCount;
+                                seen++;
+                            }
+                            Assert.assertTrue(expectedFrame >= totalFrames);
+                        }
+                        Assert.assertEquals(totalFrames, seen);
+                    }
+                }
+            } finally {
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
+    public void testOwnerKeepsOwnLaneAcrossFramesInFiberHostMode() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
+        assertMemoryLeak(() -> {
+            final int workers = 2;
+            final int laneCount = workers + 1;
+            final WorkerPool pool = new TestWorkerPool("ownerLane", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+            pool.start(LOG);
+            try (
+                    SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, workers)
+                            .with(securityContext, bindVariableService, null, -1, circuitBreaker)
+            ) {
+                ctx.initNow();
+                engine.execute("CREATE TABLE owner_lane_t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                engine.execute(
+                        "INSERT INTO owner_lane_t SELECT timestamp_sequence('2025-01-01', 60_000_000L), x::INT FROM long_sequence(300)",
+                        ctx
+                );
+                final CountDownLatch ownerClaimedFirstFrame = new CountDownLatch(1);
+                final AtomicInteger ownerFrames = new AtomicInteger();
+                final IntList[] laneHistory = new IntList[laneCount];
+                for (int i = 0; i < laneCount; i++) {
+                    laneHistory[i] = new IntList();
+                }
+
+                try (
+                        RecordCursorFactory base = engine.select("SELECT * FROM owner_lane_t", ctx);
+                        UnorderedPageFrameSequence<StatefulAtom> sequence = new UnorderedPageFrameSequence<>(
+                                engine,
+                                configuration,
+                                engine.getMessageBus(),
+                                new StatefulAtom() {
+                                },
+                                (workerId, _, frameIndex, _, _, _) -> {
+                                    if (workerId == -1) {
+                                        ownerFrames.incrementAndGet();
+                                        ownerClaimedFirstFrame.countDown();
+                                    } else if (frameIndex < laneCount) {
+                                        try {
+                                            ownerClaimedFirstFrame.await(5, TimeUnit.SECONDS);
+                                        } catch (InterruptedException e) {
+                                            Thread.currentThread().interrupt();
+                                        }
+                                    }
+                                    laneHistory[frameIndex % laneCount].add(frameIndex);
+                                },
+                                workers
+                        )
+                ) {
+                    sequence.setLaneCount(laneCount);
+                    sequence.of(base, ctx, ORDER_ASC);
+                    sequence.prepareForDispatch();
+                    final int totalFrames = sequence.getFrameCount();
+                    Assert.assertEquals(30, totalFrames);
+                    sequence.dispatchAndAwait();
+                    sequence.reset();
+
+                    // Each lane has 10 full-budget frames. Owner must keep reducing every lane it claims
+                    // across all 10 frames instead of handing off after 1 frame and parking (which would
+                    // cap ownerFrames at <= laneCount = 3).
+                    final int framesPerLane = totalFrames / laneCount;
+                    Assert.assertTrue(
+                            "expected owner to reduce at least one full lane (" + framesPerLane + " frames), got " + ownerFrames.get(),
+                            ownerFrames.get() >= framesPerLane
+                    );
+                    Assert.assertEquals(
+                            "expected owner to finish every lane it claimed without mid-lane handoff, got " + ownerFrames.get(),
+                            0,
+                            ownerFrames.get() % framesPerLane
+                    );
+                    for (int lane = 0; lane < laneCount; lane++) {
+                        int expectedFrame = lane;
+                        for (int j = 0, n = laneHistory[lane].size(); j < n; j++) {
+                            Assert.assertEquals(expectedFrame, laneHistory[lane].getQuick(j));
+                            expectedFrame += laneCount;
+                        }
+                        Assert.assertTrue(expectedFrame >= totalFrames);
+                    }
+                }
+            } finally {
+                pool.halt();
+            }
+        });
+    }
+
     private void assertLaneChainingOrder(WorkerPoolMode mode) throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 4);

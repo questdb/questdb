@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
+import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.std.Misc;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -82,6 +83,8 @@ public class ViewGroupByBenchmark {
     // false for a revision that aggregates the workload on one thread: setUp() fails on any other plan
     @Param({"true"})
     public boolean parallel;
+    @Param({"fiber"})
+    public String poolMode;
     @Param({"1000", "2000000"})
     public int rowCount;
     @Param({"4"})
@@ -139,10 +142,20 @@ public class ViewGroupByBenchmark {
                 }
             };
             engine = new CairoEngine(configuration);
+            final WorkerPoolMode workerPoolMode = switch (poolMode) {
+                case "legacy" -> WorkerPoolMode.LEGACY;
+                case "fiber" -> WorkerPoolMode.FIBER_HOST;
+                default -> throw new IllegalArgumentException("unknown pool mode: " + poolMode);
+            };
             workerPool = new WorkerPool(new WorkerPoolConfiguration() {
                 @Override
                 public int getWorkerCount() {
                     return workers;
+                }
+
+                @Override
+                public WorkerPoolMode getWorkerPoolMode() {
+                    return workerPoolMode;
                 }
             });
             WorkerPoolUtils.setupQueryJobs(workerPool, engine, true);

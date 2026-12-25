@@ -168,7 +168,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             if (doneLatch.done(queuedCount)) {
                 break;
             }
-            if (isStealing && stealWork()) {
+            if (isStealing && stealWork(false)) {
                 workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
                 isStealing = isStealingAllowed();
             } else if (canPark) {
@@ -350,7 +350,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                             }
                             if (dispatcher != null) {
                                 workStealingStrategy.onBeforeDirectSteal();
-                                if (!stealWork()) {
+                                if (!stealWork(true)) {
                                     if (!isUninterruptible
                                             && hasCircuitBreakerInterruptionBeenSuperseded(
                                             workStealCircuitBreaker,
@@ -377,7 +377,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                                 continue;
                             }
                             if (workStealingStrategy.shouldSteal(localCount)) {
-                                if (stealWork()) {
+                                if (stealWork(true)) {
                                     workStealCircuitBreaker.init(sqlExecutionContext.getCircuitBreaker());
                                     isStealing = isStealingAllowed();
                                 } else if (isFiberSuspendable) {
@@ -418,7 +418,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             }
             if (isStealing) {
                 workStealingStrategy.onBeforeDirectSteal();
-                if (stealWork()) {
+                if (stealWork(false)) {
                     workStealCircuitBreaker.init(circuitBreaker);
                     isStealing = isStealingAllowed();
                     continue;
@@ -438,7 +438,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             if (doneLatch.done(queued)) {
                 break;
             }
-            if (isStealing && stealWork()) {
+            if (isStealing && stealWork(false)) {
                 workStealCircuitBreaker.init(circuitBreaker);
                 isStealing = isStealingAllowed();
             } else if (canPark) {
@@ -855,7 +855,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         }
     }
 
-    private boolean stealWork() {
+    private boolean stealWork(boolean isDispatching) {
         // N.B. consumeQueue may process a task from any UnorderedPageFrameSequence,
         // not just this one, which will re-initialize localRecord and the circuit
         // breaker wrapper for the foreign sequence. Callers must not assume their
@@ -868,7 +868,8 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                 localRecord,
                 workStealCircuitBreaker,
                 this,
-                dispatcher
+                dispatcher,
+                isDispatching
         );
         return !isEmpty;
     }
