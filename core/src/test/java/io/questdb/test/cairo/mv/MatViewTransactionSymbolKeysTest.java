@@ -56,6 +56,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -845,7 +846,10 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
                         final CyclicBarrier startBarrier = new CyclicBarrier(2);
                         final CountDownLatch doneLatch = new CountDownLatch(1);
                         final AtomicBoolean isDone = new AtomicBoolean();
+                        final AtomicInteger reclaimAttempts = new AtomicInteger();
                         final AtomicReference<Throwable> workerError = new AtomicReference<>();
+                        // Exceeds the 8,192-byte tracker limit so every attempt triggers MemoryTracker.reclaim().
+                        final long overLimitBytes = 9_216;
 
                         final Thread reclaimerThread = new Thread(() -> {
                             try {
@@ -853,14 +857,15 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
                                 while (!isDone.get()) {
                                     long ptr = 0;
                                     try {
-                                        ptr = Unsafe.malloc(7_168, MemoryTag.NATIVE_DEFAULT, tracker);
+                                        ptr = Unsafe.malloc(overLimitBytes, MemoryTag.NATIVE_DEFAULT, tracker);
                                     } catch (CairoException e) {
                                         if (!CairoException.isCairoOomError(e)) {
                                             throw e;
                                         }
+                                        reclaimAttempts.incrementAndGet();
                                     } finally {
                                         if (ptr != 0) {
-                                            Unsafe.free(ptr, 7_168, MemoryTag.NATIVE_DEFAULT, tracker);
+                                            Unsafe.free(ptr, overLimitBytes, MemoryTag.NATIVE_DEFAULT, tracker);
                                         }
                                     }
                                 }
@@ -873,7 +878,7 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
                         reclaimerThread.start();
                         try {
                             startBarrier.await(10, TimeUnit.SECONDS);
-                            for (int iter = 0; iter < 2_000; iter++) {
+                            for (int iter = 0; iter < 10_000; iter++) {
                                 MatViewColumnMapping.prepareSymbolTranslation(copier, cursor, walWriter, cache, tracker);
                                 MatViewColumnMapping.resetSymbolTranslation(copier);
                                 cache.close();
@@ -886,6 +891,7 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
                         if (workerError.get() != null) {
                             throw new AssertionError("worker thread failed", workerError.get());
                         }
+                        Assert.assertTrue("expected concurrent reclaim attempts", reclaimAttempts.get() > 0);
                         Assert.assertEquals(0, tracker.getUsed());
                         Assert.assertEquals(0, tracker.getReclaimerCount());
                     }
