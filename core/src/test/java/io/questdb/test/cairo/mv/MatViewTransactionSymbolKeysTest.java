@@ -1290,8 +1290,9 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
                     final long txKeysBytes = tracker.getUsed();
                     Assert.assertTrue("expected TransactionKeys to allocate below 64 KiB threshold", txKeysBytes > 0 && txKeysBytes < 65_536);
 
-                    // Reserve baseline memory so a worker allocation of requestBytes requires txKeysBytes to be published.
-                    final long headroomBeforeFree = 4_096;
+                    // Reserve baseline memory so a worker allocation of requestBytes (>= 64 KiB Resource Group threshold)
+                    // forces enforced limit checking and requires txKeysBytes to be published.
+                    final long headroomBeforeFree = 65_536;
                     final long requestBytes = headroomBeforeFree + txKeysBytes - 512;
                     baselineSize = limit - txKeysBytes - headroomBeforeFree;
                     baselinePtr = Unsafe.malloc(baselineSize, MemoryTag.NATIVE_DEFAULT, tracker);
@@ -1346,20 +1347,77 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
                     cache.close();
                     Assert.assertEquals(baselineSize, tracker.getUsed());
                     assertWorkerAllocationSucceeds(tracker, requestBytes2);
+
+                    // 3) Re-populate TransactionKeys and verify reclaimTransactionKeys() on a worker thread
+                    // publishes its Resource Group credit before returning from reclaim().
+                    Unsafe.free(baselinePtr, baselineSize, MemoryTag.NATIVE_DEFAULT, tracker);
+                    baselinePtr = 0;
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        MatViewColumnMapping.prepareSymbolTranslation(copier, cursor, walWriter, cache, tracker);
+                        try {
+                            while (cursor.hasNext()) {
+                                final TableWriter.Row row = walWriter.newRow(cursor.getRecord().getTimestamp(0));
+                                copier.copy(sqlExecutionContext, cursor.getRecord(), row);
+                                row.append();
+                            }
+                        } finally {
+                            MatViewColumnMapping.resetSymbolTranslation(copier);
+                        }
+                    }
+                    MemoryTracker.publishResourceMemoryCurrentThread();
+                    final long txKeysBytes3 = tracker.getUsed();
+                    Assert.assertTrue("expected TransactionKeys to allocate below 64 KiB threshold", txKeysBytes3 > 0 && txKeysBytes3 < 65_536);
+                    Assert.assertEquals(1, tracker.getReclaimerCount());
+
+                    baselineSize = limit - txKeysBytes3 - headroomBeforeFree;
+                    baselinePtr = Unsafe.malloc(baselineSize, MemoryTag.NATIVE_DEFAULT, tracker);
+                    MemoryTracker.publishResourceMemoryCurrentThread();
+
+                    final long expectedUsedAfterReclaim = baselineSize;
+                    final AtomicReference<Throwable> reclaimError = new AtomicReference<>();
+                    final Thread worker = new Thread(() -> {
+                        try {
+                            try {
+                                Unsafe.malloc(limit, MemoryTag.NATIVE_DEFAULT, tracker);
+                                Assert.fail("expected Resource Group limit OOM");
+                            } catch (CairoException e) {
+                                Assert.assertTrue(CairoException.isCairoOomError(e));
+                            }
+                            // Before this worker detaches its TLS, reclaimTransactionKeys() must have published
+                            // the freed TransactionKeys credit so tracker.getUsed() drops to baselineSize.
+                            Assert.assertEquals(0, tracker.getReclaimerCount());
+                            Assert.assertEquals(expectedUsedAfterReclaim, tracker.getUsed());
+                        } catch (Throwable th) {
+                            reclaimError.set(th);
+                        } finally {
+                            MemoryTracker.detachResourceMemoryCurrentThread();
+                        }
+                    });
+                    worker.start();
+                    worker.join(10_000);
+                    Assert.assertFalse("worker thread timed out", worker.isAlive());
+                    if (reclaimError.get() != null) {
+                        throw new AssertionError("worker reclaim assertion failed", reclaimError.get());
+                    }
+                    walWriter.rollback();
+                    cache.close();
                 }
             } finally {
-                if (baselinePtr != 0) {
-                    Unsafe.free(baselinePtr, baselineSize, MemoryTag.NATIVE_DEFAULT, tracker);
-                }
                 try {
+                    if (baselinePtr != 0) {
+                        Unsafe.free(baselinePtr, baselineSize, MemoryTag.NATIVE_DEFAULT, tracker);
+                    }
                     if (isResourceMemoryConfigured) {
                         tracker.detachAndClearResourceMemory();
                     }
                 } finally {
-                    tracker.destroy();
+                    try {
+                        tracker.destroy();
+                    } finally {
+                        Unsafe.free(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+                        Unsafe.free(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+                    }
                 }
-                Unsafe.free(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
-                Unsafe.free(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
             }
         });
     }
@@ -1487,11 +1545,6 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
         );
     }
 
-    private static void copyBaseToTarget(WalWriter walWriter, MatViewSymbolTranslationCache cache) throws SqlException {
-        copyToTarget("SELECT ts, sym, v AS total FROM base", walWriter, cache);
-    }
-
-    // Copies the rows as copyBaseToTarget() does, and fails every allocation from the given row on.
     private static void assertWorkerAllocationSucceeds(MemoryTracker tracker, long bytes) throws Exception {
         final AtomicReference<Throwable> error = new AtomicReference<>();
         final Thread worker = new Thread(() -> {
@@ -1515,6 +1568,11 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
         }
     }
 
+    private static void copyBaseToTarget(WalWriter walWriter, MatViewSymbolTranslationCache cache) throws SqlException {
+        copyToTarget("SELECT ts, sym, v AS total FROM base", walWriter, cache);
+    }
+
+    // Copies the rows as copyBaseToTarget() does, and fails every allocation from the given row on.
     private static void copyBaseToTargetWithoutMemoryFrom(
             int rowIndex,
             WalWriter walWriter,
@@ -1657,9 +1715,10 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
             reclaimerThread.start();
 
             int crossThreadReclaims = 0;
+            boolean isCommitted = false;
             try {
                 startBarrier.await(10, TimeUnit.SECONDS);
-                for (int iter = 0; iter < minIterations || (crossThreadReclaims == 0 && iter < maxIterations); iter++) {
+                for (int iter = 0; iter < maxIterations; iter++) {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         MatViewColumnMapping.prepareSymbolTranslation(copier, cursor, walWriter, cache, tracker);
                         try {
@@ -1674,15 +1733,19 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
                     }
                     // The owner thread holds isOwnerUsingTransactionKeys=true during every allocation it makes,
                     // so only reclaimerThread can unregister the reclaimer before cache.close().
-                    if (tracker.getReclaimerCount() == 0) {
+                    final boolean isReclaimedThisIter = tracker.getReclaimerCount() == 0;
+                    if (isReclaimedThisIter) {
                         crossThreadReclaims++;
                     }
                     if (colMaxBytes > 0) {
                         Assert.assertTrue("expected ColumnCache hits in MODE_CACHED_TRANSLATE", cache.getHitCount() > 0);
                     }
-                    final boolean isFinalCommit = iter >= minIterations - 1 && crossThreadReclaims > 0;
+                    // Commit only an iteration that actually experienced concurrent cross-thread reclamation
+                    // so assertSqlCursors below verifies the symbol rows of a reclaimed transaction.
+                    final boolean isFinalCommit = isReclaimedThisIter && iter >= minIterations - 1;
                     if (isFinalCommit) {
                         walWriter.commit();
+                        isCommitted = true;
                     } else {
                         walWriter.rollback();
                     }
@@ -1701,6 +1764,7 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
                 throw new AssertionError("worker thread failed", workerError.get());
             }
             Assert.assertTrue("expected concurrent cross-thread reclamation", crossThreadReclaims > 0);
+            Assert.assertTrue("expected committed iteration with concurrent cross-thread reclamation", isCommitted);
             Assert.assertEquals(0, tracker.getUsed());
             Assert.assertEquals(0, tracker.getReclaimerCount());
         }
@@ -1752,8 +1816,11 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
         }
 
         void detachAndClearResourceMemory() {
-            closeResourceMemory();
-            clearResourceMemory();
+            try {
+                closeResourceMemory();
+            } finally {
+                clearResourceMemory();
+            }
         }
 
         void setLimit(long limit) {
