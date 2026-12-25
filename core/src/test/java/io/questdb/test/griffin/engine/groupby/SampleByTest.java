@@ -7798,10 +7798,11 @@ public class SampleByTest extends AbstractCairoTest {
                             2024-10-27T01:00:00.000000Z\tC\t6.0\t6.0\t6.0\t1
                             2024-10-27T05:00:00.000000Z\tB\t4.0\t4.0\t4.0\t1
                             """);
-            assertQuery("SELECT ts, sum(v), first(v), last(v), count() FROM (SELECT * FROM fa1 ORDER BY ts) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+            assertQuery("SELECT ts, sum(v), first(v), last(v), count() FROM (SELECT * FROM fa1 LIMIT 1_000_000) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
+                    .withPlanContaining("Sample By\n")
                     .returns("""
                             ts\tsum\tfirst\tlast\tcount
                             2024-10-26T21:00:00.000000Z\t1.0\t1.0\t1.0\t1
@@ -7829,10 +7830,11 @@ public class SampleByTest extends AbstractCairoTest {
                             2024-10-27T01:00:00.000000Z\tB\t11.0\t3.0\t8.0\t2
                             2024-10-27T05:00:00.000000Z\tB\t4.0\t4.0\t4.0\t1
                             """);
-            assertQuery("SELECT ts, sum(v), first(v), last(v), count() FROM (SELECT * FROM fa2 ORDER BY ts) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+            assertQuery("SELECT ts, sum(v), first(v), last(v), count() FROM (SELECT * FROM fa2 LIMIT 1_000_000) SAMPLE BY 1h ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
+                    .withPlanContaining("Sample By\n")
                     .returns("""
                             ts\tsum\tfirst\tlast\tcount
                             2024-10-26T21:00:00.000000Z\t1.0\t1.0\t1.0\t1
@@ -28580,13 +28582,22 @@ public class SampleByTest extends AbstractCairoTest {
                 .sizeMayVary()
                 .withPlanContaining(groupByPlan)
                 .returns(expectedGroupBy);
-        assertQuery(select + " FROM (SELECT * FROM t WHERE v > 0" + (isSubQueryStreamed ? " ORDER BY ts)" : ")") + sampleBy + " LIMIT 100")
+        assertQuery(select + " FROM (SELECT * FROM t WHERE v > 0)" + sampleBy + " LIMIT 100")
                 .noLeakCheck()
                 .timestamp("ts")
                 .inferRandomAccess()
                 .sizeMayVary()
-                .withPlanContaining("Sample By\n")
-                .returns(expectedCursor);
+                .withPlanContaining(isSubQueryStreamed ? "Stream Group By workers:" : "Sample By\n")
+                .returns(isSubQueryStreamed ? expectedGroupBy : expectedCursor);
+        if (isSubQueryStreamed) {
+            assertQuery(select + " FROM (SELECT * FROM t WHERE v > 0 ORDER BY ts)" + sampleBy + " LIMIT 100")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .withPlanContaining("Sample By\n")
+                    .returns(expectedCursor);
+        }
     }
 
     // Asserts a statement without FILL on the SAMPLE BY cursor path over table nb, sorted so that the rows with a NULL

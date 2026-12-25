@@ -88,7 +88,8 @@ public class ViewGroupByBenchmark {
     public int workers;
     @Param({
             "keyed", "renamed_keyed", "renamed_unkeyed", "renamed_keyed_wide", "subquery_arg",
-            "sample_by", "keyed_sample_by", "keyed_sample_by_wide", "renamed_sample_by", "sample_by_limit"
+            "sample_by", "keyed_sample_by", "keyed_sample_by_wide", "renamed_sample_by", "sample_by_limit",
+            "sample_by_limit_case8"
     })
     public String workload;
     private int[] columnTypes;
@@ -154,6 +155,7 @@ public class ViewGroupByBenchmark {
                     + "timestamp(ts) partition by day", context);
             engine.execute("create view v_trades as (select ts, sym, d, id from trades where v % 7 <> 0)", context);
             engine.execute("create view v_renamed as (select ts event_ts, sym instrument, d price, id trade_id from trades where v % 7 <> 0)", context);
+            engine.execute("create view v_unfiltered as (select ts, sym, d, id from trades)", context);
             final String query = switch (workload) {
                 case "keyed" -> "select sym, count(*), sum(d), avg(d) from v_trades";
                 case "renamed_keyed" -> "select instrument, count(*), sum(price), avg(price) from v_renamed";
@@ -167,6 +169,16 @@ public class ViewGroupByBenchmark {
                 case "renamed_sample_by" ->
                         "select event_ts, count(*), sum(price), avg(price) from v_renamed sample by 1m";
                 case "sample_by_limit" -> "select ts, count(*), sum(d) from v_trades sample by 1m limit 3";
+                case "sample_by_limit_case8" -> "select ts, "
+                        + "sum(case when id % 8 = 0 then d else 0 end), "
+                        + "sum(case when id % 8 = 1 then d else 0 end), "
+                        + "sum(case when id % 8 = 2 then d else 0 end), "
+                        + "sum(case when id % 8 = 3 then d else 0 end), "
+                        + "sum(case when id % 8 = 4 then d else 0 end), "
+                        + "sum(case when id % 8 = 5 then d else 0 end), "
+                        + "sum(case when id % 8 = 6 then d else 0 end), "
+                        + "sum(case when id % 8 = 7 then d else 0 end) "
+                        + "from v_unfiltered sample by 1s limit 3";
                 default -> throw new IllegalArgumentException("unknown workload: " + workload);
             };
             factory = compiler.compile(query, context).getRecordCursorFactory();
@@ -177,8 +189,9 @@ public class ViewGroupByBenchmark {
                 final String line = plan.getLine(i).toString();
                 isParallel |= line.contains("Async") && line.contains("Group By");
             }
-            if (isParallel != parallel) {
-                throw new IllegalStateException("unexpected plan [parallel=" + isParallel + "]: " + plan.getSink());
+            final boolean expectParallel = parallel && !workload.startsWith("keyed_sample_by");
+            if (isParallel != expectParallel) {
+                throw new IllegalStateException("unexpected plan [parallel=" + isParallel + ", expected=" + expectParallel + "]: " + plan.getSink());
             }
             columnTypes = new int[factory.getMetadata().getColumnCount()];
             for (int i = 0; i < columnTypes.length; i++) {

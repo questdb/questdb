@@ -748,7 +748,7 @@ public class SampleByCursorTest extends AbstractCairoTest {
                         """);
             }
             assertRowsOnly(
-                    "SELECT ts,sum(v) FROM (SELECT * FROM lp_sample_cursor ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 1h FROM '2024-01-01T00:15:00' TO '2024-01-01T04:00:00'",
+                    "SELECT ts,sum(v) FROM (SELECT * FROM lp_sample_cursor) TIMESTAMP(ts) SAMPLE BY 1h FROM '2024-01-01T00:15:00' TO '2024-01-01T04:00:00'",
                     """
                             ts	sum
                             2024-01-01T00:15:00.000000Z	4.0
@@ -757,7 +757,7 @@ public class SampleByCursorTest extends AbstractCairoTest {
                             """
             );
             assertRowsOnly(
-                    "SELECT ts,sum(v) FROM (SELECT * FROM lp_sample_cursor WHERE id>0 ORDER BY ts) SAMPLE BY 1h FROM '2024-01-01T00:15:00' TO '2024-01-01T04:00:00'",
+                    "SELECT ts,sum(v) FROM (SELECT * FROM lp_sample_cursor WHERE id>0) SAMPLE BY 1h FROM '2024-01-01T00:15:00' TO '2024-01-01T04:00:00'",
                     """
                             ts	sum
                             2024-01-01T00:15:00.000000Z	4.0
@@ -790,10 +790,10 @@ public class SampleByCursorTest extends AbstractCairoTest {
             createRows("lp_sample_cursor", "TIMESTAMP");
             final String[] sources = {
                     "SELECT ts, sum(v) FROM lp_sample_cursor",
-                    "SELECT ts, sum(v) FROM (SELECT * FROM lp_sample_cursor ORDER BY ts)",
-                    "WITH c AS (SELECT * FROM lp_sample_cursor ORDER BY ts) SELECT ts, sum(v) FROM c"
+                    "SELECT ts, sum(v) FROM (SELECT * FROM lp_sample_cursor)",
+                    "WITH c AS (SELECT * FROM lp_sample_cursor) SELECT ts, sum(v) FROM c"
             };
-            // the table streams its buckets and the ordered sub-query and CTE go through the SAMPLE BY cursor
+            // the table streams its buckets and the sub-query and CTE go through the SAMPLE BY cursor
             for (int i = 0; i < sources.length; i++) {
                 final String source = sources[i];
                 assertQuery(source + " SAMPLE BY 1h FROM '2024-01-01' TO '2024-01-01T05:00:00'")

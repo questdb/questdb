@@ -322,7 +322,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                     ('b', 4, 40.0, '2024-01-01T03:40:00.000000Z')
                     """);
             final String firstObservation = "SELECT ts, sum(v) sv, last(i) ls FROM t SAMPLE BY 1h %s ALIGN TO FIRST OBSERVATION";
-            final String subQuery = "SELECT ts, sum(v) sv, last(i) ls FROM (SELECT * FROM t WHERE v > 0 ORDER BY ts) SAMPLE BY 1h %s";
+            final String subQuery = "SELECT ts, sum(v) sv, last(i) ls FROM (SELECT * FROM t WHERE v > 0) SAMPLE BY 1h %s";
             assertDroppedAggregate(firstObservation, "FILL(NULL)", """
                     ts\tls
                     2024-01-01T00:15:00.000000Z\t2
@@ -542,7 +542,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                     ('2024-10-27T01:30:00.000000Z', 'B', 3),
                     ('2024-10-27T05:00:00.000000Z', 'B', 4)
                     """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM fa ORDER BY ts) SAMPLE BY 3h FILL(PREV) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM fa) SAMPLE BY 3h FILL(PREV) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -553,7 +553,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                             2024-10-27T02:00:00.000000Z\t5.0
                             2024-10-27T05:00:00.000000Z\t4.0
                             """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM fa ORDER BY ts) SAMPLE BY 3h FILL(NONE) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM fa) SAMPLE BY 3h FILL(NONE) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -622,7 +622,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                     ('2024-03-31T05:00:00.000000Z', 'B', 2),
                     ('2024-03-31T08:10:00.000000Z', 'A', 3)
                     """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp ORDER BY ts) SAMPLE BY 2h FILL(PREV) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp) SAMPLE BY 2h FILL(PREV) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -634,7 +634,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                             2024-03-31T05:00:00.000000Z\t2.0
                             2024-03-31T07:00:00.000000Z\t3.0
                             """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp ORDER BY ts) SAMPLE BY 2h FILL(NONE) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp) SAMPLE BY 2h FILL(NONE) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -656,7 +656,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                             2024-03-31T05:30:00.000000Z\tnull
                             2024-03-31T07:30:00.000000Z\t3.0
                             """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp ORDER BY ts) SAMPLE BY 3h FILL(10) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp) SAMPLE BY 3h FILL(10) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -734,7 +734,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                     ('2024-03-10T05:30:00.000000Z', 'A', 1),
                     ('2024-03-10T09:10:00.000000Z', 'B', 2)
                     """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM ny ORDER BY ts) SAMPLE BY 2h FILL(PREV) ALIGN TO CALENDAR TIME ZONE 'America/New_York'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM ny) SAMPLE BY 2h FILL(PREV) ALIGN TO CALENDAR TIME ZONE 'America/New_York'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -763,7 +763,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                     ('2024-03-31T05:00:00.000000Z', 'A', 3),
                     ('2024-03-31T09:45:00.000000Z', 'B', 4)
                     """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2 ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 2h FROM '2024-03-30T22:00:00' FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2) TIMESTAMP(ts) SAMPLE BY 2h FROM '2024-03-30T22:00:00' FILL(NULL) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -798,7 +798,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                             2024-03-31T09:00:00.000000Z\tA\t3.0
                             2024-03-31T09:00:00.000000Z\tB\t4.0
                             """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2 ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 3h FROM '2024-03-30T22:00:00' TO '2024-03-31T14:00:00' FILL(PREV) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2) TIMESTAMP(ts) SAMPLE BY 3h FROM '2024-03-30T22:00:00' TO '2024-03-31T14:00:00' FILL(PREV) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -1031,7 +1031,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                     ('2024-03-31T05:00:00.000000Z', 'A', 3),
                     ('2024-03-31T09:45:00.000000Z', 'B', 4)
                     """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2 ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 2h FROM '2024-03-30T22:00:00' ALIGN TO CALENDAR WITH OFFSET '00:30'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2) TIMESTAMP(ts) SAMPLE BY 2h FROM '2024-03-30T22:00:00' ALIGN TO CALENDAR WITH OFFSET '00:30'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -1040,7 +1040,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                             2024-03-31T04:30:00.000000Z\t3.0
                             2024-03-31T08:30:00.000000Z\t4.0
                             """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2 ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 2h FROM '2024-03-30T22:00:00' FILL(NULL) ALIGN TO CALENDAR WITH OFFSET '00:30'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2) TIMESTAMP(ts) SAMPLE BY 2h FROM '2024-03-30T22:00:00' FILL(NULL) ALIGN TO CALENDAR WITH OFFSET '00:30'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -1072,7 +1072,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                             2024-03-31T08:30:00.000000Z\tA\t3.0
                             2024-03-31T08:30:00.000000Z\tB\t4.0
                             """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2 ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 2h FROM '2024-03-30T22:00:00' ALIGN TO CALENDAR TIME ZONE '+01:00' WITH OFFSET '00:30'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2) TIMESTAMP(ts) SAMPLE BY 2h FROM '2024-03-30T22:00:00' ALIGN TO CALENDAR TIME ZONE '+01:00' WITH OFFSET '00:30'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -1081,7 +1081,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                             2024-03-31T03:30:00.000000Z\t3.0
                             2024-03-31T09:30:00.000000Z\t4.0
                             """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2 ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 2h FROM '2024-03-30T22:00:00' FILL(NULL) ALIGN TO CALENDAR TIME ZONE '+01:00' WITH OFFSET '00:30'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2) TIMESTAMP(ts) SAMPLE BY 2h FROM '2024-03-30T22:00:00' FILL(NULL) ALIGN TO CALENDAR TIME ZONE '+01:00' WITH OFFSET '00:30'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -1095,7 +1095,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                             2024-03-31T07:30:00.000000Z\tnull
                             2024-03-31T09:30:00.000000Z\t4.0
                             """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2 ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 2h FROM '2024-03-30T22:00:00' FILL(10) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin' WITH OFFSET '00:30'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM sp2) TIMESTAMP(ts) SAMPLE BY 2h FROM '2024-03-30T22:00:00' FILL(10) ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin' WITH OFFSET '00:30'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -2303,7 +2303,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                     ('2024-03-30T00:30:00.000000Z', 'A', 1),
                     ('2024-03-30T05:00:00.000000Z', 'B', 2)
                     """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM t ORDER BY ts) SAMPLE BY 2h FILL(NULL) ALIGN TO CALENDAR TIME ZONE '+01:00'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM t) SAMPLE BY 2h FILL(NULL) ALIGN TO CALENDAR TIME ZONE '+01:00'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -2314,7 +2314,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                             2024-03-30T03:00:00.000000Z\tnull
                             2024-03-30T05:00:00.000000Z\t2.0
                             """);
-            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM t ORDER BY ts) SAMPLE BY 2h FILL(PREV) ALIGN TO CALENDAR TIME ZONE '+01:00'")
+            assertQuery("SELECT ts, sum(v) FROM (SELECT * FROM t) SAMPLE BY 2h FILL(PREV) ALIGN TO CALENDAR TIME ZONE '+01:00'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -3443,7 +3443,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                 {select + " FROM t_fv_shape SAMPLE BY 1h FILL(", ")", rows},
                 {keyedSelect + " FROM t_fv_shape SAMPLE BY 1h FILL(", ")", keyedRows},
                 {select + " FROM t_fv_shape SAMPLE BY (0+1)h FILL(", ")", rows},
-                {select + " FROM (SELECT * FROM t_fv_shape WHERE i > 0 ORDER BY ts) SAMPLE BY 1h FILL(", ")", rows},
+                {select + " FROM (SELECT * FROM t_fv_shape WHERE i > 0) SAMPLE BY 1h FILL(", ")", rows},
                 {select + " FROM t_fv_shape SAMPLE BY 1h FILL(", ") ALIGN TO FIRST OBSERVATION", rows},
                 {keyedSelect + " FROM t_fv_shape SAMPLE BY 1h FILL(", ") ALIGN TO FIRST OBSERVATION", keyedRows},
                 {
@@ -4750,7 +4750,7 @@ public class SampleByFillTest extends AbstractCairoTest {
                         "SELECT ts, last(s) AS f FROM t_lin SAMPLE BY 1h FILL('" + literal + "')",
                         "SELECT ts, last(s) AS f FROM t_lin SAMPLE BY 1h FILL('" + literal + "') ALIGN TO FIRST OBSERVATION",
                         "SELECT ts, k, last(s) AS f FROM t_lin SAMPLE BY 1h FROM '2025-01-01T00:00:00Z' TO '2025-01-01T04:00:00Z' FILL('" + literal + "')",
-                        "SELECT ts, last(s) AS f FROM (SELECT ts, s FROM t_lin ORDER BY ts) SAMPLE BY 1h FILL('" + literal + "')",
+                        "SELECT ts, last(s) AS f FROM (SELECT ts, s FROM t_lin) SAMPLE BY 1h FILL('" + literal + "')",
                         "SELECT ts, k, last(s) AS f FROM t_lin SAMPLE BY 1h FILL('" + literal + "') ALIGN TO FIRST OBSERVATION",
                         "SELECT ts, k, last(s) AS f FROM (SELECT ts, k, s FROM t_lin) SAMPLE BY 1h FILL('" + literal + "')",
                         "SELECT ts, avg(v) a, last(s) AS f FROM t_lin SAMPLE BY 1h FILL(LINEAR, '" + literal + "')"
