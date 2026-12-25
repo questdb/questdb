@@ -1448,15 +1448,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     }
 
     private void rollbackAndClosePendingWriters() {
-        try {
-            for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
-                // Closing a pooled writer rolls back uncommitted rows and evicts distressed or
-                // durability-poisoned writers without throwing out of disconnect cleanup.
-                Misc.free(pendingWriter.value);
-            }
-        } finally {
-            pendingWriters.clear();
-        }
+        PGPipelineEntry.rollbackPendingWriters(pendingWriters);
     }
 
     // Returns the select cache key of the SQL text for the current principal. The pipeline entry remembers the key,

@@ -454,13 +454,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             engine.throwIfDurabilityFailed();
         } catch (Throwable th) {
             rollback(pendingWriters);
-            throw kaput().put(th);
+            throw commitKaput(th);
         }
         // Cheap early-out: if the node is already read-only before we attempt to acquire the lock, skip
         // the lock entirely. This is NOT the authoritative refusal -- the in-lock re-check below is.
         if (engine.isReadOnlyMode()) {
             rollback(pendingWriters);
-            throw kaput().put((Throwable) CairoException.readOnlyAccess());
+            throw commitKaput(CairoException.readOnlyAccess());
         }
         // Hold the role-switch READ lock across the authoritative re-check and the actual commit. The
         // role-flip path in EntCairoEngine acquires the WRITE side of this lock around the REPLICA flag
@@ -470,7 +470,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         // writerAPI.commit(), while concurrent commits on other protocols share the read side.
         if (!engine.tryAcquireRoleSwitchPrimaryWriteLock()) {
             rollback(pendingWriters);
-            throw kaput().put((Throwable) CairoException.readOnlyAccess());
+            throw commitKaput(CairoException.readOnlyAccess());
         }
         final Lock lock = engine.getRoleSwitchReadLock();
         try {
@@ -482,7 +482,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             // unaffected. The parked writers are rolled back so nothing lands on the demoting node.
             if (engine.isReadOnlyMode()) {
                 rollback(pendingWriters);
-                throw kaput().put((Throwable) CairoException.readOnlyAccess());
+                throw commitKaput(CairoException.readOnlyAccess());
             }
             try {
                 // The loop below commits one table at a time and undoes none, so a materialized view whose commit
@@ -516,7 +516,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             } catch (Throwable th) {
                 // free remaining writers
                 rollback(pendingWriters);
-                throw kaput().put(th);
+                throw commitKaput(th);
             }
         } finally {
             lock.unlock();
@@ -1049,12 +1049,25 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     public void rollback(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters) {
+        rollbackPendingWriters(pendingWriters);
+    }
+
+    static void rollbackPendingWriters(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters) {
         try {
             for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
-                // We rely on the fact that writer will roll back itself when it is returned to the pool.
-                // The pool will also handle a case, when rollback fails. This will release the writer object
-                // fully and force next writer to load its state from disk.
-                pendingWriter.value = Misc.free(pendingWriter.value);
+                // Closing a pooled writer rolls back uncommitted rows and expels distressed writers.
+                // Isolate per-writer close failures so every sibling writer still closes and callers
+                // keep their own error-reporting path (such as kaput() in commit() or outError()).
+                final TableWriterAPI w = pendingWriter.value;
+                if (w != null) {
+                    try {
+                        w.close();
+                    } catch (Throwable th) {
+                        LOG.error().$("could not roll back pending writer [table=").$(pendingWriter.key)
+                                .$(", ex=").$(th)
+                                .I$();
+                    }
+                }
             }
         } finally {
             pendingWriters.clear();
@@ -1619,6 +1632,17 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         return msgBindSelectFormatCodeCount == 0 || (msgBindSelectFormatCodeCount == 1 && !msgBindSelectFormatCodes.get(0));
     }
 
+    private PGMessageProcessingException commitKaput(Throwable th) {
+        final boolean hadError = isError();
+        final PGMessageProcessingException ex = kaput();
+        // Preserve the existing error when msgSync() flushes an implicit batch whose last
+        // statement already failed, rather than concatenating a second message onto it.
+        if (!hadError) {
+            ex.put(th);
+        }
+        return ex;
+    }
+
     private PGMessageProcessingException kaput() {
         return PGMessageProcessingException.instance(this);
     }
@@ -1802,8 +1826,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         TableToken tableToken = updateOperation.getTableToken();
                         final int index = pendingWriters.keyIndex(tableToken);
                         if (index < 0) {
-                            // Fail closed on durability poisoning ahead of validation and read-only
-                            // checks, rolling back parked writers so nothing survives a poisoned engine.
+                            // Fail closed on durability poisoning ahead of validation and local
+                            // read-only checks, rolling back parked writers so nothing survives a
+                            // poisoned engine.
                             try {
                                 engine.throwIfDurabilityFailed();
                             } catch (Throwable th) {
