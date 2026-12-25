@@ -108,6 +108,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
     private long closedHits;
     private boolean isOwnerUsingTransactionKeys;
     private volatile boolean isTransactionKeysReclaimable;
+    private boolean isTransactionKeysReclaimed;
     private long misses;
     private long resets;
     private long textLookups;
@@ -292,22 +293,23 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
     ) {
         if (memoryTracker != transactionKeysTracker) {
             releaseTransactionKeys();
-            transactionKeysTracker = memoryTracker;
             if (memoryTracker != null) {
-                // Set before addReclaimer() so any worker that sees the reclaimer via the volatile CAS
-                // in addReclaimer() also observes isTransactionKeysReclaimable == true.
-                isTransactionKeysReclaimable = true;
-                if (!memoryTracker.addReclaimer(transactionKeysReclaimer)) {
-                    isTransactionKeysReclaimable = false;
+                synchronized (transactionKeysLock) {
+                    transactionKeysTracker = memoryTracker;
+                    isTransactionKeysReclaimed = false;
+                    if (memoryTracker.addReclaimer(transactionKeysReclaimer)) {
+                        isTransactionKeysReclaimable = true;
+                    }
+                    return prepareTransactionKeys0(viewWriterColIndex, baseReader, walWriter, memoryTracker, false);
                 }
             }
         }
         if (isTransactionKeysReclaimable) {
             synchronized (transactionKeysLock) {
-                return prepareTransactionKeys0(viewWriterColIndex, baseReader, walWriter, memoryTracker);
+                return prepareTransactionKeys0(viewWriterColIndex, baseReader, walWriter, memoryTracker, isTransactionKeysReclaimed);
             }
         }
-        return prepareTransactionKeys0(viewWriterColIndex, baseReader, walWriter, memoryTracker);
+        return prepareTransactionKeys0(viewWriterColIndex, baseReader, walWriter, memoryTracker, isTransactionKeysReclaimed);
     }
 
     void pruneUnusedColumns(BitSet activeViewWriterCols) {
@@ -327,11 +329,10 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
     void releaseTransactionKeys() {
         final MemoryTracker tracker = transactionKeysTracker;
         if (tracker != null) {
-            if (isTransactionKeysReclaimable) {
-                tracker.removeReclaimer(transactionKeysReclaimer);
-            }
+            tracker.removeReclaimer(transactionKeysReclaimer);
             synchronized (transactionKeysLock) {
                 isTransactionKeysReclaimable = false;
+                isTransactionKeysReclaimed = false;
                 Misc.freeObjListAndKeepObjects(transactionKeys);
                 transactionKeysTracker = null;
             }
@@ -442,14 +443,15 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             int viewWriterColIndex,
             SymbolMapReaderImpl baseReader,
             WalWriter walWriter,
-            @Nullable MemoryTracker memoryTracker
+            @Nullable MemoryTracker memoryTracker,
+            boolean isReclaimed
     ) {
         TransactionKeys keys = transactionKeys.getQuiet(viewWriterColIndex);
         if (keys == null) {
             keys = new TransactionKeys(maxTransactionKeys);
             transactionKeys.extendAndSet(viewWriterColIndex, keys);
         }
-        keys.prepare(baseReader, walWriter, memoryTracker);
+        keys.prepare(baseReader, walWriter, memoryTracker, isReclaimed);
         return keys;
     }
 
@@ -491,11 +493,10 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                     }
                 }
                 MemoryTracker.publishResourceMemoryCurrentThread();
+                assert transactionKeysTracker != null;
+                transactionKeysTracker.removeReclaimer(transactionKeysReclaimer);
+                isTransactionKeysReclaimed = true;
                 isTransactionKeysReclaimable = false;
-                final MemoryTracker tracker = transactionKeysTracker;
-                if (tracker != null) {
-                    tracker.removeReclaimer(transactionKeysReclaimer);
-                }
             }
         }
     }
@@ -1032,11 +1033,17 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             return viewKey;
         }
 
-        void prepare(SymbolMapReaderImpl baseReader, WalWriter walWriter, @Nullable MemoryTracker memoryTracker) {
+        void prepare(
+                SymbolMapReaderImpl baseReader,
+                WalWriter walWriter,
+                @Nullable MemoryTracker memoryTracker,
+                boolean isReclaimed
+        ) {
             final long localSymbolEpoch = walWriter.getLocalSymbolEpoch();
             if (this.walWriter == walWriter
                     && this.localSymbolEpoch == localSymbolEpoch
                     && baseIdentity.isSame(baseReader)) {
+                assert !isReclaimed || isFull;
                 return;
             }
             // The keys of this transaction can lie elsewhere, so the pages of the previous one must not stay.
@@ -1045,7 +1052,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             // The previous transaction tells what to expect of this one. close() keeps the flags for this reason.
             isEveryKeyTaken = hasRepeats;
             hasRepeats = false;
-            isFull = maxKeys <= 0;
+            isFull = isReclaimed || maxKeys <= 0;
             isSampling = false;
             isSkipped = false;
             unsampledReads = 0;

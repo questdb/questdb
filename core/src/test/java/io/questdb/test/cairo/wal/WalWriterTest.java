@@ -2486,51 +2486,6 @@ public class WalWriterTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testLocalSymbolEpochChangesWhenWriterDropsKeys() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            final TableToken tableToken = engine.verifyTableName("t");
-            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
-                // The keys of A and B stay valid until the commit: neither a cancelled row nor a rollback drops them.
-                long epoch = walWriter.getLocalSymbolEpoch();
-                assertEquals(0, appendSymbolRow(walWriter, "A", false));
-                assertEquals(1, appendSymbolRow(walWriter, "B", true));
-                assertEquals(0, appendSymbolRow(walWriter, "A", true));
-                walWriter.rollback();
-                assertEquals(1, appendSymbolRow(walWriter, "B", true));
-                assertEquals(epoch, walWriter.getLocalSymbolEpoch());
-
-                // The writer has not reopened the symbol table since, so the next transaction starts at key 0 again.
-                walWriter.commit();
-                epoch = assertLocalSymbolEpochChanged(epoch, walWriter);
-                assertEquals(0, appendSymbolRow(walWriter, "B", true));
-                walWriter.commit();
-                epoch = assertLocalSymbolEpochChanged(epoch, walWriter);
-
-                // Adding and removing a symbol column changes the maps, and the uncommitted row moves to a new segment.
-                assertEquals(0, appendSymbolRow(walWriter, "C", true));
-                addColumn(walWriter, "sym2", ColumnType.SYMBOL);
-                epoch = assertLocalSymbolEpochChanged(epoch, walWriter);
-                removeColumn(walWriter, "sym2");
-                epoch = assertLocalSymbolEpochChanged(epoch, walWriter);
-                walWriter.commit();
-                epoch = assertLocalSymbolEpochChanged(epoch, walWriter);
-
-                walWriter.rollSegment();
-                walWriter.newRow(0).cancel();
-                assertLocalSymbolEpochChanged(epoch, walWriter);
-            }
-            drainWalQueue();
-            assertQuery("SELECT sym, v FROM t").expectSize().noLeakCheck().returns("""
-                    sym\tv
-                    B\t1
-                    B\t1
-                    C\t1
-                    """);
-        });
-    }
-
-    @Test
     public void testLargeSegmentRollover() throws Exception {
         assertMemoryLeak(() -> {
             String tableName = testName.getMethodName();
@@ -2661,6 +2616,51 @@ public class WalWriterTest extends AbstractCairoTest {
 
                 assertFalse(eventCursor.hasNext());
             }
+        });
+    }
+
+    @Test
+    public void testLocalSymbolEpochChangesWhenWriterDropsKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("t");
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                // The keys of A and B stay valid until the commit: neither a cancelled row nor a rollback drops them.
+                long epoch = walWriter.getLocalSymbolEpoch();
+                assertEquals(0, appendSymbolRow(walWriter, "A", false));
+                assertEquals(1, appendSymbolRow(walWriter, "B", true));
+                assertEquals(0, appendSymbolRow(walWriter, "A", true));
+                walWriter.rollback();
+                assertEquals(1, appendSymbolRow(walWriter, "B", true));
+                assertEquals(epoch, walWriter.getLocalSymbolEpoch());
+
+                // The writer has not reopened the symbol table since, so the next transaction starts at key 0 again.
+                walWriter.commit();
+                epoch = assertLocalSymbolEpochChanged(epoch, walWriter);
+                assertEquals(0, appendSymbolRow(walWriter, "B", true));
+                walWriter.commit();
+                epoch = assertLocalSymbolEpochChanged(epoch, walWriter);
+
+                // Adding and removing a symbol column changes the maps, and the uncommitted row moves to a new segment.
+                assertEquals(0, appendSymbolRow(walWriter, "C", true));
+                addColumn(walWriter, "sym2", ColumnType.SYMBOL);
+                epoch = assertLocalSymbolEpochChanged(epoch, walWriter);
+                removeColumn(walWriter, "sym2");
+                epoch = assertLocalSymbolEpochChanged(epoch, walWriter);
+                walWriter.commit();
+                epoch = assertLocalSymbolEpochChanged(epoch, walWriter);
+
+                walWriter.rollSegment();
+                walWriter.newRow(0).cancel();
+                assertLocalSymbolEpochChanged(epoch, walWriter);
+            }
+            drainWalQueue();
+            assertQuery("SELECT sym, v FROM t").expectSize().noLeakCheck().returns("""
+                    sym\tv
+                    B\t1
+                    B\t1
+                    C\t1
+                    """);
         });
     }
 
