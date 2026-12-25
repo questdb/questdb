@@ -75,8 +75,9 @@ import static io.questdb.test.cairo.crash.FsyncFailureFacade.isCalledFrom;
  *   the column files linked or written under a new name txn, the covering values of the indexes that INCLUDE
  *   the column linked under it, and the index files UPDATE rebuilds.</li>
  *   <li>SYNC and ADAPTIVE fsync each column file ALTER COLUMN TYPE converts, data before aux, before the commit
- *   that publishes it, and each file a parquet conversion writes. A failed one poisons the engine too; under ASYNC
- *   it only fails the statement.</li>
+ *   that publishes it, each file a parquet conversion writes, and the {@code data.parquet} and {@code _pm} of a
+ *   partition that a commit creates in parquet. A failed one poisons the engine too; under ASYNC it only fails the
+ *   statement.</li>
  *   <li>ADAPTIVE takes no directory barrier in {@code TableWriter.openPartition}: the durable epoch makes
  *   directory entries durable, and recovery re-creates the later ones when it replays the WAL. That holds
  *   also when {@code syncfs} is not filesystem-wide (macOS, Windows), where the epoch fsyncs the dirty
@@ -145,6 +146,16 @@ public class DirectoryBarrierCrashTest extends AbstractAdaptiveCrashTest {
     @Test
     public void testAdaptiveConvertToParquetWalFailedDataFsyncIsFailStop() throws Exception {
         assertConvertToParquetSyncFailure("adaptive", true, new FsyncFailureFacade("convertLogicalPartitionToParquet", 0, false));
+    }
+
+    @Test
+    public void testAdaptiveCreateParquetPartitionFailedDataFsyncIsFailStop() throws Exception {
+        assertCreateParquetPartitionFsyncFailureIsFailStop("adaptive", 0);
+    }
+
+    @Test
+    public void testAdaptiveCreateParquetPartitionFailedPmFsyncIsFailStop() throws Exception {
+        assertCreateParquetPartitionFsyncFailureIsFailStop("adaptive", 1);
     }
 
     @Test
@@ -571,6 +582,16 @@ public class DirectoryBarrierCrashTest extends AbstractAdaptiveCrashTest {
     }
 
     @Test
+    public void testSyncCreateParquetPartitionFailedDataFsyncIsFailStop() throws Exception {
+        assertCreateParquetPartitionFsyncFailureIsFailStop("sync", 0);
+    }
+
+    @Test
+    public void testSyncCreateParquetPartitionFailedPmFsyncIsFailStop() throws Exception {
+        assertCreateParquetPartitionFsyncFailureIsFailStop("sync", 1);
+    }
+
+    @Test
     public void testSyncDropIndexOnCoveredColumnNonWalFailedBarrierIsFailStop() throws Exception {
         assertSyncCoveredColumnChangeBarrierFailureIsFailStop(false, "ALTER TABLE x ALTER COLUMN k DROP INDEX");
     }
@@ -929,6 +950,23 @@ public class DirectoryBarrierCrashTest extends AbstractAdaptiveCrashTest {
                 2024-01-03T00:00:00.000000Z\ta
                 """);
         assertIndexedSymbolFilter();
+    }
+
+    /**
+     * A commit that creates a partition of a {@code FORMAT PARQUET} table fsyncs its {@code data.parquet}, then its
+     * {@code _pm}. The fsync after the first {@code skipCount} of them fails: the engine must be poisoned.
+     * {@link io.questdb.test.cairo.DataSyncFailurePropagationTest} covers ASYNC and the index files, but it only fails
+     * the flushes that a commit takes, so it does not notice a missing one.
+     */
+    private void assertCreateParquetPartitionFsyncFailureIsFailStop(String commitMode, int skipCount) throws Exception {
+        assertFsyncFailureIsFailStop(
+                commitMode,
+                true,
+                () -> execute("ALTER TABLE x SET FORMAT PARQUET"),
+                () -> execute("INSERT INTO x (ts, s) VALUES ('2024-01-05T00:00:00.000000Z', 'c')"),
+                "writeFreshParquetFromO3",
+                skipCount
+        );
     }
 
     /**
