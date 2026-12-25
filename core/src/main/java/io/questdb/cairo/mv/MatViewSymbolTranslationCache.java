@@ -38,6 +38,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.DirectIntIntPagedMap;
 import io.questdb.std.Hash;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.NativeMemoryBudget;
 import io.questdb.std.Numbers;
@@ -82,27 +83,35 @@ import org.jetbrains.annotations.TestOnly;
  * is disabled or the budget has no room for its first table. {@link TransactionKeys} remembers the keys of these
  * symbols for the current WAL transaction, and of those that compete for the slots of a full column cache. A
  * transaction that reads symbols repeatedly then usually reads and hashes the text of a symbol once or twice rather
- * than once per row. These keys live until the transaction commits or the refresh ends. Neither the budget nor the
- * per-refresh {@code MemoryTracker} charges them, as they do not charge the symbol map of {@link WalWriter}, which
- * holds the text of the symbols that the view has not committed yet.
+ * than once per row. These keys live until the transaction commits or the refresh ends. The shared budget does not
+ * charge them, as it does not charge the symbol map of {@link WalWriter}, which holds the text of the symbols that the
+ * view has not committed yet. They do charge the per-refresh {@link MemoryTracker} and register as a
+ * {@link MemoryTracker.Reclaimer}, so they stay within per-refresh and Resource Group memory limits and free their
+ * memory if a refresh query needs it.
  */
 public final class MatViewSymbolTranslationCache implements QuietCloseable {
     static final long DEFAULT_COLUMN_MAX_BYTES = 64L * Numbers.SIZE_1MB;
     // About the rows of a refresh transaction at the default batch size. The keys of a column take 4 to 8 MiB at the
-    // limit when they are dense, and about 32 MiB when they are sparse: one more key would double their hash table. In
-    // an unfavorable order, sparse keys take about 40 MiB for the moment in which that table grows to its last size.
+    // limit when they are dense, about 16 to 32 MiB when they are sparse, and up to about 40 MiB (about 48 MiB
+    // briefly while the hash table grows to its last size) in an unfavorable mixed order: one more key would double
+    // the hash table.
     static final int DEFAULT_MAX_TRANSACTION_KEYS = (1 << 20) - 1;
     private static final Log LOG = LogFactory.getLog(MatViewSymbolTranslationCache.class);
-    private long closedHits;
     private final ObjList<ColumnCache> columnCaches = new ObjList<>();
     private final long columnMaxBytes;
     private final @Nullable NativeMemoryBudget globalBudget;
     private final int maxTransactionKeys;
+    // Indexed by the view's writer column index, as columnCaches is.
+    private final ObjList<TransactionKeys> transactionKeys = new ObjList<>();
+    private final Object transactionKeysLock = new Object();
+    private final MemoryTracker.Reclaimer transactionKeysReclaimer = this::reclaimTransactionKeys;
+    private long closedHits;
+    private boolean isOwnerUsingTransactionKeys;
+    private boolean isTransactionKeysReclaimable;
     private long misses;
     private long resets;
     private long textLookups;
-    // Indexed by the view's writer column index, as columnCaches is.
-    private final ObjList<TransactionKeys> transactionKeys = new ObjList<>();
+    private @Nullable MemoryTracker transactionKeysTracker;
 
     public MatViewSymbolTranslationCache() {
         this(null, DEFAULT_COLUMN_MAX_BYTES);
@@ -113,7 +122,8 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
     }
 
     /**
-     * @param maxTransactionKeys the number of keys per column at which {@link TransactionKeys} stops taking memory
+     * @param maxTransactionKeys the number of keys per column at which {@link TransactionKeys} stops taking memory;
+     *                           {@code <= 0} disables allocating memory for transaction keys
      */
     public MatViewSymbolTranslationCache(
             @Nullable NativeMemoryBudget globalBudget,
@@ -122,13 +132,14 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
     ) {
         this.globalBudget = globalBudget;
         this.columnMaxBytes = Math.max(0, columnMaxBytes);
-        this.maxTransactionKeys = maxTransactionKeys;
+        this.maxTransactionKeys = Math.max(0, maxTransactionKeys);
     }
 
     @Override
     public void close() {
         Misc.freeObjListAndClear(columnCaches);
-        Misc.freeObjListAndClear(transactionKeys);
+        releaseTransactionKeys();
+        transactionKeys.clear();
     }
 
     @TestOnly
@@ -272,15 +283,27 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
     TransactionKeys prepareTransactionKeys(
             int viewWriterColIndex,
             SymbolMapReaderImpl baseReader,
-            WalWriter walWriter
+            WalWriter walWriter,
+            @Nullable MemoryTracker memoryTracker
     ) {
-        TransactionKeys keys = transactionKeys.getQuiet(viewWriterColIndex);
-        if (keys == null) {
-            keys = new TransactionKeys(maxTransactionKeys);
-            transactionKeys.extendAndSet(viewWriterColIndex, keys);
+        if (memoryTracker != transactionKeysTracker) {
+            releaseTransactionKeys();
+            transactionKeysTracker = memoryTracker;
+            if (memoryTracker != null) {
+                // Set before addReclaimer() so any worker that sees the reclaimer via the volatile CAS
+                // in addReclaimer() also observes isTransactionKeysReclaimable == true.
+                isTransactionKeysReclaimable = true;
+                if (!memoryTracker.addReclaimer(transactionKeysReclaimer)) {
+                    isTransactionKeysReclaimable = false;
+                }
+            }
         }
-        keys.prepare(baseReader, walWriter);
-        return keys;
+        if (isTransactionKeysReclaimable) {
+            synchronized (transactionKeysLock) {
+                return prepareTransactionKeys0(viewWriterColIndex, baseReader, walWriter, memoryTracker);
+            }
+        }
+        return prepareTransactionKeys0(viewWriterColIndex, baseReader, walWriter, memoryTracker);
     }
 
     void pruneUnusedColumns(BitSet activeViewWriterCols) {
@@ -295,16 +318,144 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
     }
 
     /**
-     * Frees the keys that the refresh resolved from the symbol text. The refresh calls it when it ends.
+     * Frees the keys that the refresh resolved from the symbol text and detaches any bound {@link MemoryTracker}.
      */
     void releaseTransactionKeys() {
-        Misc.freeObjListAndKeepObjects(transactionKeys);
+        final MemoryTracker tracker = transactionKeysTracker;
+        if (tracker != null && isTransactionKeysReclaimable) {
+            tracker.removeReclaimer(transactionKeysReclaimer);
+            synchronized (transactionKeysLock) {
+                isTransactionKeysReclaimable = false;
+                Misc.freeObjListAndKeepObjects(transactionKeys);
+            }
+        } else {
+            Misc.freeObjListAndKeepObjects(transactionKeys);
+        }
+        transactionKeysTracker = null;
     }
 
     /**
      * Writes the view key of a base symbol to the row when no column cache takes part in the translation.
      */
     void translateAndPut(
+            SymbolMapReaderImpl baseReader,
+            int baseKey,
+            WalWriter walWriter,
+            TableWriter.Row row,
+            int viewWriterColIndex,
+            TransactionKeys transactionKeys,
+            HashCachingDirectString baseValueView
+    ) {
+        if (isTransactionKeysReclaimable) {
+            synchronized (transactionKeysLock) {
+                isOwnerUsingTransactionKeys = true;
+                try {
+                    translateAndPut0(baseReader, baseKey, walWriter, row, viewWriterColIndex, transactionKeys, baseValueView);
+                } finally {
+                    isOwnerUsingTransactionKeys = false;
+                }
+            }
+            return;
+        }
+        translateAndPut0(baseReader, baseKey, walWriter, row, viewWriterColIndex, transactionKeys, baseValueView);
+    }
+
+    /**
+     * Writes the view key of a base symbol that {@code colCache} does not hold to the row, and caches the key: in
+     * {@code colCache} when the view has committed it, unless the bucket is full and the transaction holds the key, and
+     * for the transaction when {@code colCache} cannot hold it or had to evict another key for it.
+     */
+    void translateAndPutSlow(
+            SymbolMapReaderImpl baseReader,
+            int baseKey,
+            long hash,
+            WalWriter walWriter,
+            TableWriter.Row row,
+            int viewWriterColIndex,
+            int viewInitialSymbolCount,
+            ColumnCache colCache,
+            TransactionKeys transactionKeys,
+            HashCachingDirectString baseValueView
+    ) {
+        if (isTransactionKeysReclaimable) {
+            synchronized (transactionKeysLock) {
+                isOwnerUsingTransactionKeys = true;
+                try {
+                    translateAndPutSlow0(
+                            baseReader,
+                            baseKey,
+                            hash,
+                            walWriter,
+                            row,
+                            viewWriterColIndex,
+                            viewInitialSymbolCount,
+                            colCache,
+                            transactionKeys,
+                            baseValueView
+                    );
+                } finally {
+                    isOwnerUsingTransactionKeys = false;
+                }
+            }
+            return;
+        }
+        translateAndPutSlow0(
+                baseReader,
+                baseKey,
+                hash,
+                walWriter,
+                row,
+                viewWriterColIndex,
+                viewInitialSymbolCount,
+                colCache,
+                transactionKeys,
+                baseValueView
+        );
+    }
+
+    private TransactionKeys prepareTransactionKeys0(
+            int viewWriterColIndex,
+            SymbolMapReaderImpl baseReader,
+            WalWriter walWriter,
+            @Nullable MemoryTracker memoryTracker
+    ) {
+        TransactionKeys keys = transactionKeys.getQuiet(viewWriterColIndex);
+        if (keys == null) {
+            keys = new TransactionKeys(maxTransactionKeys);
+            transactionKeys.extendAndSet(viewWriterColIndex, keys);
+        }
+        keys.prepare(baseReader, walWriter, memoryTracker);
+        return keys;
+    }
+
+    // Resolves the view key from the symbol text, writes it to the current row and returns it.
+    private int putText(
+            SymbolMapReaderImpl baseReader,
+            int baseKey,
+            WalWriter walWriter,
+            int viewWriterColIndex,
+            HashCachingDirectString baseValueView
+    ) {
+        textLookups++;
+        return walWriter.putSymResolved(viewWriterColIndex, baseReader.valueOf(baseKey, baseValueView));
+    }
+
+    // Frees all transaction key maps for a thread whose allocation would pass a MemoryTracker limit.
+    private void reclaimTransactionKeys() {
+        synchronized (transactionKeysLock) {
+            if (!isOwnerUsingTransactionKeys && isTransactionKeysReclaimable) {
+                for (int i = 0, n = transactionKeys.size(); i < n; i++) {
+                    final TransactionKeys keys = transactionKeys.getQuick(i);
+                    if (keys != null) {
+                        keys.reclaim();
+                    }
+                }
+                MemoryTracker.publishResourceMemoryCurrentThread();
+            }
+        }
+    }
+
+    private void translateAndPut0(
             SymbolMapReaderImpl baseReader,
             int baseKey,
             WalWriter walWriter,
@@ -321,12 +472,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         }
     }
 
-    /**
-     * Writes the view key of a base symbol that {@code colCache} does not hold to the row, and caches the key: in
-     * {@code colCache} when the view has committed it, unless the bucket is full and the transaction holds the key, and
-     * for the transaction when {@code colCache} cannot hold it or had to evict another key for it.
-     */
-    void translateAndPutSlow(
+    private void translateAndPutSlow0(
             SymbolMapReaderImpl baseReader,
             int baseKey,
             long hash,
@@ -360,18 +506,6 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         } else if (!isTransactionKey) {
             transactionKeys.put(baseKey, viewKey);
         }
-    }
-
-    // Resolves the view key from the symbol text, writes it to the current row and returns it.
-    private int putText(
-            SymbolMapReaderImpl baseReader,
-            int baseKey,
-            WalWriter walWriter,
-            int viewWriterColIndex,
-            HashCachingDirectString baseValueView
-    ) {
-        textLookups++;
-        return walWriter.putSymResolved(viewWriterColIndex, baseReader.valueOf(baseKey, baseValueView));
     }
 
     /**
@@ -906,7 +1040,7 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             return viewKey;
         }
 
-        void prepare(SymbolMapReaderImpl baseReader, WalWriter walWriter) {
+        void prepare(SymbolMapReaderImpl baseReader, WalWriter walWriter, @Nullable MemoryTracker memoryTracker) {
             final long localSymbolEpoch = walWriter.getLocalSymbolEpoch();
             if (this.walWriter == walWriter
                     && this.localSymbolEpoch == localSymbolEpoch
@@ -915,11 +1049,14 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             }
             // The keys of this transaction can lie elsewhere, so the pages of the previous one must not stay.
             keys.close();
+            keys.setMemoryTracker(memoryTracker);
             // The previous transaction tells what to expect of this one. close() keeps the flags for this reason.
             isEveryKeyTaken = hasRepeats;
             hasRepeats = false;
-            isFull = false;
+            isFull = maxKeys <= 0;
             isSampling = false;
+            isSkipped = false;
+            unsampledReads = 0;
             this.walWriter = walWriter;
             this.localSymbolEpoch = localSymbolEpoch;
             baseIdentity.of(baseReader);
@@ -947,12 +1084,19 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             }
         }
 
+        void reclaim() {
+            keys.close();
+            isFull = true;
+        }
+
         int size() {
             return keys.size();
         }
 
         private static boolean isInSample(int baseKey) {
-            return (Hash.hashInt64(baseKey) & (SAMPLE_SIZE - 1)) == 0;
+            // Use middle bits so sampled keys stay independent of both DirectIntIntHashMap's low bits
+            // and ColumnCache's top bits.
+            return ((Hash.hashInt64(baseKey) >>> 32) & (SAMPLE_SIZE - 1)) == 0;
         }
     }
 }

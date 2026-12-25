@@ -25,11 +25,13 @@
 package io.questdb.test.cairo.mv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.mv.MatViewColumnMapping;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewSymbolTranslationCache;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.wal.WalWriter;
@@ -38,8 +40,11 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.NativeMemoryBudget;
 import io.questdb.std.Numbers;
+import io.questdb.std.PerQueryMemoryTrackerProvider;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.LogCapture;
@@ -225,6 +230,38 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFullMapEnforcesExactMaxKeysOnSparseKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            createTarget();
+            // Base keys > 8,191 exceed the initial 32-page table (32 * 256 = 8,192), so DirectIntIntPagedMap
+            // stores them in its hash map with 0 pages allocated. That makes the exact maxKeys boundary observable.
+            insertNumberedSymbols("base", 8_510);
+            drainWalQueue();
+
+            try (
+                    MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(null, 0, 2);
+                    WalWriter walWriter = getWalWriter("target")
+            ) {
+                copyToTarget("SELECT ts, sym, v AS total FROM base WHERE v > 8_500", walWriter, cache);
+                Assert.assertEquals(10, cache.getTextLookupCount());
+                Assert.assertEquals(2, cache.getTransactionKeyCount(1));
+
+                // Only the 2 cached keys skip text lookup; the remaining 8 resolve again.
+                copyToTarget("SELECT ts, sym, v AS total FROM base WHERE v > 8_500", walWriter, cache);
+                Assert.assertEquals(10 + 8, cache.getTextLookupCount());
+                Assert.assertEquals(2, cache.getTransactionKeyCount(1));
+                walWriter.commit();
+            }
+            drainWalQueue();
+            assertSqlCursors(
+                    "SELECT ('sym_' || (8_500 + x))::VARCHAR AS sym, (8_500 + x) AS lo, (8_500 + x) AS hi, 2L AS c FROM long_sequence(10)",
+                    "SELECT sym::VARCHAR AS sym, min(total) AS lo, max(total) AS hi, count() AS c FROM target ORDER BY lo"
+            );
+        });
+    }
+
+    @Test
     public void testFullMapStoresOnlyKeysThatCostNoMemory() throws Exception {
         assertMemoryLeak(() -> {
             createBase();
@@ -375,6 +412,251 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
             }
             drainWalQueue();
             assertNumberedSymbolsInTarget(3, 1);
+        });
+    }
+
+    @Test
+    public void testMemoryTrackerCapsAndReclaimsTransactionKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            createTarget();
+            insertNumberedSymbols("base", 600);
+            insertNumberedSymbols("target", 600);
+            drainWalQueue();
+            engine.releaseInactive();
+
+            // 1) Direct MemoryTracker cap + Reclaimer: TransactionKeys charges the tracker, stops growing
+            // gracefully when the tracker's limit is reached, and frees all of its memory when a mandatory
+            // allocation triggers MemoryTracker.reclaim().
+            try (PerQueryMemoryTrackerProvider provider = new PerQueryMemoryTrackerProvider(configuration) {
+                @Override
+                protected long limitFor(SecurityContext securityContext, MemoryTrackerWorkload workload) {
+                    return 4_096;
+                }
+            }) {
+                final NativeMemoryBudget budget = new NativeMemoryBudget(Numbers.SIZE_1MB);
+                try (
+                        MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(budget, 256 * 8L);
+                        WalWriter walWriter = getWalWriter("target");
+                        MemoryTracker tracker = provider.acquire(AllowAllSecurityContext.INSTANCE, 1, MemoryTrackerWorkload.MAT_VIEW_REFRESH)
+                ) {
+                    final long symCacheBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE);
+                    // Evicting cache with 256 slots for 600 symbols populates TransactionKeys under tracker.
+                    copyToTarget("SELECT ts, sym, v AS total FROM base", walWriter, cache, Integer.MAX_VALUE, tracker);
+                    Assert.assertEquals(1, tracker.getReclaimerCount());
+                    Assert.assertTrue("expected TransactionKeys to charge MemoryTracker", tracker.getUsed() > 0);
+                    Assert.assertTrue("expected TransactionKeys to respect tracker limit", tracker.getUsed() <= 4_096);
+                    Assert.assertTrue(cache.getTransactionKeyCount(1) > 0);
+
+                    // A mandatory allocation near the limit must reclaim TransactionKeys instead of failing OOM.
+                    final long mandatoryPtr = Unsafe.malloc(3_584, MemoryTag.NATIVE_DEFAULT, tracker);
+                    try {
+                        Assert.assertEquals("reclaimer must free TransactionKeys", 0, cache.getTransactionKeyCount(1));
+                        Assert.assertEquals(
+                                "only ColumnCache should remain in NATIVE_SYMBOL_CACHE",
+                                symCacheBefore + cache.getAllocatedBytes(),
+                                Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE)
+                        );
+                        Assert.assertEquals(3_584, tracker.getUsed());
+
+                        // Subsequent copy in the same transaction must not re-allocate TransactionKeys.
+                        copyToTarget("SELECT ts, sym, v AS total FROM base WHERE v <= 10", walWriter, cache, Integer.MAX_VALUE, tracker);
+                        Assert.assertEquals(0, cache.getTransactionKeyCount(1));
+                        Assert.assertEquals(3_584, tracker.getUsed());
+                    } finally {
+                        Unsafe.free(mandatoryPtr, 3_584, MemoryTag.NATIVE_DEFAULT, tracker);
+                    }
+
+                    // Closing the cache unregisters the reclaimer and leaves tracker clean for recycling.
+                    cache.close();
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertEquals(0, tracker.getReclaimerCount());
+                    walWriter.rollback();
+                }
+
+                // Also exercise MODE_TRANSACTION_TRANSLATE (disabled column cache) under the MemoryTracker
+                // and verify switching to a non-translated copier releases transaction keys.
+                try (
+                        MatViewSymbolTranslationCache disabledCache = new MatViewSymbolTranslationCache(null, 0);
+                        WalWriter walWriter = getWalWriter("target");
+                        MemoryTracker tracker = provider.acquire(AllowAllSecurityContext.INSTANCE, 2, MemoryTrackerWorkload.MAT_VIEW_REFRESH)
+                ) {
+                    copyToTarget("SELECT ts, sym, v AS total FROM base WHERE v <= 300", walWriter, disabledCache, Integer.MAX_VALUE, tracker);
+                    Assert.assertEquals(1, tracker.getReclaimerCount());
+                    Assert.assertTrue(tracker.getUsed() > 0);
+                    Assert.assertTrue(tracker.getUsed() <= 4_096);
+                    Assert.assertTrue(disabledCache.getTransactionKeyCount(1) > 0);
+
+                    // A copier with no translated SYMBOL columns must release TransactionKeys and unregister reclaimer.
+                    try (
+                            SqlCompiler compiler = engine.getSqlCompiler();
+                            RecordCursorFactory factory = compiler.compile("SELECT ts, v AS total FROM base WHERE v <= 1", sqlExecutionContext).getRecordCursorFactory();
+                            RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                    ) {
+                        Assert.assertTrue(cursor.hasNext());
+                        final RecordToRowCopier noSymCopier = MatViewColumnMapping.newRecordToRowCopier(
+                                compiler.getAsm(), factory.getMetadata(), walWriter.getMetadata(), false, configuration
+                        );
+                        MatViewColumnMapping.prepareSymbolTranslation(noSymCopier, cursor, walWriter, disabledCache, tracker);
+                    }
+                    Assert.assertEquals(0, disabledCache.getTransactionKeyCount(1));
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertEquals(0, tracker.getReclaimerCount());
+                    walWriter.rollback();
+                }
+
+                // Re-acquiring from the pool runs PerQueryMemoryTracker.init()'s assert getUsed() == 0.
+                try (MemoryTracker recycled = provider.acquire(AllowAllSecurityContext.INSTANCE, 3, MemoryTrackerWorkload.MAT_VIEW_REFRESH)) {
+                    Assert.assertEquals(0, recycled.getUsed());
+                    Assert.assertEquals(0, recycled.getReclaimerCount());
+                }
+            }
+
+            // 2) End-to-end MatViewRefreshJob with a tight per-refresh memory limit and evicting cache.
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_SYMBOL_TRANSLATION_CACHE_COLUMN_MAX_SIZE, 2_048);
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_STEP, 3_600_000_000L);
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 4L * Numbers.SIZE_1MB);
+            execute("""
+                    CREATE TABLE base_mt (ts TIMESTAMP, sym SYMBOL CAPACITY 1_024, v LONG)
+                    TIMESTAMP(ts) PARTITION BY DAY WAL
+                    """);
+            execute("""
+                    INSERT INTO base_mt
+                    SELECT
+                        timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000),
+                        's_' || (x % 600),
+                        x
+                    FROM long_sequence(7_200)
+                    """);
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv_mt AS (SELECT ts, sym, sum(v) AS total FROM base_mt SAMPLE BY 1h) PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            engine.releaseInactive();
+
+            for (int i = 0; i < 2; i++) {
+                execute("INSERT INTO base_mt VALUES ('2024-01-01T00:30:00.000000Z', 's_1', 1), ('2024-01-01T01:30:00.000000Z', 's_2', 2)");
+                drainWalAndMatViewQueues();
+                final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("mv_mt"));
+                Assert.assertNotNull(state);
+                Assert.assertFalse(state.isInvalid());
+                Assert.assertNull(state.getLastRefreshError());
+                Assert.assertEquals(0, state.getSymbolTranslationCacheForTesting().getTransactionKeyCount(1));
+            }
+            assertSqlCursors(
+                    "SELECT ts, sym, sum(v) AS total FROM base_mt SAMPLE BY 1h ORDER BY ts, sym",
+                    "SELECT ts, sym, total FROM mv_mt ORDER BY ts, sym"
+            );
+        });
+    }
+
+    @Test
+    public void testNonPositiveMaxTransactionKeysAllocatesNoMemory() throws Exception {
+        assertMemoryLeak(() -> {
+            createBase();
+            createTarget();
+            insertNumberedSymbols("base", 8_600);
+            drainWalQueue();
+
+            for (int maxKeys : new int[]{0, -1}) {
+                for (String sql : new String[]{
+                        "SELECT ts, sym, v AS total FROM base WHERE v <= 300",
+                        "SELECT ts, sym, v AS total FROM base WHERE v > 8_500"
+                }) {
+                    final int expectedRows = sql.contains("<= 300") ? 300 : 100;
+                    try (
+                            MatViewSymbolTranslationCache cache = new MatViewSymbolTranslationCache(null, 0, maxKeys);
+                            WalWriter walWriter = getWalWriter("target")
+                    ) {
+                        final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE);
+                        copyToTarget(sql, walWriter, cache);
+                        Assert.assertEquals(before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE));
+                        Assert.assertEquals(0, cache.getTransactionKeyCount(1));
+                        Assert.assertEquals(expectedRows, cache.getTextLookupCount());
+
+                        copyToTarget(sql, walWriter, cache);
+                        Assert.assertEquals(before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_SYMBOL_CACHE));
+                        Assert.assertEquals(0, cache.getTransactionKeyCount(1));
+                        Assert.assertEquals(2L * expectedRows, cache.getTextLookupCount());
+                        walWriter.rollback();
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOomRetryReleasesTransactionKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_STEP, 3L * 3_600_000_000L);
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_SYMBOL_TRANSLATION_CACHE_COLUMN_MAX_SIZE, 2_048);
+            setProperty(PropertyKey.CAIRO_MAT_VIEW_ROWS_PER_QUERY_ESTIMATE, 10_000_000L);
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL CAPACITY 32_768, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // Day 1 commits 10,000 symbols to the view so Day 2 runs in MODE_CACHED_TRANSLATE with an evicting cache.
+            execute("""
+                    INSERT INTO base
+                    SELECT
+                        timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000),
+                        'sym_' || x,
+                        x
+                    FROM long_sequence(10_000)
+                    """);
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv REFRESH MANUAL AS (SELECT ts, sym, sum(v) AS total FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            execute("REFRESH MATERIALIZED VIEW mv FULL");
+            drainWalAndMatViewQueues();
+            engine.releaseInactive();
+
+            // Day 2 spans 6 hours (2 steps at naturalStep = 3): step 1 (Hours 0-2, 500 repeating symbols) populates
+            // TransactionKeys, and step 2 (Hours 3-5, 10,000 symbols per hour = 30,000 groups) hits the global RSS
+            // limit, forcing step reduction and retry.
+            execute("""
+                    INSERT INTO base
+                    SELECT ('2024-01-02T00:00:00.000000Z'::timestamp + x * 1_000), 'sym_' || ((x % 500) + 1), x FROM long_sequence(500)
+                    UNION ALL
+                    SELECT ('2024-01-02T01:00:00.000000Z'::timestamp + x * 1_000), 'sym_' || ((x % 500) + 1), x FROM long_sequence(500)
+                    UNION ALL
+                    SELECT ('2024-01-02T02:00:00.000000Z'::timestamp + x * 1_000), 'sym_' || ((x % 500) + 1), x FROM long_sequence(500)
+                    UNION ALL
+                    SELECT ('2024-01-02T03:00:00.000000Z'::timestamp + x * 1_000), 'sym_' || x, x FROM long_sequence(10_000)
+                    UNION ALL
+                    SELECT ('2024-01-02T04:00:00.000000Z'::timestamp + x * 1_000), 'sym_' || x, x FROM long_sequence(10_000)
+                    UNION ALL
+                    SELECT ('2024-01-02T05:00:00.000000Z'::timestamp + x * 1_000), 'sym_' || x, x FROM long_sequence(10_000)
+                    """);
+            drainWalQueue();
+            getCache().resetStats();
+
+            final IntList txKeyCountsBeforeCompile = new IntList();
+            final long[] textLookupsAtRetry = new long[1];
+            final long savedRssLimit = Unsafe.getRssMemLimit();
+            try (MatViewRefreshJob job = createMatViewRefreshJob()) {
+                job.setOnBeforeCompileForTesting(() -> {
+                    // REFRESH FULL already cached the factory, so onBeforeCompile fires only on the OOM retry.
+                    textLookupsAtRetry[0] = getCache().getTextLookupCount();
+                    txKeyCountsBeforeCompile.add(getCache().getTransactionKeyCount(1));
+                    Unsafe.setRssMemLimit(savedRssLimit);
+                });
+                execute("REFRESH MATERIALIZED VIEW mv RANGE FROM '2024-01-02' TO '2024-01-03'");
+                // Fits step 1 (1,500 groups) and populates TransactionKeys, then fails step 2 (30,000 groups).
+                Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + Numbers.SIZE_1MB);
+                drainMatViewQueue(job);
+            } finally {
+                Unsafe.setRssMemLimit(savedRssLimit);
+            }
+            drainWalQueue();
+
+            final MatViewState state = engine.getMatViewStateStore().getViewState(engine.verifyTableName("mv"));
+            Assert.assertNotNull(state);
+            Assert.assertFalse(state.isInvalid());
+            Assert.assertNull(state.getLastRefreshError());
+            Assert.assertEquals("expected OOM retry recompile", 1, txKeyCountsBeforeCompile.size());
+            Assert.assertTrue("step 1 must have populated TransactionKeys before step 2 OOM", textLookupsAtRetry[0] >= 500);
+            Assert.assertEquals("OOM retry must release TransactionKeys before recompiling", 0, txKeyCountsBeforeCompile.getQuick(0));
+            Assert.assertEquals(0, getCache().getTransactionKeyCount(1));
+            assertSqlCursors(
+                    "SELECT ts, sym, sum(v) AS total FROM base SAMPLE BY 1h ORDER BY ts, sym",
+                    "SELECT ts, sym, total FROM mv ORDER BY ts, sym"
+            );
         });
     }
 
@@ -732,6 +1014,16 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
             MatViewSymbolTranslationCache cache,
             int outOfMemoryRowIndex
     ) throws SqlException {
+        copyToTarget(sql, walWriter, cache, outOfMemoryRowIndex, null);
+    }
+
+    private static void copyToTarget(
+            String sql,
+            WalWriter walWriter,
+            MatViewSymbolTranslationCache cache,
+            int outOfMemoryRowIndex,
+            MemoryTracker memoryTracker
+    ) throws SqlException {
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
@@ -741,7 +1033,7 @@ public class MatViewTransactionSymbolKeysTest extends AbstractCairoTest {
                     compiler.getAsm(), factory.getMetadata(), walWriter.getMetadata(), false, configuration
             );
             final long rssMemLimit = Unsafe.getRssMemLimit();
-            MatViewColumnMapping.prepareSymbolTranslation(copier, cursor, walWriter, cache);
+            MatViewColumnMapping.prepareSymbolTranslation(copier, cursor, walWriter, cache, memoryTracker);
             try {
                 for (int i = 0; cursor.hasNext(); i++) {
                     if (i == outOfMemoryRowIndex) {

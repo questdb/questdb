@@ -56,6 +56,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Long256Acceptor;
 import io.questdb.std.Long256FromCharSequenceDecoder;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
 import io.questdb.std.Uuid;
 import io.questdb.std.str.HashCachingDirectString;
@@ -303,10 +304,28 @@ public final class MatViewColumnMapping {
             WalWriter walWriter,
             MatViewSymbolTranslationCache cache
     ) {
+        prepareSymbolTranslation(copier, cursor, walWriter, cache, null);
+    }
+
+    /**
+     * Binds the copier's static SYMBOL-to-SYMBOL column pairs to the active cursor, WAL writer,
+     * per-view translation cache, and optional per-refresh {@link MemoryTracker}. Call after the
+     * cursor has yielded its first row and {@link WalWriter#newRow(long)} has run any pending
+     * segment roll.
+     */
+    public static void prepareSymbolTranslation(
+            RecordToRowCopier copier,
+            RecordCursor cursor,
+            WalWriter walWriter,
+            MatViewSymbolTranslationCache cache,
+            @Nullable MemoryTracker memoryTracker
+    ) {
         if (copier instanceof MappedRecordToRowCopier mapped && mapped.hasTranslatedSymbols()) {
-            mapped.prepareSymbolTranslation(cursor, walWriter, cache);
+            mapped.prepareSymbolTranslation(cursor, walWriter, cache, memoryTracker);
         } else if (cache.hasColumnCaches()) {
             cache.close();
+        } else {
+            cache.releaseTransactionKeys();
         }
     }
 
@@ -714,7 +733,8 @@ public final class MatViewColumnMapping {
         private void prepareSymbolTranslation(
                 RecordCursor cursor,
                 WalWriter walWriter,
-                MatViewSymbolTranslationCache cache
+                MatViewSymbolTranslationCache cache,
+                @Nullable MemoryTracker memoryTracker
         ) {
             assert symbolBindings != null && symbolViewWriterCols != null;
             final boolean isCacheEnabled = cache.isEnabled();
@@ -740,7 +760,12 @@ public final class MatViewColumnMapping {
                             && sourceSt.supportsKeyValueAccess()
                             && sourceSt.getBackingSymbolMapReader() instanceof SymbolMapReaderImpl baseReader) {
                         binding.baseReader = baseReader;
-                        binding.transactionKeys = cache.prepareTransactionKeys(binding.viewWriterCol, baseReader, walWriter);
+                        binding.transactionKeys = cache.prepareTransactionKeys(
+                                binding.viewWriterCol,
+                                baseReader,
+                                walWriter,
+                                memoryTracker
+                        );
                         final int initialSymCount = isCacheEnabled
                                 ? walWriter.getSymbolCountWatermark(binding.viewWriterCol)
                                 : 0;
