@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
@@ -92,6 +93,59 @@ public class ParallelGroupByMemoryTrackerTest extends AbstractCairoTest {
         // Many small page frames so the scan fans out across the worker pool.
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
         super.setUp();
+    }
+
+    @Test
+    public void testDescendingStreamGroupByDescPartialsEnforcesMemoryLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool(2, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+            TestUtils.execute(
+                    pool,
+                    (engine, compiler, sqlExecutionContext) -> {
+                        engine.execute(
+                                "CREATE TABLE desc_t AS ("
+                                        + "SELECT timestamp_sequence('2020-01-01', 1_000_000L) ts, x::DOUBLE v "
+                                        + "FROM long_sequence(500_000)"
+                                        + ") TIMESTAMP(ts) PARTITION BY DAY",
+                                sqlExecutionContext
+                        );
+                        final StringBuilder sql = new StringBuilder("SELECT timestamp_floor('10y', ts) b");
+                        for (int i = 0; i < 64; i++) {
+                            sql.append(", avg(v + ").append(i).append(") a").append(i);
+                        }
+                        sql.append(" FROM desc_t GROUP BY b ORDER BY b DESC");
+
+                        // 500 frames * 1032 bytes = ~516 KiB buffered in descPartials; must breach a 128 KiB limit.
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 128 * 1024L);
+                        try (RecordCursorFactory factory = compiler.compile(sql.toString(), sqlExecutionContext).getRecordCursorFactory()) {
+                            assertInTree(factory, AsyncStreamGroupByRecordCursorFactory.class);
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                while (cursor.hasNext()) {
+                                    // drain until breach
+                                }
+                                Assert.fail("expected query memory limit breach from descPartials");
+                            } catch (CairoException e) {
+                                Assert.assertTrue("expected isOutOfMemory(), got: " + e.getMessage(), e.isOutOfMemory());
+                            }
+                        }
+
+                        // With enough memory, repeated runs succeed with zero native leaks.
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8 * 1024 * 1024L);
+                        try (RecordCursorFactory factory = compiler.compile(sql.toString(), sqlExecutionContext).getRecordCursorFactory()) {
+                            assertInTree(factory, AsyncStreamGroupByRecordCursorFactory.class);
+                            for (int i = 0; i < 3; i++) {
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    Assert.assertTrue(cursor.hasNext());
+                                    Assert.assertEquals(250_000.5, cursor.getRecord().getDouble(1), 1e-6);
+                                    Assert.assertFalse(cursor.hasNext());
+                                }
+                            }
+                        }
+                    },
+                    configuration,
+                    LOG
+            );
+        });
     }
 
     @Test

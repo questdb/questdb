@@ -74,8 +74,8 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     private final PostAggregationCircuitBreaker postAggregationCircuitBreaker;
     private final SOUnboundedCountDownLatch postAggregationDoneLatch = new SOUnboundedCountDownLatch();
     private final AtomicInteger postAggregationStartedCounter = new AtomicInteger();
-    private final VirtualRecord record;
     private final int rampStartRowCount;
+    private final VirtualRecord record;
     private final StreamGroupByMap segmentMap;
     private final FlyweightPackedMapValue source;
     private final IntList spanLanes = new IntList();
@@ -93,7 +93,6 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     private StreamGroupByMap emitMap;
     private int emitShardIndex;
     private ObjList<Map> emitShards;
-    private boolean filterPoolsInitialized;
     private int frameIndex = -1;
     private int frameLimit = -1;
     private PageFrameSequence<AsyncStreamGroupByAtom> frameSequence;
@@ -105,11 +104,14 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     private boolean isChainLastKeyInSpan;
     private boolean isChainPending;
     private boolean isChainRowPending;
+    private boolean isFilterPoolsInitialized;
     private boolean isFirstKeyInSpanPending;
     private boolean isOpenCollected;
     private boolean isShardMerged;
+    private int localPrefixFrameCount;
     private long locallyReducedRowCount;
     private long openKey;
+    private long parallelScannedRowCount;
     private long resultOffset;
     private RecordChain resultRecords;
     private DirectLongList results;
@@ -214,7 +216,9 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
         frameSequence.getAtom().toTop();
         releaseSpanMaps();
         frameIndex = -1;
+        localPrefixFrameCount = 0;
         locallyReducedRowCount = 0;
+        parallelScannedRowCount = 0;
         done = false;
         if (descPartials != null) {
             descPartials.clear();
@@ -225,9 +229,11 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     void of(PageFrameSequence<AsyncStreamGroupByAtom> frameSequence, SqlExecutionContext executionContext) throws SqlException {
         this.frameSequence = frameSequence;
         circuitBreaker = executionContext.getCircuitBreaker();
-        filterPoolsInitialized = false;
+        isFilterPoolsInitialized = false;
         hasLimitAbove = false;
+        localPrefixFrameCount = 0;
         locallyReducedRowCount = 0;
+        parallelScannedRowCount = 0;
         done = false;
         assert descPartials == null;
         frameIndex = frameLimit = -1;
@@ -397,24 +403,28 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
         return true;
     }
 
+    private void appendDescPartial(long srcAddress) {
+        final long offset = descPartials.size();
+        descPartials.ensureCapacity(stride);
+        descPartials.setPos(offset + stride);
+        Vect.memcpy(descPartials.getAddress() + offset * Long.BYTES, srcAddress, stride * Long.BYTES);
+    }
+
     // Frees the atom slot of the frame that nextFrame() returned, once the cursor has read its output.
     private void collect() {
         if (heldTaskIndex >= 0) {
             final AsyncStreamGroupByAtom atom = frameSequence.getAtom();
-            atom.recordFrameResultBytes(frameIndex, frameSequence.getFrameRowCount(frameIndex));
+            final long frameRows = frameSequence.getFrameRowCount(frameIndex);
+            atom.recordFrameResultBytes(frameIndex, frameRows);
+            if (frameIndex >= localPrefixFrameCount) {
+                parallelScannedRowCount += frameRows;
+            }
             atom.releaseResults(frameIndex);
             frameSequence.collect(heldTaskIndex, false);
             heldTaskIndex = -1;
         }
         results = null;
         resultRecords = null;
-    }
-
-    private void appendDescPartial(long srcAddress) {
-        final long offset = descPartials.size();
-        descPartials.ensureCapacity(stride);
-        descPartials.setPos(offset + stride);
-        Vect.memcpy(descPartials.getAddress() + offset * Long.BYTES, srcAddress, stride * Long.BYTES);
     }
 
     private boolean hasNextNotKeyed() {
@@ -436,6 +446,7 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
                     if (descCount == 0) {
                         if (descPartials == null) {
                             descPartials = new DirectLongList(stride * 4, MemoryTag.NATIVE_FAST_MAP, true);
+                            descPartials.setMemoryTracker(frameSequence.getMemoryTracker());
                         } else {
                             descPartials.clear();
                         }
@@ -460,18 +471,6 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
         }
         done = true;
         return found;
-    }
-
-    private void mergeDescPartials(long count) {
-        final long base = descPartials.getAddress();
-        source.of(base + (count - 1) * stride * Long.BYTES);
-        value.copyFrom(source);
-        final GroupByFunctionsUpdater updater = frameSequence.getAtom().getUpdater(-1);
-        for (long i = count - 2; i >= 0; i--) {
-            source.of(base + i * stride * Long.BYTES);
-            updater.merge(value, source);
-        }
-        descPartials.clear();
     }
 
     private boolean hasNextSegment() {
@@ -599,12 +598,12 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     }
 
     private void initFilterMemoryPools() {
-        if (!filterPoolsInitialized) {
+        if (!isFilterPoolsInitialized) {
             final AsyncFilterContext filterContext = frameSequence.getAtom().getFilterContext();
             if (filterContext != null) {
                 filterContext.initMemoryPools(frameSequence.getPageFrameAddressCache(), frameSequence.getMemoryTracker());
             }
-            filterPoolsInitialized = true;
+            isFilterPoolsInitialized = true;
         }
     }
 
@@ -613,6 +612,18 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
                 && hasLimitAbove
                 && frameSequence.getAtom().isLocalPrefixAllowed()
                 && locallyReducedRowCount < rampStartRowCount;
+    }
+
+    private void mergeDescPartials(long count) {
+        final long base = descPartials.getAddress();
+        source.of(base + (count - 1) * stride * Long.BYTES);
+        value.copyFrom(source);
+        final GroupByFunctionsUpdater updater = frameSequence.getAtom().getUpdater(-1);
+        for (long i = count - 2; i >= 0; i--) {
+            source.of(base + i * stride * Long.BYTES);
+            updater.merge(value, source);
+        }
+        descPartials.clear();
     }
 
     // Returns the next frame in scan order once it is reduced, or -1 after the last one. The frame stays held until
@@ -632,6 +643,7 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
                 if (taskIndex >= 0) {
                     heldTaskIndex = (int) taskIndex;
                     frameIndex = frameSequence.getTaskFirstFrame(heldTaskIndex);
+                    localPrefixFrameCount++;
                     locallyReducedRowCount += frameSequence.getFrameRowCount(frameIndex);
                     return frameIndex;
                 }
@@ -643,8 +655,12 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
         }
         while (frameIndex < frameLimit) {
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            final int parallelCollectedCount = Math.max(0, frameIndex + 1 - localPrefixFrameCount);
             final long nextFrameRows = frameSequence.getFrameRowCount(frameIndex + 1);
-            final long taskIndex = frameSequence.next(atom.getDispatchLimit(frameIndex + 1, nextFrameRows), false);
+            final long taskIndex = frameSequence.next(
+                    atom.getDispatchLimit(parallelCollectedCount, nextFrameRows, hasLimitAbove, parallelScannedRowCount),
+                    false
+            );
             if (taskIndex >= 0) {
                 heldTaskIndex = (int) taskIndex;
                 // A stream GROUP BY task holds a single frame.
