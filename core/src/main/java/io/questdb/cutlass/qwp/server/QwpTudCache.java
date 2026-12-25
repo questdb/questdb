@@ -900,6 +900,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         droppedTuds.clear();
         hasCommittedAnyInLastBatch = false;
         hasCommittedMatViewRows = false;
+        waitedNanos = 0;
     }
 
     /**
@@ -1166,6 +1167,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     }
 
     private void commitAllSinglePass(CommittedTxnConsumer consumer) throws Throwable {
+        waitedNanos = 0;
         Utf8Sequence discardedTableName = activeDiscardedTableName;
         // Commit buffered staged tables before WAL tables so full-buffer busy refusals happen first;
         // once any staged table commits or crosses acceptance, hasCommittedAnyInLastBatch stays latched

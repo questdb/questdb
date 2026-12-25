@@ -228,6 +228,20 @@ public class WriterPool extends AbstractPool {
     }
 
     /**
+     * Returns the lock reason if a writer for {@code tableToken} is currently checked out or locked,
+     * or {@code null} if idle (or in the brief window before the lock reason is stamped).
+     */
+    public @Nullable String getBusyReason(TableToken tableToken) {
+        final Entry entry = entries.get(tableToken.getDirName());
+        if (entry == null || entry.getOwnerThread() == UNALLOCATED) {
+            return null;
+        }
+        final String reason = entry.getOwnershipReason();
+        //noinspection StringEquality
+        return reason == OWNERSHIP_REASON_NONE || reason == OWNERSHIP_REASON_RELEASED ? null : reason;
+    }
+
+    /**
      * Reports whether a writer for {@code tableToken} is currently checked out or locked, without blocking.
      */
     public boolean isBusy(TableToken tableToken) {

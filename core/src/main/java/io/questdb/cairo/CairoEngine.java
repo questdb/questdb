@@ -2511,6 +2511,10 @@ public class CairoEngine implements Closeable, WriterSource {
         return writerPool.getBusyCount();
     }
 
+    public @Nullable String getWriterBusyReason(TableToken tableToken) {
+        return writerPool.getBusyReason(tableToken);
+    }
+
     public boolean isWriterBusy(TableToken tableToken) {
         return writerPool.isBusy(tableToken);
     }
