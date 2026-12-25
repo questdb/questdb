@@ -88,6 +88,7 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.PostingSealPurgeTask;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
@@ -5381,14 +5382,14 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             assertSymbolRows(table, "s", "a", "1,10,12");
                             assertSymbolRows(table, "s", "b", c[2]);
                             assertSymbolRows(table, "s2", "x", c[3]);
-                            Assert.assertEquals(1_000, selectLong("SELECT count() FROM " + table + " WHERE s = 'c'"));
+                            assertQuery("SELECT count() FROM " + table + " WHERE s = 'c'").noLeakCheck().expectSize().noRandomAccess().returns("count\n1000\n");
                             writer.commit();
                         }
                         engine.releaseAllWriters();
                         assertSymbolRows(table, "s", "a", "1,10,12,13");
                         assertSymbolRows(table, "s", "b", c[2]);
                         assertSymbolRows(table, "s2", "x", c[3] + ",13");
-                        Assert.assertEquals(1_000, selectLong("SELECT count() FROM " + table + " WHERE s = 'c'"));
+                        assertQuery("SELECT count() FROM " + table + " WHERE s = 'c'").noLeakCheck().expectSize().noRandomAccess().returns("count\n1000\n");
                     });
                 }
             }
@@ -13920,16 +13921,14 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
     private void assertSymbolRows(String table, String column, String symbol, String expected) throws Exception {
         for (String hint : new String[]{"/*+ no_index */ ", ""}) {
             final String sql = "SELECT " + hint + "v FROM " + table + " WHERE " + column + " = '" + symbol + "'";
-            final StringSink actual = new StringSink();
-            try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                while (cursor.hasNext()) {
-                    if (actual.length() > 0) {
-                        actual.put(',');
-                    }
-                    actual.put(cursor.getRecord().getLong(0));
+            final QueryAssertion assertion = assertQuery(sql).noLeakCheck().sizeMayVary();
+            // A covering index serves v without random access
+            try (RecordCursorFactory factory = select(sql)) {
+                if (!factory.recordCursorSupportsRandomAccess()) {
+                    assertion.noRandomAccess();
                 }
             }
-            Assert.assertEquals(sql, expected, actual.toString());
+            assertion.returns(expected.isEmpty() ? "v\n" : "v\n" + expected.replace(',', '\n') + "\n");
         }
     }
 
