@@ -666,6 +666,7 @@ public class WriterPool extends AbstractPool {
             @Nullable AsyncWriterCommand asyncWriterCommand,
             @Nullable LongConsumer publishedWriterIdSink
     ) {
+        engine.throwIfDurabilityFailed();
         checkClosed();
         assertLockReasonIsNone(lockReason);
 

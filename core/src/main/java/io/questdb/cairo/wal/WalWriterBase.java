@@ -71,6 +71,7 @@ abstract class WalWriterBase implements AutoCloseable {
             WalDirectoryPolicy walDirectoryPolicy,
             WalLocker walLocker
     ) {
+        tableSequencerAPI.throwIfDurabilityFailed();
         this.sequencer = tableSequencerAPI;
         this.configuration = configuration;
         this.walDirectoryPolicy = walDirectoryPolicy;

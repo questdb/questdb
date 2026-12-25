@@ -762,6 +762,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         this.lastWalCommitTimestampMicros = configuration.getMicrosecondClock().getTicks();
         this.isInCtorRecovery = true;
         try {
+            this.lockFd = -1;
+            cairoEngine.throwIfDurabilityFailed();
             this.path = new Path();
             path.of(root);
             this.pathRootSize = configuration.getDbLogName() == null ? path.size() : 0;
@@ -772,8 +774,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             this.pathSize = path.size();
             if (lock) {
                 lock();
-            } else {
-                this.lockFd = -1;
             }
 
             this.ddlMem = Vm.getCMARWInstance();

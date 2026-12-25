@@ -3154,6 +3154,7 @@ public class CairoEngine implements Closeable, WriterSource {
     public @NotNull ViewWalWriter getViewWalWriter(TableToken viewToken) {
         throwIfDurabilityFailed();
         verifyTableToken(viewToken);
+        ViewWalWriter.requireViewToken(viewToken);
         try {
             return viewWalWriterPool.get(viewToken);
         } catch (CairoException e) {
@@ -6770,7 +6771,9 @@ public class CairoEngine implements Closeable, WriterSource {
             try {
                 tryRepairTable(tableToken, e);
             } finally {
-                notifyWalTxnCommitted(tableToken);
+                if (!isDurabilityFailed()) {
+                    notifyWalTxnCommitted(tableToken);
+                }
             }
             return;
         }
@@ -6862,6 +6865,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     private void tryRepairTable(TableToken tableToken, CairoException rethrow) {
+        throwIfDurabilityFailed();
         LOG.info()
                 .$("starting table repair [table=").$(tableToken)
                 .$(", cause=").$safe(rethrow.getFlyweightMessage())
@@ -6873,6 +6877,12 @@ public class CairoEngine implements Closeable, WriterSource {
             // This is fine, writer is busy. Throw back origin error.
             LOG.info().$("writer is busy, skipping repair [table=").$(tableToken).I$();
             throw rethrow;
+        } catch (CairoError e) {
+            LOG.critical()
+                    .$("table repair failed [table=").$(tableToken)
+                    .$(", error=").$safe(e.getFlyweightMessage())
+                    .I$();
+            throw e;
         } catch (Throwable th) {
             LOG.critical()
                     .$("table repair failed [table=").$(tableToken)

@@ -33,6 +33,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.DefaultLifecycleManager;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableFlagResolver;
 import io.questdb.cairo.TableReader;
@@ -41,11 +42,17 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.pool.PoolListener;
+import io.questdb.cairo.pool.WalWriterPool;
+import io.questdb.cairo.pool.WriterPool;
 import io.questdb.cairo.pool.ex.EntryLockedException;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
+import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.vm.api.MemoryMARW;
+import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
+import io.questdb.cairo.wal.WalUtils;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
@@ -77,7 +84,9 @@ import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.io.Closeable;
 import java.io.File;
+import java.nio.file.Paths;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -279,6 +288,315 @@ public class CairoEngineTest extends AbstractCairoTest {
             }
             Assert.assertEquals(0, engine.getBusyWriterCount());
             Assert.assertEquals(0, engine.getBusyWalWriterCount());
+        });
+    }
+
+    @Test
+    public void testDurabilityPoisoningRefusesDirectWriterAndPoolAcquires() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_wal (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE TABLE t_nonwal (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            execute("CREATE TABLE t_cached (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            execute("CREATE TABLE t_held (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            execute("CREATE TABLE t_crashed (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+            execute("INSERT INTO t_crashed VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+
+            final TableToken walToken = engine.verifyTableName("t_wal");
+            final TableToken nonWalToken = engine.verifyTableName("t_nonwal");
+            final TableToken cachedToken = engine.verifyTableName("t_cached");
+            final TableToken heldToken = engine.verifyTableName("t_held");
+            final TableToken crashedToken = engine.verifyTableName("t_crashed");
+            RecoveryCoordinatorTest.crashMetaSwap(crashedToken, false);
+            Assert.assertFalse(isPresentInTableDir(crashedToken, TableUtils.META_FILE_NAME));
+            Assert.assertTrue(isPresentInTableDir(crashedToken, TableUtils.META_PREV_FILE_NAME));
+
+            final AlterOperation heldCmd = new AlterOperationBuilder()
+                    .ofDropColumn(0, heldToken, heldToken.getTableId())
+                    .build();
+            final AtomicInteger sinkCalls = new AtomicInteger();
+
+            try (
+                    WriterPool directWriterPool = new WriterPool(configuration, engine, engine.getRecentWriteTracker());
+                    WalWriterPool directWalPool = new WalWriterPool(configuration, engine)
+            ) {
+                // Warm cached entries in both pools before poisoning to cover the cached-entry path as well.
+                try (TableWriter cached = directWriterPool.get(cachedToken, "warm")) {
+                    Assert.assertNotNull(cached);
+                }
+                try (WalWriter cachedWal = directWalPool.get(walToken)) {
+                    Assert.assertNotNull(cachedWal);
+                }
+
+                final int walDirsBefore = countWalDirs(walToken);
+                try (TableWriter held = directWriterPool.get(heldToken, "pre-poison-hold")) {
+                    Assert.assertNotNull(held);
+                    final CairoError poisoned = engine.poisonOnDataSyncFailure(
+                            CairoException.dataSyncFailureCarry(5, "fsync").put("injected EIO")
+                    );
+                    Assert.assertNotNull(poisoned);
+                    try {
+                        // Direct WriterPool: uncached get, cached get, and both publish overloads on a held writer.
+                        assertDurabilityPoisoned(() -> directWriterPool.get(nonWalToken, "test"));
+                        assertDurabilityPoisoned(() -> directWriterPool.get(cachedToken, "test"));
+                        assertDurabilityPoisoned(() -> directWriterPool.getWriterOrPublishCommand(heldToken, "test", heldCmd));
+                        assertDurabilityPoisoned(() -> directWriterPool.getWriterOrPublishCommand(
+                                heldToken,
+                                "test",
+                                heldCmd,
+                                id -> sinkCalls.incrementAndGet()
+                        ));
+                        Assert.assertEquals(0, sinkCalls.get());
+
+                        // Direct WalWriterPool: cached and fresh acquires.
+                        assertDurabilityPoisoned(() -> directWalPool.get(walToken));
+
+                        // Direct TableWriter construction must fail before repairing _meta on disk.
+                        assertDurabilityPoisoned(() -> new TableWriter(
+                                configuration,
+                                crashedToken,
+                                engine.getMessageBus(),
+                                null,
+                                true,
+                                DefaultLifecycleManager.INSTANCE,
+                                configuration.getDbRoot(),
+                                engine.getDdlListener(crashedToken),
+                                engine
+                        ));
+                        Assert.assertFalse(isPresentInTableDir(crashedToken, TableUtils.META_FILE_NAME));
+                        Assert.assertTrue(isPresentInTableDir(crashedToken, TableUtils.META_PREV_FILE_NAME));
+
+                        // Direct WalWriter construction must fail before allocating a WAL directory.
+                        assertDurabilityPoisoned(() -> new WalWriter(
+                                configuration,
+                                walToken,
+                                engine.getTableSequencerAPI(),
+                                engine.getDdlListener(walToken),
+                                DefaultWalDirectoryPolicy.INSTANCE,
+                                engine.getWalLocker(),
+                                engine.getRecentWriteTracker(),
+                                engine.getTelemetryWal()
+                        ));
+                        Assert.assertEquals(walDirsBefore, countWalDirs(walToken));
+                    } finally {
+                        engine.resetDurabilityFailure();
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDurabilityPoisoningRefusesTableRepairOnMetaSwapCrash() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_repair (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t_repair VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-02T00:00:00.000000Z')");
+            execute("CREATE TABLE t_intact (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t_intact VALUES (10, '2024-01-01T00:00:00.000000Z')");
+
+            final TableToken repairToken = engine.verifyTableName("t_repair");
+            final TableToken intactToken = engine.verifyTableName("t_intact");
+            RecoveryCoordinatorTest.crashMetaSwap(repairToken, false);
+            Assert.assertFalse(isPresentInTableDir(repairToken, TableUtils.META_FILE_NAME));
+            Assert.assertTrue(isPresentInTableDir(repairToken, TableUtils.META_PREV_FILE_NAME));
+
+            spinLockTimeout = 1;
+            final CairoError poisoned = engine.poisonOnDataSyncFailure(
+                    CairoException.dataSyncFailureCarry(5, "fsync").put("injected EIO")
+            );
+            Assert.assertNotNull(poisoned);
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                assertDurabilityPoisoned(() -> engine.getReaderWithRepair(repairToken));
+                assertDurabilityPoisoned(() -> engine.getTableMetadata(repairToken));
+                assertDurabilityPoisoned(() -> engine.getTableMetadata(repairToken, TableUtils.ANY_TABLE_VERSION));
+                capture.drain();
+                capture.assertNotLogged("starting table repair");
+                Assert.assertFalse(isPresentInTableDir(repairToken, TableUtils.META_FILE_NAME));
+                Assert.assertTrue(isPresentInTableDir(repairToken, TableUtils.META_PREV_FILE_NAME));
+                Assert.assertEquals(0, engine.getBusyWriterCount());
+
+                // Intact tables that need no repair remain readable while poisoned.
+                Assert.assertEquals("a:INT, ts:TIMESTAMP", TableOpen.GET_READER_WITH_REPAIR.readColumns(engine, intactToken));
+                Assert.assertEquals("a:INT, ts:TIMESTAMP", TableOpen.GET_TABLE_METADATA.readColumns(engine, intactToken));
+            } finally {
+                capture.stop();
+                engine.resetDurabilityFailure();
+            }
+
+            // Positive control after reset: repair restores _meta and serves the committed rows.
+            Assert.assertEquals("a:INT, ts:TIMESTAMP", TableOpen.GET_READER_WITH_REPAIR.readColumns(engine, repairToken));
+            Assert.assertTrue(isPresentInTableDir(repairToken, TableUtils.META_FILE_NAME));
+            Assert.assertFalse(isPresentInTableDir(repairToken, TableUtils.META_PREV_FILE_NAME));
+            assertQuery("t_repair")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            a\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            2\t2024-01-02T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testDurabilityPoisoningRefusesTornTxnAndCvRepairOnGetReader() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        assertMemoryLeak(() -> {
+            // 1. Non-WAL table with torn _txn live area
+            execute("CREATE TABLE t_txn (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t_txn VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            execute("INSERT INTO t_txn VALUES (2, '2024-01-02T00:00:00.000000Z')");
+            final TableToken txnToken = engine.verifyTableName("t_txn");
+
+            // 2. Non-WAL table with _cv behind _txn (torn _cv path)
+            execute("CREATE TABLE t_cv_nonwal (a INT, c INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t_cv_nonwal VALUES (1, 10, '2024-01-01T00:00:00.000000Z')");
+            final TableToken cvNonWalToken = engine.verifyTableName("t_cv_nonwal");
+            engine.clear();
+            final java.nio.file.Path cvNonWalPath = Paths.get(
+                    configuration.getDbRoot().toString(),
+                    cvNonWalToken.getDirName(),
+                    TableUtils.COLUMN_VERSION_FILE_NAME
+            );
+            final byte[] cvNonWalBefore = java.nio.file.Files.readAllBytes(cvNonWalPath);
+            try (TableReader ignored = engine.getReader(cvNonWalToken)) {
+                execute("UPDATE t_cv_nonwal SET c = 20");
+            }
+
+            // 3. WAL table with _cv behind _txn (torn _cv + notifyWalTxnCommitted path)
+            execute("CREATE TABLE t_cv_wal (a INT, c INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_cv_wal VALUES (1, 10, '2024-01-01T00:00:00.000000Z')");
+            drainWalQueue();
+            final TableToken cvWalToken = engine.verifyTableName("t_cv_wal");
+            engine.clear();
+            final java.nio.file.Path cvWalPath = Paths.get(
+                    configuration.getDbRoot().toString(),
+                    cvWalToken.getDirName(),
+                    TableUtils.COLUMN_VERSION_FILE_NAME
+            );
+            final byte[] cvWalBefore = java.nio.file.Files.readAllBytes(cvWalPath);
+            try (TableReader ignored = engine.getReader(cvWalToken)) {
+                execute("UPDATE t_cv_wal SET c = 20");
+                drainWalQueue();
+            }
+
+            // Release all pooled readers/writers, then install torn _txn and stale _cv files on disk.
+            engine.clear();
+            tearLiveTxnArea(txnToken);
+            java.nio.file.Files.write(cvNonWalPath, cvNonWalBefore);
+            java.nio.file.Files.write(cvWalPath, cvWalBefore);
+
+            final java.nio.file.Path txnFilePath = Paths.get(
+                    configuration.getDbRoot().toString(),
+                    txnToken.getDirName(),
+                    TableUtils.TXN_FILE_NAME
+            );
+            final byte[] tornTxnSnapshot = java.nio.file.Files.readAllBytes(txnFilePath);
+            final long walNotifyCursorBefore = engine.getMessageBus().getWalTxnNotificationPubSequence().current();
+
+            final CairoError poisoned = engine.poisonOnDataSyncFailure(
+                    CairoException.dataSyncFailureCarry(5, "fsync").put("injected EIO")
+            );
+            Assert.assertNotNull(poisoned);
+            try {
+                assertDurabilityPoisoned(() -> engine.getReader(txnToken));
+                assertDurabilityPoisoned(() -> engine.getReader("t_txn"));
+                assertDurabilityPoisoned(() -> engine.getReader(cvNonWalToken));
+                assertDurabilityPoisoned(() -> engine.getReader(cvWalToken));
+
+                // Torn files stay unmodified and poisoned WAL torn-_cv read does not notify WAL apply.
+                Assert.assertArrayEquals(tornTxnSnapshot, java.nio.file.Files.readAllBytes(txnFilePath));
+                Assert.assertArrayEquals(cvNonWalBefore, java.nio.file.Files.readAllBytes(cvNonWalPath));
+                Assert.assertArrayEquals(cvWalBefore, java.nio.file.Files.readAllBytes(cvWalPath));
+                Assert.assertEquals(
+                        walNotifyCursorBefore,
+                        engine.getMessageBus().getWalTxnNotificationPubSequence().current()
+                );
+                Assert.assertEquals(0, engine.getBusyWriterCount());
+            } finally {
+                engine.resetDurabilityFailure();
+            }
+
+            // Positive control after reset: each table repairs on read and WAL torn-_cv notifies WAL apply.
+            try (TableReader r = engine.getReader(txnToken)) {
+                Assert.assertEquals(1L, r.size());
+            }
+            try (TableReader r = engine.getReader(cvNonWalToken)) {
+                Assert.assertEquals(1L, r.size());
+            }
+            try (TableReader r = engine.getReader(cvWalToken)) {
+                Assert.assertEquals(1L, r.size());
+            }
+            Assert.assertTrue(
+                    engine.getMessageBus().getWalTxnNotificationPubSequence().current() > walNotifyCursorBefore
+            );
+        });
+    }
+
+    @Test
+    public void testTryRepairTablePropagatesCairoErrorOnSyncFailureDuringRepair() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_sync_fail (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t_sync_fail VALUES (1, '2024-01-01T00:00:00.000000Z')");
+            final TableToken tt = engine.verifyTableName("t_sync_fail");
+            RecoveryCoordinatorTest.crashMetaSwap(tt, false);
+
+            spinLockTimeout = 1;
+            final AtomicBoolean failTodoSync = new AtomicBoolean(true);
+            final FilesFacade prevFf = AbstractCairoTest.ff;
+            final AtomicReference<Long> todoFd = new AtomicReference<>(-1L);
+            AbstractCairoTest.ff = new TestFilesFacadeImpl() {
+                @Override
+                public void fsync(long fd) {
+                    if (fd == todoFd.get() && failTodoSync.compareAndSet(true, false)) {
+                        throw CairoException.dataSyncFailureOfFd(this, fd, 5, "fsync", "injected EIO");
+                    }
+                    super.fsync(fd);
+                }
+
+                @Override
+                public void msync(long addr, long len, boolean async) {
+                    if (!async && failTodoSync.compareAndSet(true, false)) {
+                        throw CairoException.dataSyncFailureOfMapping(this, addr, 5, "msync", "injected EIO");
+                    }
+                    super.msync(addr, len, async);
+                }
+
+                @Override
+                public long openRW(LPSZ name, int opts) {
+                    final long fd = super.openRW(name, opts);
+                    if (Utf8s.endsWithAscii(name, TableUtils.TODO_FILE_NAME)) {
+                        todoFd.set(fd);
+                    }
+                    return fd;
+                }
+            };
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try {
+                // Engine starts healthy; msync/fsync fails during tryRepairTable's clearTodoLog() and
+                // poisons the engine. CairoError must propagate instead of being swallowed into rethrow.
+                Assert.assertFalse(engine.isDurabilityFailed());
+                try (TableReader ignored = engine.getReaderWithRepair(tt)) {
+                    Assert.fail("expected CairoError when repair triggers a data sync failure");
+                } catch (CairoError expected) {
+                    TestUtils.assertContains(expected.getMessage(), "injected EIO");
+                }
+                capture.drain();
+                capture.assertLogged("table repair failed [table=");
+                Assert.assertTrue(engine.isDurabilityFailed());
+                Assert.assertEquals(0, engine.getBusyWriterCount());
+            } finally {
+                capture.stop();
+                AbstractCairoTest.ff = prevFf;
+                engine.resetDurabilityFailure();
+            }
         });
     }
 
@@ -972,11 +1290,41 @@ public class CairoEngineTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertDurabilityPoisoned(Supplier<TableWriterAPI> acquire) {
-        try (TableWriterAPI ignored = acquire.get()) {
+    private static void assertDurabilityPoisoned(Supplier<? extends Closeable> acquire) throws Exception {
+        try (Closeable ignored = acquire.get()) {
             Assert.fail("expected CairoError on durability-poisoned engine");
         } catch (CairoError expected) {
             TestUtils.assertContains(expected.getMessage(), "engine is poisoned by a failed durability barrier");
+        }
+    }
+
+    private static int countWalDirs(TableToken token) {
+        final File tableDir = new File(configuration.getDbRoot().toString(), token.getDirName());
+        final String[] entries = tableDir.list();
+        if (entries == null) {
+            return 0;
+        }
+        int count = 0;
+        for (String name : entries) {
+            if (name.startsWith(WalUtils.WAL_NAME_BASE)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static void tearLiveTxnArea(TableToken tableToken) {
+        try (Path p = new Path()) {
+            p.of(configuration.getDbRoot()).concat(tableToken).concat(TableUtils.TXN_FILE_NAME);
+            try (MemoryCMARW mem = Vm.getCMARWInstance()) {
+                mem.smallFile(configuration.getFilesFacade(), p.$(), MemoryTag.MMAP_DEFAULT);
+                final long version = mem.getLong(TableUtils.TX_BASE_OFFSET_VERSION_64);
+                final int recOffset = (version & 1) == 0
+                        ? mem.getInt(TableUtils.TX_BASE_OFFSET_A_32)
+                        : mem.getInt(TableUtils.TX_BASE_OFFSET_B_32);
+                mem.putLong(recOffset + TableUtils.TX_OFFSET_MAX_TIMESTAMP_64, 987_654_321L);
+                mem.close(false);
+            }
         }
     }
 

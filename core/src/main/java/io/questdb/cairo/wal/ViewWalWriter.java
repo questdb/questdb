@@ -63,7 +63,7 @@ public class ViewWalWriter extends WalWriterBase {
             WalDirectoryPolicy walDirectoryPolicy,
             WalLocker walLocker
     ) {
-        super(configuration, tableToken, tableSequencerAPI, walDirectoryPolicy, walLocker);
+        super(configuration, validateViewToken(tableToken, tableSequencerAPI), tableSequencerAPI, walDirectoryPolicy, walLocker);
 
         LOG.info().$("open [table=").$(tableToken).I$();
 
@@ -78,6 +78,13 @@ public class ViewWalWriter extends WalWriterBase {
             doClose(false);
             throw e;
         }
+    }
+
+    public static @NotNull TableToken requireViewToken(@NotNull TableToken tableToken) {
+        if (!tableToken.isView()) {
+            throw CairoException.nonCritical().put("table is not a view [table=").put(tableToken.getTableName()).put(']');
+        }
+        return tableToken;
     }
 
     @Override
@@ -136,6 +143,11 @@ public class ViewWalWriter extends WalWriterBase {
     @Override
     void syncSegmentFilesBeforeSequencing(int commitMode) {
         // A view segment holds the event files only.
+    }
+
+    private static TableToken validateViewToken(TableToken tableToken, TableSequencerAPI tableSequencerAPI) {
+        tableSequencerAPI.throwIfDurabilityFailed();
+        return requireViewToken(tableToken);
     }
 
     private boolean breachedRolloverSizeThreshold() {

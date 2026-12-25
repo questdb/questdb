@@ -706,6 +706,10 @@ public class TableSequencerAPI implements QuietCloseable {
         getSeqTxnTracker(tableToken).setSuspended(errorTag, errorMessage);
     }
 
+    public void throwIfDurabilityFailed() {
+        engine.throwIfDurabilityFailed();
+    }
+
     /**
      * @see SeqTxnTracker#updateWriterTxns(long, long)
      */
