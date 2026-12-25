@@ -27,6 +27,7 @@ package io.questdb.test.cairo.sql.async;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerWrapper;
 import io.questdb.cairo.sql.StatefulAtom;
@@ -37,8 +38,16 @@ import io.questdb.griffin.engine.PerWorkerLocks;
 import io.questdb.mp.MCSequence;
 import io.questdb.mp.MPSequence;
 import io.questdb.mp.RingQueue;
+import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.mp.continuation.FiberDispatchContext;
+import io.questdb.Metrics;
+import io.questdb.PropertyKey;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.std.IntList;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -47,6 +56,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+
+import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
 public class UnorderedPageFrameReduceJobTest extends AbstractCairoTest {
     @Test
@@ -71,6 +82,91 @@ public class UnorderedPageFrameReduceJobTest extends AbstractCairoTest {
             assertContendedClaim(contendedClaimCount, true, false, false);
             assertContendedClaim(contendedClaimCount, true, false, true);
         }
+    }
+
+    @Test
+    public void testLaneChainingExecutesStrictlyInOrderPerLaneFiberHost() throws Exception {
+        assertLaneChainingOrder(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testLaneChainingExecutesStrictlyInOrderPerLaneLegacy() throws Exception {
+        assertLaneChainingOrder(WorkerPoolMode.LEGACY);
+    }
+
+    private void assertLaneChainingOrder(WorkerPoolMode mode) throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 4);
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new TestWorkerPool("laneOrder", 4, Metrics.DISABLED, mode);
+            WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+            pool.start(LOG);
+            try (
+                    SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 4)
+                            .with(securityContext, bindVariableService, null, -1, circuitBreaker)
+            ) {
+                ctx.initNow();
+                engine.execute("CREATE TABLE lane_t (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                engine.execute(
+                        "INSERT INTO lane_t SELECT timestamp_sequence('2025-01-01', 3_600_000_000L), x::INT FROM long_sequence(200)",
+                        ctx
+                );
+                final int laneCount = 5;
+                final AtomicInteger[] laneActive = new AtomicInteger[laneCount];
+                final IntList[] laneHistory = new IntList[laneCount];
+                final AtomicBoolean concurrencyViolation = new AtomicBoolean(false);
+                for (int i = 0; i < laneCount; i++) {
+                    laneActive[i] = new AtomicInteger();
+                    laneHistory[i] = new IntList();
+                }
+
+                try (
+                        RecordCursorFactory base = engine.select("SELECT * FROM lane_t", ctx);
+                        UnorderedPageFrameSequence<StatefulAtom> sequence = new UnorderedPageFrameSequence<>(
+                                engine,
+                                configuration,
+                                engine.getMessageBus(),
+                                new StatefulAtom() {
+                                },
+                                (_, _, frameIndex, _, _, _) -> {
+                                    final int lane = frameIndex % laneCount;
+                                    if (!laneActive[lane].compareAndSet(0, 1)) {
+                                        concurrencyViolation.set(true);
+                                    }
+                                    try {
+                                        laneHistory[lane].add(frameIndex);
+                                    } finally {
+                                        laneActive[lane].set(0);
+                                    }
+                                },
+                                4
+                        )
+                ) {
+                    sequence.setLaneCount(laneCount);
+                    sequence.of(base, ctx, ORDER_ASC);
+                    sequence.prepareForDispatch();
+                    final int totalFrames = sequence.getFrameCount();
+                    Assert.assertTrue("expected multiple frames per lane, got " + totalFrames, totalFrames > laneCount * 3);
+                    sequence.dispatchAndAwait();
+                    sequence.reset();
+
+                    Assert.assertFalse("concurrent execution within a lane detected", concurrencyViolation.get());
+                    int seen = 0;
+                    for (int lane = 0; lane < laneCount; lane++) {
+                        int expectedFrame = lane;
+                        for (int j = 0, n = laneHistory[lane].size(); j < n; j++) {
+                            Assert.assertEquals(expectedFrame, laneHistory[lane].getQuick(j));
+                            expectedFrame += laneCount;
+                            seen++;
+                        }
+                        Assert.assertTrue(expectedFrame >= totalFrames);
+                    }
+                    Assert.assertEquals(totalFrames, seen);
+                }
+            } finally {
+                pool.halt();
+            }
+        });
     }
 
     @Test

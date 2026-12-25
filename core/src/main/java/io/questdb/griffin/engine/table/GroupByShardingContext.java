@@ -326,16 +326,15 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             }
         }
 
-        // Now do the actual merge.
+        // Merge the owner fragment first so sharded merge order matches mergeOwnerMap (lane 0, 1..W).
+        destMap.merge(srcOwnerMap, functionUpdater);
+        srcOwnerMap.close();
         for (int i = 0; i < perWorkerMapCount; i++) {
             final GroupByMapFragment srcFragment = perWorkerFragments.getQuick(i);
             final Map srcMap = srcFragment.getShards().getQuick(shardIndex);
             destMap.merge(srcMap, functionUpdater);
             srcMap.close();
         }
-        // Merge shard from the owner fragment.
-        destMap.merge(srcOwnerMap, functionUpdater);
-        srcOwnerMap.close();
 
         // Don't forget to update the stats.
         if (configuration.isGroupByPresizeEnabled()) {

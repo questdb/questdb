@@ -170,6 +170,7 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
                     reducer,
                     workerCount
             );
+            this.frameSequence.setLaneCount(workerCount + 1);
             this.cursor = new AsyncGroupByNotKeyedRecordCursor(groupByFunctions);
             this.workerCount = workerCount;
         } catch (Throwable e) {
@@ -357,8 +358,13 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         final AsyncFilterContext filterCtx = atom.getFilterContext();
         final PageFrameMemoryPool frameMemoryPool = filterCtx.getMemoryPool(slotId);
 
+        final int laneCount = frameSequence.getLaneCount();
+        final int laneSlot = laneCount > 0 ? (frameIndex % laneCount) - 1 : slotId;
         final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
-        final SimpleMapValue value = atom.getMapValue(slotId);
+        final SimpleMapValue value = atom.getMapValue(laneSlot);
+        if (slotId != laneSlot) {
+            atom.bindLaneAllocator(slotId, laneSlot);
+        }
         // navigateTo() decodes the frame and can throw, so it must sit inside the try that
         // releases the slot, see PerWorkerLocks.acquireSlot().
         try {
@@ -388,6 +394,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             frameSequence.onReducerError(th);
             throw th;
         } finally {
+            if (slotId != laneSlot) {
+                atom.bindLaneAllocator(slotId, slotId);
+            }
             try {
                 frameMemoryPool.releaseDecodedFrameBuffers();
             } finally {
@@ -432,10 +441,15 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         final AsyncFilterContext filterCtx = atom.getFilterContext();
         final PageFrameMemoryPool frameMemoryPool = filterCtx.getMemoryPool(slotId);
 
-        final SimpleMapValue value = atom.getMapValue(slotId);
+        final int laneCount = frameSequence.getLaneCount();
+        final int laneSlot = laneCount > 0 ? (frameIndex % laneCount) - 1 : slotId;
+        final SimpleMapValue value = atom.getMapValue(laneSlot);
         final int[] batchColumnIndexes = atom.getBatchColumnIndexes();
         final ObjList<GroupByFunction> functions = atom.getGroupByFunctions(slotId);
         final int functionCount = functions.size();
+        if (slotId != laneSlot) {
+            atom.bindLaneAllocator(slotId, laneSlot);
+        }
         // navigateTo() can throw; it must sit inside the try that releases the slot. See
         // aggregate() for why a leaked slot is permanent.
         try {
@@ -517,6 +531,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             frameSequence.onReducerError(th);
             throw th;
         } finally {
+            if (slotId != laneSlot) {
+                atom.bindLaneAllocator(slotId, slotId);
+            }
             try {
                 frameMemoryPool.releaseDecodedFrameBuffers();
             } finally {
@@ -570,8 +587,13 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
 
         final DirectLongList rows = filterCtx.getFilteredRows(slotId);
 
+        final int laneCount = frameSequence.getLaneCount();
+        final int laneSlot = laneCount > 0 ? (frameIndex % laneCount) - 1 : slotId;
         final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
-        final SimpleMapValue value = atom.getMapValue(slotId);
+        final SimpleMapValue value = atom.getMapValue(laneSlot);
+        if (slotId != laneSlot) {
+            atom.bindLaneAllocator(slotId, laneSlot);
+        }
         // navigateTo() can throw; it must sit inside the try that releases the slot. See
         // aggregate() for why a leaked slot is permanent.
         try {
@@ -604,6 +626,9 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
             frameSequence.onReducerError(th);
             throw th;
         } finally {
+            if (slotId != laneSlot) {
+                atom.bindLaneAllocator(slotId, slotId);
+            }
             try {
                 frameMemoryPool.releaseDecodedFrameBuffers();
             } finally {

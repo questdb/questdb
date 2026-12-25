@@ -925,6 +925,36 @@ public final class PageFrameReduceDispatcher implements FiberRuntimeConfiguratio
         }
     }
 
+    boolean tryLaunchUnorderedLaneTask(int workerId, UnorderedPageFrameSequence<?> frameSequence, int frameIndex) {
+        if (isQuiescing()) {
+            return false;
+        }
+        final Fiber fiber = runtime.tryReserveFiber();
+        if (fiber == null) {
+            return false;
+        }
+        final long reservationEpoch = fiber.getReservationEpoch();
+        try {
+            if (!taskPool.tryLease()) {
+                return false;
+            }
+            final PageFrameFiberTask fiberTask;
+            try {
+                fiberTask = taskPool.acquireLeased();
+            } catch (Throwable th) {
+                taskPool.releaseLease();
+                LOG.error().$("could not launch unordered lane task [error=").$(th).$(", id=").$(frameSequence.getId()).I$();
+                return false;
+            }
+            fiberTask.ofUnorderedLane(workerId, frameSequence, frameIndex);
+            launch(fiber, reservationEpoch, fiberTask, false);
+            laneLaunchCount.incrementAndGet();
+            return true;
+        } finally {
+            runtime.releaseReservedFiber(fiber, reservationEpoch);
+        }
+    }
+
     private boolean tryLeaseTask(Fiber fiber, long reservationEpoch) {
         final boolean isLeased = taskPool.tryLease();
         if (!isLeased) {

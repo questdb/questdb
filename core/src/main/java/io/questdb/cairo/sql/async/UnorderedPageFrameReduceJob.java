@@ -159,84 +159,35 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
                             .$(", got=").$(taskSequenceId)
                             .I$();
                 } else {
-                    final boolean isFiberSuspendable = AbstractPageFrameSequence.isReducerSuspendable(
-                            frameSequence,
-                            stealingFrameSequence
-                    );
-                    final SuspensionScope.CarrierScope suspensionScope = isFiberSuspendable
-                            ? null
-                            : SuspensionScope.scope();
-                    final SuspensionScope.Mode previousMode = isFiberSuspendable
-                            ? null
-                            : SuspensionScope.enterBlocking(suspensionScope);
-                    final FiberCancellationSignal previousCancellationSignal = isFiberSuspendable
-                            ? SuspensionScope.getCancellationSignal()
-                            : null;
-                    final long previousCancellationSignalGeneration = isFiberSuspendable
-                            ? SuspensionScope.getCancellationSignalGeneration()
-                            : CancellationBinding.NO_GENERATION;
-                    final FiberCancellationSignal previousSupplementalCancellationSignal = isFiberSuspendable
-                            ? SuspensionScope.getSupplementalCancellationSignal()
-                            : null;
-                    final long previousSupplementalCancellationSignalGeneration = isFiberSuspendable
-                            ? SuspensionScope.getSupplementalCancellationSignalGeneration()
-                            : CancellationBinding.NO_GENERATION;
-                    final CancellationBinding.Source previousCancellationSource = isFiberSuspendable
-                            ? SuspensionScope.getCancellationSource()
-                            : null;
-                    try {
-                        if (isFiberSuspendable) {
-                            frameSequence.enterReducerCancellationScope(frameSequence == stealingFrameSequence);
+                    final long laneRowBudget = frameSequence.hasLanes() ? frameSequence.getLaneRowBudget() : 0;
+                    long laneRows = 0;
+                    int current = frameIndex;
+                    while (current > -1) {
+                        laneRows += frameSequence.getFrameRowCount(current);
+                        final int next = reduceFrame(
+                                workerId,
+                                current,
+                                frameSequence,
+                                record,
+                                circuitBreaker,
+                                stealingFrameSequence,
+                                dispatcher
+                        );
+                        if (next < 0) {
+                            break;
                         }
-                        if (frameSequence.isActive()) {
-                            circuitBreaker.init(frameSequence.getCircuitBreaker());
-                            reduce(
-                                    workerId,
-                                    record,
-                                    circuitBreaker,
-                                    frameIndex,
-                                    frameSequence,
-                                    stealingFrameSequence
-                            );
-                        }
-                    } catch (Throwable th) {
-                        if (frameSequence.isReducerFailureReportable(th)) {
-                            frameSequence.setError(th);
-                            LOG.error()
-                                    .$("reduce error [error=").$(th)
-                                    .$(", id=").$(frameSequence.getId())
-                                    .$(", frameIndex=").$(frameIndex)
-                                    .$(", frameCount=").$(frameSequence.getFrameCount())
-                                    .I$();
-                        }
-                    } finally {
-                        try {
-                            if (isFiberSuspendable) {
-                                SuspensionScope.restoreCancellationSignal(
-                                        previousCancellationSignal,
-                                        previousCancellationSignalGeneration
-                                );
-                                SuspensionScope.enterSupplementalCancellationSignal(
-                                        previousSupplementalCancellationSignal,
-                                        previousSupplementalCancellationSignalGeneration
-                                );
-                                SuspensionScope.enterCancellationSource(previousCancellationSource);
-                            } else {
-                                SuspensionScope.restoreMode(suspensionScope, previousMode);
-                            }
-                        } finally {
-                            try {
-                                MemoryTracker.detachResourceMemoryCurrentThread();
-                            } finally {
-                                try {
-                                    frameSequence.onQueuedFrameDone(frameIndex);
-                                } finally {
-                                    if (dispatcher != null) {
-                                        dispatcher.signalProgress(frameSequence);
-                                    }
+                        final boolean isForeignSteal = stealingFrameSequence != null && stealingFrameSequence != frameSequence;
+                        if (isForeignSteal || (laneRowBudget > 0 && laneRows >= laneRowBudget)) {
+                            if (dispatcher != null) {
+                                if (dispatcher.tryLaunchUnorderedLaneTask(workerId, frameSequence, next)) {
+                                    break;
                                 }
+                            } else if (frameSequence.tryRequeueLaneFrame(next)) {
+                                break;
                             }
+                            laneRows = 0;
                         }
+                        current = next;
                     }
                 }
                 return false;
@@ -256,6 +207,115 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
             }
         } while (true);
         return true;
+    }
+
+    private static void endFrame(
+            int frameIndex,
+            UnorderedPageFrameSequence<?> frameSequence,
+            @Nullable PageFrameReduceDispatcher dispatcher
+    ) {
+        try {
+            frameSequence.onQueuedFrameDone(frameIndex);
+        } finally {
+            if (dispatcher != null) {
+                dispatcher.signalProgress(frameSequence);
+            }
+        }
+    }
+
+    private static int reduceFrame(
+            int workerId,
+            int frameIndex,
+            UnorderedPageFrameSequence<?> frameSequence,
+            PageFrameMemoryRecord record,
+            SqlExecutionCircuitBreakerWrapper circuitBreaker,
+            @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence,
+            @Nullable PageFrameReduceDispatcher dispatcher
+    ) {
+        int nextFrame = -1;
+        boolean isLaneContinued = true;
+        final boolean isFiberSuspendable = AbstractPageFrameSequence.isReducerSuspendable(
+                frameSequence,
+                stealingFrameSequence
+        );
+        final SuspensionScope.CarrierScope suspensionScope = isFiberSuspendable
+                ? null
+                : SuspensionScope.scope();
+        final SuspensionScope.Mode previousMode = isFiberSuspendable
+                ? null
+                : SuspensionScope.enterBlocking(suspensionScope);
+        final FiberCancellationSignal previousCancellationSignal = isFiberSuspendable
+                ? SuspensionScope.getCancellationSignal()
+                : null;
+        final long previousCancellationSignalGeneration = isFiberSuspendable
+                ? SuspensionScope.getCancellationSignalGeneration()
+                : CancellationBinding.NO_GENERATION;
+        final FiberCancellationSignal previousSupplementalCancellationSignal = isFiberSuspendable
+                ? SuspensionScope.getSupplementalCancellationSignal()
+                : null;
+        final long previousSupplementalCancellationSignalGeneration = isFiberSuspendable
+                ? SuspensionScope.getSupplementalCancellationSignalGeneration()
+                : CancellationBinding.NO_GENERATION;
+        final CancellationBinding.Source previousCancellationSource = isFiberSuspendable
+                ? SuspensionScope.getCancellationSource()
+                : null;
+        try {
+            if (isFiberSuspendable) {
+                frameSequence.enterReducerCancellationScope(frameSequence == stealingFrameSequence);
+            }
+            if (frameSequence.isActive()) {
+                circuitBreaker.init(frameSequence.getCircuitBreaker());
+                reduce(
+                        workerId,
+                        record,
+                        circuitBreaker,
+                        frameIndex,
+                        frameSequence,
+                        stealingFrameSequence
+                );
+            }
+        } catch (Throwable th) {
+            if (frameSequence.isReducerFailureReportable(th)) {
+                frameSequence.setError(th);
+                LOG.error()
+                        .$("reduce error [error=").$(th)
+                        .$(", id=").$(frameSequence.getId())
+                        .$(", frameIndex=").$(frameIndex)
+                        .$(", frameCount=").$(frameSequence.getFrameCount())
+                        .I$();
+            }
+            if (th instanceof Error) {
+                isLaneContinued = false;
+            }
+        } finally {
+            try {
+                if (isFiberSuspendable) {
+                    SuspensionScope.restoreCancellationSignal(
+                            previousCancellationSignal,
+                            previousCancellationSignalGeneration
+                    );
+                    SuspensionScope.enterSupplementalCancellationSignal(
+                            previousSupplementalCancellationSignal,
+                            previousSupplementalCancellationSignalGeneration
+                    );
+                    SuspensionScope.enterCancellationSource(previousCancellationSource);
+                } else {
+                    SuspensionScope.restoreMode(suspensionScope, previousMode);
+                }
+            } finally {
+                try {
+                    MemoryTracker.detachResourceMemoryCurrentThread();
+                } finally {
+                    if (isLaneContinued) {
+                        nextFrame = frameSequence.nextLaneFrame(frameIndex);
+                    }
+                    if (nextFrame < 0) {
+                        endFrame(frameIndex, frameSequence, dispatcher);
+                    }
+                }
+            }
+        }
+        return nextFrame;
     }
 
     static void reduce(

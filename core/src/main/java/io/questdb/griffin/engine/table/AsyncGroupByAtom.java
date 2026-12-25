@@ -285,6 +285,15 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
+    public void bindLaneAllocator(int slotId, int laneSlot) {
+        if (perWorkerAllocators != null) {
+            GroupByUtils.setAllocator(
+                    getGroupByFunctions(slotId),
+                    laneSlot == -1 ? ownerAllocator : perWorkerAllocators.getQuick(laneSlot)
+            );
+        }
+    }
+
     public DirectLongList getBatchList(int slotId) {
         if (slotId == -1) {
             return ownerBatchList;
@@ -443,7 +452,11 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
     }
 
     public void maybeEnableSharding(GroupByMapFragment fragment) {
-        shardingCtx.maybeEnableSharding(fragment, getTotalFunctionCardinality(fragment.slotId));
+        maybeEnableSharding(fragment, fragment.slotId);
+    }
+
+    public void maybeEnableSharding(GroupByMapFragment fragment, int statsSlotId) {
+        shardingCtx.maybeEnableSharding(fragment, getTotalFunctionCardinality(statsSlotId));
     }
 
     public void release(int slotId) {

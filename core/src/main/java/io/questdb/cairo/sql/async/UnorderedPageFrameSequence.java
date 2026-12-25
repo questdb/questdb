@@ -78,6 +78,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     private final SOUnboundedCountDownLatch doneLatch = new SOUnboundedCountDownLatch();
     private final AsyncQueryErrorState errorState = new AsyncQueryErrorState("unexpected reduce error");
     private final LongList frameRowCounts = new LongList();
+    private final long laneRowBudget;
     private final MessageBus messageBus;
     private final MPSequence reducePubSeq;
     private final RingQueue<UnorderedPageFrameReduceTask> reduceQueue;
@@ -93,14 +94,18 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     private boolean hasTailSpun;
     // The context that granted the helper permits of the running round, see dispatchAndAwait().
     private @Nullable FiberDispatchContext helperPermitContext;
-    // The first frame of the running round that took a helper permit, see takesHelperPermit(). Each queued frame from it
-    // on holds one and gives it back in onQueuedFrameDone(); the frames before it hold none. It is set at most once a
-    // round, before the frame it names is published, so the thread that ends a frame reads it right for that frame.
+    // The first frame (or lane head when laneCount > 0) of the running round that took a helper permit, see
+    // takesHelperPermit(). Each queued task from it on holds one and gives it back in onQueuedFrameDone(); the tasks
+    // before it hold none. It is set at most once a round, before the task it names is published, so the thread that
+    // ends a task reads it right for that task.
     private int helperPermitFrameLo = Integer.MAX_VALUE;
     private long id;
     private boolean isClosing;
     private boolean isReadyToDispatch;
     private boolean isUninterruptible;
+    // With lanes, frame f chains to f + laneCount so frames of lane (f % laneCount) execute strictly in ascending
+    // frameIndex order with at most one frame per lane in flight. 0 disables lane ordering.
+    private int laneCount;
     private PageFrameMemoryRecord localRecord;
     // Set while a round of tasks other than the frames runs; see dispatchRoundAndAwait().
     private UnorderedPageFrameReducer roundReducer;
@@ -130,6 +135,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             this.messageBus = messageBus;
             this.reducer = reducer;
             this.clock = configuration.getMillisecondClock();
+            this.laneRowBudget = configuration.getSqlPageFrameMaxRows();
             this.tailSpinTimeoutNanos = Math.max(
                     0,
                     Math.min(configuration.getSqlParallelWorkStealingSpinTimeout(), MAX_TAIL_SPIN_NANOS)
@@ -255,6 +261,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         if (taskCount == 0) {
             return;
         }
+        final int dispatchCount = hasLanes() ? Math.min(laneCount, taskCount) : taskCount;
 
         detachContextIfOwnerCannotPark();
         // The frames of earlier rounds have all ended, so none holds a permit of the previous context.
@@ -281,7 +288,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         try {
             if (!hasPublication) {
                 if (publication == PageFrameReduceDispatcher.PUBLICATION_LOCAL) {
-                    for (int i = 0; i < taskCount && isActive(); i++) {
+                    for (int i = 0; i < dispatchCount && isActive(); i++) {
                         reduceLocally(i);
                         localCount++;
                     }
@@ -290,7 +297,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
                 }
             } else {
                 DISPATCH:
-                for (int i = 0; i < taskCount; i++) {
+                for (int i = 0; i < dispatchCount; i++) {
                     while (true) {
                         if (!isActive()) {
                             break DISPATCH;
@@ -491,6 +498,10 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         return id;
     }
 
+    public int getLaneCount() {
+        return laneCount;
+    }
+
     public MemoryTracker getMemoryTracker() {
         return memoryTracker;
     }
@@ -658,11 +669,28 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     }
 
     /**
+     * Enables per-frame lane chaining with the given lane count. Frame {@code f} belongs to lane
+     * {@code f % laneCount}, and frames within a lane execute strictly in ascending frame index order.
+     */
+    public void setLaneCount(int laneCount) {
+        assert laneCount >= 0;
+        this.laneCount = laneCount;
+    }
+
+    /**
      * Stores the first error from a worker thread and cancels the sequence. Thread-safe.
      */
     public void setError(Throwable th) {
         errorState.setError(th);
         cancelOnReducerError(th);
+    }
+
+    long getLaneRowBudget() {
+        return laneRowBudget;
+    }
+
+    boolean hasLanes() {
+        return laneCount > 0 && roundReducer == null;
     }
 
     boolean isDoneAfterTailSpin() {
@@ -685,15 +713,34 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         return doneLatch.done(queuedCount);
     }
 
-    // Every path that ends a queued frame, whether it reduced, failed or drained the frame, calls this once. The permit
-    // goes back before the count, which lets the owner start the next round.
+    int nextLaneFrame(int frameIndex) {
+        if (!hasLanes() || !isActive()) {
+            return -1;
+        }
+        final int next = frameIndex + laneCount;
+        return next < frameCount ? next : -1;
+    }
+
+    // Every path that ends a queued task (or its lane), whether it reduced, failed or drained it, calls this once.
+    // The permit goes back before the count, which lets the owner start the next round.
     void onQueuedFrameDone(int frameIndex) {
-        if (frameIndex >= helperPermitFrameLo) {
+        final int permitIndex = hasLanes() ? frameIndex % laneCount : frameIndex;
+        if (permitIndex >= helperPermitFrameLo) {
             final FiberDispatchContext permitContext = helperPermitContext;
             assert permitContext != null;
             permitContext.releaseHelperPermit();
         }
         doneLatch.countDown();
+    }
+
+    boolean tryRequeueLaneFrame(int frameIndex) {
+        final long cursor = reducePubSeq.next();
+        if (cursor > -1) {
+            reduceQueue.get(cursor).of(this, frameIndex);
+            reducePubSeq.done(cursor);
+            return true;
+        }
+        return false;
     }
 
     private void buildAddressCache() {
@@ -759,7 +806,18 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
             enterReducerCancellationScope(true);
         }
         try {
-            if (isActive()) {
+            if (hasLanes()) {
+                for (int f = frameIndex; f < frameCount && isActive(); f += laneCount) {
+                    UnorderedPageFrameReduceJob.reduce(
+                            -1,
+                            localRecord,
+                            workStealCircuitBreaker,
+                            f,
+                            this,
+                            this
+                    );
+                }
+            } else if (isActive()) {
                 UnorderedPageFrameReduceJob.reduce(
                         -1,
                         localRecord,
