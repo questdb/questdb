@@ -4048,10 +4048,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         }
         boolean isDropPossible;
         try {
-            // the scan's data intervals are of no use here
-            unappliedViewRowIntervals.clear();
-            txnRangeLoader.load(engine, Path.PATH.get(), viewToken, unappliedViewRowIntervals, appliedSeqTxn, viewSeqTxn);
-            isDropPossible = txnRangeLoader.hasSql();
+            isDropPossible = txnRangeLoader.hasSql(engine, Path.PATH.get(), viewToken, appliedSeqTxn, viewSeqTxn);
         } catch (CairoException e) {
             LOG.info().$("could not read materialized view WAL events [view=").$(viewToken)
                     .$(", msg=").$safe(e.getFlyweightMessage())

@@ -46,6 +46,7 @@ import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateStore;
 import io.questdb.cairo.mv.MatViewTimerJob;
+import io.questdb.cairo.mv.WalTxnRangeLoader;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -55,10 +56,13 @@ import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.CheckWalTransactionsJob;
 import io.questdb.cairo.wal.WalEventCursor;
+import io.questdb.cairo.wal.WalEventReader;
+import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.cairo.wal.WalTxnTypeHandler;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
+import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -1470,7 +1474,8 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         // generator's, see assertOperationsFuzzMapping(); at each restart, the view state that the writers
         // committed to the view's WAL, see restartOperationsFuzzViewStates(); and after each operation, the record that
         // lets a refresh do without a look for read-only view partitions, which must not hide one, see
-        // assertOperationsFuzzReadOnlyRecord().
+        // assertOperationsFuzzReadOnlyRecord(), and the scan that tells a refresh whether a statement waits in the view's
+        // WAL, see assertOperationsFuzzSqlScan().
         // The budget: questdb.fuzz.matview.rounds independent rounds of questdb.fuzz.matview.steps operations.
         final int rounds = Integer.getInteger("questdb.fuzz.matview.rounds", 1);
         final int steps = Integer.getInteger("questdb.fuzz.matview.steps", -1);
@@ -2105,6 +2110,45 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                                 + ", partitionTs=" + reader.getPartitionTimestampByIndex(p)
                                 + ", viewSeqTxn=" + reader.getSeqTxn() + ']',
                         reader.getTxFile().isPartitionReadOnly(p)
+                );
+            }
+        }
+    }
+
+    // Asserts that the scan by which a refresh looks for a DROP PARTITION in the view's WAL answers for the transactions
+    // that the WAL has not applied: it finds an SQL one exactly when one of their events, each read on its own as the WAL
+    // apply reads it, is of that type.
+    private static void assertOperationsFuzzSqlScan(int step) {
+        final TableToken viewToken = engine.verifyTableName("mv");
+        final long viewSeqTxn = opsViewSeqTxn();
+        final long appliedSeqTxn;
+        try (TableReader reader = engine.getReader(viewToken)) {
+            appliedSeqTxn = reader.getSeqTxn();
+        }
+        if (appliedSeqTxn == viewSeqTxn) {
+            return;
+        }
+        boolean isSqlExpected = false;
+        try (Path path = new Path()) {
+            try (
+                    WalEventReader eventReader = new WalEventReader(configuration);
+                    TransactionLogCursor cursor = engine.getTableSequencerAPI().getCursor(viewToken, appliedSeqTxn)
+            ) {
+                while (cursor.hasNext()) {
+                    // a column change has no event
+                    if (cursor.getWalId() > 0) {
+                        path.of(configuration.getDbRoot()).concat(viewToken).concat(WalUtils.WAL_NAME_BASE).put(cursor.getWalId()).slash().put(cursor.getSegmentId());
+                        isSqlExpected |= eventReader.of(path, cursor.getSegmentTxn()).getType() == WalTxnType.SQL;
+                    }
+                }
+            }
+            try (WalTxnRangeLoader loader = new WalTxnRangeLoader(configuration)) {
+                Assert.assertEquals(
+                        "SQL transaction in the view's unapplied WAL [step=" + step
+                                + ", appliedSeqTxn=" + appliedSeqTxn
+                                + ", viewSeqTxn=" + viewSeqTxn + ']',
+                        isSqlExpected,
+                        loader.hasSql(engine, path, viewToken, appliedSeqTxn, viewSeqTxn)
                 );
             }
         }
@@ -3612,6 +3656,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 runOperationsFuzzOp(generator, op, sqlColumnsBefore, oracle, timestampType, isTimerView);
             }
             assertOperationsFuzzReadOnlyRecord(step);
+            assertOperationsFuzzSqlScan(step);
             isViewColumnAdded |= op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ADD_COLUMN && op.isColumnChanged();
             if (op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ALTER_AS && !op.isRefused && rnd.nextInt(4) > 0) {
                 // Most accepted ALTER ... AS statements meet a refresh with base rows to compute while their definition

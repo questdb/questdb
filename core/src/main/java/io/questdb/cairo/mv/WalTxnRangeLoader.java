@@ -41,6 +41,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.wal.WalUtils.*;
@@ -53,7 +54,6 @@ public class WalTxnRangeLoader implements QuietCloseable {
     // the data intervals of the scanned transactions as triples: min timestamp, max timestamp, transaction index
     private final LongList txnIntervals = new LongList(TXN_INTERVALS_RETAINED_CAPACITY);
     private final WalEventReader walEventReader;
-    private boolean hasSql;
     private boolean hasTruncate;
     private long maxTimestamp;
     private long minTimestamp;
@@ -81,9 +81,19 @@ public class WalTxnRangeLoader implements QuietCloseable {
         return txnIntervals.capacity();
     }
 
-    // True when the last scan saw an SQL transaction in the scanned (txnLo, txnHi] range, such as a DROP PARTITION.
-    public boolean hasSql() {
-        return hasSql;
+    /**
+     * Returns true when one of the table's transactions in {@code (txnLo, txnHi]} is an SQL one, such as a DROP
+     * PARTITION. The scan reads only the types of the transactions, up to the first SQL one it meets, so its cost grows
+     * linearly with their number, while {@link #load} also merges their intervals.
+     */
+    public boolean hasSql(
+            @NotNull CairoEngine engine,
+            @NotNull Path tempPath,
+            @NotNull TableToken tableToken,
+            long txnLo,
+            long txnHi
+    ) {
+        return !load(engine, tempPath, tableToken, null, txnLo, txnHi, false);
     }
 
     // True when the last load() scan saw a base-table TRUNCATE in the scanned (txnLo, txnHi] range. The scan
@@ -130,11 +140,13 @@ public class WalTxnRangeLoader implements QuietCloseable {
         return load(engine, tempPath, tableToken, intervals, txnLo, txnHi, true);
     }
 
+    // A scan without a list to fill only looks for an SQL transaction. Returns false when the scan ends at a transaction
+    // that settles its answer: an SQL one without a list to fill, one of a downstream type in a scan for row intervals.
     private boolean load(
             CairoEngine engine,
             Path tempPath,
             TableToken tableToken,
-            LongList intervals,
+            @Nullable LongList intervals,
             long txnLo,
             long txnHi,
             boolean isRowIntervals
@@ -152,7 +164,7 @@ public class WalTxnRangeLoader implements QuietCloseable {
             Path tempPath,
             int rootLen,
             TransactionLogCursor transactionLogCursor,
-            LongList intervals,
+            @Nullable LongList intervals,
             long txnLo,
             long txnHi,
             boolean isRowIntervals
@@ -161,7 +173,6 @@ public class WalTxnRangeLoader implements QuietCloseable {
 
         minTimestamp = Long.MAX_VALUE;
         maxTimestamp = Long.MIN_VALUE;
-        hasSql = false;
         hasTruncate = false;
         txnIntervals.clear();
         // WalTxnDetails.loadTxns() sorts the transactions by WAL and segment, so the scan reads them out of their
@@ -209,8 +220,13 @@ public class WalTxnRangeLoader implements QuietCloseable {
                         }
 
                         final byte txnType = walEventCursor.getType();
+                        if (intervals == null) {
+                            if (txnType == WalTxnType.SQL) {
+                                return false;
+                            }
+                            continue;
+                        }
                         if (!WalTxnType.isDataType(txnType)) {
-                            hasSql |= txnType == WalTxnType.SQL;
                             if (isRowIntervals) {
                                 // The OSS types other than data write no rows. A downstream type may.
                                 if (WalTxnType.isDownstreamType(txnType)) {
@@ -248,6 +264,9 @@ public class WalTxnRangeLoader implements QuietCloseable {
                     }
                 }
 
+                if (intervals == null) {
+                    return true;
+                }
                 for (int i = 0, n = txnIntervals.size(); i < n; i += 3) {
                     if (txnIntervals.getQuick(i + 2) > lastTruncateTxnIndex) {
                         intervals.add(txnIntervals.getQuick(i), txnIntervals.getQuick(i + 1));
