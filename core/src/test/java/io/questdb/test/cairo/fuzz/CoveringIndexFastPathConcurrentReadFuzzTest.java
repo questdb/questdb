@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.std.LongList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.Path;
 import org.junit.After;
@@ -124,6 +125,83 @@ public class CoveringIndexFastPathConcurrentReadFuzzTest extends AbstractFuzzTes
         runConcurrentReadFuzz(generateRandom(LOG), true, false, true);
     }
 
+    // Every snapshot holds ids 1..N without gaps, so the values read tell which others must be there. N is at
+    // least the floor.
+    private static void assertMultiKeyRead(
+            SqlCompiler compiler,
+            SqlExecutionContextImpl ctx,
+            String hint,
+            int symbolCardinality,
+            int nullMod,
+            long floor
+    ) throws Exception {
+        final String tail = " FROM t WHERE sym IN ('S0', 'S1', 'S2')";
+        try (
+                RecordCursorFactory f = compiler.compile("SELECT " + hint + "value" + tail, ctx).getRecordCursorFactory();
+                RecordCursor cur = f.getCursor(ctx)
+        ) {
+            final LongList ids = new LongList();
+            while (cur.hasNext()) {
+                final double value = cur.getRecord().getDouble(0);
+                if (!Double.isNaN(value)) {
+                    ids.add((long) value);
+                }
+            }
+            ids.sort();
+            long id = 0;
+            for (int i = 0, n = ids.size(); i < n; i++) {
+                id = nextMultiKeyId(id, symbolCardinality, nullMod);
+                Assert.assertEquals("multi-key row read [hint=" + hint + ", index=" + i + ", size=" + n + ']', id, ids.getQuick(i));
+            }
+            final long nextId = nextMultiKeyId(id, symbolCardinality, nullMod);
+            Assert.assertTrue("multi-key read misses committed rows [hint=" + hint + ", nextId=" + nextId + ", floor=" + floor + ']', nextId > floor);
+        }
+        try (
+                RecordCursorFactory f = compiler.compile("SELECT " + hint + "sum(value), count(value)" + tail, ctx).getRecordCursorFactory();
+                RecordCursor cur = f.getCursor(ctx)
+        ) {
+            Assert.assertTrue(cur.hasNext());
+            final long count = cur.getRecord().getLong(1);
+            long id = 0;
+            double sum = 0;
+            for (long i = 0; i < count; i++) {
+                id = nextMultiKeyId(id, symbolCardinality, nullMod);
+                sum += id;
+            }
+            final long nextId = nextMultiKeyId(id, symbolCardinality, nullMod);
+            Assert.assertTrue("multi-key aggregate misses committed rows [hint=" + hint + ", nextId=" + nextId + ", floor=" + floor + ']', nextId > floor);
+            if (count > 0) {
+                Assert.assertEquals("multi-key aggregate [hint=" + hint + ", count=" + count + ']', sum, cur.getRecord().getDouble(0), 0);
+            }
+        }
+    }
+
+    private static void assertSingleKeyRead(
+            SqlCompiler compiler,
+            SqlExecutionContextImpl ctx,
+            String hint,
+            String sym,
+            long minRows
+    ) throws Exception {
+        try (
+                RecordCursorFactory f = compiler.compile("SELECT " + hint + "value FROM t WHERE sym = '" + sym + "'", ctx).getRecordCursorFactory();
+                RecordCursor cur = f.getCursor(ctx)
+        ) {
+            long rows = 0;
+            while (cur.hasNext()) {
+                rows++;
+            }
+            Assert.assertTrue("single-key read misses committed rows [hint=" + hint + ", sym=" + sym + ", rows=" + rows + ", minRows=" + minRows + ']', rows >= minRows);
+        }
+    }
+
+    private static long nextMultiKeyId(long id, int symbolCardinality, int nullMod) {
+        do {
+            id++;
+        } while (id % symbolCardinality > 2 || id % nullMod == 0);
+        return id;
+    }
+
     private void resetCoveringCounters() {
         PostingIndexWriter.COVERING_FASTLAG_COMMIT_COUNT.set(0);
         PostingIndexWriter.COVERING_FULL_RESEAL_COUNT.set(0);
@@ -215,8 +293,11 @@ public class CoveringIndexFastPathConcurrentReadFuzzTest extends AbstractFuzzTes
                     ) {
                         long prevTotal = 0;
                         while (!stop.get() && bgError.get() == null) {
-                            final String sym = "S" + rrnd.nextInt(symbolCardinality);
+                            final int key = rrnd.nextInt(symbolCardinality);
+                            final String sym = "S" + key;
                             final long floor = rowFloor.get();
+                            // How many of the ids 1..floor have this symbol, NULL values included
+                            final long minRows = floor / symbolCardinality + (key > 0 && floor % symbolCardinality >= key ? 1 : 0);
 
                             // (1) Covered == base at ONE snapshot: single statement, both
                             // branches share the reader txn -> any covered fragment that
@@ -230,6 +311,12 @@ public class CoveringIndexFastPathConcurrentReadFuzzTest extends AbstractFuzzTes
                                 throw new AssertionError("covered read disagrees with base column at snapshot for "
                                         + sym + ": EXCEPT returned " + diff + " rows");
                             }
+
+                            // The diff above is empty also when the covered side, or both sides, miss rows
+                            assertSingleKeyRead(compiler, ctx, "", sym, minRows);
+                            assertSingleKeyRead(compiler, ctx, "/*+ no_covering */ ", sym, minRows);
+                            assertMultiKeyRead(compiler, ctx, "", symbolCardinality, nullMod, floor);
+                            assertMultiKeyRead(compiler, ctx, "/*+ no_covering */ ", symbolCardinality, nullMod, floor);
 
                             // (2) Snapshot-safe bounds via the covering index.
                             final long total;
@@ -250,6 +337,10 @@ public class CoveringIndexFastPathConcurrentReadFuzzTest extends AbstractFuzzTes
                                     covMax = -1;
                                     covMin = Long.MAX_VALUE;
                                 }
+                            }
+                            if (total < minRows) {
+                                throw new AssertionError("covered count " + total + " for " + sym
+                                        + " fell below its committed rows " + minRows);
                             }
                             // Read the ceiling AFTER the covered read: ids only grow and the
                             // ceiling is published before each drain, so a ceiling read after the
