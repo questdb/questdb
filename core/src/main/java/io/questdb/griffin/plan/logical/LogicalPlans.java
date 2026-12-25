@@ -1862,11 +1862,11 @@ public final class LogicalPlans {
      * True when {@code plan}'s physical factory is guaranteed by logical structure alone to keep {@code columnId}
      * as its designated timestamp without needing an outer {@code TIMESTAMP(...)} declaration. Plans whose physical
      * factory may drop the designated timestamp (such as non-scan {@link LatestByPlan}, {@link ReadPlan},
-     * {@link SortPlan}, {@link JoinPlan}, {@link AggregatePlan}, or set unions) return {@code false}.
+     * {@link JoinPlan}, {@link AggregatePlan}, or set unions) return {@code false}.
      */
     private static boolean hasPreservedDesignatedTimestamp(LogicalPlan plan, int columnId) {
         return switch (plan) {
-            case ScanPlan _, FunctionSourcePlan _, SampleByPlan _, FillPlan _ ->
+            case ScanPlan _, FunctionSourcePlan _, SampleByPlan _, FillPlan _, SortPlan _ ->
                     plan.getOutput().getTimestampColumnId() == columnId;
             case FilterPlan _, LimitPlan _, WindowPlan _, DistinctPlan _ ->
                     hasPreservedDesignatedTimestamp(plan.inputAt(0), columnId);
@@ -1883,7 +1883,7 @@ public final class LogicalPlans {
             case SetOperationPlan op -> !op.getOperation().isUnion() && !op.isCastRequired()
                     && hasPreservedDesignatedTimestamp(op.getLeft(), columnId);
             case AggregatePlan _, GuardedReadPlan _, HorizonJoinPlan _, JoinPlan _, LatestByPlan _, ReadPlan _,
-                 SortPlan _, WindowJoinPlan _ -> false;
+                 WindowJoinPlan _ -> false;
         };
     }
 
