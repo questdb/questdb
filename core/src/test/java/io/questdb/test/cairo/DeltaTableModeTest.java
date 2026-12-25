@@ -248,14 +248,21 @@ public class DeltaTableModeTest extends AbstractCairoTest {
                 Files.write(meta, originalMeta);
             }
 
-            // 5. Readable _meta with a mismatched table ID must still fail closed.
+            // 5. Readable _meta with a mismatched table ID (including Delta-marked _meta):
+            // keep legacy WAL token without failing startup or promoting to Delta.
             replaceRegistryFlags(broken, 0);
             final byte[] wrongIdMeta = originalMeta.clone();
             ByteBuffer.wrap(wrongIdMeta).order(ByteOrder.LITTLE_ENDIAN)
-                    .putInt((int) TableUtils.META_OFFSET_TABLE_ID, broken.getTableId() + 99);
+                    .putInt((int) TableUtils.META_OFFSET_TABLE_ID, broken.getTableId() + 99)
+                    .putInt((int) TableUtils.META_OFFSET_VERSION, TableUtils.META_FORMAT_VERSION_DELTA)
+                    .putInt((int) TableUtils.META_OFFSET_WRITE_MODE, TableWriteMode.DELTA_RUNS);
             Files.write(meta, wrongIdMeta);
             try {
-                assertRefused(engine::reloadTableNames, "invalid legacy table registry identity");
+                Assert.assertTrue(engine.reloadTableNames());
+                final TableToken reloaded = engine.verifyTableName("t_broken");
+                Assert.assertEquals(broken, reloaded);
+                Assert.assertFalse(reloaded.isDelta());
+                Assert.assertEquals(healthy, engine.verifyTableName("t_healthy"));
             } finally {
                 Files.write(meta, originalMeta);
             }

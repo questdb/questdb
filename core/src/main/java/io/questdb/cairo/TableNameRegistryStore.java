@@ -668,7 +668,10 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                     continue;
                 }
                 if (tableId != token.getTableId()) {
-                    throw CairoException.critical(0).put("invalid legacy table registry identity [table=").put(token.getTableName()).put(']');
+                    LOG.advisoryW().$("legacy table metadata table id mismatch during registry reload, keeping WAL token [table=")
+                            .$safe(token.getTableName()).$(", dirName=").$safe(token.getDirName())
+                            .$(", registryTableId=").$(token.getTableId()).$(", metaTableId=").$(tableId).I$();
+                    continue;
                 }
                 // A legacy WAL-to-BYPASS conversion may already have changed the WAL bit;
                 // TableConverter reconciles that separately. Only recover the Delta mode here.
