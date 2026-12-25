@@ -1658,8 +1658,10 @@ public class MatViewFuzzOpGeneratorCoverageTest {
         // replacement, and, for a period view, the period timer's firing. Around a refresh that finds no read-only
         // partition, which the refreshes after it take for granted, see SeqTxnTracker.isReadOnlyPartitionPossible(): a
         // seal of a day that the last view check refreshed while no day was sealed, and a view check, which refreshes
-        // the view, after a view DROP PARTITION removed the only sealed day. As in the other counts of this class, the
-        // fuzz's random drains are left out, and a seal takes the partition of its day.
+        // the view, after a view DROP PARTITION removed the only sealed day. Around the end of the newest sealed day,
+        // which a refresh that finds one keeps for the ones after it, see MatViewState.recordSealedZone(): a view check
+        // that refreshes only days past the end that an earlier one found, and a seal of such a day. As in the other
+        // counts of this class, the fuzz's random drains are left out, and a seal takes the partition of its day.
         final Rnd rnd = new Rnd(42, 42);
         // by race and by conversion to Parquet
         final int[][] seals = new int[3][2];
@@ -1679,6 +1681,8 @@ public class MatViewFuzzOpGeneratorCoverageTest {
         final int[] replaceAfterSeal = new int[2];
         final int[] sealAfterRefresh = new int[2];
         final int[] refreshAfterOnlySealDropped = new int[2];
+        final int[] refreshPastSealedZone = new int[2];
+        final int[] sealPastSealedZone = new int[2];
         int periodRefreshAfterSeal = 0;
         final int[][] kindCounts = new int[2][MatViewFuzzOpGenerator.Kind.values().length];
         final MatViewFuzzOpGenerator.Op op = new MatViewFuzzOpGenerator.Op();
@@ -1701,6 +1705,11 @@ public class MatViewFuzzOpGeneratorCoverageTest {
             final boolean[] isDayRefreshed = new boolean[DAY_COUNT];
             // a view DROP PARTITION removed the only sealed day, and no seal and no view check came since
             boolean isOnlySealDropped = false;
+            // the days that the next view check refreshes, a period view's once they are complete
+            final boolean[] isDayChanged = new boolean[DAY_COUNT];
+            // the day after the newest sealed one, as the last view check that looked for it found it, or 0 when it
+            // found none, or a seal or a restart of the view states came since
+            int sealedZoneEnd = 0;
             for (int step = 0; step < STEPS_PER_ROUND; step++) {
                 final boolean wasDefinitionPending = generator.isDefinitionPending();
                 final boolean wasViewWalSuspended = generator.isViewWalSuspended();
@@ -1719,6 +1728,8 @@ public class MatViewFuzzOpGeneratorCoverageTest {
                     seals[op.sealRace][op.isConvertedToParquet ? 1 : 0]++;
                     sealAfterRefresh[v] += isDayRefreshed[op.day] ? 1 : 0;
                     Arrays.fill(isDayRefreshed, false);
+                    sealPastSealedZone[v] += sealedZoneEnd > 0 && op.day >= sealedZoneEnd ? 1 : 0;
+                    sealedZoneEnd = 0;
                     isDaySealed[op.day] = true;
                     isOnlySealDropped = false;
                 } else {
@@ -1778,10 +1789,24 @@ public class MatViewFuzzOpGeneratorCoverageTest {
                 if (op.kind == MatViewFuzzOpGenerator.Kind.VIEW_RESUME_WAL && op.isSkipDefinition) {
                     generator.onDefinitionSkipped();
                 }
+                trackChangedDays(op, isDayChanged);
+                if (isViewStateRestarted(op)) {
+                    sealedZoneEnd = 0;
+                }
                 trackDefinitionPending(rnd, generator, op, wasDefinitionPending, wasViewWalSuspended, isViewColumnAdded, step);
                 isViewColumnAdded |= op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ADD_COLUMN && !op.isRefused;
                 if (step % CHECK_STEPS == CHECK_STEPS - 1) {
                     // the view check applies the view's WAL, and refreshes the view, a period view's complete days only
+                    final int refreshedDays = v == 0 ? DAY_COUNT : generator.getCompleteDays();
+                    final int firstChangedDay = firstDay(isDayChanged, refreshedDays);
+                    if (firstChangedDay < refreshedDays) {
+                        if (sealedZoneEnd > 0 && firstChangedDay >= sealedZoneEnd) {
+                            refreshPastSealedZone[v]++;
+                        } else {
+                            sealedZoneEnd = lastDay(isDaySealed) + 1;
+                        }
+                        Arrays.fill(isDayChanged, 0, refreshedDays, false);
+                    }
                     isSealPending = false;
                     refreshAfterOnlySealDropped[v] += isOnlySealDropped ? 1 : 0;
                     isOnlySealDropped = false;
@@ -1823,6 +1848,8 @@ public class MatViewFuzzOpGeneratorCoverageTest {
             // at most half of their minimum counts over 20 seeds
             assertShare("seal of a day that a refresh wrote while no day was sealed" + views[v], sealAfterRefresh[v], 70);
             assertShare("refresh after a view DROP PARTITION of the only sealed day" + views[v], refreshAfterOnlySealDropped[v], 75);
+            assertShare("refresh of days past the end of the newest sealed one that an earlier refresh found" + views[v], refreshPastSealedZone[v], 14);
+            assertShare("seal of a day past the end of the newest sealed one that a refresh found" + views[v], sealPastSealedZone[v], 71);
         }
         assertShare("period timer firing after a seal", periodRefreshAfterSeal, 900);
     }
@@ -1867,6 +1894,16 @@ public class MatViewFuzzOpGeneratorCoverageTest {
         return count;
     }
 
+    // The first of the days before dayHi that is set, or dayHi.
+    private static int firstDay(boolean[] days, int dayHi) {
+        for (int day = 0; day < dayHi; day++) {
+            if (days[day]) {
+                return day;
+            }
+        }
+        return dayHi;
+    }
+
     // Whether one of the columns is a catalogue column, which an aggregate produces.
     private static boolean hasCatalogueColumn(ObjList<String> columns) {
         for (int i = 0, n = columns.size(); i < n; i++) {
@@ -1883,6 +1920,14 @@ public class MatViewFuzzOpGeneratorCoverageTest {
         return switch (op.kind) {
             case VIEW_DROP_PARTITION_LIST, VIEW_DROP_PARTITION_WHERE, VIEW_DROP_EXPIRE, VIEW_SEAL_PARTITION -> true;
             case VIEW_SET_EXPIRE -> !op.isRefused;
+            default -> false;
+        };
+    }
+
+    // Whether the operation loads the view's state anew, as a restart does.
+    private static boolean isViewStateRestarted(MatViewFuzzOpGenerator.Op op) {
+        return switch (op.kind) {
+            case RESTART, BOOT_LOAD, BASE_REPLACE_FULL_RESTART, BASE_REPLACE_RESUME_RESTART -> true;
             default -> false;
         };
     }
@@ -1913,10 +1958,57 @@ public class MatViewFuzzOpGeneratorCoverageTest {
         };
     }
 
+    // The last of the days that is set, or -1.
+    private static int lastDay(boolean[] days) {
+        for (int day = days.length - 1; day > -1; day--) {
+            if (days[day]) {
+                return day;
+            }
+        }
+        return -1;
+    }
+
     // A minimum count of a shape in SCALED_MIN_ROUNDS rounds, scaled to ROUNDS: the share of rounds the minimum pins stays
     // the same.
     private static int scaledMin(int min) {
         return min * ROUNDS / SCALED_MIN_ROUNDS;
+    }
+
+    // Adds the days that a refresh after the operation computes: those of its base rows, of an UPDATE, an ATTACH or a
+    // RANGE, or whose period ended. An operation that rebuilds the view, or whose refresh depends on the operations
+    // before it, counts for every day, and a base partition that goes away for none.
+    private static void trackChangedDays(MatViewFuzzOpGenerator.Op op, boolean[] isDayChanged) {
+        switch (op.kind) {
+            case INSERT -> {
+                for (int i = 0, n = op.rowTs.size(); i < n; i++) {
+                    isDayChanged[(int) (op.rowTs.getQuick(i) / Micros.DAY_MICROS)] = true;
+                }
+            }
+            case BASE_UPDATE, BASE_ATTACH_PARTITION -> {
+                if (op.invalidationShape == MatViewFuzzOpGenerator.INVALIDATE_NONE) {
+                    isDayChanged[op.day] = true;
+                } else {
+                    Arrays.fill(isDayChanged, true);
+                }
+            }
+            case VIEW_PERIOD_REFRESH -> isDayChanged[op.day] = true;
+            case VIEW_RANGE -> Arrays.fill(isDayChanged, op.day, op.dayHi, true);
+            case VIEW_SEAL_PARTITION -> {
+                switch (op.sealRace) {
+                    case MatViewFuzzOpGenerator.SEAL_RACE_RANGE -> isDayChanged[op.day] = true;
+                    case MatViewFuzzOpGenerator.SEAL_RACE_FULL -> Arrays.fill(isDayChanged, true);
+                    default -> {
+                        // no refresh races the seal
+                    }
+                }
+            }
+            case BASE_TRUNCATE, BASE_TRUNCATE_ATTACH_UPDATE, BASE_RANGE_OP_BATCH_FAILURE, BASE_REPLACE,
+                 BASE_REPLACE_FULL_RESTART, BASE_REPLACE_RESUME_RESTART, VIEW_FULL, VIEW_RESUME, VIEW_INVALIDATE,
+                 RESTART, BOOT_LOAD -> Arrays.fill(isDayChanged, true);
+            default -> {
+                // no base rows change, and no refresh runs
+            }
+        }
     }
 
     // Follows in the generator what MatViewFuzzTest tells it of the definition events that wait in the view's WAL: an

@@ -463,6 +463,14 @@ public class MatViewState implements QuietCloseable {
     // and a REFRESH LIMIT does not pull it below the buckets the refresh replaces. Base table's timestamp driver units.
     // Written under this.latch, read without it. Kept in memory only.
     private volatile long runningRefreshLo = Numbers.LONG_NULL;
+    // Protected by this.latch.
+    // The end of the view's newest read-only partition in the _txn at sealedZoneSeqTxn, in the view's timestamp units,
+    // see recordSealedZone().
+    private long sealedZoneHi;
+    // Protected by this.latch.
+    // The seqTxn of the view's _txn that sealedZoneHi comes from, or -1 before a refresh found a read-only partition.
+    // In memory only: a refresh on a new state, as after a restart or a promote, looks again.
+    private long sealedZoneSeqTxn = -1;
     private volatile MatViewDefinition viewDefinition;
 
     public MatViewState(
@@ -1468,6 +1476,23 @@ public class MatViewState implements QuietCloseable {
         return registeredTimerCount;
     }
 
+    /**
+     * Returns the end that the last {@link #recordSealedZone(long, long)} recorded, in the view's timestamp units. It
+     * holds only while {@link #getSealedZoneSeqTxn()} is not below the view's newest downstream event. The caller holds
+     * the latch.
+     */
+    public long getSealedZoneHi() {
+        return sealedZoneHi;
+    }
+
+    /**
+     * Returns the seqTxn that the last {@link #recordSealedZone(long, long)} recorded, or -1 before the first one. The
+     * caller holds the latch.
+     */
+    public long getSealedZoneSeqTxn() {
+        return sealedZoneSeqTxn;
+    }
+
     // The view definition may change at any time as a result of ALTER MATERIALIZED VIEW SET REFRESH.
     // Avoid making chained calls, e.g. viewState.getViewDefinition().getRefreshType().
     public @NotNull MatViewDefinition getViewDefinition() {
@@ -2090,6 +2115,19 @@ public class MatViewState implements QuietCloseable {
         }
         avgScanSampleNanos = foldEma(avgScanSampleNanos, sampleNanos);
         avgScanRangeTsUnits = foldEma(avgScanRangeTsUnits, rangeTsUnits);
+    }
+
+    /**
+     * Records that every read-only partition in the view's {@code _txn} at {@code seqTxn} ends at or before {@code hi}.
+     * That is the end of the newest one's logical partition: the merge of a split partition's parts makes all of it
+     * read-only when one part is, and is no event. Only a downstream event of the view's WAL makes a partition
+     * read-only, so the record holds until the WAL apply begins one past {@code seqTxn}, see
+     * {@link io.questdb.cairo.wal.seq.SeqTxnTracker#getDownstreamEventSeqTxn()}. The caller holds the latch.
+     */
+    public void recordSealedZone(long hi, long seqTxn) {
+        assert latch.get();
+        sealedZoneHi = hi;
+        sealedZoneSeqTxn = seqTxn;
     }
 
     /**

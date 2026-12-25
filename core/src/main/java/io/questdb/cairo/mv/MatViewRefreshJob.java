@@ -1484,6 +1484,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * Most views never have a read-only partition. So a refresh that finds none records it in the view's
      * {@link SeqTxnTracker}, and the later ones open the view's reader only once
      * {@link SeqTxnTracker#isReadOnlyPartitionPossible()} says that a partition can be read-only again.
+     * <p>
+     * A storage policy seals a view's oldest partitions first, so nearly every refresh starts past the read-only ones.
+     * When a refresh finds some, it records where the newest one ends, see
+     * {@link MatViewState#recordSealedZone(long, long)}. The later refreshes whose first bucket starts there or after
+     * open no reader until the view's WAL applies another event that can make a partition read-only.
      *
      * @param workingIntervals the refresh's working intervals, sorted, disjoint, inclusive and within
      *                         {@code [minTs, maxTs]}, or null when the refresh recomputes the whole range
@@ -1493,6 +1498,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      */
     private @Nullable LongList clipSealedPartitions(
             @NotNull MatViewDefinition viewDefinition,
+            @NotNull MatViewState viewState,
+            int viewTimestampType,
             @NotNull TimestampDriver driver,
             @Nullable LongList workingIntervals,
             long minTs,
@@ -1503,37 +1510,51 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         if (!viewSeqTracker.isReadOnlyPartitionPossible()) {
             return null;
         }
+        // Rounds timestamps to the view's buckets as the refresh's interval iterator does. The refresh sets the
+        // iterator up again for its own iteration.
+        final SampleByIntervalIterator bucketIterator = intervalIterator(
+                driver,
+                viewDefinition.getTimestampSampler(),
+                viewDefinition.getTzRules(),
+                viewDefinition.getFixedOffset(),
+                viewDefinition.getSamplingIntervalUnit(),
+                null,
+                minTs,
+                maxTs,
+                1,
+                refreshContext.stepPerInterval
+        );
+        final long iteratorMinTs = bucketIterator.getMinTimestamp();
+        // The loop below passes over a read-only partition that ends at or before the start of the first bucket. When
+        // the newest one that an earlier refresh found does, and no event since can have made another, it would pass
+        // over all of them.
+        if (viewSeqTracker.getDownstreamEventSeqTxn() <= viewState.getSealedZoneSeqTxn()
+                && driver.from(viewState.getSealedZoneHi(), viewTimestampType) <= iteratorMinTs) {
+            return null;
+        }
         sealedIntervals.clear();
         try (TableReader viewReader = engine.getReader(viewToken)) {
             final TxReader txFile = viewReader.getTxFile();
-            final int viewTimestampType = viewReader.getMetadata().getTimestampType();
-            SampleByIntervalIterator bucketIterator = null;
-            TimestampDriver.TimestampCeilMethod viewPartitionCeilMethod = null;
-            long iteratorMinTs = Long.MIN_VALUE;
-            for (int i = 0, n = txFile.getPartitionCount(); i < n; i++) {
+            final int n = txFile.getPartitionCount();
+            int newestReadOnlyIndex = n - 1;
+            while (newestReadOnlyIndex > -1 && !txFile.isPartitionReadOnly(newestReadOnlyIndex)) {
+                newestReadOnlyIndex--;
+            }
+            if (newestReadOnlyIndex < 0) {
+                viewSeqTracker.recordNoReadOnlyPartition(viewReader.getSeqTxn());
+                return null;
+            }
+            final TimestampDriver.TimestampCeilMethod viewPartitionCeilMethod = ColumnType.getTimestampDriver(viewTimestampType)
+                    .getPartitionCeilMethod(viewReader.getPartitionedBy());
+            // A view is a WAL table, which is always partitioned by time.
+            assert viewPartitionCeilMethod != null;
+            viewState.recordSealedZone(
+                    viewPartitionCeilMethod.ceil(txFile.getPartitionTimestampByIndex(newestReadOnlyIndex)),
+                    viewReader.getSeqTxn()
+            );
+            for (int i = 0; i <= newestReadOnlyIndex; i++) {
                 if (!txFile.isPartitionReadOnly(i)) {
                     continue;
-                }
-                if (bucketIterator == null) {
-                    // Rounds timestamps to the view's buckets as the refresh's interval iterator does. The refresh
-                    // sets the iterator up again for its own iteration.
-                    bucketIterator = intervalIterator(
-                            driver,
-                            viewDefinition.getTimestampSampler(),
-                            viewDefinition.getTzRules(),
-                            viewDefinition.getFixedOffset(),
-                            viewDefinition.getSamplingIntervalUnit(),
-                            null,
-                            minTs,
-                            maxTs,
-                            1,
-                            refreshContext.stepPerInterval
-                    );
-                    iteratorMinTs = bucketIterator.getMinTimestamp();
-                    viewPartitionCeilMethod = ColumnType.getTimestampDriver(viewTimestampType)
-                            .getPartitionCeilMethod(viewReader.getPartitionedBy());
-                    // A view is a WAL table, which is always partitioned by time.
-                    assert viewPartitionCeilMethod != null;
                 }
                 // The partition, or the part of a split partition, in base table units. A view created before CREATE
                 // refused a base whose designated timestamp type differs from the view's can have other units.
@@ -1573,11 +1594,6 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 // The ranges come out sorted, and those of contiguous partitions touch without overlapping, which
                 // the subtraction below accepts.
                 sealedIntervals.add(sealedLo, sealedHi);
-            }
-            if (bucketIterator == null) {
-                // The loop creates the iterator at the first read-only partition, so the view has none.
-                viewSeqTracker.recordNoReadOnlyPartition(viewReader.getSeqTxn());
-                return null;
             }
             if (sealedIntervals.size() > 0 && isPartitionDropPossible(viewToken, viewReader.getSeqTxn())) {
                 return null;
@@ -2300,7 +2316,15 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         // range it removes. When nothing is left, refreshNoIntervals() commits the base txn and the period the
         // refresh reached, so the view stays valid and its refresh position moves on.
         if (minTs <= maxTs) {
-            final LongList clippedIntervals = clipSealedPartitions(viewDefinition, driver, refreshIntervals, minTs, maxTs);
+            final LongList clippedIntervals = clipSealedPartitions(
+                    viewDefinition,
+                    viewState,
+                    walWriter.getMetadata().getTimestampType(),
+                    driver,
+                    refreshIntervals,
+                    minTs,
+                    maxTs
+            );
             if (clippedIntervals != null) {
                 refreshIntervals = clippedIntervals;
                 if (refreshIntervals.size() > 0) {

@@ -1472,10 +1472,10 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         // each check, the view that SHOW CREATE's output creates, which must have the view's columns, see
         // checkOperationsFuzzShowCreate(), and the column mapping materialized_views() reports, which must be the
         // generator's, see assertOperationsFuzzMapping(); at each restart, the view state that the writers
-        // committed to the view's WAL, see restartOperationsFuzzViewStates(); and after each operation, the record that
-        // lets a refresh do without a look for read-only view partitions, which must not hide one, see
-        // assertOperationsFuzzReadOnlyRecord(), and the scan that tells a refresh whether a statement waits in the view's
-        // WAL, see assertOperationsFuzzSqlScan().
+        // committed to the view's WAL, see restartOperationsFuzzViewStates(); and after each operation, the two records
+        // that let a refresh do without a look for read-only view partitions, which must not hide one, see
+        // assertOperationsFuzzReadOnlyRecord() and assertSealedZoneEnd(), and the scan that tells a refresh whether a
+        // statement waits in the view's WAL, see assertOperationsFuzzSqlScan().
         // The budget: questdb.fuzz.matview.rounds independent rounds of questdb.fuzz.matview.steps operations.
         final int rounds = Integer.getInteger("questdb.fuzz.matview.rounds", 1);
         final int steps = Integer.getInteger("questdb.fuzz.matview.steps", -1);
@@ -3656,6 +3656,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 runOperationsFuzzOp(generator, op, sqlColumnsBefore, oracle, timestampType, isTimerView);
             }
             assertOperationsFuzzReadOnlyRecord(step);
+            assertSealedZoneEnd("mv");
             assertOperationsFuzzSqlScan(step);
             isViewColumnAdded |= op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ADD_COLUMN && op.isColumnChanged();
             if (op.kind == MatViewFuzzOpGenerator.Kind.VIEW_ALTER_AS && !op.isRefused && rnd.nextInt(4) > 0) {
@@ -3679,6 +3680,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     generator.onViewWalApplied();
                 }
                 assertOperationsFuzzReadOnlyRecord(step);
+                assertSealedZoneEnd("mv");
             }
             syncOperationsFuzzDefinitionPending(generator);
             if (step % 6 == 5 || step == steps - 1) {
@@ -3689,6 +3691,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 }
                 checkOperationsFuzzViews(rnd, generator, oracle, step);
                 assertOperationsFuzzReadOnlyRecord(step);
+                assertSealedZoneEnd("mv");
             }
         }
         execute("DROP MATERIALIZED VIEW mv");
@@ -3895,6 +3898,49 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         return 0;
     }
 
+    // Asserts that no refresh passes over a sealed partition of the view past the end of the sealed zone, which an
+    // earlier one found and MatViewState.recordSealedZone() keeps: a refresh that starts there or later does not look
+    // for read-only partitions until the view's WAL applies another event. So while none came after the look, every
+    // read-only partition of the view's _txn must end there or before.
+    private static void assertSealedZoneEnd(String viewName) {
+        final TableToken viewToken = engine.verifyTableName(viewName);
+        final MatViewState state = opsViewState(viewName);
+        try (TableReader reader = engine.getReader(viewToken)) {
+            // The WAL apply records an event before it commits it. So the _txn comes first here, then the event.
+            if (engine.getTableSequencerAPI().getTxnTracker(viewToken).getDownstreamEventSeqTxn() > state.getSealedZoneSeqTxn()) {
+                return;
+            }
+            final TimestampDriver.TimestampCeilMethod partitionCeil = PartitionBy.getPartitionCeilMethod(
+                    reader.getMetadata().getTimestampType(),
+                    reader.getPartitionedBy()
+            );
+            Assert.assertNotNull(partitionCeil);
+            for (int p = 0, n = reader.getPartitionCount(); p < n; p++) {
+                final long partitionTimestamp = reader.getPartitionTimestampByIndex(p);
+                Assert.assertFalse(
+                        "the refreshes past the sealed zone do not look for a read-only view partition [view=" + viewName
+                                + ", partitionTs=" + partitionTimestamp
+                                + ", sealedZoneHi=" + state.getSealedZoneHi()
+                                + ", sealedZoneSeqTxn=" + state.getSealedZoneSeqTxn()
+                                + ", viewSeqTxn=" + reader.getSeqTxn() + ']',
+                        reader.getTxFile().isPartitionReadOnly(p) && partitionCeil.ceil(partitionTimestamp) > state.getSealedZoneHi()
+                );
+            }
+        }
+    }
+
+    // As assertSealedZoneEnd(), while a refresh job runs on another thread: the view's latch, which a refresh holds,
+    // protects what the view's state keeps.
+    private static void assertSealedZoneEndUnderLatch(String viewName) throws Exception {
+        final MatViewState state = opsViewState(viewName);
+        TestUtils.assertEventually(() -> Assert.assertTrue("the latch of view " + viewName + " is held", state.tryLock()));
+        try {
+            assertSealedZoneEnd(viewName);
+        } finally {
+            MatViewRefreshJob.finalizeAndUnlock(engine, engine.getMatViewStateStore(), engine.verifyTableName(viewName), state, false);
+        }
+    }
+
     // Drains the queues until each view holds the rows of its base. One drain can fall short of that: the refresh job
     // thread can hold a refresh, and a chained view's refresh starts only once its parent's WAL applied.
     private static void awaitViewsRefreshed(String... mvNamesAndSqls) throws Exception {
@@ -3981,7 +4027,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     // or after. Before, the refresh does not see the seals, so it truncates a view that has no read-only partition yet,
     // and the WAL apply of the truncate has to keep the sealed partitions. After, the refresh keeps the view's
     // read-only partitions without a truncate.
-    private static void sealViewPartitions(Rnd rnd, long batchLo, ObjList<SealedViewPartitions> sealedPartitions, String... mvNamesAndSqls) throws SqlException {
+    private static void sealViewPartitions(Rnd rnd, long batchLo, ObjList<SealedViewPartitions> sealedPartitions, String... mvNamesAndSqls) throws Exception {
         final LongList toSeal = new LongList();
         final long sealTs = rnd.nextBoolean() ? batchLo : batchLo + Micros.DAY_MICROS;
         final int fullRefresh = rnd.nextInt(3);
@@ -4067,6 +4113,7 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                     }
                 }
             }
+            assertSealedZoneEndUnderLatch(mvName);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 for (Map.Entry<Long, String> e : readRowsByTimestamp(compiler, mvName).entrySet()) {
                     if (sealed.indexOf(e.getKey(), rangesLo) > -1) {

@@ -112,8 +112,9 @@ import java.util.function.Supplier;
  * view that has or can get one, and a backfill into one is refused. The WAL apply skips them in a replace commit the
  * same way however it batches the view's transactions, keeps them through the view's TRUNCATE, and the row expiry
  * cleanup leaves them alone. A refresh opens the view's reader to look for them only while the view can have one, see
- * {@link SeqTxnTracker#isReadOnlyPartitionPossible()}. So does the check of a backfill, and then only for rows outside
- * of the interval that the WAL writer's last look found writable.
+ * {@link SeqTxnTracker#isReadOnlyPartitionPossible()}, and then only when it starts before the end of the newest one,
+ * or is the first one after a seal, see {@link MatViewState#recordSealedZone(long, long)}. So does the check of a
+ * backfill, and then only for rows outside of the interval that the WAL writer's last look found writable.
  * <p>
  * The tests seal a view partition the way Enterprise does: with an event in the view's WAL, whose apply sets the
  * partition's read-only flag. The engine of this class applies the event, and says that the view named by
@@ -224,6 +225,33 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         } finally {
             LogFactory.disableGuaranteedLogging(TableWriter.class);
         }
+    }
+
+    @Test
+    public void testBackfillAfterDropOfOnlySealedDayLooksOnce() throws Exception {
+        // A refresh of the view's newest day looks for read-only partitions, and finds the sealed 2024-01-03. Once that
+        // day is dropped, the next refresh of the newest day does not look, as it starts past the end that the first
+        // one kept, so nothing says that the view has no read-only partition any more. The backfill of a WAL writer
+        // whose check has not looked yet does it then, once: its row lands in the dropped day, and so does the next
+        // one.
+        assertMemoryLeak(() -> {
+            createBackfillablePassthroughView();
+            seal("v", "2024-01-03");
+            // REFRESH LIMIT counts from the view's newest row, which takes a reader of its own
+            assertRefresh("v", "INSERT INTO base VALUES ('a', 21.0, '2024-01-20T00:20:00.000000Z')", 2, walTxn("2024-01-20T00:20:00", 1));
+            execute("ALTER MATERIALIZED VIEW v DROP PARTITION LIST '2024-01-03'");
+            drainWalQueue();
+            assertRefresh("v", "INSERT INTO base VALUES ('a', 22.0, '2024-01-20T00:30:00.000000Z')", 1, walTxn("2024-01-20T00:30:00", 1));
+
+            final Backfills backfills = new Backfills();
+            try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("v"))) {
+                assertAppliedBackfillOpensViewReader(1, () -> backfills.assertAccepted(walWriter, ts("2024-01-03T05:00:00")));
+                assertAppliedBackfillOpensViewReader(0, () -> backfills.assertAccepted(walWriter, ts("2024-01-03T06:00:00")));
+            }
+            backfills.assertRows();
+            assertWalApplied("v");
+            assertViewValid("v");
+        });
     }
 
     @Test
@@ -988,6 +1016,50 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             drainWalQueue();
             backfills.assertRows();
             assertViewValid("v");
+        });
+    }
+
+    @Test
+    public void testBucketsStraddlingEndOfSealedZone() throws Exception {
+        // Daily buckets that start at 10:00, and ones that start at 05:00, midnight in New York. 2024-01-01 is sealed,
+        // and the bucket that starts in it reaches into 2024-01-02. The first refresh finds where the sealed day ends.
+        // A row that lies past that end, but in the bucket that starts before it, makes the refresh look again and
+        // write nothing: the bucket's row sits in the sealed day. A row at the start of the next bucket needs no look.
+        assertMemoryLeak(() -> {
+            // SAMPLE BY's alignment, the hour at which its buckets start, and an hour before it
+            final String[][] grids = {
+                    {"WITH OFFSET '10:00'", "10", "08"},
+                    {"TIME ZONE 'America/New_York'", "05", "03"}
+            };
+            for (String[] grid : grids) {
+                createBase();
+                execute("CREATE MATERIALIZED VIEW v AS (SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1d ALIGN TO CALENDAR "
+                        + grid[0] + ") PARTITION BY DAY");
+                execute("""
+                        INSERT INTO base VALUES
+                        ('a', 1.0, '2024-01-01T12:00:00.000000Z'),
+                        ('a', 2.0, '2024-01-02T12:00:00.000000Z'),
+                        ('a', 3.0, '2024-01-03T12:00:00.000000Z')
+                        """);
+                drainWalAndMatViewQueues();
+                seal("v", "2024-01-01");
+
+                final String dayTwoBucket = walTxn("2024-01-02T" + grid[1] + ":00:00", 1);
+                assertRefresh("v", "INSERT INTO base VALUES ('a', 20.0, '2024-01-02T13:00:00.000000Z')", 1, dayTwoBucket);
+                assertRefresh("v", "INSERT INTO base VALUES ('a', 10.0, '2024-01-02T" + grid[2] + ":00:00.000000Z')", 1, "");
+                assertRefresh("v", "INSERT INTO base VALUES ('a', 19.0, '2024-01-02T" + grid[1] + ":00:00.000000Z')", 0, dayTwoBucket);
+                assertViewRows("v", """
+                        ts\tsym\tprice
+                        2024-01-01T%1$s:00:00.000000Z\ta\t1.0
+                        2024-01-02T%1$s:00:00.000000Z\ta\t20.0
+                        2024-01-03T%1$s:00:00.000000Z\ta\t3.0
+                        """.formatted(grid[1]));
+                assertViewValid("v");
+                assertViewCaughtUp("v");
+                execute("DROP MATERIALIZED VIEW v");
+                execute("DROP TABLE base");
+                drainWalQueue();
+            }
         });
     }
 
@@ -2201,9 +2273,9 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
 
     @Test
     public void testIncrementalRefreshWithBusyViewReaderRecomputesSealedDay() throws Exception {
-        // Every refresh of a view that can have a read-only partition opens the view's reader to find it. A busy reader
-        // neither fails nor delays it: the refresh recomputes the late rows of the sealed day too, and the WAL apply of
-        // its commit skips them.
+        // A refresh that reaches the sealed zone, or is the first one after a seal, opens the view's reader to find the
+        // read-only partitions. A busy reader neither fails nor delays it: the refresh recomputes the late rows of the
+        // sealed day too, and the WAL apply of its commit skips them.
         assertMemoryLeak(() -> {
             createBaseAndView();
             seal("price_1h", "2024-01-02");
@@ -2284,9 +2356,10 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
 
     @Test
     public void testIncrementalRefreshWithViewReaderFailureInvalidatesView() throws Exception {
-        // Every refresh of a view that can have a read-only partition opens the view's reader to find it. Any other
-        // failure there invalidates the view, as a failure of the base table's reader does, before the refresh writes a
-        // row. RESUME refreshes the view from its refresh position, without the sealed day.
+        // A refresh that reaches the sealed zone, or is the first one after a seal, opens the view's reader to find the
+        // read-only partitions. Any other failure there invalidates the view, as a failure of the base table's reader
+        // does, before the refresh writes a row. RESUME refreshes the view from its refresh position, without the
+        // sealed day.
         assertMemoryLeak(() -> {
             createBaseAndView();
             seal("price_1h", "2024-01-02");
@@ -2370,7 +2443,9 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     public void testPeriodTimerRefreshOfSealedPeriodCommitsOnlyThePeriod() throws Exception {
         // A user RANGE has filled the period of 2024-01-02 of a TIMER period view before the period timer reached it,
         // and the view's 2024-01-02 is sealed. The period timer's refresh of 2024-01-02 has nothing to recompute: it
-        // commits one view state event that moves the period, and the view keeps its rows.
+        // commits one view state event that moves the period, and the view keeps its rows. It also finds where the
+        // sealed day ends. The next period starts right there, so its refresh writes the row of 2024-01-03 without
+        // another look.
         assertMemoryLeak(() -> {
             currentMicros = parseFloorPartialTimestamp("2024-01-01T00:00:00.000000Z");
             createBase();
@@ -2407,6 +2482,20 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                     """);
             Assert.assertEquals(ts("2024-01-03T00:00:00"), getViewState(viewToken).getLastPeriodHi());
             assertViewRows("price_1h", expectedRows);
+            assertViewValid("price_1h");
+
+            final long nextPeriodViewTxns = walTxnCount("price_1h");
+            currentMicros = parseFloorPartialTimestamp("2024-01-04T00:00:00.000000Z");
+            engine.getMatViewStateStore().enqueueRangeRefresh(viewToken, Numbers.LONG_NULL, ts("2024-01-04T00:00:00") - 1);
+            runRefreshJob(0);
+            drainWalQueue();
+            assertViewTxns("price_1h", nextPeriodViewTxns, """
+                    minTimestamp\tmaxTimestamp\trowCount
+                    2024-01-03T00:00:00.000000Z\t2024-01-03T00:00:00.000000Z\t1
+                    \t\tnull
+                    """);
+            Assert.assertEquals(ts("2024-01-04T00:00:00"), getViewState(viewToken).getLastPeriodHi());
+            assertViewRows("price_1h", expectedRows + "2024-01-03T00:00:00.000000Z\tc\t3.0\n");
             assertViewValid("price_1h");
         });
     }
@@ -2475,10 +2564,45 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testRefreshAroundSealedDayKeepsLooking() throws Exception {
+    public void testRefreshAfterDropOfNewestSealedDayFindsLowerEnd() throws Exception {
+        // 2024-01-01 and 2024-01-03 are sealed, and a refresh of 2024-01-04 found where the latter ends. Once
+        // 2024-01-03 is dropped, a refresh of 2024-01-02 looks, as it starts before that end, and finds that the sealed
+        // zone ends with 2024-01-01 now. So the next one of the day needs no look, and one that reaches 2024-01-01
+        // leaves it out.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            seal("price_1h", "2024-01-01");
+            seal("price_1h", "2024-01-03");
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('d', 40.0, '2024-01-04T00:20:00.000000Z')", 1, walTxn("2024-01-04T00:00:00", 1));
+            execute("ALTER MATERIALIZED VIEW price_1h DROP PARTITION LIST '2024-01-03'");
+            drainWalQueue();
+
+            final String dayTwo = walTxn("2024-01-02T00:00:00", 1);
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('b', 20.0, '2024-01-02T00:20:00.000000Z')", 1, dayTwo);
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('b', 21.0, '2024-01-02T00:30:00.000000Z')", 0, dayTwo);
+            assertRefresh(
+                    "price_1h",
+                    "INSERT INTO base VALUES ('a', 10.0, '2024-01-01T00:20:00.000000Z'), ('b', 22.0, '2024-01-02T00:40:00.000000Z')",
+                    1,
+                    dayTwo
+            );
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t22.0
+                    2024-01-04T00:00:00.000000Z\td\t40.0
+                    """);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testRefreshAroundSealedDayLeavesItOutNext() throws Exception {
         // A refresh of 2024-01-01 alone and one of 2024-01-04 alone, neither of which reaches the sealed 2024-01-02.
-        // Each sees the view's read-only partition all the same, so the refresh after it looks again, and leaves the
-        // sealed day out.
+        // The first starts before the sealed day, so it looks for read-only partitions. The second starts past the end
+        // of the day, which the refreshes before it found, so it does not. The refresh after each reaches the sealed
+        // day, looks again, and leaves it out.
         assertMemoryLeak(() -> {
             createBaseAndView();
             seal("price_1h", "2024-01-02");
@@ -2490,7 +2614,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
 
             execute("INSERT INTO base VALUES ('d', 44.0, '2024-01-04T00:20:00.000000Z')");
             drainWalQueue();
-            runRefreshJob(1);
+            runRefreshJob(0);
             drainWalQueue();
             assertRefreshLeavesSealedDayOut(30);
             assertViewRows("price_1h", """
@@ -2502,6 +2626,37 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                     """);
             assertViewValid("price_1h");
             assertViewCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testRefreshAtEndOfSealedZoneOfEachUnit() throws Exception {
+        // For each partition unit, a refresh of the view's newest partition finds where the sealed one ends. As in
+        // testBackfillAtEdgesOfSealedPartitionOfEachUnit(), the unit alone tells. A refresh of the first timestamp
+        // after the sealed partition writes its row without a look. One of the partition's last timestamp looks, and
+        // writes nothing.
+        assertMemoryLeak(() -> {
+            for (String[] sealedPartition : PARTITION_OF_EACH_UNIT) {
+                final long lo = ts(sealedPartition[1]);
+                final long hi = ts(sealedPartition[2]);
+                createViewWithSealedPartition(sealedPartition[0], lo, null);
+                assertRefresh("v", "INSERT INTO base VALUES ('x', 10.0, '2029-06-15T00:00:01.000000Z')", 1, walTxn("2029-06-15T00:00:01", 1));
+                assertRefresh("v", "INSERT INTO base VALUES ('x', 20.0, '" + tsLiteral(hi) + "')", 0, walTxn(sealedPartition[2], 1));
+                assertRefresh("v", "INSERT INTO base VALUES ('x', 30.0, '" + tsLiteral(hi - 1) + "')", 1, "");
+                assertViewRows("v", """
+                        sym\tprice\tts
+                        a\t1.0\t2020-06-15T00:00:00.000000Z
+                        b\t2.0\t%s
+                        x\t20.0\t%s
+                        c\t3.0\t2029-06-15T00:00:00.000000Z
+                        x\t10.0\t2029-06-15T00:00:01.000000Z
+                        """.formatted(tsLiteral(lo), tsLiteral(hi)));
+                assertViewValid("v");
+                assertViewCaughtUp("v");
+                execute("DROP MATERIALIZED VIEW v");
+                execute("DROP TABLE base");
+                drainWalQueue();
+            }
         });
     }
 
@@ -2631,6 +2786,53 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRefreshFollowsSealAndDropPastSealedZone() throws Exception {
+        // 2024-01-01 is sealed, and a refresh of 2024-01-03 and 2024-01-04 found where it ends, so the next one of the
+        // two days needs no look. A seal of 2024-01-03 applies: the refreshes of both days look, and leave the sealed
+        // one out, while those of 2024-01-04 need no look again. 2024-01-02, between the sealed days, starts before the
+        // end of the newest one, so its refresh looks, and writes it. Then both sealed days are dropped. A refresh of
+        // 2024-01-04 still starts past the end that the last look found. One of 2024-01-03 looks, finds no read-only
+        // partition, and writes the day, and from then on no refresh looks.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            seal("price_1h", "2024-01-01");
+            final String dayTwo = walTxn("2024-01-02T00:00:00", 1);
+            final String dayThree = walTxn("2024-01-03T00:00:00", 1);
+            final String dayFour = walTxn("2024-01-04T00:00:00", 1);
+            final String daysThreeAndFour = walTxn("2024-01-03T00:00:00", "2024-01-04T00:00:00", 2);
+            assertRefresh("price_1h", insertDaysThreeAndFourSql(20), 1, daysThreeAndFour);
+            assertRefresh("price_1h", insertDaysThreeAndFourSql(25), 0, daysThreeAndFour);
+
+            seal("price_1h", "2024-01-03");
+            assertRefresh("price_1h", insertDaysThreeAndFourSql(30), 1, dayFour);
+            assertRefresh("price_1h", insertDaysThreeAndFourSql(35), 1, dayFour);
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('d', 40.0, '2024-01-04T00:40:00.000000Z')", 0, dayFour);
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('b', 40.0, '2024-01-02T00:40:00.000000Z')", 1, dayTwo);
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t40.0
+                    2024-01-03T00:00:00.000000Z\tc\t25.0
+                    2024-01-04T00:00:00.000000Z\td\t40.0
+                    """);
+
+            execute("ALTER MATERIALIZED VIEW price_1h DROP PARTITION LIST '2024-01-01', '2024-01-03'");
+            drainWalQueue();
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('d', 45.0, '2024-01-04T00:45:00.000000Z')", 0, dayFour);
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('c', 50.0, '2024-01-03T00:50:00.000000Z')", 1, dayThree);
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('b', 50.0, '2024-01-02T00:50:00.000000Z')", 0, dayTwo);
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-02T00:00:00.000000Z\tb\t50.0
+                    2024-01-03T00:00:00.000000Z\tc\t50.0
+                    2024-01-04T00:00:00.000000Z\td\t45.0
+                    """);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
+        });
+    }
+
+    @Test
     public void testRefreshLooksAgainAfterBusyViewReader() throws Exception {
         // Queries hold every pooled reader of the view while it builds and while a FULL refresh rebuilds it. No refresh
         // has looked for read-only partitions yet, so both ask for a reader, and both go on without one: the view
@@ -2709,6 +2911,37 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRefreshOfSplitDayWithSealedFirstPartKeepsLooking() throws Exception {
+        // 2024-01-01 is split right after 20:00, and its first part is sealed. The merge of the two parts makes the
+        // whole day read-only, without an event in the view's WAL. So the sealed zone ends with the day, not with the
+        // part: each refresh of the writable part looks, and writes its row until CONVERT PARTITION merges the parts,
+        // and nothing after that. A refresh of the next day needs no look, neither before the merge nor after it.
+        assertMemoryLeak(() -> {
+            createViewWithSplitPartition();
+            appendPartitionEvent("v", SEAL_TXN_TYPE, ts("2024-01-01T00:00:00"));
+            drainWalQueue();
+            assertRefresh("v", "INSERT INTO base VALUES ('x', 1.0, '2024-01-01T21:00:30.000000Z')", 1, walTxn("2024-01-01T21:00:30", 1));
+            assertRefresh("v", "INSERT INTO base VALUES ('x', 2.0, '2024-01-01T21:01:30.000000Z')", 1, walTxn("2024-01-01T21:01:30", 1));
+            assertRefresh("v", "INSERT INTO base VALUES ('x', 3.0, '2024-01-02T02:00:00.000000Z')", 0, walTxn("2024-01-02T02:00:00", 1));
+
+            execute("ALTER MATERIALIZED VIEW v CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+            // 1_320 and 200 rows, and the two late ones
+            assertSplitPartitions("""
+                    minTimestamp\tnumRows\treadOnly
+                    2024-01-01T00:00:00.000000Z\t1522\ttrue
+                    2024-01-02T01:00:00.000000Z\t2\tfalse
+                    2024-01-03T01:00:00.000000Z\t1\tfalse
+                    """);
+            assertRefresh("v", "INSERT INTO base VALUES ('x', 4.0, '2024-01-01T21:02:30.000000Z')", 1, "");
+            assertRefresh("v", "INSERT INTO base VALUES ('x', 5.0, '2024-01-02T02:10:00.000000Z')", 0, walTxn("2024-01-02T02:10:00", 1));
+            assertSqlEquals("v", "SELECT * FROM base WHERE ts != '2024-01-01T21:02:30'");
+            assertViewValid("v");
+            assertViewCaughtUp("v");
+        });
+    }
+
+    @Test
     public void testRefreshOpensNoViewReaderWithoutReadOnlyPartition() throws Exception {
         // The first build of a view opens the view's reader to look for read-only partitions, and finds none. Each
         // refresh after it does without the reader, whatever triggers it and whatever changed the view before it, and
@@ -2729,6 +2962,105 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             assertRefreshOpensViewReader(0, "DROP PARTITION LIST '2024-01-01'", "INSERT INTO base VALUES ('a', 0.5, '2024-01-01T00:20:00.000000Z')", VIEW_SQL);
             assertRefreshOpensViewReader(1, "SET REFRESH LIMIT 1 DAY", tailRow, VIEW_SQL);
             assertRefreshOpensViewReader(1, null, "INSERT INTO base VALUES ('d', 0.5, '2024-01-04T00:20:00.000000Z'), ('f', 6.0, '2024-01-06T00:10:00.000000Z')", VIEW_SQL);
+        });
+    }
+
+    @Test
+    public void testRefreshPastSealedZoneNeedsNoViewReader() throws Exception {
+        // As testRefreshWithoutReadOnlyPartitionNeedsNoViewReader(), for refreshes of 2024-01-04 of a view whose
+        // 2024-01-02 is sealed: the first one found where the sealed day ends, so a view reader that is busy, or cannot
+        // open, neither fails nor delays the ones after it.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            seal("price_1h", "2024-01-02");
+            final String dayFour = walTxn("2024-01-04T00:00:00", 1);
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('d', 20.0, '2024-01-04T00:20:00.000000Z')", 1, dayFour);
+            int minute = 30;
+            for (boolean isRetriable : new boolean[]{true, false}) {
+                failNextViewReader(isRetriable);
+                assertRefresh("price_1h", "INSERT INTO base VALUES ('d', %1$d.0, '2024-01-04T00:%1$d:00.000000Z')".formatted(minute), 0, dayFour);
+                Assert.assertNotNull("the refresh must not open the view's reader", viewReaderFailure.getAndSet(null));
+                assertViewValid("price_1h");
+                assertViewCaughtUp("price_1h");
+                minute += 10;
+            }
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t40.0
+                    """);
+        });
+    }
+
+    @Test
+    public void testRefreshPastSealedZoneOpensNoViewReader() throws Exception {
+        // 2024-01-02 is sealed. The first refresh after the seal opens the view's reader to look for read-only
+        // partitions, and keeps where the newest one ends. A refresh that starts there or later does without the
+        // reader, whatever triggers it and whatever changed the view before it. One that starts before that end looks
+        // again: it leaves the sealed day out, and writes the day before it. The next one past the end does not. A view
+        // with a REFRESH LIMIT opens the reader once per refresh, to count from the view's newest row. Without the
+        // limit, the pool keeps no idle reader of the view.
+        assertMemoryLeak(() -> {
+            // A fixed clock keeps the view's refresh timestamps, and so its status, deterministic.
+            currentMicros = parseFloorPartialTimestamp("2024-01-06T00:00:00.000000Z");
+            createBaseAndView();
+            seal("price_1h", "2024-01-02");
+            final String dayFour = walTxn("2024-01-04T00:00:00", 1);
+            final String daysThreeAndFour = walTxn("2024-01-03T00:00:00", "2024-01-04T00:00:00", 2);
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('d', 40.0, '2024-01-04T00:20:00.000000Z')", 1, dayFour);
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('d', 41.0, '2024-01-04T00:30:00.000000Z')", 0, dayFour);
+            assertRefresh("price_1h", insertDaysThreeAndFourSql(40), 0, daysThreeAndFour);
+            // the first timestamp after the sealed day, then the day's last one
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('c', 29.0, '2024-01-03T00:00:00.000000Z')", 0, walTxn("2024-01-03T00:00:00", 1));
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('b', 29.0, '" + tsLiteral(ts("2024-01-03T00:00:00") - 1) + "')", 1, "");
+            // a new partition
+            final String dayFive = walTxn("2024-01-05T00:00:00", 1);
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('e', 5.0, '2024-01-05T00:10:00.000000Z')", 0, dayFive);
+
+            assertRefresh("price_1h", "REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-03T00:00' TO '2024-01-04T23:00'", 0, daysThreeAndFour);
+            assertRefresh("price_1h", "REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-02T00:00' TO '2024-01-04T23:00'", 1, daysThreeAndFour);
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('e', 6.0, '2024-01-05T00:15:00.000000Z')", 0, dayFive);
+
+            execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN x DOUBLE");
+            drainWalQueue();
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('e', 7.0, '2024-01-05T00:20:00.000000Z')", 0, dayFive);
+            execute("ALTER MATERIALIZED VIEW price_1h DROP PARTITION LIST '2024-01-01'");
+            drainWalQueue();
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('e', 8.0, '2024-01-05T00:25:00.000000Z')", 0, dayFive);
+            // the day before the sealed one
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('a', 10.0, '2024-01-01T00:20:00.000000Z')", 1, walTxn("2024-01-01T00:00:00", 1));
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('e', 9.0, '2024-01-05T00:30:00.000000Z')", 0, dayFive);
+            execute("ALTER MATERIALIZED VIEW price_1h AS (" + VIEW_SQL.replace("last(price)", "max(price)") + ")");
+            drainWalQueue();
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('e', 1.0, '2024-01-05T00:35:00.000000Z')", 0, dayFive);
+
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 1 DAY");
+            drainWalAndMatViewQueues();
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('e', 2.0, '2024-01-05T00:40:00.000000Z')", 1, dayFive);
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('e', 3.0, '2024-01-05T00:45:00.000000Z')", 1, dayFive);
+            execute("ALTER MATERIALIZED VIEW price_1h SET REFRESH LIMIT 0 HOURS");
+            drainWalAndMatViewQueues();
+            engine.releaseAllReaders();
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('e', 4.0, '2024-01-05T00:50:00.000000Z')", 0, dayFive);
+            assertQuery("SELECT count() FROM reader_pool() WHERE table_name = 'price_1h'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n0\n");
+
+            // the last price of each day, and, after the ALTER, the highest one of 2024-01-05
+            assertViewRows("SELECT ts, sym, price FROM price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t10.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t40.0
+                    2024-01-04T00:00:00.000000Z\td\t40.0
+                    2024-01-05T00:00:00.000000Z\te\t9.0
+                    """);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
         });
     }
 
@@ -3519,20 +3851,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             final long viewTxns = walTxnCount("price_1h");
             insertLateRows(engine, sqlExecutionContext, 20);
             applyBaseWal();
-            final CountDownLatch isSealWaiting = new CountDownLatch(1);
-            final CountDownLatch isRefreshDone = new CountDownLatch(1);
-            beforePartitionEventCommit.set(() -> {
-                isSealWaiting.countDown();
-                await(isRefreshDone);
-            });
-            final CompletableFuture<Void> walApply = applyWalAsync();
-            try {
-                await(isSealWaiting);
-                runRefreshJob(1);
-            } finally {
-                isRefreshDone.countDown();
-            }
-            walApply.join();
+            runRefreshJobWhileSealWaits(1);
             assertViewTxns("price_1h", viewTxns, """
                     minTimestamp\tmaxTimestamp\trowCount
                     \t\tnull
@@ -3546,6 +3865,16 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             assertViewValid("price_1h");
             assertViewCaughtUp("price_1h");
         });
+    }
+
+    @Test
+    public void testSealOfLaterDayAppliedWhileRefreshLooksIsLeftOutNext() throws Exception {
+        assertSealOfLaterDayLeftOutNext(false);
+    }
+
+    @Test
+    public void testSealOfLaterDayCommittedAfterRefreshLookedIsLeftOutNext() throws Exception {
+        assertSealOfLaterDayLeftOutNext(true);
     }
 
     @Test
@@ -4476,17 +4805,34 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             int expectedViewReaderOpens,
             String expectedTxn
     ) throws Exception {
-        final long viewTxn = node.getTableSequencerAPI().lastTxn(node.verifyTableName("price_1h"));
-        insertLateRows(node, context, minute);
+        assertRefresh(node, context, "price_1h", insertLateRowsSql(minute), expectedViewReaderOpens, expectedTxn);
+    }
+
+    // Runs the statement, which changes the base or refreshes the view, and the refresh it triggers: asserts how many
+    // times the refresh opens the view's reader, and the transactions it writes the view's rows with, see walTxn().
+    private void assertRefresh(String viewName, String refreshTrigger, int expectedViewReaderOpens, String expectedTxns) throws Exception {
+        assertRefresh(engine, sqlExecutionContext, viewName, refreshTrigger, expectedViewReaderOpens, expectedTxns);
+    }
+
+    private void assertRefresh(
+            CairoEngine node,
+            SqlExecutionContext context,
+            String viewName,
+            String refreshTrigger,
+            int expectedViewReaderOpens,
+            String expectedTxns
+    ) throws Exception {
+        final long viewTxn = node.getTableSequencerAPI().lastTxn(node.verifyTableName(viewName));
+        node.execute(refreshTrigger, context);
         drainWalQueue(node);
         runRefreshJob(node, expectedViewReaderOpens);
         drainWalQueue(node);
-        assertQuery("SELECT minTimestamp, maxTimestamp, rowCount FROM wal_transactions('price_1h') WHERE sequencerTxn > " + viewTxn + " AND rowCount IS NOT NULL")
+        assertQuery("SELECT minTimestamp, maxTimestamp, rowCount FROM wal_transactions('" + viewName + "') WHERE sequencerTxn > " + viewTxn + " AND rowCount IS NOT NULL")
                 .withEngine(node)
                 .withContext(context)
                 .noLeakCheck()
                 .noRandomAccess()
-                .returns("minTimestamp\tmaxTimestamp\trowCount\n" + expectedTxn);
+                .returns("minTimestamp\tmaxTimestamp\trowCount\n" + expectedTxns);
     }
 
     // Builds the base and the view of createBaseAndView(), and runs the view's ALTER, if any. Asserts how many times
@@ -4526,10 +4872,11 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         );
     }
 
-    // A node demotes and promotes, as the enterprise role switch does: its WAL apply runs on the no-op state store of a
-    // replica, and the promote loads the views into a new store before it installs that one. A seal of 2024-01-02
-    // applies before the load, or between the load and the install, and either way no view state hears of it. The
-    // refresh after the promote leaves the sealed day out all the same.
+    // A node demotes and promotes, see switchRole(). A seal of 2024-01-02 applies meanwhile, before the promote loads
+    // the views or after, and either way no view state hears of it. The refresh after the promote leaves the sealed day
+    // out all the same. Then the node switches its role once more, with a seal of 2024-01-03. The old view state knows
+    // where 2024-01-02 ends, and the new one starts over: the first refresh of 2024-01-04 looks, the next one does not,
+    // and one of the two sealed days writes nothing.
     private void assertSealLeftOutAfterPromote(boolean isSealAppliedBeforeLoad) throws Exception {
         assertMemoryLeak(() -> {
             createBaseAndView();
@@ -4546,23 +4893,64 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 assertRefreshOfLateRows(node, context, 15, 1, bothDays);
                 assertRefreshOfLateRows(node, context, 20, 0, bothDays);
 
-                final ForwardingMatViewStateStore stateStore = (ForwardingMatViewStateStore) node.getMatViewStateStore();
-                Misc.free(stateStore.swapDelegate(NoOpMatViewStateStore.INSTANCE));
-                appendPartitionEvent(node, "price_1h", SEAL_TXN_TYPE, ts("2024-01-02T00:00:00"));
-                if (isSealAppliedBeforeLoad) {
-                    drainWalQueue(node);
-                }
-                final MatViewStateStoreImpl promotedStore = new MatViewStateStoreImpl(node);
-                node.hydrateMatViewStateStore(promotedStore);
-                if (!isSealAppliedBeforeLoad) {
-                    drainWalQueue(node);
-                }
-                Misc.free(stateStore.swapDelegate(promotedStore));
-
+                switchRole(node, "2024-01-02", isSealAppliedBeforeLoad);
                 assertRefreshLeavesSealedDayOut(node, context, 30);
                 assertRefreshLeavesSealedDayOut(node, context, 40);
                 assertViewRows(node, context, fourDays(20, 40));
+
+                switchRole(node, "2024-01-03", isSealAppliedBeforeLoad);
+                assertOnlyFirstRefreshPastSealedZoneLooks(node, context);
+                assertRefreshOfLateRows(node, context, 50, 1, "");
             }
+        });
+    }
+
+    // 2024-01-01 is sealed, so a refresh of 2024-01-03 and 2024-01-04 finds where it ends. Meanwhile, the WAL apply on
+    // another thread applies a seal of 2024-01-03, while the refresh holds the view's reader, or it has begun to and
+    // waits right before its commit. Either way the refresh writes both days, and the apply skips the row of the sealed
+    // one. The end that the refresh found speaks for the transaction its reader is at, not for the seal after it. So
+    // the next refresh of the two days looks again and leaves the sealed one out, and one of 2024-01-04 alone after it
+    // does not.
+    private void assertSealOfLaterDayLeftOutNext(boolean isSealWaiting) throws Exception {
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            seal("price_1h", "2024-01-01");
+            appendSeal("price_1h", "2024-01-03");
+            final long viewTxns = walTxnCount("price_1h");
+            execute(insertDaysThreeAndFourSql(20));
+            applyBaseWal();
+            if (isSealWaiting) {
+                runRefreshJobWhileSealWaits(1);
+            } else {
+                onViewReaderOpened.set(() -> applyWalAsync().join());
+                runRefreshJob(1);
+            }
+            assertPartitions("price_1h", """
+                    name\treadOnly
+                    2024-01-01\ttrue
+                    2024-01-02\tfalse
+                    2024-01-03\ttrue
+                    2024-01-04\tfalse
+                    """);
+            assertViewTxns("price_1h", viewTxns, """
+                    minTimestamp\tmaxTimestamp\trowCount
+                    \t\tnull
+                    2024-01-03T00:00:00.000000Z\t2024-01-04T00:00:00.000000Z\t2
+                    """);
+            drainWalQueue();
+
+            final String dayFour = walTxn("2024-01-04T00:00:00", 1);
+            assertRefresh("price_1h", insertDaysThreeAndFourSql(30), 1, dayFour);
+            assertRefresh("price_1h", "INSERT INTO base VALUES ('d', 40.0, '2024-01-04T00:40:00.000000Z')", 0, dayFour);
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t40.0
+                    """);
+            assertViewValid("price_1h");
+            assertViewCaughtUp("price_1h");
         });
     }
 
@@ -4570,7 +4958,8 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     // refreshes found, so its first refresh opens the view's reader. A seal of 2024-01-02 applied before the restart:
     // that refresh and the next one leave the day out. Or the view's WAL still holds the seal: a refresh before its
     // apply finds no read-only partition and writes the day, which the apply skips, and the refreshes after it leave
-    // the day out.
+    // the day out. After one more restart, the first refresh of 2024-01-04 opens the view's reader too, and finds where
+    // the sealed day ends, so the next one needs no reader.
     private void assertSealedDayLeftOutAfterRestart(boolean isSealApplied) throws Exception {
         assertMemoryLeak(() -> {
             createBaseAndView();
@@ -4596,7 +4985,19 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 assertRefreshLeavesSealedDayOut(restarted, context, 40);
                 assertViewRows(restarted, context, fourDays(2, 40));
             });
+            restart((restarted, context) -> {
+                assertOnlyFirstRefreshPastSealedZoneLooks(restarted, context);
+                assertRefreshLeavesSealedDayOut(restarted, context, 50);
+            });
         });
+    }
+
+    // Refreshes 2024-01-04, past the sealed days of price_1h, twice, and asserts that only the first refresh opens the
+    // view's reader.
+    private void assertOnlyFirstRefreshPastSealedZoneLooks(CairoEngine node, SqlExecutionContext context) throws Exception {
+        final String dayFour = walTxn("2024-01-04T00:00:00", 1);
+        assertRefresh(node, context, "price_1h", "INSERT INTO base VALUES ('d', 20.0, '2024-01-04T00:20:00.000000Z')", 1, dayFour);
+        assertRefresh(node, context, "price_1h", "INSERT INTO base VALUES ('d', 30.0, '2024-01-04T00:30:00.000000Z')", 0, dayFour);
     }
 
     private void assertPartitions(String viewName, String expected) throws Exception {
@@ -4731,6 +5132,25 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         viewReaderOpens.set(0);
         drainMatViewQueue(node);
         Assert.assertEquals("opens of a view's reader", expectedViewReaderOpens, viewReaderOpens.get());
+    }
+
+    // Applies the view's WAL on another thread, which waits right before the commit of a seal there while the refresh
+    // job runs, and asserts how many times the job opens a reader of a view.
+    private static void runRefreshJobWhileSealWaits(int expectedViewReaderOpens) {
+        final CountDownLatch isSealWaiting = new CountDownLatch(1);
+        final CountDownLatch isRefreshDone = new CountDownLatch(1);
+        beforePartitionEventCommit.set(() -> {
+            isSealWaiting.countDown();
+            await(isRefreshDone);
+        });
+        final CompletableFuture<Void> walApply = applyWalAsync();
+        try {
+            await(isSealWaiting);
+            runRefreshJob(expectedViewReaderOpens);
+        } finally {
+            isRefreshDone.countDown();
+        }
+        walApply.join();
     }
 
     // Runs one row expiry cleanup sweep of the view, applies what it wrote, and asserts whether it wrote anything.
@@ -4997,13 +5417,19 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         });
     }
 
+    // As insertLateRowsSql(), for 2024-01-03 and 2024-01-04.
+    private static String insertDaysThreeAndFourSql(int minute) {
+        return "INSERT INTO base VALUES ('c', %1$d.0, '2024-01-03T00:%1$d:00.000000Z'), ('d', %1$d.0, '2024-01-04T00:%1$d:00.000000Z')".formatted(minute);
+    }
+
     // A row at the given minute of the first hour of 2024-01-02 and of 2024-01-03 each, with the minute as the price,
     // so that a refresh of them gives the view's rows of the two days that price.
     private static void insertLateRows(CairoEngine node, SqlExecutionContext context, int minute) throws Exception {
-        node.execute(
-                "INSERT INTO base VALUES ('b', %1$d.0, '2024-01-02T00:%1$d:00.000000Z'), ('c', %1$d.0, '2024-01-03T00:%1$d:00.000000Z')".formatted(minute),
-                context
-        );
+        node.execute(insertLateRowsSql(minute), context);
+    }
+
+    private static String insertLateRowsSql(int minute) {
+        return "INSERT INTO base VALUES ('b', %1$d.0, '2024-01-02T00:%1$d:00.000000Z'), ('c', %1$d.0, '2024-01-03T00:%1$d:00.000000Z')".formatted(minute);
     }
 
     private static void insertLateRowsIntoDaysTwoAndThree() throws Exception {
@@ -5241,6 +5667,24 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         return utc.toEpochSecond(ZoneOffset.UTC) * (ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? 1_000_000L : 1_000_000_000L);
     }
 
+    // The node demotes and promotes, as the enterprise role switch does: its WAL apply runs on the no-op state store of
+    // a replica, and the promote loads the views into a new store before it installs that one. A seal of the view's
+    // partition of the given day applies before the load, or between the load and the install.
+    private void switchRole(CairoEngine node, String sealedDay, boolean isSealAppliedBeforeLoad) {
+        final ForwardingMatViewStateStore stateStore = (ForwardingMatViewStateStore) node.getMatViewStateStore();
+        Misc.free(stateStore.swapDelegate(NoOpMatViewStateStore.INSTANCE));
+        appendPartitionEvent(node, "price_1h", SEAL_TXN_TYPE, ts(sealedDay + "T00:00:00"));
+        if (isSealAppliedBeforeLoad) {
+            drainWalQueue(node);
+        }
+        final MatViewStateStoreImpl promotedStore = new MatViewStateStoreImpl(node);
+        node.hydrateMatViewStateStore(promotedStore);
+        if (!isSealAppliedBeforeLoad) {
+            drainWalQueue(node);
+        }
+        Misc.free(stateStore.swapDelegate(promotedStore));
+    }
+
     private String tsLiteral(long timestamp) {
         final StringSink sink = new StringSink();
         ColumnType.getTimestampDriver(timestampType.getTimestampType()).append(sink, timestamp);
@@ -5254,6 +5698,16 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
 
     private String tsType() {
         return ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? "TIMESTAMP" : "TIMESTAMP_NS";
+    }
+
+    // A row of wal_transactions(), as assertRefresh() expects it: a transaction with rows at one timestamp, or from lo
+    // to hi. wal_transactions() gives microseconds for TIMESTAMP_NS too.
+    private static String walTxn(String isoSeconds, int rowCount) {
+        return walTxn(isoSeconds, isoSeconds, rowCount);
+    }
+
+    private static String walTxn(String loIsoSeconds, String hiIsoSeconds, int rowCount) {
+        return loIsoSeconds + ".000000Z\t" + hiIsoSeconds + ".000000Z\t" + rowCount + '\n';
     }
 
     private long walTxnCount(String viewName) throws Exception {
