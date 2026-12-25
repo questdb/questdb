@@ -349,7 +349,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     public void clearWriters() {
         if (pendingWriters != null) {
             rollbackAndClosePendingWriters();
-            pendingWriters.clear();
         }
     }
 
@@ -370,6 +369,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     @Override
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
+        engine.throwIfDurabilityFailed();
         final int index = pendingWriters.keyIndex(tableToken);
         if (index < 0) {
             return pendingWriters.valueAt(index);
@@ -379,6 +379,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     @Override
     public TableWriterAPI getTableWriterAPI(CharSequence tableName, @NotNull String lockReason) {
+        engine.throwIfDurabilityFailed();
         return getTableWriterAPI(engine.verifyTableName(tableName), lockReason);
     }
 
@@ -1447,10 +1448,14 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     }
 
     private void rollbackAndClosePendingWriters() {
-        for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
-            final TableWriterAPI m = pendingWriter.value;
-            m.rollback();
-            Misc.free(m);
+        try {
+            for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
+                // Closing a pooled writer rolls back uncommitted rows and evicts distressed or
+                // durability-poisoned writers without throwing out of disconnect cleanup.
+                Misc.free(pendingWriter.value);
+            }
+        } finally {
+            pendingWriters.clear();
         }
     }
 

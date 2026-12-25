@@ -448,6 +448,14 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             return;
         }
         fireSyncCommitObserver();
+        // Fail closed on durability poisoning ahead of read-only, lock, and pre-commit checks,
+        // rolling back parked writers so a poisoned engine never flushes or masks the error.
+        try {
+            engine.throwIfDurabilityFailed();
+        } catch (Throwable th) {
+            rollback(pendingWriters);
+            throw kaput().put(th);
+        }
         // Cheap early-out: if the node is already read-only before we attempt to acquire the lock, skip
         // the lock entirely. This is NOT the authoritative refusal -- the in-lock re-check below is.
         if (engine.isReadOnlyMode()) {
@@ -493,12 +501,16 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
                     final TableWriterAPI w = pendingWriter.value;
                     if (w != null) {
+                        engine.throwIfDurabilityFailed();
                         w.commit();
                     }
+                    // Clear the backing slot before returning the writer to the pool so catch-path
+                    // rollback(pendingWriters) cannot double-close an already-released writer.
+                    pendingWriters.put(pendingWriter.key, null);
                     // We rely on the fact that writer will roll back itself when it is returned to the pool.
                     // The pool will also handle a case, when rollback fails. This will release the writer object
                     // fully and force next writer to load its state from disk.
-                    pendingWriter.value = Misc.free(w);
+                    Misc.free(w);
                 }
                 pendingWriters.clear();
             } catch (Throwable th) {
@@ -1790,6 +1802,14 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         TableToken tableToken = updateOperation.getTableToken();
                         final int index = pendingWriters.keyIndex(tableToken);
                         if (index < 0) {
+                            // Fail closed on durability poisoning ahead of validation and read-only
+                            // checks, rolling back parked writers so nothing survives a poisoned engine.
+                            try {
+                                engine.throwIfDurabilityFailed();
+                            } catch (Throwable th) {
+                                rollback(pendingWriters);
+                                throw th;
+                            }
                             updateOperation.withContext(sqlExecutionContext);
                             // A statement that fails here leaves the parked writer and its rows to the
                             // transaction, as any statement that fails before it writes does.
@@ -1822,6 +1842,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                 }
                                 // Update implicitly commits. WAL table cannot do 2 commits in 1 call and require commits to be made upfront.
                                 fireParkedUpdateMintObserver();
+                                try {
+                                    engine.throwIfDurabilityFailed();
+                                } catch (Throwable th) {
+                                    rollback(pendingWriters);
+                                    throw th;
+                                }
                                 tableWriterAPI.commit();
                                 sqlAffectedRowCount = tableWriterAPI.apply(updateOperation);
                             } finally {
