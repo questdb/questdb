@@ -62,6 +62,7 @@ import io.questdb.griffin.engine.table.AsyncStreamGroupByRecordCursorFactory;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.network.NetworkFacade;
 import io.questdb.network.NetworkFacadeImpl;
@@ -4824,6 +4825,88 @@ public class StreamGroupByTest extends AbstractCairoTest {
                 Assert.assertEquals("bucket\tcount\tsum\n"
                         + "2024-11-03T01:00:00.000000Z\t2\t4\n"
                         + "2024-11-03T01:30:00.000000Z\t2\t6\n", read(factory, context));
+            }
+        });
+    }
+
+    @Test
+    public void testEmptyLimitDescReuseAndWideFrameBudget() throws Exception {
+        Assume.assumeTrue(parallel && workers > 0);
+        run((engine, compiler, context) -> {
+            // Empty table with LIMIT exercises nextLocal() EOF when 0 frames exist.
+            engine.execute("create table empty_t (ts timestamp, v double) timestamp(ts) partition by day", context);
+            try (RecordCursorFactory factory = compiler.compile(
+                    "select ts, sum(v) from empty_t sample by 1h limit 3", context).getRecordCursorFactory()) {
+                assertStream(factory, true);
+                Assert.assertEquals("ts\tsum\n", read(factory, context));
+            }
+
+            // Reusing a compiled descending multi-frame cursor exercises descPartials.clear() in of().
+            engine.execute("create table multi_day (ts timestamp, sym symbol, v double) timestamp(ts) partition by day", context);
+            engine.execute("""
+                    insert into multi_day values
+                    ('2024-01-01T01:00:00Z', 'A', 100000000.1),
+                    ('2024-01-02T01:00:00Z', 'A', 100000000.1),
+                    ('2024-01-03T01:00:00Z', 'B', 400000000.4),
+                    ('2024-02-01T01:00:00Z', 'B', 200000000.2)""", context);
+            final String ascSql = "select ts, sum(v) s from multi_day sample by 1M order by ts asc";
+            final String descSql = "select ts, sum(v) s from multi_day sample by 1M order by ts desc";
+            final String ascResult;
+            try (RecordCursorFactory ascFactory = compiler.compile(ascSql, context).getRecordCursorFactory()) {
+                assertStream(ascFactory, true);
+                ascResult = read(ascFactory, context);
+            }
+            try (RecordCursorFactory descFactory = compiler.compile(descSql, context).getRecordCursorFactory()) {
+                assertStream(descFactory, true);
+                final String first = read(descFactory, context);
+                final String second = read(descFactory, context);
+                Assert.assertEquals(first, second);
+                // Reversed order must match ascending sums bit-for-bit.
+                final String[] ascLines = ascResult.split("\n");
+                final String[] descLines = first.split("\n");
+                Assert.assertEquals(ascLines.length, descLines.length);
+                Assert.assertEquals(ascLines[1], descLines[2]);
+                Assert.assertEquals(ascLines[2], descLines[1]);
+            }
+
+            // Keyed SampleByFill with LIMIT exercises expectLimitedIteration() with isKeyed == true.
+            try (RecordCursorFactory keyedFill = compiler.compile(
+                    "select ts, sym, count() c from multi_day where sym = 'A' sample by 1d fill(null) limit 2", context).getRecordCursorFactory()) {
+                Assert.assertEquals(
+                        "ts\tsym\tc\n2024-01-01T00:00:00.000000Z\tA\t1\n2024-01-02T00:00:00.000000Z\tA\t1\n",
+                        read(keyedFill, context)
+                );
+            }
+        });
+        // Large unlimited frame with wide aggregate state exercises the frame-0 min(initialCap, 2) floor.
+        Assume.assumeTrue(workers == 4 && frameRows == 256);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 300_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 300_000);
+        assertMemoryLeak(() -> {
+            final TestWorkerPool pool = new TestWorkerPool(4, WorkerPoolMode.LEGACY);
+            WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+            pool.start(LOG);
+            try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 4)
+                    .with(securityContext, bindVariableService, null, -1, circuitBreaker)) {
+                ctx.initNow();
+                engine.execute("create table wide_t as (select timestamp_sequence('2024-01-01'::timestamp, 1_000L) ts, "
+                        + "x::double v from long_sequence(250_000)) timestamp(ts) partition by day", ctx);
+                final StringBuilder wideSql = new StringBuilder("select ts");
+                for (int i = 0; i < 64; i++) {
+                    wideSql.append(", sum(v + ").append(i).append(") s").append(i);
+                }
+                wideSql.append(" from wide_t sample by 1d");
+                try (
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        RecordCursorFactory wideFactory = compiler.compile(wideSql, ctx).getRecordCursorFactory()
+                ) {
+                    assertStream(wideFactory, true);
+                    final String out = read(wideFactory, ctx);
+                    Assert.assertTrue(out.startsWith("ts\ts0\t"));
+                    Assert.assertEquals(2, out.split("\n").length);
+                }
+            } finally {
+                pool.halt();
             }
         });
     }

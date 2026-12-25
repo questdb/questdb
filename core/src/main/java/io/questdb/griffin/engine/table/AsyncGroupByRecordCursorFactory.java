@@ -290,7 +290,8 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         final PageFrameMemoryPool frameMemoryPool = filterCtx.getMemoryPool(slotId);
 
         final int laneCount = frameSequence.getLaneCount();
-        final int laneSlot = laneCount > 0 ? (frameIndex % laneCount) - 1 : slotId;
+        assert laneCount > 0;
+        final int laneSlot = (frameIndex % laneCount) - 1;
         final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
         final GroupByMapFragment fragment = atom.getFragment(laneSlot);
         final RecordSink mapSink = atom.getMapSink(slotId);
@@ -505,7 +506,8 @@ public class AsyncGroupByRecordCursorFactory extends AbstractRecordCursorFactory
         final int slotId = atom.maybeAcquire(workerId, stealingFrameSequence == frameSequence, circuitBreaker);
         final AsyncFilterContext filterCtx = atom.getFilterContext();
         final int laneCount = frameSequence.getLaneCount();
-        final int laneSlot = laneCount > 0 ? (frameIndex % laneCount) - 1 : slotId;
+        assert laneCount > 0;
+        final int laneSlot = (frameIndex % laneCount) - 1;
         if (slotId != laneSlot) {
             atom.bindLaneAllocator(slotId, laneSlot);
         }

@@ -229,9 +229,7 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
         hasLimitAbove = false;
         locallyReducedRowCount = 0;
         done = false;
-        if (descPartials != null) {
-            descPartials.clear();
-        }
+        assert descPartials == null;
         frameIndex = frameLimit = -1;
         heldTaskIndex = -1;
         results = null;

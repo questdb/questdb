@@ -451,10 +451,6 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         return perWorkerLocks.acquireSlot(workerId, circuitBreaker);
     }
 
-    public void maybeEnableSharding(GroupByMapFragment fragment) {
-        maybeEnableSharding(fragment, fragment.slotId);
-    }
-
     public void maybeEnableSharding(GroupByMapFragment fragment, int statsSlotId) {
         shardingCtx.maybeEnableSharding(fragment, getTotalFunctionCardinality(statsSlotId));
     }

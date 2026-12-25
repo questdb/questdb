@@ -352,6 +352,37 @@ public class ParallelGroupByDeterminismTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testFiberModeLaneChainingAndHandoffDeterministic() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 500);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 500);
+        runWithPool(WorkerPoolMode.FIBER_HOST, (eng, ctx) -> {
+            eng.execute("""
+                    CREATE TABLE fiber_t AS (
+                        SELECT
+                            timestamp_sequence('2024-01-01', 1_000_000L) ts,
+                            'S' || (x % 8) sym,
+                            ((x * 131) % 10000) * 0.01 + 0.003 px,
+                            x id
+                        FROM long_sequence(40_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY""", ctx);
+
+            final String sql = "SELECT sym, count() c, sum(px) s FROM fiber_t WHERE id % 3 <> 0 GROUP BY sym ORDER BY sym";
+            assertQuery(sql).withEngine(eng).withContext(ctx).assertsPlanContaining("Async");
+
+            final StringSink baseline = new StringSink();
+            TestUtils.printSql(eng, ctx, sql, baseline);
+            final String expected = baseline.toString();
+
+            final StringSink actual = new StringSink();
+            for (int i = 0; i < 10; i++) {
+                actual.clear();
+                TestUtils.printSql(eng, ctx, sql, actual);
+                TestUtils.assertEquals(expected, actual);
+            }
+        });
+    }
+
     private void runWithPool(WorkerPoolMode mode, PoolTask task) throws Exception {
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool("parallelGroupByDet", 4, Metrics.DISABLED, mode);

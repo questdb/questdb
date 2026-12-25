@@ -1662,6 +1662,19 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                     .withPlanContaining("Async Stream Group By workers: 1")
                     .withPlanNotContaining("Sample By\n")
                     .returns(XLON_HOURLY.replace("ts\ts", "event_ts\ts"));
+            // unread bucket with a non-bucket key keeps the Sample By cursor
+            assertQuery("SELECT account, sum(volume) s FROM xlon SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Sample By\n", "keys: [account]")
+                    .withPlanNotContaining("Async Stream Group By")
+                    .returns("""
+                            account\ts
+                            CL0\t100
+                            CL0\t10
+                            CL1\t30
+                            CL0\t100
+                            """);
         });
     }
 

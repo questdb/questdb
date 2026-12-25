@@ -41,6 +41,7 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
+import io.questdb.griffin.plan.logical.FillMode;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -2685,6 +2686,31 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 Assert.assertTrue(sample.hasSampleBySteppableStride());
                 sample.setSampleBySteppableStride(false);
             }, PlanVerifier.SAMPLE_BY_SHAPE);
+        });
+    }
+
+    @Test
+    public void testSampleByStreamGroupByContradictsFacts() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sampled (x INT, k SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String query = "SELECT ts, sum(x) s FROM (SELECT ts, x FROM sampled WHERE x > 0) SAMPLE BY 1h";
+            assertAlgorithmContradicts(query, SampleByPlan.class, sample -> {
+                Assert.assertEquals(SampleByPlan.Algorithm.STREAM_GROUP_BY, sample.getAlgorithm());
+                sample.setPreAggregation(AggregatePlan.Algorithm.SERIAL);
+            }, PlanVerifier.SAMPLE_BY_ALGORITHM);
+            assertAlgorithmContradicts(query, SampleByPlan.class, sample -> {
+                Assert.assertEquals(SampleByPlan.Algorithm.STREAM_GROUP_BY, sample.getAlgorithm());
+                sample.setPreAggregation(null);
+            }, PlanVerifier.SAMPLE_BY_ALGORITHM);
+            assertAlgorithmContradicts(query, SampleByPlan.class, sample -> {
+                Assert.assertEquals(SampleByPlan.Algorithm.STREAM_GROUP_BY, sample.getAlgorithm());
+                sample.getFillModes().add(FillMode.VALUE);
+            }, PlanVerifier.SAMPLE_BY_ALGORITHM);
+            assertAlgorithmContradicts("SELECT ts, k, sum(x) s FROM (SELECT ts, k, x FROM sampled WHERE x > 0) SAMPLE BY 1h", SampleByPlan.class, sample -> {
+                Assert.assertEquals(SampleByPlan.Algorithm.FILL_NONE, sample.getAlgorithm());
+                sample.setAlgorithm(SampleByPlan.Algorithm.STREAM_GROUP_BY);
+                sample.setPreAggregation(AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER);
+            }, PlanVerifier.SAMPLE_BY_ALGORITHM);
         });
     }
 

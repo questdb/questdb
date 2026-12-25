@@ -359,7 +359,8 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         final PageFrameMemoryPool frameMemoryPool = filterCtx.getMemoryPool(slotId);
 
         final int laneCount = frameSequence.getLaneCount();
-        final int laneSlot = laneCount > 0 ? (frameIndex % laneCount) - 1 : slotId;
+        assert laneCount > 0;
+        final int laneSlot = (frameIndex % laneCount) - 1;
         final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
         final SimpleMapValue value = atom.getMapValue(laneSlot);
         if (slotId != laneSlot) {
@@ -442,7 +443,8 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         final PageFrameMemoryPool frameMemoryPool = filterCtx.getMemoryPool(slotId);
 
         final int laneCount = frameSequence.getLaneCount();
-        final int laneSlot = laneCount > 0 ? (frameIndex % laneCount) - 1 : slotId;
+        assert laneCount > 0;
+        final int laneSlot = (frameIndex % laneCount) - 1;
         final SimpleMapValue value = atom.getMapValue(laneSlot);
         final int[] batchColumnIndexes = atom.getBatchColumnIndexes();
         final ObjList<GroupByFunction> functions = atom.getGroupByFunctions(slotId);
@@ -588,7 +590,8 @@ public class AsyncGroupByNotKeyedRecordCursorFactory extends AbstractRecordCurso
         final DirectLongList rows = filterCtx.getFilteredRows(slotId);
 
         final int laneCount = frameSequence.getLaneCount();
-        final int laneSlot = laneCount > 0 ? (frameIndex % laneCount) - 1 : slotId;
+        assert laneCount > 0;
+        final int laneSlot = (frameIndex % laneCount) - 1;
         final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
         final SimpleMapValue value = atom.getMapValue(laneSlot);
         if (slotId != laneSlot) {
