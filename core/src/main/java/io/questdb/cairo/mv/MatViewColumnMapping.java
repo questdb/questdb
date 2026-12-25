@@ -632,6 +632,7 @@ public final class MatViewColumnMapping {
         private final @Nullable ObjList<SymbolColumnBinding> symbolBindings;
         private final @Nullable BitSet symbolViewWriterCols;
         private final @Nullable ListColumnFilter viewColumnFilter;
+        private boolean hasAllTransactionTranslate;
         private @Nullable MatViewSymbolTranslationCache translationCache;
         private @Nullable WalWriter walWriter;
 
@@ -668,8 +669,21 @@ public final class MatViewColumnMapping {
             if (singleSymbolBinding != null) {
                 copySymbol(singleSymbolBinding, record, row);
             } else if (symbolBindings != null) {
-                for (int i = 0, n = symbolBindings.size(); i < n; i++) {
-                    copySymbol(symbolBindings.getQuick(i), record, row);
+                if (hasAllTransactionTranslate && translationCache != null && translationCache.isTransactionKeysReclaimable()) {
+                    synchronized (translationCache.transactionKeysLock) {
+                        translationCache.setOwnerUsingTransactionKeys(true);
+                        try {
+                            for (int i = 0, n = symbolBindings.size(); i < n; i++) {
+                                copySymbolTransactionTranslateUnlocked(symbolBindings.getQuick(i), record, row);
+                            }
+                        } finally {
+                            translationCache.setOwnerUsingTransactionKeys(false);
+                        }
+                    }
+                } else {
+                    for (int i = 0, n = symbolBindings.size(); i < n; i++) {
+                        copySymbol(symbolBindings.getQuick(i), record, row);
+                    }
                 }
             }
         }
@@ -726,6 +740,25 @@ public final class MatViewColumnMapping {
             }
         }
 
+        private void copySymbolTransactionTranslateUnlocked(SymbolColumnBinding binding, Record record, TableWriter.Row row) {
+            assert walWriter != null && translationCache != null && binding.baseReader != null && binding.transactionKeys != null;
+            final int baseKey = record.getInt(binding.queryCol);
+            if (baseKey == SymbolTable.VALUE_IS_NULL) {
+                walWriter.putSymNull(binding.viewWriterCol);
+            } else {
+                assert baseKey >= 0 : "negative symbol key from key-value symbol table: " + baseKey;
+                translationCache.translateAndPutUnlocked(
+                        binding.baseReader,
+                        baseKey,
+                        walWriter,
+                        row,
+                        binding.viewWriterCol,
+                        binding.transactionKeys,
+                        binding.baseValueView
+                );
+            }
+        }
+
         private boolean hasTranslatedSymbols() {
             return symbolBindings != null;
         }
@@ -747,6 +780,7 @@ public final class MatViewColumnMapping {
                 }
                 this.walWriter = walWriter;
                 this.translationCache = cache;
+                boolean isAllTransactionTranslate = true;
                 for (int i = 0, n = symbolBindings.size(); i < n; i++) {
                     final SymbolColumnBinding binding = symbolBindings.getQuick(i);
                     binding.reset();
@@ -777,6 +811,7 @@ public final class MatViewColumnMapping {
                             );
                             binding.viewInitialSymCount = initialSymCount;
                             binding.mode = SymbolColumnBinding.MODE_CACHED_TRANSLATE;
+                            isAllTransactionTranslate = false;
                         } else {
                             // No committed view keys yet (or caching disabled): resolve symbols from their text and
                             // reuse the keys within the transaction. A caller-owned flyweight reads the text
@@ -785,10 +820,12 @@ public final class MatViewColumnMapping {
                         }
                         continue;
                     }
+                    isAllTransactionTranslate = false;
                     if (isCacheEnabled) {
                         cache.closeColumn(binding.viewWriterCol);
                     }
                 }
+                this.hasAllTransactionTranslate = isAllTransactionTranslate;
             } catch (Throwable th) {
                 resetSymbolTranslation();
                 throw th;
@@ -800,6 +837,7 @@ public final class MatViewColumnMapping {
             for (int i = 0, n = symbolBindings.size(); i < n; i++) {
                 symbolBindings.getQuick(i).reset();
             }
+            hasAllTransactionTranslate = false;
             walWriter = null;
             translationCache = null;
         }

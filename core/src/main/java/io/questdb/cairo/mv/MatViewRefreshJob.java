@@ -2642,10 +2642,6 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         findQueryTimestampIndex(factory.getMetadata(), walWriter, viewToken);
                     }
                 } finally {
-                    // Release transaction keys before closing memoryTracker so every allocation
-                    // charged to it is freed and its Reclaimer is unregistered before recycling.
-                    // This also frees transaction keys before OOM and TableReferenceOutOfDateException retries.
-                    viewState.getSymbolTranslationCache().releaseTransactionKeys();
                     refreshSqlExecutionContext.setMemoryTracker(null);
                     memoryTracker.close();
                 }
@@ -3040,7 +3036,6 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 );
             }
 
-            OUTER:
             for (int i = 0; i <= maxRetries; i++) {
                 // One tracker per refresh attempt; the finally releases it before each retry.
                 final MemoryTracker memoryTracker = engine.getMemoryTrackerProvider().acquire(

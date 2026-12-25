@@ -97,17 +97,17 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
     // the hash table.
     static final int DEFAULT_MAX_TRANSACTION_KEYS = (1 << 20) - 1;
     private static final Log LOG = LogFactory.getLog(MatViewSymbolTranslationCache.class);
+    final Object transactionKeysLock = new Object();
     private final ObjList<ColumnCache> columnCaches = new ObjList<>();
     private final long columnMaxBytes;
     private final @Nullable NativeMemoryBudget globalBudget;
     private final int maxTransactionKeys;
     // Indexed by the view's writer column index, as columnCaches is.
     private final ObjList<TransactionKeys> transactionKeys = new ObjList<>();
-    private final Object transactionKeysLock = new Object();
     private final MemoryTracker.Reclaimer transactionKeysReclaimer = this::reclaimTransactionKeys;
     private long closedHits;
     private boolean isOwnerUsingTransactionKeys;
-    private boolean isTransactionKeysReclaimable;
+    private volatile boolean isTransactionKeysReclaimable;
     private long misses;
     private long resets;
     private long textLookups;
@@ -264,6 +264,10 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                 && (globalBudget == null || globalBudget.getLimit() >= ColumnCache.BUCKET_BYTES);
     }
 
+    boolean isTransactionKeysReclaimable() {
+        return isTransactionKeysReclaimable;
+    }
+
     ColumnCache prepareColumn(
             int viewWriterColIndex,
             SymbolMapReaderImpl baseReader,
@@ -322,16 +326,23 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
      */
     void releaseTransactionKeys() {
         final MemoryTracker tracker = transactionKeysTracker;
-        if (tracker != null && isTransactionKeysReclaimable) {
-            tracker.removeReclaimer(transactionKeysReclaimer);
+        if (tracker != null) {
+            if (isTransactionKeysReclaimable) {
+                tracker.removeReclaimer(transactionKeysReclaimer);
+            }
             synchronized (transactionKeysLock) {
                 isTransactionKeysReclaimable = false;
                 Misc.freeObjListAndKeepObjects(transactionKeys);
+                transactionKeysTracker = null;
             }
         } else {
             Misc.freeObjListAndKeepObjects(transactionKeys);
         }
-        transactionKeysTracker = null;
+    }
+
+    // Must be called while holding transactionKeysLock.
+    void setOwnerUsingTransactionKeys(boolean isUsing) {
+        isOwnerUsingTransactionKeys = isUsing;
     }
 
     /**
@@ -350,14 +361,14 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             synchronized (transactionKeysLock) {
                 isOwnerUsingTransactionKeys = true;
                 try {
-                    translateAndPut0(baseReader, baseKey, walWriter, row, viewWriterColIndex, transactionKeys, baseValueView);
+                    translateAndPutUnlocked(baseReader, baseKey, walWriter, row, viewWriterColIndex, transactionKeys, baseValueView);
                 } finally {
                     isOwnerUsingTransactionKeys = false;
                 }
             }
             return;
         }
-        translateAndPut0(baseReader, baseKey, walWriter, row, viewWriterColIndex, transactionKeys, baseValueView);
+        translateAndPutUnlocked(baseReader, baseKey, walWriter, row, viewWriterColIndex, transactionKeys, baseValueView);
     }
 
     /**
@@ -377,40 +388,54 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
             TransactionKeys transactionKeys,
             HashCachingDirectString baseValueView
     ) {
+        misses++;
+        // Every miss counts towards the next attempt to allocate the first table after the budget or OOM prevented it.
+        // Growth counts only the symbols that the view has committed, see onAdmission().
+        final boolean isColumnCacheAllocated = colCache.ensureAllocated();
+        int viewKey = getTransactionKey(transactionKeys, baseKey);
+        final boolean isTransactionKey = viewKey >= 0;
+        if (isTransactionKey) {
+            row.putSymIndex(viewWriterColIndex, viewKey);
+        } else {
+            viewKey = putText(baseReader, baseKey, walWriter, viewWriterColIndex, baseValueView);
+        }
+        if (isColumnCacheAllocated && viewKey >= 0 && viewKey < viewInitialSymbolCount) {
+            if (isTransactionKey) {
+                // The transaction holds the key already, so another key keeps its place in a full bucket.
+                colCache.putIfRoom(baseKey, viewKey, hash);
+            } else if (colCache.put(baseKey, viewKey, hash)) {
+                // The bucket was full, so it is likely to evict this key before the transaction reads it again.
+                putTransactionKey(transactionKeys, baseKey, viewKey);
+            }
+        } else if (!isTransactionKey) {
+            putTransactionKey(transactionKeys, baseKey, viewKey);
+        }
+    }
+
+    void translateAndPutUnlocked(
+            SymbolMapReaderImpl baseReader,
+            int baseKey,
+            WalWriter walWriter,
+            TableWriter.Row row,
+            int viewWriterColIndex,
+            TransactionKeys transactionKeys,
+            HashCachingDirectString baseValueView
+    ) {
+        final int viewKey = transactionKeys.get(baseKey);
+        if (viewKey >= 0) {
+            row.putSymIndex(viewWriterColIndex, viewKey);
+        } else {
+            transactionKeys.put(baseKey, putText(baseReader, baseKey, walWriter, viewWriterColIndex, baseValueView));
+        }
+    }
+
+    private int getTransactionKey(TransactionKeys transactionKeys, int baseKey) {
         if (isTransactionKeysReclaimable) {
             synchronized (transactionKeysLock) {
-                isOwnerUsingTransactionKeys = true;
-                try {
-                    translateAndPutSlow0(
-                            baseReader,
-                            baseKey,
-                            hash,
-                            walWriter,
-                            row,
-                            viewWriterColIndex,
-                            viewInitialSymbolCount,
-                            colCache,
-                            transactionKeys,
-                            baseValueView
-                    );
-                } finally {
-                    isOwnerUsingTransactionKeys = false;
-                }
+                return transactionKeys.get(baseKey);
             }
-            return;
         }
-        translateAndPutSlow0(
-                baseReader,
-                baseKey,
-                hash,
-                walWriter,
-                row,
-                viewWriterColIndex,
-                viewInitialSymbolCount,
-                colCache,
-                transactionKeys,
-                baseValueView
-        );
+        return transactionKeys.get(baseKey);
     }
 
     private TransactionKeys prepareTransactionKeys0(
@@ -440,6 +465,21 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
         return walWriter.putSymResolved(viewWriterColIndex, baseReader.valueOf(baseKey, baseValueView));
     }
 
+    private void putTransactionKey(TransactionKeys transactionKeys, int baseKey, int viewKey) {
+        if (isTransactionKeysReclaimable) {
+            synchronized (transactionKeysLock) {
+                isOwnerUsingTransactionKeys = true;
+                try {
+                    transactionKeys.put(baseKey, viewKey);
+                } finally {
+                    isOwnerUsingTransactionKeys = false;
+                }
+            }
+            return;
+        }
+        transactionKeys.put(baseKey, viewKey);
+    }
+
     // Frees all transaction key maps for a thread whose allocation would pass a MemoryTracker limit.
     private void reclaimTransactionKeys() {
         synchronized (transactionKeysLock) {
@@ -451,60 +491,12 @@ public final class MatViewSymbolTranslationCache implements QuietCloseable {
                     }
                 }
                 MemoryTracker.publishResourceMemoryCurrentThread();
+                isTransactionKeysReclaimable = false;
+                final MemoryTracker tracker = transactionKeysTracker;
+                if (tracker != null) {
+                    tracker.removeReclaimer(transactionKeysReclaimer);
+                }
             }
-        }
-    }
-
-    private void translateAndPut0(
-            SymbolMapReaderImpl baseReader,
-            int baseKey,
-            WalWriter walWriter,
-            TableWriter.Row row,
-            int viewWriterColIndex,
-            TransactionKeys transactionKeys,
-            HashCachingDirectString baseValueView
-    ) {
-        final int viewKey = transactionKeys.get(baseKey);
-        if (viewKey >= 0) {
-            row.putSymIndex(viewWriterColIndex, viewKey);
-        } else {
-            transactionKeys.put(baseKey, putText(baseReader, baseKey, walWriter, viewWriterColIndex, baseValueView));
-        }
-    }
-
-    private void translateAndPutSlow0(
-            SymbolMapReaderImpl baseReader,
-            int baseKey,
-            long hash,
-            WalWriter walWriter,
-            TableWriter.Row row,
-            int viewWriterColIndex,
-            int viewInitialSymbolCount,
-            ColumnCache colCache,
-            TransactionKeys transactionKeys,
-            HashCachingDirectString baseValueView
-    ) {
-        misses++;
-        // Every miss counts towards the next attempt to allocate the first table after the budget or OOM prevented it.
-        // Growth counts only the symbols that the view has committed, see onAdmission().
-        final boolean isColumnCacheAllocated = colCache.ensureAllocated();
-        int viewKey = transactionKeys.get(baseKey);
-        final boolean isTransactionKey = viewKey >= 0;
-        if (isTransactionKey) {
-            row.putSymIndex(viewWriterColIndex, viewKey);
-        } else {
-            viewKey = putText(baseReader, baseKey, walWriter, viewWriterColIndex, baseValueView);
-        }
-        if (isColumnCacheAllocated && viewKey >= 0 && viewKey < viewInitialSymbolCount) {
-            if (isTransactionKey) {
-                // The transaction holds the key already, so another key keeps its place in a full bucket.
-                colCache.putIfRoom(baseKey, viewKey, hash);
-            } else if (colCache.put(baseKey, viewKey, hash)) {
-                // The bucket was full, so it is likely to evict this key before the transaction reads it again.
-                transactionKeys.put(baseKey, viewKey);
-            }
-        } else if (!isTransactionKey) {
-            transactionKeys.put(baseKey, viewKey);
         }
     }
 
