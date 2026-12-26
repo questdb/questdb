@@ -30,7 +30,6 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.TableReader;
-import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
@@ -919,18 +918,8 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
             checkReadOnlyPartitions(viewReader.getTxFile(), txnMinTs, txnMaxTs);
         } catch (EntryUnavailableException ignore) {
             final CairoConfiguration configuration = engine.getConfiguration();
-            try (
-                    TableReaderMetadata viewMetadata = new TableReaderMetadata(configuration, matViewToken);
-                    TxReader viewTxReader = new TxReader(configuration.getFilesFacade())
-            ) {
-                viewMetadata.loadMetadata();
-                MatViewRefreshJob.loadViewTxn(
-                        configuration,
-                        viewTxReader,
-                        matViewToken,
-                        viewMetadata.getTimestampType(),
-                        viewMetadata.getPartitionBy()
-                );
+            try (TxReader viewTxReader = new TxReader(configuration.getFilesFacade())) {
+                MatViewRefreshJob.loadViewTxn(configuration, viewTxReader, matViewToken);
                 checkReadOnlyPartitions(viewTxReader, txnMinTs, txnMaxTs);
             }
         }

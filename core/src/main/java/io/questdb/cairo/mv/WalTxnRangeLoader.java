@@ -27,6 +27,7 @@ package io.questdb.cairo.mv;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalEventReader;
 import io.questdb.cairo.wal.WalTxnDetails;
@@ -99,14 +100,15 @@ public class WalTxnRangeLoader implements QuietCloseable {
     // True when the last load() scan saw a base-table TRUNCATE in the scanned (txnLo, txnHi] range. The scan
     // then keeps only the intervals of the transactions after the last truncate (the TRUNCATE cut), and the
     // caller must drop the intervals it collected before the scan too, since they all predate the truncate.
+    // False when the base is a materialized view whose truncate may have kept rows, see isTruncateCut().
     public boolean hasTruncate() {
         return hasTruncate;
     }
 
     /**
      * Loads the data intervals of the base table's transactions in {@code (txnLo, txnHi]} into {@code intervals},
-     * which the caller passes empty. A TRUNCATE drops the intervals of the transactions sequenced before it, see
-     * {@link #hasTruncate()}.
+     * which the caller passes empty. A TRUNCATE drops the intervals of the transactions sequenced before it, unless it
+     * is a materialized view's and may have kept their rows, see {@link #hasTruncate()}.
      */
     public void load(
             @NotNull CairoEngine engine,
@@ -140,6 +142,31 @@ public class WalTxnRangeLoader implements QuietCloseable {
         return load(engine, tempPath, tableToken, intervals, txnLo, txnHi, true);
     }
 
+    // Whether the base table's last TRUNCATE in the scanned range removed the rows of every transaction before it. A
+    // table's does. A materialized view's, which its full refresh writes, keeps the partitions that are read-only when
+    // it applies, and the full refresh leaves them alone: no transaction after the TRUNCATE carries the changes they got
+    // before it, so a cut would lose these changes for the views over this one. A view's TRUNCATE cuts only when the
+    // view's _txn, the TRUNCATE applied, has no read-only partition. An older _txn does not tell what the TRUNCATE will
+    // keep.
+    private static boolean isTruncateCut(CairoEngine engine, TableToken tableToken, long truncateSeqTxn) {
+        if (!tableToken.isMatView()) {
+            return true;
+        }
+        final CairoConfiguration configuration = engine.getConfiguration();
+        try (TxReader viewTxReader = new TxReader(configuration.getFilesFacade())) {
+            MatViewRefreshJob.loadViewTxn(configuration, viewTxReader, tableToken);
+            if (viewTxReader.getSeqTxn() < truncateSeqTxn) {
+                return false;
+            }
+            for (int i = 0, n = viewTxReader.getPartitionCount(); i < n; i++) {
+                if (viewTxReader.isPartitionReadOnly(i)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // A scan without a list to fill only looks for an SQL transaction. Returns false when the scan ends at a transaction
     // that settles its answer: an SQL one without a list to fill, one of a downstream type in a scan for row intervals.
     private boolean load(
@@ -156,11 +183,13 @@ public class WalTxnRangeLoader implements QuietCloseable {
             // from the transaction log when it's in V2 format.
             tempPath.of(engine.getConfiguration().getDbRoot()).concat(tableToken);
             int rootLen = tempPath.size();
-            return loadTransactionDetailsFromWalE(tempPath, rootLen, transactionLogCursor, intervals, txnLo, txnHi, isRowIntervals);
+            return loadTransactionDetailsFromWalE(engine, tableToken, tempPath, rootLen, transactionLogCursor, intervals, txnLo, txnHi, isRowIntervals);
         }
     }
 
     private boolean loadTransactionDetailsFromWalE(
+            CairoEngine engine,
+            TableToken tableToken,
             Path tempPath,
             int rootLen,
             TransactionLogCursor transactionLogCursor,
@@ -236,7 +265,8 @@ public class WalTxnRangeLoader implements QuietCloseable {
                             }
                             // Skip non-inserts for interval computation. A TRUNCATE cuts: the base no longer
                             // holds the rows of the transactions before it, and recomputing their intervals
-                            // would delete the view's rows there, so the scan drops them. DROP / DETACH
+                            // would delete the view's rows there, so the scan drops them. A base that is a
+                            // materialized view may still hold them, see isTruncateCut() below. DROP / DETACH
                             // PARTITION get no cut: the partition clip keeps a refresh out of the removed
                             // range while it stays removed. ATTACH PARTITION and UPDATE reach the view's cache
                             // through the range tasks of the WAL apply job instead.
@@ -266,6 +296,11 @@ public class WalTxnRangeLoader implements QuietCloseable {
 
                 if (intervals == null) {
                     return true;
+                }
+                // the scan's first transaction, at index 0, follows txnLo
+                if (hasTruncate && !isTruncateCut(engine, tableToken, txnLo + 1 + lastTruncateTxnIndex)) {
+                    hasTruncate = false;
+                    lastTruncateTxnIndex = -1;
                 }
                 for (int i = 0, n = txnIntervals.size(); i < n; i += 3) {
                     if (txnIntervals.getQuick(i + 2) > lastTruncateTxnIndex) {

@@ -33,7 +33,9 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NativeTimestampFinder;
+import io.questdb.cairo.ParquetTimestampFinder;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
@@ -57,6 +59,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -133,7 +136,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     // lossy clusters on the next cache write and survive across restarts.
     private final LongList clusteredIntervals = new LongList();
     private final long busyRetryTimeoutUs;
-    // Read the view's timestamps for the partition clip's gap check, see hasViewRows().
+    // Reads the timestamps of the view's composite partitions for the partition clip's gap check, see hasViewRows().
     private final CompositeTimestampFinder compositeTimestampFinder = new CompositeTimestampFinder();
     private final CairoConfiguration configuration;
     private final CairoEngine engine;
@@ -143,6 +146,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     private final FixedOffsetIntervalIterator fixedOffsetIterator = new FixedOffsetIntervalIterator();
     private final DependentViewGraph graph;
     private final LongList intervals = new LongList();
+    // Read the timestamps of the view's Parquet partitions for the partition clip's gap check, see hasViewRows().
+    private final ParquetPartitionDecoder parquetDecoder;
+    private final ParquetTimestampFinder parquetTimestampFinder;
     // Scratch list for the union of the base's partition ranges used by the partition clip.
     private final LongList partitionIntervals = new LongList();
     private final int maxRefreshRetryAttempts;
@@ -234,6 +240,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             this.stateStore = stateStore;
             this.configuration = engine.getConfiguration();
             this.txnRangeLoader = new WalTxnRangeLoader(configuration);
+            this.parquetDecoder = configuration.newParquetPartitionDecoder();
+            this.parquetTimestampFinder = new ParquetTimestampFinder(parquetDecoder);
             this.microsecondClock = configuration.getMicrosecondClock();
             this.busyRetryTimeoutUs = configuration.getMatViewRefreshBusyRetryTimeout() * 1000;
             this.maxRefreshRetryAttempts = configuration.getMatViewRefreshBusyRetryLimit();
@@ -439,6 +447,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         Misc.free(fiberTask);
         Misc.free(refreshSqlExecutionContext);
         Misc.free(txnRangeLoader);
+        Misc.free(parquetTimestampFinder);
+        Misc.free(parquetDecoder);
         bareNameParseContext = Misc.free(bareNameParseContext);
     }
 
@@ -4079,8 +4089,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         return viewSeqTracker.getWriterTxn() < viewSeqTracker.getSeqTxn();
     }
 
-    // Whether the view's reader holds a row with a timestamp in [lo, hi], which is empty when hi < lo. A Parquet
-    // partition that the range reaches counts as holding one, since the check reads only mapped native timestamps.
+    // Whether the view's reader holds a row with a timestamp in [lo, hi], which is empty when hi < lo. A read-only
+    // Parquet partition that the range reaches counts as holding one, since its file may be remote.
     private boolean hasViewRows(@NotNull TableReader viewReader, long lo, long hi) {
         if (hi < lo) {
             return false;
@@ -4094,14 +4104,20 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 i < partitionCount && viewReader.getPartitionTimestampByIndex(i) <= hi;
                 i++
         ) {
-            if (viewReader.getPartitionFormatFromMetadata(i) == PartitionFormat.PARQUET) {
+            final boolean isParquet = viewReader.getPartitionFormatFromMetadata(i) == PartitionFormat.PARQUET;
+            if (isParquet && viewReader.getTxFile().isPartitionReadOnly(i)) {
                 return true;
             }
             final long rowCount = viewReader.openPartition(i);
             if (rowCount > 0) {
-                final TimestampFinder finder = viewReader.getTxFile().isPartitionComposite(i)
-                        ? compositeTimestampFinder.of(viewReader, i, timestampIndex, rowCount)
-                        : nativeTimestampFinder.of(viewReader, i, timestampIndex, rowCount);
+                final TimestampFinder finder;
+                if (isParquet) {
+                    finder = parquetTimestampFinder.of(viewReader, i, timestampIndex, rowCount);
+                } else if (viewReader.getTxFile().isPartitionComposite(i)) {
+                    finder = compositeTimestampFinder.of(viewReader, i, timestampIndex, rowCount);
+                } else {
+                    finder = nativeTimestampFinder.of(viewReader, i, timestampIndex, rowCount);
+                }
                 finder.prepare();
                 // the rows at or before hi outnumber those before lo only when a row lies in [lo, hi]
                 if (finder.countThrough(hi) > finder.countBefore(lo)) {
@@ -4367,6 +4383,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         } finally {
             nativeTimestampFinder.clear();
             compositeTimestampFinder.clear();
+            // both hold native memory, and the decoder points into the reader's files
+            Misc.free(parquetTimestampFinder);
+            Misc.free(parquetDecoder);
             Misc.free(viewReader);
         }
     }
@@ -5940,7 +5959,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     // transactions after it. The cached intervals all predate the truncate too, so they go as
                     // well. Recomputing them against a base that no longer holds their rows would delete the
                     // view's rows there; the view keeps them instead, and follows the rows written after the
-                    // truncate.
+                    // truncate. The scan reports no truncate of a parent view that may still hold their rows.
                     LOG.info().$("base table was truncated, dropping refresh intervals queued before the truncate [view=").$(viewToken)
                             .$(", baseTable=").$(baseTableToken)
                             .$(", fromTxn=").$(lastRefreshTxn)
@@ -6108,20 +6127,22 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     }
 
     /**
-     * Loads the view's applied {@code _txn} from its file into the given reader. The backfill check of
-     * {@link MatViewBackfillValidator} cannot go on without the flags of the view's partitions when queries hold every
-     * pooled reader of the view, so it reads the file directly. A failure here refuses the rows in the check.
-     * {@code viewPartitionBy} gives the partitions' ends.
+     * Loads the view's applied {@code _txn} from its file into the given reader, which takes how the view is partitioned
+     * from the view's {@code _meta} file. For the callers that cannot go on without the flags of the view's partitions
+     * when queries hold every pooled reader of the view. The backfill check of {@link MatViewBackfillValidator} refuses
+     * the rows on a failure here, and a scan of {@link WalTxnRangeLoader} fails as it does when it cannot read the
+     * view's WAL.
      */
     static void loadViewTxn(
             @NotNull CairoConfiguration configuration,
             @NotNull TxReader viewTxReader,
-            @NotNull TableToken viewToken,
-            int viewTimestampType,
-            int viewPartitionBy
+            @NotNull TableToken viewToken
     ) {
-        final Path path = Path.PATH2.get().of(configuration.getDbRoot()).concat(viewToken).concat(TableUtils.TXN_FILE_NAME);
-        viewTxReader.ofRO(path.$(), viewTimestampType, viewPartitionBy);
+        try (TableReaderMetadata viewMetadata = new TableReaderMetadata(configuration, viewToken)) {
+            viewMetadata.loadMetadata();
+            final Path path = Path.PATH2.get().of(configuration.getDbRoot()).concat(viewToken).concat(TableUtils.TXN_FILE_NAME);
+            viewTxReader.ofRO(path.$(), viewMetadata.getTimestampType(), viewMetadata.getPartitionBy());
+        }
         TableUtils.safeReadTxn(viewTxReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
     }
 

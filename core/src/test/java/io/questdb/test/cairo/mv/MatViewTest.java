@@ -15499,7 +15499,8 @@ public class MatViewTest extends AbstractCairoTest {
                 ) {
                     assertSqlScansOfAllRanges(loader, path, viewToken, sqlTxns);
 
-                    // the loader's other scan, right after: its intervals, and the TRUNCATE cut
+                    // The loader's other scan, right after: its intervals. The view has not applied its TRUNCATE yet, which
+                    // keeps the partitions that are read-only by then, so the scan keeps the intervals before it too.
                     final LongList intervals = new LongList();
                     loader.load(engine, path, viewToken, intervals, 4, 7);
                     Assert.assertFalse(loader.hasTruncate());
@@ -15508,8 +15509,7 @@ public class MatViewTest extends AbstractCairoTest {
                     TestUtils.assertEquals(expected, intervals);
                     intervals.clear();
                     loader.load(engine, path, viewToken, intervals, 4, 13);
-                    Assert.assertTrue(loader.hasTruncate());
-                    expected.clear();
+                    Assert.assertFalse(loader.hasTruncate());
                     expected.add(parseFloorPartialTimestamp("2024-01-05T00:00:00.000000Z"), parseFloorPartialTimestamp("2024-01-06T00:00:00.000000Z") - 1);
                     TestUtils.assertEquals(expected, intervals);
 

@@ -40,13 +40,16 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
 import io.questdb.cairo.TxWriter;
+import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.mv.ForwardingMatViewStateStore;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
+import io.questdb.cairo.mv.MatViewStateReader;
 import io.questdb.cairo.mv.MatViewStateStore;
 import io.questdb.cairo.mv.MatViewStateStoreImpl;
 import io.questdb.cairo.mv.NoOpMatViewStateStore;
+import io.questdb.cairo.mv.WalTxnRangeLoader;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
@@ -72,6 +75,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
@@ -1093,6 +1097,35 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 execute("DROP MATERIALIZED VIEW v");
                 execute("DROP TABLE base");
                 drainWalQueue();
+            }
+        });
+    }
+
+    @Test
+    public void testCheckpointKeepsChangeOfSealedParentPartitionForLaggingChildView() throws Exception {
+        // An incremental checkpoint does not copy the parent's WAL, so it writes the parent's changes that the child has
+        // not refreshed into the child's checkpointed state. The parent's FULL keeps the sealed day, and with it the
+        // change that the day got before the seal, so the child's state holds the range of that change too.
+        Assume.assumeTrue(Os.type != Os.WINDOWS);
+        assertMemoryLeak(() -> {
+            createParentWithLaggingChild(false);
+            seal("price_1h", "2024-01-01");
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainParentAndChild();
+
+            engine.checkpointCreate(sqlExecutionContext.getCircuitBreaker(), true);
+            try (Path path = new Path(); BlockFileReader reader = new BlockFileReader(configuration)) {
+                final TableToken childToken = engine.verifyTableName("price_1d");
+                path.of(configuration.getCheckpointRoot()).concat(configuration.getDbDirectory()).concat(childToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME);
+                reader.of(path.$());
+                final MatViewStateReader stateReader = new MatViewStateReader().of(reader, childToken);
+                Assert.assertEquals(engine.getTableSequencerAPI().lastTxn(engine.verifyTableName("price_1h")), stateReader.getRefreshIntervalsBaseTxn());
+                final LongList expected = new LongList();
+                expected.add(ts("2024-01-01T00:00:00"), ts("2024-01-01T01:00:00") - 1);
+                expected.add(ts("2024-01-02T00:00:00"), ts("2024-01-04T01:00:00") - 1);
+                TestUtils.assertEquals(expected, stateReader.getRefreshIntervals());
+            } finally {
+                execute("CHECKPOINT RELEASE");
             }
         });
     }
@@ -2382,6 +2415,141 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLaggingChildViewFollowsParentFullWithSealedPartition() throws Exception {
+        // The parent's FULL keeps its sealed day, with the change that the day got before the seal and that the child has
+        // not refreshed yet. So the child still reads that change: a MANUAL child, and an invalid one that resumes, each
+        // with the change's range in its cache already, or only in the parent's WAL.
+        assertMemoryLeak(() -> {
+            for (boolean isInvalid : new boolean[]{false, true}) {
+                for (boolean isCached : new boolean[]{false, true}) {
+                    createParentWithLaggingChild(isInvalid);
+                    if (isCached) {
+                        updateRefreshIntervals("price_1d");
+                    }
+                    seal("price_1h", "2024-01-01");
+                    execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                    drainParentAndChild();
+                    if (isInvalid) {
+                        execute("REFRESH MATERIALIZED VIEW price_1d RESUME");
+                    }
+                    execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL");
+                    drainParentAndChild();
+
+                    assertViewRows("price_1d", """
+                            ts\tsym\tprice
+                            2024-01-01T00:00:00.000000Z\ta\t11.0
+                            2024-01-02T00:00:00.000000Z\tb\t2.0
+                            2024-01-03T00:00:00.000000Z\tc\t3.0
+                            2024-01-04T00:00:00.000000Z\td\t4.0
+                            """);
+                    assertViewValid("price_1d");
+                    assertViewCaughtUp("price_1d");
+                    dropParentAndChild();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLaggingChildViewFollowsParentFuzz() throws Exception {
+        // A MANUAL child refreshes at random points among late base rows, seals of the parent's partitions and FULL
+        // refreshes of the parent, and its cached refresh intervals follow the parent at other ones. The base keeps
+        // every row, so the child must end up with what its SQL gives on the parent, sealed days included.
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        assertMemoryLeak(() -> {
+            final String childSql = "SELECT ts, sym, max(price) AS price FROM price_1h SAMPLE BY 1d";
+            for (int round = 0; round < 5; round++) {
+                createBase();
+                execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ") PARTITION BY DAY" + (rnd.nextBoolean() ? " FORMAT PARQUET" : ""));
+                execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL AS (" + childSql + ") PARTITION BY DAY");
+                // each row has a greater price than those before it, so a refresh that misses one shows
+                int price = 0;
+                for (int step = 0; step < 25; step++) {
+                    switch (rnd.nextInt(6)) {
+                        case 0, 1 -> {
+                            for (int i = rnd.nextInt(3); i > -1; i--) {
+                                execute("INSERT INTO base VALUES ('a', " + ++price + ", '2024-01-0" + (1 + rnd.nextInt(8)) + "T0" + rnd.nextInt(10) + ":10:00.000000Z')");
+                            }
+                        }
+                        case 2 -> sealRandomPartition(rnd, "price_1h");
+                        case 3 -> execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                        case 4 -> execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL");
+                        default -> updateRefreshIntervals("price_1d");
+                    }
+                    drainParentAndChild();
+                }
+                execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL");
+                drainParentAndChild();
+                assertSqlEquals("price_1d ORDER BY ts, sym", "(" + childSql + ") ORDER BY ts, sym");
+                assertViewValid("price_1h");
+                assertViewValid("price_1d");
+                dropParentAndChild();
+            }
+        });
+    }
+
+    @Test
+    public void testLaggingChildViewKeepsRowsThatParentFullLoses() throws Exception {
+        // The base drops 2024-01-01, and the parent has no sealed partition, so its FULL loses the row of that day. The
+        // child has not refreshed a change of the day, and the parent's partition, a month, still holds later days.
+        // Recomputing the day would delete the child's row, so the child leaves the change out and keeps the row.
+        assertMemoryLeak(() -> {
+            for (boolean isCached : new boolean[]{false, true}) {
+                createParentWithLaggingChild(false, "MONTH");
+                if (isCached) {
+                    updateRefreshIntervals("price_1d");
+                }
+                execute("ALTER TABLE base DROP PARTITION LIST '2024-01-01'");
+                execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+                drainParentAndChild();
+                assertViewRows("price_1h", """
+                        ts\tsym\tprice
+                        2024-01-02T00:00:00.000000Z\tb\t2.0
+                        2024-01-03T00:00:00.000000Z\tc\t3.0
+                        2024-01-04T00:00:00.000000Z\td\t4.0
+                        """);
+                execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL");
+                drainParentAndChild();
+
+                assertViewRows("price_1d", FOUR_DAYS);
+                assertViewValid("price_1d");
+                assertViewCaughtUp("price_1d");
+                dropParentAndChild();
+            }
+        });
+    }
+
+    @Test
+    public void testLaggingChildViewWithUnreadableParentTxnRecomputesParent() throws Exception {
+        // The scan of the parent's WAL meets the TRUNCATE of the parent's FULL and cannot open the parent's _txn, so it
+        // cannot tell whether the parent kept rows. The child then recomputes the parent's whole range, as it does when
+        // it cannot read the parent's WAL, and gets the change of the sealed day.
+        setProperty(PropertyKey.DEBUG_MAT_VIEW_REFRESH_MISSING_WAL_FILES_FATAL, "false");
+        final UnreadableViewTxnFacade ff = new UnreadableViewTxnFacade();
+        assertMemoryLeak(ff, () -> {
+            createParentWithLaggingChild(false);
+            seal("price_1h", "2024-01-01");
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainParentAndChild();
+            ff.ofView("price_1h");
+
+            ff.isFailureArmed.set(true);
+            execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL");
+            drainParentAndChild();
+            Assert.assertFalse("the scan must read the parent's _txn", ff.isFailureArmed.get());
+            assertViewRows("price_1d", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t11.0
+                    2024-01-02T00:00:00.000000Z\tb\t2.0
+                    2024-01-03T00:00:00.000000Z\tc\t3.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    """);
+            assertViewValid("price_1d");
+            assertViewCaughtUp("price_1d");
+        });
+    }
+
+    @Test
     public void testOffsetBucketsStraddlingSealedPartition() throws Exception {
         // Daily buckets WITH OFFSET '10:00' start at 10:00, so the bucket of the view's row at 2023-12-31T10:00, in a
         // writable partition, reaches into the sealed 2024-01-01 up to 10:00, and the bucket of the row at
@@ -2407,6 +2575,54 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                         2024-01-02T10:00:00.000000Z\t2024-01-02T10:00:00.000000Z\t1
                         """
         ));
+    }
+
+    @Test
+    public void testParquetGapCheckLeavesSealedPartitionClosed() throws Exception {
+        // The view's SQL gives no row of 2024-01-02, so its partition before the gap of 2024-01-03 is the sealed
+        // 2024-01-01, in Parquet. The file of a sealed partition can be remote, so the refresh does not read it to learn
+        // that the view holds no row in the gap, and commits on each side of the gap. The gap of 2024-01-05 lies behind
+        // a writable Parquet partition, which the refresh reads, so it costs no commit.
+        assertMemoryLeak(() -> {
+            // a clock past the base's newest row keeps the view's refresh timestamps, and so its status, deterministic
+            currentMicros = parseFloorPartialTimestamp("2024-01-07T00:00:00.000000Z");
+            createBase();
+            execute("CREATE MATERIALIZED VIEW price_1h AS (SELECT ts, sym, last(price) AS price FROM base WHERE price > 0 SAMPLE BY 1h) PARTITION BY DAY FORMAT PARQUET");
+            execute("""
+                    INSERT INTO base VALUES
+                    ('a', 1.0, '2024-01-01T00:10:00.000000Z'),
+                    ('b', -2.0, '2024-01-02T00:10:00.000000Z'),
+                    ('d', 4.0, '2024-01-04T00:10:00.000000Z'),
+                    ('f', 6.0, '2024-01-06T00:10:00.000000Z')
+                    """);
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT name, isParquet FROM table_partitions('price_1h') ORDER BY name")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            name\tisParquet
+                            2024-01-01\ttrue
+                            2024-01-04\ttrue
+                            2024-01-06\ttrue
+                            """);
+            seal("price_1h", "2024-01-01");
+
+            final long viewTxns = walTxnCount("price_1h");
+            execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-01' TO '2024-01-07'");
+            drainWalAndMatViewQueues();
+            assertViewTxns("price_1h", viewTxns, """
+                    minTimestamp\tmaxTimestamp\trowCount
+                    \t\tnull
+                    2024-01-04T00:00:00.000000Z\t2024-01-06T00:00:00.000000Z\t2
+                    """);
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-04T00:00:00.000000Z\td\t4.0
+                    2024-01-06T00:00:00.000000Z\tf\t6.0
+                    """);
+            assertViewValid("price_1h");
+        });
     }
 
     @Test
@@ -4287,6 +4503,44 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testTruncateScanKeepsChangesUntilApplyShowsWhatItRemoves() throws Exception {
+        // A scan of a view's WAL, as a refresh of its child runs it, drops the changes before a TRUNCATE once the view's
+        // _txn shows that the TRUNCATE removed them. It keeps them while the TRUNCATE waits for its apply, since a scan
+        // up to the last sequenced transaction, such as the one that decides whether a view's partition can seal, cannot
+        // tell what the TRUNCATE will keep. And it keeps them when the view has a read-only partition.
+        assertMemoryLeak(() -> {
+            createBaseAndView();
+            final TableToken viewToken = engine.verifyTableName("price_1h");
+            final long fromTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+            execute("INSERT INTO base VALUES ('a', 11.0, '2024-01-01T00:20:00.000000Z')");
+            drainWalAndMatViewQueues();
+            final LongList lateHour = new LongList();
+            lateHour.add(ts("2024-01-01T00:00:00"), ts("2024-01-01T01:00:00") - 1);
+
+            truncateSoft("price_1h");
+            assertScannedIntervals(viewToken, fromTxn, false, lateHour);
+            drainWalQueue();
+            assertScannedIntervals(viewToken, fromTxn, true, new LongList());
+
+            execute("REFRESH MATERIALIZED VIEW price_1h FULL");
+            drainWalAndMatViewQueues();
+            final LongList rebuilt = new LongList();
+            rebuilt.add(ts("2024-01-01T00:00:00"), ts("2024-01-04T01:00:00") - 1);
+            assertScannedIntervals(viewToken, fromTxn, true, rebuilt);
+
+            seal("price_1h", "2024-01-01");
+            truncateSoft("price_1h");
+            assertScannedIntervals(viewToken, fromTxn, false, rebuilt);
+            drainWalQueue();
+            assertViewRows("price_1h", """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t11.0
+                    """);
+            assertScannedIntervals(viewToken, fromTxn, false, rebuilt);
+        });
+    }
+
     // Makes the view's timestamp and symbols upsert keys, as they are in a view that QuestDB 8.2.3 to 8.3.3 created. SQL
     // refuses to change the keys of a view.
     static void addUpsertKeys(String viewName) {
@@ -5034,6 +5288,16 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         });
     }
 
+    // Asserts what a scan of the table's WAL from fromTxn up to its last sequenced transaction gives a refresh.
+    private static void assertScannedIntervals(TableToken tableToken, long fromTxn, boolean hasTruncate, LongList expected) {
+        try (WalTxnRangeLoader loader = new WalTxnRangeLoader(configuration); Path path = new Path()) {
+            final LongList intervals = new LongList();
+            loader.load(engine, path, tableToken, intervals, fromTxn, engine.getTableSequencerAPI().lastTxn(tableToken));
+            Assert.assertEquals(hasTruncate, loader.hasTruncate());
+            TestUtils.assertEquals(expected, intervals);
+        }
+    }
+
     // A replace commit A of 2024-01-01, a seal of that day, and a replace commit B of the same day. B covers A, and the
     // WAL apply skips a commit that a later one covers when it applies both in one pass. Across the seal it must not: A
     // applies before the seal, and B, after it, leaves the sealed day alone, so A's row is what the day ends with. One
@@ -5623,6 +5887,31 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         assertViewRows("price_1h", FOUR_DAYS);
     }
 
+    // The base and the parent view of createBaseAndView(), and the MANUAL child view price_1d over the parent, valid or
+    // invalid, which holds the four days. A late base row then changes the parent's 2024-01-01, which the child does
+    // not refresh.
+    private void createParentWithLaggingChild(boolean isInvalid) throws Exception {
+        createParentWithLaggingChild(isInvalid, "DAY");
+    }
+
+    private void createParentWithLaggingChild(boolean isInvalid, String parentPartitionBy) throws Exception {
+        createBase();
+        execute("CREATE MATERIALIZED VIEW price_1h AS (" + VIEW_SQL + ") PARTITION BY " + parentPartitionBy);
+        execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL AS (SELECT ts, sym, max(price) AS price FROM price_1h SAMPLE BY 1d) PARTITION BY DAY");
+        insertFourDays("base");
+        drainParentAndChild();
+        execute("REFRESH MATERIALIZED VIEW price_1d INCREMENTAL");
+        drainParentAndChild();
+        assertViewRows("price_1d", FOUR_DAYS);
+        if (isInvalid) {
+            engine.getMatViewStateStore().enqueueInvalidate(engine.verifyTableName("price_1d"), "test invalidation");
+            drainParentAndChild();
+        }
+        execute("INSERT INTO base VALUES ('a', 11.0, '2024-01-01T00:20:00.000000Z')");
+        drainParentAndChild();
+        assertViewRows("price_1d", FOUR_DAYS);
+    }
+
     // The base and the view of createBaseAndView(), with or without upsert keys, whose WAL suspends at a seal of
     // 2024-01-02 that fails before its commit. Two refreshes run after it, each of late rows into 2024-01-02 and
     // 2024-01-03, the last at 00:30, and their commits wait in the view's WAL. Returns the seqTxn of the seal.
@@ -5695,6 +5984,13 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     private static void drainParentAndChild() {
         drainWalAndMatViewQueues();
         drainWalAndMatViewQueues();
+    }
+
+    private static void dropParentAndChild() throws Exception {
+        execute("DROP MATERIALIZED VIEW price_1d");
+        execute("DROP MATERIALIZED VIEW price_1h");
+        execute("DROP TABLE base");
+        drainParentAndChild();
     }
 
     // The first or the last timestamp of the partition, or one a timestamp unit next to them, or any one from lo to hi.
@@ -6049,6 +6345,22 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                 .returns("readOnly\ntrue\n");
     }
 
+    // Seals one of the view's partitions, unless the drawn one is sealed already or the view has none.
+    private static void sealRandomPartition(Rnd rnd, String viewName) {
+        final long partitionTimestamp;
+        try (TableReader reader = engine.getReader(viewName)) {
+            if (reader.getPartitionCount() == 0) {
+                return;
+            }
+            final int partitionIndex = rnd.nextInt(reader.getPartitionCount());
+            if (reader.getTxFile().isPartitionReadOnly(partitionIndex)) {
+                return;
+            }
+            partitionTimestamp = reader.getPartitionTimestampByIndex(partitionIndex);
+        }
+        appendPartitionEvent(viewName, SEAL_TXN_TYPE, partitionTimestamp);
+    }
+
     // The refusal of rows from minRowTs to maxRowTs, which can fall into the view's read-only partition at partitionTs.
     private String sealedRefusal(String viewName, long minRowTs, long maxRowTs, long partitionTs) {
         return "backfill rows fall into a read-only partition of materialized view [view=" + viewName
@@ -6074,6 +6386,12 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
 
     private long ts(LocalDateTime utc) {
         return utc.toEpochSecond(ZoneOffset.UTC) * (ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? 1_000_000L : 1_000_000_000L);
+    }
+
+    // Brings the view's cached refresh intervals up to its base table, as the refresh intervals update timer enqueues it.
+    private static void updateRefreshIntervals(String viewName) {
+        engine.getMatViewStateStore().enqueueUpdateRefreshIntervals(engine.verifyTableName(viewName));
+        drainParentAndChild();
     }
 
     // The node demotes and promotes, as the enterprise role switch does: its WAL apply runs on the no-op state store of
