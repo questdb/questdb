@@ -53,7 +53,7 @@ public class O3ColumnTopBoundaryTest extends AbstractCairoTest {
     @Before
     public void setUp() {
         super.setUp();
-        // Exercise O3OpenColumnJob directly (the production default).
+        // Disable merge-append so WAL tests exercise O3OpenColumnJob directly.
         node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, false);
     }
 

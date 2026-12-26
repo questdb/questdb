@@ -453,10 +453,10 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
                     final long o3size = columnTypeDriver.getDataVectorSize(o3AuxAddr, mergeOOOLo, mergeOOOHi);
                     final long dataSize = mergeDataLo <= mergeDataHi
                             ? columnTypeDriver.getDataVectorSize(
-                                    srcAuxAddr,
-                                    mergeDataLo - srcDataTop,
-                                    mergeDataHi - srcDataTop
-                            )
+                            srcAuxAddr,
+                            mergeDataLo - srcDataTop,
+                            mergeDataHi - srcDataTop
+                    )
                             : 0;
 
                     mergeDataSize = o3size + dataSize;
