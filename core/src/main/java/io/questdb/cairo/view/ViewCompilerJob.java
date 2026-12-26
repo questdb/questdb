@@ -309,9 +309,8 @@ public class ViewCompilerJob implements Job, QuietCloseable {
             // on the initial compile of a freshly replicated view whose base tables may still be
             // downloading in parallel. Both isInvalid() and isAwaitingInitialCompile() are read before
             // updateState below, so they still describe the prior state.
-            final LogRecord log = invalid && !viewState.isInvalid() && !viewState.isAwaitingInitialCompile()
-                    ? LOG.error()
-                    : LOG.info();
+            final boolean isError = invalid && !viewState.isInvalid() && !viewState.isAwaitingInitialCompile();
+            final LogRecord log = isError ? LOG.error() : LOG.info();
             log.$("updating view state [view=").$safe(viewToken.getTableName())
                     .$(", invalid=").$(invalid)
                     .$(", reason=").$safe(invalidationReason)
