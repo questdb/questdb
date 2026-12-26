@@ -1458,7 +1458,8 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         // purges, which delete the txn-log parts below the applied ones in a round that keeps the transaction logs in
         // parts, in two rounds of three seals of view partitions, some converted to Parquet first and some racing a
         // RANGE or FULL refresh, as an Enterprise storage policy seals the partitions it moved to cold storage, which
-        // keep their rows from then on, see sealOperationsFuzzViewPartition(), and restarts of the view states, among
+        // keep their rows from then on, see sealOperationsFuzzViewPartition(), in half of these rounds on a view with
+        // upsert keys, see MatViewFuzzOpGenerator.pickUpsertKeys(), and restarts of the view states, among
         // them restarts right after a base replacement followed by FULL or RESUME, and reloads of a base day with
         // TRUNCATE, ATTACH PARTITION and UPDATE in one WAL apply run, whose range task the refresh job takes before the
         // apply job moves the base's SeqTxnTracker. The WAL apply and the refresh job run at random points in between.
@@ -3581,6 +3582,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         // the rounds leave every day to them.
         final boolean isSealing = roundShapeRnd.nextInt(3) > 0;
         LOG.info().$("fuzz: sealing round ").$(isSealing).$();
+        // the next draw of the same copy
+        final boolean hasUpsertKeys = isSealing && MatViewFuzzOpGenerator.pickUpsertKeys(roundShapeRnd);
+        LOG.info().$("fuzz: view with upsert keys ").$(hasUpsertKeys).$();
         final MatViewFuzzOpGenerator generator = MatViewFuzzOpGenerator.forRound(
                 OPS_DAY_COUNT,
                 isPeriodView,
@@ -3619,6 +3623,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
                 .$(", columns=").$(columnList).I$();
         execute("CREATE MATERIALIZED VIEW mv " + columnList + (isPeriodView ? "REFRESH " + viewRefresh + " PERIOD (LENGTH 1d) " : "")
                 + "AS (" + MatViewFuzzOpGenerator.viewSql(sqlColumns) + ") PARTITION BY DAY");
+        if (hasUpsertKeys) {
+            MatViewSealedZoneTest.addUpsertKeys("mv");
+        }
         if (isTimerView) {
             // the first EVERY firing builds the view
             fireOperationsFuzzTimer();
@@ -5202,11 +5209,18 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
             fuzzer.createInitialTableWal(baseTableName, timestampTypes[rnd.nextInt(10) % 2]);
 
             final ObjList<SealedViewPartitions> sealedPartitions = new ObjList<>();
+            // A view that QuestDB 8.2.3 to 8.3.3 created has upsert keys. One of two views gets them, a single one half of
+            // the time. A replace commit ignores the keys, so the run expects the same rows either way.
+            final int upsertKeysViewIndex = viewPartitions == ViewPartitions.SEALED ? 2 * rnd.nextInt(2) : -1;
             for (int i = 0, n = mvNamesAndSqls.length; i < n; i += 2) {
                 final String mvName = mvNamesAndSqls[i];
                 final String mvSql = mvNamesAndSqls[i + 1];
                 final boolean deferred = rnd.nextBoolean();
                 createMatView(mvSql, mvName, deferred, isFormatParquet);
+                if (i == upsertKeysViewIndex) {
+                    LOG.info().$("fuzz: view with upsert keys [view=").$(mvName).I$();
+                    MatViewSealedZoneTest.addUpsertKeys(mvName);
+                }
                 sealedPartitions.add(viewPartitions == ViewPartitions.SEALED ? new SealedViewPartitions() : null);
             }
 

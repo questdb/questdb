@@ -1660,12 +1660,17 @@ public class MatViewFuzzOpGeneratorCoverageTest {
         // seal of a day that the last view check refreshed while no day was sealed, and a view check, which refreshes
         // the view, after a view DROP PARTITION removed the only sealed day. Around the end of the newest sealed day,
         // which a refresh that finds one keeps for the ones after it, see MatViewState.recordSealedZone(): a view check
-        // that refreshes only days past the end that an earlier one found, and a seal of such a day. As in the other
-        // counts of this class, the fuzz's random drains are left out, and a seal takes the partition of its day.
+        // that refreshes only days past the end that an earlier one found, and a seal of such a day. In half of the
+        // rounds, the view has upsert keys, see MatViewFuzzOpGenerator.pickUpsertKeys(), and seals race each refresh there
+        // too. As in the other counts of this class, the fuzz's random drains are left out, and a seal takes the partition
+        // of its day.
         final Rnd rnd = new Rnd(42, 42);
         // by race and by conversion to Parquet
         final int[][] seals = new int[3][2];
+        // by race, of a view with upsert keys, and by view: without a period, then of a period view
+        final int[][] sealsWithUpsertKeys = new int[3][2];
         // the counts below by view: without a period, then of a period view
+        final int[] roundsWithUpsertKeys = new int[2];
         final int[] sealWhileSuspended = new int[2];
         final int[] sealWhileDefinitionPending = new int[2];
         final int[] resumeWalAbovePendingSeal = new int[2];
@@ -1691,6 +1696,9 @@ public class MatViewFuzzOpGeneratorCoverageTest {
             final MatViewFuzzOpGenerator generator = MatViewFuzzOpGenerator.forSealingRound(DAY_COUNT, v == 1);
             Assert.assertTrue(generator.isSealing());
             Assert.assertEquals(v == 1, generator.isPeriodView());
+            // from a copy of the round's Rnd, as in the fuzz, so the round's own draws stay as they are
+            final boolean hasUpsertKeys = MatViewFuzzOpGenerator.pickUpsertKeys(new Rnd(rnd.getSeed1(), rnd.getSeed0()));
+            roundsWithUpsertKeys[v] += hasUpsertKeys ? 1 : 0;
             generator.initView(rnd);
             for (int day = 0; day < DAY_COUNT; day++) {
                 generator.initRows(rnd, day, op);
@@ -1726,6 +1734,7 @@ public class MatViewFuzzOpGeneratorCoverageTest {
                         sealWhileDefinitionPending[v]++;
                     }
                     seals[op.sealRace][op.isConvertedToParquet ? 1 : 0]++;
+                    sealsWithUpsertKeys[op.sealRace][v] += hasUpsertKeys ? 1 : 0;
                     sealAfterRefresh[v] += isDayRefreshed[op.day] ? 1 : 0;
                     Arrays.fill(isDayRefreshed, false);
                     sealPastSealedZone[v] += sealedZoneEnd > 0 && op.day >= sealedZoneEnd ? 1 : 0;
@@ -1831,6 +1840,12 @@ public class MatViewFuzzOpGeneratorCoverageTest {
         }
         final String[] views = {", view without a period", ", period view"};
         for (int v = 0; v < 2; v++) {
+            // at most half of their minimum counts over 20 seeds
+            assertShare("round of a view with upsert keys" + views[v], roundsWithUpsertKeys[v], 225);
+            assertShare("round of a view without upsert keys" + views[v], ROUNDS - roundsWithUpsertKeys[v], 225);
+            for (int race = 0; race < 3; race++) {
+                assertShare("seal racing " + races[race] + ", of a view with upsert keys" + views[v], sealsWithUpsertKeys[race][v], 110);
+            }
             assertShare("seal while the view's WAL is suspended" + views[v], sealWhileSuspended[v], 30);
             assertShare("seal while a definition event waits" + views[v], sealWhileDefinitionPending[v], 25);
             // a seal while the view's WAL is suspended, then RESUME WAL before the view check resumes it

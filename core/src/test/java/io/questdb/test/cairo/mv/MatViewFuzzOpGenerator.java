@@ -408,6 +408,13 @@ public final class MatViewFuzzOpGenerator {
         };
     }
 
+    // Whether the view of a sealing round has upsert keys, as every view that QuestDB 8.2.3 to 8.3.3 created does: in half
+    // of the rounds. The refresh commits ignore the keys, so the round expects the same rows either way, and that a
+    // refresh commit behind a seal, which SEAL_RACE_RANGE and SEAL_RACE_FULL write, does not suspend the view's WAL.
+    public static boolean pickUpsertKeys(Rnd rnd) {
+        return rnd.nextBoolean();
+    }
+
     // The SQL of a view or of its twin, its columns in their order.
     public static String viewSql(ObjList<String> sqlColumns) {
         return viewSql(sqlColumns, false);

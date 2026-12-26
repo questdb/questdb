@@ -16907,7 +16907,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         continue;
                     }
                     if (partitionIsReadOnly) {
-                        if (metadata.isWalEnabled() && srcOooBatchRowSize > 0 && isDeduplicationEnabled()) {
+                        // Views that QuestDB 8.2.3 to 8.3.3 created have dedup keys. A replace commit does not deduplicate,
+                        // and the skip below loses no row that a user wrote: a refresh computes the rows of its commit from
+                        // the base table, and those of a row expiry cleanup's commit are in the partition already.
+                        final boolean isMatViewReplaceCommit = isCommitReplaceMode() && tableToken.isMatView();
+                        if (!isMatViewReplaceCommit && metadata.isWalEnabled() && srcOooBatchRowSize > 0 && isDeduplicationEnabled()) {
                             // Dedup rows may replace sealed rows: fail the transaction so WAL apply
                             // rolls it back and suspends the table instead of dropping them.
                             // A sealed partition's read-only flag is sequenced, so every instance fails
@@ -16922,7 +16926,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         // partitions out of its replace commits, but a seal sequenced after the refresh read the
                         // view's partitions still applies before the commit, so for a view's replace commit the skip
                         // is an expected race rather than an incident. Everything else keeps the alarm.
-                        final LogRecord log = isCommitReplaceMode() && tableToken.isMatView() ? LOG.info() : LOG.critical();
+                        final LogRecord log = isMatViewReplaceCommit ? LOG.info() : LOG.critical();
                         log.$("o3 ignoring write on read-only partition [table=").$(tableToken)
                                 .$(", timestamp=").$ts(timestampDriver, partitionTimestamp)
                                 .$(", numRows=").$(srcOooBatchRowSize)
