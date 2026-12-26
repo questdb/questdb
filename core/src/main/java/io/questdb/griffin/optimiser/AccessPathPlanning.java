@@ -45,6 +45,7 @@ import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
+import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GuardedReadPlan;
@@ -53,11 +54,13 @@ import io.questdb.griffin.plan.logical.IndexOrder;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LatestByPlan;
+import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
+import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
@@ -927,6 +930,10 @@ final class AccessPathPlanning implements Mutable {
      * node's consumer, then the operators of the node.
      */
     private void walk(LogicalPlan plan, boolean isTimestampRequired) throws SqlException {
+        walk(plan, isTimestampRequired, false);
+    }
+
+    private void walk(LogicalPlan plan, boolean isTimestampRequired, boolean isLimited) throws SqlException {
         if (plan instanceof AggregatePlan producer && producer.getReaderCount() > 0) {
             if (walkedProducers.indexOf(producer) > -1) {
                 return;
@@ -950,13 +957,18 @@ final class AccessPathPlanning implements Mutable {
             case SampleByPlan sample ->
                     walk(PlanToFactoryRules.sampleByBase(sample), operatorPlanning.requiresInputTimestamp(sample, 0, isTimestampRequired));
             default -> {
+                final boolean childLimited = switch (plan) {
+                    case LimitPlan _ -> true;
+                    case FillPlan _, FilterPlan _, ProjectPlan _ -> isLimited;
+                    default -> false;
+                };
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
-                    walk(plan.inputAt(i), operatorPlanning.requiresInputTimestamp(plan, i, isTimestampRequired));
+                    walk(plan.inputAt(i), operatorPlanning.requiresInputTimestamp(plan, i, isTimestampRequired), childLimited);
                 }
             }
         }
         planSubqueries(plan);
-        operatorPlanning.planOperators(plan, isTimestampRequired);
+        operatorPlanning.planOperators(plan, isTimestampRequired, isLimited);
     }
 
     private void walkAggregate(AggregatePlan aggregate, boolean isTimestampRequired) throws SqlException {

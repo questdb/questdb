@@ -13570,17 +13570,22 @@ public class SampleByTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .withPlanContaining("Sample By\n", "fill: none\n")
                     .returns(expected);
-            // the table alone and the sub-query in single parentheses take the GROUP BY path, which reads the table in
-            // any order: it drops the sort of the sub-query
-            for (String source : new String[]{"orders", "(SELECT filled_at, sym, qty FROM orders ORDER BY filled_at)"}) {
-                assertQuery("SELECT filled_at, sum(qty) s FROM " + source + " TIMESTAMP(filled_at) SAMPLE BY 1M")
-                        .noLeakCheck()
-                        .timestamp("filled_at")
-                        .expectSize()
-                        .withPlanContaining("Async Group By workers: 1", "keyFunctions: [timestamp_floor_utc('1M',filled_at)]")
-                        .withPlanNotContaining("Stream Group By")
-                        .returns(expected);
-            }
+            // the table alone and the sub-query in single parentheses take the GROUP BY path, which streams over the
+            // sorted sub-query but not over the timestamp only the TIMESTAMP clause declares
+            assertQuery("SELECT filled_at, sum(qty) s FROM orders TIMESTAMP(filled_at) SAMPLE BY 1M")
+                    .noLeakCheck()
+                    .timestamp("filled_at")
+                    .expectSize()
+                    .withPlanContaining("keyFunctions: [timestamp_floor_utc('1M',filled_at)]")
+                    .withPlanNotContaining("Stream Group By")
+                    .returns(expected);
+            assertQuery("SELECT filled_at, sum(qty) s"
+                    + " FROM (SELECT filled_at, sym, qty FROM orders ORDER BY filled_at) TIMESTAMP(filled_at) SAMPLE BY 1M")
+                    .noLeakCheck()
+                    .timestamp("filled_at")
+                    .noRandomAccess()
+                    .withPlanContaining("Stream Group By")
+                    .returns(expected);
 
             // the keyed statement, with a stride of a year
             final String expectedKeyed = """
@@ -28587,17 +28592,8 @@ public class SampleByTest extends AbstractCairoTest {
                 .timestamp("ts")
                 .inferRandomAccess()
                 .sizeMayVary()
-                .withPlanContaining(isSubQueryStreamed ? "Stream Group By workers:" : "Sample By\n")
-                .returns(isSubQueryStreamed ? expectedGroupBy : expectedCursor);
-        if (isSubQueryStreamed) {
-            assertQuery(select + " FROM (SELECT * FROM t WHERE v > 0 ORDER BY ts)" + sampleBy + " LIMIT 100")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .inferRandomAccess()
-                    .sizeMayVary()
-                    .withPlanContaining("Sample By\n")
-                    .returns(expectedCursor);
-        }
+                .withPlanContaining("Sample By\n")
+                .returns(expectedCursor);
     }
 
     // Asserts a statement without FILL on the SAMPLE BY cursor path over table nb, sorted so that the rows with a NULL

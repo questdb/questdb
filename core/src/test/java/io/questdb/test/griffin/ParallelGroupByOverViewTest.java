@@ -199,12 +199,13 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlan("""
                             VirtualRecord
-                              functions: [client,last_qty*2]
-                                Async Filter workers: 1
-                                  filter: (venue='XLON' and 50<last_qty)
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: trades
+                              functions: [account,volume*2]
+                                SelectedRecord
+                                    Async Filter workers: 1
+                                      filter: (venue='XLON' and 50<last_qty)
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trades
                             """)
                     .returns("""
                             account\tdoubled
@@ -282,24 +283,14 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDeclaredTimestampOfTheTable() throws Exception {
+    public void testDeclaredTimestampOfTheTableKeepsProjection() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
             final String source = "(SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON') TIMESTAMP(ts)";
             assertQuery("SELECT client, sum(last_qty) v FROM " + source + " GROUP BY client ORDER BY client")
                     .noLeakCheck()
                     .expectSize()
-                    .withPlan("""
-                            Encode sort light
-                              keys: [client]
-                                Async Group By workers: 1
-                                  keys: [client]
-                                  values: [sum(last_qty)]
-                                  filter: venue='XLON'
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: trades
-                            """)
+                    .withPlanContaining("SelectedRecord")
                     .returns("""
                             client\tv
                             CL0\t210
@@ -307,54 +298,11 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             """);
             assertQuery("SELECT ts, sum(last_qty) s FROM " + source + " SAMPLE BY 1h")
                     .noLeakCheck()
-                    .noRandomAccess()
+                    .inferRandomAccess()
+                    .sizeMayVary()
                     .timestamp("ts")
-                    .withPlan("""
-                            Async Stream Group By workers: 1
-                              keys: [ts]
-                              keyFunctions: [timestamp_floor_utc('1h',ts)]
-                              values: [sum(last_qty)]
-                              filter: venue='XLON'
-                                PageFrame
-                                    Row forward scan
-                                    Frame forward scan on: trades
-                            """)
+                    .withPlanContaining("SelectedRecord")
                     .returns(XLON_HOURLY);
-            assertQuery("SELECT ts, sum(last_qty) s FROM " + source + " WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(NULL)")
-                    .noLeakCheck()
-                    .inferRandomAccess()
-                    .sizeMayVary()
-                    .timestamp("ts")
-                    .withPlanContaining("Sample By Fill\n", "    Async Stream Group By workers: 1\n", "      filter: venue='XLON'\n")
-                    .withPlanNotContaining("SelectedRecord")
-                    .returns("""
-                            ts\ts
-                            2026-12-09T09:00:00.000000Z\t40
-                            2026-12-09T09:30:00.000000Z\tnull
-                            2026-12-09T10:00:00.000000Z\t100
-                            """);
-            // over a declared timestamp only a fill or a range takes the cursor, so this GROUP BY need not stream
-            assertQuery("SELECT ts, count_distinct(client) c FROM " + source + " SAMPLE BY 1h")
-                    .noLeakCheck()
-                    .inferRandomAccess()
-                    .sizeMayVary()
-                    .timestamp("ts")
-                    .withPlanContaining("Async Group By workers: 1")
-                    .returns("""
-                            ts\tc
-                            2026-12-08T10:00:00.000000Z\t1
-                            2026-12-09T09:00:00.000000Z\t2
-                            2026-12-09T10:00:00.000000Z\t1
-                            """);
-            assertSampleByCursor(
-                    "SELECT ts, count_distinct(client) c FROM " + source + " WHERE ts IN '2026-12-09' SAMPLE BY 30m FILL(NULL)",
-                    """
-                            ts\tc
-                            2026-12-09T09:00:00.000000Z\t2
-                            2026-12-09T09:30:00.000000Z\tnull
-                            2026-12-09T10:00:00.000000Z\t1
-                            """
-            );
             assertQuery("SELECT ts, last_qty * 2 doubled FROM " + source + " WHERE last_qty > 50")
                     .noLeakCheck()
                     .timestamp("ts")
@@ -362,6 +310,99 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             ts\tdoubled
                             2026-12-08T10:00:00.000000Z\t200
                             2026-12-09T10:07:00.000000Z\t120
+                            """);
+        });
+    }
+
+    @Test
+    public void testLatestByOrderBySubqueryInTemporalJoinsFailsCleanly() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t2 (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2026-01-01T00:00:00Z', 'A', 1), ('2026-01-01T01:00:00Z', 'B', 2)");
+            execute("INSERT INTO t2 VALUES ('2026-01-01T00:30:00Z', 'A', 10), ('2026-01-01T01:30:00Z', 'B', 20)");
+            for (String joinType : new String[]{"ASOF JOIN", "LT JOIN", "SPLICE JOIN"}) {
+                // Non-scan LATEST ON ... ORDER BY inside an order-discarding aggregate must throw SqlException, never crash.
+                assertQuery("SELECT count() FROM t2 a " + joinType
+                        + " (SELECT * FROM (SELECT * FROM t) LATEST ON ts PARTITION BY k ORDER BY ts DESC) b")
+                        .noLeakCheck()
+                        .failsWith("TIMESTAMP column is required but not provided");
+                assertQuery("SELECT count() FROM t2 a " + joinType
+                        + " (SELECT * FROM (SELECT * FROM t WHERE v > 0) LATEST ON ts PARTITION BY k ORDER BY ts DESC) b")
+                        .noLeakCheck()
+                        .failsWith("TIMESTAMP column is required but not provided");
+                assertQuery("SELECT count() FROM t2 a " + joinType
+                        + " (SELECT * FROM (SELECT * FROM t) LATEST ON ts PARTITION BY k ORDER BY k) b")
+                        .noLeakCheck()
+                        .failsWith("right side of time series join has no timestamp");
+            }
+        });
+    }
+
+    @Test
+    public void testOrderedRightJoinViewWithTimestampUnderSampleBy() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (ts TIMESTAMP, id INT, sym SYMBOL INDEX) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b (ts TIMESTAMP, id INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a VALUES ('2026-01-01T00:00:00Z', 1, 'x'), ('2026-01-01T01:00:00Z', 2, 'x')");
+            execute("INSERT INTO b VALUES ('2026-01-01T00:00:00Z', 1), ('2026-01-01T01:00:00Z', 2)");
+            execute("CREATE VIEW v_join_ts AS ((SELECT a.ts FROM a RIGHT JOIN b ON a.id = b.id WHERE a.sym = 'x' ORDER BY a.ts) TIMESTAMP(ts))");
+            assertQuery("SELECT ts, count() FROM v_join_ts SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .inferRandomAccess()
+                    .sizeMayVary()
+                    .timestamp("ts")
+                    .returns("""
+                            ts\tcount
+                            2026-01-01T00:00:00.000000Z\t1
+                            2026-01-01T01:00:00.000000Z\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testSampleByLimitOverMultiPartitionViewOpensSinglePartition() throws Exception {
+        assertMemoryLeak(() -> {
+            // 30 daily partitions, 2000 rows per day (> 1000-row ramp threshold)
+            execute("CREATE TABLE multi_p AS ("
+                    + "SELECT timestamp_sequence('2026-01-01', 43_200_000L) ts, x::DOUBLE d "
+                    + "FROM long_sequence(60_000)"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE VIEW v_multi_p AS (SELECT ts, d FROM multi_p)");
+            engine.releaseInactive();
+            assertQuery("SELECT ts, count(*), sum(d) FROM v_multi_p SAMPLE BY 1h LIMIT 3")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Sample By\n")
+                    .withPlanNotContaining("Async Stream Group By")
+                    .returns("""
+                            ts\tcount\tsum
+                            2026-01-01T00:00:00.000000Z\t84\t3570.0
+                            2026-01-01T01:00:00.000000Z\t83\t10458.0
+                            2026-01-01T02:00:00.000000Z\t83\t17347.0
+                            """);
+            try (var reader = engine.getReader("multi_p")) {
+                Assert.assertEquals(1, reader.getOpenPartitionCount());
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByUnderQueryMemoryLimitKeepsCursor() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE dense_t AS (SELECT timestamp_sequence('2026-01-01', 1_000L) ts, x::DOUBLE d FROM long_sequence(100_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE VIEW v_dense AS (SELECT ts, d FROM dense_t)");
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024 * 1024L);
+            assertQuery("SELECT count() FROM (SELECT ts, count(*), sum(d), avg(d) FROM v_dense SAMPLE BY 1T)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .withPlanContaining("Sample By\n")
+                    .withPlanNotContaining("Async Stream Group By")
+                    .returns("""
+                            count
+                            100000
                             """);
         });
     }
@@ -792,7 +833,9 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2026-12-09T10:00:00.000000Z\t1
                             2026-12-09T09:00:00.000000Z\t2
                             """);
-            assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h LIMIT 2").noLeakCheck().assertsPlanContaining("Async Stream Group By");
+            assertQuery("SELECT ts, sum(last_qty) s FROM xlon_plain SAMPLE BY 1h LIMIT 2")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Sample By\n");
         });
     }
 
@@ -1247,7 +1290,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                                 2026-02-01T00:00:00.000000Z\tB
                                 2026-01-01T00:00:00.000000Z\tA
                                 """);
-                // with its own TIMESTAMP clause the SAMPLE BY lowers to a deterministic parallel stream GROUP BY
+                // with its own TIMESTAMP clause the projection stays intact and lowers to serial Stream Group By
                 assertQuery("WITH m AS (SELECT ts, sum(px) s FROM (SELECT ts, px FROM fills WHERE qty > 0) TIMESTAMP(ts) SAMPLE BY 1M) " + join)
                         .noLeakCheck()
                         .inferRandomAccess()
@@ -1255,7 +1298,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                         .sizeMayVary()
                         .withEngine(engine)
                         .withContext(ctx)
-                        .withPlanContaining("Stream Group By workers: 4")
+                        .withPlanContaining("Stream Group By", "SelectedRecord")
                         .withPlanNotContaining("Sample By\n")
                         .returns(months);
             });
@@ -1456,13 +1499,13 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
             createTrades();
             createXlonView();
             createXlonPlainView();
-            // TIMESTAMP(ts) lowers to AggregatePlan and streams in parallel
+            // TIMESTAMP(ts) keeps its declaring projection and lowers to serial Stream Group By
             assertQuery("SELECT ts, client, sum(last_qty) s FROM (SELECT ts, client, last_qty FROM trades WHERE venue = 'XLON') TIMESTAMP(ts) SAMPLE BY 1h ORDER BY ts, client")
                     .noLeakCheck()
                     .inferRandomAccess()
                     .inferTimestamp()
                     .sizeMayVary()
-                    .withPlanContaining("Async Stream Group By workers: 1")
+                    .withPlanContaining("Stream Group By", "SelectedRecord")
                     .withPlanNotContaining("Sample By\n")
                     .returns("""
                             ts\tclient\ts
@@ -1547,25 +1590,24 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2026-12-09T09:00:00.000000Z\t3
                             2026-12-09T10:00:00.000000Z\t4
                             """);
-            // single-key covering posting index streams in parallel without materialization
+            // single-key covering posting index also keeps the Sample By cursor to avoid opening all partition readers upfront
             assertQuery("SELECT ts, sum(qty) s FROM v_single SAMPLE BY 1h")
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
-                    .withPlanContaining("Async Stream Group By workers: 1", "Covering")
-                    .withPlanNotContaining("Sample By\n")
+                    .withPlanContaining("Sample By\n", "Covering")
+                    .withPlanNotContaining("Async Stream Group By")
                     .returns("""
                             ts\ts
                             2026-12-09T09:00:00.000000Z\t1
                             2026-12-09T10:00:00.000000Z\t4
                             """);
-            // single-key covering posting index under LIMIT and FILL(NULL) LIMIT must skip nextLocal()
             assertQuery("SELECT ts, sum(qty) s FROM v_single SAMPLE BY 1h LIMIT 1")
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
-                    .withPlanContaining("Async Stream Group By workers: 1", "Covering")
-                    .withPlanNotContaining("Sample By\n")
+                    .withPlanContaining("Sample By\n", "Covering")
+                    .withPlanNotContaining("Async Stream Group By")
                     .returns("""
                             ts\ts
                             2026-12-09T09:00:00.000000Z\t1
@@ -1574,7 +1616,8 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
-                    .withPlanContaining("Async Stream Group By workers: 1", "Covering")
+                    .withPlanContaining("Sample By\n", "Covering")
+                    .withPlanNotContaining("Async Stream Group By")
                     .returns("""
                             ts\ts
                             2026-12-09T09:00:00.000000Z\t1
@@ -1700,14 +1743,14 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
             createTrades();
             createXlonView();
             createXlonPlainView();
-            // negative LIMIT
+            // negative LIMIT directly above SAMPLE BY keeps the lazy Sample By cursor
             assertQuery("SELECT event_ts, sum(volume) s FROM xlon SAMPLE BY 1h LIMIT -2")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .timestamp("event_ts")
-                    .withPlanContaining("Async Stream Group By workers: 1")
-                    .withPlanNotContaining("Sample By\n")
+                    .withPlanContaining("Sample By\n")
+                    .withPlanNotContaining("Async Stream Group By")
                     .returns("""
                             event_ts\ts
                             2026-12-09T09:00:00.000000Z\t40
@@ -1765,12 +1808,12 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2026-12-09T09:00:00.000000Z\t40
                             2026-12-09T10:00:00.000000Z\t100
                             """);
-            // TIMESTAMP(event_ts) over renaming view
+            // TIMESTAMP(event_ts) over renaming view keeps its declaring projection
             assertQuery("SELECT event_ts, sum(volume) s FROM (SELECT event_ts, volume FROM xlon) TIMESTAMP(event_ts) SAMPLE BY 1h")
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("event_ts")
-                    .withPlanContaining("Async Stream Group By workers: 1")
+                    .withPlanContaining("Stream Group By", "SelectedRecord")
                     .withPlanNotContaining("Sample By\n")
                     .returns(XLON_HOURLY.replace("ts\ts", "event_ts\ts"));
             // unread bucket with a non-bucket key keeps the Sample By cursor

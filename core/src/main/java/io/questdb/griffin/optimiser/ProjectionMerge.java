@@ -95,8 +95,33 @@ final class ProjectionMerge implements OptimiserPass {
         return "projection merge";
     }
 
-    private static ProjectPlan absorbableProject(LogicalPlan input, boolean isOwnTimestampAllowed) {
-        return input instanceof ProjectPlan inner && LogicalPlans.isAbsorbableColumnProjection(inner, isOwnTimestampAllowed) ? inner : null;
+    /**
+     * A column projection that only selects uncast columns without qualifiers or a timestamp declaration.
+     * When {@code allowRename} is true, renamed columns are accepted only directly over a scan or filtered scan.
+     */
+    private static ProjectPlan absorbableProject(LogicalPlan input, boolean allowRename) {
+        if (!(input instanceof ProjectPlan inner) || !LogicalPlans.isColumnProjection(inner) || inner.hasTimestampDeclaration()) {
+            return null;
+        }
+        final OutputSchema innerInput = inner.getChild().getOutput();
+        if (innerInput.hasColumnQualifiers()) {
+            return null;
+        }
+        boolean isRenamed = false;
+        for (int i = 0, n = inner.getExpressions().size(); i < n; i++) {
+            final ColumnExpression column = (ColumnExpression) inner.getExpressions().getQuick(i);
+            final int index = innerInput.getColumnIndexById(column.getColumnId());
+            if (column.isCast() || index < 0) {
+                return null;
+            }
+            if (!Chars.equals(inner.getOutput().getColumnName(i), innerInput.getColumnName(index))) {
+                if (!allowRename) {
+                    return null;
+                }
+                isRenamed = true;
+            }
+        }
+        return !isRenamed || LogicalPlans.scanThroughFilter(inner.getChild()) != null ? inner : null;
     }
 
     /**
@@ -266,13 +291,17 @@ final class ProjectionMerge implements OptimiserPass {
     }
 
     /**
-     * A grouping reads the input of a column projection beneath it directly, including projections that rename columns
-     * or redundantly declare the input's own designated timestamp.
+     * A grouping reads the input of a column projection beneath it directly, including scan/filter projections that
+     * rename columns.
      */
     private void absorbColumnProject(GroupingPlan grouping) {
         final ProjectPlan inner = absorbableProject(grouping.getChild(), true);
         // The binder never groups by one column twice, and grouping sets roll each of two such keys up alone.
-        if (inner == null || LogicalPlans.hasRepeatedColumn(inner, tmpIds)) {
+        // Restrict SampleByPlan absorption to scan/filter inputs so non-scan wrappers (e.g. LatestByPlan subqueries)
+        // keep their boundary untouched.
+        if (inner == null
+                || grouping instanceof SampleByPlan && LogicalPlans.scanThroughFilter(inner.getChild()) == null
+                || LogicalPlans.hasRepeatedColumn(inner, tmpIds)) {
             return;
         }
         final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();

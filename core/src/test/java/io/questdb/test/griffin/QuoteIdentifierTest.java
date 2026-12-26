@@ -147,9 +147,10 @@ public class QuoteIdentifierTest extends AbstractCairoTest {
                                     Async Stream Group By workers: 1
                                       keys: [t.s]
                                       values: [count(*)]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: x
+                                        SelectedRecord
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: x
                             """)
                     .noRandomAccess()
                     .timestamp("t.s")

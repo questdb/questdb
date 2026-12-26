@@ -638,11 +638,11 @@ final class OperatorPlanning implements Mutable {
     }
 
     static void validateConsumedTimestamp(LogicalPlan input) throws SqlException {
-        if (PhysicalProperties.timestampIndex(input) != -1) {
+        if (!(input instanceof ProjectPlan) || PhysicalProperties.timestampIndex(input) != -1) {
             return;
         }
         final LogicalPlan source = LogicalPlans.skipProjects(input);
-        if (source instanceof LatestByPlan latest && latest.isTimestampOrderInherited() && latest.isSubQueryOutput()) {
+        if (source instanceof LatestByPlan latest && latest.isTimestampOrderInherited()) {
             throw SqlException.$(latest.getPosition(), "TIMESTAMP column is required but not provided");
         }
     }
@@ -1210,7 +1210,7 @@ final class OperatorPlanning implements Mutable {
                 && context.isJitApplicable(scan.isUpdate()));
     }
 
-    private void planSampleBy(SampleByPlan sample) throws SqlException {
+    private void planSampleBy(SampleByPlan sample, boolean isLimited) throws SqlException {
         final LogicalPlan sampled = sample.getChild();
         if (sample.isTimestampRequired()) {
             validateConsumedTimestamp(sampled);
@@ -1235,7 +1235,7 @@ final class OperatorPlanning implements Mutable {
         if (sample.getAlgorithm() == SampleByPlan.Algorithm.INTERPOLATE) {
             preAggregation = preAggregation(sample, base, proof);
         } else if (sample.getAlgorithm() == SampleByPlan.Algorithm.FILL_NONE) {
-            preAggregation = streamGroupByAlgorithm(sample, base, proof);
+            preAggregation = streamGroupByAlgorithm(sample, base, proof, isLimited);
             if (preAggregation != null) {
                 sample.setAlgorithm(SampleByPlan.Algorithm.STREAM_GROUP_BY);
             }
@@ -1477,10 +1477,18 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * How a forward parallel stream GROUP BY executes an unkeyed calendar-aligned SAMPLE BY directly, see
-     * {@link SampleByPlan.Algorithm#STREAM_GROUP_BY}; null when the SAMPLE BY cursor handles it instead. Skips
-     * multi-key covering index scans because their page-frame cursor materializes every matched row upfront.
+     * {@link SampleByPlan.Algorithm#STREAM_GROUP_BY}; null when the lazy O(1)-memory SAMPLE BY cursor handles it
+     * instead: under a LIMIT, an explicit query memory limit, a covering index scan, or an expiring scan.
      */
-    private @Nullable AggregatePlan.Algorithm streamGroupByAlgorithm(SampleByPlan sample, LogicalPlan base, OrderProof proof) throws SqlException {
+    private @Nullable AggregatePlan.Algorithm streamGroupByAlgorithm(
+            SampleByPlan sample,
+            LogicalPlan base,
+            OrderProof proof,
+            boolean isLimited
+    ) throws SqlException {
+        if (isLimited || configuration.getQueryMemoryLimitBytes() > 0) {
+            return null;
+        }
         final ObjList<BoundExpression> keys = sample.getGroupingExpressions();
         if (keys.size() > 1 || keys.size() == 1 && sample.getBucketKeyIndex() != 0) {
             return null;
@@ -1506,8 +1514,7 @@ final class OperatorPlanning implements Mutable {
         final ScanPlan scan = LogicalPlans.scanThroughFilter(PlanToFactoryRules.generatedPlan(base));
         if (scan != null
                 && scan.getAccessPath() == ScanPlan.AccessPath.SYMBOL_INDEX
-                && scan.getIndexRead() == ScanPlan.IndexRead.COVERING
-                && scan.getIndexKeys().size() != 1) {
+                && scan.getIndexRead() == ScanPlan.IndexRead.COVERING) {
             return null;
         }
         if (LogicalPlans.expiringScan(base) != null) {
@@ -1660,7 +1667,7 @@ final class OperatorPlanning implements Mutable {
      * factory designates none, see {@link #validateConsumedTimestamp}, and an input that does not deliver the ascending
      * designated timestamp order the node requires.
      */
-    void planOperators(LogicalPlan plan, boolean isTimestampRequired) throws SqlException {
+    void planOperators(LogicalPlan plan, boolean isTimestampRequired, boolean isLimited) throws SqlException {
         if (!(plan instanceof JoinPlan)) {
             SymbolTablePropagation.syncNode(plan, planNodes);
         }
@@ -1684,7 +1691,7 @@ final class OperatorPlanning implements Mutable {
             case AggregatePlan aggregate -> planAggregate(aggregate);
             case DomainReadPlan read -> planDomainRead(read);
             case SourceReadPlan read -> planSourceRead(read);
-            case SampleByPlan sample -> planSampleBy(sample);
+            case SampleByPlan sample -> planSampleBy(sample, isLimited);
             case FillPlan fill -> planFill(fill);
             case LatestByPlan latest -> planLatestBy(latest);
             case FunctionSourcePlan _, GuardedReadPlan _, ProjectPlan _, ScanPlan _ -> {

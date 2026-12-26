@@ -643,13 +643,6 @@ public class SampleByFillRecordCursorFactory extends AbstractRecordCursorFactory
         }
 
         @Override
-        public void expectLimitedIteration() {
-            if (!isKeyed && baseCursor != null) {
-                baseCursor.expectLimitedIteration();
-            }
-        }
-
-        @Override
         public Record getRecord() {
             return outputRecord;
         }

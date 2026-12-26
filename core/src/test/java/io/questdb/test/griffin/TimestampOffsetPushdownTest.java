@@ -4658,12 +4658,13 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlan("""
                             VirtualRecord
-                              functions: [dateadd('s',1,ts2),sym]
-                                Async Filter workers: 1
-                                  filter: dateadd('s',1,ts2)<2024-01-01T00:00:25.000000Z
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: trades
+                              functions: [dateadd('s',1,ts),sym]
+                                SelectedRecord
+                                    Async Filter workers: 1
+                                      filter: dateadd('s',1,ts2)<2024-01-01T00:00:25.000000Z
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: trades
                             """)
                     .returns("""
                             x\tsym
@@ -4781,12 +4782,13 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlan("""
                             VirtualRecord
-                              functions: [dateadd('s',1,ts2),sym,v]
-                                PageFrame
-                                    Index forward scan on: sym deferred: true
-                                      symbolFilter: sym='S1'
-                                      filter: dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
-                                    Frame forward scan on: tr
+                              functions: [dateadd('s',1,ts),sym,v]
+                                SelectedRecord
+                                    PageFrame
+                                        Index forward scan on: sym deferred: true
+                                          symbolFilter: sym='S1'
+                                          filter: dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
+                                        Frame forward scan on: tr
                             """)
                     .returns("""
                             x\tsym\tv
@@ -4799,16 +4801,17 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlan("""
                             VirtualRecord
-                              functions: [dateadd('s',1,ts2),sym,v]
-                                FilterOnValues
-                                    Table-order scan
-                                        Index forward scan on: sym deferred: true
-                                          symbolFilter: sym='S2'
-                                          filter: dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
-                                        Index forward scan on: sym deferred: true
-                                          symbolFilter: sym='S1'
-                                          filter: dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
-                                    Frame forward scan on: tr
+                              functions: [dateadd('s',1,ts),sym,v]
+                                SelectedRecord
+                                    FilterOnValues
+                                        Table-order scan
+                                            Index forward scan on: sym deferred: true
+                                              symbolFilter: sym='S2'
+                                              filter: dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
+                                            Index forward scan on: sym deferred: true
+                                              symbolFilter: sym='S1'
+                                              filter: dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
+                                        Frame forward scan on: tr
                             """)
                     .returns("""
                             x\tsym\tv
@@ -4822,16 +4825,17 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlan("""
                             VirtualRecord
-                              functions: [dateadd('s',1,ts2),sym,v]
-                                FilterOnExcludedValues
-                                  symbolFilter: sym not in ['S1']
-                                  filter: dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
-                                    Table-order scan
-                                        Index forward scan on: sym
-                                          filter: sym=2 and dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
-                                        Index forward scan on: sym
-                                          filter: sym=3 and dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
-                                    Frame forward scan on: tr
+                              functions: [dateadd('s',1,ts),sym,v]
+                                SelectedRecord
+                                    FilterOnExcludedValues
+                                      symbolFilter: sym not in ['S1']
+                                      filter: dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
+                                        Table-order scan
+                                            Index forward scan on: sym
+                                              filter: sym=2 and dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
+                                            Index forward scan on: sym
+                                              filter: sym=3 and dateadd('s',1,ts2)<2024-01-01T00:01:30.000000Z
+                                        Frame forward scan on: tr
                             """)
                     .returns("""
                             x\tsym\tv
