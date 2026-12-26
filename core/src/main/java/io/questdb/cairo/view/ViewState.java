@@ -41,6 +41,7 @@ public class ViewState {
     private final ReadWriteLock lock = new SimpleReadWriteLock();
     private final ViewDefinition viewDefinition;
     private boolean invalid;
+    private boolean isAwaitingInitialCompile;
     private long updateTimestamp;
     private ViewMetadata viewMetadata;
 
@@ -49,9 +50,19 @@ public class ViewState {
     }
 
     public ViewState(@NotNull ViewDefinition viewDefinition, @NotNull ViewMetadata viewMetadata, long updateTimestamp) {
+        this(viewDefinition, viewMetadata, updateTimestamp, false);
+    }
+
+    public ViewState(
+            @NotNull ViewDefinition viewDefinition,
+            @NotNull ViewMetadata viewMetadata,
+            long updateTimestamp,
+            boolean isAwaitingInitialCompile
+    ) {
         this.viewDefinition = viewDefinition;
         this.viewMetadata = viewMetadata;
         this.updateTimestamp = updateTimestamp;
+        this.isAwaitingInitialCompile = isAwaitingInitialCompile;
     }
 
     public Utf16Sink getInvalidationReason(MutableUtf16Sink sink) {
@@ -69,6 +80,10 @@ public class ViewState {
 
     public @NotNull ViewMetadata getViewMetadata() {
         return viewMetadata;
+    }
+
+    public boolean isAwaitingInitialCompile() {
+        return isAwaitingInitialCompile;
     }
 
     public boolean isInvalid() {
@@ -93,6 +108,7 @@ public class ViewState {
 
     public void updateState(boolean invalid, @Nullable CharSequence invalidationReason, @Nullable ViewMetadata viewMetadata, long updateTimestamp) {
         this.invalid = invalid;
+        this.isAwaitingInitialCompile = false;
 
         this.invalidationReason.clear();
         if (invalidationReason != null) {

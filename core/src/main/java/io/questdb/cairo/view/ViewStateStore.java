@@ -51,8 +51,16 @@ public interface ViewStateStore extends Mutable {
     }
 
     default void createViewState(ViewDefinition viewDefinition) {
-        createViewState(viewDefinition, null);
+        createViewState(viewDefinition, (RecordMetadata) null);
     }
+
+    /**
+     * Creates view state for a view registered without a prior local compile (such as a newly
+     * replicated view whose base tables may still be downloading in parallel). When
+     * {@code isAwaitingInitialCompile} is true, the first compile failure logs at INFO instead
+     * of ERROR; once the view compiles valid, any later flip to invalid logs at ERROR.
+     */
+    void createViewState(ViewDefinition viewDefinition, boolean isAwaitingInitialCompile);
 
     void createViewState(ViewDefinition viewDefinition, @Nullable RecordMetadata metadata);
 
