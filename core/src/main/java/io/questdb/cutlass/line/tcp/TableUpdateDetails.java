@@ -231,9 +231,11 @@ public class TableUpdateDetails implements Closeable {
                                 followRename();
                                 final long deadline = shutdownDeadlineNanos != 0L
                                         ? shutdownDeadlineNanos
-                                        : System.nanoTime() + 2_000_000_000L;
-                                writerAPI.setWaitLimit(writerDeadlineNanos ->
-                                        deadline - writerDeadlineNanos < 0 ? deadline : writerDeadlineNanos);
+                                        : (engine.isClosing() ? System.nanoTime() + 2_000_000_000L : 0L);
+                                if (deadline != 0L) {
+                                    writerAPI.setWaitLimit(writerDeadlineNanos ->
+                                            deadline - writerDeadlineNanos < 0 ? deadline : writerDeadlineNanos);
+                                }
                             }
                             authorizeCommit();
                             writerAPI.commitWithRoleFence(engine, false);
