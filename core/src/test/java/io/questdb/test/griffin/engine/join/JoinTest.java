@@ -68,6 +68,7 @@ import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -89,6 +90,15 @@ public class JoinTest extends AbstractCairoTest {
             """;
     // the latest row of each s of pa, picked by a window function rather than by LATEST ON
     private static final String LATEST_PA_ROWS = "(SELECT id, x, y, z, s, ts FROM (SELECT *, row_number() OVER (PARTITION BY s ORDER BY ts DESC) rn FROM pa) WHERE rn = 1)";
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void test2686() throws Exception {

@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -33,6 +34,7 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 /**
@@ -93,6 +95,15 @@ public class LateralJoinOuterJoinReductionTest extends AbstractCairoTest {
     // Strict inequalities that widen CHAR to numeric (or widen an unmatched other-side column through a
     // throwing conversion) fail with ImplicitCastException on NULL-extended rows and must not reduce
     // RIGHT or FULL joins to INNER joins. Valid CHAR-vs-CHAR inequalities still reduce.
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
+
     @Test
     public void testCharNumericWideningAndThrowingCrossTableInequality() throws Exception {
         assertMemoryLeak(() -> {

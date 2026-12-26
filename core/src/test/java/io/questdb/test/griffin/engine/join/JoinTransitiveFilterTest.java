@@ -24,12 +24,15 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.PropertyKey;
+
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 /**
@@ -41,6 +44,15 @@ import org.junit.Test;
  * only for some pairs of key types and constants.
  */
 public class JoinTransitiveFilterTest extends AbstractCairoTest {
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testBindVariableCopiedAcrossTextKeyOnlyWhenText() throws Exception {

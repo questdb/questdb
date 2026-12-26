@@ -77,6 +77,9 @@ public class QueryAssertionFullFatJoinsTest extends AbstractCairoTest {
 
     @Test
     public void testFullFatJoinsWithPlanContaining() throws Exception {
+        // The test contrasts Hash Join Light against the full-fat Hash Join; the parallel hash
+        // join would replace Hash Join Light.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             execute(CREATE_M);
             execute(CREATE_S);

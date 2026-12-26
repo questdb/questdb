@@ -45,6 +45,7 @@ import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -146,9 +147,13 @@ final class HashJoinGroupByFactoryGenerator {
                 final BoundExpression on = hashJoin.getBuildOnFilter();
                 Function buildOnFilter = null;
                 ObjList<Function> workerBuildOnFilters = null;
+                IntHashSet buildOnFilterColumns = null;
                 if (on != null) {
                     buildOnFilter = frame.own(instantiator.instantiate(on, buildInput, build.getMetadata(), executionContext));
                     workerBuildOnFilters = frame.ownList(ParallelWorkers.cloneFunction(instantiator, on, buildInput, build.getMetadata(), buildOnFilter, workers, executionContext));
+                    // The build decodes the columns that the filter reads from a Parquet frame first.
+                    buildOnFilterColumns = new IntHashSet();
+                    FilterFactoryGenerator.collectColumnIndexes(on, buildInput, buildOnFilterColumns);
                 }
                 if (hashJoin.getProbeRead() == HashJoinAggregation.InputRead.STOLEN_FILTER) {
                     filterGenerator.prepareParallel(frame, probeFilter, probe, executionContext);
@@ -164,7 +169,7 @@ final class HashJoinGroupByFactoryGenerator {
                 }
                 frame.commitResources(mark);
                 factory = new AsyncHashJoinGroupByRecordCursorFactory(executionContext.getCairoEngine(), probe, build,
-                        buildContext, buildOnFilter, workerBuildOnFilters, metadata, functions, probeContext,
+                        buildContext, buildOnFilter, workerBuildOnFilters, buildOnFilterColumns, metadata, functions, probeContext,
                         hashJoin.getJoinType() != JoinKind.INNER, workers, hashJoin.getJoinType(), isMasterBuilt);
             } catch (Throwable th) {
                 Misc.free(metadata, th);

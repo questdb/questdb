@@ -176,6 +176,9 @@ public class NullArgumentValueTest extends AbstractCairoTest {
 
     @Test
     public void testClockComparisonDropsNullExtendedRows() throws Exception {
+        // The test targets the planner: the plans name the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             setCurrentMicros(1_704_067_200_000_000L);
             execute("CREATE TABLE cl (k INT, ts TIMESTAMP, tn TIMESTAMP_NS, d DATE)");

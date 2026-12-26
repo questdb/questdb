@@ -714,6 +714,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         }
 
         @Override
+        public boolean isKnownEmpty() {
+            return baseCursor.isKnownEmpty();
+        }
+
+        @Override
         public SymbolTable newSymbolTable(int columnIndex) {
             return baseCursor.newSymbolTable(columnIndex);
         }

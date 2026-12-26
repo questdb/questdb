@@ -420,6 +420,9 @@ public class PartialJitFilterTest extends AbstractCairoTest {
     public void testOuterJoinKeepsJitOfPreservedSide() throws Exception {
         // WHERE reduces the FULL JOIN to a LEFT JOIN and pushes both conjuncts into the scan of l, whose JIT filter
         // keeps v = 3, as it would without the conjunct the JIT cannot compile.
+        // The test targets the planner: the serial join's scan of l keeps its JIT filter, which the parallel hash join,
+        // on by default, would take; the AsyncHashJoin tests cover the parallel join.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             createTable();
             execute("CREATE TABLE pr AS (SELECT x::INT id FROM long_sequence(100))");

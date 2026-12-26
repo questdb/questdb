@@ -388,6 +388,43 @@ public class NetworkSqlExecutionCircuitBreakerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGetTimerStart() throws Exception {
+        // The time that getState() measures the timeout from, which a frame sequence follows: the
+        // last arm, and Long.MIN_VALUE while no timer runs, before the first arm, once unset or
+        // cancelled, and after clear().
+        assertMemoryLeak(() -> {
+            TestMillisecondClock clock = new TestMillisecondClock(100);
+            try (TestNetworkSqlExecutionCircuitBreaker breaker = newBreaker(clock, 1_000)) {
+                Assert.assertEquals(Long.MIN_VALUE, breaker.getTimerStart());
+                breaker.resetTimer();
+                Assert.assertEquals(100, breaker.getTimerStart());
+                clock.millis = 250;
+                Assert.assertEquals(100, breaker.getTimerStart());
+                breaker.resetTimer();
+                Assert.assertEquals(250, breaker.getTimerStart());
+                clock.millis = 300;
+                breaker.rearmTimer();
+                Assert.assertEquals(300, breaker.getTimerStart());
+                breaker.cancel();
+                Assert.assertEquals(Long.MIN_VALUE, breaker.getTimerStart());
+                breaker.clearCancelSentinel();
+                Assert.assertEquals(Long.MIN_VALUE, breaker.getTimerStart());
+                clock.millis = 400;
+                breaker.resetTimer();
+                Assert.assertEquals(400, breaker.getTimerStart());
+                breaker.unsetTimer();
+                Assert.assertEquals(Long.MIN_VALUE, breaker.getTimerStart());
+                breaker.resetTimer();
+                breaker.clear();
+                Assert.assertEquals(Long.MIN_VALUE, breaker.getTimerStart());
+            }
+            // Breakers without a timer that a re-arm moves.
+            Assert.assertEquals(Long.MIN_VALUE, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER.getTimerStart());
+            Assert.assertEquals(Long.MIN_VALUE, new AtomicBooleanCircuitBreaker(engine).getTimerStart());
+        });
+    }
+
+    @Test
     public void testHighThrottleStatefulPollSamplesClockAtStride() throws Exception {
         assertMemoryLeak(() -> {
             Assert.assertEquals(50_000L, SqlExecutionCircuitBreaker.COOPERATIVE_POLL_INTERVAL_NANOS);
@@ -816,6 +853,29 @@ public class NetworkSqlExecutionCircuitBreakerTest extends AbstractCairoTest {
 
                 wrapper.cancel();
                 Assert.assertFalse(signal.isCancelled(currentGeneration));
+            }
+        });
+    }
+
+    @Test
+    public void testWrapperGetTimerStart() throws Exception {
+        // The wrapper answers as the breaker it delegates to: its own copy of a network breaker,
+        // whose timer it arms when it takes the breaker, or the breaker itself.
+        assertMemoryLeak(() -> {
+            TestMillisecondClock clock = new TestMillisecondClock(1_000);
+            try (
+                    TestNetworkSqlExecutionCircuitBreaker breaker = newBreaker(clock, 100);
+                    SqlExecutionCircuitBreakerWrapper wrapper = new SqlExecutionCircuitBreakerWrapper(engine, breaker.getConfiguration())
+            ) {
+                breaker.resetTimer();
+                clock.millis = 1_500;
+                wrapper.init(breaker);
+                Assert.assertEquals(1_500, wrapper.getTimerStart());
+                Assert.assertEquals(1_000, breaker.getTimerStart());
+                wrapper.init(new AtomicBooleanCircuitBreaker(engine));
+                Assert.assertEquals(Long.MIN_VALUE, wrapper.getTimerStart());
+                wrapper.init(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+                Assert.assertEquals(Long.MIN_VALUE, wrapper.getTimerStart());
             }
         });
     }

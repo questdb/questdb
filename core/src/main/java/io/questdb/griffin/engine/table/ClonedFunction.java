@@ -104,6 +104,15 @@ public final class ClonedFunction implements QuietCloseable {
         }
     }
 
+    /**
+     * Hands the clones over to the caller, which then owns them; this holds none from then on.
+     */
+    public @Nullable ObjList<Function> takePerWorkerFunctions() {
+        final ObjList<Function> perWorkerFunctions = this.perWorkerFunctions;
+        this.perWorkerFunctions = null;
+        return perWorkerFunctions;
+    }
+
     public void setFunction(@Nullable Function function) {
         this.function = function;
     }

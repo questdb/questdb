@@ -41,6 +41,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.ArrayList;
@@ -211,6 +212,15 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
     // return the rows of the reference for every value of the same compiled query, NULL included: < >
     // and BETWEEN on a type with NULL drop the NULL-extended rows whatever the value, while = <= and >=
     // keep them for a NULL value, as NULL = NULL, NULL <= NULL and NULL >= NULL are true.
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
+
     @Test
     public void testBindVariableValuesShareThePlan() throws Exception {
         assertMemoryLeak(() -> {

@@ -44,6 +44,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.AbstractPageFrameRecordCursor;
+import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.MasterSuffixRows;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
@@ -51,6 +52,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -60,6 +62,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
     private final RecordCursorFactory base;
     private final LimitBounds bounds;
     private final LimitRecordCursor cursor;
+    private final @Nullable ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins;
     private ReverseLimitPageFrameRecordCursor reverseCursor;
 
     /**
@@ -75,10 +78,38 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             LimitBounds bounds,
             @Nullable MasterSuffixRows masterSuffixRows
     ) {
+        this(base, bounds, masterSuffixRows, null);
+    }
+
+    /**
+     * {@code limitBoundJoins}: the parallel hash joins whose rows bound the rows of the base, one for one, which
+     * {@link #getCursor} hands the rows the LIMIT reads before it opens the base, so that each join dispatches no
+     * more page frames than they need; see {@link AsyncHashJoinRecordCursorFactory#setLimitRows(long)}. The base
+     * factory owns them.
+     */
+    public LimitRecordCursorFactory(
+            RecordCursorFactory base,
+            LimitBounds bounds,
+            @Nullable MasterSuffixRows masterSuffixRows,
+            @Nullable ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins
+    ) {
         super(base.getMetadata());
+        // A LIMIT that reads the last master rows of a join reads them from a serial join, see MasterSuffixRows.
+        assert masterSuffixRows == null || limitBoundJoins == null;
         this.base = base;
         this.bounds = bounds;
         this.cursor = new LimitRecordCursor(bounds, masterSuffixRows);
+        this.limitBoundJoins = limitBoundJoins;
+    }
+
+    /**
+     * The rows of its base that a LIMIT with the given bounds reads first, as a parallel hash join under it counts
+     * them: the larger bound where both are non-negative and one is positive, else {@link Long#MAX_VALUE}, as for a
+     * negative or a NULL bound, which reads every row.
+     */
+    public static long boundRows(LimitBounds.Values values) {
+        final long limitRows = values.isFirstN() ? Math.max(values.getLo(), values.getHi()) : -1;
+        return limitRows > 0 ? limitRows : Long.MAX_VALUE;
     }
 
     @Override
@@ -93,10 +124,23 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+        if (limitBoundJoins != null) {
+            // Evaluate the LIMIT once, before the base opens, so that every parallel hash join it reaches takes the
+            // rows it reads without evaluating the LIMIT again.
+            bounds.init(null, executionContext);
+            final long boundRows = boundRows(bounds.getValues());
+            for (int i = 0, n = limitBoundJoins.size(); i < n; i++) {
+                limitBoundJoins.getQuick(i).setLimitRows(boundRows);
+            }
+        }
         final RecordCursor baseCursor = base.getCursor(executionContext);
         try {
             final boolean supportsReverseScan = base.supportsReversePageFrameScan() && executionContext.getCairoEngine() != null;
-            cursor.of(baseCursor, executionContext, supportsReverseScan);
+            if (limitBoundJoins != null) {
+                cursor.ofResolvedBounds(baseCursor, executionContext, supportsReverseScan);
+            } else {
+                cursor.of(baseCursor, executionContext, supportsReverseScan);
+            }
             if (cursor.canUseReversePageFrameScan(supportsReverseScan)) {
                 final LimitBounds.Values values = bounds.getValues();
                 final long tailSkip = -values.getHi();

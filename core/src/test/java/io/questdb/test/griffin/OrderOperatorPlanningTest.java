@@ -54,6 +54,7 @@ import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -112,6 +113,15 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             1970-01-01T00:00:04.000000Z\t1\t10
             """;
     private static final String SWAPPABLE_JOIN = "SELECT a.ts, a.k, b.v FROM a JOIN b ON a.k = b.k";
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testCreateMatViewOverSwappableJoin() throws Exception {

@@ -359,6 +359,9 @@ public class JoinScanLimitTest extends AbstractCairoTest {
         // Without a filter after them, LEFT, ASOF, LT and CROSS joins return at least one row for every row
         // of t in the order of t, so the filter of t still takes the LIMIT. The LEFT joins NULL-extend rows
         // 1, 2 and 3, the ASOF and LT joins pair them with q row 1, and the CROSS join with every u row.
+        // The test targets the serial joins: the parallel hash join steals the filter of t and takes the
+        // LIMIT itself.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             createTables();
             assertScanLimit("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 1",
@@ -382,6 +385,9 @@ public class JoinScanLimitTest extends AbstractCairoTest {
 
     @Test
     public void testSymbolPatternIndex() throws Exception {
+        // The test targets AdaptiveSymbolPattern under a serial join, which the parallel hash join
+        // would steal.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         // A LIKE on an indexed symbol runs through the adaptive symbol pattern factory, except that a negative
         // LIMIT reads the last rows of the table first, as it does without the join.
         assertMemoryLeak(() -> {
@@ -497,6 +503,9 @@ public class JoinScanLimitTest extends AbstractCairoTest {
 
     // The filter of t runs as an async JIT filter, an async Java filter and a serial filter.
     private void assertExecutionModes() throws Exception {
+        // The test targets standalone Async Filter / Async JIT Filter under a serial join, which
+        // the parallel hash join would steal.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             createTables();
             final int callerJitMode = sqlExecutionContext.getJitMode();

@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -800,7 +801,8 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
             // The probe's shared table is the dictionary that its views read: a table's symbol map,
             // or the in-memory overlay of a live view, which can hold a text under two keys.
             final boolean isProbeDictionaryEligible = SymbolKeyTranslator.isEligibleProbeDictionary(probeSymbols.getSymbolTable(probeColumn));
-            cache.of(ownerProbeTable, ownerBuildTable, isProbeDictionaryEligible, memoryTracker, circuitBreaker);
+            // A probe of unbounded rows keeps the shared cache, which this planner's operator always opens.
+            cache.of(ownerProbeTable, ownerBuildTable, isProbeDictionaryEligible, Long.MAX_VALUE, false, null, 0, memoryTracker, circuitBreaker);
             for (int i = 0, n = slots.size(); i < n; i++) {
                 final SymbolTable probeTable = i == 0 ? ownerProbeTable : probeSymbols.newSymbolTable(probeColumn);
                 final StaticSymbolTable buildTable = i == 0
@@ -913,14 +915,14 @@ public final class AsyncHashJoinGroupByAtom implements StatefulAtom, PerWorkerLo
                     filterBuildFrame(-1, frameMemory, buildRecord, rowCount, rows);
                     // A SYMBOL key keeps the build's own symbol keys; the probe translates into them.
                     if (isKeyStaged) {
-                        mapBuild.appendFrame(buildRecord, owner.buildKeySink, rows);
+                        mapBuild.appendFrame(buildRecord, owner.buildKeySink, rows, PartitionFrameCursorFactory.ORDER_ASC);
                     } else {
-                        intBuild.appendFrame(buildRecord, buildKeyColumn, rows);
+                        intBuild.appendFrame(buildRecord, buildKeyColumn, rows, PartitionFrameCursorFactory.ORDER_ASC);
                     }
                 } else if (isKeyStaged) {
-                    mapBuild.appendFrame(buildRecord, owner.buildKeySink, rowCount);
+                    mapBuild.appendFrame(buildRecord, owner.buildKeySink, rowCount, PartitionFrameCursorFactory.ORDER_ASC);
                 } else {
-                    intBuild.appendFrame(buildRecord, buildKeyColumn, rowCount);
+                    intBuild.appendFrame(buildRecord, buildKeyColumn, rowCount, PartitionFrameCursorFactory.ORDER_ASC);
                 }
                 // The address cache gives the frame format that the payload readers go by.
                 if (buildFrames.getAddressCache().getFrameFormat(frameIndex) != PartitionFormat.NATIVE

@@ -73,6 +73,14 @@ public final class LastRowsRecordCursorFactory extends AbstractRecordCursorFacto
         count.getRows().of(cursor);
     }
 
+    /**
+     * The cursor returns the last rows of the base in the base's order, so it follows the order advice as the base does.
+     */
+    @Override
+    public boolean followedOrderByAdvice() {
+        return base.followedOrderByAdvice();
+    }
+
     @Override
     public RecordCursorFactory getBaseFactory() {
         return base;

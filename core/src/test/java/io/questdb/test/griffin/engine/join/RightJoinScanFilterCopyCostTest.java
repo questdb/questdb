@@ -52,6 +52,7 @@ import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -66,6 +67,15 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
     // the stack of the threads that compile expressions nested past the default cairo.sql.expression.max.depth
     private static final long DEEP_NESTING_STACK_SIZE = 16 * 1024 * 1024;
     private static final String EXPECTED_ASYNC_FILTER = JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter";
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testChainedNonEquiJoinsAndNestedSubqueries() throws Exception {

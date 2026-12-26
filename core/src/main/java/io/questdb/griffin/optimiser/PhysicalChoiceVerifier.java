@@ -175,13 +175,17 @@ final class PhysicalChoiceVerifier {
      * rows of both inputs, see {@link PhysicalProperties#rowCountScan}, one never holds more rows than the other, so it
      * leaves the choice to execution, {@link BuildSide#SMALLER}, only where such LIMITs differ between them. A step
      * whose slave nothing else carries hashes its master and streams the slave, see
-     * {@link OperatorPlanning#isMasterBuildForced}.
+     * {@link OperatorPlanning#isMasterBuildForced}. A step of any kind records whether an execution may switch the input
+     * it hashes as {@link JoinOperatorPlanning#isTrialBuildPossible} answers for the side and the rule it records.
      */
     private static boolean isBuildSideSettled(JoinPlan join, int position, JoinInput step) {
         if (!step.isAlgorithmDecided()) {
             return true;
         }
         final BuildSide side = step.getBuildSide();
+        if (step.isTrialBuildPossible() != JoinOperatorPlanning.isTrialBuildPossible(join, position, step, side, step.getBuildSideRule())) {
+            return false;
+        }
         if (step.getAlgorithm() != JoinInput.Algorithm.LIGHT_HASH) {
             return side == null;
         }

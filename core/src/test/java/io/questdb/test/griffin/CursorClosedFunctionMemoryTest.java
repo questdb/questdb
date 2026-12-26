@@ -81,6 +81,7 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
         sqlExecutionContext.setParallelTopKEnabled(isParallel);
         sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
         sqlExecutionContext.setParallelHorizonJoinEnabled(isParallel);
+        sqlExecutionContext.setParallelHashJoinEnabled(isParallel);
         sqlExecutionContext.setParallelHashJoinGroupByEnabled(isParallel);
     }
 
@@ -474,7 +475,125 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testHashJoinFilteredSides() throws Exception {
+        // The parallel join filters the probe rows and the build rows itself, each side through a
+        // filter context of its own.
+        assertWithTable(
+                """
+                        SELECT a.s, b.s FROM t a JOIN t b ON a.s = b.s
+                        WHERE json_extract(a.v, '$.p') = 'abc' AND json_extract(b.v, '$.p') = 'abc'
+                        """,
+                """
+                        s\ts1
+                        zabcz\tzabcz
+                        """,
+                q -> q.noRandomAccess().withPlanContaining(
+                        isParallel
+                                ? new String[]{"Async Hash Join", "filter: json_extract()='abc'", "buildFilter: json_extract()='abc'"}
+                                : new String[]{"Hash Join Light", "Filter filter: json_extract()='abc'"}
+                )
+        );
+    }
+
+    @Test
+    public void testHashJoinGroupByFilteredSides() throws Exception {
+        // The fused GROUP BY filters the probe rows and the build rows itself, each side through a
+        // filter context of its own.
+        assertWithTable(
+                """
+                        SELECT a.s, count() c FROM t a JOIN t b ON a.s = b.s
+                        WHERE json_extract(a.v, '$.p') = 'abc' AND json_extract(b.v, '$.p') = 'abc'
+                        """,
+                """
+                        s\tc
+                        zabcz\t1
+                        """,
+                q -> q.expectSize().withPlanContaining(
+                        isParallel
+                                ? new String[]{"Async Hash Join Group By", "probeFilter: json_extract()='abc'", "buildFilter: json_extract()='abc'"}
+                                : new String[]{"Hash Join Light", "Filter filter: json_extract()='abc'"}
+                )
+        );
+    }
+
+    @Test
+    public void testHashJoinLimitExtract() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            bindVariableService.setStr(0, JSON_LIMITS);
+            // A LIMIT that the query computes may be negative, so the join stays serial and reads the last
+            // rows of a when it is.
+            assertQuery("SELECT a.s, b.s FROM t a JOIN t b ON a.s = b.s LIMIT length(json_extract($1, '$.n'))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining(
+                            "Hash Join Light",
+                            "Limit value: length(json_extract())[2]"
+                    )
+                    .returns("""
+                            s\ts1
+                            abc\tabc
+                            xyz\txyz
+                            """);
+        });
+    }
+
+    @Test
+    public void testHashJoinLimitRangeExtract() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            bindVariableService.setStr(0, JSON_LIMITS);
+            // A LIMIT that the query computes may be negative, so the join stays serial.
+            assertQuery("SELECT a.s, b.s FROM t a JOIN t b ON a.s = b.s LIMIT length(json_extract($1, '$.lo')), length(json_extract($1, '$.hi'))")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining(
+                            "Hash Join Light",
+                            "Limit left: length(json_extract())[1] right: length(json_extract())[3]"
+                    )
+                    .returns("""
+                            s\ts1
+                            xyz\txyz
+                            zabcz\tzabcz
+                            """);
+        });
+    }
+
+    @Test
+    public void testHashJoinLimitReusedWithChangedBindVariable() throws Exception {
+        // Each execution of the same factory reads the LIMIT expression again after the previous
+        // one released its state.
+        assertMemoryLeak(() -> {
+            createTable();
+            final String query = "SELECT a.s, b.s FROM t a JOIN t b ON a.s = b.s LIMIT length(json_extract($1, '$.n'))";
+            final String expectedTwo = """
+                    s\ts1
+                    abc\tabc
+                    xyz\txyz
+                    """;
+            final String expectedThree = """
+                    s\ts1
+                    abc\tabc
+                    xyz\txyz
+                    zabcz\tzabcz
+                    """;
+            bindVariableService.setStr(0, "{\"n\":\"ab\"}");
+            // A LIMIT that the query computes may be negative, so the join stays serial.
+            assertQuery(query).noLeakCheck().assertsPlanContaining(
+                    "Hash Join Light",
+                    "Limit value: length(json_extract())"
+            );
+            assertQuery(query).noLeakCheck().noRandomAccess().assertBinds(new ObjList<>(
+                    jsonCase("{\"n\":\"ab\"}", expectedTwo),
+                    jsonCase("{\"n\":\"abc\"}", expectedThree),
+                    jsonCase("{\"n\":\"ab\"}", expectedTwo)
+            ));
+        });
+    }
+
+    @Test
     public void testHashLeftJoinFilter() throws Exception {
+        // The parallel join runs the ON filter on the joined pairs, and over the build rows alone.
         assertWithTable(
                 "SELECT a.s, b.s FROM t a LEFT JOIN t b ON a.s = b.s AND json_extract(b.v, '$.p') = 'abc'",
                 """
@@ -484,7 +603,11 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
                         zabcz\tzabcz
                         \t
                         """,
-                q -> q.noRandomAccess().withPlanContaining("Hash Left Outer Join Light", "filter: ")
+                q -> q.noRandomAccess().withPlanContaining(
+                        isParallel
+                                ? new String[]{"Async Hash Join", "joinType: left outer", "onFilter: ", "buildOnFilter: "}
+                                : new String[]{"Hash Left Outer Join Light", "filter: "}
+                )
         );
     }
 

@@ -113,6 +113,7 @@ import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowContextImpl;
 import io.questdb.griffin.engine.window.WindowKeyExpressionIdentity;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BoundExpressionRewriter;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.JoinInput;
@@ -159,6 +160,7 @@ final class JoinFactoryGenerator implements Mutable {
     private final FilterFactoryGenerator filterGenerator;
     private final FunctionInstantiator functionInstantiator;
     private final IntHashSet intHashSet;
+    private final ParallelHashJoinFactoryGenerator parallelHashJoinGenerator;
     private final ListColumnFilter memoKeyColumns = new ListColumnFilter();
     private final BitSet memoKeySymbolAsString = new BitSet();
     private final ArrayColumnTypes memoKeyTypes = new ArrayColumnTypes();
@@ -174,6 +176,7 @@ final class JoinFactoryGenerator implements Mutable {
             BytecodeAssembler asm,
             EntityColumnFilter entityColumnFilter,
             PageFrameReduceTaskFactory reduceTaskFactory,
+            BoundExpressionRewriter expressionRewriter,
             StringSink conditionSink,
             IntHashSet intHashSet,
             IntList slaveValueIndexes
@@ -188,6 +191,8 @@ final class JoinFactoryGenerator implements Mutable {
         this.conditionSink = conditionSink;
         this.intHashSet = intHashSet;
         this.slaveValueIndexes = slaveValueIndexes;
+        this.parallelHashJoinGenerator = new ParallelHashJoinFactoryGenerator(configuration, codeGenerator, this, filterGenerator,
+                functionInstantiator, expressionRewriter, asm, reduceTaskFactory);
     }
 
     @Override
@@ -348,15 +353,7 @@ final class JoinFactoryGenerator implements Mutable {
     }
 
     private Plannable createCondition(JoinInput step) {
-        conditionSink.clear();
-        for (int i = 0, n = step.getKeys().size(); i < n; i++) {
-            if (i > 0) {
-                conditionSink.put(" and ");
-            }
-            final JoinKey key = step.getKeys().getQuick(i);
-            conditionSink.put(key.getSlaveName()).put('=').put(key.getMasterName());
-        }
-        return new JoinCondition(conditionSink.toString());
+        return new JoinCondition(conditionText(step));
     }
 
     /**
@@ -716,6 +713,21 @@ final class JoinFactoryGenerator implements Mutable {
                 layout.isSymbolKeyTranslated.add(key.isSymbolKeyTranslated());
             }
         }
+    }
+
+    /**
+     * The keys of the join step as the plan of its hash join prints them.
+     */
+    String conditionText(JoinInput step) {
+        conditionSink.clear();
+        for (int i = 0, n = step.getKeys().size(); i < n; i++) {
+            if (i > 0) {
+                conditionSink.put(" and ");
+            }
+            final JoinKey key = step.getKeys().getQuick(i);
+            conditionSink.put(key.getSlaveName()).put('=').put(key.getMasterName());
+        }
+        return conditionSink.toString();
     }
 
     // Consumes metadata, both inputs, the optional filter, the slave filter of an INNER step or the match filter of an
@@ -1216,21 +1228,36 @@ final class JoinFactoryGenerator implements Mutable {
         final JoinInput first = ordered.getQuick(0);
         final int pendingKeyTableCount = frame.pendingKeyTableCount();
         final int placementLo = frame.placementMark();
-        RecordCursorFactory master = generateMaster(frame, join, first.getInput(), executionContext);
-        CharSequence masterAlias = first.getBindingAlias();
-        OutputSchema masterOutput = first.getOutput();
-        try {
-            frame.addShared(first.getInput(), master);
-        } catch (Throwable th) {
-            Misc.free(master, th);
-            throw th;
+        // The leading INNER and LEFT equi-joins over page frame inputs may run as one parallel hash join, which the
+        // later steps join to as they join to the joins before them.
+        final ParallelHashJoinFactoryGenerator.Plan parallelPlan = parallelHashJoinGenerator.plan(frame, join, executionContext);
+        RecordCursorFactory master;
+        CharSequence masterAlias;
+        OutputSchema masterOutput;
+        int firstStep;
+        if (parallelPlan != null) {
+            firstStep = parallelPlan.getStepCount() + 1;
+            master = parallelHashJoinGenerator.generate(frame, join, parallelPlan, placementLo, executionContext);
+            masterAlias = null;
+            masterOutput = ordered.getQuick(firstStep - 1).getOutput();
+        } else {
+            firstStep = 1;
+            master = generateMaster(frame, join, first.getInput(), executionContext);
+            masterAlias = first.getBindingAlias();
+            masterOutput = first.getOutput();
+            try {
+                frame.addShared(first.getInput(), master);
+            } catch (Throwable th) {
+                Misc.free(master, th);
+                throw th;
+            }
         }
         OuterCrossJoinRecordCursorFactory.SlaveRows slaveRows = null;
         // the factory of the latest RIGHT or FULL step, whose record an OUTER LEFT step reads, see
         // LogicalPlans.masterNullingPosition()
         RightOuterJoinRecordSource outerJoin = null;
         int outerJoinPosition = -1;
-        for (int i = 1, n = ordered.size(); i < n; i++) {
+        for (int i = firstStep, n = ordered.size(); i < n; i++) {
             final JoinInput step = ordered.getQuick(i);
             if (step.getJoinType() == JoinKind.UNNEST) {
                 master = generateUnnest(frame, step.getUnnest(), masterOutput, master,
@@ -1834,6 +1861,8 @@ final class JoinFactoryGenerator implements Mutable {
                     slave, slaveMetadata, slaveCrossIndex, stolenFilter, slaveAlias, condition, toleranceInterval, keyCheck)
                     : generateJoinLt(frame, algorithm, master, masterMetadata, masterAlias, slave, slaveMetadata,
                     slaveAlias, condition, toleranceInterval, keyCheck);
+            // Every ASOF and LT join reads one row of its master per row it returns.
+            codeGenerator.addLimitBoundedInput(joined, master);
             final RecordCursorFactory restored = algorithm != JoinInput.Algorithm.FULL_FAT_TEMPORAL ? joined
                     : restoreTemporalOutput(frame, joined, masterMetadata.getColumnCount(), step.getInput().getOutput(), slaveMetadata.getTimestampIndex(),
                     joinKeys.slaveIndexes, step.getOutput());

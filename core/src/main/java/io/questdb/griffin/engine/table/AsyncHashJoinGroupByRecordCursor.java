@@ -179,11 +179,19 @@ final class AsyncHashJoinGroupByRecordCursor implements RecordCursor {
     private void buildResult() {
         if (!isBuilt) {
             try {
+                // The build's rounds and the probe's frames measure the query timeout from when the
+                // cursor opened, or from a later arm of the query's breaker: a PostgreSQL portal
+                // re-arms it at each Execute that resumes it, and the first demand for a result may
+                // come in a later Execute than the one that opened the cursor, as in a later branch of
+                // a UNION. The tasks then follow the latest arm, as the serial join follows the
+                // breaker's own timer.
+                frameSequence.refreshStartTime();
                 circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
                 AsyncHashJoinGroupByAtom atom = frameSequence.getAtom();
                 // The build runs here, on first demand for a result, rather than when the cursor
-                // opens. It completes on this thread before the first probe task is published,
-                // which is what publishes the frozen build and the slots' probes to the reducers.
+                // opens. It and the SYMBOL key translation complete on this thread before the first
+                // probe task is published, which is what publishes the frozen build, the slots'
+                // probes and the translation to the reducers.
                 // A failure closes the cursor below, and with it the build.
                 atom.build(circuitBreaker);
                 if (atom.isProbeNeeded()) {
@@ -192,6 +200,8 @@ final class AsyncHashJoinGroupByRecordCursor implements RecordCursor {
                     for (int i = 0, n = frameSequence.getFrameCount(); i < n; i++) {
                         probeRows += frameSequence.getFrameRowCount(i);
                     }
+                    // The reducers read every frame row, whose keys the translation is opened for.
+                    atom.bindSymbolKeyTranslation(probeRows, circuitBreaker);
                     atom.maybeCopyPayload(probeRows, circuitBreaker);
                     atom.getFilterContext().initMemoryPools(frameSequence.getPageFrameAddressCache(), frameSequence.getMemoryTracker());
                     frameSequence.dispatchAndAwait();

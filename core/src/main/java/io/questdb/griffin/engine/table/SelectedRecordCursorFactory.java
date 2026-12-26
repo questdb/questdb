@@ -678,6 +678,11 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
+        public boolean isKnownEmpty() {
+            return baseCursor.isKnownEmpty();
+        }
+
+        @Override
         public SymbolTable newSymbolTable(int columnIndex) {
             return baseCursor.newSymbolTable(columnCrossIndex.getQuick(columnIndex));
         }
@@ -706,6 +711,11 @@ public class SelectedRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public void releaseOpenPartitions() {
             baseCursor.releaseOpenPartitions();
+        }
+
+        @Override
+        public void capPageFrameRows(long maxRows) {
+            baseCursor.capPageFrameRows(maxRows);
         }
 
         @Override

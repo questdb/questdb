@@ -73,10 +73,13 @@ import io.questdb.griffin.engine.functions.groupby.SumDoubleGroupByFunction;
 import io.questdb.griffin.engine.groupby.GroupByMergeShardJob;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.orderby.SortedLightRecordCursorFactory;
+import io.questdb.griffin.engine.join.HashJoinPayloadSource;
 import io.questdb.griffin.engine.join.IntHashJoinBuild;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
 import io.questdb.griffin.engine.table.AsyncFilterResources;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
+import io.questdb.griffin.engine.table.HashJoinBuildFrames;
+import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCursorFactory;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.model.ExpressionNode;
@@ -349,6 +352,34 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBuildReadersUseZeroMaskFastPath() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            for (String sql : new String[]{AGGREGATES + INNER, AGGREGATES + OUTER}) {
+                try (Fixture f = new Fixture(sql)) {
+                    f.assertResults(sql);
+                    try (RecordCursor cursor = f.queryFactory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            cursor.getRecord();
+                        }
+                        final HashJoinBuildStage stage = f.factory.getAtom().getBuildingStage();
+                        final int workerCount = sqlExecutionContext.getSharedQueryWorkerCount();
+                        int readerCount = 0;
+                        for (int slot = -1; slot < workerCount; slot++) {
+                            final HashJoinPayloadSource.Reader reader = stage.getPayloadReader(slot);
+                            if (reader != null) {
+                                readerCount++;
+                                Assert.assertFalse(sql + " slot=" + slot, HashJoinBuildFrames.hasReaderDecodeMask(reader));
+                            }
+                        }
+                        Assert.assertTrue(sql + " expected non-null build payload readers", readerCount > 0);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testPostJoinFiltersDoNotManufactureMisses() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -577,12 +608,14 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                     CountDownLatch acquired = new CountDownLatch(1);
                     f.factory.getAtom().getPerWorkerLocks().setTestAcquireLatch(acquired);
                     AtomicLong buildBytes = new AtomicLong(-1);
-                    // The first read builds and then copies. The build is frozen and charged when
-                    // the owner reaches the probe's frames; the copy, which follows, is not.
+                    // The first read builds, translates and then copies. The build is frozen and
+                    // charged when the owner reaches the probe's frames; the SYMBOL key translation,
+                    // which waits for the probe's row count, and the copy follow. The limit admits the
+                    // translation, so that the breach stays the copy's.
                     hook.onProbeFrames = () -> {
                         Assert.assertNotNull(f.factory.getAtom().getFrozenBuild());
                         buildBytes.set(tracker.getUsed());
-                        tracker.setLimit(tracker.getUsed());
+                        tracker.setLimit(tracker.getUsed() + translationBytes());
                     };
                     try (RecordCursor cursor = f.getRawCursor()) {
                         // Opening the cursor builds nothing and charges nothing.
@@ -653,11 +686,12 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                     CountDownLatch acquired = new CountDownLatch(1);
                     f.factory.getAtom().getPerWorkerLocks().setTestAcquireLatch(acquired);
                     AtomicLong buildBytes = new AtomicLong(-1);
-                    // The limit tightens to what the frozen build charged, so the breach is a reducer's.
+                    // The limit tightens to what the frozen build charged and the SYMBOL key
+                    // translation that follows charges, so the breach is a reducer's.
                     hook.onProbeFrames = () -> {
                         Assert.assertNotNull(f.factory.getAtom().getFrozenBuild());
                         buildBytes.set(tracker.getUsed());
-                        tracker.setLimit(tracker.getUsed());
+                        tracker.setLimit(tracker.getUsed() + translationBytes());
                     };
                     try (RecordCursor cursor = f.getRawCursor(); Reducers reducers = new Reducers()) {
                         cursor.hasNext();
@@ -686,12 +720,79 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSlotModeBindChargesNothingAndReducerBreachReleases() throws Exception {
+        // INT and LONG keys translate nothing.
+        useSymbolKey();
+        assertMemoryLeak(() -> {
+            createTables();
+            // 2,000 more texts in r's dictionary, of a month that r then drops: r's 5 rows read fewer
+            // than ceil(2,003 / 256) = 8 rows, so the slots translate through caches of their own.
+            execute("INSERT INTO r SELECT ('pad' || x)::symbol, timestamp_sequence('2019-06-01', 1_000_000), 1.0, 2.0 FROM long_sequence(2_000)");
+            execute("ALTER TABLE r DROP PARTITION LIST '2019-06'");
+            try (TableReader reader = getReader("r")) {
+                Assert.assertEquals(2_003, reader.getSymbolMapReader(0).getSymbolCount());
+                Assert.assertEquals(5, reader.size());
+            }
+            // Row ids, so that the breach is a reducer's rather than the payload copy's.
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MAX_SIZE, 0);
+            String sql = AGGREGATES + OUTER;
+            Hook hook = new Hook();
+            hook.isProbeInstrumented = true;
+            try (Fixture f = new Fixture(sql, "r", ints(0, 1, 2, 3), "p", ints(0, 1, 2), null, hook);
+                 LimitedMemoryTracker tracker = new LimitedMemoryTracker(100_000_000)) {
+                MemoryTracker previous = sqlExecutionContext.getMemoryTracker();
+                sqlExecutionContext.setMemoryTracker(tracker);
+                try {
+                    CountDownLatch acquired = new CountDownLatch(1);
+                    f.factory.getAtom().getPerWorkerLocks().setTestAcquireLatch(acquired);
+                    AtomicLong buildBytes = new AtomicLong(-1);
+                    // The owner reaches the probe's frames before it binds the translation, which the
+                    // limit, tightened to what the frozen build charged, then admits: it charges nothing.
+                    hook.onProbeFrames = () -> {
+                        Assert.assertNotNull(f.factory.getAtom().getFrozenBuild());
+                        Assert.assertFalse(f.factory.getAtom().isSymbolKeySlotCached(0));
+                        Assert.assertFalse(f.factory.getAtom().isSymbolKeyCacheFilledFromBuild(0));
+                        buildBytes.set(tracker.getUsed());
+                        tracker.setLimit(tracker.getUsed());
+                    };
+                    try (RecordCursor cursor = f.getRawCursor(); Reducers reducers = new Reducers()) {
+                        cursor.hasNext();
+                        Assert.fail();
+                    } catch (CairoException expected) {
+                        Assert.assertTrue(expected.isOutOfMemory());
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "query memory limit exceeded");
+                        Assert.assertFalse(isThrownFrom(expected, "HashJoinBuildStage", "bindSymbolKeyTranslation"));
+                    } finally {
+                        hook.onProbeFrames = null;
+                    }
+                    Assert.assertTrue("build must be charged before probe", buildBytes.get() > 0);
+                    // A worker took a slot, so the breach came after the dispatch, past the bind.
+                    Assert.assertEquals(0, acquired.getCount());
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertEquals(0, f.factory.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                    tracker.setLimit(100_000_000);
+                    try (RecordCursor cursor = f.getRawCursor()) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertTrue(f.factory.getAtom().isSymbolKeySlotCached(0));
+                        Assert.assertEquals(0, f.factory.getAtom().getBuildingStage().getSymbolKeyCacheSizeInBytes(0));
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                } finally {
+                    sqlExecutionContext.setMemoryTracker(previous);
+                }
+                f.assertResults(sql);
+            }
+        });
+    }
+
+    @Test
     public void testTranslationCacheAndBuildMemoryLimitsCloseBuildCursorAndReuse() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
             // The build is small and the probe dictionary is large, which separates the two
             // allocations: the build runs first, and the translation cache follows it once the
-            // probe frame cursor is open and its dictionary size is known.
+            // probe's frames are cut, whose rows the cache is opened for. The probe reads its
+            // 200,005 rows, more than one per 256 of its texts, so the cache is the shared one.
             execute("insert into p select " + key("x::int") + ", 'ES', 1.0 from long_sequence(1_000)");
             execute("insert into r select " + key("x::int") + ", timestamp_sequence('2021-03-01', 1_000_000), 1.0, 2.0 from long_sequence(200_000)");
             // The probe holds 200,000 distinct keys, so SYMBOL keys translate through a cache
@@ -879,8 +980,9 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                     Fixture f = new Fixture(sql, "r", ints(0, 1, 2, 3), "p", ints(0, 1, 2), null, hook)
             ) {
                 TripAtCheckCircuitBreaker counting = new TripAtCheckCircuitBreaker(previousBreaker, Long.MAX_VALUE);
-                // The owner reaches the probe's frames once the build is frozen and the cache is
-                // cleared, so the checks counted there are the ones up to the end of the build.
+                // The owner reaches the probe's frames once the build is frozen, so the checks
+                // counted there are the ones up to the end of the build. The cache is cleared after
+                // them, since the translation waits for the probe's row count.
                 AtomicLong buildChecks = new AtomicLong(-1);
                 hook.onProbeFrames = () -> buildChecks.set(counting.getCheckCount());
                 ((SqlExecutionContextImpl) sqlExecutionContext).with(counting);
@@ -897,22 +999,25 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                     sqlExecutionContext.setMemoryTracker(previousTracker);
                 }
                 // Checks follow the build cursor's frames, the build phases and MiB of build
-                // memory and cleared cache, not the rows or the translated keys.
+                // memory, not the rows.
                 Assert.assertTrue("build checks must not scale with " + keyCount + " keys: " + buildChecks.get(),
                         buildChecks.get() > 0 && buildChecks.get() < 128);
                 int cacheCancellations = 0;
                 int buildCancellations = 0;
-                for (long failAt = 1; failAt <= buildChecks.get(); failAt++) {
+                // Cancel at each of the build's checks in turn, and then at each check after the owner
+                // reached the probe's frames, up to the first one past the translation's, which the
+                // owner runs before it dispatches a probe task.
+                for (long failAt = 1; ; failAt++) {
                     TripAtCheckCircuitBreaker breaker = new TripAtCheckCircuitBreaker(previousBreaker, failAt);
                     ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
                     sqlExecutionContext.setMemoryTracker(tracker);
                     final int probeWalks = hook.probeWalks.get();
+                    boolean isInTranslator = false;
                     try (RecordCursor cursor = f.getRawCursor()) {
                         cursor.hasNext();
-                        Assert.fail("expected cancellation during build at " + failAt);
+                        Assert.fail("expected cancellation at check " + failAt);
                     } catch (CairoException ex) {
                         Assert.assertTrue(ex.isCancellation());
-                        boolean isInTranslator = false;
                         boolean isInBuildLoop = false;
                         for (StackTraceElement frame : ex.getStackTrace()) {
                             isInTranslator |= frame.getClassName().endsWith("SymbolKeyTranslator");
@@ -921,6 +1026,8 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                         }
                         if (isInTranslator) {
                             cacheCancellations++;
+                            // The translation waits for the probe's frames, which the owner reached.
+                            Assert.assertTrue("translator check " + failAt + " of " + buildChecks.get(), failAt > buildChecks.get());
                         } else if (isInBuildLoop) {
                             buildCancellations++;
                         }
@@ -928,12 +1035,16 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                         ((SqlExecutionContextImpl) sqlExecutionContext).with(previousBreaker);
                         sqlExecutionContext.setMemoryTracker(previousTracker);
                     }
-                    // The cancellation landed before the owner reached the probe's frames.
-                    Assert.assertEquals(probeWalks, hook.probeWalks.get());
+                    // A cancellation up to the build's last check landed before the owner reached the
+                    // probe's frames, and any later one after.
+                    Assert.assertEquals(failAt <= buildChecks.get() ? probeWalks : probeWalks + 1, hook.probeWalks.get());
                     // The cache clears after the build, so its cancellations are not row ones.
                     Assert.assertEquals(hook.buildOpens, hook.buildCloses);
                     Assert.assertEquals(0, tracker.getUsed());
                     Assert.assertEquals(0, f.factory.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                    if (failAt > buildChecks.get() && !isInTranslator) {
+                        break;
+                    }
                 }
                 Assert.assertEquals(isSymbolKey ? 2 : 0, cacheCancellations);
                 // Frame boundaries and key table growth cancel while the build reads its rows.
@@ -1261,7 +1372,8 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                     hook.isProbeInstrumented = true;
                     try (Fixture f = new Fixture(sql, "r", ints(0, 1, 2, 3), "p", ints(0, 1, 2), null, hook)) {
                         // The owner reaches the probe's frames once the rounds have frozen the build,
-                        // which tells a failure of the build from one of the copy or the probe.
+                        // which tells a failure of the build from one of the translation, the copy or
+                        // the probe.
                         AtomicBoolean isBuilt = new AtomicBoolean();
                         hook.onProbeFrames = () -> {
                             isBuilt.set(true);
@@ -1334,6 +1446,50 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                             Assert.assertEquals(0, f.factory.getAtom().getBuildKeyStagerSizeInBytes());
                         }
                         Assert.assertEquals(1, hook.probeWalks.get());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testParallelBuildNeedsThreadSafeFiltersOrWorkerCopies() throws Exception {
+        assertMemoryLeak(() -> {
+            useParallelBuild();
+            frameRows = 2;
+            createTables();
+            // The fixture hands over the build scan's filter without worker copies, which the planner
+            // gives every filter that is not thread safe. A thread-safe filter runs on the workers
+            // as it is; a regex holds a matcher, so the build stays on the owner.
+            final String[][] cases = {
+                    {"p.installed_kwp > 6", "installed_kwp > 6", "true"},
+                    {"p.country::VARCHAR ~ 'E.*'", "country::VARCHAR ~ 'E.*'", "false"}
+            };
+            for (String[] filter : cases) {
+                for (String aggregates : new String[]{AGGREGATES, SCALAR_AGGREGATES}) {
+                    final String sql = aggregates + INNER + " where " + filter[0];
+                    try (Fixture f = new Fixture(sql, "r", ints(0, 1, 2, 3), "p where " + filter[1], ints(0, 1, 2), null, null)) {
+                        assertBuiltInRounds(f, sql, Boolean.parseBoolean(filter[2]));
+                        // Fixture leaves filterUsedColumnIndexes null, so build pools fall back to full projection.
+                        try (RecordCursor cursor = f.getCursor()) {
+                            Assert.assertTrue(sql, cursor.hasNext());
+                            Assert.assertNull(sql, f.factory.getAtom().getBuildingStage().getBuildFilterContext().getOwnerMemoryPool().getProjection());
+                        }
+                    }
+                }
+            }
+            // So does an outer join's ON condition on the build alone, which the fixture hands over
+            // without worker copies and which its hook keeps from being thread safe.
+            for (String aggregates : new String[]{AGGREGATES, SCALAR_AGGREGATES}) {
+                final String sql = aggregates + OUTER + " and p.installed_kwp > 6";
+                final Hook hook = new Hook();
+                hook.buildOnFilterSql = "installed_kwp > 6";
+                try (Fixture f = new Fixture(sql, "r", ints(0, 1, 2, 3), "p", ints(0, 1, 2), null, hook)) {
+                    assertBuiltInRounds(f, sql, false);
+                    // Fixture leaves buildOnFilterColumns null, so build pools fall back to full projection.
+                    try (RecordCursor cursor = f.getCursor()) {
+                        Assert.assertTrue(sql, cursor.hasNext());
+                        Assert.assertNull(sql, f.factory.getAtom().getBuildingStage().getBuildFilterContext().getOwnerMemoryPool().getProjection());
                     }
                 }
             }
@@ -2101,11 +2257,12 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                         f.factory.getAtom().getPerWorkerLocks().setTestAcquireLatch(acquired);
                         AtomicLong buildBytes = new AtomicLong(-1);
                         // The first read builds. The limit tightens to what the frozen build charged
-                        // when the owner reaches the probe's frames, so the breach is a reducer's.
+                        // when the owner reaches the probe's frames, and the SYMBOL key translation that
+                        // follows charges, so the breach is a reducer's.
                         hook.onProbeFrames = () -> {
                             Assert.assertNotNull(f.factory.getAtom().getFrozenBuild());
                             buildBytes.set(tracker.getUsed());
-                            tracker.setLimit(tracker.getUsed());
+                            tracker.setLimit(tracker.getUsed() + translationBytes());
                         };
                         try (RecordCursor cursor = f.getRawCursor(); Reducers reducers = new Reducers()) {
                             cursor.hasNext();
@@ -2412,12 +2569,27 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
         return isSymbolKey ? "symbol" : isLongKey ? "long" : "int";
     }
 
+    // The bytes of the shared SYMBOL key cache over createTables()' r, whose 5 rows hold 3 key texts,
+    // at least one row per 256 texts: four bytes per text. INT and LONG keys translate nothing.
+    private long translationBytes() {
+        return isSymbolKey ? 3 * Integer.BYTES : 0;
+    }
+
     private static IntList ints(int... values) {
         IntList list = new IntList();
         for (int value : values) {
             list.add(value);
         }
         return list;
+    }
+
+    // Reads the fixture's first row, which builds, checks where the build ran, and then the results.
+    private static void assertBuiltInRounds(Fixture f, String sql, boolean isBuiltInRounds) throws Exception {
+        try (RecordCursor cursor = f.getCursor()) {
+            Assert.assertTrue(sql, cursor.hasNext());
+            Assert.assertEquals(sql, isBuiltInRounds, f.factory.getAtom().isBuiltInRounds());
+        }
+        f.assertResults(sql);
     }
 
     // True when the failure's stack passes through the given method of a class with this simple name.
@@ -2485,7 +2657,6 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
             return new AsyncFilterContext(configuration, resources, workers, 0, 0, 0);
         }
     }
-
 
     private static List<String> rows(RecordCursor cursor, RecordMetadata metadata) {
         List<String> rows = new ArrayList<>();
@@ -2694,6 +2865,9 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
         boolean isBuildInstrumented;
         // When set, the fixture wraps the probe scan in an ObservedProbeFactory.
         boolean isProbeInstrumented;
+        // When set, the fixture hands the factory this ON condition on the build alone, without
+        // worker copies, as the outer join's build ON filter.
+        String buildOnFilterSql;
         // Runs on the owner once an execution's build is frozen, before its payload copy and probes.
         volatile Runnable onProbeFrames;
         int buildFailAt;
@@ -2942,6 +3116,7 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
             HashJoinGroupByFunctions functions = null;
             AsyncFilterContext filterContext = null;
             AsyncFilterContext buildFilterContext = null;
+            Function buildOnFilter = null;
             try {
                 probeFactory = childFactory(probeSql);
                 final int where = buildSql.indexOf(" where ");
@@ -3039,6 +3214,10 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                             bindVarFunctions = new ObjList<>();
                         }
                         filterContext = filterContext(compiledFilter, bindVarMemory, bindVarFunctions, probeFilter, workerFilters, WORKERS);
+                        if (hook != null && hook.buildOnFilterSql != null) {
+                            ExpressionNode expression = compiler.testParseExpression(hook.buildOnFilterSql, QueryModel.FACTORY.newInstance());
+                            buildOnFilter = parser.parseFunction(expression, buildFactory.getMetadata(), sqlExecutionContext);
+                        }
                         RecordCursorFactory probeOwned = probeFactory;
                         RecordCursorFactory buildOwned = buildFactory;
                         AsyncFilterContext buildFiltersOwned = buildFilterContext;
@@ -3048,9 +3227,11 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                         buildFactory = null;
                         buildFilterContext = null;
                         functions = null;
+                        Function buildOnFilterOwned = buildOnFilter;
                         filterContext = null;
+                        buildOnFilter = null;
                         factory = new AsyncHashJoinGroupByRecordCursorFactory(engine, probeOwned, buildOwned, buildFiltersOwned,
-                                null, metadata, functionsOwned, filtersOwned,
+                                buildOnFilterOwned, metadata, functionsOwned, filtersOwned,
                                 isOuter, factoryWorkerCount);
                     }
                     queryFactory = new QueryProgress(engine.getQueryRegistry(), sql, factory);
@@ -3061,6 +3242,7 @@ public class AsyncHashJoinGroupByTest extends AbstractCairoTest {
                 Misc.free(functions);
                 Misc.free(filterContext);
                 Misc.free(buildFilterContext);
+                Misc.free(buildOnFilter);
             }
         }
 

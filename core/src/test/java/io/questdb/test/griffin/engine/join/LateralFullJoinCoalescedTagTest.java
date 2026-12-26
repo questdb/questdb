@@ -41,6 +41,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 
@@ -50,6 +51,15 @@ import org.junit.Test;
  * the native {@code CoalescedTag*JoinRecord} implementations.
  */
 public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testAllColumnTypesWithMatchedLeftOnlyRightOnlyAndNulls() throws Exception {

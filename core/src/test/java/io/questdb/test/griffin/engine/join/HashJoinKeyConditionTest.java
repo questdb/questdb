@@ -39,6 +39,7 @@ import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.ArrayList;
@@ -74,6 +75,15 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
     // 4; for m row 3 (k = 2), s row 14 (v 3) lies between 2 and 5. With m.y + 4 as the upper bound, m row 2 (y 5)
     // takes s rows 12 (v 9) and 13 (v 6) as well. The CASE keeps m.k < s.v < 7, s rows 11 and 13 for k = 1 and
     // s row 14 for k = 2; on m.y it keeps m.y < s.v < 7, which m row 2 (y 5) narrows to s row 13.
+    @Override
+    @Before
+    public void setUp() {
+        // The tests cover the serial light hash join key-condition pushdown, which the parallel
+        // hash join would replace.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
+
     @Test
     public void testBetweenAndCase() throws Exception {
         assertMemoryLeak(() -> {

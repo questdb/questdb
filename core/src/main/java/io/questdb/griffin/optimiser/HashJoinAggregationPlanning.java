@@ -73,12 +73,12 @@ import org.jetbrains.annotations.Nullable;
  * and is the input with the smaller row bound for an INNER join, see {@link OptimiserContext#rowBound}; when an
  * interval scan can change which input holds fewer rows, the decision also records the other build, which each
  * execution may pick. A build that holds no more rows than its probe sizes its key table by its rows, and its scans
- * keep the row counts under which it does, see {@link OperatorPlanning#keepBuildSide}. The filters between the
+ * keep the row counts under which it does, see {@link JoinOperatorPlanning#keepBuildSide}. The filters between the
  * aggregate and the join run as the ordinary plan runs them: a runtime constant that gates the join gates both inputs
  * once per execution, every other filter runs over the joined rows, and an outer join's ON condition on the build alone
  * runs over the build rows.
  */
-final class HashJoinAggregationPlanning implements Mutable {
+public final class HashJoinAggregationPlanning implements Mutable {
     // The fused operator reads page frames in parallel where the ordinary plan hashes and probes on one thread the rows an
     // index selects. Over 10 million rows, 4 workers caught up with an index that left the ordinary plan one row in 100.
     private static final int FRAME_ROWS_PER_INDEXED_ROW = 32;
@@ -197,7 +197,7 @@ final class HashJoinAggregationPlanning implements Mutable {
      * more than compare columns, constants and bind variables, and reads a variable-size column or passes a
      * variable-size value it computes to anything but a comparison.
      */
-    private static boolean isExpensive(BoundExpression expression) {
+    public static boolean isExpensive(BoundExpression expression) {
         if (isCheap(expression)) {
             return false;
         }
@@ -274,7 +274,7 @@ final class HashJoinAggregationPlanning implements Mutable {
      * True when the workers can evaluate the expression in parallel within one execution: it supports parallelism, is
      * stable within the execution and reads neither a sub-query nor an outer column.
      */
-    private static boolean isParallelStable(BoundExpression expression) {
+    public static boolean isParallelStable(BoundExpression expression) {
         return (expression.getFunctionFlags() & (BoundExpression.NO_PARALLELISM | BoundExpression.STABLE_WITHIN_EXECUTION))
                 == BoundExpression.STABLE_WITHIN_EXECUTION && expression.walk(PARALLEL_STABLE);
     }
@@ -408,7 +408,7 @@ final class HashJoinAggregationPlanning implements Mutable {
     /**
      * The fusion that builds the input on {@code side}, or null when one of its keys, aggregates or filters keeps the
      * ordinary plan. The row count of the table {@code slaveRowScan} reads gives {@code slaveRows}, see
-     * {@link OperatorPlanning#keepBuildSide}.
+     * {@link JoinOperatorPlanning#keepBuildSide}.
      */
     private HashJoinAggregation orientation(
             AggregatePlan aggregate,
@@ -608,7 +608,7 @@ final class HashJoinAggregationPlanning implements Mutable {
      * The table scan of a frame source, read directly or under a filter, or the open read of a guarded read whose two
      * reads each serve whole page frames, see {@link #isFrameReadPair}; null for any other plan.
      */
-    static ScanPlan frameScan(LogicalPlan source) {
+    public static ScanPlan frameScan(LogicalPlan source) {
         return switch (source) {
             case ScanPlan scan -> scan;
             case FilterPlan filter when filter.getChild() instanceof ScanPlan scan -> scan;
@@ -622,7 +622,7 @@ final class HashJoinAggregationPlanning implements Mutable {
      * folded or gating filter, or those under the parallel filter it steals; null when it can read neither, as for an
      * access path other than page frames, whose frames the fused operator cannot read, and a scan a filter empties.
      */
-    static HashJoinAggregation.InputRead inputRead(LogicalPlan source) {
+    public static HashJoinAggregation.InputRead inputRead(LogicalPlan source) {
         final ScanPlan scan = frameScan(source);
         if (scan == null || scan.getAccessPath() != ScanPlan.AccessPath.PAGE_FRAMES || scan.getLimitLo() != null || scan.getLimitHi() != null) {
             return null;

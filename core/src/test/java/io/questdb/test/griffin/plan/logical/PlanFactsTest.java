@@ -49,6 +49,7 @@ import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
+import io.questdb.griffin.plan.logical.PlanFactRecorder;
 import io.questdb.griffin.plan.logical.PlanFacts;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.PlanStage;
@@ -468,6 +469,7 @@ public class PlanFactsTest extends AbstractCairoTest {
         assertUndecided(step::getTimeFrameScan, "JoinInput.timeFrameScan");
         assertUndecided(step::getBuildSide, "JoinInput.buildSide");
         assertUndecided(step::getBuildSideRule, "JoinInput.buildSideRule");
+        assertUndecided(step::isTrialBuildPossible, "JoinInput.isTrialBuildPossible");
         assertUndecided(step::getFilterAlgorithm, "JoinInput.filterAlgorithm");
         assertUndecided(step::getJoinedRowFilter, "JoinInput.joinedRowFilter");
         assertUndecided(step::getMatchFilter, "JoinInput.matchFilter");
@@ -486,26 +488,49 @@ public class PlanFactsTest extends AbstractCairoTest {
         Assert.assertEquals(0, step.getKeyTableReads());
         Assert.assertNull(step.getBuildSide());
         Assert.assertNull(step.getBuildSideRule());
+        Assert.assertFalse(step.isTrialBuildPossible());
         step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
         assertUndecided(step::getBuildSide, "JoinInput.buildSide");
         assertUndecided(step::getBuildSideRule, "JoinInput.buildSideRule");
+        assertUndecided(step::isTrialBuildPossible, "JoinInput.isTrialBuildPossible");
         step.setBuildSide(BuildSide.SMALLER);
         Assert.assertEquals(BuildSide.SMALLER, step.getBuildSide());
         Assert.assertNull(step.getBuildSideRule());
+        Assert.assertFalse(step.isTrialBuildPossible());
         final BuildSideRule rule = new BuildSideRule(new TableRowCountProbe(), Long.MAX_VALUE, true, true, null, 2, false, true);
-        step.setBuildSide(BuildSide.SLAVE, rule);
+        step.setBuildSide(BuildSide.SLAVE, rule, false);
+        Assert.assertFalse(step.isTrialBuildPossible());
+        final PlanFactRecorder fixedFacts = new PlanFactRecorder();
+        fixedFacts.record(step);
+        step.setBuildSide(BuildSide.SLAVE, rule, true);
         Assert.assertEquals(BuildSide.SLAVE, step.getBuildSide());
         Assert.assertSame(rule, step.getBuildSideRule());
-        // a decision that pins the master side drops the rule, so execution keeps the master's order
+        Assert.assertTrue(step.isTrialBuildPossible());
+        final PlanFactRecorder switchingFacts = new PlanFactRecorder();
+        switchingFacts.record(step);
+        Assert.assertEquals("isTrialBuildPossible", switchingFacts.firstDifference(fixedFacts));
+        // a decision that pins the master side drops the rule, so execution keeps the master's order, and with it
+        // the switch to hashing the master
         step.setBuildSide(BuildSide.FIXED_MASTER);
         Assert.assertNull(step.getBuildSideRule());
-        step.setBuildSide(BuildSide.MASTER, rule);
+        Assert.assertFalse(step.isTrialBuildPossible());
+        step.setBuildSide(BuildSide.MASTER, rule, true);
         step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
         assertUndecided(step::getBuildSideRule, "JoinInput.buildSideRule");
-        step.setBuildSide(BuildSide.SLAVE, rule);
+        assertUndecided(step::isTrialBuildPossible, "JoinInput.isTrialBuildPossible");
+        step.setAlgorithm(JoinInput.Algorithm.HASH);
+        Assert.assertFalse(step.isTrialBuildPossible());
+        step.setAlgorithm(JoinInput.Algorithm.LIGHT_HASH);
+        step.setBuildSide(BuildSide.SLAVE, rule, true);
         step.clear();
         assertUndecided(step::getBuildSide, "JoinInput.buildSide");
         assertUndecided(step::getBuildSideRule, "JoinInput.buildSideRule");
+        assertUndecided(step::isTrialBuildPossible, "JoinInput.isTrialBuildPossible");
+        final PlanFactRecorder clearedFacts = new PlanFactRecorder();
+        clearedFacts.record(step);
+        final PlanFactRecorder newFacts = new PlanFactRecorder();
+        newFacts.record(JoinInput.FACTORY.newInstance());
+        Assert.assertNull(clearedFacts.firstDifference(newFacts));
     }
 
     @Test

@@ -74,6 +74,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestTimestampType;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -152,6 +153,9 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Override
     public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
         setProperty(PropertyKey.CAIRO_SQL_WINDOW_CACHED_LIGHT_ENABLED, Boolean.toString(this.isCacheLightWindowEnabled));
         super.setUp();
         enableCompositePartitionRandomisation(generateRandom(LOG));
@@ -22155,6 +22159,39 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             10\t3\t3\t3
                             20\t1\t1\t1
                             30\t2\t2\t2
+                            """);
+        });
+    }
+
+    @Test
+    public void testWindowFunctionOverJoinNamedAfterRenamedInputColumn() throws Exception {
+        // Both join sides have a c3 column. The window takes the name c31, since c3 is taken, and the
+        // window's input renames the right-hand c3 to a unique name too, which must not be c31
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ta (k INT, c3 INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE tb (k INT, c3 INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ta VALUES (1, 10, '2024-01-01T00:00:00.000000Z'), (2, 20, '2024-01-01T01:00:00.000000Z')");
+            execute("INSERT INTO tb VALUES (1, 100, '2024-01-01T00:00:00.000000Z'), (2, 200, '2024-01-01T01:00:00.000000Z')");
+            assertQuery("SELECT b.c3 AS c1, sum(b.c3) OVER () AS c3 FROM ta a JOIN tb b ON a.k = b.k ORDER BY a.ts")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            c1\tc3
+                            100\t300.0
+                            200\t300.0
+                            """);
+            assertQuery("""
+                    SELECT a.ts, b.c3 AS c1, sum(a.c3) OVER (ORDER BY a.ts) AS c2, dense_rank() OVER () AS c3
+                    FROM ta a JOIN tb b ON a.k = b.k
+                    ORDER BY a.ts
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .returns("""
+                            ts\tc1\tc2\tc3
+                            2024-01-01T00:00:00.000000Z\t100\t10.0\t1
+                            2024-01-01T01:00:00.000000Z\t200\t30.0\t1
                             """);
         });
     }

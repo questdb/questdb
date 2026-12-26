@@ -208,6 +208,33 @@ public class AsyncFilterContext extends AsyncFilter implements Mutable {
     }
 
     /**
+     * Filters the frame, see
+     * {@link AsyncFilter#filterFrameRows(int, PageFrameMemory, PageFrameMemoryRecord, PageFrameAddressCache, DirectLongList, DirectLongList, DirectLongList, long)},
+     * into {@code filteredRows} with the column address lists of {@code slotId}, for a caller that keeps the rows past
+     * the slot's next frame, such as a task's own list, and that updates the slot's selectivity statistics itself, by
+     * the rows it passes on rather than those the filter keeps.
+     */
+    public long filterFrame(
+            int slotId,
+            PageFrameMemory frameMemory,
+            PageFrameMemoryRecord record,
+            PageFrameAddressCache pageAddressCache,
+            DirectLongList filteredRows,
+            long frameRowCount
+    ) {
+        return filterFrameRows(
+                slotId,
+                frameMemory,
+                record,
+                pageAddressCache,
+                getDataAddresses(slotId),
+                getAuxAddresses(slotId),
+                filteredRows,
+                frameRowCount
+        );
+    }
+
+    /**
      * The aux column addresses the compiled filter of {@code slotId} reads, null without a compiled filter.
      */
     public DirectLongList getAuxAddresses(int slotId) {
@@ -261,12 +288,21 @@ public class AsyncFilterContext extends AsyncFilter implements Mutable {
     }
 
     public void initMemoryPools(PageFrameAddressCache pageFrameAddressCache, MemoryTracker memoryTracker, ParquetDecodeHint ownerHint) {
+        initMemoryPools(pageFrameAddressCache, memoryTracker, ownerHint, null);
+    }
+
+    public void initMemoryPools(
+            PageFrameAddressCache pageFrameAddressCache,
+            MemoryTracker memoryTracker,
+            ParquetDecodeHint ownerHint,
+            @Nullable IntHashSet projection
+    ) {
         ownerMemoryPool.setMemoryTracker(memoryTracker);
-        ownerMemoryPool.of(pageFrameAddressCache, ownerHint);
+        ownerMemoryPool.of(pageFrameAddressCache, ownerHint, projection);
         for (int i = 0, n = perWorkerMemoryPools.size(); i < n; i++) {
             final PageFrameMemoryPool pool = perWorkerMemoryPools.getQuick(i);
             pool.setMemoryTracker(memoryTracker);
-            pool.of(pageFrameAddressCache, ParquetDecodeHint.MONOTONIC);
+            pool.of(pageFrameAddressCache, ParquetDecodeHint.MONOTONIC, projection);
         }
     }
 

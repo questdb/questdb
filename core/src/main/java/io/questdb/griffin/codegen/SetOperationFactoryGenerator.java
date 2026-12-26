@@ -496,7 +496,11 @@ final class SetOperationFactoryGenerator {
                     );
                 }
                 frame.commitResources(mark);
-                return new UnionAllRecordCursorFactory(metadata, factoryA, factoryB, castFunctionsA, castFunctionsB);
+                final UnionAllRecordCursorFactory union = new UnionAllRecordCursorFactory(metadata, factoryA, factoryB, castFunctionsA, castFunctionsB);
+                // The union returns every row it reads, from the first branch until it runs out, then from the second.
+                codeGenerator.addLimitBoundedInput(union, factoryA);
+                codeGenerator.addLimitBoundedInput(union, factoryB);
+                return union;
             }
 
             final SetRecordCursorFactoryConstructor constructor = switch (operation) {

@@ -53,8 +53,13 @@ import io.questdb.griffin.engine.ExplainPlanFactory;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
+import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.ConditionalFilterRecordCursorFactory;
 import io.questdb.griffin.engine.table.MasterSuffixRows;
+import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
+import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
+import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
+import io.questdb.griffin.engine.union.UnionSymbolCastRecordCursorFactory;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -118,6 +123,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final FilterFactoryGenerator filterGenerator;
     private final FunctionInstantiator functionInstantiator;
     private final ObjList<GenerationFrame> generationFrames = new ObjList<>();
+    // The inputs whose rows a LIMIT over their owner bounds, and their owners, paired by index: the master of an ASOF or
+    // LT join, which reads one row of it per row it returns, and each branch of a UNION ALL, which returns every row it
+    // reads; see collectRowBoundedJoins(). They hold the factories of the generation under way, and the outermost
+    // generate() clears them as it returns or fails, once it marked the joins whose rows are the query's own.
+    private final ObjList<RecordCursorFactory> limitBoundedInputOwners = new ObjList<>();
+    private final ObjList<RecordCursorFactory> limitBoundedInputs = new ObjList<>();
     private final MemoryCARW jitIRMem;
     private final JoinFactoryGenerator joinGenerator;
     private final LatestByFactoryGenerator latestByGenerator;
@@ -166,7 +177,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             this.aggregateGenerator = new AggregateFactoryGenerator(configuration, this, filterGenerator,
                     functionInstantiator, asm, entityColumnFilter, reduceTaskFactory);
             this.joinGenerator = new JoinFactoryGenerator(configuration, this, filterGenerator, functionInstantiator, asm,
-                    entityColumnFilter, reduceTaskFactory, temporaries.sink, temporaries.ids, temporaries.indexes);
+                    entityColumnFilter, reduceTaskFactory, expressionRewriter, temporaries.sink, temporaries.ids, temporaries.indexes);
             this.latestByGenerator = new LatestByFactoryGenerator(configuration, this, asm, temporaries.longs);
             this.projectionGenerator = new ProjectionFactoryGenerator(functionInstantiator, characterStore);
             this.scanGenerator = new ScanFactoryGenerator(configuration, filterGenerator, latestByGenerator, functionInstantiator,
@@ -236,6 +247,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         peakFrameCount = Math.max(peakFrameCount, usedFrameCount);
         generationDepth = 0;
         usedFrameCount = 0;
+        limitBoundedInputOwners.clear();
+        limitBoundedInputs.clear();
         failure = Misc.clearBestEffort(failure, joinGenerator);
         failure = Misc.clearBestEffort(failure, filterGenerator);
         return failure;
@@ -260,7 +273,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             frame.clear();
             projectionGenerator.setReferenceCounts(frame, root.getOutput(), 1);
             projectionGenerator.collectColumnReferenceCounts(frame, root);
-            return frame.claimedTree(generate(frame, root, executionContext));
+            final RecordCursorFactory factory = frame.claimedTree(generate(frame, root, executionContext));
+            if (generationDepth == 1) {
+                markClientRowSource(factory);
+            }
+            return factory;
         } catch (Throwable th) {
             Misc.free(frame, th);
             throw th;
@@ -271,7 +288,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     root.unfreezePhysicalProperties();
                 }
             } finally {
-                generationDepth--;
+                if (--generationDepth == 0) {
+                    limitBoundedInputOwners.clear();
+                    limitBoundedInputs.clear();
+                }
             }
         }
     }
@@ -330,6 +350,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     @TestOnly
     public int getGenerationFrameCount() {
         return generationFrames.size();
+    }
+
+    @TestOnly
+    public int getLimitBoundedInputCount() {
+        return limitBoundedInputs.size();
     }
 
     @TestOnly
@@ -681,12 +706,71 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 if (limit.getApplication() == LimitPlan.Application.INPUT) {
                     return base;
                 }
-                return new LimitRecordCursorFactory(base, instantiateLimit(limit, base, executionContext), null);
+                final LimitBounds bounds = instantiateLimit(limit, base, executionContext);
+                return new LimitRecordCursorFactory(base, bounds, null, collectRowBoundedJoins(base));
             }
             default -> {
                 final IllegalStateException failure = new IllegalStateException("unknown logical operation");
                 Misc.free(base, failure);
                 throw failure;
+            }
+        }
+    }
+
+    /**
+     * The parallel hash joins whose rows bound the rows of the given factory: the joins that a walk from the factory
+     * reaches through factories that read at most one row of their input per row they return, so that the factory's
+     * first n rows need at most the first n rows of each. Null when the walk reaches none. Projections, the SYMBOL casts
+     * over a union and runtime-constant gates read their base's rows one for one, or none; the master of an ASOF or LT
+     * join and the branches of a UNION ALL are inputs that their owners read so, see {@link #addLimitBoundedInput}. Any
+     * other factory, such as a sort, a filter, a GROUP BY or a LIMIT, may read more rows of its input than it returns,
+     * and ends the walk, as a parallel hash join does. A LIMIT over the factory and the rows that the client reads first
+     * reach the same joins, see {@link LimitRecordCursorFactory} and {@link #markClientRowSource}.
+     */
+    @Nullable ObjList<AsyncHashJoinRecordCursorFactory> collectRowBoundedJoins(RecordCursorFactory factory) {
+        // The walk keeps the inputs it has yet to visit, the branches of a UNION ALL, in a list.
+        ObjList<AsyncHashJoinRecordCursorFactory> joins = null;
+        ObjList<RecordCursorFactory> pendingInputs = null;
+        RecordCursorFactory current = factory;
+        while (current != null) {
+            if (current instanceof SelectedRecordCursorFactory
+                    || current instanceof VirtualRecordCursorFactory
+                    || current instanceof UnionSymbolCastRecordCursorFactory
+                    || current instanceof RuntimeConstGateRecordCursorFactory) {
+                current = current.getBaseFactory();
+                continue;
+            }
+            if (current instanceof AsyncHashJoinRecordCursorFactory join) {
+                if (joins == null) {
+                    joins = new ObjList<>();
+                }
+                joins.add(join);
+            } else {
+                for (int i = 0, n = limitBoundedInputOwners.size(); i < n; i++) {
+                    if (limitBoundedInputOwners.getQuick(i) == current) {
+                        if (pendingInputs == null) {
+                            pendingInputs = new ObjList<>();
+                        }
+                        pendingInputs.add(limitBoundedInputs.getQuick(i));
+                    }
+                }
+            }
+            current = pendingInputs != null && pendingInputs.size() > 0 ? pendingInputs.popLast() : null;
+        }
+        return joins;
+    }
+
+    /**
+     * Marks the parallel hash joins whose rows bound the query's first rows, see
+     * {@link AsyncHashJoinRecordCursorFactory#markClientRowSource()}: the joins that {@link #collectRowBoundedJoins}
+     * reaches from the query's factory, as a LIMIT of the query would reach them. The rows that the client reads first
+     * then bound the rows that each join's first window may need.
+     */
+    private void markClientRowSource(RecordCursorFactory factory) {
+        final ObjList<AsyncHashJoinRecordCursorFactory> joins = collectRowBoundedJoins(factory);
+        if (joins != null) {
+            for (int i = 0, n = joins.size(); i < n; i++) {
+                joins.getQuick(i).markClientRowSource();
             }
         }
     }
@@ -842,6 +926,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             throw failure;
         }
         return leaf;
+    }
+
+    /**
+     * Records an input whose owner reads at most one row of it per row the owner returns, so that a LIMIT over the
+     * owner, or the rows that the client reads first, bounds the input's rows; see {@link #collectRowBoundedJoins}.
+     */
+    void addLimitBoundedInput(RecordCursorFactory owner, RecordCursorFactory input) {
+        limitBoundedInputOwners.add(owner);
+        limitBoundedInputs.add(input);
     }
 
     /**
