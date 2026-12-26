@@ -309,47 +309,56 @@ public class LiveViewRegistry implements QuietCloseable {
      * {@link #getViewsForBaseTable} reader never observes the two maps torn apart. The fan-out
      * list holds instances, not names, so it needs no update.
      * <p>
-     * Both branches republish the {@link #allViews} snapshot after the re-key, even though the
-     * rename moves one instance between two keys and so leaves the snapshot's contents unchanged.
-     * The re-key is a {@code remove} followed by a {@code put}, and the gap between them is not
-     * covered by anything {@link #republishViews} respects: a concurrent registration or removal
-     * over a <em>different</em> base table takes a different fan-out lock, so its rebuild can run
-     * inside the gap and publish a list missing this instance. Without a republish here that list
-     * is the durable one, and the instance drops out of {@code live_views()}, out of
-     * {@link #getShardedViews}, and out of the {@link #clear()} free loop that closes instances at
-     * engine teardown. Republishing after the {@code put} makes this thread's rebuild the last one
-     * ordered on the monitor, which heals it.
+     * Both branches hold the {@code this} monitor across the {@code remove}, token/name update,
+     * {@code put}, and {@link #republishViews()} sequence (inside the base-table fan-out write lock
+     * for non-stub views, lock order {@code DepList.writeLock -> this}; no method acquires a
+     * {@code DepList} lock while holding {@code this}). Because {@link #republishViews()} acquires
+     * the same monitor, a concurrent registration or removal over a <em>different</em> base table
+     * cannot rebuild {@link #allViews} inside the remove/put gap and publish a snapshot missing
+     * this instance, which would otherwise drop the instance out of {@code live_views()},
+     * {@link #getShardedViews}, {@link #clear()}, and directory-based lookups during a concurrent
+     * drop.
      *
      * @return the renamed instance, or {@code null} when no view is registered under
      * {@code oldName}
      */
     public LiveViewInstance renameView(CharSequence oldName, TableToken updatedToken) {
         final LiveViewInstance instance = viewsByName.get(oldName);
-        if (instance == null) {
+        if (instance == null || instance.isDropped()) {
             return null;
         }
         final LiveViewDefinition definition = instance.getDefinition();
         if (definition == null) {
             // A definition-less load-failure stub only ever lived in the name map
-            // (registerStubView), so there is no fan-out list to lock.
-            viewsByName.remove(oldName);
-            instance.updateToken(updatedToken);
-            viewsByName.put(updatedToken.getTableName(), instance);
-            republishViews();
-            return instance;
+            // (registerStubView), so there is no fan-out list to lock. Synchronize with
+            // republishViews() so neither a concurrent drop nor a snapshot rebuild can
+            // observe the gap between remove and put, or resurrect a dropped stub.
+            synchronized (this) {
+                if (instance.isDropped() || !viewsByName.remove(oldName, instance)) {
+                    return null;
+                }
+                instance.updateToken(updatedToken);
+                viewsByName.put(updatedToken.getTableName(), instance);
+                republishViews();
+                return instance;
+            }
         }
         final DepList list = viewsByBaseTable.computeIfAbsent(definition.getBaseTableName(), createDepList);
         list.lockForWrite();
         try {
-            viewsByName.remove(oldName);
-            instance.updateToken(updatedToken);
-            definition.updateViewName(updatedToken.getTableName());
-            viewsByName.put(updatedToken.getTableName(), instance);
+            synchronized (this) {
+                if (instance.isDropped() || !viewsByName.remove(oldName, instance)) {
+                    return null;
+                }
+                instance.updateToken(updatedToken);
+                definition.updateViewName(updatedToken.getTableName());
+                viewsByName.put(updatedToken.getTableName(), instance);
+                republishViews();
+                return instance;
+            }
         } finally {
             list.unlockAfterWrite();
         }
-        republishViews();
-        return instance;
     }
 
     /**

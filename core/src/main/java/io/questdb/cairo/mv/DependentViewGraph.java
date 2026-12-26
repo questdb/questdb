@@ -233,7 +233,7 @@ public class DependentViewGraph implements Mutable {
             final ObjList<TableToken> list = dependents.lockForWrite();
             try {
                 for (int i = 0, n = list.size(); i < n; i++) {
-                    if (list.get(i).equals(liveViewToken)) {
+                    if (Chars.equalsIgnoreCase(list.get(i).getDirName(), liveViewToken.getDirName())) {
                         list.remove(i);
                         break;
                     }
@@ -271,10 +271,10 @@ public class DependentViewGraph implements Mutable {
     /**
      * Swaps a renamed live view's token in its base's dependent list. The graph caches no LV
      * definition (see {@link #addLiveView}), so the base table name comes from the caller.
-     * {@link TableToken#equals} compares the table name too, so a list entry left on the old
-     * name would make {@link #removeLiveView} silently miss on a later drop and leave the LV
-     * dangling in {@link #orderByDependentViews} forever. Idempotent - a missing entry is
-     * ignored, mirroring the mat-view path.
+     * Although {@link #removeLiveView} matches by directory name, keeping the stored token
+     * updated ensures callers of {@link #getDependentViews} and {@link #orderByDependentViews}
+     * observe the view's current name rather than its stale pre-rename name. Idempotent - a
+     * missing entry is ignored, mirroring the mat-view path.
      */
     public void updateLiveViewToken(@NotNull TableToken updatedToken, @NotNull CharSequence baseTableName) {
         synchronized (this) {

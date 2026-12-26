@@ -91,24 +91,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
-import java.util.function.Supplier;
 
 import static io.questdb.cairo.TableUtils.TABLE_EXISTS;
 import static io.questdb.cairo.TableUtils.TABLE_RESERVED;
+import static io.questdb.test.tools.TestUtils.assertDurabilityPoisoned;
 import static org.junit.Assert.*;
 
 public class CairoEngineTest extends AbstractCairoTest {
 
-    private static Path otherPath = new Path();
-    private static Path path = new Path();
-
-    public static void assertDurabilityPoisoned(Supplier<? extends AutoCloseable> acquire) throws Exception {
-        try (AutoCloseable ignored = acquire.get()) {
-            Assert.fail("expected CairoError on durability-poisoned engine");
-        } catch (CairoError expected) {
-            TestUtils.assertContains(expected.getMessage(), "engine is poisoned by a failed durability barrier");
-        }
-    }
+    private static Path otherPath;
+    private static Path path;
 
     @BeforeClass
     public static void setUpStatic() throws Exception {

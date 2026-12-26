@@ -26,9 +26,9 @@ package io.questdb;
 
 public interface ConfigPropertyValue {
     int VALUE_SOURCE_CONF = 1;
-    int VALUE_SOURCE_COORDINATOR = 4;
     int VALUE_SOURCE_DEFAULT = 0;
     int VALUE_SOURCE_ENV = 2;
+    int VALUE_SOURCE_EXTERNAL = 4;
     int VALUE_SOURCE_FILE = 3;
 
     String getValue();
@@ -42,7 +42,8 @@ public interface ConfigPropertyValue {
 
     /**
      * Human-readable source label reported by {@code SHOW PARAMETERS}
-     * ({@code default}, {@code conf}, {@code env}, {@code file}, or {@code coordinator:<scope>}).
+     * ({@code default}, {@code conf}, {@code env}, {@code file}, {@code external},
+     * or a custom label provided by an external configuration source).
      */
     default CharSequence getValueSourceName() {
         return switch (getValueSource()) {
@@ -50,7 +51,7 @@ public interface ConfigPropertyValue {
             case VALUE_SOURCE_CONF -> "conf";
             case VALUE_SOURCE_ENV -> "env";
             case VALUE_SOURCE_FILE -> "file";
-            case VALUE_SOURCE_COORDINATOR -> "coordinator";
+            case VALUE_SOURCE_EXTERNAL -> "external";
             default -> "unknown";
         };
     }
@@ -58,9 +59,8 @@ public interface ConfigPropertyValue {
     boolean isDynamic();
 
     /**
-     * Returns {@code true} when this value originated from a write-only secret plane (such as
-     * coordinator {@code node_secrets}) and must be masked in {@code SHOW PARAMETERS} regardless
-     * of {@link ConfigPropertyKey#isSensitive()}.
+     * Returns {@code true} when this value originated from a secret source and must be
+     * masked in {@code SHOW PARAMETERS} regardless of {@link ConfigPropertyKey#isSensitive()}.
      */
     default boolean isSensitive() {
         return false;

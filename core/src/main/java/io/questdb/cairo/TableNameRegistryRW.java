@@ -237,12 +237,12 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         String newTableNameStr = Chars.toString(newName);
         TableToken renamedTableToken = tableToken.renamed(newTableNameStr);
 
-        if (tableNameToTableTokenMap.putIfAbsent(newTableNameStr, renamedTableToken) == null) {
-            if (renameToNew(tableToken, renamedTableToken)) {
+        if (tableNameToTableTokenMap.putIfAbsent(newTableNameStr, LOCKED_TOKEN) == null) {
+            if (renameToNew(tableToken, renamedTableToken, true)) {
                 return renamedTableToken;
             } else {
-                // Already renamed by another thread. Revert new name reservation.
-                tableNameToTableTokenMap.remove(newTableNameStr, renamedTableToken);
+                // Already renamed or dropped by another thread. Revert new name reservation.
+                tableNameToTableTokenMap.remove(newTableNameStr, LOCKED_TOKEN);
                 throw CairoException.tableDoesNotExist(oldName);
             }
         } else {
@@ -252,7 +252,7 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
 
     @Override
     public void rename(TableToken oldToken, TableToken newToken) {
-        renameToNew(oldToken, newToken);
+        renameToNew(oldToken, newToken, false);
     }
 
     @Override
@@ -260,24 +260,46 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         tableNameToTableTokenMap.remove(tableToken.getTableName(), LOCKED_TOKEN);
     }
 
-    private boolean renameToNew(TableToken oldToken, TableToken newToken) {
-        // Mark the old name as about to be released, do not release the new name in
-        // the map before it is logged in name store file.
+    private boolean renameToNew(TableToken oldToken, TableToken newToken, boolean publishNewName) {
+        // Mark the old name as about to be released, do not release the old name or publish
+        // the new name in the map before the change is logged in the name store file.
         if (tableNameToTableTokenMap.replace(oldToken.getTableName(), oldToken, LOCKED_DROP_TOKEN)) {
-            // Log the change in the name store file.
-            nameStore.logDropTable(oldToken);
-            nameStore.logAddTable(newToken);
+            boolean committed = false;
+            try {
+                // Log the change in the name store file.
+                nameStore.logDropTable(oldToken);
+                nameStore.logAddTable(newToken);
+                committed = true;
 
-            // Update the reverse map.
-            dirNameToTableTokenMap.put(newToken.getDirName(), ReverseTableMapItem.of(newToken));
+                // Update the metadata cache before publishing the new token so a concurrent
+                // dropTable(newToken) cannot run metadataRW.dropTable(newToken) ahead of
+                // metadataRW.renameTable(oldToken, newToken) and leave a stale cache entry.
+                try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
+                    metadataRW.renameTable(oldToken, newToken);
+                }
+            } finally {
+                if (committed) {
+                    // The durable registry already records oldName dropped and newName added,
+                    // so finish updating the in-memory maps even if metadataRW.renameTable threw;
+                    // otherwise oldName, newName, and dirNameToTableTokenMap stay stranded.
+                    dirNameToTableTokenMap.put(newToken.getDirName(), ReverseTableMapItem.of(newToken));
 
-            // Release the new name in the map.
-            boolean removed = tableNameToTableTokenMap.remove(oldToken.getTableName(), LOCKED_DROP_TOKEN);
-            assert removed;
+                    if (publishNewName) {
+                        boolean published = tableNameToTableTokenMap.replace(newToken.getTableName(), LOCKED_TOKEN, newToken);
+                        assert published;
+                    }
 
-            try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
-                // Save the new name in the table dir.
-                metadataRW.renameTable(oldToken, newToken);
+                    // Release the old name in the map.
+                    boolean removed = tableNameToTableTokenMap.remove(oldToken.getTableName(), LOCKED_DROP_TOKEN);
+                    assert removed;
+                } else {
+                    // Failed before the durable rename committed: restore oldName and release
+                    // newName's reservation so neither name is stranded in a locked state.
+                    tableNameToTableTokenMap.replace(oldToken.getTableName(), LOCKED_DROP_TOKEN, oldToken);
+                    if (publishNewName) {
+                        tableNameToTableTokenMap.remove(newToken.getTableName(), LOCKED_TOKEN);
+                    }
+                }
             }
 
             return true;
