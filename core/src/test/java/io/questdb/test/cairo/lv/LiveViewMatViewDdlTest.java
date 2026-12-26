@@ -52,10 +52,12 @@ import org.junit.Test;
  * <p>
  * A seal of a view partition, which Enterprise's storage policy writes into the view's WAL, makes the partition
  * read-only and leaves the live views active: they follow the view's rows, which keep the sealed partition as it
- * was, also when a refresh's commit holds rows for it that the WAL apply skips. A FULL refresh of a view with a
- * read-only partition does not truncate the view, so it leaves the live views active too, and they follow the
- * replace commits that rebuild the view. The tests seal a partition the way Enterprise does: this class's engine
- * applies a downstream WAL event by setting the partition's read-only flag, as {@code MatViewSealedZoneTest} does.
+ * was, also when a refresh's commit holds rows for it that the WAL apply skips. A FULL refresh without REFRESH LIMIT
+ * truncates the view, clearing its writable partitions and keeping the read-only ones; because the truncate is the
+ * rebuild half of a full refresh, it invalidates the live views. With REFRESH LIMIT, a FULL refresh does not truncate
+ * the view, so the live views stay active and follow the replace commits. The tests seal a partition the way
+ * Enterprise does: this class's engine applies a downstream WAL event by setting the partition's read-only flag, as
+ * {@code MatViewSealedZoneTest} does.
  * <p>
  * The live views sum a column over the current and the three preceding buckets of a key, so expected rows are
  * running sums of the view's buckets.
@@ -335,11 +337,71 @@ public class LiveViewMatViewDdlTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testFullRefreshKeepingSealedPartitionKeepsLiveViewsActive() throws Exception {
-        // A FULL refresh does not truncate a view with a read-only partition: it rebuilds the writable partitions
-        // through replace commits, which also remove the view rows that the base no longer holds. No TRUNCATE reaches
-        // the view's WAL, so the live views stay active; they follow the replace commits, removals included, and end
-        // on the view's rows, the sealed day's among them.
+    public void testFullRefreshWithRefreshLimitAndSealedPartitionKeepsLiveViewsActive() throws Exception {
+        // With REFRESH LIMIT set, a FULL refresh does not truncate the view, so the live views stay active and follow
+        // the replace commits while the sealed day keeps its rows.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createViewAndLiveViews();
+            execute("ALTER MATERIALIZED VIEW mvbase SET REFRESH LIMIT 30 DAYS");
+            drainWalAndMatViewQueues();
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                insertFiveBuckets(job);
+                seal("2026-01-02");
+                driveRefreshToQuiescence(job);
+
+                // base drops 2026-01-02 (sealed) and updates 2026-01-03; 2026-01-01 stays in base
+                execute("ALTER TABLE base DROP PARTITION LIST '2026-01-02'");
+                execute("INSERT INTO base VALUES ('2026-01-03T05:00:00.000000Z', 'a', 100.0, 1000.0)");
+                drainWalQueue();
+                execute("REFRESH MATERIALIZED VIEW mvbase FULL");
+                drainWalAndMatViewQueues();
+                driveRefreshToQuiescence(job);
+
+                assertLiveViewStatus("active", "", "active", "");
+                assertQuery("mvbase ORDER BY ts").noLeakCheck().timestamp("ts").expectSize().returns("""
+                        ts\tk\tsv\tsw
+                        2026-01-01T00:00:00.000000Z\ta\t1.0\t10.0
+                        2026-01-01T01:00:00.000000Z\ta\t2.0\t20.0
+                        2026-01-02T00:00:00.000000Z\ta\t3.0\t30.0
+                        2026-01-02T01:00:00.000000Z\ta\t4.0\t40.0
+                        2026-01-03T00:00:00.000000Z\ta\t5.0\t50.0
+                        2026-01-03T05:00:00.000000Z\ta\t100.0\t1000.0
+                        """);
+                assertViewPartitions("""
+                        name\tisParquet\treadOnly
+                        2026-01-01\tfalse\tfalse
+                        2026-01-02\tfalse\ttrue
+                        2026-01-03\tfalse\tfalse
+                        """);
+                assertLiveViews("""
+                        ts\tk\ts
+                        2026-01-01T00:00:00.000000Z\ta\t1.0
+                        2026-01-01T01:00:00.000000Z\ta\t3.0
+                        2026-01-02T00:00:00.000000Z\ta\t6.0
+                        2026-01-02T01:00:00.000000Z\ta\t10.0
+                        2026-01-03T00:00:00.000000Z\ta\t14.0
+                        2026-01-03T05:00:00.000000Z\ta\t112.0
+                        """, """
+                        ts\tk\ts
+                        2026-01-01T00:00:00.000000Z\ta\t10.0
+                        2026-01-01T01:00:00.000000Z\ta\t30.0
+                        2026-01-02T00:00:00.000000Z\ta\t60.0
+                        2026-01-02T01:00:00.000000Z\ta\t100.0
+                        2026-01-03T00:00:00.000000Z\ta\t140.0
+                        2026-01-03T05:00:00.000000Z\ta\t1120.0
+                        """);
+                assertNoRefreshFaults("lv_v");
+                assertNoRefreshFaults("lv_w");
+            }
+        });
+    }
+
+    @Test
+    public void testFullRefreshWithSealedPartitionInvalidatesLiveViews() throws Exception {
+        // A FULL refresh without REFRESH LIMIT truncates the view, clearing the writable partitions while keeping the
+        // sealed day, and rebuilds the writable rows from the base. Because the truncate is the rebuild half of a full
+        // refresh, it invalidates the live views.
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
         assertMemoryLeak(() -> {
             createViewAndLiveViews();
@@ -356,7 +418,7 @@ public class LiveViewMatViewDdlTest extends AbstractLiveViewTest {
                 drainWalAndMatViewQueues();
                 driveRefreshToQuiescence(job);
 
-                assertLiveViewStatus("active", "", "active", "");
+                assertLiveViewStatus("invalid", "base materialized view was rebuilt", "invalid", "base materialized view was rebuilt");
                 assertQuery("mvbase ORDER BY ts").noLeakCheck().timestamp("ts").expectSize().returns("""
                         ts\tk\tsv\tsw
                         2026-01-02T00:00:00.000000Z\ta\t3.0\t30.0
@@ -368,28 +430,14 @@ public class LiveViewMatViewDdlTest extends AbstractLiveViewTest {
                         2026-01-02\tfalse\ttrue
                         2026-01-03\tfalse\tfalse
                         """);
-                assertLiveViews("""
-                        ts\tk\ts
-                        2026-01-02T00:00:00.000000Z\ta\t3.0
-                        2026-01-02T01:00:00.000000Z\ta\t7.0
-                        2026-01-03T05:00:00.000000Z\ta\t107.0
-                        """, """
-                        ts\tk\ts
-                        2026-01-02T00:00:00.000000Z\ta\t30.0
-                        2026-01-02T01:00:00.000000Z\ta\t70.0
-                        2026-01-03T05:00:00.000000Z\ta\t1070.0
-                        """);
-                assertNoRefreshFaults("lv_v");
-                assertNoRefreshFaults("lv_w");
             }
         });
     }
 
     @Test
     public void testFullRefreshTruncateRacingSealInvalidatesLiveViews() throws Exception {
-        // The FULL refresh reads the view's applied partitions, which have no read-only one yet, and truncates the
-        // view, while a seal that the view's WAL sequences before the TRUNCATE applies first. The TRUNCATE keeps the
-        // sealed day, but it is still the rebuild half of a full refresh, so it invalidates the live views.
+        // A seal sequenced in the view's WAL before a FULL refresh's TRUNCATE applies first. The TRUNCATE keeps the
+        // sealed day and clears the writable ones, and invalidates the live views as a rebuild.
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
         assertMemoryLeak(() -> {
             createViewAndLiveViews();

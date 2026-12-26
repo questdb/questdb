@@ -1246,12 +1246,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 long txn = writer.getTxn();
                 writer.setSeqTxn(seqTxn);
                 if (writer.getTableToken().isMatView()) {
-                    // A mat view's TRUNCATE comes from a full refresh alone, which recomputes the rows after it.
-                    // The view's read-only partitions are final, see CairoEngine.isMatViewSealable(), and the
-                    // refresh's replace commits skip them, so the TRUNCATE keeps them. A full refresh does not
-                    // truncate a view whose applied _txn has one, but a seal that the view's WAL sequences after that
-                    // check and before the TRUNCATE applies first. The seal is in the view's WAL, so every instance
-                    // keeps the same partitions.
+                    // A mat view's TRUNCATE comes from a full refresh alone, which recomputes the writable rows after
+                    // it. Read-only view partitions are final and the refresh's replace commits skip them, so the
+                    // TRUNCATE clears only the writable partitions and keeps every logical partition with a read-only
+                    // part. Any seal sequenced before the TRUNCATE applies first, and the seal is in the view's WAL,
+                    // so every instance keeps the same partitions.
                     writer.removeWritablePartitions();
                 } else {
                     writer.removeAllPartitions();

@@ -5287,10 +5287,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     /**
      * Removes the partitions as {@link #removeAllPartitions()} does, but keeps every logical partition that has a
      * read-only part, with all its parts and rows. The WAL apply of a materialized view's TRUNCATE calls it: the
-     * TRUNCATE is the first half of a full refresh, and a read-only view partition is final, see
-     * {@link CairoEngine#isMatViewSealable(TableToken)}. A writable part of a logical partition that has a read-only
-     * one stays too, so that the refresh's replace commit of the partition can replace its rows: once the part is
-     * gone, the commit's rows for it would land in the read-only part, which skips them.
+     * TRUNCATE clears the writable partitions before a full refresh rebuilds them, and read-only view partitions are
+     * final. A writable part of a logical partition that has a read-only one stays too, so that the refresh's replace
+     * commit of the partition can replace its rows: once the part is gone, the commit's rows for it would land in the
+     * read-only part, which skips them.
      */
     public void removeWritablePartitions() {
         boolean hasReadOnlyPartition = false;

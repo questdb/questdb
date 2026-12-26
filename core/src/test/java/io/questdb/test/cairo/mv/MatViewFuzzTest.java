@@ -4060,9 +4060,8 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     // seal is an event in the view's WAL, one per part of a split partition. Once the seals apply, the view's rows in
     // the sealed partitions go to sealedPartitions: the WAL apply skips the rows a refresh writes there, so no later
     // refresh changes them. Two times in three, it also runs a FULL refresh of each view, before the view's seals apply
-    // or after. Before, the refresh does not see the seals, so it truncates a view that has no read-only partition yet,
-    // and the WAL apply of the truncate has to keep the sealed partitions. After, the refresh keeps the view's
-    // read-only partitions without a truncate.
+    // or after. In either order, the FULL refresh truncates the view, and the WAL apply of the truncate keeps the
+    // sealed partitions while clearing the writable ones before the rebuild.
     private static void sealViewPartitions(Rnd rnd, long batchLo, ObjList<SealedViewPartitions> sealedPartitions, String... mvNamesAndSqls) throws Exception {
         final LongList toSeal = new LongList();
         final long sealTs = rnd.nextBoolean() ? batchLo : batchLo + Micros.DAY_MICROS;

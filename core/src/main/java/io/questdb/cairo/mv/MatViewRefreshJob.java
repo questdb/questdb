@@ -33,7 +33,6 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NativeTimestampFinder;
-import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -1909,8 +1908,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 walWriter,
                 lastRefreshTxn,
                 Numbers.LONG_NULL,
-                Numbers.LONG_NULL,
-                false
+                Numbers.LONG_NULL
         );
     }
 
@@ -1929,9 +1927,6 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * a limit that an ALTER added meanwhile. That definition then drives the
      * plan only: the caller's definition, read under the latch, still drives
      * the refresh's SQL.
-     *
-     * @param isKeepingSealedZone true for a full refresh that keeps the view's read-only partitions and so does not
-     *                            truncate the view, see {@link #isSealedZonePossible(TableToken, int)}
      */
     private RefreshContext findRefreshIntervals(
             @NotNull TableReader baseTableReader,
@@ -1940,8 +1935,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             @NotNull WalWriter walWriter,
             long lastRefreshTxn,
             long rangeFrom,
-            long rangeTo,
-            boolean isKeepingSealedZone
+            long rangeTo
     ) throws SqlException {
         assert viewState.isLocked();
         refreshContext.clear();
@@ -2075,18 +2069,6 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             // so we end up skipping the refresh.
             minTs = baseTableReader.getMinTimestamp();
             maxTs = baseTableReader.getMaxTimestamp();
-            if (isKeepingSealedZone) {
-                // The refresh did not truncate the view, so it also recomputes the view's rows outside the base
-                // table's range: its replace commits remove those in writable partitions, as the truncate would.
-                final int viewTimestampType = walWriter.getMetadata().getTimestampType();
-                try (TxReader viewTxReader = new TxReader(configuration.getFilesFacade())) {
-                    loadViewTxn(configuration, viewTxReader, viewToken, viewTimestampType, PartitionBy.DAY);
-                    if (viewTxReader.getRowCount() > 0) {
-                        minTs = Math.min(minTs, driver.from(viewTxReader.getMinTimestamp(), viewTimestampType));
-                        maxTs = Math.max(maxTs, driver.from(viewTxReader.getMaxTimestamp(), viewTimestampType));
-                    }
-                }
-            }
             refreshContext.toBaseTxn = lastTxn;
         }
 
@@ -2409,8 +2391,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             // incremental, period or user RANGE refresh writes nothing before insertAsSelect(), so it plans again
             // under a limit that appeared (for incremental and period, through the protocol, which folds backfills
             // accepted before this publication; for user RANGE, with every base partition gap kept unmerged). A FULL
-            // has truncated by now, or keeps the view's read-only partitions and replaces the rest, and rebuilds the
-            // view whole, see readFullRefreshDefinition(). A user RANGE that
+            // has truncated by now and rebuilds the view whole, see readFullRefreshDefinition(). A user RANGE that
             // already read a REFRESH LIMIT keeps every gap unmerged and overwrites base-partition buckets in its
             // range whatever the limit, so it does not enter this block.
             runBeforeRunningRefreshFloorPublishSeamForTesting();
@@ -2422,7 +2403,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 final MatViewDefinition latestDefinition = syncViewDefinition(viewToken, viewState);
                 if (!isRefreshWithoutLimit(latestDefinition)) {
                     viewState.setRunningRefreshFrozenBoundaryFloor(Numbers.LONG_NULL);
-                    return findRefreshIntervals(baseTableReader, latestDefinition, viewState, walWriter, lastRefreshTxn, rangeFrom, rangeTo, isKeepingSealedZone);
+                    return findRefreshIntervals(baseTableReader, latestDefinition, viewState, walWriter, lastRefreshTxn, rangeFrom, rangeTo);
                 }
             }
         }
@@ -2588,7 +2569,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
 
             // Steps:
-            // - truncate view (only when no REFRESH LIMIT is set and the view cannot have read-only partitions)
+            // - truncate view (only when no REFRESH LIMIT is set; the WAL apply keeps read-only partitions)
             // - compile view and insert as select on all base table partitions
             // - write the result set to WAL (or directly to table writer O3 area)
             // - apply resulting commit
@@ -2654,22 +2635,18 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     // reverts together. Users who want to discard the frozen-zone backfill
                     // on a view with REFRESH LIMIT set should DROP and recreate the view.
                     //
-                    // No setting truncates a view that can have read-only partitions: they are final, and a seal
-                    // that applies while the refresh rebuilds the view would make final a partition that the
-                    // truncate emptied and the rebuild has filled only in part. The refresh recomputes the writable
-                    // partitions through replace commits instead, see findRefreshIntervals(). The check runs before
-                    // the truncate is written: when a storage policy that can seal is set, and its first seal
-                    // sequenced, in between, the seal applies first, and the WAL apply of the truncate keeps the
-                    // sealed partition, see TableWriter.removeWritablePartitions().
+                    // A view's truncate removes only the writable partitions and keeps every logical partition that has
+                    // a read-only part, see TableWriter.removeWritablePartitions(). So views with or able to get
+                    // read-only partitions still truncate here before rebuilding, which also clears pending rows in
+                    // the view's WAL and open-period rows of a PERIOD view. While this refresh holds the latch (and
+                    // after resetInvalidState sets lastRefreshBaseTxn to -1), hasRunningRefreshBelow() reports a
+                    // running refresh across every timestamp, so Enterprise's seal gate holds new seals until the
+                    // rebuild finishes.
                     //
                     // A limit that an ALTER adds once readFullRefreshDefinition() read none
                     // meets the floor below every row that it published, so the backfill
                     // check accepts no row that this truncate deletes.
-                    final boolean isKeepingSealedZone = isSealedZonePossible(viewToken, walWriter.getMetadata().getTimestampType());
-                    if (isKeepingSealedZone) {
-                        LOG.info().$("full refresh keeps the read-only partitions of materialized view, no truncate [view=")
-                                .$(viewToken).I$();
-                    } else if (viewDefinition.getRefreshLimitHoursOrMonths() == 0
+                    if (viewDefinition.getRefreshLimitHoursOrMonths() == 0
                             || configuration.isMatViewRefreshLimitWallClockEnabled()) {
                         fencedTruncateSoft(walWriter);
                     }
@@ -2680,16 +2657,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     // pump while the lock and a fixed base snapshot are held.
                     runHoldingLockSeamForTesting();
 
-                    final RefreshContext refreshContext = findRefreshIntervals(
-                            baseTableReader,
-                            viewDefinition,
-                            viewState,
-                            walWriter,
-                            Numbers.LONG_NULL,
-                            Numbers.LONG_NULL,
-                            Numbers.LONG_NULL,
-                            isKeepingSealedZone
-                    );
+                    final RefreshContext refreshContext = findRefreshIntervals(baseTableReader, viewDefinition, viewState, walWriter, Numbers.LONG_NULL);
                     // FULL rebuilds every row under one reading of the view's SQL, so it does not stop on an
                     // invalidation that the bare-name guard published during the rebuild: the invalidation
                     // stays pending, and the release wakes it unless the rebuild's snapshot covered it.
@@ -4092,24 +4060,6 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         return isDropPossible;
     }
 
-    // Whether a full refresh must keep the view's read-only partitions, so that it does not truncate the view: the
-    // view's applied _txn has one, or the engine says that a seal in the view's WAL can make one, see
-    // CairoEngine.isMatViewSealable().
-    private boolean isSealedZonePossible(TableToken viewToken, int viewTimestampType) {
-        if (engine.isMatViewSealable(viewToken)) {
-            return true;
-        }
-        try (TxReader viewTxReader = new TxReader(configuration.getFilesFacade())) {
-            loadViewTxn(configuration, viewTxReader, viewToken, viewTimestampType, PartitionBy.DAY);
-            for (int i = 0, n = viewTxReader.getPartitionCount(); i < n; i++) {
-                if (viewTxReader.isPartitionReadOnly(i)) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
     // A refresh reads the view's state before it takes the view lock, and a holder that released the lock
     // in between may have invalidated the view, published a pending invalidation, armed a retry backoff or
     // dropped it. So the refresh reads that state again once it holds the lock, and stops if the view no
@@ -4907,8 +4857,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                             walWriter,
                             Numbers.LONG_NULL,
                             rangeFrom,
-                            rangeTo,
-                            false
+                            rangeTo
                     );
                     final boolean refreshed = insertAsSelect(viewDefinition, viewState, walWriter, refreshContext, refreshTriggerTimestamp, refreshTask, true, failureMode);
                     if (!refreshed) {
@@ -6159,12 +6108,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     }
 
     /**
-     * Loads the view's applied {@code _txn} from its file into the given reader. A full refresh and the backfill check
-     * of {@link MatViewBackfillValidator} cannot go on without the flags of the view's partitions, as
-     * {@code clipSealedPartitions()} does when queries hold every pooled reader of the view, so they read the file
-     * directly. A failure here invalidates the view in a full refresh, and refuses the rows in the check.
-     * {@code viewPartitionBy} gives the partitions' ends. A full refresh only walks the partitions by index, so any
-     * partitioned unit does there.
+     * Loads the view's applied {@code _txn} from its file into the given reader. The backfill check of
+     * {@link MatViewBackfillValidator} cannot go on without the flags of the view's partitions when queries hold every
+     * pooled reader of the view, so it reads the file directly. A failure here refuses the rows in the check.
+     * {@code viewPartitionBy} gives the partitions' ends.
      */
     static void loadViewTxn(
             @NotNull CairoConfiguration configuration,
