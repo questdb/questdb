@@ -1103,6 +1103,8 @@ public final class Fiber implements FiberWaitCoordinator.Target {
         scope.cancellationSignalGeneration = assignedCancellationSignalGeneration;
         scope.cancellationSource = assignedCancellationSource;
         scope.fiber = this;
+        // An advice that an earlier Fiber left does not outlive this one's work, see SuspensionScope.adviseCarrierNap().
+        scope.isNapAdvised = false;
         scope.mode = SuspensionScope.Mode.FIBER;
         scope.supplementalCancellationSignal = assignedSupplementalCancellationSignal;
         scope.supplementalCancellationSignalGeneration = assignedSupplementalCancellationSignalGeneration;

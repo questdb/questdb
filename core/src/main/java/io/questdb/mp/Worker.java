@@ -65,7 +65,7 @@ public class Worker extends Thread {
     private final AtomicReference<WorkerLifecycle> lifecycle = new AtomicReference<>(WorkerLifecycle.BORN);
     private final Log log;
     private final Metrics metrics;
-    // Where a nap advice moves the idle ticker: the nap phase, or nowhere when napping is disabled.
+    // Where a nap advice moves the idle ticker: the nap phase, or nowhere when the Worker has none.
     private final long napAdviceTicker;
     private final long napThreshold;
     private final OnHaltAction onHaltAction;
@@ -183,7 +183,7 @@ public class Worker extends Thread {
         this.criticalErrorLine = "0000-00-00T00:00:00.000000Z C Unhandled exception in worker " + getName();
         this.yieldThreshold = yieldThreshold;
         this.napThreshold = napThreshold;
-        this.napAdviceTicker = napThreshold < Long.MAX_VALUE ? napThreshold : 0;
+        this.napAdviceTicker = napThreshold < sleepThreshold ? napThreshold : 0;
         this.sleepThreshold = sleepThreshold;
         this.sleepMs = sleepMs;
         this.sleepNanos = TimeUnit.MILLISECONDS.toNanos(sleepMs);
@@ -359,21 +359,19 @@ public class Worker extends Thread {
                 break;
             }
 
-            // A Fiber unmounted here may wait a while for its next grant, such as for its CPU budget to
-            // refill. Nap as soon as this Worker runs out of work instead of spinning through the idle phase.
-            final boolean isNapAdvised = SuspensionScope.takeCarrierNapAdvice(carrierScope);
+            final long busyTicker = takeBusyTicker();
             if (isRunAsap) {
-                ticker = isNapAdvised ? napAdviceTicker : 0;
+                ticker = busyTicker;
                 continue;
             }
             ticker++;
             if (ticker > sleepThreshold) {
                 if (parkFiberHost(sleepNanos, isInterruptedAtLoopStart)) {
-                    ticker = 0;
+                    ticker = takeBusyTicker();
                 }
             } else if (ticker > napThreshold) {
                 if (parkFiberHost(1_000_000L, isInterruptedAtLoopStart)) {
-                    ticker = 0;
+                    ticker = takeBusyTicker();
                 }
             } else if (ticker > yieldThreshold) {
                 Os.pause();
@@ -418,9 +416,15 @@ public class Worker extends Thread {
             int jobIndex = jobStartIndex;
             for (int i = 0; i < n; i++) {
                 final Job job = jobs.get(jobIndex);
+                // A nap advice from an earlier Job outlives only Jobs that find no work.
+                final boolean isNapAdvised = suspensionScope != null && SuspensionScope.takeCarrierNapAdvice(suspensionScope);
                 Unsafe.loadFence();
                 try {
-                    isRunAsap |= job.run(workerContext);
+                    if (job.run(workerContext)) {
+                        isRunAsap = true;
+                    } else if (isNapAdvised) {
+                        SuspensionScope.adviseCarrierNap();
+                    }
                 } catch (Throwable e) {
                     if (!haltOnError && metrics.isEnabled()) {
                         try {
@@ -484,6 +488,13 @@ public class Worker extends Thread {
         } catch (Throwable ignore) {
             // nothing left to report to
         }
+    }
+
+    // The idle ticker after this Worker did some work. A Fiber that it unmounted may wait a while for its next grant, such
+    // as for its CPU budget to refill. The Worker then naps as soon as it runs out of work instead of spinning through the
+    // idle phase.
+    private long takeBusyTicker() {
+        return SuspensionScope.takeCarrierNapAdvice(carrierScope) ? napAdviceTicker : 0;
     }
 
     long getJobStartNanos() {
