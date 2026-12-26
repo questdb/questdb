@@ -1054,7 +1054,6 @@ public class SymbolMapTest extends AbstractCairoTest {
             final long roomyLimit = 1024 * 1024;
             try (Path path = new Path().of(configuration.getDbRoot())) {
                 createMap(path, "x", "v", count, -1, 0);
-                // The first allocation is refused, so at least one stop happens whatever the threads do.
                 NativeMemoryBudget budget = new NativeMemoryBudget(1);
                 LogCapture logs = new LogCapture();
                 try (
@@ -1062,6 +1061,10 @@ public class SymbolMapTest extends AbstractCairoTest {
                         SymbolMapReaderImpl reader = new SymbolMapReaderImpl(configuration, path, "x", COLUMN_NAME_TXN_NONE, count, pool, 0)
                 ) {
                     logs.start();
+                    // Acquires the shared cache under the initial limit, which refuses its first allocation: one stop
+                    // happens whatever the threads do. A thread that acquired it later could find the limit at 0,
+                    // which disables the cache for good.
+                    TestUtils.assertEquals("v0", reader.newSymbolTableView().valueOf(0));
                     TestUtils.runConcurrently(8, worker -> {
                         SymbolTable view = reader.newSymbolTableView();
                         for (int pass = 0; pass < 10; pass++) {

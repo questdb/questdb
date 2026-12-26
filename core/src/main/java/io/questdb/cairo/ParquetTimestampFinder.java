@@ -45,9 +45,10 @@ public class ParquetTimestampFinder implements TimestampFinder, Mutable, QuietCl
     private final RowGroupBuffers rowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
     private final DirectIntList timestampIdAndType = new DirectIntList(2, MemoryTag.NATIVE_DEFAULT);
     // Partition rows [lo, hi) of the timestamps held in rowGroupBuffers. Valid across prepare()
-    // while the partition's file is unchanged, so repeated searches reuse one decode.
+    // while the reader stays on one txn, so repeated searches reuse one decode.
     private long blockRowHi;
     private long blockRowLo;
+    private long blockTxn = -1;
     private long maxTimestampUpperBound;
     private long minTimestampLowerBound;
     private int partitionIndex = -1;
@@ -237,9 +238,14 @@ public class ParquetTimestampFinder implements TimestampFinder, Mutable, QuietCl
             return;
         }
         ParquetPartitionDecoder decoder = reader.getAndInitParquetPartitionDecoder(partitionIndex);
-        if (partitionDecoder.getParquetMetaAddr() != decoder.getParquetMetaAddr()
+        // The addresses alone can't tell the files of two txns apart: a reader that opens _pm after an in-place update
+        // committed maps the same bytes before and after it reloads to that update.
+        final long txn = reader.getTxn();
+        if (blockTxn != txn
+                || partitionDecoder.getParquetMetaAddr() != decoder.getParquetMetaAddr()
                 || partitionDecoder.getParquetMetaSize() != decoder.getParquetMetaSize()) {
             blockRowHi = 0;
+            blockTxn = txn;
         }
         partitionDecoder.of(decoder);
         rowGroupBuffers.reopen();

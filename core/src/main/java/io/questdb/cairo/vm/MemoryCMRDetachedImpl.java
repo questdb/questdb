@@ -29,8 +29,9 @@ import io.questdb.log.LogFactory;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.LPSZ;
 
-// This is read-only contiguous mapped memory that does not leave file descriptor open.
-// It is intended to be used in TableReader exclusively to reduce file descriptor usage.
+// This is read-only contiguous mapped memory that can close its file descriptor right after mapping the file.
+// It is intended to be used in TableReader exclusively. Closing the descriptor reduces file descriptor usage,
+// but evicts the file from FdCache, so later readers of the file cannot share the mapping, see MmapCache.
 public class MemoryCMRDetachedImpl extends MemoryCMRImpl {
     private static final Log LOG = LogFactory.getLog(MemoryCMRDetachedImpl.class);
 
@@ -67,18 +68,20 @@ public class MemoryCMRDetachedImpl extends MemoryCMRImpl {
 
     public void of(FilesFacade ff, LPSZ name, long extendSegmentSize, long size, int memoryTag, int opts, int madviseOpts, boolean keepFdOpen) {
         super.of(ff, name, extendSegmentSize, size, memoryTag, opts, madviseOpts);
-        if (!keepFdOpen && ff != null && ff.close(fd)) {
-            LOG.debug().$("closing [fd=").$(fd).I$();
-            fd = -1;
+        if (!keepFdOpen) {
+            closeFd();
         }
     }
 
     @Override
     public void ofWithSizeFromHeader(FilesFacade ff, LPSZ name, int memoryTag) {
+        ofWithSizeFromHeader(ff, name, memoryTag, false);
+    }
+
+    public void ofWithSizeFromHeader(FilesFacade ff, LPSZ name, int memoryTag, boolean keepFdOpen) {
         super.ofWithSizeFromHeader(ff, name, memoryTag);
-        if (ff != null && ff.close(fd)) {
-            LOG.debug().$("closing [fd=").$(fd).I$();
-            fd = -1;
+        if (!keepFdOpen) {
+            closeFd();
         }
     }
 
@@ -98,4 +101,10 @@ public class MemoryCMRDetachedImpl extends MemoryCMRImpl {
         return false;
     }
 
+    private void closeFd() {
+        if (ff != null && ff.close(fd)) {
+            LOG.debug().$("closing [fd=").$(fd).I$();
+            fd = -1;
+        }
+    }
 }
