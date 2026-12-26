@@ -844,14 +844,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                     // or we are re-executing it from a prepared statement
                     if (!empty) {
                         // Default-arm statements with no compiled Operation re-execute via
-                        // engine.execute(sqlText). Route refused-set types (TRUNCATE, RENAME_TABLE,
-                        // CREATE_VIEW, ALTER_VIEW, ALTER_STORAGE_POLICY, REFRESH_MAT_VIEW) through the
-                        // demote fence so the gate set and the fence set cannot drift apart -- the routing
-                        // decision consults the shared ReadOnlyStatementGate predicate, not a second
-                        // hand-built case list.
+                        // engine.execute(sqlText). Route refused-set types (CREATE_VIEW, ALTER_VIEW,
+                        // ALTER_STORAGE_POLICY, REFRESH_MAT_VIEW) through the demote fence so the gate
+                        // set and the fence set cannot drift apart -- the routing decision consults the
+                        // shared ReadOnlyStatementGate predicate, not a second hand-built case list.
                         // TRUNCATE fences each table individually inside SqlCompilerImpl.compileTruncate
                         // so a multi-table TRUNCATE can retry table B without re-truncating table A;
-                        // RENAME_TABLE owns its own role-switch fence and retry barrier inside EntCairoEngine.rename.
+                        // RENAME_TABLE owns its own role-switch fence and retry barrier inside CairoEngine.rename.
                         if (this.sqlType != CompiledQuery.TRUNCATE
                                 && this.sqlType != CompiledQuery.RENAME_TABLE
                                 && ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine.getConfiguration())) {
