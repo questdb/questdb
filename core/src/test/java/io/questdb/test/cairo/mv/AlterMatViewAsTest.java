@@ -694,7 +694,7 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
     public void testCheckpointCancelledAtDefinitionRetry() throws Exception {
         // A cancel at the definition retry of the pass that writes a never-refreshed view again, after a second ALTER,
         // fails CHECKPOINT CREATE with the cancel. That pass wrote the view into the checkpoint, not into the live view,
-        // which keeps no state file and stays valid, and the next checkpoint succeeds.
+        // which keeps no state file and stays valid. The failed checkpoint leaves no files, and the next one succeeds.
         Assume.assumeTrue(Os.type != Os.WINDOWS);
         assertMemoryLeak(() -> {
             createBaseWithNeverRefreshedView();
@@ -703,6 +703,8 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             try (NetworkSqlExecutionCircuitBreaker circuitBreaker = newCircuitBreaker()) {
                 circuitBreaker.resetTimer();
                 final Runnable retrySeam = () -> {
+                    // the pass that the cancel stops wrote the definition of the first ALTER into the checkpoint
+                    Assert.assertEquals(1, readCheckpointedDefinition(viewToken).getRefreshLimitHoursOrMonths());
                     applyAlter(ALTER_PREFIX + "SET REFRESH LIMIT 2 HOURS");
                     circuitBreaker.cancel();
                     isRetrySeamRun.set(true);
@@ -723,8 +725,10 @@ public class AlterMatViewAsTest extends AbstractCairoTest {
             }
             Assert.assertTrue(isRetrySeamRun.get());
             assertNoLiveViewState(viewToken);
-            // the pass that the cancel stopped wrote the definition of the first ALTER into the checkpoint
-            Assert.assertEquals(1, readCheckpointedDefinition(viewToken).getRefreshLimitHoursOrMonths());
+            try (Path path = new Path()) {
+                path.of(configuration.getCheckpointRoot()).concat(configuration.getDbDirectory());
+                Assert.assertFalse(configuration.getFilesFacade().exists(path.$()));
+            }
             Assert.assertEquals(2, viewDefinition().getRefreshLimitHoursOrMonths());
             assertViewStatus("valid", "");
             execute("CHECKPOINT CREATE");
