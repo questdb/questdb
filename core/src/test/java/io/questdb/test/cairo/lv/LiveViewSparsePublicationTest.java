@@ -41,7 +41,9 @@ import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.mp.Job;
 import io.questdb.std.Files;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
@@ -197,6 +199,56 @@ public class LiveViewSparsePublicationTest extends AbstractLiveViewTest {
                         2,
                         rowsAt("2026-01-02T01:00:01.000000Z", "acct-1")
                 );
+                assertViewMatchesRecompute();
+            }
+        });
+    }
+
+    @Test
+    public void testAReplacementIntoAReadOnlyPartitionOfADedupKeyedViewSuspendsTheView() throws Exception {
+        // A live view's refresh never looks for read-only partitions, so a row the apply left
+        // out of one would be missing from the view for good. The apply refuses the whole
+        // replacement instead, as it does for a table with dedup keys. Only a materialized
+        // view's replacement leaves the partition out: its refresh job takes one for final.
+        // Nothing in this repository makes a live view's partition read-only, so the case
+        // does it by hand.
+        armSparsePublication();
+        assertMemoryLeak(() -> {
+            createView(seedAccountsOverThreeDays());
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveRefreshToQuiescence(job);
+                Assert.assertEquals("created_at,account_id", dedupKeysOf("lv"));
+                final TableToken viewToken = engine.verifyTableName("lv");
+                final long partitionLo = ts("2026-01-02T01:00:00.000000Z");
+                try (TableWriter writer = getWriter(viewToken)) {
+                    writer.getTxWriter().setPartitionReadOnlyByTimestamp(partitionLo, true);
+                    writer.bumpPartitionTableVersion();
+                    writer.commit();
+                }
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+                    appendViewRow(walWriter, ts("2026-01-02T01:00:01.000000Z"), "acct-1", 99.0);
+                    walWriter.commitLiveViewWithReplaceRange(
+                            instance.getLastProcessedSeqTxn(),
+                            partitionLo,
+                            ts("2026-01-02T02:00:00.000000Z")
+                    );
+                }
+                try (ApplyWal2TableJob walApplyJob = createWalApplyJob()) {
+                    walApplyJob.applyWalDirect(viewToken, Job.RUNNING_STATUS);
+                }
+
+                assertQuery("SELECT suspended, sequencerTxn - writerTxn AS waiting, errorMessage FROM wal_tables() WHERE name = 'lv'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("suspended\twaiting\terrorMessage\n"
+                                + "true\t1\tcannot insert into read-only partition [table=lv, partitionTimestamp=2026-01-02T01:00:00.000000Z, rowCount=1]\n");
+                assertViewMatchesRecompute();
+
+                // The operator skips the replacement, and the view takes the next base row.
+                execute("ALTER LIVE VIEW lv RESUME WAL FROM TXN " + (engine.getTableSequencerAPI().lastTxn(viewToken) + 1));
+                commit(row(5, 1, 0, 0, "acct-1"), job);
+                Assert.assertEquals(1, rowsAt("2026-01-05T01:00:00.000000Z", "acct-1"));
                 assertViewMatchesRecompute();
             }
         });

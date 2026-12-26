@@ -79,6 +79,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.CommonUtils;
 import io.questdb.std.datetime.DateLocaleFactory;
@@ -2086,12 +2087,12 @@ public class MatViewTest extends AbstractCairoTest {
             assertExceptionNoLeakCheck(
                     "alter materialized view price_1h",
                     32,
-                    "'add', 'alter', 'as', 'drop', 'rename', 'resume', 'set', 'suspend' or 'with' expected"
+                    "'add', 'alter', 'as', 'convert', 'drop', 'rename', 'resume', 'set', 'suspend' or 'with' expected"
             );
             assertExceptionNoLeakCheck(
                     "alter materialized view price_1h foobar",
                     33,
-                    "'add', 'alter', 'as', 'drop', 'rename', 'resume', 'set', 'suspend' or 'with' expected"
+                    "'add', 'alter', 'as', 'convert', 'drop', 'rename', 'resume', 'set', 'suspend' or 'with' expected"
             );
             assertExceptionNoLeakCheck(
                     "alter materialized view price_1h alter",
@@ -2209,7 +2210,7 @@ public class MatViewTest extends AbstractCairoTest {
             assertExceptionNoLeakCheck(
                     "alter materialized view price_1h set",
                     36,
-                    "'ttl', 'expire' or 'refresh' expected"
+                    "'ttl', 'expire', 'refresh' or 'format' expected"
             );
             assertExceptionNoLeakCheck(
                     "alter materialized view price_1h set ttl",
@@ -15413,6 +15414,272 @@ public class MatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWalTxnRangeLoaderFindsSql() throws Exception {
+        // The scan by which a refresh looks for an unapplied DROP PARTITION in the view's WAL, over every range of a
+        // history with each kind of transaction that a view can have. It finds the two statements that commit as SQL
+        // transactions, DROP PARTITION in WAL 3 and SET TTL in WAL 1, and takes nothing else for one: not the state events
+        // and the commits of the refreshes, the events of a downstream distribution, the replace range commits without
+        // rows, ADD COLUMN, the TRUNCATE or ALTER ... AS. An event file that it cannot read fails the scan, unless a
+        // statement in a WAL before it answers first. The sequencer's log is one file, and then in parts.
+        final String firstEventFileOfWal2 = Files.SEPARATOR + WAL_NAME_BASE + 2 + Files.SEPARATOR + 0 + Files.SEPARATOR + EVENT_FILE_NAME;
+        final AtomicBoolean isEventReadFailing = new AtomicBoolean();
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (isEventReadFailing.get() && Utf8s.endsWithAscii(name, firstEventFileOfWal2)) {
+                    return -1;
+                }
+                return super.openRO(name);
+            }
+        };
+        // it would commit transactions of its own
+        disableCompositePartitionRandomisation();
+        assertMemoryLeak(ff, () -> {
+            for (int seqPartTxnCount : new int[]{0, 5}) {
+                setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, seqPartTxnCount);
+                execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("CREATE MATERIALIZED VIEW price_1h AS (SELECT ts, sym, last(price) AS price FROM base SAMPLE BY 1h) PARTITION BY DAY");
+                for (String row : new String[]{"('a', 1.0, '2024-01-01T00:10:00.000000Z')", "('b', 2.0, '2024-01-02T00:10:00.000000Z')"}) {
+                    execute("INSERT INTO base VALUES " + row);
+                    drainWalAndMatViewQueues();
+                }
+
+                final TableToken viewToken = engine.verifyTableName("price_1h");
+                final LongList sqlTxns = new LongList();
+                // The writers of WAL 1, which the refreshes used, and of WAL 2 are busy, so the statement takes WAL 3.
+                try (WalWriter ignored = engine.getWalWriter(viewToken); WalWriter walWriter = engine.getWalWriter(viewToken)) {
+                    walWriter.appendCustomEvent((byte) 64, mem -> mem.putLong(1));
+                    execute("ALTER MATERIALIZED VIEW price_1h DROP PARTITION LIST '2024-01-02'");
+                    sqlTxns.add(engine.getTableSequencerAPI().lastTxn(viewToken));
+                    walWriter.rollSegment();
+                    walWriter.commitWithParams(
+                            parseFloorPartialTimestamp("2024-01-03T00:00:00.000000Z"),
+                            parseFloorPartialTimestamp("2024-01-04T00:00:00.000000Z"),
+                            WAL_DEDUP_MODE_REPLACE_RANGE
+                    );
+                }
+                execute("ALTER MATERIALIZED VIEW price_1h ADD COLUMN extra INT");
+                try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+                    walWriter.truncateSoft();
+                }
+                execute("ALTER MATERIALIZED VIEW price_1h AS (SELECT ts, sym, first(price) AS price FROM base SAMPLE BY 1h)");
+                execute("ALTER MATERIALIZED VIEW price_1h SET TTL 3 WEEKS");
+                sqlTxns.add(engine.getTableSequencerAPI().lastTxn(viewToken));
+                try (WalWriter walWriter = engine.getWalWriter(viewToken)) {
+                    walWriter.appendCustomEvent((byte) 127, mem -> mem.putLong(1));
+                    walWriter.commitWithParams(
+                            parseFloorPartialTimestamp("2024-01-05T00:00:00.000000Z"),
+                            parseFloorPartialTimestamp("2024-01-06T00:00:00.000000Z"),
+                            WAL_DEDUP_MODE_REPLACE_RANGE
+                    );
+                }
+                assertQuery("SELECT sequencerTxn, walId, segmentId FROM wal_transactions('price_1h')")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                sequencerTxn\twalId\tsegmentId
+                                1\t1\t0
+                                2\t1\t0
+                                3\t1\t0
+                                4\t1\t0
+                                5\t2\t0
+                                6\t3\t0
+                                7\t2\t1
+                                8\t-1\t-1
+                                9\t1\t0
+                                10\t1\t0
+                                11\t1\t0
+                                12\t1\t0
+                                13\t1\t0
+                                """);
+
+                try (
+                        WalTxnRangeLoader loader = new WalTxnRangeLoader(engine.getConfiguration());
+                        Path path = new Path()
+                ) {
+                    assertSqlScansOfAllRanges(loader, path, viewToken, sqlTxns);
+
+                    // The loader's other scan, right after: its intervals. The view has not applied its TRUNCATE yet, which
+                    // keeps the partitions that are read-only by then, so the scan keeps the intervals before it too.
+                    final LongList intervals = new LongList();
+                    loader.load(engine, path, viewToken, intervals, 4, 7);
+                    Assert.assertFalse(loader.hasTruncate());
+                    final LongList expected = new LongList();
+                    expected.add(parseFloorPartialTimestamp("2024-01-03T00:00:00.000000Z"), parseFloorPartialTimestamp("2024-01-04T00:00:00.000000Z") - 1);
+                    TestUtils.assertEquals(expected, intervals);
+                    intervals.clear();
+                    loader.load(engine, path, viewToken, intervals, 4, 13);
+                    Assert.assertFalse(loader.hasTruncate());
+                    expected.add(parseFloorPartialTimestamp("2024-01-05T00:00:00.000000Z"), parseFloorPartialTimestamp("2024-01-06T00:00:00.000000Z") - 1);
+                    TestUtils.assertEquals(expected, intervals);
+
+                    isEventReadFailing.set(true);
+                    for (long txnHi : new long[]{5, 6}) {
+                        try {
+                            loader.hasSql(engine, path, viewToken, 4, txnHi);
+                            Assert.fail("the scan must fail at the unreadable event file, also in front of the DROP PARTITION");
+                        } catch (CairoException e) {
+                            assertContains(e.getFlyweightMessage(), "cannot read WAL event file for seqTxn=");
+                            assertContains(e.getFlyweightMessage(), firstEventFileOfWal2);
+                        }
+                    }
+                    Assert.assertTrue("SET TTL in WAL 1 comes before the unreadable event file", loader.hasSql(engine, path, viewToken, 4, 13));
+                    isEventReadFailing.set(false);
+                    assertSqlScansOfAllRanges(loader, path, viewToken, sqlTxns);
+                }
+                execute("DROP MATERIALIZED VIEW price_1h");
+                execute("DROP TABLE base");
+                drainWalAndMatViewQueues();
+            }
+        });
+    }
+
+    @Test
+    public void testWalTxnRangeLoaderFindsSqlFuzz() throws Exception {
+        // Random transactions through one to four WAL writers that are open at once and roll their segments: commits,
+        // replace range commits with and without rows, TRUNCATEs, events of a downstream distribution, and ALTERs and
+        // UPDATEs, which commit as SQL transactions, through the writer of one of these WALs or in a WAL of their own. When
+        // each transaction opens a part of the sequencer's log, also TRUNCATEs that the sequencer refuses, whose events
+        // stay in the WAL. Oracle: the test's list of its statements, for every range of transactions. The budget:
+        // questdb.fuzz.matview.sqlscan.rounds tables.
+        final int rounds = Integer.getInteger("questdb.fuzz.matview.sqlscan.rounds", 40);
+        final AtomicBoolean isSequencerFailing = new AtomicBoolean();
+        final Rnd rnd = generateRandom(LOG);
+        // it would commit transactions of its own
+        disableCompositePartitionRandomisation();
+        assertMemoryLeak(newSequencerPartFailingFacade(isSequencerFailing), () -> {
+            int refusedCount = 0;
+            int rangesWithSql = 0;
+            int rangesWithoutSql = 0;
+            for (int round = 0; round < rounds; round++) {
+                final int seqPartTxnCount = new int[]{0, 1, 3, 100}[rnd.nextInt(4)];
+                setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, seqPartTxnCount);
+                execute("CREATE TABLE t (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final TableToken tableToken = engine.verifyTableName("t");
+                final ObjList<WalWriter> walWriters = new ObjList<>();
+                final LongList sqlTxns = new LongList();
+                long lastTxn = 0;
+                try {
+                    for (int i = 0, n = 1 + rnd.nextInt(4); i < n; i++) {
+                        walWriters.add(engine.getWalWriter(tableToken));
+                    }
+                    for (int i = 0, n = 1 + rnd.nextInt(40); i < n; i++) {
+                        final WalWriter walWriter = walWriters.getQuick(rnd.nextInt(walWriters.size()));
+                        if (rnd.nextInt(5) == 0) {
+                            walWriter.rollSegment();
+                        }
+                        final long ts = parseFloorPartialTimestamp("2024-01-01T00:00:00.000000Z") + rnd.nextInt(1_000) * Micros.HOUR_MICROS;
+                        // The sequencer opens a part of its log for a transaction, and can fail to, only when each has a part of
+                        // its own; the part of a table's first transaction can be open before it.
+                        final boolean isRefusable = seqPartTxnCount == 1 && lastTxn > 0;
+                        boolean isRefused = false;
+                        switch (rnd.nextInt(isRefusable ? 7 : 6)) {
+                            case 0 -> {
+                                appendIntRow(walWriter, ts, i);
+                                walWriter.commit();
+                            }
+                            case 1 -> {
+                                appendIntRow(walWriter, ts, i);
+                                walWriter.commitWithParams(ts, ts + Micros.HOUR_MICROS, WAL_DEDUP_MODE_REPLACE_RANGE);
+                            }
+                            case 2 -> walWriter.commitWithParams(ts, ts + Micros.HOUR_MICROS, WAL_DEDUP_MODE_REPLACE_RANGE);
+                            case 3 -> walWriter.truncateSoft();
+                            case 4 -> walWriter.appendCustomEvent((byte) (64 + rnd.nextInt(64)), mem -> mem.putLong(ts));
+                            case 5 -> {
+                                // A statement takes the pool's idle writer with the lowest WAL id: the one that goes back to the
+                                // pool right before it, or, while all of them are busy, one with a WAL of its own.
+                                final int idleIndex = rnd.nextBoolean() ? rnd.nextInt(walWriters.size()) : -1;
+                                if (idleIndex > -1) {
+                                    walWriters.getAndSetQuick(idleIndex, null).close();
+                                }
+                                execute(rnd.nextBoolean() ? "ALTER TABLE t SET TTL 3 WEEKS" : "UPDATE t SET v = 1");
+                                sqlTxns.add(lastTxn + 1);
+                                if (idleIndex > -1) {
+                                    walWriters.setQuick(idleIndex, engine.getWalWriter(tableToken));
+                                }
+                            }
+                            default -> {
+                                truncateRefusedBySequencer(walWriter, isSequencerFailing);
+                                isRefused = true;
+                            }
+                        }
+                        if (isRefused) {
+                            refusedCount++;
+                        } else {
+                            lastTxn++;
+                        }
+                        Assert.assertEquals(lastTxn, engine.getTableSequencerAPI().lastTxn(tableToken));
+                    }
+                } finally {
+                    Misc.freeObjListAndClear(walWriters);
+                }
+                try (
+                        WalTxnRangeLoader loader = new WalTxnRangeLoader(engine.getConfiguration());
+                        Path path = new Path()
+                ) {
+                    final int withSql = assertSqlScansOfAllRanges(loader, path, tableToken, sqlTxns);
+                    rangesWithSql += withSql;
+                    rangesWithoutSql += (int) (lastTxn * (lastTxn + 1) / 2) - withSql;
+                }
+                execute("DROP TABLE t");
+                drainWalQueue();
+            }
+            LOG.info().$("fuzz: SQL scans [rangesWithSql=").$(rangesWithSql)
+                    .$(", rangesWithoutSql=").$(rangesWithoutSql)
+                    .$(", refusedTruncates=").$(refusedCount)
+                    .I$();
+            Assert.assertTrue(rangesWithSql > 0);
+            Assert.assertTrue(rangesWithoutSql > 0);
+        });
+    }
+
+    @Test
+    public void testWalTxnRangeLoaderFindsSqlPastUnsequencedEvent() throws Exception {
+        // The sequencer refuses a TRUNCATE whose event the WAL holds already, as it can refuse a refresh's state event. The
+        // writer stays usable, so the segment holds an event without a transaction before the event of the next statement,
+        // and another one after it. The scan passes over both.
+        final AtomicBoolean isSequencerFailing = new AtomicBoolean();
+        // each transaction opens a part of the sequencer's log
+        setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 1);
+        // it would commit transactions of its own
+        disableCompositePartitionRandomisation();
+        assertMemoryLeak(newSequencerPartFailingFacade(isSequencerFailing), () -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("t");
+            final long ts = parseFloorPartialTimestamp("2024-01-01T00:00:00.000000Z");
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                appendIntRow(walWriter, ts, 1);
+                walWriter.commit();
+                truncateRefusedBySequencer(walWriter, isSequencerFailing);
+            }
+            // the statement takes the same writer from the pool
+            execute("ALTER TABLE t SET TTL 3 WEEKS");
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                truncateRefusedBySequencer(walWriter, isSequencerFailing);
+                appendIntRow(walWriter, ts, 2);
+                walWriter.commit();
+            }
+            assertQuery("SELECT sequencerTxn, walId, segmentId, segmentTxn FROM wal_transactions('t')")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            sequencerTxn\twalId\tsegmentId\tsegmentTxn
+                            1\t1\t0\t0
+                            2\t1\t0\t2
+                            3\t1\t0\t4
+                            """);
+            try (
+                    WalTxnRangeLoader loader = new WalTxnRangeLoader(engine.getConfiguration());
+                    Path path = new Path()
+            ) {
+                final LongList sqlTxns = new LongList();
+                sqlTxns.add(2);
+                Assert.assertEquals(4, assertSqlScansOfAllRanges(loader, path, tableToken, sqlTxns));
+            }
+        });
+    }
+
+    @Test
     public void testWalTxnRangeLoaderLoadsRowIntervals() throws Exception {
         // The row scan gives the timestamps of the rows each data transaction writes: a plain commit's rows, a replace
         // range commit's rows instead of its replace range, nothing for a replace range commit without rows or a
@@ -15571,6 +15838,53 @@ public class MatViewTest extends AbstractCairoTest {
                 Assert.assertEquals(ts, intervals.getQuick(1));
                 Assert.assertEquals(ts, loader.getMinTimestamp());
                 Assert.assertEquals(ts, loader.getMaxTimestamp());
+            }
+        });
+    }
+
+    @Test
+    public void testWalTxnRangeLoaderSqlScanKeepsNothingPerTransaction() throws Exception {
+        // Every refresh that reaches a read-only partition of a view scans all of the view's unapplied transactions for an
+        // SQL one, and a view whose WAL apply stalled has thousands. The scan reads their types and keeps nothing of them:
+        // over 2,000 commits, the newest first in time, it allocates less than one heap byte per commit on top of what a
+        // scan of one commit does.
+        final int txnCount = 2_000;
+        // the cursor over a sequencer's log in parts allocates for each part
+        setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 0);
+        // it would commit transactions of its own
+        disableCompositePartitionRandomisation();
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("t");
+            try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+                final long ts = parseFloorPartialTimestamp("2024-01-02T00:00:00.000000Z");
+                for (int i = 0; i < txnCount; i++) {
+                    appendIntRow(walWriter, ts - i * Micros.SECOND_MICROS, i);
+                    walWriter.commit();
+                }
+            }
+            try (
+                    TestUtils.ThreadMetricsScope<com.sun.management.ThreadMXBean> scope = TestUtils.threadAllocationScope();
+                    WalTxnRangeLoader loader = new WalTxnRangeLoader(engine.getConfiguration());
+                    Path path = new Path()
+            ) {
+                final com.sun.management.ThreadMXBean threadMXBean = scope.getBean();
+                long allBytes = Long.MAX_VALUE;
+                long oneBytes = Long.MAX_VALUE;
+                for (int i = 0; i < 20; i++) {
+                    final long start = threadMXBean.getCurrentThreadAllocatedBytes();
+                    final boolean isFoundInAll = loader.hasSql(engine, path, tableToken, 0, txnCount);
+                    final long middle = threadMXBean.getCurrentThreadAllocatedBytes();
+                    final boolean isFoundInOne = loader.hasSql(engine, path, tableToken, txnCount - 1, txnCount);
+                    oneBytes = Math.min(oneBytes, threadMXBean.getCurrentThreadAllocatedBytes() - middle);
+                    allBytes = Math.min(allBytes, middle - start);
+                    Assert.assertFalse(isFoundInAll);
+                    Assert.assertFalse(isFoundInOne);
+                }
+                Assert.assertTrue(
+                        "heap bytes of a scan of " + txnCount + " transactions: " + allBytes + ", and of one: " + oneBytes,
+                        allBytes - oneBytes < txnCount
+                );
             }
         });
     }
@@ -15938,6 +16252,13 @@ public class MatViewTest extends AbstractCairoTest {
         });
     }
 
+    // Appends a row to the WAL of a table with the columns v INT, ts TIMESTAMP.
+    private static void appendIntRow(WalWriter walWriter, long ts, int v) {
+        final TableWriter.Row row = walWriter.newRow(ts);
+        row.putInt(0, v);
+        row.append();
+    }
+
     private static void assertCannotModifyMatView(String updateSql) {
         try {
             execute(updateSql);
@@ -15977,6 +16298,24 @@ public class MatViewTest extends AbstractCairoTest {
                     )
             );
         }
+    }
+
+    // Asserts that the scan for an SQL transaction finds one in exactly those ranges (txnLo, txnHi] of the table's
+    // transactions that hold one of sqlTxns; a range without a transaction holds none. Returns how many ranges hold one.
+    private static int assertSqlScansOfAllRanges(WalTxnRangeLoader loader, Path path, TableToken tableToken, LongList sqlTxns) {
+        final long lastTxn = engine.getTableSequencerAPI().lastTxn(tableToken);
+        int rangesWithSql = 0;
+        for (long txnLo = 0; txnLo < lastTxn; txnLo++) {
+            for (long txnHi = txnLo; txnHi <= lastTxn; txnHi++) {
+                boolean isSqlExpected = false;
+                for (int i = 0, n = sqlTxns.size(); i < n; i++) {
+                    isSqlExpected |= txnLo < sqlTxns.getQuick(i) && sqlTxns.getQuick(i) <= txnHi;
+                }
+                Assert.assertEquals("(" + txnLo + ", " + txnHi + ']', isSqlExpected, loader.hasSql(engine, path, tableToken, txnLo, txnHi));
+                rangesWithSql += isSqlExpected ? 1 : 0;
+            }
+        }
+        return rangesWithSql;
     }
 
     private static void assertViewMatchesSqlOverBaseTable(String viewSql) throws SqlException {
@@ -16061,6 +16400,20 @@ public class MatViewTest extends AbstractCairoTest {
         engine.getMatViewStateStore().updateViewDefinition(viewToken, stored);
     }
 
+    // Fails, once armed, the opening of a part of a sequencer's log for writing.
+    private static TestFilesFacadeImpl newSequencerPartFailingFacade(AtomicBoolean isFailureArmed) {
+        return new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (isFailureArmed.get() && Utf8s.containsAscii(name, TXNLOG_PARTS_DIR)) {
+                    isFailureArmed.set(false);
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+    }
+
     private static Runnable oneShotOom(String message) {
         final AtomicBoolean hasFired = new AtomicBoolean();
         return () -> {
@@ -16078,6 +16431,19 @@ public class MatViewTest extends AbstractCairoTest {
                 writer.advanceDurableEpoch(engine.getConfiguration().getMicrosecondClock().getTicks() / 1000L);
             }
         }
+    }
+
+    // Writes a TRUNCATE that the sequencer refuses, as it cannot open the part of its log for the transaction, see
+    // newSequencerPartFailingFacade(). The event stays in the WAL, and the writer stays usable.
+    private static void truncateRefusedBySequencer(WalWriter walWriter, AtomicBoolean isSequencerFailing) {
+        isSequencerFailing.set(true);
+        try {
+            walWriter.truncateSoft();
+            Assert.fail("the sequencer must refuse the TRUNCATE");
+        } catch (CairoException e) {
+            assertContains(e.getFlyweightMessage(), "could not open");
+        }
+        Assert.assertFalse(isSequencerFailing.get());
     }
 
     private void assertAllNullCaseMatView(String viewSql, String expected) throws Exception {

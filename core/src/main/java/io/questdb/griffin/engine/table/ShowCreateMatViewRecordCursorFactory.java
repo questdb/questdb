@@ -428,6 +428,8 @@ public class ShowCreateMatViewRecordCursorFactory extends AbstractRecordCursorFa
             }
             sink.putAscii(" PARTITION BY ").put(table.getPartitionByName());
             ttlToSink(sink);
+            // FORMAT PARQUET, only when not the default NATIVE
+            ShowCreateTableRecordCursorFactory.tableFormatToSink(table.getTableFormat(), sink);
             expireToSink(sink);
             inVolumeToSink(configuration, table, sink);
             sink.putAscii(';');

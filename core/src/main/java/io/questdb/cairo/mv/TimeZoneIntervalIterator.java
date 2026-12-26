@@ -74,6 +74,11 @@ public class TimeZoneIntervalIterator extends SampleByIntervalIterator {
     private long utcTimestampLo;
 
     @Override
+    public long bucketCeil(long timestamp) {
+        return localToUtc(localBucketCeil(timestamp));
+    }
+
+    @Override
     public long bucketFloor(long timestamp) {
         return localToUtc(localBucketFloor(timestamp));
     }
@@ -101,6 +106,13 @@ public class TimeZoneIntervalIterator extends SampleByIntervalIterator {
     @Override
     public long getTimestampLo() {
         return utcTimestampLo;
+    }
+
+    @Override
+    public boolean isBucketCeilExact(long timestamp) {
+        final long localTs = timestamp + tzRules.getOffset(timestamp);
+        final long localCeil = sampler.nextTimestamp(sampler.round(localTs));
+        return adjustHiBoundary(localCeil) == localCeil;
     }
 
     public TimeZoneIntervalIterator of(
@@ -200,6 +212,12 @@ public class TimeZoneIntervalIterator extends SampleByIntervalIterator {
         return lo << 1;
     }
 
+    // Local end of the bucket that holds the given UTC timestamp, where clampToInterval() ends a step-group.
+    private long localBucketCeil(long utcTs) {
+        final long localTs = utcTs + tzRules.getOffset(utcTs);
+        return Math.min(adjustHiBoundary(sampler.nextTimestamp(sampler.round(localTs))), localMaxTimestamp);
+    }
+
     // Local bucket floor of the given UTC timestamp, where snapToCluster() anchors the iterator. It never lies after the
     // start of the bucket that SAMPLE BY puts the timestamp in: a timestamp in the second pass of a backward shift's
     // repeated time stays in the bucket the first pass reached, which starts at or after its local floor, and a floor
@@ -253,8 +271,7 @@ public class TimeZoneIntervalIterator extends SampleByIntervalIterator {
         }
         // The step-group starts inside the interval's buckets. End it no later than the ceiling
         // of the interval's last bucket, so that it does not run into the gap after the interval.
-        final long localHi = intervalHiUtc + tzRules.getOffset(intervalHiUtc);
-        final long ceilLocal = Math.min(adjustHiBoundary(sampler.nextTimestamp(sampler.round(localHi))), localMaxTimestamp);
+        final long ceilLocal = localBucketCeil(intervalHiUtc);
         if (localTimestampHi > ceilLocal) {
             anchorHi(ceilLocal);
         }

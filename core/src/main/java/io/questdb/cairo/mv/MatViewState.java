@@ -189,6 +189,10 @@ public class MatViewState implements QuietCloseable {
     // release claims the request and enqueues one incremental refresh. See
     // MatViewRefreshJob#tryLockForIncrementalRefresh.
     private final AtomicBoolean pendingIncrementalRefresh = new AtomicBoolean(false);
+    // The [from, to] bounds of the user REFRESH ... RANGE runs that a pending invalidation stopped, which the next
+    // release of the view lock enqueues again. Refresh workers park bounds with or without the view lock, and a lock
+    // holder enqueues them after its release, so the list has its own monitor. See MatViewRefreshJob#parkRangeRefresh.
+    private final LongList parkedRangeRefreshes = new LongList();
     // The sequencer txn of the newest ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT to a non-zero limit that a statement
     // on this node sequenced, or, at boot, of the newest SQL transaction, definition event or unreadable record that the
     // view's WAL held unapplied, any of which may be such an ALTER, or -1. Until this node's WAL apply passes it, see
@@ -202,7 +206,8 @@ public class MatViewState implements QuietCloseable {
     private final AtomicLong pendingRefreshWalSeqTxn = new AtomicLong(-1);
     // The highest pendingRefreshWalSeqTxn whose wait MatViewRefreshJob logged, or -1.
     private final AtomicLong refreshWalWaitLoggedSeqTxn = new AtomicLong(-1);
-    // Protected by this.latch.
+    // Protected by this.latch. A change also takes the list's monitor, for copyRefreshIntervals(), which reads it
+    // without the latch.
     // Holds cached txn intervals read from WAL transactions (_event files) of the base table.
     // Lets WalPurgeJob to make progress and delete applied WAL segments of a base table without
     // having to wait for all dependent mat views to be refreshed.
@@ -292,6 +297,9 @@ public class MatViewState implements QuietCloseable {
     // Set by a refresh that deferred on pendingRefreshWalSeqTxn, cleared by claimDeferredRefreshWal() or
     // clearDeferredRefreshWal(). Written under definitionLock.
     private volatile boolean hasDeferredRefreshWal;
+    // Whether parkedRangeRefreshes holds a range, so that a release of the view lock with none parked, the usual one,
+    // skips its monitor. Written under the monitor.
+    private volatile boolean hasParkedRangeRefreshes;
     private volatile boolean invalid;
     private volatile String invalidationReason;
     // Set under this.latch while REFRESH MATERIALIZED VIEW ... RESUME recovers the view. An invalidation published
@@ -368,6 +376,8 @@ public class MatViewState implements QuietCloseable {
     private volatile Runnable onPendingIncrementalRefreshRequestForTesting;
     @TestOnly
     private volatile Runnable onPendingInvalidationMarkerReadForTesting;
+    @TestOnly
+    private volatile Runnable onRangeRefreshParkForTesting;
     @TestOnly
     private volatile Runnable onRefreshLimitSequencedForTesting;
     @TestOnly
@@ -448,6 +458,19 @@ public class MatViewState implements QuietCloseable {
     // materialized_views().backfill_max_ts cap their floor at it. Base table's timestamp driver
     // units. Written under this.latch, read without it. Kept in memory only.
     private volatile long runningRefreshFrozenBoundaryFloor = Numbers.LONG_NULL;
+    // The start of the lowest bucket that the refresh holding this.latch replaces, or LONG_NULL while there is no
+    // refresh or it has not planned its range yet. Unlike runningRefreshFrozenBoundaryFloor, every refresh publishes it,
+    // and a REFRESH LIMIT does not pull it below the buckets the refresh replaces. Base table's timestamp driver units.
+    // Written under this.latch, read without it. Kept in memory only.
+    private volatile long runningRefreshLo = Numbers.LONG_NULL;
+    // Protected by this.latch.
+    // The end of the view's newest read-only partition in the _txn at sealedZoneSeqTxn, in the view's timestamp units,
+    // see recordSealedZone().
+    private long sealedZoneHi;
+    // Protected by this.latch.
+    // The seqTxn of the view's _txn that sealedZoneHi comes from, or -1 before a refresh found a read-only partition.
+    // In memory only: a refresh on a new state, as after a restart or a promote, looks again.
+    private long sealedZoneSeqTxn = -1;
     private volatile MatViewDefinition viewDefinition;
 
     public MatViewState(
@@ -893,6 +916,15 @@ public class MatViewState implements QuietCloseable {
         return pendingRefreshWalSeqTxn.compareAndSet(expected, -1);
     }
 
+    /**
+     * Drops the cached refresh intervals. The caller holds the latch.
+     */
+    public void clearRefreshIntervals() {
+        synchronized (refreshIntervals) {
+            refreshIntervals.clear();
+        }
+    }
+
     public boolean compareAndSetViewDefinition(MatViewDefinition expected, MatViewDefinition updated) {
         return VIEW_DEFINITION_UPDATER.compareAndSet(this, expected, updated);
     }
@@ -1039,6 +1071,19 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Copies the cached refresh intervals, in base table's timestamp driver units, over the content of {@code dest}.
+     * Unlike {@link #getRefreshIntervals()}, it does not need the latch. The cache covers the base table transactions up
+     * to {@link MatViewBacklog#getCachePosition(MatViewState)}, so a caller without the latch reads that first: a
+     * refresh that commits in between empties the cache, and by then the view holds the rows of its intervals.
+     */
+    public void copyRefreshIntervals(@NotNull LongList dest) {
+        dest.clear();
+        synchronized (refreshIntervals) {
+            dest.addAll(refreshIntervals);
+        }
+    }
+
+    /**
      * Ends {@link #beginRefreshLimitSequencing()}: records the sequencer txn of the ALTER, see
      * {@link #recordPendingRefreshLimitSeqTxn(long)}, then leaves the count of statements in flight. A statement whose
      * ALTER the view's WAL did not sequence passes -1 and records nothing.
@@ -1053,6 +1098,37 @@ public class MatViewState implements QuietCloseable {
             recordPendingRefreshLimitSeqTxn(seqTxn);
         }
         refreshLimitSequencingCount.decrementAndGet();
+    }
+
+    /**
+     * Enqueues a range refresh for each range that {@link #parkRangeRefresh(long, long)} parked, and forgets the ranges
+     * it enqueued. A failed enqueue keeps the ranges it did not deliver parked, for the next release of the view lock,
+     * and throws.
+     */
+    void enqueueParkedRangeRefreshes(MatViewStateStore stateStore, TableToken viewToken) {
+        if (!hasParkedRangeRefreshes) {
+            return;
+        }
+        synchronized (parkedRangeRefreshes) {
+            final int n = parkedRangeRefreshes.size();
+            int enqueued = 0;
+            try {
+                for (; enqueued < n; enqueued += 2) {
+                    stateStore.enqueueRangeRefresh(
+                            viewToken,
+                            parkedRangeRefreshes.getQuick(enqueued),
+                            parkedRangeRefreshes.getQuick(enqueued + 1)
+                    );
+                }
+            } finally {
+                if (enqueued == n) {
+                    parkedRangeRefreshes.clear();
+                    hasParkedRangeRefreshes = false;
+                } else {
+                    parkedRangeRefreshes.removeIndexBlock(0, enqueued);
+                }
+            }
+        }
     }
 
     public long getAvgCommitNanos() {
@@ -1265,6 +1341,13 @@ public class MatViewState implements QuietCloseable {
         return pendingDefinitionSeqTxn.get();
     }
 
+    @TestOnly
+    public int getParkedRangeRefreshCountForTesting() {
+        synchronized (parkedRangeRefreshes) {
+            return parkedRangeRefreshes.size() / 2;
+        }
+    }
+
     Object getPendingFullRefreshOwner(Object marker) {
         return marker instanceof PendingInvalidation pending ? pending.fullRefreshOwner : null;
     }
@@ -1393,6 +1476,23 @@ public class MatViewState implements QuietCloseable {
         return registeredTimerCount;
     }
 
+    /**
+     * Returns the end that the last {@link #recordSealedZone(long, long)} recorded, in the view's timestamp units. It
+     * holds only while {@link #getSealedZoneSeqTxn()} is not below the view's newest downstream event. The caller holds
+     * the latch.
+     */
+    public long getSealedZoneHi() {
+        return sealedZoneHi;
+    }
+
+    /**
+     * Returns the seqTxn that the last {@link #recordSealedZone(long, long)} recorded, or -1 before the first one. The
+     * caller holds the latch.
+     */
+    public long getSealedZoneSeqTxn() {
+        return sealedZoneSeqTxn;
+    }
+
     // The view definition may change at any time as a result of ALTER MATERIALIZED VIEW SET REFRESH.
     // Avoid making chained calls, e.g. viewState.getViewDefinition().getRefreshType().
     public @NotNull MatViewDefinition getViewDefinition() {
@@ -1460,6 +1560,22 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Returns true while the latch holder may still write view rows below {@code timestampHi}, in base table's timestamp
+     * driver units: a refresh that replaces a bucket that starts below it, or a holder that has not published the range
+     * it replaces, see {@link #setRunningRefreshLo(long)}. A refresh commits its range in batches, so until it ends the
+     * view can hold a part of a partition's rows alone. The answer needs no latch, and covers no refresh that starts
+     * after it.
+     */
+    public boolean hasRunningRefreshBelow(long timestampHi) {
+        if (!latch.get()) {
+            return false;
+        }
+        // The release of the latch clears the range first, so a race with it reads as a range not published yet.
+        final long refreshLo = runningRefreshLo;
+        return refreshLo == Numbers.LONG_NULL || refreshLo < timestampHi;
+    }
+
+    /**
      * Returns true when the view keeps a backlog that is not known to be lost: it has completed a refresh, its state
      * knows the id of its base table, and no lost cause is set. While such a view is invalid, it keeps recording its
      * base table's changes in its refresh-interval cache, and holds back base WAL purging at its cache position, see
@@ -1488,8 +1604,7 @@ public class MatViewState implements QuietCloseable {
         this.lastRefreshFinishTimestampUs = reader.getLastRefreshTimestampUs();
         this.lastPeriodHi = reader.getLastPeriodHi();
         this.refreshIntervalsBaseTxn = reader.getRefreshIntervalsBaseTxn();
-        refreshIntervals.clear();
-        refreshIntervals.addAll(reader.getRefreshIntervals());
+        setRefreshIntervals(reader.getRefreshIntervals());
         // Restore the frozen-zone runtime state. Defaults (MIN_VALUE / LONG_NULL) when the
         // state file predates the frozen-zone feature or no backfill/refresh has persisted it.
         final long frontier = reader.getBackfillFrontier();
@@ -1773,6 +1888,22 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Parks the bounds of a user REFRESH ... RANGE that a pending invalidation stopped, for the next release of the view
+     * lock to enqueue again, see {@link #enqueueParkedRangeRefreshes(MatViewStateStore, TableToken)}.
+     */
+    void parkRangeRefresh(long rangeFrom, long rangeTo) {
+        final Runnable seam = onRangeRefreshParkForTesting;
+        if (seam != null) {
+            onRangeRefreshParkForTesting = null;
+            seam.run();
+        }
+        synchronized (parkedRangeRefreshes) {
+            parkedRangeRefreshes.add(rangeFrom, rangeTo);
+            hasParkedRangeRefreshes = true;
+        }
+    }
+
+    /**
      * Clears the pending transient-refresh retry deadline <em>iff</em> it still equals
      * {@code observedDeadline}, marking the view eligible for refresh now. This is an off-latch CAS:
      * {@link MatViewTimerJob} passes the deadline it observed due, so if a concurrent under-latch
@@ -1987,6 +2118,19 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Records that every read-only partition in the view's {@code _txn} at {@code seqTxn} ends at or before {@code hi}.
+     * That is the end of the newest one's logical partition: the merge of a split partition's parts makes all of it
+     * read-only when one part is, and is no event. Only a downstream event of the view's WAL makes a partition
+     * read-only, so the record holds until the WAL apply begins one past {@code seqTxn}, see
+     * {@link io.questdb.cairo.wal.seq.SeqTxnTracker#getDownstreamEventSeqTxn()}. The caller holds the latch.
+     */
+    public void recordSealedZone(long hi, long seqTxn) {
+        assert latch.get();
+        sealedZoneHi = hi;
+        sealedZoneSeqTxn = seqTxn;
+    }
+
+    /**
      * Records that this node's WAL apply of the view applied, or passed for good, every transaction up to the sequencer
      * txn: the WAL apply job after each SQL transaction and definition event it finishes and after each apply run, and
      * RESUME WAL FROM TXN as it skips the view's WAL past it, see {@link #isBackfillOpening()}. The record only grows.
@@ -2073,7 +2217,7 @@ public class MatViewState implements QuietCloseable {
         this.lastPeriodHi = periodHi;
         // Successful incremental refresh means that cached intervals were applied and should be evicted.
         this.refreshIntervalsBaseTxn = -1;
-        refreshIntervals.clear();
+        clearRefreshIntervals();
         telemetryFacade.store(
                 MAT_VIEW_REFRESH_SUCCESS,
                 viewDefinition.getMatViewToken(),
@@ -2096,7 +2240,7 @@ public class MatViewState implements QuietCloseable {
         this.lastPeriodHi = periodHi;
         // Successful incremental refresh means that cached intervals were applied and should be evicted.
         this.refreshIntervalsBaseTxn = -1;
-        refreshIntervals.clear();
+        clearRefreshIntervals();
         telemetryFacade.store(
                 MAT_VIEW_REFRESH_SUCCESS,
                 viewDefinition.getMatViewToken(),
@@ -2190,7 +2334,7 @@ public class MatViewState implements QuietCloseable {
         this.baseTableId = baseTableId;
         if (!isCatchUp) {
             this.refreshIntervalsBaseTxn = -1;
-            refreshIntervals.clear();
+            clearRefreshIntervals();
         }
         telemetryFacade.store(MAT_VIEW_RESUME, viewDefinition.getMatViewToken(), lastRefreshBaseTxn, mode, 0);
     }
@@ -2553,6 +2697,16 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Publishes the start of the lowest bucket that the refresh holding the latch replaces, before the refresh commits
+     * its first rows. {@link #unlock()} clears it. The caller holds the latch. See
+     * {@link #hasRunningRefreshBelow(long)}.
+     */
+    public void setRunningRefreshLo(long refreshLo) {
+        assert latch.get();
+        runningRefreshLo = refreshLo;
+    }
+
+    /**
      * Records that the {@code _mv.s} state file now holds {@code frontier} as the persisted
      * backfill frontier. Called by the WAL apply path right after it (re)writes the state file.
      * Apply thread only.
@@ -2801,6 +2955,16 @@ public class MatViewState implements QuietCloseable {
     }
 
     /**
+     * Test seam: runs once at the start of {@code parkRangeRefresh}, before the range refresh parks its range. Tests use
+     * it to settle the invalidation between the read of it that stopped a range refresh before the view lock and the
+     * park. One-shot: the seam clears itself before firing.
+     */
+    @TestOnly
+    public void setOnRangeRefreshParkForTesting(Runnable onRangeRefreshParkForTesting) {
+        this.onRangeRefreshParkForTesting = onRangeRefreshParkForTesting;
+    }
+
+    /**
      * Test seam: runs once in ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT to a non-zero limit, after the view's WAL
      * sequenced the ALTER and before the statement records its seqTxn and leaves the count of statements in flight, see
      * {@link #endRefreshLimitSequencing(long)}. Tests use it to write into the view in that window. One-shot: the seam
@@ -2868,8 +3032,10 @@ public class MatViewState implements QuietCloseable {
     }
 
     public void setRefreshIntervals(LongList refreshIntervals) {
-        this.refreshIntervals.clear();
-        this.refreshIntervals.addAll(refreshIntervals);
+        synchronized (this.refreshIntervals) {
+            this.refreshIntervals.clear();
+            this.refreshIntervals.addAll(refreshIntervals);
+        }
     }
 
     public void setRefreshIntervalsBaseTxn(long refreshIntervalsBaseTxn) {
@@ -2941,6 +3107,7 @@ public class MatViewState implements QuietCloseable {
         // The refresh that published the floor ends with this release, whether it committed, deferred or failed. Clear
         // the floor before the latch frees, so that no later holder starts with it.
         runningRefreshFrozenBoundaryFloor = Numbers.LONG_NULL;
+        runningRefreshLo = Numbers.LONG_NULL;
         if (!latch.compareAndSet(true, false)) {
             throw new IllegalStateException("cannot unlock, not locked");
         }

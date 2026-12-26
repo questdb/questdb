@@ -518,6 +518,21 @@ public class DataSyncFailurePropagationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWalApplyCreateParquetPartition() throws Exception {
+        assertEveryFlushFailureFollowsMode(
+                table -> {
+                    execute("CREATE TABLE " + table + " (ts TIMESTAMP, i INT, s SYMBOL INDEX, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY FORMAT PARQUET WAL");
+                    insertDays(table, "2024-01-01", 3);
+                    drainWalQueue();
+                },
+                table -> {
+                    insertDays(table, "2024-01-04", 1);
+                    drainWalQueue();
+                }
+        );
+    }
+
+    @Test
     public void testWalApplyO3MergeIntoNativePartitions() throws Exception {
         assertEveryFlushFailureFollowsMode(
                 table -> {

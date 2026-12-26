@@ -264,7 +264,16 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     // divergence; WalWriterReplaceRangeTest's testMatViewPermittedColumnAltersStayNonStructural
                     // pins which alters are structural, and testReplaceRangeSkipsInsertAcrossViewColumnChanges
                     // that a skip across view ADD and DROP COLUMN leaves the rows a full apply leaves.
-                    if (isMatView && futureType != SQL) {
+                    //
+                    // A downstream event (WalTxnType.isDownstreamType()) stays a hard barrier for a mat view too.
+                    // Its handler is opaque here, and one can change how the transactions after it apply:
+                    // Enterprise's partition seal makes a partition read-only, so a REPLACE_RANGE before the seal
+                    // writes into the partition and a covering one after it skips the partition. Skipping the first
+                    // would leave the partition with the rows from before both, and only on an instance that
+                    // applies the three in one batch, so a replica could diverge from its primary.
+                    // MatViewSealedZoneTest's testSealBetweenCoveringReplaceCommitsAppliesAlikeInOneOrManyPasses
+                    // pins it.
+                    if (isMatView && futureType != SQL && !isDownstreamType(futureType)) {
                         firstNonSkippableTxn = Math.min(firstNonSkippableTxn, futureSeqTxn);
                         continue;
                     }
@@ -1236,7 +1245,16 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 clearChangedRange();
                 long txn = writer.getTxn();
                 writer.setSeqTxn(seqTxn);
-                writer.removeAllPartitions();
+                if (writer.getTableToken().isMatView()) {
+                    // A mat view's TRUNCATE comes from a full refresh alone, which recomputes the writable rows after
+                    // it. Read-only view partitions are final and the refresh's replace commits skip them, so the
+                    // TRUNCATE clears only the writable partitions and keeps every logical partition with a read-only
+                    // part. Any seal sequenced before the TRUNCATE applies first, and the seal is in the view's WAL,
+                    // so every instance keeps the same partitions.
+                    writer.removeWritablePartitions();
+                } else {
+                    writer.removeAllPartitions();
+                }
                 if (writer.getTxn() == txn) {
                     // force mark the transaction as applied
                     writer.markSeqTxnCommitted(seqTxn);
@@ -1329,6 +1347,9 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     final WalEventCursor walEventCursor = eventReader.of(walPath, segmentTxn);
                     walTelemetryFacade.store(WAL_TXN_APPLY_START, writer.getTableToken(), walId, seqTxn, -1L, -1L, start - commitTimestamp, Numbers.LONG_NULL, Numbers.LONG_NULL);
                     final long txnBeforeApply = writer.getTxn();
+                    // The handler is opaque here, and one can make a partition read-only, as Enterprise's partition
+                    // seal does.
+                    engine.getTableSequencerAPI().getTxnTracker(writer.getTableToken()).recordDownstreamEvent(seqTxn);
                     int rows = engine.getWalTxnTypeHandler().applyUnknownWalTxn(walTxnType, writer, walEventCursor, seqTxn);
                     if (writer.getTxn() == txnBeforeApply) {
                         // The handler did not commit (e.g. an idempotent no-op event): force-mark this

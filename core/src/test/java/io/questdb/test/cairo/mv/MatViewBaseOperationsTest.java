@@ -1551,6 +1551,96 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRefreshOfViewAheadOfBaseTableWalInvalidatesView() throws Exception {
+        // Unlike a base table that has yet to apply its WAL, one whose WAL ends before the view's refresh position never
+        // reaches it.
+        assertMemoryLeak(() -> {
+            createViewAheadOfBase("");
+            final MatViewState state = getViewState("price_1h");
+            Assert.assertTrue(state.tryLock());
+            try {
+                state.setLastRefreshBaseTableTxn(3);
+            } finally {
+                state.unlock();
+            }
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainWalAndMatViewQueues();
+            assertQuery("SELECT view_status, invalidation_reason FROM materialized_views()")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("view_status\tinvalidation_reason\n"
+                            + "invalid\t[-1]: unexpected txn numbers, base table may have been renamed [view=price_1h, fromBaseTxn=3, toBaseTxn=2]\n");
+        });
+    }
+
+    @Test
+    public void testRefreshWaitsForBaseTableToCatchUp() throws Exception {
+        // A recovered database and a promoted replica apply the WAL of the view and of its base table independently. The
+        // view then holds the rows of base transactions that the base table has not applied yet: no refresh may
+        // invalidate it, or replace its rows with those of the base table as it is.
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-01T12:00:00.000000Z");
+            createViewAheadOfBase("");
+            final MatViewState state = getViewState("price_1h");
+            execute("REFRESH MATERIALIZED VIEW price_1h INCREMENTAL");
+            drainMatViewQueue(engine);
+            Assert.assertFalse(state.isInvalid());
+            Assert.assertEquals(2, state.getLastRefreshBaseTxn());
+
+            execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-01' TO '2024-01-02'");
+            drainMatViewQueue(engine);
+            Assert.assertFalse(state.isInvalid());
+            Assert.assertEquals(
+                    "base table has not applied the transactions the view already holds yet, run the REFRESH ... RANGE again",
+                    state.getLastRefreshError()
+            );
+            drainWalAndMatViewQueues();
+            final String expected = """
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-01T01:00:00.000000Z\ta\t2.0
+                    """;
+            assertQuery("price_1h").timestamp("ts").noLeakCheck().expectSize().returns(expected);
+            assertViewValidAndCaughtUp("price_1h");
+
+            // The base table has caught up, so the refreshes run again.
+            execute("REFRESH MATERIALIZED VIEW price_1h RANGE FROM '2024-01-01' TO '2024-01-02'");
+            execute("INSERT INTO base VALUES ('a', 3.0, '2024-01-01T02:00:00.000000Z')");
+            drainWalAndMatViewQueues();
+            Assert.assertNull(state.getLastRefreshError());
+            assertQuery("price_1h").timestamp("ts").noLeakCheck().expectSize().returns(expected + "2024-01-01T02:00:00.000000Z\ta\t3.0\n");
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testRefreshWaitsForBaseTableToCatchUpPeriodView() throws Exception {
+        // The period completes while the base table lags, and its timer's refresh must leave the period to a later one.
+        assertMemoryLeak(() -> {
+            currentMicros = parseFloorPartialTimestamp("2024-01-01T12:00:00.000000Z");
+            createViewAheadOfBase("REFRESH IMMEDIATE PERIOD (LENGTH 1d)");
+            final MatViewState state = getViewState("price_1h");
+            currentMicros = parseFloorPartialTimestamp("2024-01-02T00:00:01.000000Z");
+            engine.getMatViewStateStore().enqueueRangeRefresh(engine.verifyTableName("price_1h"), Numbers.LONG_NULL, currentMicros - Micros.SECOND_MICROS - 1);
+            final long periodHi = state.getLastPeriodHi();
+            drainMatViewQueue(engine);
+            Assert.assertFalse(state.isInvalid());
+            Assert.assertEquals("the period stays unrefreshed", periodHi, state.getLastPeriodHi());
+
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO base VALUES ('a', 3.0, '2024-01-02T00:00:00.000000Z')");
+            drainWalAndMatViewQueues();
+            Assert.assertTrue(state.getLastPeriodHi() > periodHi);
+            assertQuery("price_1h").timestamp("ts").noLeakCheck().expectSize().returns("""
+                    ts\tsym\tprice
+                    2024-01-01T00:00:00.000000Z\ta\t1.0
+                    2024-01-01T01:00:00.000000Z\ta\t2.0
+                    """);
+            assertViewValidAndCaughtUp("price_1h");
+        });
+    }
+
+    @Test
     public void testTruncateAfterKeptRangeCutsIt() throws Exception {
         // The period timer's refresh of 2024-01-02, a day the base holds no partition of, keeps the range that a base
         // UPDATE of 2024-01-01 queued. A TRUNCATE then empties the base, and a row recreates 2024-01-01. The
@@ -3326,6 +3416,32 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
         // deeper.
         drainWalAndMatViewQueues();
         drainWalAndMatViewQueues();
+    }
+
+    // Creates the view price_1h with the refresh of a base transaction that the base table's WAL holds and has not
+    // applied, as an instance that takes both tables' WAL from another one has it.
+    private static void createViewAheadOfBase(String refreshClause) throws Exception {
+        execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE MATERIALIZED VIEW price_1h " + refreshClause + " AS (" + VIEW_SQL + ") PARTITION BY DAY");
+        execute("INSERT INTO base VALUES ('a', 1.0, '2024-01-01T00:00:00.000000Z')");
+        drainWalAndMatViewQueues();
+        execute("INSERT INTO base VALUES ('a', 2.0, '2024-01-01T01:00:00.000000Z')");
+        final MatViewState state = getViewState("price_1h");
+        Assert.assertEquals(1, state.getLastRefreshBaseTxn());
+        final long ts = parseFloorPartialTimestamp("2024-01-01T01:00:00.000000Z");
+        try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("price_1h"))) {
+            final TableWriter.Row row = walWriter.newRow(ts);
+            row.putSym(walWriter.getMetadata().getColumnIndex("sym"), "a");
+            row.putDouble(walWriter.getMetadata().getColumnIndex("price"), 2.0);
+            row.append();
+            walWriter.commitMatView(2, currentMicros, state.getLastPeriodHi(), ts, ts + Micros.HOUR_MICROS);
+        }
+        Assert.assertTrue(state.tryLock());
+        try {
+            state.setLastRefreshBaseTableTxn(2);
+        } finally {
+            state.unlock();
+        }
     }
 
     private static MatViewState getViewState(String viewName) {

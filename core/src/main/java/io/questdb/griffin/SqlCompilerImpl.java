@@ -174,9 +174,11 @@ import static io.questdb.std.GenericLexer.unquote;
 
 public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallback {
     // The forms of ALTER MATERIALIZED VIEW, for the error that a statement of no known form gets. Enterprise's
-    // override of compileAlterMatViewExt() reports the same list.
+    // override of compileAlterMatViewExt() reports these forms and its own.
     public static final String ALTER_MAT_VIEW_EXPECTED_TOKEN_DESCR =
-            "'add', 'alter', 'as', 'drop', 'rename', 'resume', 'set', 'suspend' or 'with'";
+            "'add', 'alter', 'as', 'convert', 'drop', 'rename', 'resume', 'set', 'suspend' or 'with'";
+    // The forms of ALTER MATERIALIZED VIEW ... SET, for the error that a SET of no known form gets.
+    public static final String ALTER_MAT_VIEW_SET_EXPECTED_TOKEN_DESCR = "'ttl', 'expire', 'refresh' or 'format'";
     public static final String ALTER_TABLE_EXPECTED_TOKEN_DESCR =
             "'add', 'alter', 'attach', 'detach', 'drop', 'convert', 'resume', 'rename', 'set' or 'squash'";
     static final ObjList<String> sqlControlSymbols = new ObjList<>(8);
@@ -2863,6 +2865,35 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         compiledQuery.ofAlter(alterOperationBuilder.build());
     }
 
+    // CONVERT PARTITION TO PARQUET | NATIVE LIST ... | WHERE ..., of ALTER TABLE and ALTER MATERIALIZED VIEW, with the
+    // lexer right after CONVERT.
+    private void alterTableConvertPartition(
+            SqlExecutionContext executionContext,
+            TableToken tableToken,
+            TableRecordMetadata tableMetadata
+    ) throws SqlException {
+        CharSequence tok = expectToken(lexer, "'partition'");
+        if (!isPartitionKeyword(tok)) {
+            throw SqlException.$(lexer.lastTokenPosition(), "'partition' expected");
+        }
+        tok = expectToken(lexer, "'to'");
+        if (!isToKeyword(tok)) {
+            throw SqlException.$(lexer.lastTokenPosition(), "'to' expected");
+        }
+        tok = expectToken(lexer, "'parquet' or 'native'");
+        final int action;
+        if (isParquetKeyword(tok)) {
+            action = PartitionAction.CONVERT_TO_PARQUET;
+            executionContext.getSecurityContext().authorizeAlterTableConvertPartitionToParquet(tableToken);
+        } else if (isNativeKeyword(tok)) {
+            action = PartitionAction.CONVERT_TO_NATIVE;
+            executionContext.getSecurityContext().authorizeAlterTableConvertPartitionToNative(tableToken);
+        } else {
+            throw SqlException.$(lexer.lastTokenPosition(), "'parquet' or 'native' expected");
+        }
+        alterTableDropConvertDetachOrAttachPartition(tableMetadata, tableToken, action, executionContext);
+    }
+
     private void alterTableDedupEnable(
             SqlExecutionContext executionContext,
             int tableNamePosition,
@@ -3360,9 +3391,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     throw SqlException.$(formatPos, "FORMAT PARQUET is only supported on WAL tables");
                 }
             }
-            if (tableToken.isMatView()) {
-                throw SqlException.$(formatPos, "FORMAT PARQUET is not supported on materialized views");
-            }
         }
         final AlterOperationBuilder setFormat = alterOperationBuilder.ofSetTableFormat(
                 tableNamePosition,
@@ -3856,13 +3884,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
 
         tok = SqlUtil.fetchNext(lexer);
-        // ADD and DROP read the view's sequencer metadata, as ALTER TABLE does: it holds the schema changes still in the
-        // view's WAL, so DROP COLUMN c works while the ADD COLUMN c before it waits to apply. The WAL apply context
-        // gives the metadata of the view's table instead. The other forms read the view's table metadata, apart from
-        // SET EXPIRE, which opens the sequencer metadata itself. ALTER ... AS checks the new SQL against the same
-        // metadata, so that it sees a column added or dropped just before it.
-        final boolean isSchemaChange = tok != null && (isAddKeyword(tok) || isDropKeyword(tok) || isAsKeyword(tok) || isWithKeyword(tok));
-        try (TableRecordMetadata tableMetadata = isSchemaChange ? executionContext.getMetadataForWrite(matViewToken) : engine.getTableMetadata(matViewToken)) {
+        // ADD, DROP and CONVERT read the view's sequencer metadata, as ALTER TABLE does: it holds the schema changes
+        // still in the view's WAL, so DROP COLUMN c works while the ADD COLUMN c before it waits to apply, and so does
+        // a CONVERT ... WITH (bloom_filter_columns = 'c'). The WAL apply context gives the metadata of the view's table
+        // instead. The other forms read the view's table metadata, apart from SET EXPIRE, which opens the sequencer
+        // metadata itself. ALTER ... AS checks the new SQL against the same metadata, so that it sees a column added
+        // or dropped just before it.
+        final boolean isSequencerMetadataRead = tok != null
+                && (isAddKeyword(tok) || isDropKeyword(tok) || isConvertKeyword(tok) || isAsKeyword(tok) || isWithKeyword(tok));
+        try (TableRecordMetadata tableMetadata = isSequencerMetadataRead ? executionContext.getMetadataForWrite(matViewToken) : engine.getTableMetadata(matViewToken)) {
             if (tok != null && (isAsKeyword(tok) || isWithKeyword(tok))) {
                 alterMatViewAs(executionContext, tok, matViewNamePosition, matViewToken, tableMetadata);
                 return;
@@ -3892,13 +3922,18 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 lexer.backTo(dropPosition, null);
                 tok = SqlUtil.fetchNext(lexer);
             }
-            if (tok == null || isDropKeyword(tok) || (!isAddKeyword(tok) && !isAlterKeyword(tok) && !isRenameKeyword(tok)
-                    && !isResumeKeyword(tok) && !isRebaseKeyword(tok) && !isSuspendKeyword(tok) && !isSetKeyword(tok))) {
+            if (tok == null || isDropKeyword(tok) || (!isAddKeyword(tok) && !isAlterKeyword(tok) && !isConvertKeyword(tok)
+                    && !isRenameKeyword(tok) && !isResumeKeyword(tok) && !isRebaseKeyword(tok) && !isSuspendKeyword(tok)
+                    && !isSetKeyword(tok))) {
                 compileAlterMatViewExt(executionContext, tok, matViewToken, matViewNamePosition);
                 return;
             }
             if (isAddKeyword(tok)) {
                 alterMatViewAddColumn(executionContext, matViewNamePosition, matViewToken, tableMetadata);
+            } else if (isConvertKeyword(tok)) {
+                // ALTER TABLE's CONVERT PARTITION. The view's WAL keeps the statement, which every node compiles again
+                // when it applies it and converts the partitions the view has at that point of its WAL.
+                alterTableConvertPartition(executionContext, matViewToken, tableMetadata);
             } else if (isRenameKeyword(tok)) {
                 final int renamePosition = lexer.lastTokenPosition();
                 tok = expectToken(lexer, "'column'");
@@ -4032,12 +4067,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 }
             } else if (isSetKeyword(tok)) {
                 tok = SqlUtil.fetchNext(lexer);
-                if (tok == null || (!isTtlKeyword(tok) && !isRefreshKeyword(tok) && !isExpireKeyword(tok))) {
+                if (tok == null || (!isTtlKeyword(tok) && !isRefreshKeyword(tok) && !isExpireKeyword(tok) && !isFormatKeyword(tok))) {
                     compileAlterMatViewSetExt(executionContext, tok, matViewToken, matViewNamePosition);
                     return;
                 }
                 if (isTtlKeyword(tok)) {
-                    alterTableOrMatViewSetTtl(matViewToken, matViewNamePosition, tableMetadata);
+                    alterTableOrMatViewSetTtl(executionContext, matViewToken, matViewNamePosition, tableMetadata);
+                } else if (isFormatKeyword(tok)) {
+                    // ALTER TABLE's SET FORMAT: the partitions the view gets from then on are born in the format.
+                    executionContext.getSecurityContext().authorizeAlterTableSetFormat(matViewToken);
+                    alterTableSetFormat(matViewToken, matViewNamePosition, tableMetadata);
                 } else if (isExpireKeyword(tok)) {
                     // ALTER MATERIALIZED VIEW <v> SET EXPIRE ROWS WHEN <pred> [CLEANUP EVERY <dur>].
                     // Mat views are WAL tables; alterTableSetExpire is object-type-agnostic (it parses
@@ -4052,7 +4091,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     try (TableRecordMetadata writeMetadata = executionContext.getMetadataForWrite(matViewToken)) {
                         alterTableSetExpire(executionContext, matViewToken, matViewNamePosition, writeMetadata);
                     }
-                } else if (isRefreshKeyword(tok)) {
+                } else {
+                    // the check above sent every other token to compileAlterMatViewSetExt()
+                    assert isRefreshKeyword(tok);
                     tok = expectToken(lexer, "'immediate' or 'manual' or 'period' or 'every' or 'limit'");
                     if (isLimitKeyword(tok)) {
                         // SET REFRESH LIMIT
@@ -4271,8 +4312,6 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     } else {
                         throw SqlException.$(lexer.lastTokenPosition(), "'immediate' or 'manual' or 'period' or 'every' or 'limit' expected");
                     }
-                } else {
-                    throw SqlException.$(lexer.lastTokenPosition(), "'ttl', 'expire' or 'refresh' expected");
                 }
             } else if (isResumeKeyword(tok)) {
                 parseResumeWal(matViewToken, matViewNamePosition, executionContext);
@@ -4317,26 +4356,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 executionContext.getSecurityContext().authorizeAlterTableAddColumn(tableToken);
                 alterTableAddColumn(executionContext, tableNamePosition, tableToken, tableMetadata, false);
             } else if (isConvertKeyword(tok)) {
-                tok = expectToken(lexer, "'partition'");
-                if (!isPartitionKeyword(tok)) {
-                    throw SqlException.$(lexer.lastTokenPosition(), "'partition' expected");
-                }
-                tok = expectToken(lexer, "'to'");
-                if (!isToKeyword(tok)) {
-                    throw SqlException.$(lexer.lastTokenPosition(), "'to' expected");
-                }
-                tok = expectToken(lexer, "'parquet' or 'native'");
-                final int action;
-                if (isParquetKeyword(tok)) {
-                    action = PartitionAction.CONVERT_TO_PARQUET;
-                    executionContext.getSecurityContext().authorizeAlterTableConvertPartitionToParquet(tableToken);
-                } else if (isNativeKeyword(tok)) {
-                    action = PartitionAction.CONVERT_TO_NATIVE;
-                    executionContext.getSecurityContext().authorizeAlterTableConvertPartitionToNative(tableToken);
-                } else {
-                    throw SqlException.$(lexer.lastTokenPosition(), "'parquet' or 'native' expected");
-                }
-                alterTableDropConvertDetachOrAttachPartition(tableMetadata, tableToken, action, executionContext);
+                alterTableConvertPartition(executionContext, tableToken, tableMetadata);
             } else if (isDropKeyword(tok)) {
                 tok = SqlUtil.fetchNext(lexer);
                 if (tok == null || (!isColumnKeyword(tok) && !isPartitionKeyword(tok) && !isExpireKeyword(tok))) {
@@ -4606,7 +4626,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         throw SqlException.$(lexer.lastTokenPosition(), "'=' expected");
                     }
                 } else if (isTtlKeyword(tok)) {
-                    alterTableOrMatViewSetTtl(tableToken, tableNamePosition, tableMetadata);
+                    alterTableOrMatViewSetTtl(executionContext, tableToken, tableNamePosition, tableMetadata);
                 } else if (isExpireKeyword(tok)) {
                     throw SqlException.$(lexer.lastTokenPosition(), "EXPIRE ROWS is only supported on materialized views");
                 } else if (isFormatKeyword(tok)) {
@@ -8458,7 +8478,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         compiledQuery.ofAlter(dropExpire.build());
     }
 
-    protected void alterTableOrMatViewSetTtl(TableToken tableToken, int tableNamePosition, TableRecordMetadata tableMetadata) throws SqlException {
+    /**
+     * Compiles the TTL value of ALTER TABLE or ALTER MATERIALIZED VIEW ... SET TTL. A WAL table's or a view's statement
+     * compiles again when the WAL applies it, see {@link SqlExecutionContext#isWalApplication()}: an override that
+     * refuses a TTL over state outside the table's WAL has to let that second compile pass, or the apply would suspend
+     * the table.
+     */
+    protected void alterTableOrMatViewSetTtl(SqlExecutionContext executionContext, TableToken tableToken, int tableNamePosition, TableRecordMetadata tableMetadata) throws SqlException {
         final int ttlValuePos = lexer.getPosition();
         final int ttlHoursOrMonths = SqlParser.parseTtlHoursOrMonths(lexer);
         try (TableMetadata metadata = engine.getTableMetadata(tableToken)) {
@@ -9035,13 +9061,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     protected void compileAlterMatViewSetExt(SqlExecutionContext executionContext, CharSequence tok, TableToken matViewToken, int matViewNamePosition) throws SqlException {
-        LOG.debug().$("'ttl', 'expire' or 'refresh' expected [matViewToken=").$(matViewToken)
+        LOG.debug().$(ALTER_MAT_VIEW_SET_EXPECTED_TOKEN_DESCR).$(" expected [matViewToken=").$(matViewToken)
                 .$(", matViewNamePosition=").$(matViewNamePosition)
                 .$(']').$();
         if (tok == null) {
-            throw SqlException.$(lexer.getPosition(), "'ttl', 'expire' or 'refresh' expected");
+            throw SqlException.$(lexer.getPosition(), ALTER_MAT_VIEW_SET_EXPECTED_TOKEN_DESCR).put(" expected");
         }
-        throw SqlException.$(lexer.lastTokenPosition(), "'ttl', 'expire' or 'refresh' expected");
+        throw SqlException.$(lexer.lastTokenPosition(), ALTER_MAT_VIEW_SET_EXPECTED_TOKEN_DESCR).put(" expected");
     }
 
     protected void compileAlterTableDisableExt(SqlExecutionContext executionContext, CharSequence tok, TableToken tableToken, int tableNamePosition) throws SqlException {

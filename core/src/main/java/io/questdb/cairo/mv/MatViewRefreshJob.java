@@ -33,12 +33,15 @@ import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NativeTimestampFinder;
+import io.questdb.cairo.ParquetTimestampFinder;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TimestampFinder;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
@@ -56,6 +59,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -112,6 +116,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     private static final int RANGE_DROPPED = 0;
     private static final int RANGE_MERGED = 1;
     private static final int RANGE_MERGED_INTO_CLEARED_CACHE = 2;
+    // The error of a user REFRESH ... RANGE whose base table is catching up, see isBaseTableCatchingUp().
+    private static final String BASE_TABLE_CATCHING_UP_RANGE_ERROR = "base table has not applied the transactions the view already holds yet, run the REFRESH ... RANGE again";
     private static final String DEFERRED_INVALIDATION_NEEDS_REASON = "a deferred invalidation must carry a reason (null is the full-refresh marker)";
     // Elapsed-time budget for a single run(). See processNotifications().
     private static final long MAX_RUN_DURATION_NANOS = 1_000_000_000L;
@@ -130,7 +136,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     // lossy clusters on the next cache write and survive across restarts.
     private final LongList clusteredIntervals = new LongList();
     private final long busyRetryTimeoutUs;
-    // Read the view's timestamps for the partition clip's gap check, see hasViewRows().
+    // Reads the timestamps of the view's composite partitions for the partition clip's gap check, see hasViewRows().
     private final CompositeTimestampFinder compositeTimestampFinder = new CompositeTimestampFinder();
     private final CairoConfiguration configuration;
     private final CairoEngine engine;
@@ -140,6 +146,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     private final FixedOffsetIntervalIterator fixedOffsetIterator = new FixedOffsetIntervalIterator();
     private final DependentViewGraph graph;
     private final LongList intervals = new LongList();
+    // Read the timestamps of the view's Parquet partitions for the partition clip's gap check, see hasViewRows().
+    private final ParquetPartitionDecoder parquetDecoder;
+    private final ParquetTimestampFinder parquetTimestampFinder;
     // Scratch list for the union of the base's partition ranges used by the partition clip.
     private final LongList partitionIntervals = new LongList();
     private final int maxRefreshRetryAttempts;
@@ -149,6 +158,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     private final MatViewRefreshSqlExecutionContext refreshSqlExecutionContext;
     private final MatViewRefreshTask refreshTask = new MatViewRefreshTask();
     private boolean refreshQueueDeferred;
+    // Scratch list for the base table ranges whose buckets sit in the view's read-only partitions, see
+    // clipSealedPartitions().
+    private final LongList sealedIntervals = new LongList();
     private final int sharedQueryWorkerCount;
     private final MatViewStateStore stateStore;
     private final TimeZoneIntervalIterator timeZoneIterator = new TimeZoneIntervalIterator();
@@ -228,6 +240,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             this.stateStore = stateStore;
             this.configuration = engine.getConfiguration();
             this.txnRangeLoader = new WalTxnRangeLoader(configuration);
+            this.parquetDecoder = configuration.newParquetPartitionDecoder();
+            this.parquetTimestampFinder = new ParquetTimestampFinder(parquetDecoder);
             this.microsecondClock = configuration.getMicrosecondClock();
             this.busyRetryTimeoutUs = configuration.getMatViewRefreshBusyRetryTimeout() * 1000;
             this.maxRefreshRetryAttempts = configuration.getMatViewRefreshBusyRetryLimit();
@@ -433,6 +447,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         Misc.free(fiberTask);
         Misc.free(refreshSqlExecutionContext);
         Misc.free(txnRangeLoader);
+        Misc.free(parquetTimestampFinder);
+        Misc.free(parquetDecoder);
         bareNameParseContext = Misc.free(bareNameParseContext);
     }
 
@@ -883,6 +899,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     th.addSuppressed(markerWakeFailure);
                 }
                 throw th;
+            } finally {
+                // The parked range refreshes go on the queue after the INVALIDATE that the marker wake enqueued,
+                // see parkRangeRefresh(). The wake throws only on a defect, which then replaces a wake failure
+                // above.
+                wakeParkedRangeRefreshes(stateStore, viewToken, viewState);
             }
         }
     }
@@ -909,6 +930,16 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return true;
         }
         return false;
+    }
+
+    // Debug, since the refresh of a base commit comes back until the base table's reader reaches it.
+    private static void logBaseTableCatchingUp(TableToken viewToken, MatViewState viewState, TableReader baseTableReader, String refreshKind) {
+        LOG.debug().$("skipping materialized view refresh, base table has not applied the transactions the view holds [view=").$(viewToken)
+                .$(", baseTable=").$(baseTableReader.getTableToken())
+                .$(", refresh=").$(refreshKind)
+                .$(", viewBaseTxn=").$(viewState.getLastRefreshBaseTxn())
+                .$(", appliedBaseTxn=").$(baseTableReader.getSeqTxn())
+                .I$();
     }
 
     // Logs that a refresh waits for a pending definition, once per definition event, whichever refresh meets it first.
@@ -945,6 +976,42 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     // loseRangeOfSuspendedView(), unless the range reached the cache.
     private static boolean isTableSuspendedError(Throwable th) {
         return th instanceof CairoException ce && ce.isTableSuspended();
+    }
+
+    /**
+     * Parks a user's REFRESH ... RANGE that a pending invalidation stopped on the view, for the next release of the
+     * view lock to enqueue again ({@link #wakeParkedRangeRefreshes}). The invalidation can leave the view valid: the
+     * INVALIDATE handler declines a view that never completed a refresh, and a FULL refresh whose base snapshot covers
+     * the invalidation consumes it. No incremental refresh recomputes the user's range, so without the park the range
+     * refresh would be lost after its statement succeeded, and with it, for example, the rebuild of a view partition
+     * that ALTER MATERIALIZED VIEW ... DROP PARTITION removed. Whoever settles the invalidation holds the view lock,
+     * and its release enqueues the range refresh, which runs on a valid view and finishes without writing on an
+     * invalid one.
+     * <p>
+     * As for an incremental refresh ({@link #requestRefreshAfterInvalidation}), a range refresh that holds the lock
+     * leaves the range to its own release, which wakes the invalidation too, and one that stopped before the lock reads
+     * the marker again after the park and enqueues the range itself when the invalidation was settled meanwhile. A range
+     * refresh that stops before the lock takes no lock and wakes nothing, so it does not cycle with an invalidation
+     * that stays pending, as on a read-only node or a suspended view: it waits parked for the release that follows
+     * the settle.
+     */
+    private static void parkRangeRefresh(
+            MatViewStateStore stateStore,
+            TableToken viewToken,
+            MatViewState viewState,
+            long rangeFrom,
+            long rangeTo,
+            boolean isLockHeld
+    ) {
+        final TimestampDriver driver = viewState.getViewDefinition().getBaseTableTimestampDriver();
+        LOG.info().$("materialized view invalidation is pending, range refresh waits for it [view=").$(viewToken)
+                .$(", from=").$ts(driver, rangeFrom)
+                .$(", to=").$ts(driver, rangeTo)
+                .I$();
+        viewState.parkRangeRefresh(rangeFrom, rangeTo);
+        if (!isLockHeld && !viewState.hasPendingInvalidationReason()) {
+            wakeParkedRangeRefreshes(stateStore, viewToken, viewState);
+        }
     }
 
     // insertAsSelect() ran the refresh to its end. A user RANGE that succeeds clears the error of the one that failed
@@ -1049,6 +1116,19 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         viewState.unlock();
         viewState.tryCloseIfDropped();
         viewState.tryCloseIfClosed();
+    }
+
+    // Enqueues the range refreshes that parkRangeRefresh() parked on the view. A queue growth failure (OutOfMemoryError)
+    // keeps the ranges it did not deliver parked for the next release of the view lock, so the wake logs it and does
+    // not rethrow it. Any other throwable is a defect, and the wake rethrows it.
+    private static void wakeParkedRangeRefreshes(MatViewStateStore stateStore, TableToken viewToken, MatViewState viewState) {
+        try {
+            viewState.enqueueParkedRangeRefreshes(stateStore, viewToken);
+        } catch (OutOfMemoryError e) {
+            LOG.error().$("could not enqueue range refresh, the next release of the view lock delivers it [view=").$(viewToken)
+                    .$(", ex=").$(e)
+                    .I$();
+        }
     }
 
     // An incremental refresh that lost the lock during this hold published its request before its final
@@ -1384,6 +1464,179 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         } finally {
             finalizeAndUnlock(viewToken, viewState, false);
         }
+    }
+
+    /**
+     * Removes from the refresh's working intervals the base table ranges whose buckets sit in the view's read-only
+     * partitions, the sealed zone. A storage policy seals view partitions that are final: the WAL apply skips the
+     * rows of a replace commit that fall into them, so recomputing their buckets would only cost the query, the WAL
+     * rows and their replication.
+     * <p>
+     * A view row sits in the partition of its bucket's start. So the range of a read-only partition
+     * {@code [lo, hi)} runs from the first bucket boundary at or after {@code lo} to the first one at or after
+     * {@code hi}. With time zone or offset buckets, the bucket that starts just before the partition reaches into
+     * it, but its row sits in the partition before, so it stays in the working intervals; its replace range reaches
+     * into the read-only partition, which holds no row there, and the apply skips that part. A read-only partition
+     * that no bucket starts in removes nothing. Around a clock shift, where a time zone iterator merges two buckets
+     * into one step-group, the range never takes a merged pair whose second bucket starts after the partition.
+     * <p>
+     * The read-only flags come from the view's applied {@code _txn}. A seal that the view's WAL holds but has not
+     * applied yet is not visible there; the apply skips the rows the refresh writes into its partition. The apply is
+     * also what a refresh relies on in two cases, where it recomputes the whole range, as a refresh of a view without
+     * read-only partitions does:
+     * <ul>
+     * <li>The view's WAL holds an unapplied SQL transaction, which can be the DROP PARTITION of a read-only partition.
+     * The drop applies before the refresh's commits, so leaving the partition out would lose its rows.</li>
+     * <li>The view's reader pool is exhausted. The refresh neither waits for a reader nor fails.</li>
+     * </ul>
+     * <p>
+     * Most views never have a read-only partition. So a refresh that finds none records it in the view's
+     * {@link SeqTxnTracker}, and the later ones open the view's reader only once
+     * {@link SeqTxnTracker#isReadOnlyPartitionPossible()} says that a partition can be read-only again.
+     * <p>
+     * A storage policy seals a view's oldest partitions first, so nearly every refresh starts past the read-only ones.
+     * When a refresh finds some, it records where the newest one ends, see
+     * {@link MatViewState#recordSealedZone(long, long)}. The later refreshes whose first bucket starts there or after
+     * open no reader until the view's WAL applies another event that can make a partition read-only.
+     *
+     * @param workingIntervals the refresh's working intervals, sorted, disjoint, inclusive and within
+     *                         {@code [minTs, maxTs]}, or null when the refresh recomputes the whole range
+     * @return the working intervals without the sealed zone, {@code clusteredIntervals} for a refresh that had
+     * none, or null when no read-only partition holds a bucket in {@code [minTs, maxTs]} or the refresh leaves the
+     * read-only partitions to the apply
+     */
+    private @Nullable LongList clipSealedPartitions(
+            @NotNull MatViewDefinition viewDefinition,
+            @NotNull MatViewState viewState,
+            int viewTimestampType,
+            @NotNull TimestampDriver driver,
+            @Nullable LongList workingIntervals,
+            long minTs,
+            long maxTs
+    ) {
+        final TableToken viewToken = viewDefinition.getMatViewToken();
+        final SeqTxnTracker viewSeqTracker = engine.getTableSequencerAPI().getTxnTracker(viewToken);
+        if (!viewSeqTracker.isReadOnlyPartitionPossible()) {
+            return null;
+        }
+        // Rounds timestamps to the view's buckets as the refresh's interval iterator does. The refresh sets the
+        // iterator up again for its own iteration.
+        final SampleByIntervalIterator bucketIterator = intervalIterator(
+                driver,
+                viewDefinition.getTimestampSampler(),
+                viewDefinition.getTzRules(),
+                viewDefinition.getFixedOffset(),
+                viewDefinition.getSamplingIntervalUnit(),
+                null,
+                minTs,
+                maxTs,
+                1,
+                refreshContext.stepPerInterval
+        );
+        final long iteratorMinTs = bucketIterator.getMinTimestamp();
+        // The loop below passes over a read-only partition that ends at or before the start of the first bucket. When
+        // the newest one that an earlier refresh found does, and no event since can have made another, it would pass
+        // over all of them.
+        if (viewSeqTracker.getDownstreamEventSeqTxn() <= viewState.getSealedZoneSeqTxn()
+                && driver.from(viewState.getSealedZoneHi(), viewTimestampType) <= iteratorMinTs) {
+            return null;
+        }
+        sealedIntervals.clear();
+        try (TableReader viewReader = engine.getReader(viewToken)) {
+            final TxReader txFile = viewReader.getTxFile();
+            final int n = txFile.getPartitionCount();
+            int newestReadOnlyIndex = n - 1;
+            while (newestReadOnlyIndex > -1 && !txFile.isPartitionReadOnly(newestReadOnlyIndex)) {
+                newestReadOnlyIndex--;
+            }
+            if (newestReadOnlyIndex < 0) {
+                viewSeqTracker.recordNoReadOnlyPartition(viewReader.getSeqTxn());
+                return null;
+            }
+            final TimestampDriver viewDriver = ColumnType.getTimestampDriver(viewTimestampType);
+            final TimestampDriver.TimestampCeilMethod viewPartitionCeilMethod = viewDriver.getPartitionCeilMethod(viewReader.getPartitionedBy());
+            // A view is a WAL table, which is always partitioned by time.
+            assert viewPartitionCeilMethod != null;
+            viewState.recordSealedZone(
+                    viewPartitionCeilMethod.ceil(txFile.getPartitionTimestampByIndex(newestReadOnlyIndex)),
+                    viewReader.getSeqTxn()
+            );
+            // The last partition, or part of a split partition, that starts at or before the start of the first bucket, or
+            // the view's first one. Those before it end by then, so no bucket the refresh recomputes starts in them.
+            final int firstIndex = Math.max(0, viewReader.getPartitionIndexByTimestamp(viewDriver.from(iteratorMinTs, driver.getTimestampType())));
+            for (int i = firstIndex; i <= newestReadOnlyIndex; i++) {
+                if (!txFile.isPartitionReadOnly(i)) {
+                    continue;
+                }
+                // The partition, or the part of a split partition, in base table units. A view created before CREATE
+                // refused a base whose designated timestamp type differs from the view's can have other units.
+                final long viewPartitionTs = txFile.getPartitionTimestampByIndex(i);
+                long viewPartitionHi = viewPartitionCeilMethod.ceil(viewPartitionTs);
+                if (i + 1 < n) {
+                    viewPartitionHi = Math.min(viewPartitionHi, txFile.getPartitionTimestampByIndex(i + 1));
+                }
+                final long partitionLo = driver.from(viewPartitionTs, viewTimestampType);
+                final long partitionHi = driver.from(viewPartitionHi, viewTimestampType);
+                if (partitionLo > maxTs) {
+                    break;
+                }
+                // The iterator's first bucket starts at iteratorMinTs. When the partition ends at or before it, no
+                // bucket the refresh recomputes starts in the partition.
+                if (partitionHi <= iteratorMinTs) {
+                    continue;
+                }
+                // An edge outside the iterator's range, where bucketCeil() does not apply, lies past the range the
+                // working intervals can reach.
+                final long sealedLo = partitionLo <= iteratorMinTs ? Long.MIN_VALUE : bucketIterator.bucketCeil(partitionLo - 1);
+                final long sealedHi;
+                if (partitionHi > maxTs) {
+                    sealedHi = Long.MAX_VALUE;
+                } else if (bucketIterator.isBucketCeilExact(partitionHi - 1)) {
+                    sealedHi = bucketIterator.bucketCeil(partitionHi - 1) - 1;
+                } else {
+                    // The iterator merges the bucket that holds the partition's last timestamp with the next one, which
+                    // starts in the partition after, around a clock shift. The range ends before the merged pair, so
+                    // that the refresh recomputes both; the apply skips the row of the first.
+                    sealedHi = bucketIterator.bucketFloor(partitionHi) - 1;
+                }
+                if (sealedLo > sealedHi || sealedLo > maxTs) {
+                    // no bucket of the range starts in the partition
+                    continue;
+                }
+                // The ranges come out sorted, and those of contiguous partitions touch without overlapping, which
+                // the subtraction below accepts.
+                sealedIntervals.add(sealedLo, sealedHi);
+            }
+            if (sealedIntervals.size() > 0 && isPartitionDropPossible(viewToken, viewReader.getSeqTxn())) {
+                return null;
+            }
+        } catch (EntryUnavailableException e) {
+            LOG.info().$("materialized view reader is busy, refresh does not leave out read-only partitions [view=").$(viewToken)
+                    .$(", reason=").$safe(e.getReason())
+                    .I$();
+            return null;
+        }
+        final int sealedSize = sealedIntervals.size();
+        if (sealedSize == 0) {
+            return null;
+        }
+
+        LOG.info().$("materialized view refresh skips read-only partitions [view=").$(viewToken)
+                .$(", partitions=").$(sealedSize / 2)
+                .$(", from=").$ts(driver, Math.max(sealedIntervals.getQuick(0), minTs))
+                .$(", to=").$ts(driver, Math.min(sealedIntervals.getQuick(sealedSize - 1), maxTs))
+                .I$();
+        LongList intervals = workingIntervals;
+        if (intervals == null) {
+            // clusteredIntervals is free, since only the branch that leaves the working intervals non-null fills it.
+            clusteredIntervals.clear();
+            clusteredIntervals.add(minTs, maxTs);
+            intervals = clusteredIntervals;
+        }
+        final int dividerIndex = intervals.size();
+        intervals.addAll(sealedIntervals);
+        IntervalUtils.subtract(intervals, dividerIndex);
+        return intervals;
     }
 
     /**
@@ -2052,6 +2305,40 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
         }
 
+        // Sealed zone clip. Every refresh, FULL and the first build included, leaves out the buckets that sit in the
+        // view's read-only partitions, see clipSealedPartitions(). Like the partition clip, it changes only the
+        // job-owned scratch list, and the interval iterator commits a separate replace range on each side of the
+        // range it removes. When nothing is left, refreshNoIntervals() commits the base txn and the period the
+        // refresh reached, so the view stays valid and its refresh position moves on.
+        if (minTs <= maxTs) {
+            final LongList clippedIntervals = clipSealedPartitions(
+                    viewDefinition,
+                    viewState,
+                    walWriter.getMetadata().getTimestampType(),
+                    driver,
+                    refreshIntervals,
+                    minTs,
+                    maxTs
+            );
+            if (clippedIntervals != null) {
+                refreshIntervals = clippedIntervals;
+                if (refreshIntervals.size() > 0) {
+                    minTs = refreshIntervals.getQuick(0);
+                    maxTs = refreshIntervals.getQuick(refreshIntervals.size() - 1);
+                } else {
+                    if (rangeRefresh && rangeFrom != Numbers.LONG_NULL) {
+                        LOG.advisory().$("materialized view range refresh has nothing to refresh, the range lies in read-only partitions [view=")
+                                .$(viewToken)
+                                .$(", from=").$ts(driver, rangeFrom)
+                                .$(", to=").$ts(driver, rangeTo)
+                                .I$();
+                    }
+                    minTs = Long.MAX_VALUE;
+                    maxTs = Long.MIN_VALUE;
+                }
+            }
+        }
+
         // The iterator over the refresh's range, which may yield no interval, or null for an empty range.
         SampleByIntervalIterator intervalIterator = null;
         if (minTs <= maxTs) {
@@ -2160,8 +2447,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         }
 
         if (isRunningRefreshFloorPublished && refreshContext.intervalIterator == null) {
-            // The accepted-backfill frontier, the period or the partition clip left nothing to
-            // replace: the refresh commits no REPLACE_RANGE, so it caps no backfill.
+            // The accepted-backfill frontier, the period, the partition clip or the sealed zone
+            // clip left nothing to replace: the refresh commits no REPLACE_RANGE, so it caps no
+            // backfill.
             viewState.setRunningRefreshFrozenBoundaryFloor(Numbers.LONG_NULL);
         }
         return refreshContext;
@@ -2291,7 +2579,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             }
 
             // Steps:
-            // - truncate view (only when no REFRESH LIMIT is set)
+            // - truncate view (only when no REFRESH LIMIT is set; the WAL apply keeps read-only partitions)
             // - compile view and insert as select on all base table partitions
             // - write the result set to WAL (or directly to table writer O3 area)
             // - apply resulting commit
@@ -2356,6 +2644,15 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     // also forces the legacy truncate so the whole frozen-zone feature
                     // reverts together. Users who want to discard the frozen-zone backfill
                     // on a view with REFRESH LIMIT set should DROP and recreate the view.
+                    //
+                    // A view's truncate removes only the writable partitions and keeps every logical partition that has
+                    // a read-only part, see TableWriter.removeWritablePartitions(). So views with or able to get
+                    // read-only partitions still truncate here before rebuilding, which also clears pending rows in
+                    // the view's WAL and open-period rows of a PERIOD view. While this refresh holds the latch (and
+                    // after resetInvalidState sets lastRefreshBaseTxn to -1), hasRunningRefreshBelow() reports a
+                    // running refresh across every timestamp, so Enterprise's seal gate holds new seals until the
+                    // rebuild finishes.
+                    //
                     // A limit that an ALTER adds once readFullRefreshDefinition() read none
                     // meets the floor below every row that it published, so the backfill
                     // check accepts no row that this truncate deletes.
@@ -2561,6 +2858,15 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         return th instanceof OutOfMemoryError
                 || isRetriableRefreshError(th)
                 || th instanceof CairoException e && (e.isAuthorizationError() || (e.isInterruption() && engine.isClosing()));
+    }
+
+    // Parks a user's REFRESH ... RANGE that a pending invalidation stopped while it held the view lock, see
+    // parkRangeRefresh(). A period refresh, which has no lower bound, parks nothing: it leaves the period the view
+    // reached as it was, so the view's next refresh re-includes the period.
+    private void parkRangeRefreshStoppedUnderLock(TableToken viewToken, MatViewState viewState, long rangeFrom, long rangeTo) {
+        if (rangeFrom != Numbers.LONG_NULL && isStoppedByPendingInvalidation(viewState)) {
+            parkRangeRefresh(stateStore, viewToken, viewState, rangeFrom, rangeTo, true);
+        }
     }
 
     private int preflightMaterialization(
@@ -3016,6 +3322,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             refreshSucceeded(viewState, failureMode);
             return refreshNoIntervals(viewState, walWriter, refreshContext, prevRefreshStartTimestamp, refreshTriggerTimestamp);
         }
+        viewState.setRunningRefreshLo(intervalIterator.getMinTimestamp());
 
         boolean hasIntervals = true;
         try {
@@ -3737,6 +4044,32 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         }
     }
 
+    // Whether the view's WAL past the given applied seqTxn holds an SQL transaction, which can drop a partition that the
+    // view's _txn still lists, or cannot be read. The refresh's own events in it are not SQL.
+    private boolean isPartitionDropPossible(TableToken viewToken, long appliedSeqTxn) {
+        final long viewSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
+        if (appliedSeqTxn >= viewSeqTxn) {
+            return false;
+        }
+        boolean isDropPossible;
+        try {
+            isDropPossible = txnRangeLoader.hasSql(engine, Path.PATH.get(), viewToken, appliedSeqTxn, viewSeqTxn);
+        } catch (CairoException e) {
+            LOG.info().$("could not read materialized view WAL events [view=").$(viewToken)
+                    .$(", msg=").$safe(e.getFlyweightMessage())
+                    .$(", errno=").$(e.getErrno())
+                    .I$();
+            isDropPossible = true;
+        }
+        if (isDropPossible) {
+            LOG.info().$("materialized view WAL can hold an unapplied partition drop, refresh does not leave out read-only partitions [view=").$(viewToken)
+                    .$(", appliedSeqTxn=").$(appliedSeqTxn)
+                    .$(", viewSeqTxn=").$(viewSeqTxn)
+                    .I$();
+        }
+        return isDropPossible;
+    }
+
     // A refresh reads the view's state before it takes the view lock, and a holder that released the lock
     // in between may have invalidated the view, published a pending invalidation, armed a retry backoff or
     // dropped it. So the refresh reads that state again once it holds the lock, and stops if the view no
@@ -3756,8 +4089,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         return viewSeqTracker.getWriterTxn() < viewSeqTracker.getSeqTxn();
     }
 
-    // Whether the view's reader holds a row with a timestamp in [lo, hi], which is empty when hi < lo. A Parquet
-    // partition that the range reaches counts as holding one, since the check reads only mapped native timestamps.
+    // Whether the view's reader holds a row with a timestamp in [lo, hi], which is empty when hi < lo. A read-only
+    // Parquet partition that the range reaches counts as holding one, since its file may be remote.
     private boolean hasViewRows(@NotNull TableReader viewReader, long lo, long hi) {
         if (hi < lo) {
             return false;
@@ -3771,14 +4104,20 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 i < partitionCount && viewReader.getPartitionTimestampByIndex(i) <= hi;
                 i++
         ) {
-            if (viewReader.getPartitionFormatFromMetadata(i) == PartitionFormat.PARQUET) {
+            final boolean isParquet = viewReader.getPartitionFormatFromMetadata(i) == PartitionFormat.PARQUET;
+            if (isParquet && viewReader.getTxFile().isPartitionReadOnly(i)) {
                 return true;
             }
             final long rowCount = viewReader.openPartition(i);
             if (rowCount > 0) {
-                final TimestampFinder finder = viewReader.getTxFile().isPartitionComposite(i)
-                        ? compositeTimestampFinder.of(viewReader, i, timestampIndex, rowCount)
-                        : nativeTimestampFinder.of(viewReader, i, timestampIndex, rowCount);
+                final TimestampFinder finder;
+                if (isParquet) {
+                    finder = parquetTimestampFinder.of(viewReader, i, timestampIndex, rowCount);
+                } else if (viewReader.getTxFile().isPartitionComposite(i)) {
+                    finder = compositeTimestampFinder.of(viewReader, i, timestampIndex, rowCount);
+                } else {
+                    finder = nativeTimestampFinder.of(viewReader, i, timestampIndex, rowCount);
+                }
                 finder.prepare();
                 // the rows at or before hi outnumber those before lo only when a row lies in [lo, hi]
                 if (finder.countThrough(hi) > finder.countBefore(lo)) {
@@ -4044,6 +4383,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         } finally {
             nativeTimestampFinder.clear();
             compositeTimestampFinder.clear();
+            // both hold native memory, and the decoder points into the reader's files
+            Misc.free(parquetTimestampFinder);
+            Misc.free(parquetDecoder);
             Misc.free(viewReader);
         }
     }
@@ -4283,6 +4625,17 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         }
     }
 
+    // Whether the base table's reader lacks transactions that the view already holds, but the base table's WAL has them.
+    // An instance that takes over the WAL of its tables from another one, as a recovered database or a promoted replica
+    // does, applies the view's WAL and the base table's independently, so the view can be ahead for a while. The refresh
+    // then leaves the view as it is, and the base table's WAL apply notifies the view as it goes on. A view ahead of the
+    // base table's WAL cannot be synchronized.
+    private boolean isBaseTableCatchingUp(TableReader baseTableReader, MatViewState viewState) {
+        final long lastRefreshBaseTxn = viewState.getLastRefreshBaseTxn();
+        return lastRefreshBaseTxn > baseTableReader.getSeqTxn()
+                && lastRefreshBaseTxn <= engine.getTableSequencerAPI().lastTxn(baseTableReader.getTableToken());
+    }
+
     private boolean isDefinitionPendingForRange(TableToken viewToken, MatViewState viewState) {
         if (viewState.isDefinitionPending()) {
             return true;
@@ -4366,6 +4719,12 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         final int failureMode = periodRefresh ? FAILURE_MODE_INVALIDATE : FAILURE_MODE_USER_RANGE;
 
         final MatViewState viewState = stateStore.getViewState(viewToken);
+        // A pending invalidation stops a range refresh before the view lock. A user's REFRESH ... RANGE parks its range
+        // for the release of the lock that settles the invalidation, see parkRangeRefresh().
+        if (viewState != null && !periodRefresh && isStoppedByPendingInvalidation(viewState)) {
+            parkRangeRefresh(stateStore, viewToken, viewState, rangeFrom, rangeTo, false);
+            return false;
+        }
         if (viewState == null || viewState.hasPendingInvalidationReason() || viewState.isInvalid() || viewState.isDropped()) {
             return false;
         }
@@ -4406,8 +4765,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
         runBeforeRefreshLockSeamForTesting();
         if (!viewState.tryLock()) {
-            // A range refresh cannot leave its run to the lock holder the way an incremental refresh does.
-            // A user's REFRESH ... RANGE carries bounds that the holder's release cannot wake, and a period
+            // A range refresh does not leave its run to the lock holder the way an incremental refresh does.
+            // The holder's release enqueues one incremental refresh for all the refreshes that lost the lock,
+            // while a user's REFRESH ... RANGE carries bounds of its own, and a period
             // refresh does less than an incremental one: on a view that was never built it does nothing,
             // while an incremental refresh would build the view outside its schedule. So the task goes back
             // on the queue as a deferral. The deferral ends this dispatch pass, so a serial worker does not
@@ -4422,6 +4782,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             return false;
         }
         if (!isStillRefreshable(viewState, periodRefresh)) {
+            parkRangeRefreshStoppedUnderLock(viewToken, viewState, rangeFrom, rangeTo);
             finalizeAndUnlock(viewToken, viewState, false);
             return false;
         }
@@ -4469,6 +4830,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
             try (TableReader baseTableReader = engine.getReader(baseTableToken)) {
                 if (isInvalidationPublished(viewState, false)) {
+                    parkRangeRefreshStoppedUnderLock(viewToken, viewState, rangeFrom, rangeTo);
                     return false;
                 }
                 // As in refreshIncremental0(): the reader can hold base rows committed after an ALTER MATERIALIZED
@@ -4484,6 +4846,17 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     }
                 } else if (isDefinitionPendingForRange(viewToken, viewState)) {
                     rangeRefreshFailState(viewState, prevRefreshStartTimestamp, PENDING_DEFINITION_RANGE_ERROR);
+                    return false;
+                }
+                if (isBaseTableCatchingUp(baseTableReader, viewState)) {
+                    // The refresh would replace the view's rows with those of a base table that lacks transactions the
+                    // view has, and no incremental refresh would read these transactions again. A period refresh leaves
+                    // the period to the next one, or to the next incremental refresh, which includes every complete
+                    // period since the last refreshed one.
+                    logBaseTableCatchingUp(viewToken, viewState, baseTableReader, periodRefresh ? "period" : "range");
+                    if (!periodRefresh) {
+                        rangeRefreshFailState(viewState, prevRefreshStartTimestamp, BASE_TABLE_CATCHING_UP_RANGE_ERROR);
+                    }
                     return false;
                 }
                 viewDefinition = syncViewDefinition(viewToken, viewState);
@@ -4505,7 +4878,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                             rangeFrom,
                             rangeTo
                     );
-                    insertAsSelect(viewDefinition, viewState, walWriter, refreshContext, refreshTriggerTimestamp, refreshTask, true, failureMode);
+                    final boolean refreshed = insertAsSelect(viewDefinition, viewState, walWriter, refreshContext, refreshTriggerTimestamp, refreshTask, true, failureMode);
+                    if (!refreshed) {
+                        // the compile may have stopped on the invalidation
+                        parkRangeRefreshStoppedUnderLock(viewToken, viewState, rangeFrom, rangeTo);
+                    }
                     // Refresh completed without a retriable failure; clear any accumulated retry
                     // backoff and counter so a future transient error starts from a fresh budget.
                     viewState.resetRefreshRetry();
@@ -5055,6 +5432,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 return toBaseTxn << 1;
             }
             final MatViewDefinition viewDefinition = syncViewDefinition(viewToken, viewState);
+            if (isBaseTableCatchingUp(baseTableReader, viewState)) {
+                logBaseTableCatchingUp(viewToken, viewState, baseTableReader, "incremental");
+                return toBaseTxn << 1;
+            }
             if (fromBaseTxn > toBaseTxn) {
                 throw CairoException.nonCritical().put("unexpected txn numbers, base table may have been renamed [view=").put(viewToken.getTableName())
                         .put(", fromBaseTxn=").put(fromBaseTxn)
@@ -5109,10 +5490,11 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         final long commitBaseTxn = refreshContext.toBaseTxn != -1 ? refreshContext.toBaseTxn : viewState.getLastRefreshBaseTxn();
         final long commitPeriodHi = refreshContext.periodHi != Numbers.LONG_NULL ? refreshContext.periodHi : viewState.getLastPeriodHi();
         // An incremental refresh that finds nothing left to recompute in a non-empty refresh-interval cache, since
-        // REFRESH LIMIT, period completeness or the partition clip removed every cached range, clears and persists
-        // the cache. Otherwise a range that an ATTACH PARTITION or an UPDATE queued would stay cached until the next
-        // base data commit, and the partition clip would let it through once a later write recreated a removed
-        // partition. A range refresh (toBaseTxn of -1) leaves the cache to the incremental refreshes.
+        // REFRESH LIMIT, period completeness, the partition clip or the sealed zone clip removed every cached range,
+        // clears and persists the cache. Otherwise a range that an ATTACH PARTITION or an UPDATE queued would stay
+        // cached until the next base data commit, and the partition clip would let it through once a later write
+        // recreated a removed partition. A range refresh (toBaseTxn of -1) leaves the cache to the incremental
+        // refreshes.
         final boolean hasCachedIntervals = refreshContext.toBaseTxn != -1 && viewState.getRefreshIntervals().size() > 0;
         // Otherwise, only commit when the watermark actually advances. Committing an unchanged watermark
         // writes a no-op replace-range WAL transaction; when the base table apply lags, the
@@ -5121,11 +5503,12 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         if (commitBaseTxn > viewState.getLastRefreshBaseTxn() || commitPeriodHi > viewState.getLastPeriodHi() || hasCachedIntervals) {
             final long refreshFinishTimestampUs = microsecondClock.getTicks();
             if (refreshContext.toBaseTxn == -1) {
-                // A range refresh gets here only as a period refresh whose period the partition clip or the fold of
-                // the accepted backfills emptied; after the fold, every bucket of the period lies below an accepted
-                // backfill, in the frozen zone. It commits the period it reached and leaves the refresh position and
-                // the cached intervals, which hold base changes such as the range of an UPDATE or an ATTACH PARTITION,
-                // to the incremental refreshes, as commitMatView() does for a range refresh that wrote rows.
+                // A range refresh gets here only as a period refresh whose period the partition clip, the sealed
+                // zone clip or the fold of the accepted backfills emptied; after the fold, every bucket of the period
+                // lies below an accepted backfill, in the frozen zone. It commits the period it reached and leaves the
+                // refresh position and the cached intervals, which hold base changes such as the range of an UPDATE or
+                // an ATTACH PARTITION, to the incremental refreshes, as commitMatView() does for a range refresh that
+                // wrote rows.
                 fencedResetRangeRefreshState(walWriter, viewState, refreshFinishTimestampUs, commitPeriodHi);
                 viewState.rangeRefreshSuccessNoRows(refreshFinishTimestampUs, refreshTriggerTimestamp, commitPeriodHi);
             } else {
@@ -5234,7 +5617,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         viewState.clearBacklogLost();
         viewState.setLastRefreshBaseTableTxn(-1);
         viewState.setRefreshIntervalsBaseTxn(-1);
-        viewState.getRefreshIntervals().clear();
+        viewState.clearRefreshIntervals();
         viewState.setLastRefreshTimestampUs(Numbers.LONG_NULL);
         viewState.setLastPeriodHi(Numbers.LONG_NULL);
         fencedResetMatViewState(
@@ -5576,13 +5959,13 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                     // transactions after it. The cached intervals all predate the truncate too, so they go as
                     // well. Recomputing them against a base that no longer holds their rows would delete the
                     // view's rows there; the view keeps them instead, and follows the rows written after the
-                    // truncate.
+                    // truncate. The scan reports no truncate of a parent view that may still hold their rows.
                     LOG.info().$("base table was truncated, dropping refresh intervals queued before the truncate [view=").$(viewToken)
                             .$(", baseTable=").$(baseTableToken)
                             .$(", fromTxn=").$(lastRefreshTxn)
                             .$(", toTxn=").$(lastBaseTxn)
                             .I$();
-                    viewState.getRefreshIntervals().clear();
+                    viewState.clearRefreshIntervals();
                 }
                 if (intervals.size() > 0) {
                     mergeIntoCachedIntervals(viewState, intervals);
@@ -5611,7 +5994,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         .$(", ex=").$safe(ex.getFlyweightMessage())
                         .$(", errno=").$(ex.getErrno())
                         .I$();
-                viewState.getRefreshIntervals().clear();
+                viewState.clearRefreshIntervals();
                 viewState.setRefreshIntervalsBaseTxn(-1);
             }
         }
@@ -5741,6 +6124,26 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         return driver.fromMicros(
                 MatViewPeriods.periodStart(periodSampler, viewDefinition.getTimerTzRulesUs(), driver.toMicros(now) - delayUs)
         ) - 1;
+    }
+
+    /**
+     * Loads the view's applied {@code _txn} from its file into the given reader, which takes how the view is partitioned
+     * from the view's {@code _meta} file. For the callers that cannot go on without the flags of the view's partitions
+     * when queries hold every pooled reader of the view. The backfill check of {@link MatViewBackfillValidator} refuses
+     * the rows on a failure here, and a scan of {@link WalTxnRangeLoader} fails as it does when it cannot read the
+     * view's WAL.
+     */
+    static void loadViewTxn(
+            @NotNull CairoConfiguration configuration,
+            @NotNull TxReader viewTxReader,
+            @NotNull TableToken viewToken
+    ) {
+        try (TableReaderMetadata viewMetadata = new TableReaderMetadata(configuration, viewToken)) {
+            viewMetadata.loadMetadata();
+            final Path path = Path.PATH2.get().of(configuration.getDbRoot()).concat(viewToken).concat(TableUtils.TXN_FILE_NAME);
+            viewTxReader.ofRO(path.$(), viewMetadata.getTimestampType(), viewMetadata.getPartitionBy());
+        }
+        TableUtils.safeReadTxn(viewTxReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
     }
 
     private static class FiberRefreshTask extends FiberTask implements QuietCloseable {

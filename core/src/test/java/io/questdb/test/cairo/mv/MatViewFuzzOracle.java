@@ -29,6 +29,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.datetime.microtime.Micros;
 import org.junit.Assert;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -57,6 +58,11 @@ import java.util.TreeMap;
  *     <li>A period view and its twin hold the days whose period ended, which the clock completes one at a time from
  *     the first. The view can also hold buckets of the other days, which a RANGE refresh recomputes, so the oracle
  *     compares the complete days only.</li>
+ *     <li>A view day is <i>sealed</i> once the WAL apply of a seal made its partition read-only, see
+ *     {@link #onSealApplied(int, long, TreeMap)}. Its rows stay as the seal's apply left them: every refresh, FULL
+ *     included, leaves them alone, and a view column added since reads NULL there, so the oracle compares them with
+ *     those rows rather than with the twin, in every day, complete or not. A view DROP PARTITION that the view's WAL
+ *     applies after the seal removes the partition, and the day becomes a dropped view day.</li>
  * </ul>
  * A RANGE refresh over every day, which the test runs after a RESUME SKIP BACKLOG and after a view column becomes
  * mapped, recomputes the days the base holds; a completed FULL refresh rebuilds the view and resets the oracle.
@@ -77,8 +83,12 @@ final class MatViewFuzzOracle {
     private final boolean[] isSuspect;
     private final boolean[] isTouched;
     private final boolean[] isViewDropped;
+    // the view seqTxn of the last view DROP PARTITION of each day, -1 for none, see onSealApplied()
+    private final long[] lastViewDropSeqTxns;
     // the hour and symbol of the base rows inserted since the last ALTER ... AS the view took, see assertPostAlterRows()
     private final HashSet<String> postAlterRows = new HashSet<>();
+    // rows of the sealed days as the seal's apply left them, keyed by day, see onSealApplied()
+    private final HashMap<Integer, TreeMap<String, HashMap<Integer, String>>> sealedRows = new HashMap<>();
     private int baseEpoch;
     private int baseEpochAtLastValid;
     // the days, from the first, that the oracle compares: the complete periods of a period view, every day otherwise
@@ -102,6 +112,8 @@ final class MatViewFuzzOracle {
         this.isSuspect = new boolean[dayCount];
         this.isTouched = new boolean[dayCount];
         this.isViewDropped = new boolean[dayCount];
+        this.lastViewDropSeqTxns = new long[dayCount];
+        Arrays.fill(lastViewDropSeqTxns, -1);
         for (int i = 0, n = viewColumns.size(); i < n; i++) {
             columnNames.add(viewColumns.getQuick(i));
             columnIds.add(nextColumnId++);
@@ -109,8 +121,8 @@ final class MatViewFuzzOracle {
     }
 
     // Asserts the view's rows against the twin's: the base's buckets in the view, no bucket the base does not explain
-    // outside the suspect days, NULL in the view columns no SQL produces, and the frozen days as the previous check
-    // saw them.
+    // outside the suspect days, NULL in the view columns no SQL produces, the frozen days as the previous check saw
+    // them, and the sealed days as their seal's apply left them.
     void assertView(
             TreeMap<String, Row> viewRows,
             TreeMap<String, Row> twinRows,
@@ -122,7 +134,7 @@ final class MatViewFuzzOracle {
         for (Map.Entry<String, Row> e : twinRows.entrySet()) {
             final Row twinRow = e.getValue();
             final int day = twinRow.day;
-            if (day >= completeDays || isRangeLost[day]) {
+            if (day >= completeDays || isRangeLost[day] || isSealed(day)) {
                 continue;
             }
             final Row viewRow = viewRows.get(e.getKey());
@@ -156,32 +168,20 @@ final class MatViewFuzzOracle {
                     Assert.assertEquals("view column that no SQL produces holds a value [key=" + e.getKey() + ", column=" + name + "] " + context, "null", viewRow.values.get(name));
                 }
             }
-            if (!twinRows.containsKey(e.getKey()) && !isSuspect[viewRow.day]) {
+            if (!twinRows.containsKey(e.getKey()) && !isSuspect[viewRow.day] && !isSealed(viewRow.day)) {
                 Assert.fail("view holds a bucket the base does not explain [key=" + e.getKey() + ", day=" + viewRow.day
                         + ", view=" + viewRow.values + "] " + context);
             }
         }
         for (Map.Entry<Integer, TreeMap<String, HashMap<Integer, String>>> e : frozenRows.entrySet()) {
             final int day = e.getKey();
-            if (!isSuspect[day] || baseDays[day] || isTouched[day]) {
+            if (!isSuspect[day] || baseDays[day] || isTouched[day] || isSealed(day)) {
                 continue;
             }
-            final TreeMap<String, HashMap<Integer, String>> expected = e.getValue();
-            final TreeMap<String, HashMap<Integer, String>> actual = new TreeMap<>();
-            collectDay(viewRows, day, actual);
-            if (!expected.keySet().equals(actual.keySet())) {
-                Assert.fail("frozen view day lost or gained buckets [day=" + day + ", expected=" + expected.keySet()
-                        + ", actual=" + actual.keySet() + "] " + context);
-            }
-            for (Map.Entry<String, HashMap<Integer, String>> r : actual.entrySet()) {
-                final HashMap<Integer, String> expectedValues = expected.get(r.getKey());
-                for (Map.Entry<Integer, String> v : r.getValue().entrySet()) {
-                    final String expectedValue = expectedValues.get(v.getKey());
-                    // a column added since the previous check reads NULL in rows no refresh recomputed
-                    Assert.assertEquals("frozen view bucket changed [day=" + day + ", key=" + r.getKey() + ", columnId=" + v.getKey() + "] " + context,
-                            expectedValue != null ? expectedValue : "null", v.getValue());
-                }
-            }
+            assertDayRows("frozen", day, e.getValue(), viewRows, context);
+        }
+        for (Map.Entry<Integer, TreeMap<String, HashMap<Integer, String>>> e : sealedRows.entrySet()) {
+            assertDayRows("sealed", e.getKey(), e.getValue(), viewRows, context);
         }
     }
 
@@ -201,7 +201,8 @@ final class MatViewFuzzOracle {
         int checkedCount = 0;
         for (Map.Entry<String, Row> e : twinRows.entrySet()) {
             final Row twinRow = e.getValue();
-            if (twinRow.day >= completeDays || !postAlterRows.contains(postAlterRowKey(twinRow.hour, twinRow.sym))) {
+            // no refresh reaches a sealed day, so it may lack such a bucket or hold an earlier SQL's values there
+            if (twinRow.day >= completeDays || isSealed(twinRow.day) || !postAlterRows.contains(postAlterRowKey(twinRow.hour, twinRow.sym))) {
                 continue;
             }
             checkedCount++;
@@ -259,6 +260,12 @@ final class MatViewFuzzOracle {
         return isNeedsBackfill;
     }
 
+    // Whether the day is sealed: a seal's apply made the view's partition read-only, and no view DROP PARTITION since
+    // removed it.
+    boolean isSealed(int day) {
+        return sealedRows.containsKey(day);
+    }
+
     void onAttach(int day) {
         onRecreated(day);
         isPendingRange[day] = true;
@@ -298,8 +305,9 @@ final class MatViewFuzzOracle {
         frozenRows.clear();
         for (int d = 0; d < dayCount; d++) {
             isTouched[d] = false;
-            // the twin of a period view tells the base's days among the complete ones only
-            if (d < completeDays && isSuspect[d] && !baseDays[d]) {
+            // the twin of a period view tells the base's days among the complete ones only; a sealed day has its rows
+            // of the seal
+            if (d < completeDays && isSuspect[d] && !baseDays[d] && !isSealed(d)) {
                 final TreeMap<String, HashMap<Integer, String>> rows = new TreeMap<>();
                 collectDay(viewRows, d, rows);
                 frozenRows.put(d, rows);
@@ -402,6 +410,20 @@ final class MatViewFuzzOracle {
         baseEpochAtLastValid = baseEpoch;
     }
 
+    // The WAL apply of a seal, at the view's seqTxn, made the view's partition of the day read-only, and viewRows are the
+    // view's rows right after it. The day keeps those rows from then on, unless a view DROP PARTITION that the view's
+    // WAL holds after the seal removes the partition: the statement ran while the seal waited in the WAL, when
+    // onViewDropped() found no sealed day to end. A seal of a day that is sealed already changes nothing, so the day
+    // keeps the rows of its first seal.
+    void onSealApplied(int day, long seqTxn, TreeMap<String, Row> viewRows) {
+        if (lastViewDropSeqTxns[day] > seqTxn || isSealed(day)) {
+            return;
+        }
+        final TreeMap<String, HashMap<Integer, String>> rows = new TreeMap<>();
+        collectDay(viewRows, day, rows);
+        sealedRows.put(day, rows);
+    }
+
     void onSqlChanged(ObjList<String> oldSqlColumns, ObjList<String> newSqlColumns) {
         for (int i = 0, n = newSqlColumns.size(); i < n; i++) {
             final String name = newSqlColumns.getQuick(i);
@@ -443,14 +465,18 @@ final class MatViewFuzzOracle {
         columnIds.removeIndex(index);
     }
 
-    void onViewDropped(int day) {
+    // A view DROP PARTITION of the day, at the view's seqTxn. The view's WAL holds every seal of the day before it, so the
+    // drop removes the sealed partition, of a seal that applied or of one that waits in the WAL, see onSealApplied().
+    void onViewDropped(int day, long seqTxn) {
         isViewDropped[day] = true;
         isTouched[day] = true;
+        lastViewDropSeqTxns[day] = seqTxn;
+        sealedRows.remove(day);
     }
 
-    void onViewDroppedBefore(int day) {
+    void onViewDroppedBefore(int day, long seqTxn) {
         for (int d = 0; d < day; d++) {
-            onViewDropped(d);
+            onViewDropped(d, seqTxn);
         }
     }
 
@@ -466,6 +492,32 @@ final class MatViewFuzzOracle {
             return Double.parseDouble(expected) == Double.parseDouble(actual);
         } catch (NumberFormatException e) {
             return false;
+        }
+    }
+
+    // Asserts the view's rows of the day against the rows a check or a seal kept of it: the same buckets, with the same
+    // values in the columns the view had then, and NULL in a column added since.
+    private void assertDayRows(
+            String dayKind,
+            int day,
+            TreeMap<String, HashMap<Integer, String>> expected,
+            TreeMap<String, Row> viewRows,
+            CharSequence context
+    ) {
+        final TreeMap<String, HashMap<Integer, String>> actual = new TreeMap<>();
+        collectDay(viewRows, day, actual);
+        if (!expected.keySet().equals(actual.keySet())) {
+            Assert.fail(dayKind + " view day lost or gained buckets [day=" + day + ", expected=" + expected.keySet()
+                    + ", actual=" + actual.keySet() + "] " + context);
+        }
+        for (Map.Entry<String, HashMap<Integer, String>> r : actual.entrySet()) {
+            final HashMap<Integer, String> expectedValues = expected.get(r.getKey());
+            for (Map.Entry<Integer, String> v : r.getValue().entrySet()) {
+                final String expectedValue = expectedValues.get(v.getKey());
+                // a column added since reads NULL in rows no refresh recomputed
+                Assert.assertEquals(dayKind + " view bucket changed [day=" + day + ", key=" + r.getKey() + ", columnId=" + v.getKey() + "] " + context,
+                        expectedValue != null ? expectedValue : "null", v.getValue());
+            }
         }
     }
 

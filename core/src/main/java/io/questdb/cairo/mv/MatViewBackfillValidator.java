@@ -24,15 +24,20 @@
 
 package io.questdb.cairo.mv;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TimestampDriver;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.WalPreCommitValidator;
 import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.cairo.wal.WalUtils;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
@@ -96,6 +101,10 @@ import org.jetbrains.annotations.TestOnly;
  * {@code ALTER ... SET REFRESH LIMIT 0}, and only this check sees the view
  * definition its commit lands under.
  * <p>
+ * A backfill that the frozen zone accepts is refused when its rows can fall into
+ * a read-only partition of the view, which the WAL apply would skip, see
+ * {@code checkReadOnlyPartitions()}.
+ * <p>
  * The refusal of a view without a frozen zone repeats until a DDL or a config
  * change gives the view one, so it carries the {@link CairoException#schemaMismatch()}
  * marker, which tells the ingestion protocols to answer it as a client error that
@@ -110,7 +119,9 @@ import org.jetbrains.annotations.TestOnly;
  * {@link CairoException#managedZoneRefusal()} marker, which the protocols answer as
  * an error the client retries. Rows without a designated timestamp take the server's
  * time, past the boundary at every write; they never reach this check over QWP or
- * ILP, whose appenders refuse them first.
+ * ILP, whose appenders refuse them first. The refusal of rows in a read-only
+ * partition repeats until a DDL makes the partition writable, so it carries the
+ * {@link CairoException#schemaMismatch()} marker as well.
  */
 public final class MatViewBackfillValidator implements WalPreCommitValidator {
     private static final Log LOG = LogFactory.getLog(MatViewBackfillValidator.class);
@@ -132,6 +143,11 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
     // mat-view creation (changing either requires DROP + recreate), so the
     // cached sampler stays valid for the writer's lifetime.
     private TimestampSampler cachedSampler;
+    // The writable interval that the last look at the view's partitions found, see cacheWritableInterval(): its last
+    // and its first timestamp, and the seqTxn of the _txn that the look read. Empty before the first look.
+    private long cachedWritableHi = Long.MIN_VALUE;
+    private long cachedWritableLo = Long.MAX_VALUE;
+    private long cachedWritableSeqTxn;
     private boolean isBaseCacheValid;
     @TestOnly
     private volatile Runnable onBackfillCheckedForTesting;
@@ -705,7 +721,7 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
      */
     @Override
     public void precheck(byte txnType, byte dedupMode, long txnMinTs, long txnMaxTs) {
-        checkBackfill(txnType, dedupMode, txnMaxTs, false);
+        checkBackfill(txnType, dedupMode, txnMinTs, txnMaxTs, false);
     }
 
     /**
@@ -719,10 +735,10 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
 
     @Override
     public void validate(byte txnType, byte dedupMode, long txnMinTs, long txnMaxTs) {
-        checkBackfill(txnType, dedupMode, txnMaxTs, true);
+        checkBackfill(txnType, dedupMode, txnMinTs, txnMaxTs, true);
     }
 
-    private void checkBackfill(byte txnType, byte dedupMode, long txnMaxTs, boolean isRecordingAcceptance) {
+    private void checkBackfill(byte txnType, byte dedupMode, long txnMinTs, long txnMaxTs, boolean isRecordingAcceptance) {
         // Refresh-job writes carry MAT_VIEW_DATA OR DATA+REPLACE_RANGE and are
         // exempt from the bucket-whole rule by definition (the refresh job owns
         // the managed zone). Only the user-INSERT flavour -- DATA + default dedup
@@ -786,6 +802,7 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
         if (maxRowBucketEnd > boundaryBucketFloor) {
             throw managedZoneRefusal(driver, txnMaxTs, maxRowBucketFloor, maxRowBucketEnd, boundaryBucketFloor);
         }
+        checkReadOnlyPartitions(txnMinTs, txnMaxTs);
         if (!isRecordingAcceptance) {
             return;
         }
@@ -817,6 +834,28 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
         }
     }
 
+    // Keeps the interval between the nearest read-only partition below partition index next and the nearest one from it
+    // on. Its edges are those of logical partitions: the merge of a split partition's parts, which is no event, makes
+    // all of it read-only when one part is.
+    private void cacheWritableInterval(TxReader viewTxReader, int next) {
+        final int n = viewTxReader.getPartitionCount();
+        int lo = next - 1;
+        while (lo > -1 && !viewTxReader.isPartitionReadOnly(lo)) {
+            lo--;
+        }
+        int hi = next;
+        while (hi < n && !viewTxReader.isPartitionReadOnly(hi)) {
+            hi++;
+        }
+        cachedWritableLo = lo > -1
+                ? viewTxReader.getNextLogicalPartitionTimestamp(viewTxReader.getPartitionTimestampByIndex(lo))
+                : Long.MIN_VALUE;
+        cachedWritableHi = hi < n
+                ? viewTxReader.getLogicalPartitionTimestamp(viewTxReader.getPartitionTimestampByIndex(hi)) - 1
+                : Long.MAX_VALUE;
+        cachedWritableSeqTxn = viewTxReader.getSeqTxn();
+    }
+
     /**
      * Validator-instance variant of {@link #readBaseMaxTimestamp} that skips the
      * reader open when the base table's writer txn has not advanced since the
@@ -845,6 +884,73 @@ public final class MatViewBackfillValidator implements WalPreCommitValidator {
             invalidateBaseCache();
             return Long.MIN_VALUE;
         }
+    }
+
+    /**
+     * Refuses a backfill whose rows can fall into a read-only partition of the view, such as one that a storage
+     * policy sealed. The WAL apply skips the rows of a read-only partition, so the commit would report rows that the
+     * view never takes. Only the transaction's timestamp range is known here, so a range that spans a read-only
+     * partition is refused even when no row falls into it. The check reads the view's applied {@code _txn}: a seal
+     * that the view's WAL holds but has not applied yet, or that it sequences after this commit, still drops the
+     * rows at apply.
+     * <p>
+     * The check looks at the view's partitions only when one of the rows' own can be read-only. Only the apply of an
+     * event of the view's WAL makes a partition read-only, so a view that has none takes any rows until the next event,
+     * see {@link SeqTxnTracker#isReadOnlyPartitionPossible()}. For a view that has one, a look keeps the interval
+     * between the read-only partitions around the rows, and later rows in it pass until the next event.
+     * <p>
+     * Queries can hold every pooled reader of the view. That says nothing about the rows, and the pool's
+     * {@link EntryUnavailableException} must not leave the check: the writer would discard the batch, and the HTTP
+     * processors, which take the exception for a request that has written nothing yet, would run a load again whose
+     * earlier batches have committed. The check then reads the view's {@code _meta} and {@code _txn} files itself,
+     * which needs no pool.
+     */
+    private void checkReadOnlyPartitions(long txnMinTs, long txnMaxTs) {
+        final SeqTxnTracker viewSeqTracker = engine.getTableSequencerAPI().getTxnTracker(matViewToken);
+        if (!viewSeqTracker.isReadOnlyPartitionPossible()
+                || (txnMinTs >= cachedWritableLo && txnMaxTs <= cachedWritableHi
+                && viewSeqTracker.getDownstreamEventSeqTxn() <= cachedWritableSeqTxn)) {
+            // getReader() below does the same first: the rows of a writer whose view was replaced cannot reach the view
+            engine.verifyTableToken(matViewToken);
+            return;
+        }
+        try (TableReader viewReader = engine.getReader(matViewToken)) {
+            checkReadOnlyPartitions(viewReader.getTxFile(), txnMinTs, txnMaxTs);
+        } catch (EntryUnavailableException ignore) {
+            final CairoConfiguration configuration = engine.getConfiguration();
+            try (TxReader viewTxReader = new TxReader(configuration.getFilesFacade())) {
+                MatViewRefreshJob.loadViewTxn(configuration, viewTxReader, matViewToken);
+                checkReadOnlyPartitions(viewTxReader, txnMinTs, txnMaxTs);
+            }
+        }
+    }
+
+    private void checkReadOnlyPartitions(TxReader viewTxReader, long txnMinTs, long txnMaxTs) {
+        // The partition with the greatest start at or before txnMinTs, or the first one when txnMinTs lies
+        // before it, then each partition, or part of a split partition, that starts at or before txnMaxTs.
+        int i = viewTxReader.findAttachedPartitionIndexByLoTimestamp(txnMinTs);
+        if (i < 0) {
+            i = Math.max(0, -i - 2);
+        }
+        for (int n = viewTxReader.getPartitionCount(); i < n; i++) {
+            final long partitionTs = viewTxReader.getPartitionTimestampByIndex(i);
+            if (partitionTs > txnMaxTs) {
+                break;
+            }
+            // Only the partition the walk starts at can end at or before txnMinTs, and the next one starts after
+            // txnMinTs, so the end of its logical partition decides.
+            if (viewTxReader.isPartitionReadOnly(i) && viewTxReader.getNextLogicalPartitionTimestamp(partitionTs) > txnMinTs) {
+                final TimestampDriver driver = ColumnType.getTimestampDriver(viewTxReader.getTimestampType());
+                throw CairoException.schemaMismatch()
+                        .put("backfill rows fall into a read-only partition of materialized view [view=")
+                        .put(matViewToken.getTableName())
+                        .put(", minRowTs=").ts(driver, txnMinTs)
+                        .put(", maxRowTs=").ts(driver, txnMaxTs)
+                        .put(", partitionTs=").ts(driver, partitionTs)
+                        .put(']');
+            }
+        }
+        cacheWritableInterval(viewTxReader, i);
     }
 
     private void invalidateBaseCache() {
