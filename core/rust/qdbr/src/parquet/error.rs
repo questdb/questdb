@@ -134,9 +134,13 @@ impl ParquetError {
         err
     }
 
+    pub fn is_out_of_memory(&self) -> bool {
+        matches!(self.reason, ParquetErrorReason::OutOfMemory(_))
+    }
+
     pub fn into_cairo_exception(self) -> CairoException {
         CairoException::new(self.to_string())
-            .out_of_memory(matches!(self.reason, ParquetErrorReason::OutOfMemory(_)))
+            .out_of_memory(self.is_out_of_memory())
             .backtrace(self.backtrace.clone())
     }
 }
@@ -331,3 +335,16 @@ macro_rules! parquet_meta_err {
 }
 
 pub(crate) use parquet_meta_err;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn would_over_allocate_is_not_classified_as_out_of_memory() {
+        let err = ParquetError::from(parquet2::error::Error::WouldOverAllocate);
+        assert!(!err.is_out_of_memory());
+        let oom = ParquetError::new(ParquetErrorReason::OutOfMemory(None));
+        assert!(oom.is_out_of_memory());
+    }
+}

@@ -428,6 +428,7 @@ public abstract class AbstractMultiTenantPool<T extends PoolTenant<T>> extends A
                     // Note: For TRUNCATE (fullDropped=false), dropped is set but entry stays in map.
                     // We only throw for full drops where the entry was removed from the map.
                     if (rootEntry.dropped && entries.get(tableToken.getDirName()) != rootEntry) {
+                        closeTenant(thread, e, i, PoolListener.EV_DROPPED, PoolConstants.CR_DROPPED);
                         Unsafe.arrayPutOrdered(e.allocations, i, UNALLOCATED);
                         throw CairoException.tableDropped(tableToken);
                     }

@@ -26,6 +26,9 @@ package io.questdb.griffin.engine.ops;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnarRowAppender;
+import io.questdb.cairo.EntryUnavailableException;
+import io.questdb.cairo.NativeFrameBatchAppender;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
@@ -33,9 +36,17 @@ import io.questdb.cairo.pool.WriterSource;
 import io.questdb.cairo.sql.InsertMethod;
 import io.questdb.cairo.sql.InsertOperation;
 import io.questdb.cairo.sql.OperationFuture;
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameAddressCache;
+import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PageFrameMemory;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.CopyDataProgressReporter;
 import io.questdb.griffin.InsertRowImpl;
 import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.SqlCompilerImpl;
@@ -44,18 +55,25 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import org.jetbrains.annotations.Nullable;
 
-import java.util.concurrent.locks.Lock;
+
+import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
 public class InsertAsSelectOperationImpl implements InsertOperation {
     private static final Log LOG = LogFactory.getLog(InsertAsSelectOperationImpl.class);
     private final long batchSize;
     private final RecordToRowCopier copier;
+    private final IntList destinationWriterIndexes;
     private final InsertSelectOperationFuture doneFuture = new InsertSelectOperationFuture();
     private final CairoEngine engine;
     private final RecordCursorFactory factory;
     private final InsertSelectMethodImpl insertMethod = new InsertSelectMethodImpl();
+    private final boolean isAdaptive;
+    // Whether the copy may read a row of the source a second time
+    private final boolean isRowRepeatable;
     private final long metadataVersion;
     private final long o3MaxLag;
     private final TableToken tableToken;
@@ -67,19 +85,185 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             TableToken tableToken,
             RecordCursorFactory cursorFactory,
             RecordToRowCopier copier,
+            IntList destinationWriterIndexes,
             long metadataVersion,
             int timestampIndex,
+            boolean isAdaptive,
+            boolean isRowRepeatable,
             long batchSize,
             long o3MaxLag
     ) {
+        this.isAdaptive = isAdaptive;
+        this.isRowRepeatable = isRowRepeatable;
         this.batchSize = batchSize;
         this.copier = copier;
+        this.destinationWriterIndexes = destinationWriterIndexes;
         this.engine = engine;
         this.o3MaxLag = o3MaxLag;
         this.tableToken = tableToken;
         this.metadataVersion = metadataVersion;
         this.factory = cursorFactory;
         this.timestampIndex = timestampIndex;
+    }
+
+    public static boolean canCopyPageFrames(SqlExecutionContext context, RecordCursorFactory factory) {
+        return factory.supportsPageFrameCursor()
+                && factory.producesMaterializedPageFrames()
+                && factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_FORWARD
+                && !factory.usesIndex()
+                && !factory.hasParquetConvertedColumns(context);
+    }
+
+    public static long copyPageFrames(
+            SqlExecutionContext context,
+            TableWriterAPI writer,
+            RecordCursorFactory factory,
+            PageFrameCursor cursor,
+            IntList writerIndexes,
+            int timestampIndex,
+            boolean isAdaptiveBatching,
+            long batchSize,
+            long o3MaxLag
+    ) {
+        return copyPageFrames(context, writer, factory, cursor, writerIndexes, timestampIndex, isAdaptiveBatching, batchSize, o3MaxLag, null);
+    }
+
+    public static long copyPageFrames(
+            SqlExecutionContext context,
+            TableWriterAPI writer,
+            RecordCursorFactory factory,
+            PageFrameCursor cursor,
+            IntList writerIndexes,
+            int timestampIndex,
+            boolean isAdaptiveBatching,
+            long batchSize,
+            long o3MaxLag,
+            @Nullable Runnable onIntermediateCommit
+    ) {
+        final RecordMetadata metadata = factory.getMetadata();
+        final boolean ordered = timestampIndex >= 0 && metadata.getTimestampIndex() == timestampIndex
+                && factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_FORWARD
+                && factory.hasTableScanTimestamp();
+        final boolean isFreshTransaction = writer.getUncommittedRowCount() == 0;
+        final boolean isAdaptive = isAdaptiveBatching && batchSize > 0 && isFreshTransaction;
+        // A source ordering guarantee applies only when this starts a fresh transaction.
+        if (isFreshTransaction) {
+            writer.setBatchOrdered(ordered);
+            writer.setBatchAdaptive(isAdaptive);
+        }
+        final long maxTarget = batchSize > 0 ? batchSize : Long.MAX_VALUE;
+        long target = maxTarget;
+        int cleanCommits = 0;
+        boolean isClimbing = false;
+        long rows = 0;
+        long pending = 0;
+        try (
+                PageFrameAddressCache cache = new PageFrameAddressCache();
+                PageFrameMemoryPool pool = new PageFrameMemoryPool(context.getCairoEngine().getConfiguration());
+                NativeFrameBatchAppender appender = new NativeFrameBatchAppender()
+        ) {
+            cache.of(metadata, cursor);
+            pool.setMemoryTracker(context.getMemoryTracker());
+            pool.of(cache);
+            PageFrame frame;
+            int frameIndex = 0;
+            while ((frame = cursor.next()) != null) {
+                cache.add(frameIndex, frame);
+                final PageFrameMemory memory = pool.navigateTo(frameIndex++);
+                final long frameRows = frame.isExactRowCount() ? frame.getPartitionHi() - frame.getPartitionLo() : memory.getRowCount();
+                if (frameRows == 0) {
+                    continue;
+                }
+                if (frameRows > Integer.MAX_VALUE) {
+                    throw CairoException.nonCritical().put("SQL batch frame exceeds row limit [rows=").put(frameRows).put(']');
+                }
+                for (int lo = 0, hi = (int) frameRows; lo < hi; ) {
+                    // A throttled check would count a chunk of up to a whole batch as one row.
+                    context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
+                    int count = (int) Math.min(hi - lo, target - pending);
+                    while (true) {
+                        try {
+                            final ColumnarRowAppender destination = writer.getColumnarRowAppender();
+                            appender.append(memory, metadata, cursor, writerIndexes, lo, count, writer.getMetadata(), destination);
+                            break;
+                        } catch (CairoException e) {
+                            if (!isAdaptive || !e.isOutOfMemory()) {
+                                throw e;
+                            }
+                            if (writer.getUncommittedRowCount() > 0) {
+                                writer.commitWithRoleFence(context.getCairoEngine(), false);
+                                if (onIntermediateCommit != null) {
+                                    onIntermediateCommit.run();
+                                }
+                                if (pending > 0) {
+                                    target = Math.min(target, Math.max(pending, count));
+                                    cleanCommits = 0;
+                                    isClimbing = false;
+                                }
+                                pending = 0;
+                                writer.setBatchOrdered(ordered);
+                            } else if (count > 1) {
+                                count = (count + 1) >>> 1;
+                                target = Math.min(target, count);
+                                cleanCommits = 0;
+                                isClimbing = false;
+                            } else {
+                                throw e;
+                            }
+                        }
+                    }
+                    lo += count;
+                    rows += count;
+                    pending += count;
+                    if (pending >= target) {
+                        writer.commitWithRoleFence(context.getCairoEngine(), false);
+                        if (onIntermediateCommit != null) {
+                            onIntermediateCommit.run();
+                        }
+                        pending = 0;
+                        writer.setBatchOrdered(ordered);
+                        if (isAdaptive && target < maxTarget && (isClimbing || ++cleanCommits == 16)) {
+                            target = target >= maxTarget - target ? maxTarget : target * 2;
+                            cleanCommits = 0;
+                            isClimbing = true;
+                        }
+                    }
+                }
+                if (frameIndex == 1024) {
+                    // Appends retain no frame addresses. Bound descriptor/decoder bookkeeping for long imports.
+                    pool.releaseQueryResources();
+                    cache.of(metadata, cursor);
+                    pool.setMemoryTracker(context.getMemoryTracker());
+                    pool.of(cache);
+                    frameIndex = 0;
+                }
+            }
+        }
+        return rows;
+    }
+
+    public static boolean haveMatchingBatchTypes(RecordMetadata source, TableRecordMetadata target, IntList writerIndexes) {
+        if (source.getColumnCount() != writerIndexes.size()) {
+            return false;
+        }
+        for (int i = 0, n = writerIndexes.size(); i < n; i++) {
+            final int targetIndex = target.getColumnIndexQuiet(source.getColumnName(i));
+            // INSERT column order may differ from source names; find by immutable writer index.
+            int destination = targetIndex;
+            if (destination < 0 || target.getColumnMetadata(destination).getOriginalWriterIndex() != writerIndexes.getQuick(i)) {
+                destination = -1;
+                for (int j = 0, m = target.getColumnCount(); j < m; j++) {
+                    if (target.getColumnMetadata(j).getOriginalWriterIndex() == writerIndexes.getQuick(i)) {
+                        destination = j;
+                        break;
+                    }
+                }
+            }
+            if (destination < 0 || source.getColumnType(i) != target.getColumnType(destination)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
@@ -120,11 +304,12 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                         .$(", compileMetaVersion=").$(metadataVersion)
                         .$(", writerMetaVersion=").$(writer.getMetadataVersion())
                         .$(']').$();
-                writer.close();
+                writerSource.releaseWriter(writer);
                 throw TableReferenceOutOfDateException.of(tableToken.getTableName());
             }
             insertMethod.writer = writer;
         }
+        insertMethod.isSoleWriterOwner = writerSource == engine;
         return insertMethod;
     }
 
@@ -138,6 +323,9 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
     }
 
     private class InsertSelectMethodImpl implements InsertMethod {
+        private final Runnable markIntermediateCommit = () -> committedIntermediateBatch = true;
+        private boolean committedIntermediateBatch;
+        private boolean isSoleWriterOwner;
         private TableWriterAPI writer = null;
 
         @Override
@@ -147,50 +335,52 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
 
         @Override
         public void commit() {
-            // Demote write-fence, mirrored from the ILP twin TableUpdateDetails.commit and the
-            // pg-wire PGPipelineEntry.commit. The HTTP /exec path checks ReadOnlyStatementGate
-            // before compiling, but that gate read is check-then-act: the writer is acquired while
-            // the node is still PRIMARY, and the SELECT pump (which can run arbitrarily long) appends
-            // every row into the writer's in-memory buffer; only this commit() externalizes them.
-            // A PRIMARY->REPLICA flip anywhere across that whole pump window would otherwise append a
-            // local txn on the already-demoting node and acknowledge an HTTP 200 for a write no
-            // uploader will ever replicate. Because the pump only buffers and commit() is the sole
-            // externalization point, the in-lock re-check here closes the entire SELECT-pump window;
-            // no writer-generation barrier is needed.
-            if (engine.isReadOnlyMode()) {
-                writer.rollback();
-                throw CairoException.readOnlyAccess();
-            }
-            final Lock lock = engine.getRoleSwitchReadLock();
-            lock.lock();
             try {
-                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of
-                // this lock around the REPLICA flag publish. Either the flip ran first (we see REPLICA
-                // and refuse without committing) or we run first (we commit as PRIMARY and the flip's
-                // write acquire waits for this read hold to release). Concurrent commits on other
-                // tables/protocols share the read side and never serialize against each other.
-                if (engine.isReadOnlyMode()) {
-                    writer.rollback();
-                    throw CairoException.readOnlyAccess();
+                // The read-only check before compiling is check-then-act: the role can flip while the SELECT runs.
+                // The fence checks the role again.
+                writer.commitWithRoleFence(engine, false);
+            } catch (EntryUnavailableException e) {
+                if (committedIntermediateBatch) {
+                    throw nonRetryableBusyAfterPartialCommit(e);
                 }
-                writer.commit();
-            } finally {
-                lock.unlock();
+                throw e;
+            } catch (CairoException e) {
+                if (e.isReadOnlyAccessRefusal()) {
+                    writer.rollback();
+                }
+                throw e;
             }
         }
 
         @Override
         public long execute(SqlExecutionContext executionContext) throws SqlException {
+            committedIntermediateBatch = false;
             executionContext.setUseSimpleCircuitBreaker(true);
             // The flag is restored even when getCursor() throws, as it does for a plan whose view
             // was redefined since it compiled. The caller recompiles and retries on this context,
             // and every statement after it would otherwise run against the simple circuit breaker.
-            try (RecordCursor cursor = factory.getCursor(executionContext)) {
-                try {
-                    if (timestampIndex == -1) {
-                        rowCount = SqlCompilerImpl.copyUnordered(executionContext, cursor, writer, copier);
-                    } else {
-                        if (batchSize > 0) {
+            // A cursor is opened before the copy's rollback scope: a stale plan fails there before it appends,
+            // and the rows an earlier statement of the transaction left in the writer must survive its retry.
+            try {
+                final boolean isFrameCopy = writer.getColumnarRowAppender() != null
+                        && writer.getTableToken().isDelta()
+                        && canCopyPageFrames(executionContext, factory)
+                        && haveMatchingBatchTypes(factory.getMetadata(), writer.getMetadata(), destinationWriterIndexes);
+                try (
+                        PageFrameCursor frameCursor = isFrameCopy ? factory.getPageFrameCursor(executionContext, ORDER_ASC) : null;
+                        RecordCursor cursor = isFrameCopy ? null : factory.getCursor(executionContext)
+                ) {
+                    try {
+                        if (isFrameCopy) {
+                            rowCount = copyPageFrames(executionContext, writer, factory, frameCursor, destinationWriterIndexes,
+                                    isSoleWriterOwner ? timestampIndex : -1,
+                                    isSoleWriterOwner && isAdaptive,
+                                    batchSize,
+                                    o3MaxLag,
+                                    markIntermediateCommit);
+                        } else if (timestampIndex == -1) {
+                            rowCount = SqlCompilerImpl.copyUnordered(executionContext, cursor, writer, copier);
+                        } else {
                             rowCount = SqlCompilerImpl.copyOrderedBatched(
                                     executionContext,
                                     writer,
@@ -198,27 +388,51 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                     cursor,
                                     copier,
                                     timestampIndex,
-                                    batchSize,
-                                    o3MaxLag
+                                    isSoleWriterOwner && isAdaptive && isRowRepeatable && batchSize > 0,
+                                    batchSize > 0 ? batchSize : Long.MAX_VALUE,
+                                    o3MaxLag,
+                                    CopyDataProgressReporter.NOOP,
+                                    -1,
+                                    markIntermediateCommit
                             );
-                        } else {
-                            rowCount = SqlCompilerImpl.copyOrderedBatched(executionContext, writer, factory.getMetadata(), cursor, copier, timestampIndex, Long.MAX_VALUE, 0);
                         }
+                    } catch (EntryUnavailableException e) {
+                        rollbackFailedCopy();
+                        if (committedIntermediateBatch) {
+                            throw nonRetryableBusyAfterPartialCommit(e);
+                        }
+                        throw e;
+                    } catch (TableReferenceOutOfDateException e) {
+                        rollbackFailedCopy();
+                        if (committedIntermediateBatch) {
+                            throw nonRetryableOutOfDateAfterPartialCommit(e);
+                        }
+                        throw e;
+                    } catch (Throwable e) {
+                        rollbackFailedCopy();
+                        throw e;
                     }
-                } catch (Throwable e) {
-                    // rollback data when system error occurs
-                    try {
-                        writer.rollback();
-                    } catch (Throwable e2) {
-                        // Writer is distressed, exception already logged, the pool will handle it when writer is returned
-                        LOG.error().$("could not rollback, writer must be distressed [table=").$(tableToken).I$();
-                    }
-                    throw e;
                 }
             } finally {
                 executionContext.setUseSimpleCircuitBreaker(false);
             }
             return rowCount;
+        }
+
+        private CairoException nonRetryableBusyAfterPartialCommit(EntryUnavailableException e) {
+            // Earlier batches of this INSERT SELECT are already committed, so allowing EntryUnavailableException
+            // to escape to HTTP WaitProcessor would re-execute the statement from row 0 and duplicate rows.
+            return CairoException.nonCritical()
+                    .put("table busy after partial insert commit [table=").put(tableToken)
+                    .put(", reason=").put(e.getReason()).put(']');
+        }
+
+        private CairoException nonRetryableOutOfDateAfterPartialCommit(TableReferenceOutOfDateException e) {
+            // Earlier batches of this INSERT SELECT are already committed, so allowing TableReferenceOutOfDateException
+            // to trigger a PGWire/HTTP recompile retry would re-execute from row 0 and duplicate rows.
+            return CairoException.nonCritical()
+                    .put("table reference out of date after partial insert commit [table=").put(tableToken)
+                    .put(", message=").put(e.getFlyweightMessage()).put(']');
         }
 
         @Override
@@ -231,6 +445,16 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             TableWriterAPI w = writer;
             this.writer = null;
             return w;
+        }
+
+        // Rolls back the data a failed copy appended.
+        private void rollbackFailedCopy() {
+            try {
+                writer.rollback();
+            } catch (Throwable e) {
+                // Writer is distressed, exception already logged, the pool will handle it when writer is returned
+                LOG.error().$("could not rollback, writer must be distressed [table=").$(tableToken).I$();
+            }
         }
     }
 

@@ -87,6 +87,10 @@ public abstract class AbstractOperation implements AsyncWriterCommand, QuietClos
         return correlationId;
     }
 
+    public @Nullable SecurityContext getSecurityContext() {
+        return securityContext;
+    }
+
     public @Nullable SqlExecutionContext getSqlExecutionContext() {
         return sqlExecutionContext;
     }

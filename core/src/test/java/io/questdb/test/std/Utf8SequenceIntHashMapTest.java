@@ -217,4 +217,82 @@ public class Utf8SequenceIntHashMapTest {
             Assert.assertEquals(i, mapB.get(sink));
         }
     }
+
+    @Test
+    public void testTruncate() {
+        final Rnd rnd = new Rnd();
+        for (int round = 0; round < 50; round++) {
+            final Utf8SequenceIntHashMap map = new Utf8SequenceIntHashMap();
+            final HashMap<String, Integer> expected = new HashMap<>();
+            final ArrayList<String> keys = new ArrayList<>();
+            // Few distinct keys make truncated keys come back, many make the probe chains long.
+            final int distinctKeys = 1 + rnd.nextInt(2_000);
+            for (int step = 0; step < 100; step++) {
+                for (int i = 0, n = rnd.nextInt(100); i < n; i++) {
+                    final String key = "k" + rnd.nextInt(distinctKeys);
+                    final boolean isNew = !expected.containsKey(key);
+                    Assert.assertEquals(isNew, map.put(new Utf8String(key), isNew ? keys.size() : expected.get(key)));
+                    if (isNew) {
+                        expected.put(key, keys.size());
+                        keys.add(key);
+                    }
+                }
+                final int size = switch (rnd.nextInt(8)) {
+                    case 0 -> 0;
+                    case 1 -> keys.size();
+                    case 2 -> keys.size() + 1;
+                    default -> keys.size() - rnd.nextInt(keys.size() + 1);
+                };
+                map.truncate(size);
+                while (keys.size() > size) {
+                    expected.remove(keys.removeLast());
+                }
+
+                Assert.assertEquals(keys.size(), map.size());
+                Assert.assertEquals(keys.size(), map.keys().size());
+                for (int i = 0, n = keys.size(); i < n; i++) {
+                    Assert.assertEquals(keys.get(i), map.keys().getQuick(i).toString());
+                    Assert.assertEquals(i, map.valueQuick(i));
+                }
+                for (int i = 0; i < distinctKeys; i++) {
+                    Assert.assertEquals(expected.getOrDefault("k" + i, -1).intValue(), map.get(new Utf8String("k" + i)));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testTruncateComparesNoKeptKey() {
+        final int[] comparisons = new int[1];
+        final Utf8SequenceIntHashMap map = new Utf8SequenceIntHashMap();
+        for (int i = 0; i < 10_000; i++) {
+            map.put(new CountingKey("k" + i, comparisons), i);
+        }
+        comparisons[0] = 0;
+        map.truncate(5_000);
+        Assert.assertEquals(0, comparisons[0]);
+        Assert.assertEquals(5_000, map.size());
+        Assert.assertEquals(4_999, map.get(new Utf8String("k4999")));
+        Assert.assertEquals(-1, map.get(new Utf8String("k5000")));
+    }
+
+    private static class CountingKey extends Utf8String {
+        private final int[] comparisons;
+
+        private CountingKey(String value, int[] comparisons) {
+            super(value);
+            this.comparisons = comparisons;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            comparisons[0]++;
+            return super.equals(other);
+        }
+
+        @Override
+        public int hashCode() {
+            return super.hashCode();
+        }
+    }
 }

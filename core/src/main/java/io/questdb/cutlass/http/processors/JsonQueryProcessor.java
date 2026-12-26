@@ -74,7 +74,6 @@ import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.Path;
 
 import java.io.Closeable;
-import java.util.concurrent.locks.Lock;
 
 import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_LIMIT;
 import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_QUERY;
@@ -681,32 +680,13 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
     }
 
     /**
-     * Demote write-fence for the HTTP /exec CTAS/CREATE/DROP/CREATE MAT VIEW/CREATE VIEW arms, the twin
-     * of pg-wire's PGPipelineEntry.executeDdlFenced. These DDL statements submit op.execute() outside any
-     * writer funnel, so the pre-compile gate in compileAndExecuteQuery is their only read-only check --
-     * and that read is check-then-act: the operation can begin while the node is still PRIMARY and
-     * externalize its effect (a fresh table, a CTAS data commit, a drop) on a node that flips to REPLICA
-     * mid-execute, acknowledging with HTTP 200 a change no uploader replicates.
-     * <p>
-     * For a non-WAL CTAS the data commit lives inside execute() (SqlCompilerImpl.copyTableData ->
-     * writer.commit(), with the writer built directly via new TableWriter, bypassing the pooled
-     * acquire-gates and so uncounted by the demote drain); for a WAL CTAS the externalization is the WAL
-     * pump inside the same execute(). Holding the role-switch READ lock across the in-lock re-check AND
-     * op.execute() serializes the whole operation against the flip and so closes both windows from one
-     * seam: either the flip ran first (we see REPLICA and refuse without executing) or the operation runs
-     * fully as PRIMARY and the flip's flag publish (which takes the WRITE side) waits behind it. The READ
-     * side lets concurrent commits on other tables/protocols run in parallel; only the role flip is
-     * excluded.
-     * <p>
-     * Both refusal checks consult the SAME ReadOnlyStatementGate predicate the pre-compile gate uses --
-     * NOT a blanket isReadOnlyMode() refusal -- because the gate carries the one DDL exemption a read-only
-     * replica must keep: the admin's DROP of the HTTP parquet exporter's leftover temp table. A blanket
-     * refusal here would refuse the exempted DROP the pre-gate just allowed through (the regression CI
-     * build 241196 caught).
+     * Fences DDL against demotion. Delta CTAS owns narrower fences for metadata
+     * creation and each commit, allowing publication waits between batches.
+     * WAL CTAS and other DDL retain their operation-wide fence and read-only DROP exemption.
      * <p>
      * The retry path (retryQueryExecution) needs no second fence: it only awaits the already-submitted
      * future and never re-invokes op.execute(). The operation's async apply path acquires the same fence,
-     * so this method releases its read hold before waiting for the future.
+     * so the read hold is released before waiting for the future.
      */
     private int executeDdlFenced(
             SqlExecutionContextImpl sqlExecutionContext,
@@ -715,26 +695,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             SCSequence eventSubSequence,
             long awaitTimeout
     ) throws SqlException {
-        if (engine.isReadOnlyMode()
-                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
-            throw CairoException.readOnlyAccess();
-        }
-        final Lock lock = engine.getRoleSwitchReadLock();
-        final OperationFuture future;
-        lock.lock();
-        try {
-            // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-            // lock around the REPLICA flag publish. op.execute() runs inside the read hold so the flip
-            // cannot interleave (its write acquire waits), while other commits share the read side.
-            if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
-                throw CairoException.readOnlyAccess();
-            }
-            future = op.execute(sqlExecutionContext, eventSubSequence);
-        } finally {
-            lock.unlock();
-        }
-        try (future) {
+        try (OperationFuture future = engine.getDeltaTableCoordinator().executeDdlFenced(sqlExecutionContext, sqlType, op, eventSubSequence)) {
             return future.await(awaitTimeout);
         }
     }

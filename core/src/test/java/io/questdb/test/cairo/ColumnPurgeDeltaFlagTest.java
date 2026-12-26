@@ -25,6 +25,7 @@
 package io.questdb.test.cairo;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.IndexType;
@@ -324,7 +325,7 @@ public class ColumnPurgeDeltaFlagTest extends AbstractCairoTest {
             }
 
             @Override
-            public boolean purge(Path partitionDir) {
+            public boolean purge(CairoEngine engine, TableToken tableToken, Path partitionDir) {
                 return true;
             }
 

@@ -46,6 +46,7 @@ public final class DurableEpochManifest {
     public static final String FILE_NAME = "_epoch.manifest";
     // The header; the sections follow it.
     public static final int FILE_SIZE = 120;
+    public static final int GENERATION_COUNT = 2;
     private static final int BODY_SIZE = 104;
     private static final int FORMAT_VERSION = 3;
     private static final int HEADER_ABSENT = 0;
@@ -163,13 +164,13 @@ public final class DurableEpochManifest {
         return removed;
     }
 
-    public static void publishInitial(
+    public static long publishInitial(
             CairoConfiguration configuration,
             TableToken tableToken,
             int timestampType,
             int partitionBy
     ) {
-        publishBaseline(configuration, tableToken, null, timestampType, partitionBy);
+        return publishBaseline(configuration, tableToken, null, timestampType, partitionBy);
     }
 
     /**

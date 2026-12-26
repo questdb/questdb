@@ -320,6 +320,19 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
         }
     }
 
+    /**
+     * Refuses a Delta table when the Delta adapter cannot capture it.
+     */
+    private void checkDeltaTableSupported(TableToken tableToken, boolean isDeltaReader) {
+        if (deltaCheckpoint.supportsDeltaTables()) {
+            return;
+        }
+        final TableToken current = engine.getUpdatedTableToken(tableToken);
+        if (isDeltaReader || tableToken.isDelta() || (current != null && !engine.isTableDropped(current) && current.isDelta())) {
+            throw CairoException.nonCritical().put("checkpoint and backup are not supported for Delta tables [table=").put(tableToken).put(']');
+        }
+    }
+
     private void checkpointCreate(SqlExecutionCircuitBreaker circuitBreaker, CharSequence checkpointRoot, boolean isIncrementalBackup) throws SqlException {
         try {
             final long startedAt = microClock.getTicks();
@@ -390,6 +403,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                     LOG.info().$("skipping, table is dropped [table=").$(tableToken).I$();
                                     continue;
                                 }
+                                checkDeltaTableSupported(tableToken, false);
 
                                 boolean isWalTable = engine.isWalTable(tableToken);
                                 path.of(checkpointRoot).concat(configuration.getDbDirectory());
@@ -413,6 +427,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                 // the cycle.
                                 LiveViewInstance freezeLvInstance = null;
                                 try {
+                                    int deltaMetadataRetries = 0;
                                     for (; ; ) {
                                         if (engine.isTableDropped(tableToken)) {
                                             LOG.info().$("skipping, table is concurrently dropped [table=").$(tableToken).I$();
@@ -683,6 +698,40 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                 break;
                                             }
 
+                                            final boolean isDeltaTable = reader.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS;
+                                            checkDeltaTableSupported(tableToken, isDeltaTable);
+                                            long lastTxn = -1;
+                                            if (isWalTable) {
+                                                // Fetch the sequencer metadata and its last txn before any checkpoint side
+                                                // effect, so a table that changed after this reader is captured again.
+                                                metadata.clear();
+                                                lastTxn = engine.getTableSequencerAPI().getTableMetadata(tableToken, metadata);
+                                                // A Delta capture also needs the sequencer at the reader's structure version.
+                                                if (isDeltaTable && metadata.getMetadataVersion() != reader.getTxFile().getColumnStructureVersion()) {
+                                                    if (engine.getTableSequencerAPI().isSuspended(tableToken) || engine.isWalApplySuspended(tableToken)) {
+                                                        throw CairoException.nonCritical()
+                                                                .put("cannot create checkpoint, delta table is suspended with pending schema changes [table=")
+                                                                .put(tableToken)
+                                                                .put(", sequencerMetadataVersion=").put(metadata.getMetadataVersion())
+                                                                .put(", readerStructureVersion=").put(reader.getTxFile().getColumnStructureVersion())
+                                                                .put(']');
+                                                    }
+                                                    if (deltaMetadataRetries == 0 || (deltaMetadataRetries % 100) == 0) {
+                                                        LOG.info().$("retrying, table changed during capture [table=").$(tableToken)
+                                                                .$(", attempt=").$(deltaMetadataRetries + 1)
+                                                                .I$();
+                                                    }
+                                                    deltaMetadataRetries++;
+                                                    circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                                                    reader = Misc.free(reader);
+                                                    Os.sleep(10);
+                                                    continue;
+                                                }
+                                                if (isDeltaTable) {
+                                                    // The captured catalogs hold no Runs for transactions accepted after this reader.
+                                                    lastTxn = reader.getSeqTxn();
+                                                }
+                                            }
                                             // restore the path
                                             path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken);
 
@@ -698,16 +747,23 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                             // stamp from the files this image ships rather than trusting the bytes dumpTo()
                                             // copied - a pooled reader copy keeps a private _meta snapshot that TableWriter's
                                             // in-place storage version write never reaches, so those bytes can lag their own
-                                            // _txn.
+                                            // _txn. A Delta-mode table always carries its own marker.
                                             final boolean withChecksums = !configuration.isCommitModeAdaptiveDowngrade();
                                             mem.putInt(
                                                     TableUtils.META_OFFSET_VERSION,
-                                                    ColumnType.storageVersion(
+                                                    isDeltaTable
+                                                            ? TableUtils.META_FORMAT_VERSION_DELTA
+                                                            : ColumnType.storageVersion(
                                                             reader.getTxFile().hasCompositePartitions(),
                                                             reader.getTxFile().hasDeltaState(),
                                                             withChecksums
                                                     )
                                             );
+                                            if (isDeltaTable) {
+                                                // A conversion keeps the metadata version, so a pooled reader from before
+                                                // it can still copy the WAL _meta; its Delta token sets the mode.
+                                                mem.putInt(TableUtils.META_OFFSET_WRITE_MODE, TableWriteMode.DELTA_RUNS);
+                                            }
                                             mem.close(false);
                                             // Copy _txn file.
                                             path.trimTo(rootLen).concat(TXN_FILE_NAME);
@@ -756,11 +812,8 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                     seqPartLock.lock(tableToken, seqTxn);
                                                 }
 
-                                                // Fetch sequencer metadata and the last committed sequencer txn.
-                                                // The metadata will be dumped to the checkpoint, and lastTxn is stored
-                                                // separately to know which sequencer txn the metadata corresponds to.
-                                                metadata.clear();
-                                                long lastTxn = engine.getTableSequencerAPI().getTableMetadata(tableToken, metadata);
+                                                // Dump the sequencer metadata fetched above. lastTxn is stored separately:
+                                                // restore lowers the sequencer to it.
                                                 path.trimTo(rootLen).concat(WalUtils.SEQ_DIR);
                                                 metadata.switchTo(path, path.size(), true); // dump sequencer metadata to checkpoint's  "db/tableName/txn_seq/_meta"
                                                 metadata.close(true, Vm.TRUNCATE_TO_POINTER);
@@ -894,6 +947,8 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                             );
                         }
 
+                        circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+
                         path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(TableUtils.CHECKPOINT_META_FILE_NAME);
                         mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
                         mem.putStr(configuration.getSnapshotInstanceId());
@@ -906,8 +961,6 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                             settingsStore.persistTo(path.$(), ff, configuration.getCommitMode());
                             LOG.info().$("_preferences~store included in the checkpoint").$();
                         }
-
-                        circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
 
                         // Flush dirty pages and filesystem metadata to disk
                         if (!isIncrementalBackup && ff.sync() != 0) {
@@ -944,6 +997,13 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                 startedAtTimestamp.set(Numbers.LONG_NULL);
                 deltaCheckpoint.close();
                 releaseScoreboardTxns(false);
+                // Remove partial checkpoint contents (including any _checkpoint_meta) so a
+                // failed or cancelled checkpoint cannot trigger recovery rollback on restart.
+                try {
+                    removeCheckpointDbDir(checkpointRoot);
+                } catch (Throwable suppressed) {
+                    e.addSuppressed(suppressed);
+                }
                 throw e;
             }
         } finally {
@@ -957,7 +1017,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
 
     private boolean isMatViewBaseOutOfOrder(MatViewDefinition matViewDefinition, ObjHashSet<TableToken> remainingTables) {
         final TableToken baseTableToken = engine.getTableTokenIfExists(matViewDefinition.getBaseTableName());
-        if (baseTableToken == null || engine.isTableDropped(baseTableToken) || !baseTableToken.isWal() || baseTableToken.isView()) {
+        if (baseTableToken == null || engine.isTableDropped(baseTableToken) || !baseTableToken.isWal() || baseTableToken.isDelta() || baseTableToken.isView()) {
             return false;
         }
         if (remainingTables.contains(baseTableToken)) {
@@ -984,18 +1044,22 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
     }
 
     private void recreateCheckpointDbDir(CharSequence checkpointRoot, int checkpointDbLen) {
+        removeCheckpointDbDir(checkpointRoot);
+        // recreate the checkpoint's "db" dir.
+        path.of(checkpointRoot).concat(configuration.getDbDirectory()).slash$();
+        if (ff.mkdirs(path, configuration.getMkDirMode()) != 0) {
+            throw CairoException.critical(ff.errno()).put("Could not create [dir=").put(path).put(']');
+        }
+    }
+
+    private void removeCheckpointDbDir(CharSequence checkpointRoot) {
         path.of(checkpointRoot).concat(configuration.getDbDirectory());
-        // delete contents of the checkpoint's "db" dir.
+        final int checkpointDbLen = path.size();
         if (ff.exists(path.slash$())) {
             path.trimTo(checkpointDbLen).$();
             if (!ff.rmdir(path)) {
                 throw CairoException.critical(ff.errno()).put("Could not remove checkpoint dir [dir=").put(path).put(']');
             }
-        }
-        // recreate the checkpoint's "db" dir.
-        path.trimTo(checkpointDbLen).slash$();
-        if (ff.mkdirs(path, configuration.getMkDirMode()) != 0) {
-            throw CairoException.critical(ff.errno()).put("Could not create [dir=").put(path).put(']');
         }
     }
 
@@ -1191,6 +1255,13 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                 throw SqlException.position(0).put("Snapshot is not supported on Windows");
             }
             throw SqlException.position(0).put("Checkpoint is not supported on Windows");
+        }
+
+        // Refuse before replacing either an existing checkpoint or a legacy snapshot.
+        final ObjHashSet<TableToken> tables = new ObjHashSet<>();
+        engine.getTableTokens(tables, false);
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            checkDeltaTableSupported(tables.get(i), false);
         }
 
         if (!lock.tryLock()) {

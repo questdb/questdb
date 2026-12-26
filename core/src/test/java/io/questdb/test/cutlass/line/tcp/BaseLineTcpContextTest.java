@@ -344,7 +344,7 @@ abstract class BaseLineTcpContextTest extends AbstractCairoTest {
         ) {
 
             @Override
-            public boolean scheduleEvent(
+            public int scheduleEvent(
                     SecurityContext securityContext,
                     NetworkIOJob netIoJob,
                     LineTcpConnectionContext context,

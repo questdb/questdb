@@ -72,6 +72,7 @@ import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateReader;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
@@ -96,6 +97,7 @@ import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.ops.AlterOperationBuilder;
 import io.questdb.metrics.MetricsConfiguration;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.mp.WorkerPoolConfiguration;
@@ -7432,6 +7434,250 @@ public class CheckpointTest extends AbstractCairoTest {
             }
             Assert.assertEquals("Phase 1 must not retry when base is missing, non-WAL, or a regular view", 1, helperCheckpoints.get());
             execute("CHECKPOINT RELEASE");
+        });
+    }
+
+    @Test
+    public void testCheckpointCancelRemovesPartialCheckpointDirAndMeta() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES (1, '2025-01-01T00:00:00')");
+            drainWalQueue();
+
+            final AtomicBoolean tripOnNext = new AtomicBoolean();
+            final SqlExecutionCircuitBreaker cancelAfterTableCopy = new SqlExecutionCircuitBreaker() {
+                @Override
+                public void cancel() {
+                }
+
+                @Override
+                public boolean checkIfTripped() {
+                    return tripOnNext.get();
+                }
+
+                @Override
+                public AtomicBoolean getCancelledFlag() {
+                    return null;
+                }
+
+                @Override
+                public long getFd() {
+                    return -1;
+                }
+
+                @Override
+                public int getState() {
+                    return tripOnNext.get() ? STATE_CANCELLED : STATE_OK;
+                }
+
+                @Override
+                public int getState(long millis, long fd) {
+                    return getState();
+                }
+
+                @Override
+                public long getTimeout() {
+                    return 0;
+                }
+
+                @Override
+                public boolean isThreadSafe() {
+                    return true;
+                }
+
+                @Override
+                public boolean isTimerSet() {
+                    return false;
+                }
+
+                @Override
+                public void resetTimer() {
+                }
+
+                @Override
+                public void setCancelledFlag(AtomicBoolean cancelledFlag) {
+                }
+
+                @Override
+                public void statefulThrowExceptionIfTripped() {
+                    if (tripOnNext.get()) {
+                        throw CairoException.nonCritical().put("cancelled checkpoint");
+                    }
+                }
+
+                @Override
+                public void statefulThrowExceptionIfTrippedNoThrottle() {
+                    statefulThrowExceptionIfTripped();
+                }
+
+                @Override
+                public void unsetTimer() {
+                }
+            };
+
+            DatabaseCheckpointAgent.setOnTableCheckpointedForTesting(token -> {
+                if ("t".equals(token.getTableName())) {
+                    tripOnNext.set(true);
+                }
+            });
+            try {
+                try {
+                    engine.checkpointCreate(cancelAfterTableCopy, true);
+                    Assert.fail("expected cancelled checkpoint to throw");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "cancelled checkpoint");
+                }
+            } finally {
+                DatabaseCheckpointAgent.setOnTableCheckpointedForTesting(null);
+            }
+
+            Assert.assertFalse(engine.getCheckpointStatus().isInProgress());
+            try (Path checkpointDb = new Path()) {
+                checkpointDb.of(configuration.getCheckpointRoot()).concat(configuration.getDbDirectory());
+                Assert.assertFalse(
+                        "failed/cancelled checkpoint must not leave _checkpoint_meta behind",
+                        TestFilesFacadeImpl.INSTANCE.exists(
+                                checkpointDb.concat(TableUtils.CHECKPOINT_META_FILE_NAME).$()
+                        )
+                );
+                checkpointDb.of(configuration.getCheckpointRoot()).concat(configuration.getDbDirectory());
+                Assert.assertFalse(
+                        "failed/cancelled checkpoint must remove partial checkpoint db directory",
+                        TestFilesFacadeImpl.INSTANCE.exists(checkpointDb.slash$())
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testCheckpointDeltaFailsFastWhenSuspendedAndHonorsBreakerOnTransientMismatch() throws Exception {
+        assertMemoryLeak(() -> {
+            final DeltaCheckpoint stubDeltaCheckpoint = new DeltaCheckpoint() {
+                @Override
+                public void capture(TableReader reader, Path checkpoint, SqlExecutionCircuitBreaker circuitBreaker) {
+                }
+
+                @Override
+                public void restore(FilesFacade ff, Path checkpoint, Path table) {
+                }
+
+                @Override
+                public boolean supportsDeltaTables() {
+                    return true;
+                }
+            };
+            final String deltaRoot = temp.newFolder("delta_checkpoint").getAbsolutePath();
+            final CairoConfiguration deltaConfig = new DefaultCairoConfiguration(deltaRoot) {
+                @Override
+                public DeltaCheckpoint newDeltaCheckpoint() {
+                    return stubDeltaCheckpoint;
+                }
+            };
+            try (CairoEngine deltaEngine = new CairoEngine(deltaConfig) {
+                @Override
+                public boolean isDeltaTableSupported() {
+                    return true;
+                }
+            };
+                 SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(deltaEngine, 1).with(AllowAllSecurityContext.INSTANCE)) {
+                deltaEngine.execute("CREATE TABLE target (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY DELTA", ctx);
+                final TableToken token = deltaEngine.verifyTableName("target");
+                // Commit an ALTER to the sequencer without applying it so sequencer metadataVersion != reader columnStructureVersion.
+                final long reserved = deltaEngine.getTableSequencerAPI().reserveDeltaTxn(token, 0, 0);
+                final AlterOperationBuilder alter = new AlterOperationBuilder().ofAddColumn(0, token, token.getTableId());
+                alter.ofAddColumn("c", 2, ColumnType.INT, 0, false, IndexType.NONE, 0);
+                deltaEngine.getTableSequencerAPI().acceptDeltaStructureTxn(token, reserved, 0, alter.build(), 1, 0, 4);
+
+                // 1. When suspended, checkpointCreate must fail immediately even with NOOP_CIRCUIT_BREAKER.
+                deltaEngine.getTableSequencerAPI().suspendTable(token, io.questdb.cairo.ErrorTag.NONE, "test suspend");
+                final CairoException suspendedErr = Assert.assertThrows(
+                        CairoException.class,
+                        () -> deltaEngine.checkpointCreate(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, false)
+                );
+                TestUtils.assertContains(suspendedErr.getFlyweightMessage(), "delta table is suspended with pending schema changes");
+                TestUtils.assertContains(suspendedErr.getFlyweightMessage(), "target");
+                Assert.assertFalse(deltaEngine.getCheckpointStatus().isInProgress());
+
+                // 2. When not suspended, checkpointCreate retries with backoff and honors circuit breaker cancellation.
+                deltaEngine.getTableSequencerAPI().resumeTable(token, 0);
+                final AtomicInteger checks = new AtomicInteger();
+                final SqlExecutionCircuitBreaker cancelOnThird = new SqlExecutionCircuitBreaker() {
+                    @Override
+                    public void cancel() {
+                    }
+
+                    @Override
+                    public boolean checkIfTripped() {
+                        return checks.get() >= 3;
+                    }
+
+                    @Override
+                    public AtomicBoolean getCancelledFlag() {
+                        return null;
+                    }
+
+                    @Override
+                    public long getFd() {
+                        return -1;
+                    }
+
+                    @Override
+                    public int getState() {
+                        return checkIfTripped() ? STATE_CANCELLED : STATE_OK;
+                    }
+
+                    @Override
+                    public int getState(long millis, long fd) {
+                        return getState();
+                    }
+
+                    @Override
+                    public long getTimeout() {
+                        return 0;
+                    }
+
+                    @Override
+                    public boolean isThreadSafe() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean isTimerSet() {
+                        return false;
+                    }
+
+                    @Override
+                    public void resetTimer() {
+                    }
+
+                    @Override
+                    public void setCancelledFlag(AtomicBoolean cancelledFlag) {
+                    }
+
+                    @Override
+                    public void statefulThrowExceptionIfTripped() {
+                        statefulThrowExceptionIfTrippedNoThrottle();
+                    }
+
+                    @Override
+                    public void statefulThrowExceptionIfTrippedNoThrottle() {
+                        if (checks.incrementAndGet() >= 3) {
+                            throw CairoException.nonCritical().put("checkpoint cancelled by test breaker").setInterruption(true);
+                        }
+                    }
+
+                    @Override
+                    public void unsetTimer() {
+                    }
+                };
+                final CairoException cancelledErr = Assert.assertThrows(
+                        CairoException.class,
+                        () -> deltaEngine.checkpointCreate(cancelOnThird, false)
+                );
+                TestUtils.assertContains(cancelledErr.getFlyweightMessage(), "checkpoint cancelled by test breaker");
+                Assert.assertEquals(3, checks.get());
+                Assert.assertFalse(deltaEngine.getCheckpointStatus().isInProgress());
+            }
         });
     }
 

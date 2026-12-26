@@ -40,12 +40,18 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Pool;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Utf8StringObjHashMap;
+import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.lang.reflect.Proxy;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class LineTcpMeasurementSchedulerTest extends AbstractCairoTest {
 
@@ -84,6 +90,81 @@ public class LineTcpMeasurementSchedulerTest extends AbstractCairoTest {
                 Assert.assertEquals(1, e.getSuppressed().length);
                 Assert.assertSame(cleanupFailure, e.getSuppressed()[0]);
                 Assert.assertEquals(1, networkIOJob.getCloseCount());
+            } finally {
+                networkPool.halt();
+                writePool.halt();
+            }
+        });
+    }
+
+    @Test
+    public void testSaturatedNetworkIOJobStillAdvancesMaintenanceDeadline() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicLong nowMillis = new AtomicLong(0);
+            final AtomicInteger maintenanceCalls = new AtomicInteger();
+            final long maintenanceInterval = 1_000L;
+            final DefaultLineTcpReceiverConfiguration tcpConfig = new DefaultLineTcpReceiverConfiguration(configuration) {
+                @Override
+                public long getMaintenanceInterval() {
+                    return maintenanceInterval;
+                }
+
+                @Override
+                public MillisecondClock getMillisecondClock() {
+                    return nowMillis::get;
+                }
+            };
+            @SuppressWarnings("unchecked") final IODispatcher<LineTcpConnectionContext> busyDispatcher = (IODispatcher<LineTcpConnectionContext>) Proxy.newProxyInstance(
+                    IODispatcher.class.getClassLoader(),
+                    new Class<?>[]{IODispatcher.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "processIOQueue" -> Boolean.TRUE;
+                        case "getConnectionCount" -> 0;
+                        case "isListening" -> Boolean.FALSE;
+                        default -> null;
+                    }
+            );
+            final WorkerPool networkPool = new TestWorkerPool(1);
+            final WorkerPool writePool = new TestWorkerPool(1);
+            final NetworkIOJob[] captured = new NetworkIOJob[1];
+            try (LineTcpMeasurementScheduler ignored = new LineTcpMeasurementScheduler(
+                    tcpConfig,
+                    engine,
+                    networkPool,
+                    null,
+                    writePool
+            ) {
+                @Override
+                public boolean doMaintenance(
+                        Utf8StringObjHashMap<TableUpdateDetails> tableUpdateDetailsUtf8,
+                        int workerId,
+                        long processingStartedMillis
+                ) {
+                    maintenanceCalls.incrementAndGet();
+                    return false;
+                }
+
+                @Override
+                protected NetworkIOJob createNetworkIOJob(
+                        IODispatcher<LineTcpConnectionContext> dispatcher,
+                        int workerId
+                ) {
+                    captured[0] = super.createNetworkIOJob(busyDispatcher, workerId);
+                    return captured[0];
+                }
+            }) {
+                Assert.assertNotNull(captured[0]);
+                final Job.WorkerContext workerContext = new Job.ImmutableWorkerContext(0, false);
+                // First tick past initial maintenanceJobDeadline (0 + 1000) runs maintenance once.
+                for (long t = 1_001; t <= 1_010; t++) {
+                    nowMillis.set(t);
+                    Assert.assertTrue(captured[0].run(workerContext));
+                }
+                Assert.assertEquals(1, maintenanceCalls.get());
+                // Advancing past the refreshed deadline (1001 + 1000) runs maintenance a second time.
+                nowMillis.set(2_002);
+                Assert.assertTrue(captured[0].run(workerContext));
+                Assert.assertEquals(2, maintenanceCalls.get());
             } finally {
                 networkPool.halt();
                 writePool.halt();

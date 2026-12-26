@@ -124,7 +124,7 @@ public interface TablePageFrameCursor extends PageFrameCursor {
     TablePageFrameCursor of(SqlExecutionContext executionContext, PartitionFrameCursor partitionFrameCursor) throws SqlException;
 
     /**
-     * Positions the next read at a cached Parquet page frame within the remaining current partition interval.
+     * Positions the next read at a cached Parquet or Delta page frame within the remaining current partition interval.
      * Returns false without moving when the cursor cannot preserve that frame's bounds and subsequent iteration.
      */
     default boolean skipToCachedFrame(PageFrameAddressCache cache, int frameIndex) {

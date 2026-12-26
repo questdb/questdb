@@ -34,6 +34,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CreateTableResult;
 import io.questdb.cairo.DefaultLifecycleManager;
+import io.questdb.cairo.DeltaTableCoordinator;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.ErrorTag;
@@ -53,6 +54,7 @@ import io.questdb.cairo.TableNameRegistry;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.TimestampDriver;
@@ -70,6 +72,8 @@ import io.questdb.cairo.mv.MatViewStateStore;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.InsertOperation;
 import io.questdb.cairo.sql.OperationFuture;
+import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -122,7 +126,11 @@ import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.RenameTableModel;
 import io.questdb.griffin.model.WindowExpression;
+import io.questdb.griffin.plan.logical.BottomUpPlanVisitor;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.log.Log;
@@ -146,6 +154,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import io.questdb.std.Os;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.RetainedCapacity;
 import io.questdb.std.Transient;
@@ -346,6 +355,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         ExpiryPolicyBinder.addRowOnlyFunctionForTesting(name);
     }
 
+    /**
+     * An adaptive batch of a Delta table also ends when the next row would exceed the table's transaction byte limit.
+     * The copy then reads that row a second time, see {@link #isRowRepeatable}.
+     */
     public static long copyOrderedBatched(
             SqlExecutionContext context,
             TableWriterAPI writer,
@@ -353,35 +366,28 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             RecordCursor cursor,
             RecordToRowCopier copier,
             int cursorTimestampIndex,
-            long batchSize,
-            long o3MaxLag
-    ) {
-        return copyOrderedBatched(context, writer, metadata, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, CopyDataProgressReporter.NOOP, -1);
-    }
-
-    public static long copyOrderedBatched(
-            SqlExecutionContext context,
-            TableWriterAPI writer,
-            RecordMetadata metadata,
-            RecordCursor cursor,
-            RecordToRowCopier copier,
-            int cursorTimestampIndex,
+            boolean isAdaptiveBatching,
             long batchSize,
             long o3MaxLag,
             CopyDataProgressReporter reporter,
-            int reportFrequency
+            int reportFrequency,
+            @Nullable Runnable onIntermediateCommit
     ) {
         assert batchSize > 0;
+        final boolean isAdaptive = isAdaptiveBatching && writer.getTableToken().isDelta() && writer.getUncommittedRowCount() == 0;
+        if (isAdaptive) {
+            writer.setBatchAdaptive(true);
+        }
         long rowCount;
         int timestampColumnType = metadata.getColumnType(cursorTimestampIndex);
         if (ColumnType.isSymbolOrString(timestampColumnType)) {
-            rowCount = copyOrderedBatchedStrTimestamp(context, writer, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, reporter);
+            rowCount = copyOrderedBatchedStrTimestamp(context, writer, cursor, copier, cursorTimestampIndex, isAdaptive, batchSize, o3MaxLag, reporter, onIntermediateCommit);
         } else if (ColumnType.isVarchar(metadata.getColumnType(cursorTimestampIndex))) {
-            rowCount = copyOrderedBatchedVarcharTimestamp(context, writer, cursor, copier, cursorTimestampIndex, batchSize, o3MaxLag, reporter);
+            rowCount = copyOrderedBatchedVarcharTimestamp(context, writer, cursor, copier, cursorTimestampIndex, isAdaptive, batchSize, o3MaxLag, reporter, onIntermediateCommit);
         } else if (ColumnType.isNull(timestampColumnType)) {
             rowCount = copyOrderedBatchedNullTimestamp(cursor, reporter);
         } else {
-            rowCount = copyOrderedBatched0(context, writer, cursor, copier, timestampColumnType, cursorTimestampIndex, batchSize, o3MaxLag, reporter, reportFrequency);
+            rowCount = copyOrderedBatched0(context, writer, cursor, copier, timestampColumnType, cursorTimestampIndex, isAdaptive, batchSize, o3MaxLag, reporter, reportFrequency, onIntermediateCommit);
         }
         return rowCount;
     }
@@ -1499,7 +1505,39 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
-    // returns number of copied rows
+    /**
+     * The circuit breaker tests only one in many calls, by default 2,000,000, so a smaller copy could not be cancelled.
+     * A Delta copy tests every 1024 rows.
+     */
+    private static void checkCopyCancelled(SqlExecutionContext context, boolean isDelta, long rowCount) {
+        if (isDelta && (rowCount & 1023) == 0) {
+            context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
+        } else {
+            context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+        }
+    }
+
+    // Accepted, a smaller capacity would suspend the table when the WAL applies it. A WAL written by an older version
+    // can hold such a statement, so its replay skips it. There is no upper check: ALTER has always stored capacities
+    // above CREATE TABLE's maximum.
+    private static void checkMinIndexCapacity(int position, int capacity) throws SqlException {
+        if (capacity < TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE) {
+            throw SqlException.walRecoverable(position).put("min index block capacity is ").put(TableUtils.MIN_INDEX_VALUE_BLOCK_SIZE);
+        }
+    }
+
+    private static void commitCopyBatch(CairoEngine engine, TableWriterAPI writer, long o3MaxLag, @Nullable Runnable onIntermediateCommit) {
+        if (writer.supportsMultipleWriters()) {
+            // WAL and Delta commits do not retain an O3 lag buffer.
+            writer.commitWithRoleFence(engine, false);
+        } else {
+            writer.ic(o3MaxLag);
+        }
+        if (onIntermediateCommit != null) {
+            onIntermediateCommit.run();
+        }
+    }
+
     private static long copyOrderedBatched0(
             SqlExecutionContext context,
             TableWriterAPI writer,
@@ -1507,43 +1545,38 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             RecordToRowCopier copier,
             int fromTimestampType,
             int cursorTimestampIndex,
+            boolean isAdaptive,
             long batchSize,
             long o3MaxLag,
             CopyDataProgressReporter reporter,
-            int reportFrequency
+            int reportFrequency,
+            @Nullable Runnable onIntermediateCommit
     ) {
         long commitTarget = batchSize;
         long rowCount = 0;
         final Record record = cursor.getRecord();
         reporter.onProgress(CopyDataProgressReporter.Stage.Start, cursor.size());
         CommonUtils.TimestampUnitConverter converter = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType()).getTimestampUnitConverter(fromTimestampType);
-        if (converter == null) {
-            while (cursor.hasNext()) {
-                context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
-                TableWriter.Row row = writer.newRow(record.getTimestamp(cursorTimestampIndex));
+        final boolean isDelta = writer.getTableToken().isDelta();
+        while (cursor.hasNext()) {
+            checkCopyCancelled(context, isDelta, rowCount);
+            final long cursorTimestamp = record.getTimestamp(cursorTimestampIndex);
+            final long timestamp = converter == null ? cursorTimestamp : converter.convert(cursorTimestamp);
+            TableWriter.Row row = null;
+            try {
+                row = writer.newRow(timestamp);
                 copier.copy(context, record, row);
                 row.append();
-                if (++rowCount >= commitTarget) {
-                    writer.ic(o3MaxLag);
-                    commitTarget = rowCount + batchSize;
-                }
-                if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
-                    reporter.onProgress(CopyDataProgressReporter.Stage.Inserting, rowCount);
-                }
+            } catch (CairoException e) {
+                recopyRow(context, writer, copier, record, timestamp, row, e, isAdaptive, o3MaxLag, onIntermediateCommit);
+                commitTarget = rowCount + batchSize;
             }
-        } else {
-            while (cursor.hasNext()) {
-                context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
-                TableWriter.Row row = writer.newRow(converter.convert(record.getTimestamp(cursorTimestampIndex)));
-                copier.copy(context, record, row);
-                row.append();
-                if (++rowCount >= commitTarget) {
-                    writer.ic(o3MaxLag);
-                    commitTarget = rowCount + batchSize;
-                }
-                if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
-                    reporter.onProgress(CopyDataProgressReporter.Stage.Inserting, rowCount);
-                }
+            if (++rowCount >= commitTarget) {
+                commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
+                commitTarget = rowCount + batchSize;
+            }
+            if (reportFrequency > 0 && rowCount % reportFrequency == 0) {
+                reporter.onProgress(CopyDataProgressReporter.Stage.Inserting, rowCount);
             }
         }
         reporter.onProgress(CopyDataProgressReporter.Stage.Finish, rowCount);
@@ -1570,23 +1603,33 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             RecordCursor cursor,
             RecordToRowCopier copier,
             int cursorTimestampIndex,
+            boolean isAdaptive,
             long batchSize,
             long o3MaxLag,
-            CopyDataProgressReporter reporter
+            CopyDataProgressReporter reporter,
+            @Nullable Runnable onIntermediateCommit
     ) {
         long commitTarget = batchSize;
         long rowCount = 0;
         final Record record = cursor.getRecord();
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType());
+        final boolean isDelta = writer.getTableToken().isDelta();
         reporter.onProgress(CopyDataProgressReporter.Stage.Start, cursor.size());
         while (cursor.hasNext()) {
-            context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+            checkCopyCancelled(context, isDelta, rowCount);
             // It's allowed to insert ISO formatted string to timestamp column
-            TableWriter.Row row = writer.newRow(timestampDriver.implicitCast(record.getStrA(cursorTimestampIndex)));
-            copier.copy(context, record, row);
-            row.append();
+            final long timestamp = timestampDriver.implicitCast(record.getStrA(cursorTimestampIndex));
+            TableWriter.Row row = null;
+            try {
+                row = writer.newRow(timestamp);
+                copier.copy(context, record, row);
+                row.append();
+            } catch (CairoException e) {
+                recopyRow(context, writer, copier, record, timestamp, row, e, isAdaptive, o3MaxLag, onIntermediateCommit);
+                commitTarget = rowCount + batchSize;
+            }
             if (++rowCount >= commitTarget) {
-                writer.ic(o3MaxLag);
+                commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -1605,23 +1648,33 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             RecordCursor cursor,
             RecordToRowCopier copier,
             int cursorTimestampIndex,
+            boolean isAdaptive,
             long batchSize,
             long o3MaxLag,
-            CopyDataProgressReporter reporter
+            CopyDataProgressReporter reporter,
+            @Nullable Runnable onIntermediateCommit
     ) {
         final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(writer.getMetadata().getTimestampType());
+        final boolean isDelta = writer.getTableToken().isDelta();
         long commitTarget = batchSize;
         long rowCount = 0;
         final Record record = cursor.getRecord();
         reporter.onProgress(CopyDataProgressReporter.Stage.Start, cursor.size());
         while (cursor.hasNext()) {
-            context.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+            checkCopyCancelled(context, isDelta, rowCount);
             // It's allowed to insert ISO formatted string to timestamp column
-            TableWriter.Row row = writer.newRow(timestampDriver.implicitCastVarchar(record.getVarcharA(cursorTimestampIndex)));
-            copier.copy(context, record, row);
-            row.append();
+            final long timestamp = timestampDriver.implicitCastVarchar(record.getVarcharA(cursorTimestampIndex));
+            TableWriter.Row row = null;
+            try {
+                row = writer.newRow(timestamp);
+                copier.copy(context, record, row);
+                row.append();
+            } catch (CairoException e) {
+                recopyRow(context, writer, copier, record, timestamp, row, e, isAdaptive, o3MaxLag, onIntermediateCommit);
+                commitTarget = rowCount + batchSize;
+            }
             if (++rowCount >= commitTarget) {
-                writer.ic(o3MaxLag);
+                commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
                 commitTarget = rowCount + batchSize;
             }
             if (rowCount % 50000 == 0) {
@@ -1779,6 +1832,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 || engine.getConfiguration().isAllPartitionOperationsAllowed();
     }
 
+    /**
+     * Whether every expression of the plan yields the same value again when a copy reads a row a second time.
+     * Functions such as timestamp_sequence() and rnd_*() move on with each read. The rows of a table function do not.
+     */
+    private static boolean isRowRepeatable(@Nullable LogicalPlan plan) {
+        return plan != null && plan.walkBottomUp(new RepeatableReads());
+    }
+
     private static void logExplicitColumnNamesFailure(TableToken viewToken, CharSequence error) {
         LOG.info().$("could not write explicit column names into materialized view SQL, showing it as stored [view=")
                 .$(viewToken).$(", error=").$safe(error).I$();
@@ -1848,6 +1909,34 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      */
     private static String reasonOf(FlyweightMessageContainer e) {
         return Chars.toString(e.getFlyweightMessage());
+    }
+
+    /**
+     * Commits the rows before the refused one and appends that row to the next transaction. Throws the refusal when the
+     * copy may not commit early or when no earlier row takes up room.
+     */
+    private static void recopyRow(
+            SqlExecutionContext context,
+            TableWriterAPI writer,
+            RecordToRowCopier copier,
+            Record record,
+            long timestamp,
+            @Nullable TableWriter.Row refusedRow,
+            CairoException refusal,
+            boolean isAdaptive,
+            long o3MaxLag,
+            @Nullable Runnable onIntermediateCommit
+    ) {
+        if (!isAdaptive || !refusal.isOutOfMemory() || writer.getUncommittedRowCount() == 0) {
+            throw refusal;
+        }
+        if (refusedRow != null) {
+            refusedRow.cancel();
+        }
+        commitCopyBatch(context.getCairoEngine(), writer, o3MaxLag, onIntermediateCommit);
+        final TableWriter.Row row = writer.newRow(timestamp);
+        copier.copy(context, record, row);
+        row.append();
     }
 
     /**
@@ -1934,6 +2023,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             TableToken tableToken,
             int position
     ) throws SqlException {
+        if (tableToken.isDelta()
+                && !executionContext.isWalApplication()
+                && !executionContext.getCairoEngine().isReadOnlyMode()) {
+            throw SqlException.position(position)
+                    .put("cannot update table with delta partitions [table=").put(tableToken.getTableName())
+                    .put("]; delta tables are read-only for UPDATE");
+        }
         if (isPartitionLayoutCheckSkipped(executionContext, tableToken)) {
             return;
         }
@@ -2249,6 +2345,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 } catch (NumericException e) {
                     throw SqlException.$(lexer.lastTokenPosition(), "numeric capacity expected");
                 }
+                if (indexed && addColumn != null) {
+                    // Without an index, or for a column that exists already, the capacity is not used.
+                    checkMinIndexCapacity(lexer.lastTokenPosition(), indexValueBlockCapacity);
+                }
                 SqlUtil.fetchNext(lexer);
             } else {
                 indexValueBlockCapacity = configuration.getIndexValueBlockSize();
@@ -2458,6 +2558,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (!baseTableToken.isWal()) {
             throw SqlException.$(position, "base table has to be WAL enabled");
         }
+        DeltaTableCoordinator.checkSupportedViewBase(baseTableToken);
         if (Chars.equalsIgnoreCase(baseTableToken.getTableName(), matViewToken.getTableName())) {
             throw SqlException.$(position, "circular dependency detected for materialized view [view=")
                     .put(matViewToken.getTableName()).put(", baseTable=").put(baseTableToken.getTableName()).put(']');
@@ -2916,6 +3017,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 int colIndex = tableMetadata.getColumnIndexQuiet(columnName);
                 if (colIndex < 0) {
                     throw SqlException.position(lexer.lastTokenPosition()).put("deduplicate key column not found [column=").put(columnName).put(']');
+                }
+                if (ColumnType.isArray(tableMetadata.getColumnType(colIndex))) {
+                    throw SqlException.position(lexer.lastTokenPosition()).put("deduplicate key column cannot be of ARRAY type [column=").put(columnName).put(']');
                 }
 
                 if (colIndex == tableMetadata.getTimestampIndex()) {
@@ -3450,17 +3554,26 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         executionContext.getSecurityContext().authorizeAlterTableSetType(tableToken);
         // A SET TYPE to the table's current type converts nothing: it cancels a pending request,
         // so no refusal stands in its way.
-        final boolean isCancel = (walFlag == TableUtils.TABLE_TYPE_WAL) == tableToken.isWal();
+        // Delta uses the WAL sequencer but is a distinct table type. SET TYPE WAL/BYPASS WAL
+        // must not be mistaken for cancelling a pending ordinary WAL conversion.
+        final boolean isCancel = !tableToken.isDelta()
+                && (walFlag == TableUtils.TABLE_TYPE_WAL) == tableToken.isWal();
         try {
             try (TableReader reader = isCancel ? null : engine.getReader(tableToken)) {
                 if (reader != null && !PartitionBy.isPartitioned(reader.getMetadata().getPartitionBy())) {
                     throw SqlException.$(pos, "Cannot convert non-partitioned table");
+                }
+                if (reader != null && reader.getMetadata().getWriteMode() == TableWriteMode.DELTA_RUNS) {
+                    throw SqlException.$(pos, "cannot change table type of a Delta table");
                 }
                 if (reader != null && reader.getTxFile().hasDeltaState()) {
                     throw SqlException.$(pos, "cannot change table type, table has a delta-active partition or delta data");
                 }
                 // Converting a WAL table to non-WAL is allowed with parquet partitions: the conversion does
                 // not rewrite them, so they stay parquet and remain readable either way.
+            }
+            if (engine.verifyTableToken(tableToken).isDelta()) {
+                throw SqlException.$(pos, "cannot change table type of a Delta table");
             }
             if (!isCancel) {
                 validateAlterTableSetType(pos, tableToken);
@@ -3990,6 +4103,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             } catch (NumericException e) {
                                 throw SqlException.$(lexer.lastTokenPosition(), "index capacity value must be numeric");
                             }
+                            checkMinIndexCapacity(lexer.lastTokenPosition(), indexValueBlockSize);
                         }
                     }
 
@@ -4494,6 +4608,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 } catch (NumericException e) {
                                     throw SqlException.$(lexer.lastTokenPosition(), "positive integer literal expected as index capacity");
                                 }
+                                checkMinIndexCapacity(lexer.lastTokenPosition(), indexValueCapacity);
                             }
                         }
 
@@ -5761,8 +5876,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 );
             }
 
-            return new InsertAsSelectOperationImpl(engine, tableToken, factory, copier,
-                    metadataVersion, timestampIndexFound, model.getBatchSize(), model.getO3MaxLag());
+            final IntList destinationWriterIndexes = new IntList(cursorColumnCount);
+            for (int i = 0, n = columnSetSize > 0 ? columnSetSize : writerMetadata.getColumnCount(); i < n; i++) {
+                final int index = columnSetSize > 0 ? listColumnFilter.getColumnIndex(i) - 1 : i;
+                destinationWriterIndexes.add(writerMetadata.getColumnMetadata(index).getOriginalWriterIndex());
+            }
+            return new InsertAsSelectOperationImpl(engine, tableToken, factory, copier, destinationWriterIndexes,
+                    metadataVersion, timestampIndexFound, !model.isBatchExplicit(),
+                    tableToken.isDelta() && isRowRepeatable(planner.getRoot()), model.getBatchSize(), model.getO3MaxLag());
         } catch (Throwable e) {
             Misc.free(factory);
             throw e;
@@ -6392,17 +6513,17 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             if (engine.isReadOnlyMode()) {
                                 throw CairoException.readOnlyAccess();
                             }
-                            final Lock lock = engine.getRoleSwitchReadLock();
-                            lock.lock();
-                            try {
-                                if (engine.isReadOnlyMode()) {
-                                    throw CairoException.readOnlyAccess();
-                                }
-                                engine.fireRoleSwitchMintObserver();
-                                writer.truncateSoft();
-                            } finally {
-                                lock.unlock();
-                            }
+                            engine.getDeltaTableCoordinator().runUnderRoleFence(
+                                    () -> {
+                                        if (engine.isReadOnlyMode()) {
+                                            throw CairoException.readOnlyAccess();
+                                        }
+                                        engine.fireRoleSwitchMintObserver();
+                                        writer.truncateSoft();
+                                        return null;
+                                    },
+                                    writer::awaitPublicationReady
+                            );
                         } else {
                             // TRUNCATE queues no compile of the views over the table: a compile over the
                             // emptied table fails a view whose compile reads the rows, such as a PIVOT IN
@@ -6762,6 +6883,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             TableWriterAPI writer,
             RecordMetadata writerMetadata,
             RecordToRowCopier recordToRowCopier,
+            boolean isAdaptive,
             long batchSize,
             long o3MaxLag,
             @NotNull CopyDataProgressReporter reporter,
@@ -6771,12 +6893,16 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         long rowCount;
         if (timestampIndex == -1) {
             rowCount = copyUnordered(context, cursor, writer, recordToRowCopier, reporter, reportFrequency);
-        } else if (batchSize > 0) {
-            rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, batchSize, o3MaxLag, reporter, configuration.getParquetExportCopyReportFrequencyLines());
         } else {
-            rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, Long.MAX_VALUE, o3MaxLag, reporter, configuration.getParquetExportCopyReportFrequencyLines());
+            rowCount = copyOrderedBatched(context, writer, metadata, cursor, recordToRowCopier, timestampIndex, isAdaptive && batchSize > 0,
+                    batchSize > 0 ? batchSize : Long.MAX_VALUE, o3MaxLag, reporter, configuration.getParquetExportCopyReportFrequencyLines(), null);
         }
-        writer.commit();
+        if (writer.supportsMultipleWriters()) {
+            writer.commitWithRoleFence(context.getCairoEngine(), false);
+        } else {
+            // As in commitCopyBatch(): a non-WAL table is local to the node and commits unfenced.
+            writer.commit();
+        }
         return rowCount;
     }
 
@@ -6787,12 +6913,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             SqlExecutionContext context,
             TableToken tableToken,
             boolean isWalEnabled,
+            RecordCursorFactory factory,
+            PageFrameCursor pageFrameCursor,
             RecordCursor cursor,
             RecordMetadata cursorMetadata,
+            boolean isAdaptive,
             long batchSize,
             long o3MaxLag,
             CopyDataProgressReporter reporter
-    ) {
+    ) throws SqlException {
         TableWriterAPI writerAPI = null;
         TableWriter writer = null;
 
@@ -6813,26 +6942,51 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 writerAPI = engine.getTableWriterAPI(tableToken, "create as select");
             }
 
-            RecordMetadata writerMetadata = writerAPI.getMetadata();
-            entityColumnFilter.of(writerMetadata.getColumnCount());
-            return copyTableData(
-                    context,
-                    cursor,
-                    cursorMetadata,
-                    writerAPI,
-                    writerMetadata,
-                    RecordToRowCopierUtils.generateCopier(
-                            asm,
+            final TableRecordMetadata writerMetadata = writerAPI.getMetadata();
+            final IntList writerIndexes = new IntList(writerMetadata.getColumnCount());
+            for (int i = 0, n = writerMetadata.getColumnCount(); i < n; i++) {
+                writerIndexes.add(writerMetadata.getColumnMetadata(i).getOriginalWriterIndex());
+            }
+            if (pageFrameCursor != null && writerAPI.getColumnarRowAppender() != null && writerAPI.getTableToken().isDelta()
+                    && InsertAsSelectOperationImpl.haveMatchingBatchTypes(cursorMetadata, writerMetadata, writerIndexes)) {
+                reporter.onProgress(CopyDataProgressReporter.Stage.Start, pageFrameCursor.size());
+                final long insertCount = InsertAsSelectOperationImpl.copyPageFrames(context, writerAPI, factory, pageFrameCursor,
+                        writerIndexes, writerMetadata.getTimestampIndex(), isAdaptive, batchSize, o3MaxLag);
+                writerAPI.commitWithRoleFence(engine, false);
+                reporter.onProgress(CopyDataProgressReporter.Stage.Finish, insertCount);
+                return insertCount;
+            } else {
+                // Release any opened page-frame cursor before falling back to factory.getCursor(context)
+                // so a shared FullPartitionFrameCursorFactory does not overwrite an active TableReader.
+                Misc.free(pageFrameCursor);
+                final RecordCursor effectiveCursor = cursor != null ? cursor : factory.getCursor(context);
+                try {
+                    entityColumnFilter.of(writerMetadata.getColumnCount());
+                    return copyTableData(
+                            context,
+                            effectiveCursor,
                             cursorMetadata,
+                            writerAPI,
                             writerMetadata,
-                            entityColumnFilter,
-                            configuration
-                    ),
-                    batchSize,
-                    o3MaxLag,
-                    reporter,
-                    configuration.getParquetExportCopyReportFrequencyLines()
-            );
+                            RecordToRowCopierUtils.generateCopier(
+                                    asm,
+                                    cursorMetadata,
+                                    writerMetadata,
+                                    entityColumnFilter,
+                                    configuration
+                            ),
+                            isAdaptive && tableToken.isDelta() && isRowRepeatable(planner.getRoot()),
+                            batchSize,
+                            o3MaxLag,
+                            reporter,
+                            configuration.getParquetExportCopyReportFrequencyLines()
+                    );
+                } finally {
+                    if (cursor == null) {
+                        Misc.free(effectiveCursor);
+                    }
+                }
+            }
         } catch (CairoException e) {
             // Close writer, the table will be removed
             writerAPI = Misc.free(writerAPI);
@@ -6904,6 +7058,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             if (!engine.isWalTable(baseTableToken)) {
                 throw SqlException.$(op.getBaseTableNamePosition(), "base table must be a WAL table [name=").put(op.getBaseTableName()).put(']');
             }
+            DeltaTableCoordinator.checkSupportedViewBase(baseTableToken);
             if (baseTableToken.isLiveView()) {
                 // Live-on-live composition is not supported; live views may
                 // become composable once the apply pipeline supports LV-as-base.
@@ -7098,7 +7253,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 if (createTableOp.getSelectText() != null) {
                     final int position = createTableOp.getTableNamePosition();
                     RecordCursorFactory newFactory = null;
-                    RecordCursor newCursor;
+                    RecordCursor newCursor = null;
+                    PageFrameCursor newPageFrameCursor = null;
                     for (int retryCount = 0; ; retryCount++) {
                         executionContext.pushTimestampRequiredFlag(createTableOp.isTimestampRequired());
                         try {
@@ -7112,7 +7268,12 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                             }
                             Misc.free(newFactory);
                             newFactory = compiledQuery.getRecordCursorFactory();
-                            newCursor = newFactory.getCursor(executionContext);
+                            if (createTableOp.getWriteMode() == TableWriteMode.DELTA_RUNS
+                                    && InsertAsSelectOperationImpl.canCopyPageFrames(executionContext, newFactory)) {
+                                newPageFrameCursor = newFactory.getPageFrameCursor(executionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                            } else {
+                                newCursor = newFactory.getCursor(executionContext);
+                            }
                             break;
                         } catch (TableReferenceOutOfDateException e) {
                             if (retryCount == maxRecompileAttempts) {
@@ -7134,6 +7295,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
                     try (
                             RecordCursorFactory factory = newFactory;
+                            PageFrameCursor pageFrameCursor = newPageFrameCursor;
                             RecordCursor cursor = newCursor
                     ) {
                         final RecordMetadata metadata = factory.getMetadata();
@@ -7147,8 +7309,18 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         final SuspensionScope.CarrierScope suspensionScope = keepLock ? SuspensionScope.scope() : null;
                         final SuspensionScope.Mode previousMode = keepLock ? SuspensionScope.enterBlocking(suspensionScope) : null;
                         try {
+                            // Only a sequenced table replicates. A non-WAL one, such as a parquet export's
+                            // temporary table, is local to the node and is created on a read-only replica too.
+                            final boolean fenced = createTableOp.isWalEnabled();
                             final CreateTableResult result;
+                            final Lock creationLock = engine.getRoleSwitchReadLock();
+                            if (fenced) {
+                                creationLock.lock();
+                            }
                             try {
+                                if (fenced && engine.isReadOnlyMode()) {
+                                    throw CairoException.readOnlyAccess();
+                                }
                                 result = engine.createTable(
                                         executionContext.getSecurityContext(),
                                         mem,
@@ -7161,6 +7333,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                 );
                             } catch (EntryUnavailableException e) {
                                 throw createTableUnavailableError(createTableOp, e);
+                            } finally {
+                                if (fenced) {
+                                    creationLock.unlock();
+                                }
                             }
 
                             final TableToken tableToken = result.tableToken();
@@ -7172,8 +7348,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                             executionContext,
                                             tableToken,
                                             createTableOp.isWalEnabled(),
+                                            factory,
+                                            pageFrameCursor,
                                             cursor,
                                             metadata,
+                                            !createTableOp.isBatchExplicit(),
                                             createTableOp.getBatchSize(),
                                             createTableOp.getBatchO3MaxLag(),
                                             createTableOp.getCopyDataProgressReporter()
@@ -7191,8 +7370,25 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                         LOG.error().$("could not create table as select [message=").$safe(e instanceof FlyweightMessageContainer
                                                 ? ((FlyweightMessageContainer) e).getFlyweightMessage() : e.getMessage()).I$();
                                     }
-                                    engine.dropTableOrViewOrMatView(path, tableToken);
-                                    engine.unlockTableName(tableToken);
+                                    if (fenced) {
+                                        engine.getDeltaTableCoordinator().runUnderRoleFence(
+                                                () -> {
+                                                    // A demotion between CTAS batches must not run cleanup DDL on the replica.
+                                                    // The created table and any accepted prefix remain; preserve the original error.
+                                                    if (!engine.isReadOnlyMode()) {
+                                                        engine.dropTableOrViewOrMatView(path, tableToken);
+                                                        engine.unlockTableName(tableToken);
+                                                    }
+                                                    return null;
+                                                },
+                                                // Error cleanup may run on an already-cancelled or disconnecting fiber;
+                                                // use a non-cancellable sleep so brief Delta publication does not abort cleanup.
+                                                () -> Os.sleep(1)
+                                        );
+                                    } else {
+                                        engine.dropTableOrViewOrMatView(path, tableToken);
+                                        engine.unlockTableName(tableToken);
+                                    }
                                     throw e;
                                 }
                                 createTableOp.updateOperationFutureTableToken(tableToken);
@@ -7442,6 +7638,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     hasDroppedAny = true;
                     op.onTableOrViewOrMatViewDropped(engine.getDdlListener(tableName), tableToken);
                 } catch (Exception e) {
+                    if (DeltaTableCoordinator.isPublicationRetry(e)) {
+                        throw e;
+                    }
                     LOG.error().$("Error while dropping table, view or materialized view [").$safe(tableName).$(", error=").$(e).I$();
                     dropAllTablesFailures.put(tableName, e.getMessage());
                 }
@@ -9427,6 +9626,27 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         public RecordCursorFactory generateSelectOneShot(QueryModel queryModel, Subquery subquery, SqlExecutionContext executionContext)
                 throws SqlException {
             return SqlCompilerImpl.this.generateSelectOneShot(queryModel, subquery, executionContext, false);
+        }
+    }
+
+    private static class RepeatableReads implements BottomUpPlanVisitor, PlanExpressionVisitor {
+        private boolean isRepeatable = true;
+
+        @Override
+        public boolean visit(LogicalPlan plan) {
+            plan.visitReads(this);
+            return isRepeatable;
+        }
+
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            isRepeatable &= !LogicalPlans.isUnstableWithinExecution(expression);
+            return expression;
         }
     }
 

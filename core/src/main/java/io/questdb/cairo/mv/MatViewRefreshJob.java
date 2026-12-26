@@ -293,7 +293,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
      * truncates.
      */
     public static @Nullable CharSequence getBaseTableKindRefusal(@NotNull TableToken viewToken, @NotNull TableToken baseTableToken) {
-        if (!baseTableToken.isWal() || baseTableToken.isView() || baseTableToken.isLiveView()) {
+        if (!baseTableToken.isWal() || baseTableToken.isDelta() || baseTableToken.isView() || baseTableToken.isLiveView()) {
             return "base table is not a WAL table or a materialized view [view=" + viewToken.getTableName()
                     + ", baseTable=" + baseTableToken.getTableName()
                     + "]; move the view to another base table with ALTER MATERIALIZED VIEW ... WITH BASE, or re-create the view";

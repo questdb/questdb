@@ -25,6 +25,7 @@
 package io.questdb.test.cutlass.http.line;
 
 import io.questdb.*;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.pool.PoolListener;
 import io.questdb.client.Sender;
@@ -32,6 +33,7 @@ import io.questdb.client.std.bytes.DirectByteSlice;
 import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.http.client.HttpClientException;
 import io.questdb.cutlass.http.client.HttpClientFactory;
+import io.questdb.cutlass.line.tcp.LineTcpParser;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -49,6 +51,11 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -584,6 +591,38 @@ public class LineHttpFailureTest extends AbstractBootstrapTest {
                                     "value1\t1.0\t12\t1970-01-02T10:17:36.000000Z\n"
                     );
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testNullArrayCannotCreateTable() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain serverMain = startWithEnvVariables()) {
+                // A null array names its element type, which no column can have.
+                final byte[] nullArray = "fresh,s=a x=1i,c==?? 1577836800000000000\n".getBytes(StandardCharsets.UTF_8);
+                nullArray[18] = LineTcpParser.ENTITY_TYPE_ARRAY;
+                nullArray[19] = (byte) ColumnType.NULL;
+
+                try (java.net.http.HttpClient client = java.net.http.HttpClient.newHttpClient()) {
+                    final HttpResponse<String> response = client.send(
+                            HttpRequest.newBuilder(URI.create("http://localhost:" + serverMain.getHttpServerPort() + "/write"))
+                                    .POST(HttpRequest.BodyPublishers.ofByteArray(nullArray))
+                                    .build(),
+                            HttpResponse.BodyHandlers.ofString()
+                    );
+                    Assert.assertEquals(HTTP_BAD_REQUEST, response.statusCode());
+                    TestUtils.assertContains(response.body(), "invalid column type");
+                }
+                Assert.assertNull(serverMain.getEngine().getTableTokenIfExists("fresh"));
+
+                try (Socket socket = new Socket("localhost", serverMain.getConfiguration().getLineTcpReceiverConfiguration().getBindPort())) {
+                    socket.setSoTimeout(30_000);
+                    socket.getOutputStream().write(nullArray);
+                    // The server closes the connection after it refused the line.
+                    Assert.assertEquals(-1, socket.getInputStream().read());
+                }
+                Assert.assertNull(serverMain.getEngine().getTableTokenIfExists("fresh"));
             }
         });
     }

@@ -125,13 +125,17 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
      * @param fd            the log, open for reading
      * @param maxTxn        the header's max txn
      * @param unsyncedFrom  the header's {@link #UNSYNCED_FROM_TXN_OFFSET_64}
+     * @param packStartTxn  the header's {@link #PACK_START_TXN_OFFSET_64}, read with it
      * @param isDurableMode whether the open would run in ADAPTIVE or SYNC
      * @return false when the open would cut a record, or when a record cannot be read
      */
-    public static boolean isTailIntact(FilesFacade ff, long fd, long maxTxn, long unsyncedFrom, boolean isDurableMode) {
+    public static boolean isTailIntact(FilesFacade ff, long fd, long maxTxn, long unsyncedFrom, long packStartTxn, boolean isDurableMode) {
         long txn = scanFrom(unsyncedFrom, maxTxn, isDurableMode);
         if (txn > maxTxn) {
             return true;
+        }
+        if (packStartTxn < 0) {
+            return false;
         }
         // The first record read precedes the first one checked: the rule compares a record with the one before it.
         long lo = Math.max(1, txn - 1);
@@ -146,7 +150,7 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
                 final long readHi = lo - 1 + Math.max(bytesRead, 0) / RECORD_SIZE;
                 for (; txn <= hi; txn++) {
                     final long record = buf + (txn - lo) * RECORD_SIZE;
-                    if (txn > readHi || isTornRecord(txn, record, record - RECORD_SIZE)) {
+                    if (txn > readHi || isTornRecord(txn, record, record - RECORD_SIZE, packStartTxn)) {
                         return false;
                     }
                 }
@@ -164,6 +168,9 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
         long maxTxn = ff.readNonNegativeLong(logFileFd, TableTransactionLogFile.MAX_TXN_OFFSET_64);
         if (maxTxn < 0) {
             return -1;
+        }
+        if (maxTxn == 0) {
+            return 0;
         }
         long offset = TableTransactionLogFile.HEADER_SIZE + (maxTxn - 1) * RECORD_SIZE;
         return ff.readNonNegativeLong(logFileFd, offset);
@@ -190,8 +197,8 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
     }
 
     @Override
-    public void beginMetadataChangeEntry(long newStructureVersion, MemorySerializer serializer, Object instance, long timestamp) {
-        putRecord(newStructureVersion, STRUCTURAL_CHANGE_WAL_ID, -1, -1, timestamp);
+    public void beginMetadataChangeEntry(long newStructureVersion, MemorySerializer serializer, Object instance, long timestamp, int walId, int segmentId, int segmentTxn) {
+        putRecord(newStructureVersion, walId, segmentId, segmentTxn, timestamp);
     }
 
     @Override
@@ -221,6 +228,7 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
         txnMem.putLong(tableCreateTimestamp);
         txnMem.putInt(0);
         txnMem.putLong(UNSYNCED_FROM_TXN_OFFSET_64, 1L);
+        txnMem.putLong(PACK_START_TXN_OFFSET_64, 0L);
         if (isReplacingLineage) {
             zeroFrom(HEADER_SIZE);
             txnMem.sync(false);
@@ -310,6 +318,29 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
     }
 
     @Override
+    public long getPackStartTxn() {
+        long packStartTxn = txnMem.getLong(PACK_START_TXN_OFFSET_64);
+        PackTransport.checkPackStartTxn(packStartTxn);
+        return packStartTxn;
+    }
+
+    @Override
+    public void setPackStartTxn(long packStartTxn) {
+        PackTransport.checkBoundary(getPackStartTxn(), packStartTxn, maxTxn.get());
+        if (getPackStartTxn() != packStartTxn) {
+            txnMem.putLong(PACK_START_TXN_OFFSET_64, packStartTxn);
+            // This interpretation must reach the device before a sequencer frame address.
+            try {
+                fdatasyncTxnLog();
+            } catch (Throwable th) {
+                // A failed activation must be retried and flushed, including on the same mapping.
+                txnMem.putLong(PACK_START_TXN_OFFSET_64, 0L);
+                throw th;
+            }
+        }
+    }
+
+    @Override
     public long lastTxn() {
         return maxTxn.get();
     }
@@ -321,6 +352,7 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
             mapExistingTxnLog(path);
         }
 
+        PackTransport.checkPackStartTxn(txnMem.getLong(PACK_START_TXN_OFFSET_64));
         final long publishedTxn = txnMem.getLong(MAX_TXN_OFFSET_64);
         final long unsyncedFrom = txnMem.getLong(UNSYNCED_FROM_TXN_OFFSET_64);
         final boolean isDurableMode = isDurableMode();
@@ -332,7 +364,9 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
         isPastTailUnchecked = true;
         maxTxn.set(lastTxn);
         txnMem.jumpTo(HEADER_SIZE);
-        long maxStructureVersion = txnMem.getLong(HEADER_SIZE + (wholeTxn - 1) * RECORD_SIZE + TX_LOG_STRUCTURE_VERSION_OFFSET);
+        long maxStructureVersion = wholeTxn > 0
+                ? txnMem.getLong(HEADER_SIZE + (wholeTxn - 1) * RECORD_SIZE + TX_LOG_STRUCTURE_VERSION_OFFSET)
+                : 0;
         if (lastTxn > wholeTxn && tableTxn != null) {
             // The kept torn records' versions are not on the disk; the table committed them, so it has their schema.
             maxStructureVersion = Math.max(maxStructureVersion, tableTxn[1]);
@@ -349,9 +383,14 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
      * which is not read for txn 1. The previous record is intact: the scan starts after a flushed one and stops at
      * the first torn one.
      */
-    private static boolean isTornRecord(long txn, long record, long prevRecord) {
+    private static boolean isTornRecord(long txn, long record, long prevRecord, long packStartTxn) {
         final int walId = Unsafe.getInt(record + TX_LOG_WAL_ID_OFFSET);
-        if (walId == 0) {
+        final boolean isPacked = PackTransport.isPacked(txn, packStartTxn, walId);
+        if (isPacked) {
+            if (Integer.toUnsignedLong(Unsafe.getInt(record + TX_LOG_SEGMENT_TXN_OFFSET)) < PackTransport.MIN_EVENT_OFFSET8) {
+                return true;
+            }
+        } else if (walId == 0) {
             return true;
         }
         if (txn == 1) {
@@ -368,6 +407,11 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
             return false;
         }
         final long prevStructureVersion = Unsafe.getLong(prevRecord + TX_LOG_STRUCTURE_VERSION_OFFSET);
+        if (isPacked) {
+            // SCHEMA has ordinary local event coordinates. An event either retains the schema or
+            // advances it once; its walId can be any non-control unsigned high word.
+            return structureVersion != prevStructureVersion && structureVersion != prevStructureVersion + 1;
+        }
         if (walId == STRUCTURAL_CHANGE_WAL_ID) {
             return structureVersion != prevStructureVersion + 1;
         }
@@ -420,7 +464,7 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
             return true;
         }
         final long record = txnMem.addressOf(offset);
-        return isTornRecord(txn, record, record - RECORD_SIZE);
+        return isTornRecord(txn, record, record - RECORD_SIZE, getPackStartTxn());
     }
 
     // A purge can remove the log after its version was read: an open that recreated it would read as an empty log.
@@ -515,7 +559,7 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
         final boolean isCut = tail != publishedTxn;
         // A reader that does not open the log trusts a header the predicate certifies. The predicate reads the
         // scanned records with its own reads, so this checks that the two agree.
-        assert !isCut || !isTailIntact(ff, txnMem.getFd(), publishedTxn, unsyncedFrom, isDurableMode);
+        assert !isCut || !isTailIntact(ff, txnMem.getFd(), publishedTxn, unsyncedFrom, txnMem.getLong(PACK_START_TXN_OFFSET_64), isDurableMode);
         if (isCut) {
             LOG.info().$("dropping torn sequencer txnlog tail [path=").$(path)
                     .$(", publishedTxn=").$(publishedTxn)
@@ -681,6 +725,13 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
         }
 
         @Override
+        public boolean isPacked() {
+            long packStartTxn = Unsafe.getLong(address + PACK_START_TXN_OFFSET_64);
+            PackTransport.checkPackStartTxn(packStartTxn);
+            return PackTransport.isPacked(txn, packStartTxn, getWalId());
+        }
+
+        @Override
         public void setPosition(long txn) {
             this.txnOffset = HEADER_SIZE + (txn - 1) * RECORD_SIZE;
             this.txn = txn;
@@ -731,6 +782,7 @@ public class TableTransactionLogV1 implements TableTransactionLogFile {
                     throw CairoException.critical(Os.errno()).put("cannot mmap transaction log [path=").put(path).put(']');
                 }
                 this.address = newAddr;
+                PackTransport.checkPackStartTxn(Unsafe.getLong(address + PACK_START_TXN_OFFSET_64));
                 this.txnOffset = HEADER_SIZE + (txnLo - 1) * RECORD_SIZE;
             } else {
                 throw CairoException.critical(ff.errno()).put("cannot read sequencer transactions [path=").put(path).put(']');

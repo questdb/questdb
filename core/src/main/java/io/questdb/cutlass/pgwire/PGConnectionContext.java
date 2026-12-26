@@ -370,9 +370,25 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     @Override
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
+        TableWriterAPI parked = null;
         final int index = pendingWriters.keyIndex(tableToken);
         if (index < 0) {
-            return pendingWriters.valueAt(index);
+            parked = pendingWriters.valueAt(index);
+        } else if (pendingWriters.size() > 0) {
+            // A concurrent RENAME TABLE changes TableToken.tableName (which TableToken.equals includes);
+            // match parked writers by tableId + dirName so we never open a second writer for the same table.
+            for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
+                final TableWriterAPI candidate = entry.value;
+                if (candidate != null
+                        && entry.key.getTableId() == tableToken.getTableId()
+                        && entry.key.getDirName().equals(tableToken.getDirName())) {
+                    parked = candidate;
+                    break;
+                }
+            }
+        }
+        if (parked != null) {
+            return parked;
         }
         return engine.getTableWriterAPI(tableToken, lockReason);
     }
@@ -380,6 +396,24 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     @Override
     public TableWriterAPI getTableWriterAPI(CharSequence tableName, @NotNull String lockReason) {
         return getTableWriterAPI(engine.verifyTableName(tableName), lockReason);
+    }
+
+    @Override
+    public void releaseWriter(@Nullable TableWriterAPI writer) {
+        if (writer == null) {
+            return;
+        }
+        if (pendingWriters.get(writer.getTableToken()) == writer) {
+            return;
+        }
+        // A concurrent RENAME TABLE can update writer.getTableToken() in place while
+        // pendingWriters still keys the parked writer by its pre-rename token.
+        for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
+            if (entry.value == writer) {
+                return;
+            }
+        }
+        Misc.free(writer);
     }
 
     public NetworkSqlExecutionCircuitBreaker getCircuitBreaker() {
@@ -1374,6 +1408,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         // per-query resets do not clear it. prepareForNewQuery() runs once before each query (every
         // Sync, both protocols), at which point any sentinel belongs to a finished query.
         circuitBreaker.clearCancelSentinel();
+        circuitBreaker.unsetTimer();
         Misc.clear(bindVariableService);
         freezeRecvBuffer = false;
         sqlExecutionContext.setCacheHit(false);

@@ -25,6 +25,7 @@
 package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.TableToken;
 import io.questdb.std.Files;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.AllocateFailingFacade;
@@ -41,6 +42,100 @@ import java.util.Arrays;
 import java.util.Base64;
 
 public class PGInsertErrorTest extends BasePGTest {
+
+    @Test
+    public void testCachedInsertRecompilesAfterNonWalDropRecreate() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            final String cachedSql = "INSERT INTO t (a, b) VALUES (1, 2)";
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE t (a INT, b INT)");
+                statement.execute(cachedSql);
+            }
+            try (PreparedStatement ps = connection.prepareStatement("INSERT INTO t (a, b) VALUES (?, ?)")) {
+                ps.setInt(1, 3);
+                ps.setInt(2, 4);
+                ps.execute();
+
+                // Recreate non-WAL table with swapped column order (same dirName "t", new tableId).
+                try (Statement ddl = connection.createStatement()) {
+                    ddl.execute("DROP TABLE t");
+                    ddl.execute("CREATE TABLE t (b INT, a INT)");
+                    ddl.execute(cachedSql);
+                }
+                ps.setInt(1, 5);
+                ps.setInt(2, 6);
+                ps.execute();
+            }
+            assertQuery("SELECT b, a FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            b\ta
+                            2\t1
+                            6\t5
+                            """);
+
+            // Recreate non-WAL table with incompatible column types (INT -> VARCHAR/DOUBLE).
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("DROP TABLE t");
+                statement.execute("CREATE TABLE t (a VARCHAR, b DOUBLE)");
+                try {
+                    statement.execute(cachedSql);
+                    Assert.fail("expected type conversion error after incompatible drop/recreate");
+                } catch (SQLException e) {
+                    TestUtils.assertContains(e.getMessage(), "inconvertible types");
+                }
+            }
+            assertQuery("SELECT count() FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\n0\n");
+        });
+    }
+
+    @Test
+    public void testExplicitTransactionInsertSelectCommitsInBatches() throws Exception {
+        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+            try (Statement ddl = connection.createStatement()) {
+                ddl.execute("CREATE TABLE src AS (SELECT x, timestamp_sequence(0, 1_000_000) ts FROM long_sequence(25)) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                ddl.execute("CREATE TABLE dst_wal (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                ddl.execute("CREATE TABLE dst_nonwal (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                ddl.execute("CREATE TABLE dst_atomic (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            }
+            drainWalQueue();
+
+            connection.setAutoCommit(false);
+            try (Statement stmt = connection.createStatement()) {
+                stmt.execute("INSERT BATCH 10 INTO dst_wal SELECT x, ts FROM src");
+                final TableToken walToken = engine.verifyTableName("dst_wal");
+                Assert.assertTrue(
+                        "WAL INSERT BATCH must commit intermediate batches inside explicit PGWire transactions",
+                        engine.getTableSequencerAPI().lastTxn(walToken) >= 2
+                );
+
+                stmt.execute("INSERT BATCH 10 INTO dst_nonwal SELECT x, ts FROM src");
+                assertQuery("SELECT count() FROM dst_nonwal")
+                        .noLeakCheck()
+                        .expectSize()
+                        .noRandomAccess()
+                        .returns("count\n20\n");
+                connection.commit();
+            }
+
+            // INSERT ATOMIC stays uncommitted until COMMIT and rolls back cleanly.
+            try (Statement stmt = connection.createStatement()) {
+                stmt.execute("INSERT ATOMIC INTO dst_atomic SELECT x, ts FROM src");
+                connection.rollback();
+            }
+            connection.setAutoCommit(true);
+
+            drainWalQueue();
+            assertQuery("SELECT count(), sum(x) FROM dst_wal").noLeakCheck().expectSize().noRandomAccess().returns("count\tsum\n25\t325\n");
+            assertQuery("SELECT count(), sum(x) FROM dst_nonwal").noLeakCheck().expectSize().noRandomAccess().returns("count\tsum\n25\t325\n");
+            assertQuery("SELECT count() FROM dst_atomic").noLeakCheck().expectSize().noRandomAccess().returns("count\n0\n");
+        });
+    }
 
     @Test
     public void testInsertComputeFailure() throws Exception {
