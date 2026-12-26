@@ -32,6 +32,7 @@ import io.questdb.cairo.RecordChain;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.sql.ExecutionCircuitBreaker;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
@@ -64,9 +65,14 @@ import org.jetbrains.annotations.TestOnly;
 import static io.questdb.griffin.engine.table.GroupByMapFragment.NUM_SHARDS;
 
 public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner, GroupByShardMerger {
+    private static final long DEFAULT_RESULT_BYTE_BUDGET = 128L * 1024 * 1024;
     // The span flags of a frame's segments, see frameSegments.
     private static final long FIRST_KEY_IN_SPAN = 1;
     private static final long LAST_KEY_IN_SPAN = 2;
+    private static final long MIN_UNKEYED_FRAME_BYTES = 64L * Long.BYTES;
+    private static final int RESUME_HI = 1;
+    private static final int RESUME_LO = 0;
+    private static final int RESUME_STRIDE = 2;
     private static final int SEGMENT_COUNT = 0;
     private static final int SEGMENT_FIRST_KEY = 1;
     private static final int SEGMENT_LAST_KEY = 2;
@@ -80,6 +86,8 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
     private final AsyncFilterContext filterContext;
     // A frame's segments, by frame index modulo the reduce queue capacity, from its reduce to its collection.
     private final ObjList<RecordChain> frameRecords;
+    // Remaining [lo, hi) row slice of a frame that paused at its per-frame byte budget, by frame index modulo capacity.
+    private final long[] frameResume;
     // A frame's segments as its reduce found them, by frame index modulo the reduce queue capacity: their count, the
     // first and the last key, and whether those keys went to span maps. The frame's completion mark publishes them.
     private final long[] frameSegments;
@@ -112,9 +120,22 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
     private final ArrayColumnTypes stateTypes;
     private final GroupByFunctionsUpdater updater;
     private final FlyweightPackedMapValue value;
+    private final int workerWindow;
+    private volatile long lastFrameDecodeBytes;
+    private volatile long lastFrameDecodeRowCount;
+    private long lastFrameResultBytes;
+    private long lastFrameRowCount;
     private MemoryTracker memoryTracker;
+    // The frame index the owner thread is currently waiting to collect; only this frame may stay pinned on slot -1.
+    private int ownerExpectedFrameIndex = -1;
+    private int ownerPinnedFrameIndex = -1;
+    private PageFrameMemoryRecord ownerPinnedRecord;
+    private DirectLongList ownerPinnedRows;
+    private PageFrameReduceTask ownerPinnedTask;
+    private boolean ownerPinnedUsesTaskMemory;
     private int shardMergeCount;
     private int spanMapMergeCount;
+    private volatile long workerFrameByteBudget = Long.MAX_VALUE;
 
     public AsyncStreamGroupByAtom(
             CairoConfiguration configuration,
@@ -137,6 +158,7 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
     ) {
         this.configuration = configuration;
         this.initialDispatchLimit = initialDispatchLimit;
+        this.workerWindow = Math.max(1, workerCount + 1);
         this.keyFunction = keyFunction;
         this.isDescending = isDescending;
         this.keyFunctions = keyFunctions;
@@ -147,6 +169,7 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
             this.keyFunctionIndex = streamKeyIndex - columnFilter.getColumnCount();
             this.frameRecords = new ObjList<>(maxDispatchLimit);
             this.frameRecords.setPos(maxDispatchLimit);
+            this.frameResume = new long[maxDispatchLimit * RESUME_STRIDE];
             this.frameSegments = new long[maxDispatchLimit * SEGMENT_STRIDE];
             this.frameValues = new ObjList<>(maxDispatchLimit);
             this.frameValues.setPos(maxDispatchLimit);
@@ -207,6 +230,13 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
 
     @Override
     public void clear() {
+        releaseOwnerPinnedFrame();
+        ownerExpectedFrameIndex = -1;
+        lastFrameDecodeBytes = 0;
+        lastFrameDecodeRowCount = 0;
+        lastFrameResultBytes = 0;
+        lastFrameRowCount = 0;
+        workerFrameByteBudget = Long.MAX_VALUE;
         releaseAllResults();
         Throwable th = closeMaps(null);
         th = Misc.clearBestEffort(th, filterContext);
@@ -264,7 +294,204 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
 
     // A LIMIT that the first frame satisfies keeps the small window, which holds a frame for each worker and the owner.
     public int getDispatchLimit(int collectedFrameCount) {
-        return collectedFrameCount == 0 ? Math.min(initialDispatchLimit, frameRecords.size()) : frameRecords.size();
+        return getDispatchLimit(collectedFrameCount, 0);
+    }
+
+    public int getDispatchLimit(int collectedFrameCount, long nextFrameRows) {
+        final int maxDispatchLimit = frameRecords.size();
+        final boolean chunking = isChunkingEnabled();
+        final int smallWindow = Math.min(initialDispatchLimit, maxDispatchLimit);
+        // Under an active memory limit, bound wave 0 by workerWindow (workerCount + 1) and later waves by
+        // 2 * workerWindow even when sqlParallelFilterDispatchLimit is Integer.MAX_VALUE, so each frame keeps a large
+        // byte budget instead of dividing the budget across 64-256 idle queue slots.
+        final int limitedWave0Window = Math.min(smallWindow, workerWindow);
+        final int limitedMaxWindow = Math.min(maxDispatchLimit, workerWindow * 2);
+        final int windowCap = collectedFrameCount == 0
+                ? (chunking ? limitedWave0Window : smallWindow)
+                : (chunking ? (lastFrameResultBytes == 0 ? limitedWave0Window : limitedMaxWindow) : maxDispatchLimit);
+        int memoryCap = maxDispatchLimit;
+        if (chunking) {
+            final long minFrameBytes = getMinFrameBytes();
+            memoryCap = (int) Math.max(1L, Math.min(maxDispatchLimit, getResultByteBudget() / minFrameBytes));
+        }
+        if (lastFrameResultBytes > 0) {
+            final long budget = getResultByteBudget();
+            final long estimatedFrameBytes = scaleBytes(lastFrameResultBytes, lastFrameRowCount, nextFrameRows, budget);
+            memoryCap = Math.min(memoryCap, (int) Math.max(1L, Math.min(maxDispatchLimit, budget / Math.max(1L, estimatedFrameBytes))));
+        }
+        final long limit = getMemoryLimit();
+        final long decodeBytes = lastFrameDecodeBytes;
+        if (limit > 0 && decodeBytes > 0) {
+            final long decodeBudget = Math.max(1L, limit / 2);
+            final long estimatedDecodeBytes = scaleBytes(decodeBytes, lastFrameDecodeRowCount, nextFrameRows, decodeBudget);
+            memoryCap = Math.min(memoryCap, (int) Math.max(1L, Math.min(maxDispatchLimit, decodeBudget / Math.max(1L, estimatedDecodeBytes))));
+        }
+        return Math.max(1, Math.min(windowCap, memoryCap));
+    }
+
+    public long getLastFrameDecodeBytes() {
+        return lastFrameDecodeBytes;
+    }
+
+    public long getOwnerChunkByteBudget(int effectiveInFlight) {
+        if (!isChunkingEnabled()) {
+            return Long.MAX_VALUE;
+        }
+        return Math.max(1L, getResultByteBudget() / Math.max(1, effectiveInFlight));
+    }
+
+    public int getOwnerExpectedFrameIndex() {
+        return ownerExpectedFrameIndex;
+    }
+
+    public PageFrameMemoryRecord getOwnerPinnedRecord() {
+        return ownerPinnedRecord;
+    }
+
+    public DirectLongList getOwnerPinnedRows() {
+        return ownerPinnedRows;
+    }
+
+    public PageFrameReduceTask getOwnerPinnedTask() {
+        return ownerPinnedTask;
+    }
+
+    public long getResultByteBudget() {
+        final long limit = getMemoryLimit();
+        if (limit > 0) {
+            return Math.min(DEFAULT_RESULT_BYTE_BUDGET, Math.max(1L, limit / 4));
+        }
+        return DEFAULT_RESULT_BYTE_BUDGET;
+    }
+
+    public long getWorkerFrameByteBudget() {
+        return workerFrameByteBudget;
+    }
+
+    public boolean isChunkingEnabled() {
+        final long limit = getMemoryLimit();
+        return limit > 0 && getResultByteBudget() >= getMinFrameBytes();
+    }
+
+    public boolean isOwnerFramePinned(int frameIndex) {
+        return ownerPinnedFrameIndex == frameIndex;
+    }
+
+    public void pinOwnerFrame(
+            int frameIndex,
+            PageFrameReduceTask task,
+            PageFrameMemoryRecord record,
+            DirectLongList rows,
+            boolean usesTaskMemory
+    ) {
+        assert ownerPinnedFrameIndex == -1 : "previous owner frame still pinned: " + ownerPinnedFrameIndex;
+        ownerPinnedFrameIndex = frameIndex;
+        ownerPinnedTask = task;
+        ownerPinnedRecord = record;
+        ownerPinnedRows = rows;
+        ownerPinnedUsesTaskMemory = usesTaskMemory;
+    }
+
+    public void recordFrameDecodeBytes(long decodeBytes, long frameRowCount) {
+        if (decodeBytes > 0) {
+            lastFrameDecodeRowCount = frameRowCount;
+            lastFrameDecodeBytes = decodeBytes;
+        }
+    }
+
+    public void releaseOwnerPinnedFrame() {
+        if (ownerPinnedFrameIndex >= 0) {
+            final PageFrameReduceTask task = ownerPinnedTask;
+            final boolean usesTaskMemory = ownerPinnedUsesTaskMemory;
+            ownerPinnedFrameIndex = -1;
+            ownerPinnedTask = null;
+            ownerPinnedRecord = null;
+            ownerPinnedRows = null;
+            ownerPinnedUsesTaskMemory = false;
+            if (usesTaskMemory) {
+                if (task != null) {
+                    task.releaseFrameMemory();
+                }
+            } else if (filterContext != null) {
+                filterContext.getMemoryPool(-1).releaseDecodedFrameBuffers();
+            }
+        }
+    }
+
+    public void setOwnerExpectedFrameIndex(int frameIndex) {
+        ownerExpectedFrameIndex = frameIndex;
+    }
+
+    // Once a single frame exceeds the result byte budget, parallelism is 1 anyway; running on the owner thread keeps
+    // the frame pinned across chunks without re-filtering or re-decoding.
+    public boolean shouldRunOwnerLocal() {
+        return isChunkingEnabled() && lastFrameResultBytes > getResultByteBudget();
+    }
+
+    public void updateWorkerFrameByteBudget(int effectiveInFlight) {
+        if (!isChunkingEnabled()) {
+            workerFrameByteBudget = Long.MAX_VALUE;
+            return;
+        }
+        workerFrameByteBudget = Math.max(1L, getResultByteBudget() / Math.max(1, effectiveInFlight));
+    }
+
+    public void clearFrameResults(int frameIndex) {
+        final int slot = frameIndex % frameRecords.size();
+        final DirectLongList values = frameValues.getQuick(slot);
+        if (values != null) {
+            values.clear();
+        }
+        final RecordChain records = frameRecords.getQuick(slot);
+        if (records != null) {
+            records.clear();
+        }
+    }
+
+    public void clearResumeRange(int frameIndex) {
+        final int offset = getResumeOffset(frameIndex);
+        frameResume[offset + RESUME_LO] = 0;
+        frameResume[offset + RESUME_HI] = 0;
+    }
+
+    public long getResumeHi(int frameIndex) {
+        return frameResume[getResumeOffset(frameIndex) + RESUME_HI];
+    }
+
+    public long getResumeLo(int frameIndex) {
+        return frameResume[getResumeOffset(frameIndex) + RESUME_LO];
+    }
+
+    public boolean hasMoreRows(int frameIndex) {
+        final int offset = getResumeOffset(frameIndex);
+        return frameResume[offset + RESUME_LO] < frameResume[offset + RESUME_HI];
+    }
+
+    public long measureFrameResultBytes(int frameIndex) {
+        final int slot = frameIndex % frameRecords.size();
+        long bytes = 0;
+        final DirectLongList values = frameValues.getQuick(slot);
+        if (values != null) {
+            bytes += values.size() * Long.BYTES;
+        }
+        final RecordChain records = frameRecords.getQuick(slot);
+        if (records != null) {
+            bytes += records.getAppendOffset();
+        }
+        return bytes;
+    }
+
+    public void recordFrameResultBytes(long totalBytes, long frameRowCount) {
+        if (totalBytes > 0) {
+            lastFrameResultBytes = totalBytes;
+            lastFrameRowCount = frameRowCount;
+        }
+    }
+
+    public void setResumeRange(int frameIndex, long lo, long hi) {
+        final int offset = getResumeOffset(frameIndex);
+        frameResume[offset + RESUME_LO] = lo;
+        frameResume[offset + RESUME_HI] = hi;
     }
 
     public ObjList<GroupByFunction> getFunctions(int slot) {
@@ -427,6 +654,13 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
 
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+        memoryTracker = executionContext.getMemoryTracker();
+        ownerExpectedFrameIndex = -1;
+        lastFrameDecodeBytes = 0;
+        lastFrameDecodeRowCount = 0;
+        lastFrameResultBytes = 0;
+        lastFrameRowCount = 0;
+        updateWorkerFrameByteBudget(Math.min(Math.min(initialDispatchLimit, frameRecords.size()), workerWindow));
         if (filterContext != null) {
             filterContext.initFilters(symbolTableSource, executionContext);
         }
@@ -450,7 +684,6 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
         }
         if (ownerMap != null) {
             try {
-                memoryTracker = executionContext.getMemoryTracker();
                 ownerMap.reopen(memoryTracker);
                 collectorMap.reopen(memoryTracker);
                 for (int i = 0, n = perWorkerMaps.size(); i < n; i++) {
@@ -540,6 +773,7 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
 
     public void releaseResults(int frameIndex) {
         final int slot = frameIndex % frameRecords.size();
+        clearResumeRange(frameIndex);
         final RecordChain records = frameRecords.getQuick(slot);
         if (records != null) {
             records.close();
@@ -568,6 +802,13 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
     }
 
     public void toTop() {
+        releaseOwnerPinnedFrame();
+        ownerExpectedFrameIndex = -1;
+        lastFrameDecodeBytes = 0;
+        lastFrameDecodeRowCount = 0;
+        lastFrameResultBytes = 0;
+        lastFrameRowCount = 0;
+        updateWorkerFrameByteBudget(Math.min(Math.min(initialDispatchLimit, frameRecords.size()), workerWindow));
         releaseAllResults();
         if (filterContext != null) {
             filterContext.toTop();
@@ -625,9 +866,33 @@ public class AsyncStreamGroupByAtom implements StatefulAtom, PerWorkerLockOwner,
         return th;
     }
 
+    private long getMemoryLimit() {
+        final MemoryTracker tracker = memoryTracker;
+        return tracker != null ? tracker.getLimit() : 0;
+    }
+
+    private long getMinFrameBytes() {
+        return collectorMap != null
+                ? Math.max(1L, configuration.getSqlSmallMapPageSize())
+                : MIN_UNKEYED_FRAME_BYTES;
+    }
+
+    private int getResumeOffset(int frameIndex) {
+        return (frameIndex % frameRecords.size()) * RESUME_STRIDE;
+    }
+
     // Merges the second half of a bucket's span maps, which the caller sorts largest first, into the first half, a pair per task.
     private int getSegmentOffset(int frameIndex) {
         return (frameIndex % frameRecords.size()) * SEGMENT_STRIDE;
+    }
+
+    private static long scaleBytes(long measuredBytes, long measuredRows, long nextRows, long cap) {
+        if (nextRows > measuredRows && measuredRows > 0) {
+            final double bytesPerRow = (double) measuredBytes / measuredRows;
+            final double scaled = Math.ceil(bytesPerRow * nextRows);
+            return scaled >= cap ? cap : Math.max(measuredBytes, (long) scaled);
+        }
+        return measuredBytes;
     }
 
     private class SpanMapMerger implements GroupByShardMerger {

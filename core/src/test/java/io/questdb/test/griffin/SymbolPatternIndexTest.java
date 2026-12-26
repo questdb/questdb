@@ -3313,12 +3313,12 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             final String expected = "ts\tcount\n" +
                     "2024-01-01T00:00:00.000000Z\t2\n" +
                     "2024-01-02T00:00:00.000000Z\t2\n";
-            // With parallel GROUP BY enabled, the redundant timestamp(ts) projection merges away and
-            // pre-aggregation steals the pattern filter, matching the direct table query above.
+            // The explicit timestamp(ts) projection stays intact; verify both parallel and serial GROUP BY paths.
             assertQuery(sql)
                     .noLeakCheck()
                     .timestamp("ts")
                     .expectSize()
+                    .withPlanContaining("AdaptiveSymbolPattern")
                     .returns(expected);
             sqlExecutionContext.setParallelGroupByEnabled(false);
             try {

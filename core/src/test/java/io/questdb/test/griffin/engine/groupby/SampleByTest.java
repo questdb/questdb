@@ -5858,9 +5858,9 @@ public class SampleByTest extends AbstractCairoTest {
                         ('a', 4.0, '2024-01-01T19:00:00.000000Z'),
                         ('b', 8.0, '2024-01-01T20:00:00.000000Z')
                     """);
-            // The sub-query, ordered where there is no key, keeps the queries on the SAMPLE BY cursors, one per
-            // fill mode, keyed and not keyed. Both keys have a row in both buckets, so every fill mode returns
-            // the same rows.
+            // The sub-query, with LIMIT 1_000_000 where there is no key, keeps the queries on the SAMPLE BY cursors,
+            // one per fill mode, keyed and not keyed. Both keys have a row in both buckets, so every fill mode
+            // returns the same rows.
             for (String zone : new String[]{"+05:30", "Asia/Kolkata"}) {
                 for (String fill : new String[]{"", " FILL(PREV)", " FILL(NULL)", " FILL(42)"}) {
                     final String sampleBy = " SAMPLE BY 1d" + fill + " ALIGN TO CALENDAR TIME ZONE '" + zone + "'";
@@ -12090,9 +12090,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertSampleByNegativeOffset(
                     notKeyed,
                     sampleBy + " FILL(NULL) ALIGN TO CALENDAR",
-                    true,
                     "Sample By Fill\n",
-                    noOffset,
                     noOffset
             );
             final String positiveOffset = """
@@ -12105,9 +12103,7 @@ public class SampleByTest extends AbstractCairoTest {
             assertSampleByNegativeOffset(
                     notKeyed,
                     sampleBy + " FILL(NULL) ALIGN TO CALENDAR WITH OFFSET '00:10'",
-                    true,
                     "Sample By Fill\n",
-                    positiveOffset,
                     positiveOffset
             );
         });
@@ -28555,9 +28551,9 @@ public class SampleByTest extends AbstractCairoTest {
     }
 
     // Asserts a statement of GitHub issue #7760 on both SAMPLE BY paths: the table alone takes the GROUP BY path,
-    // except with FILL(LINEAR), and the sub-query keeps the statement on the SAMPLE BY cursor: isSubQueryStreamed is
-    // true where only an ordered one does. LIMIT keeps a regression to the endless fill rows of issue #7760 from
-    // hanging the test; each statement returns fewer rows, so the LIMIT hides no extra row.
+    // except with FILL(LINEAR), and the sub-query under LIMIT keeps the statement on the SAMPLE BY cursor. LIMIT
+    // keeps a regression to the endless fill rows of issue #7760 from hanging the test; each statement returns fewer
+    // rows, so the LIMIT hides no extra row.
     private void assertSampleByNegativeOffset(String select, String sampleBy, String groupByPlan, String expected) throws Exception {
         assertSampleByNegativeOffset(select, sampleBy, groupByPlan, expected, expected);
     }
@@ -28565,17 +28561,6 @@ public class SampleByTest extends AbstractCairoTest {
     private void assertSampleByNegativeOffset(
             String select,
             String sampleBy,
-            String groupByPlan,
-            String expectedGroupBy,
-            String expectedCursor
-    ) throws Exception {
-        assertSampleByNegativeOffset(select, sampleBy, false, groupByPlan, expectedGroupBy, expectedCursor);
-    }
-
-    private void assertSampleByNegativeOffset(
-            String select,
-            String sampleBy,
-            boolean isSubQueryStreamed,
             String groupByPlan,
             String expectedGroupBy,
             String expectedCursor

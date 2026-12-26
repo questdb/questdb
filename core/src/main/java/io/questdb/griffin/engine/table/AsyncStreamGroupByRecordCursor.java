@@ -33,11 +33,15 @@ import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
+import io.questdb.cairo.sql.PageFrameAddressCache;
+import io.questdb.cairo.sql.PageFrameMemoryRecord;
+import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.async.AlwaysWorkStealingStrategy;
+import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.sql.async.QueryParallelOwnerLoop;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
@@ -54,6 +58,7 @@ import io.questdb.mp.SOUnboundedCountDownLatch;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 
@@ -67,6 +72,7 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     private final DirectLongList memory;
     private final MessageBus messageBus;
     private final ObjList<Function> nonGroupByFunctions;
+    private final PageFrameMemoryRecord ownerFrameRecord = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
     private final QueryParallelOwnerLoop ownerLoop = new QueryParallelOwnerLoop();
     // Cancels the merge workers.
     private final PostAggregationCircuitBreaker postAggregationCircuitBreaker;
@@ -81,9 +87,12 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     private final FlyweightPackedMapValue value;
     // The merge has a strategy of its own: the frame sequence keeps stealing reduce work while a bucket merges.
     private final WorkStealingStrategy workStealingStrategy;
+    private PageFrameMemoryRecord activeOwnerRecord;
+    private DirectLongList activeOwnerRows;
     private long chainFirstKey;
     private long chainLastKey;
     private SqlExecutionCircuitBreaker circuitBreaker;
+    private long currentFrameTotalBytes;
     private boolean done;
     private MapRecordCursor emitCursor;
     private StreamGroupByMap emitMap;
@@ -102,6 +111,9 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     private boolean isFirstKeyInSpanPending;
     private boolean isOpenCollected;
     private boolean isShardMerged;
+    private boolean ownerFrameOpen;
+    private boolean ownerFrameUsesTaskMemory;
+    private long ownerFrameExactRowCount;
     private long openKey;
     private boolean prepared;
     private long resultOffset;
@@ -197,6 +209,7 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
         frameSequence.getAtom().toTop();
         releaseSpanMaps();
         frameIndex = -1;
+        currentFrameTotalBytes = 0;
         done = false;
         resetSegments();
     }
@@ -207,6 +220,12 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
         prepared = done = false;
         frameIndex = frameLimit = -1;
         heldTaskIndex = -1;
+        currentFrameTotalBytes = 0;
+        ownerFrameOpen = false;
+        ownerFrameUsesTaskMemory = false;
+        ownerFrameExactRowCount = 0;
+        activeOwnerRecord = null;
+        activeOwnerRows = null;
         results = null;
         resultRecords = null;
         emitCursor = null;
@@ -374,11 +393,33 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
 
     // Frees the atom slot of the frame that nextFrame() returned, once the cursor has read its output.
     private void collect() {
-        if (heldTaskIndex >= 0) {
-            frameSequence.getAtom().releaseResults(frameIndex);
-            frameSequence.collect(heldTaskIndex, false);
-            heldTaskIndex = -1;
+        if (frameSequence != null) {
+            frameSequence.getAtom().releaseOwnerPinnedFrame();
         }
+        if (heldTaskIndex >= 0) {
+            try {
+                if (ownerFrameOpen) {
+                    ownerFrameOpen = false;
+                    ownerFrameExactRowCount = 0;
+                    activeOwnerRecord = null;
+                    activeOwnerRows = null;
+                    if (ownerFrameUsesTaskMemory) {
+                        ownerFrameUsesTaskMemory = false;
+                        frameSequence.getTask(heldTaskIndex).releaseFrameMemory();
+                    } else {
+                        frameSequence.getAtom().getFilterContext().getMemoryPool(-1).releaseDecodedFrameBuffers();
+                    }
+                }
+            } finally {
+                try {
+                    frameSequence.getAtom().releaseResults(frameIndex);
+                } finally {
+                    frameSequence.collect(heldTaskIndex, false);
+                    heldTaskIndex = -1;
+                }
+            }
+        }
+        currentFrameTotalBytes = 0;
         results = null;
         resultRecords = null;
     }
@@ -491,7 +532,7 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
         if (hasOpenKey && openKey != first) {
             closeOpenSegment();
         }
-        if (atom.getSegmentCount(frameIndex) == 1) {
+        if (atom.getSegmentCount(frameIndex) == 1 && atom.isFirstSegmentKeyInSpan(frameIndex)) {
             if (!hasOpenKey) {
                 hasOpenKey = true;
                 openKey = first;
@@ -532,10 +573,65 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
     // Returns the next frame in scan order once it is reduced, or -1 after the last one. The frame stays held until
     // the next call, toTop() or close().
     private int nextFrame() {
+        final AsyncStreamGroupByAtom atom = frameSequence.getAtom();
+        if (heldTaskIndex >= 0) {
+            currentFrameTotalBytes += atom.measureFrameResultBytes(frameIndex);
+            if (atom.hasMoreRows(frameIndex)) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                final PageFrameMemoryRecord chunkRecord;
+                final DirectLongList chunkRows;
+                final long exactRowCount;
+                if (atom.isOwnerFramePinned(frameIndex)) {
+                    chunkRecord = atom.getOwnerPinnedRecord();
+                    chunkRows = atom.getOwnerPinnedRows();
+                    final PageFrameReduceTask pinnedTask = atom.getOwnerPinnedTask();
+                    exactRowCount = chunkRows == null ? pinnedTask.getFrameRowCount() : chunkRows.size();
+                } else {
+                    if (!ownerFrameOpen) {
+                        final AsyncFilterContext filterContext = atom.getFilterContext();
+                        if (filterContext == null) {
+                            final PageFrameReduceTask task = frameSequence.getTask(heldTaskIndex);
+                            ownerFrameRecord.init(task.populateFrameMemory());
+                            activeOwnerRecord = ownerFrameRecord;
+                            activeOwnerRows = null;
+                            ownerFrameExactRowCount = task.getFrameRowCount();
+                            ownerFrameUsesTaskMemory = true;
+                        } else {
+                            activeOwnerRecord = filterContext.filter(ownerFrameRecord, frameSequence.getPageFrameAddressCache(), -1, frameIndex);
+                            activeOwnerRows = filterContext.getFilteredRows(-1);
+                            ownerFrameExactRowCount = activeOwnerRows.size();
+                            ownerFrameUsesTaskMemory = false;
+                        }
+                        ownerFrameOpen = true;
+                    }
+                    chunkRecord = activeOwnerRecord;
+                    chunkRows = activeOwnerRows;
+                    exactRowCount = ownerFrameExactRowCount;
+                }
+                atom.clearFrameResults(frameIndex);
+                final int effectiveInFlight = Math.max(1, frameSequence.getDispatchedTaskCount() - frameIndex);
+                final boolean allowLastSpan = atom.getLaneCount() == 0
+                        || frameSequence.getDispatchedTaskCount() <= frameIndex + atom.getLaneCount();
+                AsyncStreamGroupByRecordCursorFactory.aggregateOwnerChunk(
+                        frameSequence,
+                        atom,
+                        frameIndex,
+                        chunkRecord,
+                        chunkRows,
+                        exactRowCount,
+                        allowLastSpan,
+                        atom.getOwnerChunkByteBudget(effectiveInFlight),
+                        circuitBreaker
+                );
+                return frameIndex;
+            }
+            atom.recordFrameResultBytes(currentFrameTotalBytes, frameSequence.getFrameRowCount(frameIndex));
+            currentFrameTotalBytes = 0;
+        }
         collect();
         if (!prepared) {
             frameSequence.prepareForDispatch();
-            final AsyncFilterContext filterContext = frameSequence.getAtom().getFilterContext();
+            final AsyncFilterContext filterContext = atom.getFilterContext();
             if (filterContext != null) {
                 filterContext.initMemoryPools(frameSequence.getPageFrameAddressCache(), frameSequence.getMemoryTracker());
             }
@@ -544,7 +640,31 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
         }
         while (frameIndex < frameLimit) {
             circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-            final long taskIndex = frameSequence.next(frameSequence.getAtom().getDispatchLimit(frameIndex + 1), false);
+            final int collectedCount = frameIndex + 1;
+            final long nextRows = frameSequence.getFrameRowCount(collectedCount);
+            final int dispatchLimit;
+            if (atom.shouldRunOwnerLocal()) {
+                // Single frame already exceeds the result budget: drain any wave-0 tasks, then reduce locally on slot -1
+                // so the owner keeps each frame pinned across chunks without re-filtering or re-decoding.
+                dispatchLimit = 0;
+            } else {
+                int candidate = atom.getDispatchLimit(collectedCount, nextRows);
+                if (candidate > 1 && hasUnmeasuredDecodedFrameInWindow(atom, collectedCount, candidate)) {
+                    // Probe the first decoded (e.g. Parquet) frame alone so its real decoded bytes are measured
+                    // before dispatching concurrent decodes under a memory limit.
+                    candidate = 1;
+                }
+                dispatchLimit = candidate;
+            }
+            final int inFlight = Math.max(Math.max(1, dispatchLimit), frameSequence.getDispatchedTaskCount() - collectedCount);
+            atom.updateWorkerFrameByteBudget(inFlight);
+            atom.setOwnerExpectedFrameIndex(collectedCount);
+            final long taskIndex;
+            try {
+                taskIndex = frameSequence.next(dispatchLimit, false);
+            } finally {
+                atom.setOwnerExpectedFrameIndex(-1);
+            }
             if (taskIndex >= 0) {
                 heldTaskIndex = (int) taskIndex;
                 // A stream GROUP BY task holds a single frame.
@@ -559,6 +679,24 @@ class AsyncStreamGroupByRecordCursor implements NoRandomAccessRecordCursor {
             throw frameSequence.buildInterruptionException();
         }
         return -1;
+    }
+
+    private boolean hasUnmeasuredDecodedFrameInWindow(AsyncStreamGroupByAtom atom, int fromFrame, int windowSize) {
+        final MemoryTracker tracker = frameSequence.getMemoryTracker();
+        if (tracker == null || tracker.getLimit() <= 0 || atom.getLastFrameDecodeBytes() > 0) {
+            return false;
+        }
+        final PageFrameAddressCache addressCache = frameSequence.getPageFrameAddressCache();
+        if (!addressCache.hasDecodedFrames()) {
+            return false;
+        }
+        final int end = Math.min(frameSequence.getFrameCount(), fromFrame + windowSize);
+        for (int i = fromFrame; i < end; i++) {
+            if (addressCache.getFrameFormat(i) != PartitionFormat.NATIVE) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void releaseSpanMaps() {

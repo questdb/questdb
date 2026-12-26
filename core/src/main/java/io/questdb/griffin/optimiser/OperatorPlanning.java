@@ -1478,7 +1478,7 @@ final class OperatorPlanning implements Mutable {
     /**
      * How a forward parallel stream GROUP BY executes an unkeyed calendar-aligned SAMPLE BY directly, see
      * {@link SampleByPlan.Algorithm#STREAM_GROUP_BY}; null when the lazy O(1)-memory SAMPLE BY cursor handles it
-     * instead: under a LIMIT, an explicit query memory limit, a covering index scan, or an expiring scan.
+     * instead: under a LIMIT, a covering index scan, or an expiring scan.
      */
     private @Nullable AggregatePlan.Algorithm streamGroupByAlgorithm(
             SampleByPlan sample,
@@ -1486,7 +1486,7 @@ final class OperatorPlanning implements Mutable {
             OrderProof proof,
             boolean isLimited
     ) throws SqlException {
-        if (isLimited || configuration.getQueryMemoryLimitBytes() > 0) {
+        if (isLimited) {
             return null;
         }
         final ObjList<BoundExpression> keys = sample.getGroupingExpressions();
@@ -1511,7 +1511,7 @@ final class OperatorPlanning implements Mutable {
                 }
             }
         }
-        final ScanPlan scan = LogicalPlans.scanThroughFilter(PlanToFactoryRules.generatedPlan(base));
+        final ScanPlan scan = LogicalPlans.scanUnderChain(base);
         if (scan != null
                 && scan.getAccessPath() == ScanPlan.AccessPath.SYMBOL_INDEX
                 && scan.getIndexRead() == ScanPlan.IndexRead.COVERING) {

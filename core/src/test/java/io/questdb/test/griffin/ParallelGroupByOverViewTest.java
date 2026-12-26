@@ -389,7 +389,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSampleByUnderQueryMemoryLimitKeepsCursor() throws Exception {
+    public void testSampleByUnderQueryMemoryLimitStaysBounded() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE dense_t AS (SELECT timestamp_sequence('2026-01-01', 1_000L) ts, x::DOUBLE d FROM long_sequence(100_000)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE VIEW v_dense AS (SELECT ts, d FROM dense_t)");
@@ -398,8 +398,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .noRandomAccess()
-                    .withPlanContaining("Sample By\n")
-                    .withPlanNotContaining("Async Stream Group By")
+                    .withPlanContaining("Async Stream Group By")
                     .returns("""
                             count
                             100000
@@ -1040,13 +1039,13 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
             };
             for (int s = 0; s < sources.length; s++) {
                 final String source = sources[s];
-                final boolean isMultiKeyCovering = s == 1;
+                final boolean isSymbolIndexScan = s == 1;
                 for (boolean isParallel : new boolean[]{true, false}) {
                     for (boolean isStreamEnabled : new boolean[]{true, false}) {
                         sqlExecutionContext.setParallelGroupByEnabled(isParallel);
                         sqlExecutionContext.setStreamGroupByEnabled(isStreamEnabled);
                         for (String query : streamed) {
-                            assertStreamOrCursor(query.formatted(source), !isMultiKeyCovering && isParallel && isStreamEnabled);
+                            assertStreamOrCursor(query.formatted(source), !isSymbolIndexScan && isParallel && isStreamEnabled);
                         }
                         for (String query : sampled) {
                             assertStreamOrCursor(query.formatted(source), false);
@@ -1567,7 +1566,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSampleByMultiKeyCoveringIndexKeepsCursor() throws Exception {
+    public void testSampleByCoveringIndexKeepsCursor() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE ticks (ts TIMESTAMP, sym SYMBOL INDEX TYPE POSTING INCLUDE (qty), qty LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("""
@@ -1578,6 +1577,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                     ('2026-12-09T10:30:00Z', 'A', 4)""");
             execute("CREATE VIEW v_multi AS (SELECT ts, qty FROM ticks WHERE sym IN ('A', 'B'))");
             execute("CREATE VIEW v_single AS (SELECT ts, qty FROM ticks WHERE sym = 'A')");
+            execute("CREATE VIEW v_multi_dup AS (SELECT ts, qty, qty AS qty2 FROM ticks WHERE sym IN ('A', 'B'))");
             // multi-key covering posting index stays on the Sample By cursor to avoid materializing every matched row
             assertQuery("SELECT ts, sum(qty) s FROM v_multi SAMPLE BY 1h")
                     .noLeakCheck()
@@ -1585,6 +1585,29 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                     .timestamp("ts")
                     .withPlanContaining("Sample By\n", "Covering")
                     .withPlanNotContaining("Async Stream Group By", "Materialize")
+                    .returns("""
+                            ts\ts
+                            2026-12-09T09:00:00.000000Z\t3
+                            2026-12-09T10:00:00.000000Z\t4
+                            """);
+            // unabsorbed SelectedRecord or inner ORDER BY over a covering index also keeps the Sample By cursor
+            assertQuery("SELECT ts, sum(qty) s, sum(qty2) s2 FROM v_multi_dup SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Sample By\n", "Covering")
+                    .withPlanNotContaining("Async Stream Group By")
+                    .returns("""
+                            ts\ts\ts2
+                            2026-12-09T09:00:00.000000Z\t3\t3
+                            2026-12-09T10:00:00.000000Z\t4\t4
+                            """);
+            assertQuery("SELECT ts, sum(qty) s FROM (SELECT ts, qty FROM ticks WHERE sym IN ('A', 'B') ORDER BY ts) SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Sample By\n", "Covering")
+                    .withPlanNotContaining("Async Stream Group By")
                     .returns("""
                             ts\ts
                             2026-12-09T09:00:00.000000Z\t3

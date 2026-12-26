@@ -56,6 +56,7 @@ import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.groupby.StreamGroupByMap;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
@@ -265,7 +266,11 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
         final AsyncStreamGroupByAtom atom = sequence.getAtom();
         final int slot = atom.maybeAcquire(workerId, sequence == stealingFrameSequence, circuitBreaker);
         final AsyncFilterContext filterContext = atom.getFilterContext();
+        boolean ownerPinned = false;
         try {
+            final MemoryTracker tracker = task.getMemoryTracker();
+            final boolean trackDecode = tracker != null && sequence.getPageFrameAddressCache().hasDecodedFrames();
+            final long usedBeforeDecode = trackDecode ? tracker.getUsed() : 0;
             final DirectLongList rows;
             if (filterContext == null) {
                 record.init(task.populateFrameMemory());
@@ -274,159 +279,341 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
                 record = filterContext.filter(record, sequence.getPageFrameAddressCache(), slot, task.getFrameIndex());
                 rows = filterContext.getFilteredRows(slot);
             }
+            if (trackDecode) {
+                final long decodeDelta = tracker.getUsed() - usedBeforeDecode;
+                if (decodeDelta > 0) {
+                    atom.recordFrameDecodeBytes(decodeDelta, task.getFrameRowCount());
+                }
+            }
             final boolean isDescending = atom.isDescending();
             // first() and last() compare row ids, so the ids grow with the timestamp in both scan directions
             final long baseRowId = Rows.toRowID(isDescending ? sequence.getFrameCount() - 1 - task.getFrameIndex() : task.getFrameIndex(), 0);
             final long rowCount = rows == null ? task.getFrameRowCount() : rows.size();
-            final Function keyFunction = atom.getKey(slot);
+            final long frameByteBudget = atom.getWorkerFrameByteBudget();
+            final int frameIndex = task.getFrameIndex();
             final boolean isBatch = !(record instanceof PageFrameFilteredMemoryRecord);
+            final boolean completed;
             if (atom.getCollectorMap() != null) {
-                final StreamGroupByMap map = atom.getMap(slot);
-                final DirectLongList batchRows = isBatch ? atom.getBatchRows(slot) : null;
-                final RecordChain results = atom.getResultRecords(task);
-                long previous = -1;
-                long segmentCount = 0;
-                long firstSegmentKey = 0;
-                long lastSegmentKey = 0;
-                boolean isFirstSegmentKeyInSpan = false;
-                boolean isLastSegmentKeyInSpan = false;
-                long sampleRows = 0;
-                long sampleStartKey = 0;
-                long sampleStartOffset = 0;
-                boolean isChainReserved = false;
-                for (long lo = 0, hi = rowCount; lo < hi; segmentCount++) {
-                    if ((segmentCount & StreamGroupByMap.BREAKER_CHECK_MASK) == 0) {
-                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-                    }
-                    final long key = getKey(record, rows, keyFunction, isDescending ? hi - 1 : lo);
-                    final long start = isDescending ? findGroupStart(record, rows, keyFunction, key, lo, hi) : lo;
-                    final long end = isDescending ? hi : findGroupEnd(record, rows, keyFunction, key, lo, hi);
-                    if (isDescending) {
-                        hi = start;
-                    } else {
-                        lo = end;
-                    }
-                    final boolean isFirst = segmentCount == 0;
-                    final boolean isLast = isDescending ? start == 0 : end == rowCount;
-                    // Span maps merge shard by shard on the workers, while the owner merges chain rows one by one.
-                    final boolean isSpan = (isFirst && isLast) || ((isFirst || isLast) && end - start > atom.getSpanRowThreshold());
-                    if (isFirst) {
-                        firstSegmentKey = key;
-                        isFirstSegmentKeyInSpan = isSpan;
-                    }
-                    if (isLast) {
-                        isLastSegmentKeyInSpan = isSpan;
-                    }
-                    if (isSpan) {
-                        atom.acquireSpanMap(task.getFrameIndex(), slot, key).aggregate(map, record, rows, start, end, baseRowId, batchRows, circuitBreaker);
-                    } else {
-                        map.clear(key);
-                        map.aggregate(record, rows, start, end, baseRowId, batchRows, circuitBreaker);
-                        final boolean isChainStart = previous == -1;
-                        previous = map.appendTo(results, previous, circuitBreaker);
-                        sampleRows += end - start;
-                        if (lo < hi) {
-                            final long offset = results.getAppendOffset();
-                            if (isChainStart) {
-                                // The frame's edge usually cuts this bucket, so the sample starts at the next one.
-                                sampleRows = 0;
-                                sampleStartKey = getKey(record, rows, keyFunction, isDescending ? hi - 1 : lo);
-                                sampleStartOffset = offset;
-                            } else if (!isChainReserved && offset - sampleStartOffset >= CHAIN_SAMPLE_BYTES) {
-                                isChainReserved = true;
-                                final long nextKey = getKey(record, rows, keyFunction, isDescending ? hi - 1 : lo);
-                                final long lastKey = getKey(record, rows, keyFunction, isDescending ? 0 : rowCount - 1);
-                                reserveChain(results, sampleStartOffset + predictFrameTotal(offset - sampleStartOffset, sampleStartKey, nextKey, lastKey, sampleRows, hi - lo));
-                            }
-                        }
-                    }
-                    lastSegmentKey = key;
-                }
-                atom.setSegments(task.getFrameIndex(), segmentCount, firstSegmentKey, isFirstSegmentKeyInSpan, lastSegmentKey, isLastSegmentKeyInSpan);
-                results.toTop();
-                return;
+                completed = aggregateKeyed(
+                        atom,
+                        frameIndex,
+                        record,
+                        rows,
+                        baseRowId,
+                        0,
+                        rowCount,
+                        rowCount,
+                        isDescending,
+                        slot,
+                        isBatch,
+                        false,
+                        true,
+                        frameByteBudget,
+                        circuitBreaker,
+                        atom.getResultRecords(task)
+                );
+            } else {
+                completed = aggregateUnkeyed(
+                        atom,
+                        frameIndex,
+                        record,
+                        rows,
+                        baseRowId,
+                        0,
+                        rowCount,
+                        isDescending,
+                        slot,
+                        isBatch,
+                        false,
+                        frameByteBudget,
+                        circuitBreaker,
+                        atom.getResultValues(task)
+                );
             }
-            final FlyweightPackedMapValue value = atom.getValue(slot);
-            final GroupByFunctionsUpdater updater = atom.getUpdater(slot);
-            final ObjList<GroupByFunction> functions = atom.getFunctions(slot);
-            final int[] batchColumns = atom.getBatchColumnIndexes();
-            final int keyIndex = atom.getStateTypes().getColumnCount() - 1;
-            final long stride = (value.getSizeInBytes() + 7) / 8;
-            final DirectLongList results = atom.getResultValues(task);
-            long firstKey = 0;
-            for (long lo = 0, hi = rowCount, groups = 0; lo < hi; groups++) {
-                if ((groups & StreamGroupByMap.BREAKER_CHECK_MASK) == 0) {
-                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-                }
-                if (groups == GROUP_SAMPLE_SIZE) {
-                    final long rowsLeft = hi - lo;
-                    final long nextKey = getKey(record, rows, keyFunction, isDescending ? hi - 1 : lo);
-                    final long lastKey = getKey(record, rows, keyFunction, isDescending ? 0 : rowCount - 1);
-                    reserveGroups(results, predictFrameTotal(groups, firstKey, nextKey, lastKey, rowCount - rowsLeft, rowsLeft) * stride - results.size());
-                }
-                final long key = getKey(record, rows, keyFunction, isDescending ? hi - 1 : lo);
-                final long start = isDescending ? findGroupStart(record, rows, keyFunction, key, lo, hi) : lo;
-                final long end = isDescending ? hi : findGroupEnd(record, rows, keyFunction, key, lo, hi);
-                if (isDescending) {
-                    hi = start;
-                } else {
-                    lo = end;
-                }
-                final long firstRow = rows == null ? start : rows.get(start);
-                final boolean isContiguous = rows == null || rows.get(end - 1) - firstRow == end - start - 1;
-                if (groups == 0) {
-                    firstKey = key;
-                }
-                results.ensureCapacity(stride);
-                final long valueAddress = results.getAddress() + groups * stride * Long.BYTES;
-                value.of(valueAddress);
-                updater.updateEmpty(value);
-                GroupByUtils.setStreamGroupByKey(value, keyIndex, keyFunction.getType(), key);
-                boolean isEncoded = false;
-                for (int i = 0, n = functions.size(); i < n; i++) {
-                    final GroupByFunction function = functions.getQuick(i);
-                    final int column = batchColumns[i];
-                    if (isContiguous && column != AsyncGroupByNotKeyedAtom.BATCH_NOT_ELIGIBLE) {
-                        final long address = column < 0
-                                ? 0
-                                : record.getBatchPageAddress(column, firstRow, start, ColumnType.sizeOf(function.getComputeBatchArgType()));
-                        if (column < 0 || address != 0) {
-                            function.computeBatch(value, address, (int) (end - start), baseRowId + firstRow);
-                            continue;
-                        }
-                    }
-                    if (isBatch && rows != null) {
-                        if (!isEncoded) {
-                            encodeBatch(rows, start, end);
-                            isEncoded = true;
-                        }
-                        function.computeKeyedBatch(record, value, valueAddress, rows.getAddress() + start * Long.BYTES, end - start, baseRowId);
-                    } else {
-                        record.setFilteredRowIndex(firstRow, start);
-                        function.computeFirst(value, record, baseRowId + firstRow);
-                        for (long r = start + 1; r < end; r++) {
-                            if (((r - start) & StreamGroupByMap.BREAKER_CHECK_MASK) == 0) {
-                                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-                            }
-                            final long rowIndex = rows == null ? r : rows.get(r);
-                            record.setFilteredRowIndex(rowIndex, r);
-                            function.computeNext(value, record, baseRowId + rowIndex);
-                        }
-                    }
-                }
-                results.setPos((groups + 1) * stride);
+            if (!completed && slot == -1 && frameIndex == atom.getOwnerExpectedFrameIndex()) {
+                atom.pinOwnerFrame(frameIndex, task, record, rows, filterContext == null);
+                ownerPinned = true;
             }
         } finally {
             try {
-                if (filterContext == null) {
-                    task.releaseFrameMemory();
-                } else {
-                    filterContext.getMemoryPool(slot).releaseDecodedFrameBuffers();
+                if (!ownerPinned) {
+                    if (filterContext == null) {
+                        task.releaseFrameMemory();
+                    } else {
+                        filterContext.getMemoryPool(slot).releaseDecodedFrameBuffers();
+                    }
                 }
             } finally {
                 atom.release(slot);
             }
         }
+    }
+
+    static void aggregateOwnerChunk(
+            PageFrameSequence<AsyncStreamGroupByAtom> sequence,
+            AsyncStreamGroupByAtom atom,
+            int frameIndex,
+            PageFrameMemoryRecord record,
+            DirectLongList rows,
+            long exactRowCount,
+            boolean allowLastSpan,
+            long frameByteBudget,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        final boolean isDescending = atom.isDescending();
+        final long baseRowId = Rows.toRowID(isDescending ? sequence.getFrameCount() - 1 - frameIndex : frameIndex, 0);
+        final long lo = atom.getResumeLo(frameIndex);
+        final long hi = atom.getResumeHi(frameIndex);
+        final long rowCount = rows == null ? exactRowCount : rows.size();
+        final boolean isBatch = !(record instanceof PageFrameFilteredMemoryRecord);
+        if (atom.getCollectorMap() != null) {
+            aggregateKeyed(
+                    atom,
+                    frameIndex,
+                    record,
+                    rows,
+                    baseRowId,
+                    lo,
+                    hi,
+                    rowCount,
+                    isDescending,
+                    -1,
+                    isBatch,
+                    true,
+                    allowLastSpan,
+                    frameByteBudget,
+                    circuitBreaker,
+                    atom.getResultRecords(frameIndex)
+            );
+        } else {
+            aggregateUnkeyed(
+                    atom,
+                    frameIndex,
+                    record,
+                    rows,
+                    baseRowId,
+                    lo,
+                    hi,
+                    isDescending,
+                    -1,
+                    isBatch,
+                    true,
+                    frameByteBudget,
+                    circuitBreaker,
+                    atom.getResultValues(frameIndex)
+            );
+        }
+    }
+
+    private static boolean aggregateKeyed(
+            AsyncStreamGroupByAtom atom,
+            int frameIndex,
+            PageFrameMemoryRecord record,
+            DirectLongList rows,
+            long baseRowId,
+            long lo,
+            long hi,
+            long rowCount,
+            boolean isDescending,
+            int slot,
+            boolean isBatch,
+            boolean isOwnerResume,
+            boolean allowLastSpan,
+            long frameByteBudget,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            RecordChain results
+    ) {
+        final Function keyFunction = atom.getKey(slot);
+        final StreamGroupByMap map = atom.getMap(slot);
+        final DirectLongList batchRows = isBatch ? atom.getBatchRows(slot) : null;
+        long previous = -1;
+        long segmentCount = 0;
+        long firstSegmentKey = 0;
+        long lastSegmentKey = 0;
+        boolean isFirstSegmentKeyInSpan = false;
+        boolean isLastSegmentKeyInSpan = false;
+        long sampleRows = 0;
+        long sampleStartKey = 0;
+        long sampleStartOffset = 0;
+        boolean isChainReserved = isOwnerResume;
+        for (; lo < hi; segmentCount++) {
+            if ((segmentCount & StreamGroupByMap.BREAKER_CHECK_MASK) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            }
+            if (segmentCount > 0 && frameByteBudget < Long.MAX_VALUE && results.getAppendOffset() >= frameByteBudget) {
+                atom.setResumeRange(frameIndex, lo, hi);
+                atom.setSegments(frameIndex, segmentCount, firstSegmentKey, isFirstSegmentKeyInSpan, lastSegmentKey, false);
+                results.toTop();
+                return false;
+            }
+            final long key = getKey(record, rows, keyFunction, isDescending ? hi - 1 : lo);
+            final long start = isDescending ? findGroupStart(record, rows, keyFunction, key, lo, hi) : lo;
+            final long end = isDescending ? hi : findGroupEnd(record, rows, keyFunction, key, lo, hi);
+            if (isDescending) {
+                hi = start;
+            } else {
+                lo = end;
+            }
+            final boolean isFirst = !isOwnerResume && segmentCount == 0;
+            final boolean isLast = isDescending ? start == 0 : end == rowCount;
+            // Span maps merge shard by shard on the workers, while the owner merges chain rows one by one.
+            // On owner resume, allow a huge last bucket to use spanMaps only when no later frame on the same lane
+            // has been dispatched yet.
+            final boolean isSpan = (isFirst && isLast)
+                    || (isFirst && end - start > atom.getSpanRowThreshold())
+                    || (allowLastSpan && isLast && end - start > atom.getSpanRowThreshold());
+            if (segmentCount == 0) {
+                firstSegmentKey = key;
+                isFirstSegmentKeyInSpan = isSpan;
+            }
+            if (isLast) {
+                isLastSegmentKeyInSpan = isSpan;
+            }
+            if (isSpan) {
+                atom.acquireSpanMap(frameIndex, slot, key).aggregate(map, record, rows, start, end, baseRowId, batchRows, circuitBreaker);
+            } else {
+                map.clear(key);
+                map.aggregate(record, rows, start, end, baseRowId, batchRows, circuitBreaker);
+                final boolean isChainStart = previous == -1;
+                previous = map.appendTo(results, previous, circuitBreaker);
+                sampleRows += end - start;
+                if (lo < hi) {
+                    final long offset = results.getAppendOffset();
+                    if (isChainStart) {
+                        // The frame's edge usually cuts this bucket, so the sample starts at the next one.
+                        sampleRows = 0;
+                        sampleStartKey = getKey(record, rows, keyFunction, isDescending ? hi - 1 : lo);
+                        sampleStartOffset = offset;
+                    } else if (!isChainReserved && offset - sampleStartOffset >= CHAIN_SAMPLE_BYTES) {
+                        isChainReserved = true;
+                        final long nextKey = getKey(record, rows, keyFunction, isDescending ? hi - 1 : lo);
+                        final long lastKey = getKey(record, rows, keyFunction, isDescending ? lo : hi - 1);
+                        long reserveTarget = sampleStartOffset + predictFrameTotal(offset - sampleStartOffset, sampleStartKey, nextKey, lastKey, sampleRows, hi - lo);
+                        if (frameByteBudget < Long.MAX_VALUE) {
+                            reserveTarget = Math.min(reserveTarget, frameByteBudget);
+                        }
+                        if (reserveTarget > offset) {
+                            reserveChain(results, reserveTarget);
+                        }
+                    }
+                }
+            }
+            lastSegmentKey = key;
+        }
+        atom.clearResumeRange(frameIndex);
+        atom.setSegments(frameIndex, segmentCount, firstSegmentKey, isFirstSegmentKeyInSpan, lastSegmentKey, isLastSegmentKeyInSpan);
+        results.toTop();
+        return true;
+    }
+
+    private static boolean aggregateUnkeyed(
+            AsyncStreamGroupByAtom atom,
+            int frameIndex,
+            PageFrameMemoryRecord record,
+            DirectLongList rows,
+            long baseRowId,
+            long lo,
+            long hi,
+            boolean isDescending,
+            int slot,
+            boolean isBatch,
+            boolean isOwnerResume,
+            long frameByteBudget,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            DirectLongList results
+    ) {
+        final Function keyFunction = atom.getKey(slot);
+        final FlyweightPackedMapValue value = atom.getValue(slot);
+        final GroupByFunctionsUpdater updater = atom.getUpdater(slot);
+        final ObjList<GroupByFunction> functions = atom.getFunctions(slot);
+        final int[] batchColumns = atom.getBatchColumnIndexes();
+        final int keyIndex = atom.getStateTypes().getColumnCount() - 1;
+        final long stride = (value.getSizeInBytes() + 7) / 8;
+        final long initialRows = hi - lo;
+        long firstKey = 0;
+        for (long groups = 0; lo < hi; groups++) {
+            if ((groups & StreamGroupByMap.BREAKER_CHECK_MASK) == 0) {
+                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+            }
+            if (groups > 0 && frameByteBudget < Long.MAX_VALUE && results.size() + stride > results.getCapacity()) {
+                final long nextBytes = Math.max(results.getCapacity() << 1, results.getCapacity() + stride) * Long.BYTES;
+                if (nextBytes > frameByteBudget) {
+                    atom.setResumeRange(frameIndex, lo, hi);
+                    return false;
+                }
+            }
+            if (!isOwnerResume && groups == GROUP_SAMPLE_SIZE) {
+                final long rowsLeft = hi - lo;
+                final long nextKey = getKey(record, rows, keyFunction, isDescending ? hi - 1 : lo);
+                final long lastKey = getKey(record, rows, keyFunction, isDescending ? lo : hi - 1);
+                long required = predictFrameTotal(groups, firstKey, nextKey, lastKey, initialRows - rowsLeft, rowsLeft) * stride - results.size();
+                if (frameByteBudget < Long.MAX_VALUE) {
+                    final long maxLongs = frameByteBudget / Long.BYTES;
+                    final long currentCap = results.getCapacity();
+                    if (currentCap < maxLongs && required > 0) {
+                        final long targetLongs = Math.min(maxLongs, results.size() + required);
+                        if (targetLongs > currentCap) {
+                            reserveGroupsToCapacity(results, targetLongs);
+                        }
+                    }
+                } else {
+                    reserveGroups(results, required);
+                }
+            }
+            final long key = getKey(record, rows, keyFunction, isDescending ? hi - 1 : lo);
+            final long start = isDescending ? findGroupStart(record, rows, keyFunction, key, lo, hi) : lo;
+            final long end = isDescending ? hi : findGroupEnd(record, rows, keyFunction, key, lo, hi);
+            if (isDescending) {
+                hi = start;
+            } else {
+                lo = end;
+            }
+            final long firstRow = rows == null ? start : rows.get(start);
+            final boolean isContiguous = rows == null || rows.get(end - 1) - firstRow == end - start - 1;
+            if (groups == 0) {
+                firstKey = key;
+            }
+            results.ensureCapacity(stride);
+            final long valueAddress = results.getAddress() + groups * stride * Long.BYTES;
+            value.of(valueAddress);
+            updater.updateEmpty(value);
+            GroupByUtils.setStreamGroupByKey(value, keyIndex, keyFunction.getType(), key);
+            boolean isEncoded = false;
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                final GroupByFunction function = functions.getQuick(i);
+                final int column = batchColumns[i];
+                if (isContiguous && column != AsyncGroupByNotKeyedAtom.BATCH_NOT_ELIGIBLE) {
+                    final long address = column < 0
+                            ? 0
+                            : record.getBatchPageAddress(column, firstRow, start, ColumnType.sizeOf(function.getComputeBatchArgType()));
+                    if (column < 0 || address != 0) {
+                        function.computeBatch(value, address, (int) (end - start), baseRowId + firstRow);
+                        continue;
+                    }
+                }
+                if (isBatch && rows != null) {
+                    if (!isEncoded) {
+                        encodeBatch(rows, start, end);
+                        isEncoded = true;
+                    }
+                    function.computeKeyedBatch(record, value, valueAddress, rows.getAddress() + start * Long.BYTES, end - start, baseRowId);
+                } else {
+                    record.setFilteredRowIndex(firstRow, start);
+                    function.computeFirst(value, record, baseRowId + firstRow);
+                    for (long r = start + 1; r < end; r++) {
+                        if (((r - start) & StreamGroupByMap.BREAKER_CHECK_MASK) == 0) {
+                            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                        }
+                        final long rowIndex = rows == null ? r : rows.get(r);
+                        record.setFilteredRowIndex(rowIndex, r);
+                        function.computeNext(value, record, baseRowId + rowIndex);
+                    }
+                }
+            }
+            results.setPos((groups + 1) * stride);
+        }
+        atom.clearResumeRange(frameIndex);
+        return true;
     }
 
     // No other bucket reads these rows.
@@ -526,6 +713,16 @@ public class AsyncStreamGroupByRecordCursorFactory extends AbstractRecordCursorF
     private static void reserveGroups(DirectLongList results, long required) {
         try {
             results.ensureCapacity(required);
+        } catch (CairoException e) {
+            if (!e.isOutOfMemory()) {
+                throw e;
+            }
+        }
+    }
+
+    private static void reserveGroupsToCapacity(DirectLongList results, long targetCapacity) {
+        try {
+            results.setCapacity(targetCapacity);
         } catch (CairoException e) {
             if (!e.isOutOfMemory()) {
                 throw e;
