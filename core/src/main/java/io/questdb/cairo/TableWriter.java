@@ -15420,7 +15420,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                             txWriter.updatePartitionSizeByRawIndex(partitionIndexRaw, partitionTimestamp, srcDataNewPartitionSize);
                             txWriter.setPartitionParquetGeneratedByRawIndex(partitionIndexRaw, true);
                             txWriter.setPartitionParquetFileSizeByRawIndex(partitionIndexRaw, parquetFileSize);
-                            // The file keeps only the column tops below the first row the
+                            // The file keeps only the column tops at or below the first row the
                             // update changed (update.rs), merged row groups carry real data
                             // below the old top, and the decoder reads the top rows as NULL
                             // from the file. Zero ALL column tops, like the rewrite branch does,
@@ -15466,7 +15466,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         partitionRemoveCandidates.add(partitionTimestamp, srcNameTxn);
                         txWriter.setPartitionParquetFileSizeByRawIndex(partitionIndexRaw, parquetFileSize);
                         // After an O3 rewrite the file keeps only the column tops
-                        // below the first row the update changed (update.rs), and the
+                        // at or below the first row the update changed (update.rs), and the
                         // decoder reads the top rows as NULL from the file. Zero ALL
                         // column tops here, including previously non-existent columns.
                         zeroColumnTopsAfterFullMaterialization(partitionTimestamp, srcDataNewPartitionSize, true);
