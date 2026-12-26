@@ -1150,6 +1150,7 @@ public final class TxWriter extends TxReader implements Closeable, Mutable, Symb
         writeBaseOffset = areaOffset;
         // The slot's cached partition-table hash stops describing its area as soon as the body write starts.
         partitionTableHashOfNextSlot().invalidate();
+        this.columnVersion = columnVersion;
         resetTxn(
                 txMemBase,
                 writeBaseOffset,
