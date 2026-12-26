@@ -429,6 +429,14 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     }
 
     /**
+     * Whether the function has a STRING overload to take over a SYMBOL: {@code <}, {@code <=}, {@code >}, {@code >=} and
+     * {@code nullif()}. dateadd() and datediff() do not, they accept a SYMBOL unit only through the CHAR parameter.
+     */
+    public static boolean hasStringOverloadForSymbol(CharSequence name) {
+        return isOrderingOperator(name) || Chars.equalsIgnoreCase(name, "nullif");
+    }
+
+    /**
      * Whether the operator orders two values: {@code <}, {@code <=}, {@code >} or {@code >=}.
      */
     public static boolean isOrderingOperator(CharSequence operator) {
@@ -1843,6 +1851,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     ) {
         final int argCount = args == null ? 0 : args.size();
         final boolean isOrdering = argCount == 2 && isOrderingOperator(name);
+        final boolean isSymbolComparedAsString = hasStringOverloadForSymbol(name);
         argTypes.clear();
         argTraits.clear();
         for (int i = 0; i < argCount; i++) {
@@ -1854,6 +1863,8 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     | (arg == CharTypeConstant.INSTANCE ? OverloadResolver.ARG_CHAR_TYPE : 0)
                     | (isOrdering && isConstant && isNullCharOrderedAgainstNullOrChar(arg, args.getQuick(1 - i))
                     ? OverloadResolver.ARG_NULL_CHAR_ORDERED : 0)
+                    | (isSymbolComparedAsString && !isConstant && type == ColumnType.SYMBOL
+                    ? OverloadResolver.ARG_SYMBOL_AS_STRING : 0)
                     | (ArrayConstant.isUntypedEmpty(arg) ? OverloadResolver.ARG_UNTYPED_EMPTY_ARRAY : 0)
                     | (isConstant && isMultiCharText(arg, type) ? OverloadResolver.ARG_MULTI_CHAR : 0));
         }
@@ -1868,6 +1879,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     ) {
         final int argCount = args == null ? 0 : args.size();
         final boolean isOrdering = argCount == 2 && isOrderingOperator(name);
+        final boolean isSymbolComparedAsString = hasStringOverloadForSymbol(name);
         argTypes.clear();
         argTraits.clear();
         for (int i = 0; i < argCount; i++) {
@@ -1879,6 +1891,8 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     | (arg instanceof TypeExpression && type == ColumnType.CHAR ? OverloadResolver.ARG_CHAR_TYPE : 0)
                     | (isOrdering && isConstant && isNullCharOrderedAgainstNullOrCharBound(arg, args.getQuick(1 - i))
                     ? OverloadResolver.ARG_NULL_CHAR_ORDERED : 0)
+                    | (isSymbolComparedAsString && !isConstant && type == ColumnType.SYMBOL
+                    ? OverloadResolver.ARG_SYMBOL_AS_STRING : 0)
                     | (isUntypedEmptyArrayLiteral(arg) ? OverloadResolver.ARG_UNTYPED_EMPTY_ARRAY : 0)
                     | (isMultiCharTextConstant(arg) ? OverloadResolver.ARG_MULTI_CHAR : 0));
         }

@@ -51,6 +51,11 @@ final class OverloadResolver {
      * the CHAR semantics that a CHAR column gets.
      */
     static final int ARG_NULL_CHAR_ORDERED = 16;
+    /**
+     * The argument is a non-constant SYMBOL of a call that has a STRING overload to take it. A SYMBOL converts to CHAR
+     * by keeping only its first character, so {@code 'a' >= 'ab'} would be true.
+     */
+    static final int ARG_SYMBOL_AS_STRING = 32;
     static final int ARG_UNTYPED_EMPTY_ARRAY = 8;
     private static final int MATCH_EXACT_MATCH = 3;
     private static final int MATCH_FUZZY_MATCH = 1;
@@ -261,6 +266,8 @@ final class OverloadResolver {
                                 // prefer CHAR -> STRING to STRING -> CHAR conversion
                                 overloadDistance = 2 * overloadDistance;
                             }
+                        } else if (sigArgTypeTag == ColumnType.CHAR && (argTraitBits & ARG_SYMBOL_AS_STRING) != 0) {
+                            overloadDistance = ColumnType.OVERLOAD_NONE;
                         } else if (argTypeTag == ColumnType.CHAR && sigArgTypeTag == ColumnType.STRING && !factory.supportImplicitCastCharToStr()) {
                             overloadDistance = ColumnType.OVERLOAD_NONE;
                         } else if (sigArgTypeTag == ColumnType.LONG256 && argTypeTag != ColumnType.NULL && !hasLong256Argument) {
