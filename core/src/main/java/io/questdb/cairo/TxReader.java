@@ -419,12 +419,13 @@ public class TxReader implements Closeable, Mutable {
      * alone. Quarantined slots heal with a real stamp on the next write or at parquet
      * generation; callers needing a version sooner must stamp one themselves.
      * <p>
-     * Contract: this is a monotonic-safe version hint, NOT a deterministic identity. It is
-     * always {@code >=} the highest seqTxn that actually wrote the partition, and it strictly
-     * increases whenever the partition's bytes change. It is NOT identical across instances
-     * applying the same WAL: block grouping, WAL-lag carry, and partition squashing all
-     * over-approximate it upward (never below). Only compare it where an over-estimate is
-     * harmless.
+     * Contract: the highest of a logical partition's parts is the seqTxn of the last transaction
+     * that changed its rows, whichever way the WAL apply grouped the transactions into blocks. It
+     * can be higher, never lower: rows that waited in the WAL lag take the seqTxn that flushed
+     * them, a merge with a part of unknown version takes the table's, a replace commit stamps
+     * every partition its range overlaps, and released versions stamped a whole block with its
+     * last seqTxn. So it is not identical across instances applying the same WAL: only compare
+     * it where an over-estimate is harmless.
      */
     public long getNativePartitionSeqTxn(int partitionIndex) {
         assert !isPartitionParquet(partitionIndex);

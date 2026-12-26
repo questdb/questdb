@@ -732,7 +732,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
         final long geometryRef = !isComposite ? TableWriter.NO_GEOMETRY_REF : geometry.publish(
                 partitionIndex,
                 tableWriter.getTxn() + 1,
-                tableWriter.getCompositePartitionSeqTxn(),
+                Unsafe.getLong(partitionUpdateSinkAddr + PARTITION_SINK_SEQ_TXN_OFFSET),
                 tableWriter.getConfiguration().getMicrosecondClock().getTicks(),
                 tableWriter.getFlushCommitMode()
         );
@@ -1757,7 +1757,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             geometryRef = geometry.publish(
                     partitionIndex,
                     tableWriter.getTxn() + 1,
-                    tableWriter.getCompositePartitionSeqTxn(),
+                    Unsafe.getLong(partitionUpdateSinkAddr + PARTITION_SINK_SEQ_TXN_OFFSET),
                     tableWriter.getConfiguration().getMicrosecondClock().getTicks(),
                     tableWriter.getFlushCommitMode()
             );

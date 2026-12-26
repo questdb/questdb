@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.O3PartitionPurgeJob;
 import io.questdb.cairo.PartitionCompactionPolicy;
 import io.questdb.cairo.PartitionCompactionScanJob;
 import io.questdb.cairo.PartitionGeometryFile;
@@ -46,6 +47,7 @@ import io.questdb.cairo.wal.WalWriter;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongHashSet;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.microtime.Micros;
@@ -109,6 +111,8 @@ import static io.questdb.cairo.wal.WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE;
 public class O3PartitionCompactionTest extends AbstractCairoTest {
     private static final int LAST_GEOMETRY_GENERATION = 15;
     private static final String SPLIT_DAY = "2024-01-01";
+    // The seqTxn of the last of the five strides buildMoveTailWaste() writes after the CREATE.
+    private static final long SPLIT_DAY_LAST_WRITE = 6;
     private static final int SPLIT_DAY_ROWS = 20_000;
     private static final String TYPED_COLUMNS = """
             rnd_boolean() c_bool,
@@ -345,11 +349,109 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
     }
 
     /**
+     * The type change rewrites a partition with no geometry generation left, and converts a Parquet one. Removing the
+     * Parquet directory must not drop the directory that the rewrite replaced from the ones to remove.
+     */
+    @Test
+    public void testColumnTypeChangeNextToParquetRemovesTheRewrittenDirectory() throws Exception {
+        // ADAPTIVE may keep the replaced directory for its save point.
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            enableMergeAppend();
+            enableCompaction();
+            letPreSplitCut();
+            createDayTable("x", SPLIT_DAY, SPLIT_DAY_ROWS, "timestamp", "(x % 10)::varchar v,");
+            execute("insert into x values (1, 'a', '2023-12-31')");
+            execute("alter table x convert partition to parquet list '2023-12-31'");
+            drainWalQueue();
+            buildMoveTailWaste("x");
+            Assert.assertTrue(isComposite("x", SPLIT_DAY));
+            Assert.assertTrue(hasParquet("x"));
+            final long nameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
+            NearFullGeometryFixture.plantCommittedRecord(engine, "x", parseMicros(SPLIT_DAY + "T00:00:00.000000Z"), LAST_GEOMETRY_GENERATION);
+
+            // A symbol cannot be read from Parquet, so this converts the partition.
+            execute("alter table x alter column v type symbol");
+            drainWalQueueOnOneWriter();
+            assertNotSuspended();
+            Assert.assertFalse(hasParquet("x"));
+            Assert.assertNotEquals("not rewritten", nameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
+            Assert.assertFalse("the replaced directory stayed", partitionDirExists(nameTxn));
+            assertRowsOfSplitDay(Long.MAX_VALUE, false);
+        });
+    }
+
+    /**
      * A partition REWRITE has just emptied is not a compaction candidate: one piece at row 0, nothing
      * left to copy out. It must not be picked up again by the waste-ratio rule, or compaction loops
      * forever copying nothing. Detected here as repeated work rather than as a wrong result: the
      * physically-written-rows counter must stop moving once the copying is done.
      */
+    @Test
+    public void testColumnTypeChangeStampsACompositeFront() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            for (boolean isGenerationLeft : new boolean[]{true, false}) {
+                final String shape = "isGenerationLeft=" + isGenerationLeft;
+                dropTable();
+                buildCompositeFrontNextToMoveTailSibling();
+                final long frontNameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
+                if (!isGenerationLeft) {
+                    NearFullGeometryFixture.plantCommittedRecord(engine, "x", parseMicros(SPLIT_DAY + "T00:00:00.000000Z"), LAST_GEOMETRY_GENERATION);
+                }
+
+                execute("alter table x alter column i type long");
+                drainWalQueueOnOneWriter();
+                assertNotSuspended();
+                final long seqTxn = seqTxnOfTable();
+                assertStampsOfSplitDay(shape, seqTxn, seqTxn);
+                Assert.assertEquals("rewritten, " + shape, !isGenerationLeft, frontNameTxn != frontNameTxnOfDay("x", SPLIT_DAY));
+                assertRowsOfSplitDay(Long.MAX_VALUE, false);
+
+                insertIntoFront();
+                assertRowsOfSplitDay(Long.MAX_VALUE, true);
+            }
+        });
+    }
+
+    @Test
+    public void testColumnTypeChangeStampsACompositeLastPartition() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            for (boolean isGenerationLeft : new boolean[]{true, false}) {
+                final String shape = "isGenerationLeft=" + isGenerationLeft;
+                dropTable();
+                enableMergeAppend();
+                enableCompaction();
+                letPreSplitCut();
+                createDayTable("x", SPLIT_DAY, SPLIT_DAY_ROWS);
+                buildMoveTailWaste("x");
+                Assert.assertTrue(shape, isComposite("x", SPLIT_DAY));
+                assertStampsOfSplitDay(shape, SPLIT_DAY_LAST_WRITE);
+                final long nameTxn = frontNameTxnOfDay("x", SPLIT_DAY);
+                if (!isGenerationLeft) {
+                    NearFullGeometryFixture.plantCommittedRecord(engine, "x", parseMicros(SPLIT_DAY + "T00:00:00.000000Z"), LAST_GEOMETRY_GENERATION);
+                }
+
+                execute("alter table x alter column i type long");
+                drainWalQueueOnOneWriter();
+                assertNotSuspended();
+                assertStampsOfSplitDay(shape, SPLIT_DAY_LAST_WRITE + 1);
+                Assert.assertEquals("rewritten, " + shape, !isGenerationLeft, nameTxn != frontNameTxnOfDay("x", SPLIT_DAY));
+                assertRowsOfSplitDay(Long.MAX_VALUE, false);
+
+                insertIntoFront();
+                assertRowsOfSplitDay(Long.MAX_VALUE, true);
+                // The insert's save point released the version the ALTER superseded.
+                engine.releaseAllReaders();
+                try (O3PartitionPurgeJob purgeJob = new O3PartitionPurgeJob(engine, 1)) {
+                    //noinspection StatementWithEmptyBody
+                    while (purgeJob.run()) {
+                    }
+                }
+                Assert.assertEquals("the superseded directory stayed, " + shape, isGenerationLeft, partitionDirExists(nameTxn));
+            }
+        });
+    }
+
     @Test
     public void testCompactionDoesNotLoopOnAPartitionItAlreadyEmptied() throws Exception {
         assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
@@ -535,6 +637,7 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
                 final boolean isJoined = roomForPieces == 1;
                 Assert.assertEquals("room=" + roomForPieces, isJoined ? 1 : 2, pieceCountOfDay("x", SPLIT_DAY));
                 Assert.assertEquals("room=" + roomForPieces, isJoined, plantedRef != frontGeometryRef());
+                assertStampsOfSplitDay("room=" + roomForPieces, SPLIT_DAY_LAST_WRITE, SPLIT_DAY_LAST_WRITE);
                 assertRowsOfSplitDay(Long.MAX_VALUE, false);
             }
         });
@@ -1466,6 +1569,64 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
      * MAKE-PLAIN, REWRITE never reuses a pinned reader's already-resolved geometry record, so there is no
      * analogous reader-wait stage for it to go through.
      */
+    /**
+     * A replace-range commit that ends exactly between two parts of a day removes the first ones and leaves the others
+     * alone. The day lost rows, so what is left of it takes the commit's seqTxn. The removed part has the highest stamp
+     * of the day here: left alone, the day would fall back to a stamp below that of a copy that holds the removed rows.
+     */
+    @Test
+    public void testRemovalOfTheFrontStampsTheRestOfTheDay() throws Exception {
+        assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
+            for (boolean isLastPartition : new boolean[]{false, true}) {
+                for (int removedCount = 1; removedCount < 3; removedCount++) {
+                    for (String tail : new String[]{"plain", "composite", "composite, no generation left"}) {
+                        final String shape = "isLastPartition=" + isLastPartition + ", removedCount=" + removedCount + ", tail=" + tail;
+                        createClassicSplitDay("", false, isLastPartition, false);
+                        execute("insert into x select (5_000 + x)::int, 's2', timestamp_sequence('2024-01-01T08:00:00', 1_000_000L) from long_sequence(2_000)");
+                        drainWalQueue();
+                        execute("insert into x select (8_000 + x)::int, 's2', timestamp_sequence('2024-01-01T08:25:00', 1_000_000L) from long_sequence(10)");
+                        drainWalQueue();
+                        Assert.assertEquals(shape, 3, partitionCountOfDay("x", SPLIT_DAY));
+                        final long rangeHi = partitionTimestampOfSplitDay(removedCount);
+                        final long tailTs = partitionTimestampOfSplitDay(removedCount);
+                        final boolean isComposite = !tail.equals("plain");
+                        if (isComposite) {
+                            enableCompaction();
+                            letPreSplitCut();
+                            setMergeAppend(true);
+                            execute("insert into x select (9_000 + x)::int, 's2', timestamp_sequence(" + tailTs + "::timestamp + 60_000_000L, 1_000_000L) from long_sequence(10)");
+                            drainWalQueue();
+                            if (tail.endsWith("left")) {
+                                NearFullGeometryFixture.plantCommittedRecord(engine, "x", tailTs, LAST_GEOMETRY_GENERATION);
+                            }
+                        }
+                        execute("insert into x values (424_242, 's1', '2024-01-01T00:02:00.500000Z')");
+                        drainWalQueue();
+                        final String keptRows = "select count() c, sum(i) s from x where ts >= " + rangeHi + "L::timestamp";
+                        final String before = snapshot(keptRows);
+
+                        try (WalWriter walWriter = engine.getWalWriter(engine.verifyTableName("x"))) {
+                            walWriter.commitWithParams(parseMicros(SPLIT_DAY + "T00:00:00.000000Z"), rangeHi, WAL_DEDUP_MODE_REPLACE_RANGE);
+                        }
+                        drainWalQueue();
+                        assertNotSuspended();
+                        Assert.assertEquals(shape, 3 - removedCount, partitionCountOfDay("x", SPLIT_DAY));
+                        Assert.assertEquals(shape, seqTxnOfTable(), stampOfSplitDay());
+                        Assert.assertEquals(shape, before, snapshot(keptRows));
+                        Assert.assertEquals(shape, 0, scalar("select count() from x where ts < " + rangeHi + "L::timestamp"));
+
+                        execute("insert into x select (10_000 + x)::int, 's2', timestamp_sequence(" + tailTs + "::timestamp + 120_000_000L, 1_000_000L) from long_sequence(10)");
+                        drainWalQueue();
+                        assertNotSuspended();
+                        Assert.assertEquals(shape, seqTxnOfTable(), stampOfSplitDay());
+                        final long keptCount = Long.parseLong(before.split("[\t\n]")[2]);
+                        Assert.assertEquals(shape, keptCount + 10, scalar("select count() from x where ts >= " + rangeHi + "L::timestamp"));
+                    }
+                }
+            }
+        });
+    }
+
     @Test
     public void testRewriteLeavesAPinnedReadersDataIntact() throws Exception {
         assertMemoryLeak(new WindowsMappedTruncateFacade(), () -> {
@@ -1693,9 +1854,9 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
                                 assertNotSuspended();
                                 Assert.assertEquals(shape, isSingleTimestampParent ? 1 : 2, partitionCountOfDay("x", SPLIT_DAY));
                                 assertSplitDayReadOnly(shape);
-                                if (isSingleTimestampParent) {
-                                    assertFrontStampedWithTheLastSeqTxn(shape);
-                                }
+                                // The day lost rows: every part that the removal wrote takes the commit's seqTxn.
+                                final long seqTxn = seqTxnOfTable();
+                                assertStampsOfSplitDay(shape, isSingleTimestampParent ? new long[]{seqTxn} : new long[]{seqTxn, seqTxn});
 
                                 if (hasOutOfOrderWrite) {
                                     // inside the range of the directory that a carve of the parent creates
@@ -2078,6 +2239,7 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
             Assert.assertEquals("the day kept a split", 1, partitionCountOfDay("x", SPLIT_DAY));
             Assert.assertEquals("the squash rewrote the front", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
             Assert.assertFalse("the squashed front is composite", isComposite("x", SPLIT_DAY));
+            assertStampsOfSplitDay("squash", SPLIT_DAY_LAST_WRITE);
             assertRowsOfSplitDay(Long.MAX_VALUE, false);
         });
     }
@@ -2572,6 +2734,21 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         }
     }
 
+    // The stamp of each partition of SPLIT_DAY, in partition order; a composite one keeps it in its geometry record.
+    private static void assertStampsOfSplitDay(String shape, long... expected) throws Exception {
+        try (TableReader reader = engine.getReader(engine.verifyTableName("x"))) {
+            final TxReader txReader = reader.getTxFile();
+            final long dayTs = dayTimestamp(reader, SPLIT_DAY);
+            final LongList stamps = new LongList();
+            for (int i = 0, n = txReader.getPartitionCount(); i < n; i++) {
+                if (txReader.getLogicalPartitionTimestamp(txReader.getPartitionTimestampByIndex(i)) == dayTs) {
+                    stamps.add(txReader.isPartitionComposite(i) ? reader.getGeometry().getSeqTxn(i) : txReader.getNativePartitionSeqTxn(i));
+                }
+            }
+            Assert.assertEquals(shape, new LongList(expected), stamps);
+        }
+    }
+
     private static void assertSuspended(String message) throws Exception {
         Assert.assertTrue("the table is not suspended", engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
         try (RecordCursorFactory factory = select("select errorMessage from wal_tables() where name = 'x'")) {
@@ -2685,6 +2862,7 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         }
         Assert.assertTrue("fixture did not reach MOVE-TAIL", isComposite("x", SPLIT_DAY));
         Assert.assertEquals("MOVE-TAIL must leave the day as front + one sibling split", 2, partitionCountOfDay("x", SPLIT_DAY));
+        assertStampsOfSplitDay("MOVE-TAIL", SPLIT_DAY_LAST_WRITE, SPLIT_DAY_LAST_WRITE);
     }
 
     private static void buildMoveTailWaste(String table) throws Exception {
@@ -3000,6 +3178,12 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         return frontGeometryFileLength(generation) > -1;
     }
 
+    private static boolean hasParquet(String table) {
+        try (TableReader reader = engine.getReader(engine.verifyTableName(table))) {
+            return reader.getTxFile().hasParquetPartitions();
+        }
+    }
+
     private static void holdEveryGenerationOfFront(int sourceGeneration) throws Exception {
         final FilesFacade ff = engine.getConfiguration().getFilesFacade();
         try (
@@ -3093,6 +3277,7 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         Assert.assertEquals("MAKE-PLAIN moved the front", frontNameTxn, frontNameTxnOfDay("x", SPLIT_DAY));
         Assert.assertEquals("compaction changed the day's partitions", 2, partitionCountOfDay("x", SPLIT_DAY));
         Assert.assertTrue("the retired generation is gone before its purge ran", hasFrontGeometryFile(retiredGeneration));
+        assertStampsOfSplitDay("MAKE-PLAIN", SPLIT_DAY_LAST_WRITE, SPLIT_DAY_LAST_WRITE);
         return retiredGeneration;
     }
 
@@ -3116,6 +3301,21 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
 
     private static long physicallyWrittenRows() {
         return node1.getMetrics().tableWriterMetrics().getPhysicallyWrittenRows();
+    }
+
+    private static boolean partitionDirExists(long nameTxn) throws Exception {
+        try (TableReader reader = engine.getReader(engine.verifyTableName("x")); Path path = new Path()) {
+            path.of(engine.getConfiguration().getDbRoot()).concat(reader.getTableToken());
+            TableUtils.setPathForNativePartition(path, reader.getMetadata().getTimestampType(), reader.getPartitionedBy(), dayTimestamp(reader, SPLIT_DAY), nameTxn);
+            return engine.getConfiguration().getFilesFacade().exists(path.$());
+        }
+    }
+
+    // The timestamp of the partition of SPLIT_DAY at the given position. The day starts the table.
+    private static long partitionTimestampOfSplitDay(int position) {
+        try (TableReader reader = engine.getReader(engine.verifyTableName("x"))) {
+            return reader.getTxFile().getPartitionTimestampByIndex(position);
+        }
     }
 
     /**
@@ -3243,6 +3443,12 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         }
     }
 
+    private static long seqTxnOfTable() {
+        try (TableReader reader = engine.getReader(engine.verifyTableName("x"))) {
+            return reader.getTxFile().getSeqTxn();
+        }
+    }
+
     private static void setFirstPartitionOfSplitDayReadOnly() throws Exception {
         try (TableWriter writer = getWriter(engine.verifyTableName("x"))) {
             final int partitionIndex = writer.getTxWriter().getPartitionIndex(parseMicros(SPLIT_DAY + "T00:00:00.000000Z"));
@@ -3275,6 +3481,21 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
         sink.clear();
         printSql(sql);
         return sink.toString();
+    }
+
+    // The highest stamp of the partitions of SPLIT_DAY.
+    private static long stampOfSplitDay() throws Exception {
+        try (TableReader reader = engine.getReader(engine.verifyTableName("x"))) {
+            final TxReader txReader = reader.getTxFile();
+            final long dayTs = dayTimestamp(reader, SPLIT_DAY);
+            long stamp = -1;
+            for (int i = 0, n = txReader.getPartitionCount(); i < n; i++) {
+                if (txReader.getLogicalPartitionTimestamp(txReader.getPartitionTimestampByIndex(i)) == dayTs) {
+                    stamp = Math.max(stamp, txReader.isPartitionComposite(i) ? reader.getGeometry().getSeqTxn(i) : txReader.getNativePartitionSeqTxn(i));
+                }
+            }
+            return stamp;
+        }
     }
 
     private static long timestampOfDayRow(long row) throws Exception {
@@ -3442,6 +3663,7 @@ public class O3PartitionCompactionTest extends AbstractCairoTest {
                             !isDeadSpaceDropped && !isGenerationLeft,
                             frontNameTxn != frontNameTxnOfDay("x", SPLIT_DAY)
                     );
+                    assertStampsOfSplitDay(shape, SPLIT_DAY_LAST_WRITE);
                     assertRowsOfSplitDay(Long.MAX_VALUE, false);
 
                     insertIntoFront();

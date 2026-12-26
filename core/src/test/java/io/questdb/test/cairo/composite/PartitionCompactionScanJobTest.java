@@ -2049,6 +2049,7 @@ public class PartitionCompactionScanJobTest extends AbstractCairoTest {
                 final TxReader tx = reader.getTxFile();
                 Assert.assertFalse("the sweep must REWRITE a read-only composite partition", tx.isPartitionComposite(0));
                 Assert.assertNotEquals("a REWRITE lands in a new directory", nameTxnBefore, tx.getPartitionNameTxn(0));
+                Assert.assertEquals("a REWRITE keeps the seqTxn of the backfill", 3, tx.getNativePartitionSeqTxn(0));
                 Assert.assertTrue("the rewritten partition must stay READ ONLY", tx.isPartitionReadOnly(0));
                 Assert.assertFalse("the next day must not take the flag", tx.isPartitionReadOnly(1));
                 Assert.assertEquals(liveRowsBefore, tx.getPartitionSize(0));
