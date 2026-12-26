@@ -271,7 +271,7 @@ public class PartitionUpdater implements QuietCloseable {
 
     /**
      * Sets the number of leading rows that keep their position and values in the output. The file
-     * keeps the column top of a column when the top is below this limit, and a row group written
+     * keeps the column top of a column when the top is at or below this limit, and a row group written
      * through {@link #updateRowGroup} or {@link #addRowGroup} that starts below a kept top encodes the
      * top rows of a BOOLEAN, BYTE, SHORT or CHAR column, which have no NULL sentinel, as NULLs. The
      * default, 0, zeroes every column top. Call after {@link #of}.

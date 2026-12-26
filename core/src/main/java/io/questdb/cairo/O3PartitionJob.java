@@ -2721,7 +2721,7 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                 // the output row where the current action starts
                 long outputRowOffset = 0;
                 try {
-                    // The output keeps the column tops below this row count, see computeColumnTopRowLimit(). When the
+                    // The output keeps the column tops at or below this row count, see computeColumnTopRowLimit(). When the
                     // count needs the stored timestamps of a row group, it prepares the first stage of the merge of that
                     // row group and keeps it: the UPSERT identity check and the merge loop complete it, and no step
                     // decodes those timestamps again.
@@ -4313,16 +4313,10 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                             // The number of rows in the partition is lower.
                             // We cannot simply trim the partition to lower row numbers
                             // because the next commit can start overwriting the tail of the partition
-                            // while there can be old readers that still read the data
-                            // Proceed with another copy of the partition, but instead of
-                            // copying, spit the last line into the suffix so that if it's economical
-                            // to split the partition, it will be split.
-                            // Split the last line of the partition
-                            if (prefixHi > prefixLo) {
-                                suffixHi = suffixLo = prefixHi;
-                                suffixType = O3_BLOCK_DATA;
-                                prefixHi--;
-                            }
+                            // while there can be old readers that still read the data.
+                            // Proceed with a fresh partition copy (canAppendOnly is false in replace mode
+                            // whenever suffixType != O3_BLOCK_O3), keeping prefixHi intact so column tops
+                            // at prefixHi + 1 are preserved identically to Parquet.
                         }
                     }
                 }
@@ -4607,9 +4601,9 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
 
     /**
      * Returns the number of leading rows of a parquet partition that an O3 merge leaves in place,
-     * the rows below which the output keeps the column tops, see
+     * the rows at or below which the output keeps the column tops, see
      * {@link PartitionUpdater#setColumnTopRowLimit(long)}. It follows the native merge, which keeps
-     * a column top iff the top ends inside the prefix of rows with {@code ts <= o3Lo - mergeEquals}
+     * a column top iff the top fits within the prefix of rows with {@code ts <= o3Lo - mergeEquals}
      * (O3OpenColumnJob), and stops at the first action that takes O3 rows: rows past the merge point
      * of that action move. A replace commit keeps the rows below its range in place, so its prefix
      * ends at {@code replaceLo - 1}, and it also stops at the first action that drops rows. No

@@ -272,6 +272,7 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
         try {
             pathToNewPartition.trimTo(pplen);
             final ColumnTypeDriver columnTypeDriver = ColumnType.getDriver(columnType);
+            final boolean isTopPastPrefix = srcDataTop > prefixHi + 1;
             if (srcDataTop > 0 && tableWriter.isCommitReplaceMode()) {
                 // Adjust source data lengths limiting to what we need for the range replace merge.
                 long dataMax = 0;
@@ -291,11 +292,11 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
                 final long auxSizeNew = columnTypeDriver.getAuxVectorSize(srcDataMax);
                 final long auxRowCountNew = Math.max(0L, srcDataMax - srcDataTop);
 
-                // if column top on the partition column is in the middle of the prefix
+                // if column top on the partition column extends past the prefix
                 // we need to materialize nulls
                 // if the prefix is new O3 data it means the O3 data comes first in the merged result
                 // and the column top will also not work so we need to materialize nulls too
-                if (srcDataTop > prefixHi || prefixType == O3_BLOCK_O3) {
+                if (isTopPastPrefix || prefixType == O3_BLOCK_O3) {
                     // Same scratch as in mergeFixColumn(), all of it in the destination aux file: the aux vector,
                     // then the data vector. The size of the destination data file is only known after the merge.
                     dstAuxFd = openRW(ff, iFile(pathToNewPartition.trimTo(pplen), columnName, columnNameTxn), LOG, tableWriter.getConfiguration().getWriterFileOpenOpts());
@@ -369,7 +370,7 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
                         // Set the column top if it's not split partition case.
                         Unsafe.putLong(colTopSinkAddr, srcDataTop);
                         // For split partition, old partition column top will remain the same.
-                        // And the new partition will not have any column top since srcDataTop <= prefixHi.
+                        // And the new partition will not have any column top since srcDataTop <= prefixHi + 1.
                     }
 
                     if (auxRowCountNew > 0) {
@@ -406,9 +407,11 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
             long newRowCount = o3SplitPartitionSize > 0 ? o3SplitPartitionSize : srcDataNewPartitionSize - srcDataTop;
             dstAuxSize = columnTypeDriver.getAuxVectorSize(newRowCount);
 
-            dstAuxAddr = mapRW(ff, dstAuxFd, dstAuxSize, MemoryTag.MMAP_O3);
-            if (!mixedIOFlag) {
-                ff.madvise(dstAuxAddr, dstAuxSize, Files.POSIX_MADV_RANDOM);
+            if (dstAuxSize > 0) {
+                dstAuxAddr = mapRW(ff, dstAuxFd, dstAuxSize, MemoryTag.MMAP_O3);
+                if (!mixedIOFlag) {
+                    ff.madvise(dstAuxAddr, dstAuxSize, Files.POSIX_MADV_RANDOM);
+                }
             }
 
             if (prefixType == O3_BLOCK_DATA) {
@@ -433,11 +436,9 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
                     partCount++;
                     break;
                 case O3_BLOCK_DATA:
-                    dstDataAppendOffset1 = columnTypeDriver.getDataVectorSize(
-                            srcAuxAddr,
-                            prefixLo,
-                            prefixHi
-                    );
+                    dstDataAppendOffset1 = prefixLo <= prefixHi
+                            ? columnTypeDriver.getDataVectorSize(srcAuxAddr, prefixLo, prefixHi)
+                            : 0;
                     partCount++;
                     break;
                 default:
@@ -450,11 +451,13 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
                     // No deduplication, all rows from O3 and column data will be written.
                     // In this case var col length is calculated as o3 var col len + data var col len
                     final long o3size = columnTypeDriver.getDataVectorSize(o3AuxAddr, mergeOOOLo, mergeOOOHi);
-                    final long dataSize = columnTypeDriver.getDataVectorSize(
-                            srcAuxAddr,
-                            mergeDataLo - srcDataTop,
-                            mergeDataHi - srcDataTop
-                    );
+                    final long dataSize = mergeDataLo <= mergeDataHi
+                            ? columnTypeDriver.getDataVectorSize(
+                                    srcAuxAddr,
+                                    mergeDataLo - srcDataTop,
+                                    mergeDataHi - srcDataTop
+                            )
+                            : 0;
 
                     mergeDataSize = o3size + dataSize;
                 } else if (tableWriter.isCommitReplaceMode() && mergeType == O3_BLOCK_O3) {
@@ -2484,6 +2487,7 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
         final boolean mixedIOFlag = tableWriter.allowMixedIO();
 
         try {
+            final boolean isTopPastPrefix = srcDataTop > prefixHi + 1;
             if (srcDataTop > 0 && tableWriter.isCommitReplaceMode()) {
                 long dataMax = 0;
                 if (prefixType == O3_BLOCK_DATA && prefixHi >= prefixLo) {
@@ -2500,11 +2504,11 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
                 // Size of data in the file we want to merge if it didn't have column top.
                 final long srcDataActualBytesNew = Math.max(0, srcDataMax - srcDataTop) << shl;
 
-                // if column top on the partition column is in the middle of the prefix
+                // if column top on the partition column extends past the prefix
                 // we need to materialize nulls
                 // if the prefix is new O3 data it means the O3 data comes first in the merged result
                 // and the column top will also not work so we need to materialize nulls too
-                if (srcDataTop > prefixHi || prefixType == O3_BLOCK_O3) {
+                if (isTopPastPrefix || prefixType == O3_BLOCK_O3) {
                     // Materialize the column top nulls and the column data as scratch past the logical end of the
                     // destination file. No reader opens the destination before the commit, while readers locked
                     // before a split may still read the source past srcDataMax. O3CopyJob.copyTail() trims the scratch.
@@ -2533,7 +2537,7 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
                         // Set column top if it's not split partition.
                         Unsafe.putLong(colTopSinkAddr, srcDataTop);
                         // If it's split partition, do nothing. Old partition will have the old column top
-                        // New partition will have 0 column top, since srcDataTop <= prefixHi.
+                        // New partition will have 0 column top, since srcDataTop <= prefixHi + 1.
                     }
                     srcDataFixSize = srcDataActualBytesNew;
                     if (srcDataFixSize > 0) {
@@ -2559,9 +2563,11 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
             // for partitions splits and duplicates found by dedup
             long rowCount = o3SplitPartitionSize > 0 ? o3SplitPartitionSize : srcDataNewPartitionSize - srcDataTop;
             dstFixSize = rowCount << shl;
-            dstFixAddr = mapRW(ff, dstFixFd, dstFixSize, MemoryTag.MMAP_O3);
-            if (!mixedIOFlag) {
-                ff.madvise(dstFixAddr, dstFixSize, Files.POSIX_MADV_RANDOM);
+            if (dstFixSize > 0) {
+                dstFixAddr = mapRW(ff, dstFixFd, dstFixSize, MemoryTag.MMAP_O3);
+                if (!mixedIOFlag) {
+                    ff.madvise(dstFixAddr, dstFixSize, Files.POSIX_MADV_RANDOM);
+                }
             }
 
             // When prefix is "data" we need to reduce it by "srcDataTop".

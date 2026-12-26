@@ -25,12 +25,14 @@
 package io.questdb.test.cairo.parquet;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -62,6 +64,7 @@ import java.util.function.IntFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static io.questdb.cairo.wal.WalUtils.WAL_DEDUP_MODE_REPLACE_RANGE;
 import static io.questdb.test.cairo.parquet.ParquetCommitTestUtils.isDeadBytesRewriteExpected;
 import static io.questdb.test.cairo.parquet.ParquetCommitTestUtils.parquetFileSize;
 import static io.questdb.test.cairo.parquet.ParquetCommitTestUtils.parquetRowGroupCompressedSize;
@@ -367,10 +370,17 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testBoundaryO3JustBeforeTopRowMaterializesTop() throws Exception {
-        // the O3 row lands before row 3: the prefix is rows 1, 2, the top ends with it and the
-        // native merge materializes the top rows as 0/false, as does the parquet merge
-        assertShape(4, "2024-01-01T01:59:59.999999Z", false);
+    public void testBoundaryO3JustBeforeLastTopRowMaterializesTop() throws Exception {
+        // the O3 row lands before row 2 (the last row of top 2): the prefix is row 1 alone, so
+        // the top extends past the prefix and both native and parquet materialize it as 0/false
+        assertShape(4, "2024-01-01T00:59:59.999999Z", false);
+    }
+
+    @Test
+    public void testBoundaryO3JustBeforeTopRowKeepsTop() throws Exception {
+        // the O3 row lands after row 2 and before row 3: rows 1, 2 keep their position, so
+        // top 2 fits within the prefix and both native and parquet keep it
+        assertShape(4, "2024-01-01T01:59:59.999999Z", true);
     }
 
     @Test
@@ -671,12 +681,44 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDedupUpsertChangedColumnAtTopKeepsTop() throws Exception {
+        // top 6, row 7 resent with one column changed and a row at 23:00: the prefix is rows 1..6,
+        // so the top fits within the prefix and stays while row 7 takes the new value
+        Assume.assumeTrue(isWal);
+        setInPlaceProperties(8);
+        final String[][] cases = {
+                // the changed row 7, the row it reads as, expected ci, cv, cg, cd
+                {rowOf(13, tsOf(7), literalOf(7), "7", "'7'", "#s", "7.5m"), "13", "VALUE", "7", "7", "s", "7.5"},
+                {rowOf(7, tsOf(7), literalOf(7), "70", "'7'", "#s", "7.5m"), "7", "VALUE", "70", "7", "s", "7.5"},
+                {rowOf(7, tsOf(7), literalOf(7), "7", "'70'", "#s", "7.5m"), "7", "VALUE", "7", "70", "s", "7.5"},
+                {rowOf(7, tsOf(7), literalOf(7), "7", "'7'", "#u", "7.5m"), "7", "VALUE", "7", "7", "u", "7.5"},
+                {rowOf(7, tsOf(7), literalOf(7), "7", "'7'", "#s", "8.5m"), "7", "VALUE", "7", "7", "s", "8.5"},
+                {rowOf(7, tsOf(7), o3Literal(), "7", "'7'", "#s", "7.5m"), "7", "O3", "7", "7", "s", "7.5"},
+        };
+        assertMemoryLeak(() -> {
+            for (String[] c : cases) {
+                createShapeTables(" DEDUP UPSERT KEYS(ts)", 6);
+                insertUpsertRows(c[0], newRow("2024-01-01T23:00:00.000000Z"));
+                final List<Row> expected = topRows(8, 6, -1, "2024-01-01T23:00:00.000000Z", true);
+                expected.set(6, new Row(Integer.parseInt(c[1]), tsOf(7), Kind.valueOf(c[2])));
+                assertReaders(expected);
+                assertKeptTopNullCount(6);
+                assertQuery("SELECT ci, cv, cg, cd FROM pt WHERE ts = '" + tsOf(7) + "'")
+                        .noLeakCheck()
+                        .returns("ci\tcv\tcg\tcd\n" + c[3] + "\t" + c[4] + "\t" + c[5] + "\t" + c[6] + "\n");
+                dropTables();
+            }
+        });
+    }
+
+    @Test
     public void testDedupUpsertChangedColumnMaterializesTop() throws Exception {
-        // top 6, row 7 resent with one column changed and a row at 23:00: native compares the changed column,
-        // finds a difference and merges with the prefix of rows 1..6, which ends with the top: the top rows read
-        // 0/false. The cases cover the comparer of INT v, INT, VARCHAR, GEOHASH(1c), DECIMAL(2,1) and the tested
-        // type. Row 7 with v = 13 has the same values as row 7, see literalOf(). The tests that materialize a top
-        // use a single row group of 8 rows: the merge writes every row of the top
+        // top 6, row 2 resent identically and row 7 resent with one column changed, plus a row at 23:00:
+        // native compares the changed column on row 7, finds a difference and merges with the prefix of
+        // row 1 (strictly below top 6), so the top rows read 0/false. The cases cover the comparer of
+        // INT v, INT, VARCHAR, GEOHASH(1c), DECIMAL(2,1) and the tested type. Row 7 with v = 13 has the
+        // same values as row 7, see literalOf(). The tests that materialize a top use a single row group
+        // of 8 rows: the merge writes every row of the top
         Assume.assumeTrue(isWal);
         setInPlaceProperties(8);
         final String[][] cases = {
@@ -691,10 +733,11 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             for (String[] c : cases) {
                 createShapeTables(" DEDUP UPSERT KEYS(ts)", 6);
-                insertUpsertRows(c[0], newRow("2024-01-01T23:00:00.000000Z"));
+                insertUpsertRows(storedRow(2, 6), c[0], newRow("2024-01-01T23:00:00.000000Z"));
                 final List<Row> expected = topRows(8, 6, -1, "2024-01-01T23:00:00.000000Z", false);
                 expected.set(6, new Row(Integer.parseInt(c[1]), tsOf(7), Kind.valueOf(c[2])));
                 assertReaders(expected);
+                assertMaterializedTopColumnTopZero();
                 dropTables();
             }
         });
@@ -2233,15 +2276,31 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDedupUpsertIdenticalThenGapRowMaterializesTop() throws Exception {
-        // top 3, the new row at 03:30 goes into a row group of its own between row groups 0 and 1, a row at or
-        // below the max that replaces nothing: native merges with the prefix of rows 1..3, which ends with the top
+    public void testDedupUpsertIdenticalThenGapRowAtTopKeepsTop() throws Exception {
+        // top 3, row 4 resent identically and a new row at 03:30 into a gap between row groups 0 and 1:
+        // the prefix is rows 1..3, so top 3 fits within the prefix and stays on both native and parquet
         Assume.assumeTrue(isWal);
         setInPlaceProperties(4);
         assertMemoryLeak(() -> {
             createShapeTables(" DEDUP UPSERT KEYS(ts)", 3);
             insertUpsertRows(storedRow(4, 3), newRow("2024-01-01T03:30:00.000000Z"));
-            assertReaders(topRows(8, 3, -1, "2024-01-01T03:30:00.000000Z", false));
+            assertReaders(topRows(8, 3, -1, "2024-01-01T03:30:00.000000Z", true));
+            assertKeptTopNullCount(3);
+        });
+    }
+
+    @Test
+    public void testDedupUpsertIdenticalThenGapRowMaterializesTop() throws Exception {
+        // top 4, row 4 resent identically and a new row at 03:30 into a gap between row groups 0 and 1,
+        // a row at or below the max that replaces nothing: native merges with the prefix of rows 1..3,
+        // strictly below top 4, so the top materializes
+        Assume.assumeTrue(isWal);
+        setInPlaceProperties(4);
+        assertMemoryLeak(() -> {
+            createShapeTables(" DEDUP UPSERT KEYS(ts)", 4);
+            insertUpsertRows(storedRow(4, 4), newRow("2024-01-01T03:30:00.000000Z"));
+            assertReaders(topRows(8, 4, -1, "2024-01-01T03:30:00.000000Z", false));
+            assertMaterializedTopColumnTopZero();
         });
     }
 
@@ -2386,15 +2445,38 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDedupUpsertNegativeZeroResentAsZeroMaterializesTop() throws Exception {
+    public void testDedupUpsertNegativeZeroResentAsZeroAtTopKeepsTop() throws Exception {
         // DOUBLE d or FLOAT f holds -0.0 in row 7, the replay sends 0.0: native compares the bits, finds a
-        // difference and merges with the prefix of rows 1..6
+        // difference and merges with the prefix of rows 1..6, keeping top 6 while updating row 7 to +0.0
         Assume.assumeTrue(isWal);
         setInPlaceProperties(8);
         assertMemoryLeak(() -> {
-            assertFloatReplay("-0.0", "1.0", "0.0", "1.0", false);
+            assertFloatReplay("-0.0", "1.0", "0.0", "1.0", true, false);
+            assertKeptTopNullCount(6);
+            assertQuery("SELECT d, f FROM pt WHERE v = 7")
+                    .noLeakCheck()
+                    .returns("d\tf\n0.0\t1.0\n");
             dropTables();
-            assertFloatReplay("1.0", "-0.0", "1.0", "0.0", false);
+            assertFloatReplay("1.0", "-0.0", "1.0", "0.0", true, false);
+            assertKeptTopNullCount(6);
+            assertQuery("SELECT d, f FROM pt WHERE v = 7")
+                    .noLeakCheck()
+                    .returns("d\tf\n1.0\t0.0\n");
+        });
+    }
+
+    @Test
+    public void testDedupUpsertNegativeZeroResentAsZeroMaterializesTop() throws Exception {
+        // DOUBLE d or FLOAT f holds -0.0 in row 7, and row 2 is resent identically while row 7 sends 0.0:
+        // native compares the bits, finds a difference and merges with the prefix of row 1 (below top 6)
+        Assume.assumeTrue(isWal);
+        setInPlaceProperties(8);
+        assertMemoryLeak(() -> {
+            assertFloatReplay("-0.0", "1.0", "0.0", "1.0", false, true);
+            assertMaterializedTopColumnTopZero();
+            dropTables();
+            assertFloatReplay("1.0", "-0.0", "1.0", "0.0", false, true);
+            assertMaterializedTopColumnTopZero();
         });
     }
 
@@ -2500,15 +2582,30 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDedupUpsertTieAtTopMaterializesTop() throws Exception {
+    public void testDedupUpsertTieAtTopKeepsTop() throws Exception {
         // UPSERT of row 3 (02:00): the dedup merge takes the equal row in, the prefix is rows 1, 2
-        // and the top ends with it, so native and parquet materialize the top rows
+        // and top 2 fits within it, so both native and parquet keep the top
         Assume.assumeTrue(isWal);
         setInPlaceProperties(4);
         assertMemoryLeak(() -> {
             createShapeTables(" DEDUP UPSERT KEYS(ts)");
             insertO3("2024-01-01T02:00:00.000000Z");
-            assertReaders(topRows(8, 2, 3, null, false));
+            assertReaders(topRows(8, 2, 3, null, true));
+            assertKeptTopNullCount(2);
+        });
+    }
+
+    @Test
+    public void testDedupUpsertTieInsideTopMaterializesTop() throws Exception {
+        // UPSERT of row 2 (01:00): the dedup merge takes row 2 in, the prefix is row 1 alone,
+        // strictly below top 2, so both native and parquet materialize the top
+        Assume.assumeTrue(isWal);
+        setInPlaceProperties(4);
+        assertMemoryLeak(() -> {
+            createShapeTables(" DEDUP UPSERT KEYS(ts)");
+            insertO3("2024-01-01T01:00:00.000000Z");
+            assertReaders(topRows(8, 2, 2, null, false));
+            assertMaterializedTopColumnTopZero();
         });
     }
 
@@ -2678,8 +2775,8 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMergeAtTopMaterializesTop() throws Exception {
-        assertShape(4, "2024-01-01T01:30:00.000000Z", false);
+    public void testMergeAtTopKeepsTop() throws Exception {
+        assertShape(4, "2024-01-01T01:30:00.000000Z", true);
     }
 
     @Test
@@ -2834,6 +2931,137 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
                     new String[]{"2024-01-01", "2024-01-02"},
                     List.of(topRows(8, 8, -1, "2024-01-01T23:00:00.000000Z", true), expectedDay2)
             );
+        });
+    }
+
+    @Test
+    public void testReplaceRangeTailDeleteAtTopKeepsTop() throws Exception {
+        // Empty-O3 tail replace-delete leaving K=2 surviving rows when top == 2: both native and
+        // parquet keep top 2 (reading NULL after ALTER COLUMN TYPE).
+        Assume.assumeTrue(isWal);
+        setInPlaceProperties(4);
+        assertMemoryLeak(() -> {
+            createShapeTables("", 2);
+            for (String t : tables()) {
+                final TableToken token = engine.verifyTableName(t);
+                try (WalWriter walWriter = engine.getWalWriter(token)) {
+                    walWriter.commitWithParams(
+                            MicrosTimestampDriver.floor("2024-01-01T02:00:00.000000Z"),
+                            MicrosTimestampDriver.floor("2024-01-01T10:00:00.000000Z"),
+                            WAL_DEDUP_MODE_REPLACE_RANGE
+                    );
+                }
+            }
+            drainWalQueue();
+            final List<Row> expected = new ArrayList<>();
+            expected.add(new Row(1, tsOf(1), Kind.NULL));
+            expected.add(new Row(2, tsOf(2), Kind.NULL));
+            assertReaders(expected);
+            assertKeptTopNullCount(2);
+        });
+    }
+
+    @Test
+    public void testReplaceRangeTailReplaceInsideTopMaterializesTop() throws Exception {
+        // Tail replace-range leaving 2 surviving rows when old column top was 3 (oldTop > prefixRowCount):
+        // both native and parquet materialize the top to 0/false (columnTop = 0).
+        Assume.assumeTrue(isWal);
+        setInPlaceProperties(4);
+        assertMemoryLeak(() -> {
+            createShapeTables("", 3);
+            for (String t : tables()) {
+                final TableToken token = engine.verifyTableName(t);
+                try (WalWriter walWriter = engine.getWalWriter(token)) {
+                    final TableWriter.Row row = walWriter.newRow(MicrosTimestampDriver.floor("2024-01-01T02:30:00.000000Z"));
+                    row.putInt(0, 50);
+                    switch (type) {
+                        case "BOOLEAN" -> {
+                            row.putBool(2, true);
+                            row.putBool(3, true);
+                            row.putBool(4, true);
+                        }
+                        case "BYTE" -> {
+                            row.putByte(2, (byte) 9);
+                            row.putByte(3, (byte) 9);
+                            row.putByte(4, (byte) 9);
+                        }
+                        case "SHORT" -> {
+                            row.putShort(2, (short) 999);
+                            row.putShort(3, (short) 999);
+                            row.putShort(4, (short) 999);
+                        }
+                        case "CHAR" -> {
+                            row.putChar(2, 'q');
+                            row.putChar(3, 'q');
+                            row.putChar(4, 'q');
+                        }
+                        default -> throw new IllegalStateException(type);
+                    }
+                    row.append();
+                    walWriter.commitWithParams(
+                            MicrosTimestampDriver.floor("2024-01-01T02:00:00.000000Z"),
+                            MicrosTimestampDriver.floor("2024-01-01T10:00:00.000000Z"),
+                            WAL_DEDUP_MODE_REPLACE_RANGE
+                    );
+                }
+            }
+            drainWalQueue();
+            final List<Row> expected = new ArrayList<>();
+            expected.add(new Row(1, tsOf(1), Kind.ZERO));
+            expected.add(new Row(2, tsOf(2), Kind.ZERO));
+            expected.add(new Row(50, "2024-01-01T02:30:00.000000Z", Kind.O3));
+            assertReaders(expected);
+            assertMaterializedTopColumnTopZero();
+        });
+    }
+
+    @Test
+    public void testWalLagAppendMatchesParquetO3MergeAtTop() throws Exception {
+        // Regression for WAL lag coalescing on native vs no-lag immediate commits on Parquet:
+        // rows 1..6 exist before c1..c3 are added (top 6). With single-txn WAL apply
+        // (DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE = 1) and lag txn count 2:
+        // - Txn 1 (20:00) is parked in WAL lag on native (tw) and committed immediately on Parquet (pt) with top 6.
+        // - Txn 2 (17:00, 23:00) flushes WAL lag as one pure append on native (tw), while on Parquet (pt) it runs
+        //   an O3 merge at prefixRowCount == 6 == top.
+        // Both must keep top 6.
+        Assume.assumeTrue(isWal);
+        setInPlaceProperties(4);
+        node1.setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
+        node1.setProperty(PropertyKey.CAIRO_WAL_MAX_LAG_SIZE, 100);
+        node1.setProperty(PropertyKey.CAIRO_WAL_MAX_LAG_TXN_COUNT, 2);
+        assertMemoryLeak(() -> {
+            for (String t : tables()) {
+                execute("CREATE TABLE " + t + " (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL"
+                        + ("pt".equals(t) ? " FORMAT PARQUET" : "")
+                        + " DEDUP UPSERT KEYS(ts)");
+                execute("INSERT INTO " + t + " (v, ts) VALUES " + rowsNoValue(1, 6));
+            }
+            drainWalQueue();
+            for (String t : tables()) {
+                addColumns(t);
+            }
+            drainWalQueue();
+            // Txn 1: row at 20:00 (held in WAL lag on native; committed immediately on Parquet)
+            for (String t : tables()) {
+                execute("INSERT INTO " + t + " (v, ts, c1, c2, c3) VALUES "
+                        + "(20, '2024-01-01T20:00:00.000000Z', " + o3Literal() + ", " + o3Literal() + ", " + o3Literal() + ")");
+            }
+            // Txn 2: O3 rows spanning 17:00..23:00 (pure append on native after lag flush; O3 merge at top 6 on Parquet)
+            for (String t : tables()) {
+                execute("INSERT INTO " + t + " (v, ts, c1, c2, c3) VALUES "
+                        + "(17, '2024-01-01T17:00:00.000000Z', " + o3Literal() + ", " + o3Literal() + ", " + o3Literal() + "), "
+                        + "(23, '2024-01-01T23:00:00.000000Z', " + o3Literal() + ", " + o3Literal() + ", " + o3Literal() + ")");
+            }
+            drainWalQueue();
+            final List<Row> expected = new ArrayList<>();
+            for (int v = 1; v <= 6; v++) {
+                expected.add(new Row(v, tsOf(v), Kind.NULL));
+            }
+            expected.add(new Row(17, "2024-01-01T17:00:00.000000Z", Kind.O3));
+            expected.add(new Row(20, "2024-01-01T20:00:00.000000Z", Kind.O3));
+            expected.add(new Row(23, "2024-01-01T23:00:00.000000Z", Kind.O3));
+            assertReaders(expected);
+            assertKeptTopNullCount(6);
         });
     }
 
@@ -3097,8 +3325,20 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
     }
 
     // DOUBLE d and FLOAT f exist from the start, rows 7, 8 hold values, d and f of row 7 as given; the commit
-    // resends row 7 with the given d and f and adds a row at 23:00. The top (6) stays when isTopKept
+    // resends row 7 with the given d and f (plus an identical row 2 when isRow2Included is true) and adds a row at
+    // 23:00. The top (6) stays when isTopKept
     private void assertFloatReplay(String storedD, String storedF, String resentD, String resentF, boolean isTopKept) throws Exception {
+        assertFloatReplay(storedD, storedF, resentD, resentF, isTopKept, false);
+    }
+
+    private void assertFloatReplay(
+            String storedD,
+            String storedF,
+            String resentD,
+            String resentF,
+            boolean isTopKept,
+            boolean isRow2Included
+    ) throws Exception {
         for (String t : tables()) {
             createBaseTable(t, " DEDUP UPSERT KEYS(ts)");
             execute("ALTER TABLE " + t + " ADD COLUMN d DOUBLE");
@@ -3112,8 +3352,12 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
         }
         drainWalQueue();
         convertToParquet();
+        final String row2Prefix = isRow2Included
+                ? "(2, '" + tsOf(2) + "', NULL, NULL, NULL, NULL, NULL), "
+                : "";
         for (String t : tables()) {
             execute("INSERT INTO " + t + " (v, ts, c1, c2, c3, d, f) VALUES "
+                    + row2Prefix
                     + "(7, '" + tsOf(7) + "', " + literalOf(7) + ", " + literalOf(7) + ", " + literalOf(7) + ", " + resentD + ", " + resentF + "::FLOAT), "
                     + "(50, '2024-01-01T23:00:00.000000Z', " + o3Literal() + ", " + o3Literal() + ", " + o3Literal() + ", 1.0, 1.0::FLOAT)");
         }
@@ -3443,12 +3687,58 @@ public class O3ParquetNoSentinelColumnTopTest extends AbstractCairoTest {
         assertDayRows(parquetDays, expectedByDay, true, true, true);
     }
 
+    // Verifies after assertReaders() (when pt is converted to native and c1/c3 are SYMBOL, c2 is lazyTarget)
+    // that both pt and tw preserved exact columnTop == expectedTop on c1 and c3 and exact NULL counts on c1..c3.
+    private void assertKeptTopNullCount(long expectedTop) throws Exception {
+        for (String t : tables()) {
+            try (TableReader reader = engine.getReader(t)) {
+                final long partitionTs = reader.getPartitionTimestampByIndex(0);
+                for (String col : new String[]{"c1", "c3"}) {
+                    final int writerIndex = reader.getMetadata().getWriterIndex(reader.getMetadata().getColumnIndex(col));
+                    Assert.assertEquals(
+                            t + "." + col + " columnTop",
+                            expectedTop,
+                            reader.getColumnVersionReader().getColumnTop(partitionTs, writerIndex)
+                    );
+                }
+            }
+            for (String col : new String[]{"c1", "c2", "c3"}) {
+                assertQuery("SELECT count() FROM " + t + " WHERE ts IN '" + O3_DAY + "' AND " + col + " IS NULL")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("count\n" + expectedTop + "\n");
+            }
+        }
+    }
+
+    private void assertMaterializedTopColumnTopZero() {
+        for (String t : tables()) {
+            try (TableReader reader = engine.getReader(t)) {
+                final long partitionTs = reader.getPartitionTimestampByIndex(0);
+                for (String col : new String[]{"c1", "c3"}) {
+                    final int writerIndex = reader.getMetadata().getWriterIndex(reader.getMetadata().getColumnIndex(col));
+                    Assert.assertEquals(
+                            t + "." + col + " columnTop",
+                            0L,
+                            reader.getColumnVersionReader().getColumnTop(partitionTs, writerIndex)
+                    );
+                }
+            }
+        }
+    }
+
     private void assertShape(int rowGroupSize, String o3Ts, boolean isTopKept) throws Exception {
         setInPlaceProperties(rowGroupSize);
         assertMemoryLeak(() -> {
             createShapeTables("");
             insertO3(o3Ts);
             assertReaders(topRows(8, 2, -1, o3Ts, isTopKept));
+            if (isTopKept) {
+                assertKeptTopNullCount(2);
+            } else {
+                assertMaterializedTopColumnTopZero();
+            }
         });
     }
 
