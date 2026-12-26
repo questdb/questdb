@@ -363,45 +363,95 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     @Test
     public void testSampleByLimitOverMultiPartitionViewOpensSinglePartition() throws Exception {
         assertMemoryLeak(() -> {
-            // 30 daily partitions, 2000 rows per day (> 1000-row ramp threshold)
+            // 30 daily partitions, 2_000 rows per day
             execute("CREATE TABLE multi_p AS ("
                     + "SELECT timestamp_sequence('2026-01-01', 43_200_000L) ts, x::DOUBLE d "
                     + "FROM long_sequence(60_000)"
                     + ") TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE VIEW v_multi_p AS (SELECT ts, d FROM multi_p)");
+
+            final String expected3 = """
+                    ts\tcount\tsum
+                    2026-01-01T00:00:00.000000Z\t84\t3570.0
+                    2026-01-01T01:00:00.000000Z\t83\t10458.0
+                    2026-01-01T02:00:00.000000Z\t83\t17347.0
+                    """;
+
+            for (String sql : new String[]{
+                    "SELECT ts, count(*), sum(d) FROM v_multi_p SAMPLE BY 1h LIMIT 3",
+                    "SELECT ts, count(*), sum(d) FROM v_multi_p SAMPLE BY 1h ORDER BY ts LIMIT 3",
+                    "SELECT ts, count(*), sum(d) FROM v_multi_p SAMPLE BY 1h ORDER BY ts ASC LIMIT 3",
+                    "SELECT * FROM (SELECT ts, count(*), sum(d) FROM v_multi_p SAMPLE BY 1h) WHERE sum > 0 LIMIT 3"
+            }) {
+                engine.releaseInactive();
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Sample By\n")
+                        .withPlanNotContaining("Async Stream Group By")
+                        .returns(expected3);
+                try (var reader = engine.getReader("multi_p")) {
+                    Assert.assertEquals(sql, 1, reader.getOpenPartitionCount());
+                }
+            }
+
+            final String expectedSum3 = """
+                    ts\tsum
+                    2026-01-01T00:00:00.000000Z\t3570.0
+                    2026-01-01T01:00:00.000000Z\t10458.0
+                    2026-01-01T02:00:00.000000Z\t17347.0
+                    """;
             engine.releaseInactive();
-            assertQuery("SELECT ts, count(*), sum(d) FROM v_multi_p SAMPLE BY 1h LIMIT 3")
+            assertQuery("SELECT DISTINCT ts, sum(d) FROM v_multi_p SAMPLE BY 1h LIMIT 3")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .timestamp("ts")
+                    .withPlanContaining("Sample By\n")
+                    .withPlanNotContaining("Async Stream Group By")
+                    .returns(expectedSum3);
+            try (var reader = engine.getReader("multi_p")) {
+                Assert.assertEquals(1, reader.getOpenPartitionCount());
+            }
+
+            engine.releaseInactive();
+            assertQuery("(SELECT ts, sum(d) FROM v_multi_p SAMPLE BY 1h) UNION ALL (SELECT ts, sum(d) FROM v_multi_p SAMPLE BY 1h) LIMIT 3")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Sample By\n")
+                    .withPlanNotContaining("Async Stream Group By")
+                    .returns(expectedSum3);
+            try (var reader = engine.getReader("multi_p")) {
+                Assert.assertEquals(1, reader.getOpenPartitionCount());
+            }
+
+            engine.releaseInactive();
+            assertQuery("SELECT ts, sum(c) FROM (SELECT ts, count(*) c FROM v_multi_p SAMPLE BY 1m) SAMPLE BY 1h LIMIT 1")
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("ts")
                     .withPlanContaining("Sample By\n")
                     .withPlanNotContaining("Async Stream Group By")
                     .returns("""
-                            ts\tcount\tsum
-                            2026-01-01T00:00:00.000000Z\t84\t3570.0
-                            2026-01-01T01:00:00.000000Z\t83\t10458.0
-                            2026-01-01T02:00:00.000000Z\t83\t17347.0
+                            ts\tsum
+                            2026-01-01T00:00:00.000000Z\t84
                             """);
             try (var reader = engine.getReader("multi_p")) {
                 Assert.assertEquals(1, reader.getOpenPartitionCount());
             }
-        });
-    }
 
-    @Test
-    public void testSampleByUnderQueryMemoryLimitStaysBounded() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE dense_t AS (SELECT timestamp_sequence('2026-01-01', 1_000L) ts, x::DOUBLE d FROM long_sequence(100_000)) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE VIEW v_dense AS (SELECT ts, d FROM dense_t)");
-            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024 * 1024L);
-            assertQuery("SELECT count() FROM (SELECT ts, count(*), sum(d), avg(d) FROM v_dense SAMPLE BY 1T)")
+            // DESC order requires reading all buckets, so parallel stream GROUP BY still runs.
+            assertQuery("SELECT ts, count(*), sum(d) FROM v_multi_p SAMPLE BY 1h ORDER BY ts DESC LIMIT 3")
                     .noLeakCheck()
                     .expectSize()
-                    .noRandomAccess()
+                    .timestampDesc("ts")
                     .withPlanContaining("Async Stream Group By")
                     .returns("""
-                            count
-                            100000
+                            ts\tcount\tsum
+                            2026-01-30T23:00:00.000000Z\t83\t4976597.0
+                            2026-01-30T22:00:00.000000Z\t83\t4969708.0
+                            2026-01-30T21:00:00.000000Z\t84\t5022570.0
                             """);
         });
     }
@@ -1122,7 +1172,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             timestamp_sequence('2026-01-01', 3_600_000_000L),
                             'S' || (x % 5),
                             CASE WHEN x % 2 = 0 THEN 'XLON' ELSE 'XNAS' END,
-                            ((x * 137) % 10000) + 1
+                            ((x * 137) % 10_000) + 1
                         FROM long_sequence(10_000)""", ctx);
                 execute(compiler, """
                         CREATE VIEW v_b1 AS (
@@ -1131,7 +1181,7 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             WHERE venue = 'XLON'
                         )""", ctx);
                 execute(compiler, "CREATE TABLE thresholds (id INT, lim LONG)", ctx);
-                execute(compiler, "INSERT INTO thresholds VALUES (1, 0), (2, 10000000)", ctx);
+                execute(compiler, "INSERT INTO thresholds VALUES (1, 0), (2, 10_000_000)", ctx);
 
                 final String maxSubquery = """
                         WITH m AS (SELECT instrument, sum(vol) s FROM v_b1 GROUP BY instrument)

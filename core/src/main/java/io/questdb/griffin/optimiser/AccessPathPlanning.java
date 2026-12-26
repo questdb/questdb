@@ -43,6 +43,7 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.DomainReadPlan;
 import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillPlan;
@@ -63,8 +64,11 @@ import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.griffin.plan.logical.SetOperationKind;
+import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortKeys;
+import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.griffin.plan.logical.WindowJoinPlan;
@@ -929,6 +933,32 @@ final class AccessPathPlanning implements Mutable {
      * {@link OperatorPlanning#requiresInputTimestamp} decides from {@code isTimestampRequired}, the requirement of the
      * node's consumer, then the operators of the node.
      */
+    private static boolean isAscendingTimestampSort(SortPlan sort) {
+        if (sort.getColumnIds().size() != 1
+                || sort.getDirections().getQuick(0) != SortDirection.ASCENDING
+                || sort.getNullPlacement(0) != null) {
+            return false;
+        }
+        int columnId = sort.getColumnIds().getQuick(0);
+        LogicalPlan plan = sort.getChild();
+        while (true) {
+            if (plan instanceof ProjectPlan project) {
+                final int index = project.getOutput().getColumnIndexById(columnId);
+                if (index < 0 || !(project.getExpressions().getQuick(index) instanceof ColumnExpression column) || !column.isDirectReference()) {
+                    return false;
+                }
+                columnId = column.getColumnId();
+                plan = project.getChild();
+            } else if (plan instanceof FilterPlan || plan instanceof FillPlan) {
+                plan = plan.inputAt(0);
+            } else {
+                final OutputSchema output = plan.getOutput();
+                final int tsIndex = output.getTimestampIndex();
+                return tsIndex >= 0 && output.getColumnId(tsIndex) == columnId;
+            }
+        }
+    }
+
     private void walk(LogicalPlan plan, boolean isTimestampRequired) throws SqlException {
         walk(plan, isTimestampRequired, false);
     }
@@ -955,11 +985,13 @@ final class AccessPathPlanning implements Mutable {
             case HorizonJoinPlan horizon -> walkHorizon(horizon, isTimestampRequired);
             case GuardedReadPlan read -> walkGuardedRead(read, isTimestampRequired);
             case SampleByPlan sample ->
-                    walk(PlanToFactoryRules.sampleByBase(sample), operatorPlanning.requiresInputTimestamp(sample, 0, isTimestampRequired));
+                    walk(PlanToFactoryRules.sampleByBase(sample), operatorPlanning.requiresInputTimestamp(sample, 0, isTimestampRequired), isLimited);
             default -> {
                 final boolean childLimited = switch (plan) {
                     case LimitPlan _ -> true;
-                    case FillPlan _, FilterPlan _, ProjectPlan _ -> isLimited;
+                    case FillPlan _, FilterPlan _, ProjectPlan _, DistinctPlan _ -> isLimited;
+                    case SetOperationPlan setOp when setOp.getOperation() == SetOperationKind.UNION_ALL -> isLimited;
+                    case SortPlan sort when isAscendingTimestampSort(sort) -> isLimited;
                     default -> false;
                 };
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {

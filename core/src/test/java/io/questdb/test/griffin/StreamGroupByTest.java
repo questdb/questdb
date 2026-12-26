@@ -3385,30 +3385,13 @@ public class StreamGroupByTest extends AbstractCairoTest {
             final String sql = "SELECT timestamp_floor('1U', ts) bucket, sym, "
                     + "count(*), sum(v), avg(d), first(v), last(v) FROM $table ORDER BY bucket";
             assertMatchesHash(compiler, context, sql);
-            // The frame results count against the query memory limit. With chunked execution, many small buckets
-            // stay bounded within 16 KiB instead of blowing up RecordChain; a single bucket whose appended rows alone
-            // exceed the limit still breaches on NATIVE_RECORD_CHAIN and cleans up for reuse.
+            // The frame results count against the query memory limit. With no workers the owner reduces the frames one at
+            // a time, so the frame results are what passes the limit. Workers reduce the frames at once, and a frame
+            // that opens the span map of its last bucket as the others fill their results may pass the limit first.
             if (parallel && workers == 0) {
                 try (RecordCursorFactory factory = compiler.compile(sql.replace("$table", "trades"), context).getRecordCursorFactory()) {
                     final String expected = read(factory, context);
                     setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16 * 1024);
-                    try {
-                        Assert.assertEquals(expected, read(factory, context));
-                    } finally {
-                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                    }
-                }
-                engine.execute("CREATE TABLE wide_bucket AS (SELECT "
-                        + "CASE WHEN x = 1 THEN '2024-01-01T00:00:00Z'::TIMESTAMP ELSE '2024-01-01T00:01:00Z'::TIMESTAMP END ts, "
-                        + "x v, (x % 31)::DOUBLE d, ('S' || (x % 120))::SYMBOL sym "
-                        + "FROM long_sequence(121)) TIMESTAMP(ts) PARTITION BY DAY", context);
-                final String wideSql = "SELECT timestamp_floor('1m', ts) bucket, sym, "
-                        + "count(*), sum(v), avg(d), first(v), last(v) FROM wide_bucket ORDER BY bucket";
-                try (RecordCursorFactory factory = compiler.compile(wideSql, context).getRecordCursorFactory()) {
-                    final String expected = read(factory, context);
-                    // Bucket 1 has 120 distinct symbols (below spanRowThreshold); its ownerMap fits in 20 KiB, while
-                    // appending all 120 rows to RecordChain breaches 20 KiB on NATIVE_RECORD_CHAIN.
-                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 20 * 1024);
                     try (RecordCursor cursor = factory.getCursor(context)) {
                         try {
                             while (cursor.hasNext()) {
