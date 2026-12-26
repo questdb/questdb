@@ -230,7 +230,6 @@ public class ViewCompilerJobTest extends AbstractViewTest {
             createTableWithRows("t");
             createView("v1", "SELECT * FROM t");
             createView("v2", "SELECT * FROM v1");
-            drainViewQueue();
 
             execute("RENAME TABLE t TO t_away");
             drainWalQueue();
@@ -287,10 +286,7 @@ public class ViewCompilerJobTest extends AbstractViewTest {
         final String errorInvalidRecordRE = " (E|ERROR) \\S+ " + invalidRecordRE;
 
         assertMemoryLeak(() -> {
-            setCurrentMicros(CREATE_MICROS);
-            createTableWithRows("t");
-            createView("v", "SELECT * FROM t");
-            drainViewQueue();
+            createTableWithRowsAndView();
 
             execute("RENAME TABLE t TO t_away");
             drainWalQueue();
@@ -298,16 +294,7 @@ public class ViewCompilerJobTest extends AbstractViewTest {
 
             setCurrentMicros(ALTER_MICROS);
             resetViewStateAwaitingInitialCompile("v");
-
-            final ViewState viewState = engine.getViewStateStore().getViewState(engine.verifyTableName("v"));
-            Assert.assertNotNull(viewState);
-            viewState.lockForRead();
-            try {
-                Assert.assertTrue(viewState.isAwaitingInitialCompile());
-                Assert.assertFalse(viewState.isInvalid());
-            } finally {
-                viewState.unlockAfterRead();
-            }
+            assertViewStateFlags("v", true, false);
 
             final LogCapture capture = new LogCapture();
             capture.start();
@@ -316,12 +303,7 @@ public class ViewCompilerJobTest extends AbstractViewTest {
                 engine.enqueueCompileView(engine.verifyTableName("v"));
                 drainViewQueue();
                 assertViewInvalid("v", "table does not exist [table=t]");
-                viewState.lockForRead();
-                try {
-                    Assert.assertFalse(viewState.isAwaitingInitialCompile());
-                } finally {
-                    viewState.unlockAfterRead();
-                }
+                assertViewStateFlags("v", false, true);
                 capture.drain();
                 assertEquals(1, capture.countLoggedRE(invalidRecordRE));
                 assertEquals(0, capture.countLoggedRE(errorInvalidRecordRE));
@@ -368,10 +350,7 @@ public class ViewCompilerJobTest extends AbstractViewTest {
         final String errorInvalidRecordRE = " (E|ERROR) \\S+ " + invalidRecordRE;
 
         assertMemoryLeak(() -> {
-            setCurrentMicros(CREATE_MICROS);
-            createTableWithRows("t");
-            createView("v", "SELECT * FROM t");
-            drainViewQueue();
+            createTableWithRowsAndView();
 
             execute("RENAME TABLE t TO t_away");
             drainWalQueue();
@@ -388,15 +367,7 @@ public class ViewCompilerJobTest extends AbstractViewTest {
             capture.start();
             try {
                 drainViewQueue();
-                final ViewState viewState = engine.getViewStateStore().getViewState(engine.verifyTableName("v"));
-                Assert.assertNotNull(viewState);
-                viewState.lockForRead();
-                try {
-                    Assert.assertTrue(viewState.isAwaitingInitialCompile());
-                    Assert.assertFalse(viewState.isInvalid());
-                } finally {
-                    viewState.unlockAfterRead();
-                }
+                assertViewStateFlags("v", true, false);
 
                 // Real compile at ALTER_MICROS still sees isAwaitingInitialCompile == true and logs at INFO.
                 engine.enqueueCompileView(engine.verifyTableName("v"));
@@ -417,10 +388,7 @@ public class ViewCompilerJobTest extends AbstractViewTest {
         final String errorInvalidRecordRE = " (E|ERROR) \\S+ " + invalidRecordRE;
 
         assertMemoryLeak(() -> {
-            setCurrentMicros(CREATE_MICROS);
-            createTableWithRows("t");
-            createView("v", "SELECT * FROM t");
-            drainViewQueue();
+            createTableWithRowsAndView();
 
             setCurrentMicros(ALTER_MICROS);
             resetViewStateAwaitingInitialCompile("v");
@@ -431,15 +399,7 @@ public class ViewCompilerJobTest extends AbstractViewTest {
                 // Base table is already present: first compile succeeds and clears the awaiting flag.
                 engine.enqueueCompileView(engine.verifyTableName("v"));
                 drainViewQueue();
-                final ViewState viewState = engine.getViewStateStore().getViewState(engine.verifyTableName("v"));
-                Assert.assertNotNull(viewState);
-                viewState.lockForRead();
-                try {
-                    Assert.assertFalse(viewState.isAwaitingInitialCompile());
-                    Assert.assertFalse(viewState.isInvalid());
-                } finally {
-                    viewState.unlockAfterRead();
-                }
+                assertViewStateFlags("v", false, false);
                 capture.drain();
                 assertEquals(0, capture.countLoggedRE(errorInvalidRecordRE));
 
@@ -912,10 +872,7 @@ public class ViewCompilerJobTest extends AbstractViewTest {
         final String errorInvalidRecordRE = " (E|ERROR) \\S+ " + invalidRecordRE;
 
         assertMemoryLeak(() -> {
-            setCurrentMicros(CREATE_MICROS);
-            createTableWithRows("t");
-            createView("v", "SELECT * FROM t");
-            drainViewQueue();
+            createTableWithRowsAndView();
 
             execute("RENAME TABLE t TO t_away");
             drainWalQueue();
@@ -939,16 +896,7 @@ public class ViewCompilerJobTest extends AbstractViewTest {
 
             store.removeViewState(viewToken);
             store.createViewState(viewDefinition);
-
-            final ViewState viewState = store.getViewState(viewToken);
-            Assert.assertNotNull(viewState);
-            viewState.lockForRead();
-            try {
-                Assert.assertFalse(viewState.isAwaitingInitialCompile());
-                Assert.assertFalse(viewState.isInvalid());
-            } finally {
-                viewState.unlockAfterRead();
-            }
+            assertViewStateFlags("v", false, false);
 
             final LogCapture capture = new LogCapture();
             capture.start();
@@ -1685,6 +1633,22 @@ public class ViewCompilerJobTest extends AbstractViewTest {
             viewState.unlockAfterRead();
         }
         TestUtils.assertContains(reason, expectedReasonFragment);
+    }
+
+    private static void assertViewStateFlags(
+            String viewName,
+            boolean isExpectedAwaitingInitialCompile,
+            boolean isExpectedInvalid
+    ) {
+        final ViewState viewState = engine.getViewStateStore().getViewState(engine.verifyTableName(viewName));
+        Assert.assertNotNull(viewState);
+        viewState.lockForRead();
+        try {
+            Assert.assertEquals(isExpectedAwaitingInitialCompile, viewState.isAwaitingInitialCompile());
+            Assert.assertEquals(isExpectedInvalid, viewState.isInvalid());
+        } finally {
+            viewState.unlockAfterRead();
+        }
     }
 
     // a line of assertCompilerTasks(): the name of the table or view, the update timestamp, and
