@@ -794,6 +794,9 @@ final class SampleByFactoryGenerator {
             @Nullable PreparedFilter stolenFilter,
             SqlExecutionContext executionContext
     ) throws SqlException {
+        if (plan.getAlgorithm() == SampleByPlan.Algorithm.STREAM_GROUP_BY) {
+            return aggregateGenerator.generateStreamSampleBy(frame, plan, base, stolenFilter, executionContext);
+        }
         final int mark = frame.markResources();
         frame.own(base);
         try {

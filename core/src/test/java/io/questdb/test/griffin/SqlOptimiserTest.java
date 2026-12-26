@@ -91,13 +91,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             Project
                               columns: [x1, sum]
                               Aggregate
-                                keys: [x1]
-                                values: [sum(x1) AS sum]
-                                Project
-                                  columns: [x AS x1]
-                                  Scan
-                                    table: y
-                                    columns: [x]
+                                keys: [x AS x1]
+                                values: [sum(x) AS sum]
+                                Scan
+                                  table: y
+                                  columns: [x]
                             """);
             assertQuery(query)
                     .noLeakCheck()
@@ -123,13 +121,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             Project
                               columns: [concat, x1, sum]
                               Aggregate
-                                keys: [concat(lpad(cast(x1, STRING), 5)) AS concat, x1]
-                                values: [sum(x1) AS sum]
-                                Project
-                                  columns: [x AS x1]
-                                  Scan
-                                    table: y
-                                    columns: [x]
+                                keys: [concat(lpad(cast(x, STRING), 5)) AS concat, x AS x1]
+                                values: [sum(x) AS sum]
+                                Scan
+                                  table: y
+                                  columns: [x]
                             """);
             assertQuery(query)
                     .noLeakCheck()
@@ -157,13 +153,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             Project
                               columns: [concat(lpad(cast(x1, STRING), 5)) AS concat, x1]
                               Aggregate
-                                keys: [x1]
+                                keys: [x AS x1]
                                 values: []
-                                Project
-                                  columns: [x AS x1]
-                                  Scan
-                                    table: y
-                                    columns: [x]
+                                Scan
+                                  table: y
+                                  columns: [x]
                             """);
             assertQuery(query)
                     .noLeakCheck()
@@ -192,13 +186,11 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             Project
                               columns: [x1, sum, max]
                               Aggregate
-                                keys: [X1 AS x1]
-                                values: [sum(X1) AS sum, max(X1) AS max]
-                                Project
-                                  columns: [x AS X1]
-                                  Scan
-                                    table: y
-                                    columns: [x]
+                                keys: [x AS x1]
+                                values: [sum(x) AS sum, max(x) AS max]
+                                Scan
+                                  table: y
+                                  columns: [x]
                             """);
             assertQuery(query)
                     .noLeakCheck()
@@ -226,12 +218,10 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                               columns: [sum]
                               Aggregate
                                 keys: []
-                                values: [sum(x1) AS sum]
-                                Project
-                                  columns: [x AS x1]
-                                  Scan
-                                    table: y
-                                    columns: [x]
+                                values: [sum(x) AS sum]
+                                Scan
+                                  table: y
+                                  columns: [x]
                             """);
             assertQuery(query)
                     .noLeakCheck()
@@ -8447,14 +8437,14 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
                             Sample By Fill
                               stride: '1d'
                               fill: null
-                                Sample By
-                                  fill: none
+                                Async JIT Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1d',ts)]
                                   values: [avg(x)]
-                                    Async JIT Filter workers: 1
-                                      filter: 4>=x
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: fromto
+                                  filter: 4>=x
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: fromto
                             """);
         });
     }
@@ -8476,6 +8466,7 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
         //    factory (the new SampleByFillRecordCursorFactory fast-path
         //    handles direct-table FROM/TO + FILL), so subquery + FROM/TO +
         //    FILL was the only path that surfaced the cursor-reuse bug.
+        //    The sub-query orders its rows to stay on that cursor.
         //
         // assertQueryNoLeakCheck drives factory.getCursor() twice via
         // assertFactoryCursor, which is what surfaces fix 2.
@@ -8483,11 +8474,12 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             execute(SampleByTest.FROM_TO_DDL);
             assertQuery("""
                     SELECT ts, avg(x) FROM (
-                      SELECT ts, x FROM fromto WHERE x <= 4
+                      SELECT ts, x FROM fromto WHERE x <= 4 ORDER BY ts
                     ) timestamp(ts) SAMPLE BY 1h FROM '2018-01-01T00:00:00' TO '2018-01-01T03:00:00' FILL(NULL)""")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
+                    .withPlanContaining("Sample By\n")
                     .returns("""
                             ts\tavg
                             2018-01-01T00:00:00.000000Z\t1.5

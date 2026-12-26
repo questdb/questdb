@@ -13363,15 +13363,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select k, max(ts) from ( select ts, l as k, i from a where l::short<i ) where k < 0 ")
                 .ddl("create table a ( i int, l long, ts timestamp) timestamp(ts) ;")
                 .assertsPlan("""
-                        GroupBy vectorized: false
+                        Async JIT Group By workers: 1
                           keys: [k]
                           values: [max(ts)]
-                            SelectedRecord
-                                Async JIT Filter workers: 1
-                                  filter: (l::short<i and l<0)
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: a
+                          filter: (l::short<i and l<0)
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: a
                         """);
     }
 

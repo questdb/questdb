@@ -218,6 +218,6 @@ public final class SampleByPlan extends GroupingPlan {
      * in the SAMPLE BY cursor, without a fill or filling keyless buckets with constants.
      */
     public enum Algorithm {
-        FILL_NONE, FILL_VALUE, FIRST_LAST_INDEX, INTERPOLATE
+        FILL_NONE, FILL_VALUE, FIRST_LAST_INDEX, INTERPOLATE, STREAM_GROUP_BY
     }
 }

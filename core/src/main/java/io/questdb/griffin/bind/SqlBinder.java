@@ -1071,7 +1071,11 @@ public final class SqlBinder implements Mutable {
         }
         if (source.getNestedModel() != null) {
             validateTimestampOffsetUnit(source, ctx.functionFactoryCache);
-            return bindTimestamp(bindQuery(source.getNestedModel(), executionContext), source);
+            final LogicalPlan nested = bindQuery(source.getNestedModel(), executionContext);
+            if (nested instanceof ProjectPlan && LogicalPlans.skipProjects(nested) instanceof LatestByPlan latest) {
+                latest.setSubQueryOutput(true);
+            }
+            return bindTimestamp(nested, source);
         } else if (source.getTableNameExpr() != null && source.getTableNameExpr().type == ExpressionNode.FUNCTION) {
             return bindTimestamp(bindFunctionSource(source.getTableNameExpr(), executionContext), source);
         } else {

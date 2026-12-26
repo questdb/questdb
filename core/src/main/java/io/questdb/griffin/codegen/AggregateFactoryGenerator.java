@@ -815,6 +815,80 @@ public final class AggregateFactoryGenerator {
     }
 
     /**
+     * Builds the forward parallel stream GROUP BY for an unkeyed calendar-aligned SAMPLE BY, see
+     * {@link SampleByPlan.Algorithm#STREAM_GROUP_BY}. Handles both outputs that read the bucket timestamp and outputs
+     * whose unread bucket key column pruning dropped. Consumes the input on entry, including on failure; the frame
+     * frees the stolen filter on failure.
+     */
+    RecordCursorFactory generateStreamSampleBy(
+            GenerationFrame frame,
+            SampleByPlan plan,
+            RecordCursorFactory base,
+            @Nullable PreparedFilter stolenFilter,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        assert plan.getAlgorithm() == SampleByPlan.Algorithm.STREAM_GROUP_BY;
+        assert plan.getPreAggregation() != null && plan.getPreAggregation().isParallel();
+        final int mark = frame.markResources();
+        frame.own(base);
+        try {
+            final OutputSchema input = plan.getChild().getOutput();
+            final OutputSchema output = plan.getOutput();
+            final RecordMetadata baseMetadata = base.getMetadata();
+            final ObjList<BoundExpression> keys = plan.getGroupingExpressions();
+            final ObjList<FunctionExpression> calls = plan.getAggregates();
+            assert keys.size() == 0 || (keys.size() == 1 && plan.getBucketKeyIndex() == 0);
+            final boolean hasBucketKey = keys.size() == 1;
+
+            final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+            final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+            final ListColumnFilter columnFilter = new ListColumnFilter();
+            final ObjList<GroupByFunction> aggregates = new ObjList<>(calls.size());
+            final ObjList<Function> recordFunctions = frame.ownList(new ObjList<>(output.getColumnCount()));
+            instantiateAggregates(plan, input, baseMetadata, functionInstantiator, executionContext, aggregates, recordFunctions, valueTypes);
+
+            final ObjList<Function> keyFunctions = frame.ownList(new ObjList<>(1));
+            final Function bucket = functionInstantiator.instantiate(plan.getBucket(), input, baseMetadata, executionContext);
+            keyFunctions.add(bucket);
+            keyTypes.add(bucket.getType());
+
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            if (hasBucketKey) {
+                recordFunctions.setQuick(0, GroupByUtils.createColumnFunction(null, valueTypes.getColumnCount() + 1, bucket.getType(), -1));
+                metadata.add(new TableColumnMetadata(Chars.toString(output.getColumnName(0)), bucket.getType()));
+                metadata.setTimestampIndex(0);
+            }
+            for (int i = 0, n = calls.size(); i < n; i++) {
+                final String name = Chars.toString(output.getColumnName(keys.size() + i));
+                metadata.add(TableColumnMetadata.ofFunction(name, aggregates.getQuick(i)));
+            }
+
+            final int workerCount = ParallelWorkers.count(executionContext);
+            final ObjList<ObjList<GroupByFunction>> workerAggregates = frame.ownWorkers(ParallelWorkers.cloneAggregates(
+                    functionInstantiator, calls, input, baseMetadata, aggregates, workerCount, executionContext
+            ));
+            final ObjList<BoundExpression> bucketExpressions = frame.expressions;
+            bucketExpressions.clear();
+            bucketExpressions.add(plan.getBucket());
+            final ObjList<ObjList<Function>> workerKeys = frame.ownWorkers(functionInstantiator.instantiateWorkerFunctions(
+                    bucketExpressions, input, baseMetadata, keyFunctions, workerCount, executionContext
+            ));
+            final AsyncFilterResources filterResources = frame.own(ParallelWorkers.prepareFilter(
+                    frame, filterGenerator, stolenFilter, base, true, -1, executionContext
+            ));
+            frame.commitResources(mark);
+            return generateStreamGroupBy(
+                    base, metadata, columnFilter, keyTypes, valueTypes, 0,
+                    aggregates, workerAggregates, keyFunctions, workerKeys,
+                    recordFunctions, filterResources, true, false, executionContext
+            );
+        } catch (Throwable th) {
+            frame.releaseResources(mark, th);
+            throw th;
+        }
+    }
+
+    /**
      * Builds the DISTINCT as operator planning records it, see {@link DistinctPlan#getAlgorithm}; the hash one stops at
      * the LIMIT over it, {@code limitAdvice}, when one is given. Frees the input when the time-series one, which reads
      * earlier rows of the current timestamp back by row id, gets an input without random access or a designated

@@ -3309,13 +3309,28 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
     public void testSampleByFillOverPatternFilteredSubQueryWithExplicitTimestamp() throws Exception {
         assertMemoryLeak(() -> {
             createTimeSeriesJoinFixture();
-            assertQuery("SELECT ts, count() FROM (SELECT * FROM t WHERE sym LIKE 'a%') timestamp(ts) SAMPLE BY 1d FILL(LINEAR)")
+            final String sql = "SELECT ts, count() FROM (SELECT * FROM t WHERE sym LIKE 'a%') timestamp(ts) SAMPLE BY 1d FILL(LINEAR)";
+            final String expected = "ts\tcount\n" +
+                    "2024-01-01T00:00:00.000000Z\t2\n" +
+                    "2024-01-02T00:00:00.000000Z\t2\n";
+            // With parallel GROUP BY enabled, the redundant timestamp(ts) projection merges away and
+            // pre-aggregation steals the pattern filter, matching the direct table query above.
+            assertQuery(sql)
+                    .noLeakCheck()
                     .timestamp("ts")
                     .expectSize()
-                    .withPlanContaining("AdaptiveSymbolPattern")
-                    .returns("ts\tcount\n" +
-                            "2024-01-01T00:00:00.000000Z\t2\n" +
-                            "2024-01-02T00:00:00.000000Z\t2\n");
+                    .returns(expected);
+            sqlExecutionContext.setParallelGroupByEnabled(false);
+            try {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .withPlanContaining("AdaptiveSymbolPattern")
+                        .returns(expected);
+            } finally {
+                sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
+            }
         });
     }
 

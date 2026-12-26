@@ -1859,6 +1859,12 @@ public class CreateMatViewTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .fails(141, "SAMPLE BY in a materialized view requires a constant offset and time zone");
             assertNull(getMatViewDefinition("test"));
+
+            final String tableSql = "create materialized view test as (select ts, avg(v) avg from " + TABLE1 + " sample by 1h align to calendar time zone $1)";
+            assertQuery(tableSql)
+                    .noLeakCheck()
+                    .fails(tableSql.indexOf("1h"), "non-deterministic function cannot be used in materialized view: timestamp_floor_utc");
+            assertNull(getMatViewDefinition("test"));
         });
     }
 

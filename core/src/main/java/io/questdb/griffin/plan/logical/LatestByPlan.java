@@ -31,6 +31,7 @@ public final class LatestByPlan extends ForwardingPlan {
     public static final ObjectFactory<LatestByPlan> FACTORY = LatestByPlan::new;
     private final IntList keyColumnIds = new IntList();
     private Algorithm algorithm;
+    private boolean isSubQueryOutput;
     private boolean isTimestampOrderInherited;
     private int timestampColumnId = -1;
 
@@ -39,6 +40,7 @@ public final class LatestByPlan extends ForwardingPlan {
         super.clear();
         keyColumnIds.clear();
         algorithm = null;
+        isSubQueryOutput = false;
         isTimestampOrderInherited = false;
         timestampColumnId = -1;
     }
@@ -60,6 +62,10 @@ public final class LatestByPlan extends ForwardingPlan {
         return timestampColumnId;
     }
 
+    public boolean isSubQueryOutput() {
+        return isSubQueryOutput;
+    }
+
     public boolean isTimestampOrderInherited() {
         return isTimestampOrderInherited;
     }
@@ -74,6 +80,10 @@ public final class LatestByPlan extends ForwardingPlan {
         this.algorithm = algorithm;
     }
 
+    public void setSubQueryOutput(boolean isSubQueryOutput) {
+        this.isSubQueryOutput = isSubQueryOutput;
+    }
+
     public void setTimestampOrderInherited(boolean isTimestampOrderInherited) {
         this.isTimestampOrderInherited = isTimestampOrderInherited;
     }
@@ -82,6 +92,7 @@ public final class LatestByPlan extends ForwardingPlan {
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
         visitor.fact("algorithm", algorithm);
+        visitor.fact("isSubQueryOutput", isSubQueryOutput);
         visitor.fact("isTimestampOrderInherited", isTimestampOrderInherited);
     }
 

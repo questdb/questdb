@@ -304,7 +304,7 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
                         SELECT ts, sum(v) s FROM (SELECT * FROM ends ORDER BY ts) TIMESTAMP(ts) SAMPLE BY 1m
                     )
                     """)
-                    .noRandomAccess()
+                    .expectSize()
                     .returns("""
                             t\ts
                             null\t3
@@ -596,7 +596,7 @@ public class TimestampFloorCeilRangeTest extends AbstractCairoTest {
                 }
             }
             final String query = "SELECT ts::LONG t, s FROM (SELECT ts, sum(v) s FROM (SELECT * FROM ends ORDER BY ts) TIMESTAMP(ts) SAMPLE BY " + sampleBy;
-            assertQuery(query + ")").noLeakCheck().noRandomAccess().returns(unfilled);
+            assertQuery(query + ")").noLeakCheck().expectSize().returns(unfilled);
             final String fillQuery = query.replace(" ALIGN", " FILL(NULL) ALIGN") + (sampleBy.contains("ALIGN") ? ")" : " FILL(NULL))");
             if (filledRows[0].startsWith("null")) {
                 // a filled grid has no place for a bucket that starts below the range
