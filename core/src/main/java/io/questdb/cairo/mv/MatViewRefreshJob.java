@@ -1544,15 +1544,18 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 viewSeqTracker.recordNoReadOnlyPartition(viewReader.getSeqTxn());
                 return null;
             }
-            final TimestampDriver.TimestampCeilMethod viewPartitionCeilMethod = ColumnType.getTimestampDriver(viewTimestampType)
-                    .getPartitionCeilMethod(viewReader.getPartitionedBy());
+            final TimestampDriver viewDriver = ColumnType.getTimestampDriver(viewTimestampType);
+            final TimestampDriver.TimestampCeilMethod viewPartitionCeilMethod = viewDriver.getPartitionCeilMethod(viewReader.getPartitionedBy());
             // A view is a WAL table, which is always partitioned by time.
             assert viewPartitionCeilMethod != null;
             viewState.recordSealedZone(
                     viewPartitionCeilMethod.ceil(txFile.getPartitionTimestampByIndex(newestReadOnlyIndex)),
                     viewReader.getSeqTxn()
             );
-            for (int i = 0; i <= newestReadOnlyIndex; i++) {
+            // The last partition, or part of a split partition, that starts at or before the start of the first bucket, or
+            // the view's first one. Those before it end by then, so no bucket the refresh recomputes starts in them.
+            final int firstIndex = Math.max(0, viewReader.getPartitionIndexByTimestamp(viewDriver.from(iteratorMinTs, driver.getTimestampType())));
+            for (int i = firstIndex; i <= newestReadOnlyIndex; i++) {
                 if (!txFile.isPartitionReadOnly(i)) {
                     continue;
                 }

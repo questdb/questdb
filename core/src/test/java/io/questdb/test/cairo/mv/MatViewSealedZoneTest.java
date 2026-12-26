@@ -178,6 +178,9 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     private static final AtomicReference<Runnable> onViewReaderOpened = new AtomicReference<>();
     // The failure that the next engine.getReader() of a view throws, or null, see SealedZoneEngine.
     private static final AtomicReference<Supplier<CairoException>> viewReaderFailure = new AtomicReference<>();
+    // How many read-only flags of partitions the callers of engine.getReader() for a view read from the reader, or -1 while
+    // no test counts them, see FlagCountingReader.
+    private static final AtomicInteger viewReaderFlagReads = new AtomicInteger(-1);
     // The calls of engine.getReader() for a view, the failed ones included, see SealedZoneEngine.
     private static final AtomicInteger viewReaderOpens = new AtomicInteger();
     private static volatile String sealableViewName;
@@ -211,6 +214,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         beforeTableReaderOpened.set(null);
         onViewReaderOpened.set(null);
         viewReaderFailure.set(null);
+        viewReaderFlagReads.set(-1);
         super.setUp();
         // wal_transactions() reports the timestamp range and the row count of a transaction only from the chunked
         // sequencer log
@@ -2833,6 +2837,47 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRefreshIntoSealedZoneStartsAtItsFirstBucket() throws Exception {
+        // A view of 100 hours, partitioned by hour and sealed but for the last two. A late batch has a row at the last
+        // timestamp of the newest sealed hour and one at the first timestamp after it, and the refresh writes the latter
+        // alone. It reads the read-only flags of the last three hours to find where the sealed zone ends, and then the one
+        // of the hour that its first bucket starts in, to leave that hour out, but none of the 97 before it. That bucket
+        // starts at the first timestamp of the hour, or with SAMPLE BY 30m in the middle of the hour.
+        assertMemoryLeak(() -> {
+            for (String bucket : new String[]{"1h", "30m"}) {
+                createBase();
+                execute("CREATE MATERIALIZED VIEW v AS (" + VIEW_SQL.replace("1h", bucket) + ") PARTITION BY HOUR");
+                execute("INSERT INTO base SELECT 'a', x, timestamp_sequence('2024-01-01', 3_600_000_000L) FROM long_sequence(100)");
+                drainWalAndMatViewQueues();
+                final LocalDateTime firstHour = LocalDateTime.parse("2024-01-01T00:00:00");
+                for (int i = 0; i < 98; i++) {
+                    appendPartitionEvent("v", SEAL_TXN_TYPE, ts(firstHour.plusHours(i)));
+                }
+                drainWalQueue();
+                assertQuery("SELECT readOnly, count() FROM table_partitions('v') ORDER BY readOnly")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                readOnly\tcount
+                                false\t2
+                                true\t98
+                                """);
+
+                assertRefreshReadsFlags(
+                        "INSERT INTO base VALUES ('a', 0.5, '" + tsLiteral(ts("2024-01-05T02:00:00") - 1) + "'), ('b', 0.5, '2024-01-05T02:00:00')",
+                        4,
+                        walTxn("2024-01-05T02:00:00", 2)
+                );
+                assertViewValid("v");
+                assertViewCaughtUp("v");
+                execute("DROP MATERIALIZED VIEW v");
+                execute("DROP TABLE base");
+                drainWalQueue();
+            }
+        });
+    }
+
+    @Test
     public void testRefreshLooksAgainAfterBusyViewReader() throws Exception {
         // Queries hold every pooled reader of the view while it builds and while a FULL refresh rebuilds it. No refresh
         // has looked for read-only partitions yet, so both ask for a reader, and both go on without one: the view
@@ -2907,6 +2952,22 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             assertSqlEquals("price_1h ORDER BY ts, sym", "(" + VIEW_SQL + ") ORDER BY ts, sym");
             assertViewValid("price_1h");
             assertViewCaughtUp("price_1h");
+        });
+    }
+
+    @Test
+    public void testRefreshOfSplitDayStartsAtSealedLastPart() throws Exception {
+        // 2024-01-01 is split right after 20:00, and its last part is sealed. The refresh of a late row in that part
+        // writes nothing. It reads the read-only flags of the two days after the split one and of the sealed part to find
+        // where the sealed zone ends, and then the one of that part again to leave it out, but not the first part's.
+        assertMemoryLeak(() -> {
+            final long splitPartTimestamp = createViewWithSplitPartition();
+            appendPartitionEvent("v", SEAL_TXN_TYPE, splitPartTimestamp);
+            drainWalQueue();
+            assertRefreshReadsFlags("INSERT INTO base VALUES ('x', 21.0, '2024-01-01T21:00:30.000000Z')", 4, "");
+            assertSqlEquals("v", "SELECT * FROM base WHERE ts != '2024-01-01T21:00:30'");
+            assertViewValid("v");
+            assertViewCaughtUp("v");
         });
     }
 
@@ -4902,6 +4963,14 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         assertViewCaughtUp("price_1h");
     }
 
+    // As assertRefresh(), for a refresh of view v that opens the view's reader once: asserts how many read-only flags of
+    // the view's partitions it reads there.
+    private void assertRefreshReadsFlags(String refreshTrigger, int expectedFlagReads, String expectedTxns) throws Exception {
+        viewReaderFlagReads.set(0);
+        assertRefresh("v", refreshTrigger, 1, expectedTxns);
+        Assert.assertEquals("read-only flags", expectedFlagReads, viewReaderFlagReads.getAndSet(-1));
+    }
+
     // Late base rows into 2024-01-02 and 2024-01-03, see insertLateRows(): their refresh opens the view's reader as
     // many times as expected, and writes the rows of both days in one transaction.
     private void assertRefreshWritesBothDays(int minute, int expectedViewReaderOpens) throws Exception {
@@ -5885,6 +5954,29 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         }
     }
 
+    // A reader outside of the pool that counts how many read-only flags of its partitions its caller reads, see
+    // viewReaderFlagReads.
+    private static class FlagCountingReader extends TableReader {
+        private final TxReader countingTxFile;
+
+        private FlagCountingReader(CairoEngine node, TableToken tableToken) {
+            super(OFF_POOL_READER_ID.getAndIncrement(), node.getConfiguration(), tableToken, node.getTxnScoreboardPool());
+            countingTxFile = new TxReader(node.getConfiguration().getFilesFacade()) {
+                @Override
+                public boolean isPartitionReadOnly(int i) {
+                    viewReaderFlagReads.incrementAndGet();
+                    return super.isPartitionReadOnly(i);
+                }
+            };
+            countingTxFile.loadAllFrom(super.getTxFile());
+        }
+
+        @Override
+        public TxReader getTxFile() {
+            return countingTxFile;
+        }
+    }
+
     // How many backfills of runSealedLayoutRound() the view took and refused, and how many of their checks opened a
     // reader of the view.
     private static class SealedLayoutCounts {
@@ -5976,7 +6068,7 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
             if (failure != null) {
                 throw failure.get();
             }
-            final TableReader reader = super.getReader(tableToken);
+            final TableReader reader = viewReaderFlagReads.get() < 0 ? super.getReader(tableToken) : new FlagCountingReader(this, tableToken);
             final Runnable onOpened = onViewReaderOpened.getAndSet(null);
             if (onOpened != null) {
                 onOpened.run();

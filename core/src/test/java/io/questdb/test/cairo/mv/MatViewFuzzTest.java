@@ -68,6 +68,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlParser;
+import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.mp.Job;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
@@ -3999,6 +4000,9 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
     // now, and the view has to keep the sealed one. The bucket is the first view's, since a chained view reads the one
     // that its parent keeps. The refresh of that row starts where the view's last refresh ended, so it would repair a
     // view that missed a refresh of the last batch, and hide that. So the views catch up with the last batch first.
+    // The WAL apply skips what a refresh writes into a sealed partition, so the view would keep its row even if that
+    // refresh did not leave the bucket out. So the view's WAL must get no row in the bucket. It can get rows elsewhere,
+    // from a FULL refresh that the refresh job thread took before.
     // No seal follows, so what the last look for a view's read-only partitions recorded must hold now: each view has a
     // sealed one, so its tracker must not say that there is none, and none may lie past the end of the sealed zone. The
     // refresh of that row reaches a sealed partition of the first view, so it looks, and the first view always has an
@@ -4009,8 +4013,18 @@ public class MatViewFuzzTest extends AbstractFuzzTest {
         }
         awaitViewsRefreshed(mvNamesAndSqls);
         final Map.Entry<Long, String> sealedRow = sealedPartitions.getQuick(0).rows.firstEntry();
+        final TableToken viewToken = engine.verifyTableName(mvNamesAndSqls[0]);
+        final long viewSeqTxn = engine.getTableSequencerAPI().lastTxn(viewToken);
         baseRowsReplay.insertRow(sealedRow.getKey(), Numbers.INT_NULL + 1);
         awaitViewsRefreshed(mvNamesAndSqls);
+        try (WalTxnRangeLoader loader = new WalTxnRangeLoader(configuration); Path path = new Path()) {
+            final LongList rowIntervals = new LongList();
+            Assert.assertTrue(loader.loadRowIntervals(engine, path, viewToken, rowIntervals, viewSeqTxn, engine.getTableSequencerAPI().lastTxn(viewToken)));
+            Assert.assertFalse(
+                    "the refresh of the late row wrote its sealed bucket [view=" + viewToken.getTableName() + ", ts=" + sealedRow.getKey() + ']',
+                    IntervalUtils.isInIntervals(rowIntervals, sealedRow.getKey())
+            );
+        }
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             final TreeMap<Long, String> sqlRows = readRowsByTimestamp(compiler, mvNamesAndSqls[1]);
             Assert.assertNotEquals("the late base row changed no sealed row", sealedRow.getValue(), sqlRows.get(sealedRow.getKey()));
