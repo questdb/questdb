@@ -34,6 +34,12 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TxReader;
+import io.questdb.cairo.idx.BitmapIndexUtils;
+import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetVersion;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
@@ -107,6 +113,105 @@ public class TableWriterReplacePartitionSlotTest extends AbstractCairoTest {
                 execute("DROP TABLE t");
                 execute("DROP TABLE staged");
                 drainWalQueue();
+            }
+        });
+    }
+
+    @Test
+    public void testForceReindexParquetKeepsWriterIndexKeyedAlteredColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            // Pre-10.0.0 Parquet files recorded column_id == writerIndex for ALTER COLUMN TYPE columns rather than
+            // originalWriterIndex. PartitionEncoder.populateFromTableReader writes that layout; FORCE REINDEX PARQUET
+            // must recognize the column instead of setting its column top to the partition row count.
+            execute("CREATE TABLE t (ts TIMESTAMP, x STRING, v LONG, k SYMBOL INDEX) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES"
+                    + " ('2020-01-01T01', 'a', 1, 'k0'),"
+                    + " ('2020-01-01T02', 'b', 2, 'k1'),"
+                    + " ('2020-01-01T03', 'a', 3, 'k0'),"
+                    + " ('2020-01-01T04', 'c', 4, 'k1'),"
+                    + " ('2020-01-02T01', 'a', 9, 'k0')");
+            execute("ALTER TABLE t ALTER COLUMN x TYPE SYMBOL");
+            execute("ALTER TABLE t ALTER COLUMN x ADD INDEX");
+            drainWalQueue();
+
+            final FilesFacade ff = configuration.getFilesFacade();
+            try (
+                    Path dst = new Path();
+                    PartitionDescriptor descriptor = new PartitionDescriptor();
+                    TableReader reader = getReader("t");
+                    TableWriter writer = getWriter("t")
+            ) {
+                final int xCol = reader.getMetadata().getColumnIndex("x");
+                Assert.assertNotEquals(
+                        reader.getMetadata().getColumnMetadata(xCol).getOriginalWriterIndex(),
+                        reader.getMetadata().getColumnMetadata(xCol).getWriterIndex()
+                );
+                final TxReader tx = reader.getTxFile();
+                final long partitionTimestamp = tx.getPartitionTimestampByIndex(0);
+                final long rowCount = tx.getPartitionSize(0);
+                final long nameTxn = writer.getTxn();
+                setPartitionPath(dst, writer.getTableToken(), partitionTimestamp, nameTxn);
+                final int dirLen = dst.size();
+                Assert.assertEquals(0, ff.mkdir(dst.$(), configuration.getMkDirMode()));
+
+                PartitionEncoder.populateFromTableReader(reader, descriptor, 0);
+                final long pmFd = ff.openRW(dst.trimTo(dirLen).concat(TableUtils.PARQUET_METADATA_FILE_NAME).$(), configuration.getWriterFileOpenOpts());
+                Assert.assertTrue(pmFd >= 0);
+                try {
+                    dst.trimTo(dirLen).concat(TableUtils.PARQUET_PARTITION_NAME).$();
+                    PartitionEncoder.encodeWithOptions(
+                            descriptor,
+                            dst,
+                            ParquetCompression.COMPRESSION_UNCOMPRESSED,
+                            true,
+                            false,
+                            0,
+                            0,
+                            ParquetVersion.PARQUET_VERSION_V1,
+                            0,
+                            0,
+                            PartitionEncoder.DEFAULT_BLOOM_FILTER_FPP,
+                            0.0,
+                            Files.toOsFd(pmFd),
+                            -1L,
+                            -1L
+                    );
+                } finally {
+                    ff.close(pmFd);
+                }
+                final long parquetFileSize = ff.length(dst.trimTo(dirLen).concat(TableUtils.PARQUET_PARTITION_NAME).$());
+                Assert.assertTrue(parquetFileSize > 0);
+                // Match pre-10.0.0 CONVERT PARTITION TO PARQUET, which kept the native partition's index files.
+                try (Path src = new Path()) {
+                    setPartitionPath(src, writer.getTableToken(), partitionTimestamp, tx.getPartitionNameTxn(0));
+                    final int srcDirLen = src.size();
+                    for (String colName : new String[]{"x", "k"}) {
+                        final long colNameTxn = writer.getColumnNameTxn(partitionTimestamp, writer.getMetadata().getColumnIndex(colName));
+                        Assert.assertEquals(0, ff.copy(
+                                BitmapIndexUtils.keyFileName(src.trimTo(srcDirLen), colName, colNameTxn),
+                                BitmapIndexUtils.keyFileName(dst.trimTo(dirLen), colName, colNameTxn)
+                        ));
+                        Assert.assertEquals(0, ff.copy(
+                                BitmapIndexUtils.valueFileName(src.trimTo(srcDirLen), colName, colNameTxn),
+                                BitmapIndexUtils.valueFileName(dst.trimTo(dirLen), colName, colNameTxn)
+                        ));
+                    }
+                }
+                writer.replacePartitionSlot(0, partitionTimestamp, nameTxn, rowCount, true, false, false, false, false, parquetFileSize, Long.MAX_VALUE, Long.MIN_VALUE);
+            }
+
+            assertQuery("SELECT v FROM t WHERE x = 'a' AND ts IN '2020-01-01' ORDER BY v")
+                    .noLeakCheck().withPlanContaining("Index").returns("v\n1\n3\n");
+
+            execute("ALTER TABLE t FORCE REINDEX PARQUET COLUMN k");
+            drainWalQueue();
+            assertQuery("SELECT v FROM t WHERE x = 'a' AND ts IN '2020-01-01' ORDER BY v")
+                    .noLeakCheck().withPlanContaining("Index").returns("v\n1\n3\n");
+            assertQuery("SELECT count() FROM t WHERE x = null AND ts IN '2020-01-01'")
+                    .noLeakCheck().expectSize().noRandomAccess().returns("count\n0\n");
+            try (TableWriter writer = getWriter("t")) {
+                final int xCol = writer.getMetadata().getColumnIndex("x");
+                Assert.assertEquals(0L, writer.getColumnTop(MicrosTimestampDriver.floor("2020-01-01"), xCol, 0));
             }
         });
     }

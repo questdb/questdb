@@ -14940,7 +14940,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 if (metadata.getColumnType(columnIndex) <= 0) {
                     continue;
                 }
-                final int parquetColumnIndex = findParquetColumnIndex(parquetMetaReader, columnIndex);
+                final int parquetColumnIndex = findQueriedParquetColumnIndex(parquetMetaReader, columnIndex);
                 if (parquetColumnIndex < 0) {
                     continue;
                 }
@@ -14961,7 +14961,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     continue;
                 }
                 final long columnTop = columnVersionWriter.getColumnTop(partitionTimestamp, columnIndex);
-                if (findParquetColumnIndex(parquetMetaReader, columnIndex) < 0) {
+                if (findQueriedParquetColumnIndex(parquetMetaReader, columnIndex) < 0) {
                     if (!staleOnly && columnTop >= 0 && columnTop != partitionRowCount) {
                         columnVersionWriter.upsertColumnTop(partitionTimestamp, columnIndex, partitionRowCount);
                         changed = true;
