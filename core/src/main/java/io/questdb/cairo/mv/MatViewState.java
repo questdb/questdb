@@ -36,6 +36,7 @@ import io.questdb.griffin.engine.table.SelectedRecord;
 import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
+import io.questdb.std.NativeMemoryBudget;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
@@ -219,6 +220,8 @@ public class MatViewState implements QuietCloseable {
     // enqueues the view's next incremental refresh, which increments it when it finishes. MatViewTimerJob
     // reads it to tell whether the refresh task it enqueued has left the queue.
     private final AtomicLong refreshSeq = new AtomicLong();
+    // Protected by this.latch.
+    private final MatViewSymbolTranslationCache symbolTranslationCache;
     private final MatViewTelemetryFacade telemetryFacade;
     // The sequencer txn up to which this node's WAL apply of the view has applied, or passed for good, every transaction
     // of the view's WAL, or -1: the WAL apply job raises it after each SQL transaction and definition event it finishes
@@ -454,8 +457,21 @@ public class MatViewState implements QuietCloseable {
             @NotNull MatViewDefinition viewDefinition,
             MatViewTelemetryFacade telemetryFacade
     ) {
+        this(viewDefinition, telemetryFacade, null, MatViewSymbolTranslationCache.DEFAULT_COLUMN_MAX_BYTES);
+    }
+
+    public MatViewState(
+            @NotNull MatViewDefinition viewDefinition,
+            MatViewTelemetryFacade telemetryFacade,
+            @Nullable NativeMemoryBudget symbolTranslationCacheBudget,
+            long symbolTranslationCacheColumnMaxBytes
+    ) {
         this.viewDefinition = viewDefinition;
         this.telemetryFacade = telemetryFacade;
+        this.symbolTranslationCache = new MatViewSymbolTranslationCache(
+                symbolTranslationCacheBudget,
+                symbolTranslationCacheColumnMaxBytes
+        );
         final long initialDefinitionSeqTxn = viewDefinition.getSqlDefinitionSeqTxn();
         this.columnMappingSummary = initialDefinitionSeqTxn < 0
                 ? VersionedColumnMappingSummary.INITIAL
@@ -1031,7 +1047,11 @@ public class MatViewState implements QuietCloseable {
         closed = true;
         if (tryLock()) {
             try {
-                cursorFactory = Misc.free(cursorFactory);
+                try {
+                    cursorFactory = Misc.free(cursorFactory);
+                } finally {
+                    symbolTranslationCache.close();
+                }
             } finally {
                 unlock();
             }
@@ -1391,6 +1411,16 @@ public class MatViewState implements QuietCloseable {
 
     public int getRegisteredTimerCount() {
         return registeredTimerCount;
+    }
+
+    public MatViewSymbolTranslationCache getSymbolTranslationCache() {
+        assert latch.get();
+        return symbolTranslationCache;
+    }
+
+    @TestOnly
+    public MatViewSymbolTranslationCache getSymbolTranslationCacheForTesting() {
+        return symbolTranslationCache;
     }
 
     // The view definition may change at any time as a result of ALTER MATERIALIZED VIEW SET REFRESH.
@@ -2023,6 +2053,7 @@ public class MatViewState implements QuietCloseable {
         assert latch.get();
         this.lastRefreshFinishTimestampUs = refreshTimestamp;
         markAsInvalid(errorMessage);
+        symbolTranslationCache.close();
         // Drop any pending transient-refresh backoff and the consecutive-failure counter: a view that
         // a non-retriable failure has just invalidated must not keep a stale retry deadline or count.
         // The view may have been deferred before this failure (e.g. it was re-driven by a base commit
@@ -2910,7 +2941,11 @@ public class MatViewState implements QuietCloseable {
         // discarded state's native factory is freed exactly once, off the teardown thread.
         if (closed && tryLock()) {
             try {
-                cursorFactory = Misc.free(cursorFactory);
+                try {
+                    cursorFactory = Misc.free(cursorFactory);
+                } finally {
+                    symbolTranslationCache.close();
+                }
             } finally {
                 unlock();
             }
@@ -2921,7 +2956,11 @@ public class MatViewState implements QuietCloseable {
         if (dropped && tryLock()) {
             try {
                 closed = true;
-                cursorFactory = Misc.free(cursorFactory);
+                try {
+                    cursorFactory = Misc.free(cursorFactory);
+                } finally {
+                    symbolTranslationCache.close();
+                }
             } finally {
                 unlock();
             }

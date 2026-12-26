@@ -32,10 +32,14 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.ListColumnFilter;
+import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.WriterRowUtils;
 import io.questdb.griffin.LoopingRecordToRowCopier;
 import io.questdb.griffin.RecordToRowCopier;
@@ -43,15 +47,19 @@ import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.table.SelectedRecord;
+import io.questdb.std.BitSet;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal256;
+import io.questdb.std.Hash;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256Acceptor;
 import io.questdb.std.Long256FromCharSequenceDecoder;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.ObjList;
 import io.questdb.std.Uuid;
+import io.questdb.std.str.HashCachingDirectString;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
@@ -108,7 +116,7 @@ public final class MatViewColumnMapping {
         final ColumnTypes fromTypes;
         final ColumnFilter toColumnFilter;
         final Record fromRecord;
-        if (copier instanceof MappedRecordToRowCopier mapped) {
+        if (copier instanceof MappedRecordToRowCopier mapped && mapped.projection != null) {
             fromTypes = mapped.fromTypes;
             toColumnFilter = mapped.viewColumnFilter;
             mapped.projection.of(record);
@@ -130,7 +138,7 @@ public final class MatViewColumnMapping {
      * Returns the query column that the copier reads at the given position.
      */
     public static int getQueryColumnIndex(RecordToRowCopier copier, int position) {
-        if (copier instanceof MappedRecordToRowCopier mapped) {
+        if (copier instanceof MappedRecordToRowCopier mapped && mapped.queryColumnIndexes != null) {
             return mapped.queryColumnIndexes.getQuick(position);
         }
         return position;
@@ -150,7 +158,7 @@ public final class MatViewColumnMapping {
      * Returns the view column that the copier writes at the given position.
      */
     public static int getViewColumnIndex(RecordToRowCopier copier, int position) {
-        if (copier instanceof MappedRecordToRowCopier mapped) {
+        if (copier instanceof MappedRecordToRowCopier mapped && mapped.viewColumnFilter != null) {
             return mapped.viewColumnFilter.getColumnIndexFactored(position);
         }
         return position;
@@ -175,6 +183,8 @@ public final class MatViewColumnMapping {
         assert !isPositional || queryColumnCount == TableUtils.compressColumnCount(viewMetadata);
         final IntList queryColumnIndexes = new IntList(queryColumnCount);
         final ListColumnFilter viewColumnFilter = new ListColumnFilter(queryColumnCount);
+        ObjList<SymbolColumnBinding> symbolBindings = null;
+        BitSet symbolViewWriterCols = null;
         // a positional copy writes every view column, so the slots past the last one it writes are dropped columns'
         boolean isIdentity = isPositional || queryColumnCount == viewMetadata.getColumnCount();
         int viewColumnIndex = -1;
@@ -192,6 +202,17 @@ public final class MatViewColumnMapping {
             queryColumnIndexes.add(i);
             // ListColumnFilter holds 1-based column indexes
             viewColumnFilter.add(viewColumnIndex + 1);
+            if (ColumnType.isSymbol(queryMetadata.getColumnType(i))
+                    && ColumnType.isSymbol(viewMetadata.getColumnType(viewColumnIndex))
+                    && queryMetadata.isSymbolTableStatic(i)) {
+                if (symbolBindings == null) {
+                    symbolBindings = new ObjList<>(2);
+                    symbolViewWriterCols = new BitSet();
+                }
+                final int writerCol = viewMetadata.getWriterIndex(viewColumnIndex);
+                symbolBindings.add(new SymbolColumnBinding(i, writerCol));
+                symbolViewWriterCols.set(writerCol);
+            }
         }
 
         // A materialized view always has a designated timestamp.
@@ -206,19 +227,115 @@ public final class MatViewColumnMapping {
         }
 
         if (isIdentity) {
-            return newIdentityCopier(asm, queryMetadata, viewMetadata, configuration);
+            if (symbolBindings == null) {
+                return newIdentityCopier(asm, queryMetadata, viewMetadata, configuration);
+            }
+            final ArrayColumnTypes nonSymbolFromTypes = new ArrayColumnTypes();
+            boolean hasNonSymbolColumns = false;
+            for (int i = 0; i < queryColumnCount; i++) {
+                final int fromType = queryMetadata.getColumnType(i);
+                if (i != viewTimestampIndex && !isTranslatedSymbolPair(queryMetadata, i, viewMetadata, i)) {
+                    nonSymbolFromTypes.add(fromType);
+                    if (!ColumnType.isNull(fromType)) {
+                        hasNonSymbolColumns = true;
+                    }
+                } else {
+                    nonSymbolFromTypes.add(ColumnType.NULL);
+                }
+            }
+            final RecordToRowCopier nonSymbolCopier = hasNonSymbolColumns
+                    ? newIdentityCopier(asm, nonSymbolFromTypes, viewMetadata, configuration)
+                    : null;
+            return new MappedRecordToRowCopier(
+                    nonSymbolCopier,
+                    null,
+                    null,
+                    null,
+                    symbolBindings,
+                    symbolViewWriterCols
+            );
         }
 
         final ArrayColumnTypes fromTypes = new ArrayColumnTypes();
+        final ArrayColumnTypes nonSymbolFromTypes = symbolBindings != null ? new ArrayColumnTypes() : null;
+        boolean hasNonSymbolColumns = false;
         for (int i = 0, n = queryColumnIndexes.size(); i < n; i++) {
-            fromTypes.add(queryMetadata.getColumnType(queryColumnIndexes.getQuick(i)));
+            final int qCol = queryColumnIndexes.getQuick(i);
+            final int vCol = viewColumnFilter.getColumnIndexFactored(i);
+            final int fromType = queryMetadata.getColumnType(qCol);
+            fromTypes.add(fromType);
+            if (nonSymbolFromTypes != null) {
+                if (vCol != viewTimestampIndex && !isTranslatedSymbolPair(queryMetadata, qCol, viewMetadata, vCol)) {
+                    nonSymbolFromTypes.add(fromType);
+                    if (!ColumnType.isNull(fromType)) {
+                        hasNonSymbolColumns = true;
+                    }
+                } else {
+                    nonSymbolFromTypes.add(ColumnType.NULL);
+                }
+            }
+        }
+        final RecordToRowCopier baseCopier;
+        if (nonSymbolFromTypes == null) {
+            baseCopier = RecordToRowCopierUtils.generateCopier(asm, fromTypes, viewMetadata, viewColumnFilter, configuration);
+        } else if (hasNonSymbolColumns) {
+            baseCopier = RecordToRowCopierUtils.generateCopier(asm, nonSymbolFromTypes, viewMetadata, viewColumnFilter, configuration);
+        } else {
+            baseCopier = null;
         }
         return new MappedRecordToRowCopier(
-                RecordToRowCopierUtils.generateCopier(asm, fromTypes, viewMetadata, viewColumnFilter, configuration),
+                baseCopier,
                 fromTypes,
                 queryColumnIndexes,
-                viewColumnFilter
+                viewColumnFilter,
+                symbolBindings,
+                symbolViewWriterCols
         );
+    }
+
+    /**
+     * Binds the copier's static SYMBOL-to-SYMBOL column pairs to the active cursor, WAL writer,
+     * and per-view translation cache. Call after the cursor has yielded its first row and
+     * {@link WalWriter#newRow(long)} has run any pending segment roll.
+     */
+    public static void prepareSymbolTranslation(
+            RecordToRowCopier copier,
+            RecordCursor cursor,
+            WalWriter walWriter,
+            MatViewSymbolTranslationCache cache
+    ) {
+        prepareSymbolTranslation(copier, cursor, walWriter, cache, null);
+    }
+
+    /**
+     * Binds the copier's static SYMBOL-to-SYMBOL column pairs to the active cursor, WAL writer,
+     * per-view translation cache, and optional per-refresh {@link MemoryTracker}. Call after the
+     * cursor has yielded its first row and {@link WalWriter#newRow(long)} has run any pending
+     * segment roll.
+     */
+    public static void prepareSymbolTranslation(
+            RecordToRowCopier copier,
+            RecordCursor cursor,
+            WalWriter walWriter,
+            MatViewSymbolTranslationCache cache,
+            @Nullable MemoryTracker memoryTracker
+    ) {
+        if (copier instanceof MappedRecordToRowCopier mapped && mapped.hasTranslatedSymbols()) {
+            mapped.prepareSymbolTranslation(cursor, walWriter, cache, memoryTracker);
+        } else if (cache.hasColumnCaches()) {
+            cache.close();
+        } else {
+            cache.releaseTransactionKeys();
+        }
+    }
+
+    /**
+     * Clears transient cursor and WAL writer references held by the copier for the current batch.
+     */
+    public static void resetSymbolTranslation(RecordToRowCopier copier) {
+        if (copier instanceof MappedRecordToRowCopier mapped && mapped.hasTranslatedSymbols()) {
+            mapped.resetSymbolTranslation();
+        }
     }
 
     /**
@@ -321,16 +438,27 @@ public final class MatViewColumnMapping {
         return name != null && Chars.equalsIgnoreCase(name, columnName);
     }
 
+    private static boolean isTranslatedSymbolPair(
+            RecordMetadata queryMetadata,
+            int queryColumnIndex,
+            RecordMetadata viewMetadata,
+            int viewColumnIndex
+    ) {
+        return ColumnType.isSymbol(queryMetadata.getColumnType(queryColumnIndex))
+                && ColumnType.isSymbol(viewMetadata.getColumnType(viewColumnIndex))
+                && queryMetadata.isSymbolTableStatic(queryColumnIndex);
+    }
+
     // Query column i goes to the view column of slot i: the copier positional copy has always used.
     private static RecordToRowCopier newIdentityCopier(
             BytecodeAssembler asm,
-            RecordMetadata queryMetadata,
+            ColumnTypes fromTypes,
             RecordMetadata viewMetadata,
             CairoConfiguration configuration
     ) {
         final EntityColumnFilter entityColumnFilter = new EntityColumnFilter();
-        entityColumnFilter.of(queryMetadata.getColumnCount());
-        return RecordToRowCopierUtils.generateCopier(asm, queryMetadata, viewMetadata, entityColumnFilter, configuration);
+        entityColumnFilter.of(fromTypes.getColumnCount());
+        return RecordToRowCopierUtils.generateCopier(asm, fromTypes, viewMetadata, entityColumnFilter, configuration);
     }
 
     // Appends the name to a comma-separated list, which starts on the first name.
@@ -492,31 +620,256 @@ public final class MatViewColumnMapping {
         }
     }
 
-    // Copies the query columns a mapping matched, projected in query order, into the view columns the filter names.
+    // Copies the query columns a mapping matched into the view columns, projecting non-identity mappings
+    // through SelectedRecord and translating static SYMBOL-to-SYMBOL columns via MatViewSymbolTranslationCache
+    // when bound to a cursor and WAL writer.
     private static final class MappedRecordToRowCopier implements RecordToRowCopier {
-        private final RecordToRowCopier copier;
-        private final ArrayColumnTypes fromTypes;
-        private final SelectedRecord projection;
-        private final IntList queryColumnIndexes;
-        private final ListColumnFilter viewColumnFilter;
+        private final @Nullable RecordToRowCopier copier;
+        private final @Nullable ArrayColumnTypes fromTypes;
+        private final @Nullable SelectedRecord projection;
+        private final @Nullable IntList queryColumnIndexes;
+        private final @Nullable SymbolColumnBinding singleSymbolBinding;
+        private final @Nullable ObjList<SymbolColumnBinding> symbolBindings;
+        private final @Nullable BitSet symbolViewWriterCols;
+        private final @Nullable ListColumnFilter viewColumnFilter;
+        private boolean hasAllTransactionTranslate;
+        private @Nullable MatViewSymbolTranslationCache translationCache;
+        private @Nullable WalWriter walWriter;
 
         private MappedRecordToRowCopier(
-                RecordToRowCopier copier,
-                ArrayColumnTypes fromTypes,
-                IntList queryColumnIndexes,
-                ListColumnFilter viewColumnFilter
+                @Nullable RecordToRowCopier copier,
+                @Nullable ArrayColumnTypes fromTypes,
+                @Nullable IntList queryColumnIndexes,
+                @Nullable ListColumnFilter viewColumnFilter,
+                @Nullable ObjList<SymbolColumnBinding> symbolBindings,
+                @Nullable BitSet symbolViewWriterCols
         ) {
             this.copier = copier;
             this.fromTypes = fromTypes;
             this.queryColumnIndexes = queryColumnIndexes;
             this.viewColumnFilter = viewColumnFilter;
-            this.projection = new SelectedRecord(queryColumnIndexes);
+            this.projection = queryColumnIndexes != null ? new SelectedRecord(queryColumnIndexes) : null;
+            this.symbolBindings = symbolBindings;
+            this.symbolViewWriterCols = symbolViewWriterCols;
+            this.singleSymbolBinding = symbolBindings != null && symbolBindings.size() == 1
+                    ? symbolBindings.getQuick(0)
+                    : null;
         }
 
         @Override
         public void copy(SqlExecutionContext context, Record record, TableWriter.Row row) {
-            projection.of(record);
-            copier.copy(context, projection, row);
+            if (copier != null) {
+                if (projection != null) {
+                    projection.of(record);
+                    copier.copy(context, projection, row);
+                } else {
+                    copier.copy(context, record, row);
+                }
+            }
+            if (singleSymbolBinding != null) {
+                copySymbol(singleSymbolBinding, record, row);
+            } else if (symbolBindings != null) {
+                if (hasAllTransactionTranslate && translationCache != null && translationCache.isTransactionKeysReclaimable()) {
+                    synchronized (translationCache.transactionKeysLock) {
+                        translationCache.setOwnerUsingTransactionKeys(true);
+                        try {
+                            for (int i = 0, n = symbolBindings.size(); i < n; i++) {
+                                copySymbolTransactionTranslateUnlocked(symbolBindings.getQuick(i), record, row);
+                            }
+                        } finally {
+                            translationCache.setOwnerUsingTransactionKeys(false);
+                        }
+                    }
+                } else {
+                    for (int i = 0, n = symbolBindings.size(); i < n; i++) {
+                        copySymbol(symbolBindings.getQuick(i), record, row);
+                    }
+                }
+            }
+        }
+
+        private void copySymbol(SymbolColumnBinding binding, Record record, TableWriter.Row row) {
+            final int mode = binding.mode;
+            if (mode == SymbolColumnBinding.MODE_CACHED_TRANSLATE) {
+                assert walWriter != null && translationCache != null && binding.baseReader != null
+                        && binding.columnCache != null && binding.transactionKeys != null;
+                final int baseKey = record.getInt(binding.queryCol);
+                if (baseKey == SymbolTable.VALUE_IS_NULL) {
+                    walWriter.putSymNull(binding.viewWriterCol);
+                } else {
+                    assert baseKey >= 0 : "negative symbol key from key-value symbol table: " + baseKey;
+                    final long hash = Hash.hashInt64(baseKey);
+                    final int viewKey = binding.columnCache.get(baseKey, hash, binding.viewInitialSymCount);
+                    if (viewKey >= 0) {
+                        binding.columnCache.recordHit();
+                        row.putSymIndex(binding.viewWriterCol, viewKey);
+                    } else {
+                        translationCache.translateAndPutSlow(
+                                binding.baseReader,
+                                baseKey,
+                                hash,
+                                walWriter,
+                                row,
+                                binding.viewWriterCol,
+                                binding.viewInitialSymCount,
+                                binding.columnCache,
+                                binding.transactionKeys,
+                                binding.baseValueView
+                        );
+                    }
+                }
+            } else if (mode == SymbolColumnBinding.MODE_TRANSACTION_TRANSLATE) {
+                assert walWriter != null && translationCache != null && binding.baseReader != null && binding.transactionKeys != null;
+                final int baseKey = record.getInt(binding.queryCol);
+                if (baseKey == SymbolTable.VALUE_IS_NULL) {
+                    walWriter.putSymNull(binding.viewWriterCol);
+                } else {
+                    assert baseKey >= 0 : "negative symbol key from key-value symbol table: " + baseKey;
+                    translationCache.translateAndPut(
+                            binding.baseReader,
+                            baseKey,
+                            walWriter,
+                            row,
+                            binding.viewWriterCol,
+                            binding.transactionKeys,
+                            binding.baseValueView
+                    );
+                }
+            } else {
+                row.putSym(binding.viewWriterCol, record.getSymA(binding.queryCol));
+            }
+        }
+
+        private void copySymbolTransactionTranslateUnlocked(SymbolColumnBinding binding, Record record, TableWriter.Row row) {
+            assert walWriter != null && translationCache != null && binding.baseReader != null && binding.transactionKeys != null;
+            final int baseKey = record.getInt(binding.queryCol);
+            if (baseKey == SymbolTable.VALUE_IS_NULL) {
+                walWriter.putSymNull(binding.viewWriterCol);
+            } else {
+                assert baseKey >= 0 : "negative symbol key from key-value symbol table: " + baseKey;
+                translationCache.translateAndPutUnlocked(
+                        binding.baseReader,
+                        baseKey,
+                        walWriter,
+                        row,
+                        binding.viewWriterCol,
+                        binding.transactionKeys,
+                        binding.baseValueView
+                );
+            }
+        }
+
+        private boolean hasTranslatedSymbols() {
+            return symbolBindings != null;
+        }
+
+        private void prepareSymbolTranslation(
+                RecordCursor cursor,
+                WalWriter walWriter,
+                MatViewSymbolTranslationCache cache,
+                @Nullable MemoryTracker memoryTracker
+        ) {
+            assert symbolBindings != null && symbolViewWriterCols != null;
+            final boolean isCacheEnabled = cache.isEnabled();
+            if (!isCacheEnabled && cache.hasColumnCaches()) {
+                cache.close();
+            }
+            try {
+                if (isCacheEnabled) {
+                    cache.pruneUnusedColumns(symbolViewWriterCols);
+                }
+                this.walWriter = walWriter;
+                this.translationCache = cache;
+                boolean isAllTransactionTranslate = true;
+                for (int i = 0, n = symbolBindings.size(); i < n; i++) {
+                    final SymbolColumnBinding binding = symbolBindings.getQuick(i);
+                    binding.reset();
+                    SymbolTable sourceSt = null;
+                    try {
+                        sourceSt = cursor.getSymbolTable(binding.queryCol);
+                    } catch (UnsupportedOperationException ignored) {
+                        // Cursor does not expose symbol tables; fall back to text copy.
+                    }
+                    if (sourceSt != null
+                            && sourceSt.supportsKeyValueAccess()
+                            && sourceSt.getBackingSymbolMapReader() instanceof SymbolMapReaderImpl baseReader) {
+                        binding.baseReader = baseReader;
+                        binding.transactionKeys = cache.prepareTransactionKeys(
+                                binding.viewWriterCol,
+                                baseReader,
+                                walWriter,
+                                memoryTracker
+                        );
+                        final int initialSymCount = isCacheEnabled
+                                ? walWriter.getSymbolCountWatermark(binding.viewWriterCol)
+                                : 0;
+                        if (initialSymCount > 0) {
+                            binding.columnCache = cache.prepareColumn(
+                                    binding.viewWriterCol,
+                                    baseReader,
+                                    walWriter
+                            );
+                            binding.viewInitialSymCount = initialSymCount;
+                            binding.mode = SymbolColumnBinding.MODE_CACHED_TRANSLATE;
+                            isAllTransactionTranslate = false;
+                        } else {
+                            // No committed view keys yet (or caching disabled): resolve symbols from their text and
+                            // reuse the keys within the transaction. A caller-owned flyweight reads the text
+                            // directly, so that refreshes do not populate base's text cache.
+                            binding.mode = SymbolColumnBinding.MODE_TRANSACTION_TRANSLATE;
+                        }
+                        continue;
+                    }
+                    isAllTransactionTranslate = false;
+                    if (isCacheEnabled) {
+                        cache.closeColumn(binding.viewWriterCol);
+                    }
+                }
+                this.hasAllTransactionTranslate = isAllTransactionTranslate;
+            } catch (Throwable th) {
+                resetSymbolTranslation();
+                throw th;
+            }
+        }
+
+        private void resetSymbolTranslation() {
+            assert symbolBindings != null;
+            for (int i = 0, n = symbolBindings.size(); i < n; i++) {
+                symbolBindings.getQuick(i).reset();
+            }
+            hasAllTransactionTranslate = false;
+            walWriter = null;
+            translationCache = null;
+        }
+    }
+
+    private static final class SymbolColumnBinding {
+        private static final int MODE_FALLBACK_TEXT = 0;
+        private static final int MODE_TRANSACTION_TRANSLATE = 1;
+        private static final int MODE_CACHED_TRANSLATE = 2;
+
+        // A text lookup hashes the value for the writer's symbol map and for the view's dictionary.
+        final HashCachingDirectString baseValueView = new HashCachingDirectString();
+        final int queryCol;
+        final int viewWriterCol;
+        @Nullable SymbolMapReaderImpl baseReader;
+        @Nullable MatViewSymbolTranslationCache.ColumnCache columnCache;
+        int mode;
+        @Nullable MatViewSymbolTranslationCache.TransactionKeys transactionKeys;
+        int viewInitialSymCount;
+
+        SymbolColumnBinding(int queryCol, int viewWriterCol) {
+            this.queryCol = queryCol;
+            this.viewWriterCol = viewWriterCol;
+        }
+
+        void reset() {
+            baseReader = null;
+            columnCache = null;
+            baseValueView.clear();
+            mode = MODE_FALLBACK_TEXT;
+            transactionKeys = null;
+            viewInitialSymCount = 0;
         }
     }
 }

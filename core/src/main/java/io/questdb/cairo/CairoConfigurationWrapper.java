@@ -714,6 +714,16 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public long getMatViewSymbolTranslationCacheColumnMaxSize() {
+        return getDelegate().getMatViewSymbolTranslationCacheColumnMaxSize();
+    }
+
+    @Override
+    public long getMatViewSymbolTranslationCacheMaxSize() {
+        return getDelegate().getMatViewSymbolTranslationCacheMaxSize();
+    }
+
+    @Override
     public int getMaxCrashFiles() {
         return getDelegate().getMaxCrashFiles();
     }
