@@ -2843,6 +2843,10 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
         // alone. It reads the read-only flags of the last three hours to find where the sealed zone ends, and then the one
         // of the hour that its first bucket starts in, to leave that hour out, but none of the 97 before it. That bucket
         // starts at the first timestamp of the hour, or with SAMPLE BY 30m in the middle of the hour.
+        // The second late batch has a row in the view's first hour, and one in the hour before, where the view has no
+        // partition yet. No partition starts at or before its first bucket, so the refresh begins with the view's first
+        // hour. After the flags of the last three hours, it reads the one of that hour, to leave it out, and the one of
+        // the second hour, where it stops. It writes the hour before alone.
         assertMemoryLeak(() -> {
             for (String bucket : new String[]{"1h", "30m"}) {
                 createBase();
@@ -2867,6 +2871,11 @@ public class MatViewSealedZoneTest extends AbstractCairoTest {
                         "INSERT INTO base VALUES ('a', 0.5, '" + tsLiteral(ts("2024-01-05T02:00:00") - 1) + "'), ('b', 0.5, '2024-01-05T02:00:00')",
                         4,
                         walTxn("2024-01-05T02:00:00", 2)
+                );
+                assertRefreshReadsFlags(
+                        "INSERT INTO base VALUES ('a', 0.5, '2023-12-31T23:10:00'), ('b', 0.5, '2024-01-01T00:10:00')",
+                        5,
+                        walTxn("2023-12-31T23:00:00", 1)
                 );
                 assertViewValid("v");
                 assertViewCaughtUp("v");
