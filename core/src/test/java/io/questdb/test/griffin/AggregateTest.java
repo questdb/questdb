@@ -560,6 +560,29 @@ public class AggregateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntSumAndAvgPastIntRangeOnWorkers() throws Exception {
+        // The keyed vectorized GROUP BY sums INT values into a LONG in each worker's map, and merging the
+        // maps reads those totals whole: each of the 64 hourly partitions holds two rows of
+        // 2_000_000_000 per key, so every map that aggregated a partition holds totals past the INT range.
+        executeWithPool(4, 32, (engine, compiler, sqlExecutionContext, timestampType) -> {
+            engine.execute(
+                    "CREATE TABLE t AS (SELECT (x % 2)::INT k, 2_000_000_000 i, timestamp_sequence(0, 900_000_000)::" + timestampType
+                            + " ts FROM long_sequence(256)) TIMESTAMP(ts) PARTITION BY HOUR",
+                    sqlExecutionContext
+            );
+            assertQuery(engine, sqlExecutionContext, "SELECT k, sum(i) s, avg(i) a, count(i) c FROM t ORDER BY k")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("vectorized: true")
+                    .returns("""
+                            k\ts\ta\tc
+                            0\t256000000000\t2.0E9\t128
+                            1\t256000000000\t2.0E9\t128
+                            """);
+        });
+    }
+
+    @Test
     public void testIntSymbolAddBothMidTable() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table tab as (select rnd_symbol('s1','s2','s3', null) s1 from long_sequence(1000000))");
@@ -1850,7 +1873,7 @@ public class AggregateTest extends AbstractCairoTest {
                             assertRostiCapacity(tables, engine.getConfiguration().getGroupByMapCapacity());
                         }
                         assertRostiCapacity(tables, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
-                        assertRostiMemory(tables, rostiBefore);
+                        assertRostiMemory(factory, tables, rostiBefore);
 
                         for (int i = 0; i < 3; i++) {
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -1860,7 +1883,7 @@ public class AggregateTest extends AbstractCairoTest {
                             }
                             Assert.assertEquals(4, tables.size());
                             assertRostiCapacity(tables, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
-                            assertRostiMemory(tables, rostiBefore);
+                            assertRostiMemory(factory, tables, rostiBefore);
                         }
                     }
                     Assert.assertEquals(4, freeCount.get());
@@ -1873,7 +1896,7 @@ public class AggregateTest extends AbstractCairoTest {
                             assertVectSums(shared);
                         }
                         assertRostiCapacity(tables, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
-                        assertRostiMemory(tables, rostiBefore);
+                        assertRostiMemory(factory, tables, rostiBefore);
                     }
                     Assert.assertEquals(8, freeCount.get());
                     Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
@@ -1947,7 +1970,7 @@ public class AggregateTest extends AbstractCairoTest {
                         }
                         Assert.assertEquals(4, tables.size());
                         assertRostiCapacity(tables, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
-                        assertRostiMemory(tables, rostiBefore);
+                        assertRostiMemory(factory, tables, rostiBefore);
 
                         for (int i = 0; i < 2; i++) {
                             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -1955,7 +1978,7 @@ public class AggregateTest extends AbstractCairoTest {
                             }
                             Assert.assertEquals(4, tables.size());
                             assertRostiCapacity(tables, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
-                            assertRostiMemory(tables, rostiBefore);
+                            assertRostiMemory(factory, tables, rostiBefore);
                         }
                     }
                     Assert.assertEquals(rostiBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
@@ -2455,12 +2478,16 @@ public class AggregateTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertRostiMemory(LongList tables, long rostiBefore) {
+    // The rosti memory is the per-worker maps' and the factory's map of the NULL key, see
+    // GroupByRecordCursorFactory#getNullKeyMapMemory(), which holds one key at the minimized capacity.
+    private static void assertRostiMemory(RecordCursorFactory factory, LongList tables, long rostiBefore) {
         long tableMemory = 0;
         for (int i = 0, n = tables.size(); i < n; i++) {
             tableMemory += Rosti.getAllocMemory(tables.getQuick(i));
         }
-        Assert.assertEquals(rostiBefore + tableMemory, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
+        final long nullKeyMapMemory = ((GroupByRecordCursorFactory) assertVectorized(factory)).getNullKeyMapMemory();
+        Assert.assertTrue(nullKeyMapMemory > 0);
+        Assert.assertEquals(rostiBefore + tableMemory + nullKeyMapMemory, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
     }
 
     private static RecordCursorFactory assertVectorized(RecordCursorFactory factory) {

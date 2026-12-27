@@ -236,6 +236,13 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
         return timeout;
     }
 
+    @Override
+    public long getTimerStart() {
+        // Long.MAX_VALUE means no timer; the cancel sentinel, Long.MIN_VALUE, passes through.
+        final long powerUpTime = this.powerUpTime;
+        return powerUpTime == Long.MAX_VALUE ? Long.MIN_VALUE : powerUpTime;
+    }
+
     public boolean isCancelled() {
         return powerUpTime == Long.MIN_VALUE;
     }

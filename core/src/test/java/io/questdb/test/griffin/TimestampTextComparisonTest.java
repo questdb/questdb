@@ -1449,6 +1449,9 @@ public class TimestampTextComparisonTest extends AbstractCairoTest {
 
     @Test
     public void testRuntimeConstantTextFilterReachesJoinedTable() throws Exception {
+        // The test targets the planner: the plan pins the serial join, which the parallel hash join, on by default,
+        // would replace; the AsyncHashJoin tests cover the parallel join.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             createTables();
             final String query = "SELECT x.v, x2.v v2 FROM x JOIN x x2 ON x.t2 = x2.t2 WHERE x.t2 = :s";

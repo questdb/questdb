@@ -24,7 +24,9 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.PropertyKey;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Before;
 import org.junit.Test;
 
 /**
@@ -85,6 +87,15 @@ public class LateralJoinSubQueryOnClauseTest extends AbstractCairoTest {
     // place. x + o.k = o.k2 keeps the c rows whose x is o.k2 - o.k: x = 1 for outer row 2 (k = 1,
     // k2 = 2), rows 30, 31 and 32, and the NULL x of c row 34 for outer row 3, whose k2 is NULL, as = matches
     // NULL to NULL. Outer row 1 needs x = 4, which no c row has, and outer row 4 reads a NULL k with a k2 of 3.
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
+
     @Test
     public void testComputedColumnOfSubQueryComparedWithOuterColumn() throws Exception {
         assertRows(

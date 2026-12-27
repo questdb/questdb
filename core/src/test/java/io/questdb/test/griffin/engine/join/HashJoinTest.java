@@ -49,11 +49,21 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.Arrays;
 
 public class HashJoinTest extends AbstractCairoTest {
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests cover the serial hash join factories. The parallel hash join, on by default,
+        // would run their INNER and LEFT joins; AsyncHashJoinKeyCollisionTest runs those on it.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testHashFullJoinFilteredSwappedEmitsMatchedLeftRowOnce() throws Exception {

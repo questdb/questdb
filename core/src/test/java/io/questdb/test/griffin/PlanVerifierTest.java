@@ -36,6 +36,7 @@ import io.questdb.griffin.optimiser.PlanVerifier;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.BuildSideRule;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
@@ -63,6 +64,7 @@ import io.questdb.griffin.plan.logical.NullPlacement;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ParquetPushdown;
+import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.PlanFactRecorder;
 import io.questdb.griffin.plan.logical.PlanStage;
@@ -1174,6 +1176,46 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 Assert.assertTrue(step.isMasterOrderLost());
                 Assert.assertEquals(BuildSide.SLAVE, step.getBuildSide());
                 step.setBuildSide(BuildSide.SMALLER);
+            }, PlanVerifier.JOIN_BUILD_SIDE);
+            // bs_a tells its row count and the filtered bs_b does not, so an execution may switch the input it hashes,
+            // whichever one the row counts of the tables pick now. No other step may: neither one whose inputs both
+            // tell their row counts, nor one whose master does not, nor an outer one, which picks the input as it opens.
+            assertAlgorithmContradicts("SELECT a.x, b.x FROM bs_a a JOIN bs_b b ON a.k = b.k WHERE b.x > 1", JoinPlan.class, join -> {
+                final JoinInput step = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(BuildSide.SLAVE, step.getBuildSide());
+                Assert.assertTrue(step.isTrialBuildPossible());
+                step.setBuildSide(step.getBuildSide(), step.getBuildSideRule(), false);
+            }, PlanVerifier.JOIN_BUILD_SIDE);
+            for (String query : new String[]{
+                    "SELECT a.x, b.x FROM bs_a a JOIN bs_b b ON a.k = b.k",
+                    "SELECT a.x, b.x FROM bs_a a JOIN bs_b b ON a.k = b.k WHERE a.x > 1 AND b.x > 1",
+                    "SELECT a.x, b.x FROM bs_a a LEFT JOIN (SELECT * FROM bs_b WHERE x > 1) b ON a.k = b.k",
+                    "SELECT a.x, b.x FROM bs_a a FULL JOIN (SELECT * FROM bs_b WHERE x > 1) b ON a.k = b.k",
+            }) {
+                assertAlgorithmContradicts(query, JoinPlan.class, join -> {
+                    final JoinInput step = join.getOrderedInputs().getQuick(1);
+                    Assert.assertEquals(query, query.contains("FULL"), step.getBuildSide() == BuildSide.SMALLER);
+                    Assert.assertFalse(query, step.isTrialBuildPossible());
+                    step.setBuildSide(step.getBuildSide(), step.getBuildSideRule(), true);
+                }, PlanVerifier.JOIN_BUILD_SIDE);
+            }
+            // A later step has a join as its master, without row ids to hash, whatever its slave tells.
+            for (boolean isTrialBuildPossible : new boolean[]{false, true}) {
+                assertAlgorithmContradicts("SELECT a.x, b.x FROM bs_a a JOIN bs_b b ON a.k = b.k JOIN bs_c c ON a.k = c.k WHERE c.k > 1", JoinPlan.class, join -> {
+                    final JoinInput step = join.getOrderedInputs().getQuick(2);
+                    Assert.assertEquals(BuildSide.FIXED_MASTER, step.getBuildSide());
+                    Assert.assertFalse(step.isTrialBuildPossible());
+                    step.setBuildSide(BuildSide.SMALLER, null, isTrialBuildPossible);
+                }, PlanVerifier.JOIN_BUILD_SIDE);
+            }
+            // The first input says nothing of the size its joins tell, so a later step that asks a rule over a slave
+            // that tells none may switch, even where the first input tells none either.
+            assertAlgorithmContradicts("SELECT a.x, b.x FROM bs_a a JOIN bs_b b ON a.k = b.k JOIN bs_c c ON a.k = c.k WHERE a.x > 1 AND c.k > 1", JoinPlan.class, join -> {
+                final BuildSideRule rule = join.getOrderedInputs().getQuick(1).getBuildSideRule();
+                Assert.assertNotNull(rule);
+                Assert.assertEquals(PhysicalProperties.Capability.NO, PhysicalProperties.tellsSize(join.getOrderedInputs().getQuick(0).getInput()));
+                Assert.assertEquals(PhysicalProperties.Capability.NO, PhysicalProperties.tellsSize(join.getOrderedInputs().getQuick(2).getInput()));
+                join.getOrderedInputs().getQuick(2).setBuildSide(BuildSide.SLAVE, rule, false);
             }, PlanVerifier.JOIN_BUILD_SIDE);
             // No table bounds the rows of long_sequence(), so execution picks the input to hash.
             assertAlgorithmContradicts("SELECT a.x, l.x FROM bs_a a JOIN (SELECT x::INT k, x::INT x FROM long_sequence(3)) l ON a.k = l.k",

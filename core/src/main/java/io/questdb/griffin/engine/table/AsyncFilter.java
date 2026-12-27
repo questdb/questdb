@@ -44,6 +44,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * The filter a parallel operator applies to its page frames: the filter function and its per-worker clones, see
@@ -58,9 +59,9 @@ import org.jetbrains.annotations.Nullable;
  * tolerates concurrent updates.
  */
 public class AsyncFilter implements QuietCloseable {
-    private final @Nullable ObjList<Function> bindVarFunctions;
-    private final @Nullable MemoryCARW bindVarMemory;
-    private final @Nullable CompiledFilter compiledFilter;
+    private @Nullable ObjList<Function> bindVarFunctions;
+    private @Nullable MemoryCARW bindVarMemory;
+    private @Nullable CompiledFilter compiledFilter;
     private final ClonedFunction filter = new ClonedFunction();
     private final @Nullable IntHashSet filterUsedColumnIndexes;
     private final SelectivityStats ownerSelectivityStats = new SelectivityStats();
@@ -131,6 +132,24 @@ public class AsyncFilter implements QuietCloseable {
     @Override
     public void close() {
         CairoException.rethrowCleanupFailure(close(null));
+    }
+
+    /**
+     * Hands the filter, its clones, the compiled filter and its bind variables, and the residual filter and its clones,
+     * over to the caller, as a parallel operator that steals the filter of a compiled query would take them; this
+     * frees none of them from then on. A test plans such an operator by hand.
+     */
+    @TestOnly
+    public AsyncFilterResources takeResourcesForTesting() {
+        final AsyncFilterResources resources = new AsyncFilterResources(compiledFilter, null, bindVarMemory, bindVarFunctions,
+                filter.getFunction(), filterUsedColumnIndexes, filter.takePerWorkerFunctions(), residualFilter.getFunction(),
+                residualFilter.takePerWorkerFunctions());
+        compiledFilter = null;
+        bindVarMemory = null;
+        bindVarFunctions = null;
+        filter.setFunction(null);
+        residualFilter.setFunction(null);
+        return resources;
     }
 
     /**
@@ -286,6 +305,27 @@ public class AsyncFilter implements QuietCloseable {
             DirectLongList filteredRows,
             long frameRowCount
     ) {
+        final long filteredRowCount = filterFrameRows(slotId, frameMemory, record, pageAddressCache, dataAddresses, auxAddresses, filteredRows, frameRowCount);
+        if (frameMemory.getFrameFormat() == PartitionFormat.PARQUET) {
+            getSelectivityStats(slotId).update(filteredRowCount, frameRowCount);
+        }
+        return filteredRowCount;
+    }
+
+    /**
+     * Filters the frame as {@link #filterFrame(int, PageFrameMemory, PageFrameMemoryRecord, PageFrameAddressCache, DirectLongList, DirectLongList, DirectLongList, long)}
+     * does, without updating the selectivity statistics of {@code slotId}, for a caller that tracks them itself.
+     */
+    protected long filterFrameRows(
+            int slotId,
+            PageFrameMemory frameMemory,
+            PageFrameMemoryRecord record,
+            PageFrameAddressCache pageAddressCache,
+            DirectLongList dataAddresses,
+            DirectLongList auxAddresses,
+            DirectLongList filteredRows,
+            long frameRowCount
+    ) {
         filteredRows.clear();
         if (isCompiledFilterApplicable(frameMemory)) {
             AsyncFilterUtils.applyCompiledFilter(
@@ -305,11 +345,7 @@ public class AsyncFilter implements QuietCloseable {
         } else {
             AsyncFilterUtils.applyFilter(filter.get(slotId), filteredRows, record, frameRowCount);
         }
-        final long filteredRowCount = filteredRows.size();
-        if (frameMemory.getFrameFormat() == PartitionFormat.PARQUET) {
-            getSelectivityStats(slotId).update(filteredRowCount, frameRowCount);
-        }
-        return filteredRowCount;
+        return filteredRows.size();
     }
 
     /**

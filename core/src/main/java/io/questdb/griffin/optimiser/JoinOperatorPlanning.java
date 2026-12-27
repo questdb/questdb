@@ -186,6 +186,22 @@ final class JoinOperatorPlanning implements Mutable {
         return JoinKey.lookupKeyCount(step.getKeys()) == 1 && step.getKeys().getQuick(0).getMapping().isSlaveSymbolKey();
     }
 
+    /**
+     * Whether an execution of the join step at {@code inputIndex} may hash its slave on trial and its master instead, see
+     * {@link BuildSide#SMALLER}: a light INNER step whose choice falls to the sizes its inputs tell, over a master that
+     * may tell one and a slave that may not, see {@link PhysicalProperties#tellsSize}. A step with a {@code rule} asks it
+     * again at each cursor open, and by the row counts of that open the rule may leave the choice to the sizes, whichever
+     * input it picks now. Only the serial light hash join makes the switch.
+     */
+    static boolean isTrialBuildPossible(JoinPlan join, int inputIndex, JoinInput step, BuildSide side, @Nullable BuildSideRule rule) {
+        if (step.getJoinType() != JoinKind.INNER || side != BuildSide.SMALLER && rule == null) {
+            return false;
+        }
+        // The master of a later step joins several inputs, and may tell a size as any join may.
+        return (inputIndex != 1 || PhysicalProperties.tellsSize(join.getOrderedInputs().getQuick(0).getInput()) != PhysicalProperties.Capability.NO)
+                && PhysicalProperties.tellsSize(step.getInput()) != PhysicalProperties.Capability.YES;
+    }
+
     static boolean isWindowJoinSlaveOnly(BoundExpression expression, OutputSchema scope, int splitIndex) {
         if (expression instanceof ColumnExpression column) {
             return scope.getColumnIndexById(column.getColumnId()) >= splitIndex;
@@ -646,11 +662,13 @@ final class JoinOperatorPlanning implements Mutable {
 
     /**
      * Records the input the light INNER hash join step at {@code inputIndex} that no consumer pinned hashes, see
-     * {@link #unpinnedBuildSide}, with the rule that picked it, which the join applies again at each cursor open.
+     * {@link #unpinnedBuildSide}, with the rule that picked it, which the join applies again at each cursor open, and
+     * whether an execution may switch it, see {@link #isTrialBuildPossible}.
      */
     private void planBuildSide(JoinPlan join, int inputIndex, JoinInput step) {
         final BuildSideRule rule = buildSideRule(join, inputIndex, step, true);
-        step.setBuildSide(unpinnedBuildSide(join, inputIndex, step, rule), rule);
+        final BuildSide side = unpinnedBuildSide(join, inputIndex, step, rule);
+        step.setBuildSide(side, rule, isTrialBuildPossible(join, inputIndex, step, side, rule));
     }
 
     /**

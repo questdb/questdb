@@ -1109,6 +1109,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         return lexer.getStashSize();
     }
 
+    /**
+     * The inputs that the code generator recorded for the LIMITs of the compilation to follow to the parallel hash
+     * joins under them, which it holds no longer than the compilation.
+     */
+    @TestOnly
+    public int getLimitBoundedInputCount() {
+        return planner.getLimitBoundedInputCount();
+    }
+
     @TestOnly
     public int getBoundFunctionCount() {
         return planner.getBoundFunctionCount();

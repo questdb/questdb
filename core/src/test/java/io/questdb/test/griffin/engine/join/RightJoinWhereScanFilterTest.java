@@ -41,6 +41,7 @@ import io.questdb.test.tools.BindVariableTestSetter;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.regex.Matcher;
@@ -70,6 +71,15 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
     private static final String X_FULL_JOINS = "FROM t0 CROSS JOIN t1 FULL JOIN t2 ON t2.k = t1.k";
     private static final String X_JOINS = "FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t1.k";
     private static final String Y_JOINS = "FROM t0 CROSS JOIN t1 RIGHT JOIN t2 ON t2.k = t0.k";
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testAsOfJoinMasterFilteredSlaveNot() throws Exception {

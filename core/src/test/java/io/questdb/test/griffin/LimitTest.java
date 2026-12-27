@@ -54,6 +54,7 @@ import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
 import io.questdb.test.tools.TripAtCheckCircuitBreaker;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 public class LimitTest extends AbstractCairoTest {
@@ -97,6 +98,15 @@ public class LimitTest extends AbstractCairoTest {
             " rnd_bin(10, 20, 2) m," +
             " rnd_str(5,16,2) n" +
             " from long_sequence(30))";
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testBottomRange() throws Exception {

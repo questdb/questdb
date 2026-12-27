@@ -189,6 +189,16 @@ public abstract class AbstractAsyncFilteredRecordCursorFactory<T extends AsyncFi
         return frameSequence.getAtom();
     }
 
+    /**
+     * Hands the filter of the factory over to the caller, see {@link AsyncFilter#takeResourcesForTesting()}, as a
+     * parallel operator that a test plans by hand steals it. The factory serves no cursor from then on; the caller reads
+     * the factory's base.
+     */
+    @TestOnly
+    public AsyncFilterResources stealFilterForTesting() {
+        return getAtom().takeResourcesForTesting();
+    }
+
     @Override
     public RecordCursorFactory getBaseFactory() {
         return base;

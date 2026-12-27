@@ -37,6 +37,7 @@ import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.io.File;
@@ -75,6 +76,15 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
             2024-03-01T18:00:00.000000Z
             """;
     private static final String NO_DESIGNATED_TIMESTAMP_ERROR = "base query does not provide designated TIMESTAMP column";
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testDateaddAfterFloorAboveTableRangeKeepsSort() throws Exception {

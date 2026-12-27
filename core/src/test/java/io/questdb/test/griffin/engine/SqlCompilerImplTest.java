@@ -7392,6 +7392,9 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
 
     @Test
     public void testLeftJoinPostMetadata() throws Exception {
+        // The test targets the planner: the plan pins the serial join, which the parallel hash join, on by default,
+        // would replace; the AsyncHashJoin tests cover the parallel join.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             execute("create table tab ( created timestamp, value long ) timestamp(created) ");
             execute("insert into tab values (0, 0), (1, 1)");

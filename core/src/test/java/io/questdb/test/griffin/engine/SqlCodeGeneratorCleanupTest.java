@@ -261,6 +261,78 @@ public class SqlCodeGeneratorCleanupTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLimitBoundedInputsDoNotOutliveTheCompile() throws Exception {
+        // The generator records the master of each ASOF join and the branches of each UNION ALL, for
+        // the LIMITs of the compilation to follow to the parallel hash joins under them. The records
+        // hold the compilation's factories, so neither a compilation that returns its factory nor one
+        // that fails once it recorded some keeps any, and none pile up over the compilations of one
+        // compiler.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT (x % 4)::INT k, x v, timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(64)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE d AS (SELECT (x % 4)::INT k, x * 10 w FROM long_sequence(4))");
+            execute("CREATE TABLE q AS (SELECT (x % 4)::INT k, x * 7 p, timestamp_sequence('2024-01-01', 30_000_000) ts FROM long_sequence(128)) TIMESTAMP(ts) PARTITION BY DAY");
+            final String join = "SELECT t.v, d.w, q.p FROM t JOIN d ON t.k = d.k ASOF JOIN q ON (k)";
+            final String query = join + " UNION ALL " + join + " LIMIT 3";
+            assertQuery(query).noLeakCheck().assertsPlanContaining("Union All", "AsOf Join", "Async Hash Join");
+            try (
+                    SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                    GenerationStepContext context = new GenerationStepContext(engine)
+            ) {
+                // Each step reads how many inputs the generation has recorded so far.
+                final int[] steps = {0};
+                final int[] maxRecorded = {0};
+                context.setStep(() -> {
+                    steps[0]++;
+                    maxRecorded[0] = Math.max(maxRecorded[0], compiler.getLimitBoundedInputCount());
+                });
+                int stepCount = 0;
+                for (int i = 0; i < 2; i++) {
+                    steps[0] = 0;
+                    try (RecordCursorFactory factory = compiler.compile(query, context).getRecordCursorFactory()) {
+                        stepCount = steps[0];
+                        Assert.assertEquals(0, compiler.getLimitBoundedInputCount());
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            Assert.assertTrue(cursor.hasNext());
+                        }
+                    }
+                }
+                Assert.assertTrue("the generation must record inputs", maxRecorded[0] > 0);
+                // Fail the generation at each step in turn: the ones after the first record leave none behind either.
+                int failuresAfterRecords = 0;
+                for (int i = 0; i < stepCount; i++) {
+                    final int failingStep = i;
+                    final OutOfMemoryError failure = new OutOfMemoryError("injected generation failure");
+                    final int[] recordedAtFailure = {0};
+                    steps[0] = 0;
+                    context.setStep(() -> {
+                        if (steps[0]++ == failingStep) {
+                            recordedAtFailure[0] = compiler.getLimitBoundedInputCount();
+                            throw failure;
+                        }
+                    });
+                    try (RecordCursorFactory ignored = compiler.compile(query, context).getRecordCursorFactory()) {
+                        Assert.fail("expected the generation to fail at step " + failingStep);
+                    } catch (OutOfMemoryError e) {
+                        Assert.assertSame(failure, e);
+                    }
+                    Assert.assertEquals(0, compiler.getLimitBoundedInputCount());
+                    if (recordedAtFailure[0] > 0) {
+                        failuresAfterRecords++;
+                    }
+                }
+                Assert.assertTrue("a failure must follow the first record", failuresAfterRecords > 0);
+                context.setStep(null);
+                try (RecordCursorFactory factory = compiler.compile(query, context).getRecordCursorFactory()) {
+                    Assert.assertEquals(0, compiler.getLimitBoundedInputCount());
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        Assert.assertTrue(cursor.hasNext());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRegeneratedBranchFailureClosesAdoptedFunctionsOnce() throws Exception {
         assertEveryGenerationFailure("SELECT x::TIMESTAMP ts, x FROM long_sequence(200) WHERE x IN (101, 200) AND "
                 + TestFaultFunctionFactory.CALL + " LIMIT 1");

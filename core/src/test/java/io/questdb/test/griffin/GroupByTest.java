@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Rnd;
 import io.questdb.std.Rosti;
@@ -38,11 +39,21 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.Arrays;
 
 public class GroupByTest extends AbstractCairoTest {
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void test1GroupByWithoutAggregateFunctionsReturnsUniqueKeys() throws Exception {
@@ -2886,13 +2897,18 @@ public class GroupByTest extends AbstractCairoTest {
     @Test
     public void testGroupByVectorizedStartsAtConfiguredCapacity() throws Exception {
         // A vectorized GROUP BY allocates no hash table until its cursor opens, then starts with
-        // one hash table per worker, each of the configured capacity.
+        // one hash table per worker, each of the configured capacity, and a single-key table of the
+        // minimized capacity, which carries the NULL key of frames whose key column holds no data.
         assertMemoryLeak(() -> {
             createCursorSubQueryTables();
             setProperty(PropertyKey.CAIRO_SQL_GROUPBY_MAP_CAPACITY, 4096);
-            final long pRosti = Rosti.alloc(new ArrayColumnTypes().add(ColumnType.INT).add(ColumnType.INT), 4096);
+            final ArrayColumnTypes columnTypes = new ArrayColumnTypes().add(ColumnType.INT).add(ColumnType.INT);
+            final long pRosti = Rosti.alloc(columnTypes, 4096);
             final long tableSize = Rosti.getAllocMemory(pRosti);
             Rosti.free(pRosti);
+            final long pNullKeyRosti = Rosti.alloc(columnTypes, GroupByRecordCursorFactory.ROSTI_MINIMIZED_SIZE);
+            final long nullKeyTableSize = Rosti.getAllocMemory(pNullKeyRosti);
+            Rosti.free(pNullKeyRosti);
             final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 4);
             context.setParallelGroupByEnabled(true);
             final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI);
@@ -2900,7 +2916,7 @@ public class GroupByTest extends AbstractCairoTest {
                 Assert.assertEquals(before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI));
                 final StringSink sink = new StringSink();
                 try (RecordCursor cursor = factory.getCursor(context)) {
-                    Assert.assertEquals(4 * tableSize, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI) - before);
+                    Assert.assertEquals(4 * tableSize + nullKeyTableSize, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI) - before);
                     println(factory.getMetadata(), cursor, sink);
                 }
                 TestUtils.assertEquals("""

@@ -148,7 +148,9 @@ final class SortFactoryGenerator {
                     ordered = CodegenSupport.declareTimestamp(base, timestampIndex);
                 }
                 frame.commitResources(mark);
-                return applyLimit(ordered, bounds);
+                // The rows come in the input's order, so the LIMIT reads the first rows of the parallel hash joins
+                // under it as it would without the sort.
+                return bounds == null ? ordered : new LimitRecordCursorFactory(ordered, bounds, null, codeGenerator.collectRowBoundedJoins(ordered));
             }
             final OutputSchema input = sort.getChild().getOutput();
             final ListColumnFilter keys = CodegenSupport.fillSortKeys(frame.listColumnFilterB, sort, input);

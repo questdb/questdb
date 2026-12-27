@@ -339,6 +339,9 @@ public class CompositeFunctionConstnessTest extends AbstractCairoTest {
 
     @Test
     public void testLongOrAndAndOnRightAndFullJoins() throws Exception {
+        // The test targets the planner: the plans name the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE a (id INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE b (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");

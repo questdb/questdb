@@ -205,7 +205,7 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
     public void testFusedEmptyInnerBuildReconcileGuards() {
         final QueryRunner runner = new QueryRunner(
                 engine, sqlExecutionContext,
-                false, false, false, false, null, true, new ObjList<>(), null
+                false, false, false, false, false, null, true, new ObjList<>(), null
         );
         final String sql = "SELECT count() FROM l JOIN r ON l.k = r.k";
         final RowSetDigest rows = new RowSetDigest();

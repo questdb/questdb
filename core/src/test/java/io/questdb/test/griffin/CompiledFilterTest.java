@@ -1029,6 +1029,9 @@ public class CompiledFilterTest extends AbstractCairoTest {
     public void testInIntervalTextSpellings() throws Exception {
         // The binder parses the text of an interval IN once, at the key's precision, and the Java filter and the JIT
         // search the intervals it parsed, however the query spells the text.
+        // The test targets the planner: the serial join's scan of x keeps its JIT filter, which the parallel hash join,
+        // on by default, would take; the AsyncHashJoin tests cover the parallel join.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             createTemporalInTable();
             for (String c : new String[]{"dt", "tm", "tn"}) {

@@ -24,14 +24,26 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.std.Numbers;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 public class TransitiveFilterTest extends AbstractCairoTest {
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans and the filter factories of the serial join factories, which the
+        // parallel hash join, on by default, would replace; the AsyncHashJoin tests cover the parallel
+        // join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
+
     @Test
     public void testConstantOrientationAndRuntimeRebinding() throws Exception {
         assertMemoryLeak(() -> {

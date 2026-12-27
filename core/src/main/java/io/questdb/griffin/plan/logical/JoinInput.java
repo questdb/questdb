@@ -67,6 +67,7 @@ public final class JoinInput implements PlanFactSource {
     private boolean isMasterNullingReduced;
     private boolean isNullKeyGateJitEligible;
     private boolean isSubquery;
+    private boolean isTrialBuildPossible;
     private BoundExpression joinedRowFilter;
     private JoinKind joinType;
     private BoundExpression keyCheck;
@@ -172,6 +173,7 @@ public final class JoinInput implements PlanFactSource {
         isMasterNullingReduced = false;
         isNullKeyGateJitEligible = false;
         isSubquery = false;
+        isTrialBuildPossible = false;
         joinedRowFilter = null;
         keyCheck = null;
         keyFilter = null;
@@ -652,6 +654,16 @@ public final class JoinInput implements PlanFactSource {
         return isSubquery;
     }
 
+    /**
+     * Whether an execution of the light INNER hash join step may hash its slave on trial and its master instead, see
+     * {@link BuildSide#SMALLER}, which operator planning records with the input the step hashes; false for any other
+     * step. Read only once operator planning settled that input, see {@link #isAlgorithmDecided}.
+     */
+    public boolean isTrialBuildPossible() {
+        PlanFacts.checkDecided(isAlgorithmDecided(), "JoinInput.isTrialBuildPossible");
+        return isTrialBuildPossible;
+    }
+
     public JoinInput of(LogicalPlan input, JoinKind joinType, CharSequence bindingAlias, int position) {
         this.input = Objects.requireNonNull(input);
         this.isSubquery = false;
@@ -693,23 +705,25 @@ public final class JoinInput implements PlanFactSource {
         this.algorithm = algorithm;
         buildSide = null;
         buildSideRule = null;
+        isTrialBuildPossible = false;
         deferredNullKeyBatchRows = 0;
         matchFilterScope = MatchFilterScope.PER_PAIR;
         memoKeyColumnIds.clear();
     }
 
     public void setBuildSide(BuildSide buildSide) {
-        this.buildSide = buildSide;
-        buildSideRule = null;
+        setBuildSide(buildSide, null, false);
     }
 
     /**
      * Records the input the light INNER hash join step hashes, as {@code rule} chose it from the row counts of the
-     * tables that bound its inputs, and the rule the join applies again at each cursor open.
+     * tables that bound its inputs, the rule the join applies again at each cursor open, null for none, and whether an
+     * execution may switch the input it hashes, see {@link #isTrialBuildPossible()}.
      */
-    public void setBuildSide(BuildSide buildSide, BuildSideRule rule) {
+    public void setBuildSide(BuildSide buildSide, BuildSideRule rule, boolean isTrialBuildPossible) {
         this.buildSide = buildSide;
         buildSideRule = rule;
+        this.isTrialBuildPossible = isTrialBuildPossible;
     }
 
     public void setDeferredNullKeyBatchRows(long deferredNullKeyBatchRows) {
@@ -874,6 +888,7 @@ public final class JoinInput implements PlanFactSource {
         visitor.fact("isMasterNullingReduced", isMasterNullingReduced);
         visitor.fact("isNullKeyGateJitEligible", isNullKeyGateJitEligible);
         visitor.fact("isSubquery", isSubquery);
+        visitor.fact("isTrialBuildPossible", isTrialBuildPossible);
         visitor.fact("joinType", joinType);
         visitor.fact("keyTableReads", keyTableReads);
         visitor.reference("keyTableStep", keyTableStep);

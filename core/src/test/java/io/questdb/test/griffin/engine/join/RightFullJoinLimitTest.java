@@ -29,6 +29,7 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Before;
 import org.junit.Test;
 
 /**
@@ -56,6 +57,15 @@ public class RightFullJoinLimitTest extends AbstractCairoTest {
     private static final String RIGHT_WHERE = "SELECT t.id, w.k FROM t RIGHT JOIN w ON t.k = w.k WHERE t.x > 1";
     // the rows of RIGHT_WHERE and FULL_WHERE_BOTH
     private static final String[] WHERE_ROWS = {"4\t10\n", "6\t11\n", "7\t10\n", "8\t12\n"};
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testAsOfJoinBeforeRightJoin() throws Exception {

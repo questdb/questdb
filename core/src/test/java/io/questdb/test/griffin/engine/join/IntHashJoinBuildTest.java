@@ -62,8 +62,11 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -71,6 +74,10 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongPredicate;
+
+import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
+import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
 
 public class IntHashJoinBuildTest extends AbstractCairoTest {
     private static final SqlExecutionCircuitBreaker NOOP = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
@@ -535,6 +542,470 @@ public class IntHashJoinBuildTest extends AbstractCairoTest {
                         Misc.free(reusable);
                     }
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testKeyCursorYieldsEachKeyOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            // The cursor yields each distinct key of the frozen build once, NULL, zero and negative keys
+            // included: from the serial build's table, from the same build once it counted its key rows,
+            // from a table presized for 2^20 keys that holds three in its 2^21 slots, which the walk checks
+            // the breaker once per MiB of, and from a parallel build's tables, one per partition. A reused
+            // build yields the keys of its open execution alone.
+            final int[] keys = {7, Numbers.INT_NULL, 0, -1, 7, Integer.MAX_VALUE, 1_000_000, 0, -5, 7};
+            final int[] fewKeys = {3, Numbers.INT_NULL, 3, 42};
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(64 << 20);
+                 IntHashJoinBuild build = new IntHashJoinBuild(false, 2, 16, true)) {
+                final SymbolKeyTranslator.BuildKeyCursor cursor = build.newKeyCursor();
+                build.open(tracker, NOOP);
+                for (int key : keys) {
+                    build.append(key, 0);
+                }
+                final FrozenHashJoinBuild.IntKeyed frozen = build.freeze();
+                assertKeyCursor("serial", cursor, frozen, keySet(keys), 1);
+                frozen.countKeyRows();
+                assertKeyCursor("counted", cursor, frozen, keySet(keys), 1);
+                build.close();
+
+                build.open(tracker, NOOP);
+                build.reserve(-1, 1 << 20);
+                for (int key : fewKeys) {
+                    build.append(key, 0);
+                }
+                assertKeyCursor("presized", cursor, build.freeze(), keySet(fewKeys), 16);
+                build.close();
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+
+            // A parallel build over SCAN_ORDER_TABLES' t, whose k holds 0 to 5 and NULL, of every row, then
+            // of the rows whose v % 3 != 1, which hold 0, 2, 3, 5 and NULL, then a serial build of other keys
+            // over the same build.
+            for (String sql : FrameBuilds.SCAN_ORDER_TABLES) {
+                execute(sql);
+            }
+            final LongPredicate keepValue = v -> v % 3 != 1;
+            final Set<Integer> everyKey = new HashSet<>();
+            final Set<Integer> keptKeys = new HashSet<>();
+            try (RecordCursorFactory factory = select("t");
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final Record record = cursor.getRecord();
+                while (cursor.hasNext()) {
+                    everyKey.add(record.getInt(0));
+                    if (keepValue.test(record.getLong(1))) {
+                        keptKeys.add(record.getInt(0));
+                    }
+                }
+            }
+            Assert.assertEquals(keySet(0, 1, 2, 3, 4, 5, Numbers.INT_NULL), everyKey);
+            Assert.assertEquals(keySet(0, 2, 3, 5, Numbers.INT_NULL), keptKeys);
+            sqlExecutionContext.changePageFrameSizes(FrameBuilds.SCAN_ORDER_FRAME_ROWS, FrameBuilds.SCAN_ORDER_FRAME_ROWS);
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(Long.MAX_VALUE);
+                 RecordCursorFactory factory = select("t");
+                 HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, indexes(1), factory.getMetadata());
+                 IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16, true)) {
+                final SymbolKeyTranslator.BuildKeyCursor cursor = build.newKeyCursor();
+                frames.open(factory, ORDER_ASC, sqlExecutionContext);
+                frames.loadFrames();
+                for (LongPredicate keep : new LongPredicate[]{null, FrameBuilds.keepByValue(configuration, frames, 1, keepValue)}) {
+                    final String label = "partitioned, filtered " + (keep != null);
+                    final FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildIntPartitioned(configuration, build, frames, 0, 64, -1, keep, tracker, NOOP);
+                    Assert.assertTrue(label, build.getPartitionCount() > 1);
+                    // A check before the first slot of each partition's table, of fewer slots than a MiB.
+                    assertKeyCursor(label, cursor, frozen, keep == null ? everyKey : keptKeys, build.getPartitionCount());
+                    build.close();
+                }
+                build.open(tracker, NOOP);
+                build.append(100, 0);
+                build.append(200, 0);
+                assertKeyCursor("serial after partitioned", cursor, build.freeze(frames), keySet(100, 200), 1);
+                build.close();
+                Assert.assertEquals(0, tracker.getUsed());
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testPresizedKeyTableListsItsKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            // A build that lists the keys of its presized tables, presized for 2^20 keys: 2^21 slots, 16 MiB, and a
+            // list of one key per 16 slots, 131,072 keys of four bytes, beside them. Ten rows of eight keys, zero,
+            // NULL, the extremes and repeats among them: the cursor yields each key once, in the order the rows
+            // first met it, after one check, where its unlisted twin walks the 2^21 slots with a check per MiB.
+            // Counting the key rows rewrites the rows' links alone, so the list stays as it is.
+            final int[] rows = {0, 7, Numbers.INT_NULL, -1, 7, Integer.MAX_VALUE, Integer.MIN_VALUE + 1, 1_000_000, 0, -5};
+            final int[] firstMet = {0, 7, Numbers.INT_NULL, -1, Integer.MAX_VALUE, Integer.MIN_VALUE + 1, 1_000_000, -5};
+            // The heap of links doubles from 64 bytes to 128 for the ten rows of eight bytes.
+            final long unlistedBytes = (1L << 21) * 8 + 128;
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(64 << 20);
+                 IntHashJoinBuild listed = new IntHashJoinBuild(false, 64, 64, true, true);
+                 IntHashJoinBuild unlisted = new IntHashJoinBuild(false, 64, 64, true)) {
+                final SymbolKeyTranslator.BuildKeyCursor listedCursor = listed.newKeyCursor();
+                final SymbolKeyTranslator.BuildKeyCursor unlistedCursor = unlisted.newKeyCursor();
+                for (int execution = 0; execution < 2; execution++) {
+                    listed.open(tracker, NOOP);
+                    unlisted.open(tracker, NOOP);
+                    listed.reserve(-1, 1 << 20);
+                    unlisted.reserve(-1, 1 << 20);
+                    for (int key : rows) {
+                        listed.append(key, 0);
+                        unlisted.append(key, 0);
+                    }
+                    final FrozenHashJoinBuild.IntKeyed listedFrozen = listed.freeze();
+                    final FrozenHashJoinBuild.IntKeyed unlistedFrozen = unlisted.freeze();
+                    Assert.assertEquals(8, listed.getListedKeyCount());
+                    Assert.assertEquals(0, unlisted.getListedKeyCount());
+                    assertKeySequence("listed", listedCursor, firstMet, 1);
+                    assertKeyCursor("unlisted", unlistedCursor, unlistedFrozen, keySet(rows), 16);
+                    Assert.assertEquals(unlistedBytes, unlistedFrozen.getSizeInBytes());
+                    Assert.assertEquals(unlistedBytes + 131_072 * 4, listedFrozen.getSizeInBytes());
+                    Assert.assertEquals(2 * unlistedBytes + 131_072 * 4, tracker.getUsed());
+                    listedFrozen.countKeyRows();
+                    Assert.assertEquals(8, listed.getListedKeyCount());
+                    assertKeySequence("counted", listedCursor, firstMet, 1);
+                    listed.close();
+                    unlisted.close();
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertEquals(0, listed.getListedKeyCount());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testKeyListBoundaryOverflowAndGrowth() throws Exception {
+        assertMemoryLeak(() -> {
+            // A table presized for 1,024 keys takes 2,048 slots, whose list holds 2,048 / 16 = 128 keys. Distinct
+            // keys, negative ones among them, in a scrambled order, keys[3] being zero, each followed by a repeat of
+            // an earlier key, which changes nothing: 128 of them fill the list, and the cursor yields them in the
+            // order the rows first met them, after one check. A 129th overflows it: the build lists no key, and the
+            // cursor walks the 2,048 slots, 16 KiB, after one check, and yields the 129 keys once each. The table
+            // grows only at its 1,025th key, past half its slots: the cursor then walks the 4,096 slots of the grown
+            // table, and yields the 1,025 keys once each.
+            final int[] keys = new int[1_025];
+            for (int i = 0; i < keys.length; i++) {
+                keys[i] = (i * 389) % 1_025 - (3 * 389) % 1_025;
+            }
+            Assert.assertEquals(0, keys[3]);
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(1 << 20);
+                 IntHashJoinBuild build = new IntHashJoinBuild(false, 64, 64, true, true)) {
+                final SymbolKeyTranslator.BuildKeyCursor cursor = build.newKeyCursor();
+                for (int keyCount : new int[]{128, 129, 1_025}) {
+                    final String label = keyCount + " keys";
+                    build.open(tracker, NOOP);
+                    build.reserve(-1, 1_024);
+                    for (int i = 0; i < keyCount; i++) {
+                        build.append(keys[i], 0);
+                        build.append(keys[i / 2], 0);
+                        Assert.assertEquals(label, i < 128 ? i + 1 : 0, build.getListedKeyCount());
+                        Assert.assertEquals(label, i < 1_024 ? 0 : 1, build.getKeyTableGrowCount());
+                    }
+                    final FrozenHashJoinBuild.IntKeyed frozen = build.freeze();
+                    final int[] distinct = new int[keyCount];
+                    System.arraycopy(keys, 0, distinct, 0, keyCount);
+                    if (keyCount == 128) {
+                        assertKeySequence(label, cursor, distinct, 1);
+                    } else {
+                        assertKeyCursor(label, cursor, frozen, keySet(distinct), 1);
+                    }
+                    build.close();
+                    Assert.assertEquals(label, 0, tracker.getUsed());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBuildsWithoutKeyListsWalkTheirSlots() throws Exception {
+        assertMemoryLeak(() -> {
+            // A build of the four-argument constructor lists no key: its cursor walks the 2^21 slots of a table
+            // presized for 2^20 keys, 16 MiB, with a check per MiB, and its bytes are the slots' and the rows'. A
+            // build that lists the keys of its presized tables lists none of a table that no presize grew: one that
+            // grew from 2 slots as 200 keys filled it, one whose hint of a key fits its 2 slots, and one presized
+            // to 8 slots, too few for a list of a key per 16 slots.
+            final int[] fewKeys = {3, Numbers.INT_NULL, 3, 42};
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(64 << 20);
+                 IntHashJoinBuild unlisted = new IntHashJoinBuild(false, 64, 64, true);
+                 IntHashJoinBuild listed = new IntHashJoinBuild(false, 2, 16, true, true)) {
+                final SymbolKeyTranslator.BuildKeyCursor unlistedCursor = unlisted.newKeyCursor();
+                unlisted.open(tracker, NOOP);
+                unlisted.reserve(-1, 1 << 20);
+                for (int key : fewKeys) {
+                    unlisted.append(key, 0);
+                }
+                final FrozenHashJoinBuild.IntKeyed unlistedFrozen = unlisted.freeze();
+                Assert.assertEquals(0, unlisted.getListedKeyCount());
+                assertKeyCursor("four-argument", unlistedCursor, unlistedFrozen, keySet(fewKeys), 16);
+                // The 2^21 slots and the 64 bytes of the heap's first block, which holds the four rows.
+                Assert.assertEquals((1L << 21) * 8 + 64, unlistedFrozen.getSizeInBytes());
+                unlisted.close();
+
+                final SymbolKeyTranslator.BuildKeyCursor listedCursor = listed.newKeyCursor();
+                final int[] manyKeys = new int[200];
+                for (int i = 0; i < manyKeys.length; i++) {
+                    manyKeys[i] = (i * 7) % 200 - 100;
+                }
+                for (long keyCountHint : new long[]{-1, 1, 4}) {
+                    final String label = "hint " + keyCountHint;
+                    listed.open(tracker, NOOP);
+                    listed.reserve(-1, keyCountHint);
+                    final int[] keys = keyCountHint == -1 ? manyKeys : fewKeys;
+                    for (int key : keys) {
+                        listed.append(key, 0);
+                    }
+                    final FrozenHashJoinBuild.IntKeyed frozen = listed.freeze();
+                    Assert.assertEquals(label, 0, listed.getListedKeyCount());
+                    assertKeyCursor(label, listedCursor, frozen, keySet(keys), 1);
+                    if (keyCountHint == 4) {
+                        // 8 slots and the heap's first block of 16 bytes, which grows to 32 for the four rows.
+                        Assert.assertEquals(label, 8 * 8 + 32, frozen.getSizeInBytes());
+                    }
+                    listed.close();
+                }
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+        });
+    }
+
+    @Test
+    public void testKeyListsAcrossExecutionsAndMisuse() throws Exception {
+        assertMemoryLeak(() -> {
+            // One build across executions. The first, presized for 1,000 keys, lists its keys in the order the rows
+            // met them. The second, not presized, lists none, and its cursor yields its own keys, none of the first
+            // execution's. The third, presized for 64 keys, 128 slots, lists its five keys in a list of eight. A
+            // presize after three rows finds keys in the table, so it lists none, and the cursor yields the five
+            // keys of the execution once each. Two presizes of an empty table list its keys in the list of the
+            // larger one: 8,192 slots, a list of 512 keys, of which it holds 100. Every execution releases what it
+            // took.
+            final int[] first = {5, -3, 0, 5, 99, Numbers.INT_NULL, -3};
+            final int[] second = {11, 12, 13, 12};
+            final int[] third = {-7, 70, Numbers.INT_NULL, 0, 7_000};
+            final int[] hundred = new int[100];
+            for (int i = 0; i < hundred.length; i++) {
+                hundred[i] = (i * 37) % 100 * 1_000 - 50_000;
+            }
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(1 << 20);
+                 IntHashJoinBuild build = new IntHashJoinBuild(false, 64, 64, true, true)) {
+                final SymbolKeyTranslator.BuildKeyCursor cursor = build.newKeyCursor();
+                build.open(tracker, NOOP);
+                build.reserve(-1, 1_000);
+                for (int key : first) {
+                    build.append(key, 0);
+                }
+                build.freeze();
+                Assert.assertEquals(5, build.getListedKeyCount());
+                assertKeySequence("presized", cursor, new int[]{5, -3, 0, 99, Numbers.INT_NULL}, 1);
+                build.close();
+                Assert.assertEquals(0, tracker.getUsed());
+
+                build.open(tracker, NOOP);
+                for (int key : second) {
+                    build.append(key, 0);
+                }
+                final FrozenHashJoinBuild.IntKeyed unpresized = build.freeze();
+                Assert.assertEquals(0, build.getListedKeyCount());
+                assertKeyCursor("not presized", cursor, unpresized, keySet(second), 1);
+                build.close();
+                Assert.assertEquals(0, tracker.getUsed());
+
+                build.open(tracker, NOOP);
+                build.reserve(-1, 64);
+                for (int key : third) {
+                    build.append(key, 0);
+                }
+                build.freeze();
+                Assert.assertEquals(5, build.getListedKeyCount());
+                assertKeySequence("presized for 64", cursor, third, 1);
+                build.close();
+                Assert.assertEquals(0, tracker.getUsed());
+
+                build.open(tracker, NOOP);
+                for (int i = 0; i < 3; i++) {
+                    build.append(third[i], 0);
+                }
+                build.reserve(-1, 1_024);
+                for (int i = 3; i < third.length; i++) {
+                    build.append(third[i], 0);
+                }
+                final FrozenHashJoinBuild.IntKeyed presizedLate = build.freeze();
+                Assert.assertEquals(0, build.getListedKeyCount());
+                assertKeyCursor("presized after rows", cursor, presizedLate, keySet(third), 1);
+                build.close();
+                Assert.assertEquals(0, tracker.getUsed());
+
+                build.open(tracker, NOOP);
+                build.reserve(-1, 64);
+                build.reserve(-1, 4_096);
+                for (int key : hundred) {
+                    build.append(key, 0);
+                }
+                final FrozenHashJoinBuild.IntKeyed presizedTwice = build.freeze();
+                Assert.assertEquals(100, build.getListedKeyCount());
+                assertKeySequence("presized twice", cursor, hundred, 1);
+                // 8,192 slots, the list of 512 keys, and the heap, which doubles from 64 bytes to 1,024 for the
+                // 100 rows of eight bytes.
+                Assert.assertEquals(8_192 * 8 + 512 * 4 + 1_024, presizedTwice.getSizeInBytes());
+                Assert.assertEquals(presizedTwice.getSizeInBytes(), tracker.getUsed());
+                build.close();
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+        });
+    }
+
+    @Test
+    public void testPartitionedBuildListsEachPresizedTable() throws Exception {
+        assertMemoryLeak(() -> {
+            // A parallel build over SCAN_ORDER_TABLES' t, of every row, whose frame regions the partition tasks
+            // link, and of the rows whose v % 3 != 1, which the partition tasks copy out of the frames' chunks.
+            // Presized for 600 keys, each partition's table that holds a key is presized by its rows, at least the
+            // 30 of NULL's, past its 2 initial slots, and lists its keys: the build lists every key it holds, 7
+            // and 5, and the cursor yields each once, with a check before each table, as a walk of the slots of
+            // tables smaller than a MiB checks. Without a hint, no table is presized, and none lists.
+            for (String sql : FrameBuilds.SCAN_ORDER_TABLES) {
+                execute(sql);
+            }
+            final LongPredicate keepValue = v -> v % 3 != 1;
+            final Set<Integer> everyKey = keySet(0, 1, 2, 3, 4, 5, Numbers.INT_NULL);
+            final Set<Integer> keptKeys = keySet(0, 2, 3, 5, Numbers.INT_NULL);
+            sqlExecutionContext.changePageFrameSizes(FrameBuilds.SCAN_ORDER_FRAME_ROWS, FrameBuilds.SCAN_ORDER_FRAME_ROWS);
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(Long.MAX_VALUE);
+                 RecordCursorFactory factory = select("t");
+                 HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, indexes(1), factory.getMetadata());
+                 IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16, true, true)) {
+                final SymbolKeyTranslator.BuildKeyCursor cursor = build.newKeyCursor();
+                frames.open(factory, ORDER_ASC, sqlExecutionContext);
+                frames.loadFrames();
+                for (LongPredicate keep : new LongPredicate[]{null, FrameBuilds.keepByValue(configuration, frames, 1, keepValue)}) {
+                    final Set<Integer> expected = keep == null ? everyKey : keptKeys;
+                    for (long keyCountHint : new long[]{600, -1}) {
+                        final String label = "filtered " + (keep != null) + ", hint " + keyCountHint;
+                        final FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildIntPartitioned(configuration, build, frames, 0, 64, keyCountHint, keep, tracker, NOOP);
+                        Assert.assertTrue(label, build.getPartitionCount() > 1);
+                        Assert.assertEquals(label, keyCountHint > 0 ? expected.size() : 0, build.getListedKeyCount());
+                        assertKeyCursor(label, cursor, frozen, expected, build.getPartitionCount());
+                        build.close();
+                        Assert.assertEquals(label, 0, tracker.getUsed());
+                    }
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testPartitionedBuildMixesListedAndSlotWalkedTables() throws Exception {
+        assertMemoryLeak(() -> {
+            // 4,000 rows: the keys 0 to 3 on 900 rows each, and the 400 keys 1,000 to 1,399 on one row each, built
+            // in 16 partitions of about 250 rows, presized for 4,000 keys: at most 500 per partition. A table that
+            // holds a key of 900 rows is presized for 500 keys, 1,024 slots, whose list of 64 keys holds its keys;
+            // a table of singletons alone is presized by its few rows, to 64 slots or fewer, whose list of four
+            // keys or fewer overflows. The cursor reads each table's list or slots, whichever holds its keys, and
+            // yields the 404 keys once each.
+            execute("CREATE TABLE mixed AS (SELECT CASE WHEN x <= 3_600 THEN ((x - 1) % 4)::INT ELSE (x - 2_601)::INT END k, x v FROM long_sequence(4_000))");
+            final Set<Integer> keys = new HashSet<>();
+            for (int key = 0; key < 4; key++) {
+                keys.add(key);
+            }
+            for (int key = 1_000; key < 1_400; key++) {
+                keys.add(key);
+            }
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(Long.MAX_VALUE);
+                 RecordCursorFactory factory = select("mixed");
+                 HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, indexes(1), factory.getMetadata());
+                 IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16, true, true)) {
+                final SymbolKeyTranslator.BuildKeyCursor cursor = build.newKeyCursor();
+                frames.open(factory, ORDER_ASC, sqlExecutionContext);
+                frames.loadFrames();
+                final FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildIntPartitioned(configuration, build, frames, 0, 250, 4_000, null, tracker, NOOP);
+                Assert.assertEquals(16, build.getPartitionCount());
+                final long listedKeyCount = build.getListedKeyCount();
+                Assert.assertTrue("listed keys " + listedKeyCount, listedKeyCount >= 4 && listedKeyCount < 404);
+                assertKeyCursor("mixed", cursor, frozen, keys, 16);
+                build.close();
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+        });
+    }
+
+    @Test
+    public void testKeyListWalkChecksTheBreakerPerMiB() throws Exception {
+        assertMemoryLeak(() -> {
+            // Presized for 2^22 keys: 2^23 slots, 64 MiB, and a list of 2^19 keys, 2 MiB. 262,145 keys: the walk of
+            // the list checks the breaker before its first key and before its 262,145th, at each MiB of the list,
+            // where a walk of the slots would check 64 times. A cancellation at either check ends the walk, and
+            // the next walk yields every key.
+            final int[] keys = new int[262_145];
+            for (int i = 0; i < keys.length; i++) {
+                keys[i] = 262_144 - 2 * i;
+            }
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(128 << 20);
+                 IntHashJoinBuild build = new IntHashJoinBuild(false, 64, 64, true, true)) {
+                final SymbolKeyTranslator.BuildKeyCursor cursor = build.newKeyCursor();
+                build.open(tracker, NOOP);
+                build.reserve(-1, 1 << 22);
+                for (int key : keys) {
+                    build.append(key, 0);
+                }
+                build.freeze();
+                Assert.assertEquals(keys.length, build.getListedKeyCount());
+                assertKeySequence("listed", cursor, keys, 2);
+                for (int tripAt = 1; tripAt <= 2; tripAt++) {
+                    final TripAtCheckBreaker breaker = new TripAtCheckBreaker(tripAt);
+                    cursor.toTop(breaker);
+                    int yielded = 0;
+                    try {
+                        while (cursor.hasNext()) {
+                            Assert.assertEquals(keys[yielded++], cursor.next());
+                        }
+                        Assert.fail("expected a cancellation at check " + tripAt);
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isCancellation());
+                    }
+                    Assert.assertEquals(tripAt == 1 ? 0 : 262_144, yielded);
+                    assertKeySequence("after a cancellation at check " + tripAt, cursor, keys, 2);
+                }
+                build.close();
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+        });
+    }
+
+    @Test
+    public void testMemoryLimitAtTheKeyList() throws Exception {
+        assertMemoryLeak(() -> {
+            // A build opened at 2 slots, 16 bytes, presized for 2^20 keys: the presize holds the 16 bytes and the
+            // 2^21 slots, 16 MiB, at once, frees the former, then allocates the list of 131,072 keys of four bytes.
+            // A limit one byte short of the slots and the list fails the presize at the list, which leaves nothing
+            // behind, and the build reopens. At the limit of the slots, the list and the heap's first block of 64
+            // bytes, which holds eight rows, the build fits exactly.
+            final long slotBytes = (1L << 21) * 8;
+            final long listBytes = 131_072L * 4;
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(slotBytes + listBytes - 1);
+                 IntHashJoinBuild build = new IntHashJoinBuild(false, 2, 64, true, true)) {
+                build.open(tracker, NOOP);
+                final CairoException error = Assert.assertThrows(CairoException.class, () -> build.reserve(-1, 1 << 20));
+                TestUtils.assertContains(error.getFlyweightMessage(), "query memory limit exceeded");
+                Assert.assertTrue(isThrownIn(error, "IntHashJoinKeyTable", "reserve"));
+                Assert.assertFalse(isThrownIn(error, "IntHashJoinKeyTable", "grow"));
+                Assert.assertEquals(0, tracker.getUsed());
+                Assert.assertEquals(0, build.getSizeInBytes());
+
+                tracker.setLimit(slotBytes + listBytes + 64);
+                build.open(tracker, NOOP);
+                build.reserve(-1, 1 << 20);
+                for (int key = 0; key < 8; key++) {
+                    build.append(key, 0);
+                }
+                final FrozenHashJoinBuild.IntKeyed frozen = build.freeze();
+                Assert.assertEquals(8, build.getListedKeyCount());
+                Assert.assertEquals(slotBytes + listBytes + 64, frozen.getSizeInBytes());
+                Assert.assertEquals(slotBytes + listBytes + 64, tracker.getUsed());
+                build.close();
+                Assert.assertEquals(0, tracker.getUsed());
             }
         });
     }
@@ -1077,6 +1548,62 @@ public class IntHashJoinBuildTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFrameBuildsChainKeysAsLongChainInScanOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String sql : FrameBuilds.SCAN_ORDER_TABLES) {
+                execute(sql);
+            }
+            sqlExecutionContext.changePageFrameSizes(FrameBuilds.SCAN_ORDER_FRAME_ROWS, FrameBuilds.SCAN_ORDER_FRAME_ROWS);
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(Long.MAX_VALUE);
+                 RecordCursorFactory probeFactory = select("p");
+                 RecordCursor probeCursor = probeFactory.getCursor(sqlExecutionContext)) {
+                final StaticSymbolTable probeDictionary = (StaticSymbolTable) probeCursor.getSymbolTable(0);
+                // A forward scan, and a backward one, which hands its frames over from the last and
+                // meets each frame's rows from the last: the owner appends each frame's rows, or the
+                // rows the filter keeps, in the scan's order.
+                for (String sql : new String[]{"t", "t ORDER BY ts DESC"}) {
+                    try (RecordCursorFactory factory = select(sql);
+                         HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, indexes(1), factory.getMetadata());
+                         IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 16)) {
+                        final int order = FrameBuilds.scanOrder(factory);
+                        Assert.assertEquals(sql.endsWith("DESC") ? ORDER_DESC : ORDER_ASC, order);
+                        for (LongPredicate keepValue : new LongPredicate[]{null, v -> v % 3 != 1}) {
+                            final String label = sql + (keepValue != null ? ", filtered" : "");
+                            // The serial hash join's chains over the same scan, by INT key and by symbol text.
+                            final Map<Integer, List<Long>> intChains = FrameBuilds.longChains(factory,
+                                    record -> record.getInt(0), 1, keepValue, sqlExecutionContext);
+                            final Map<String, List<Long>> symbolChains = FrameBuilds.longChains(factory,
+                                    record -> Objects.toString(record.getSymA(2), null), 1, keepValue, sqlExecutionContext);
+                            // The filter drops every row of keys 1 and 4.
+                            Assert.assertEquals(label, keepValue != null ? 5 : 7, intChains.size());
+                            Assert.assertEquals(label, 6, symbolChains.size());
+
+                            frames.open(factory, order, sqlExecutionContext);
+                            frames.loadFrames();
+                            Assert.assertTrue(label, frames.getFrameCount() > 20);
+                            Assert.assertTrue(label, frames.hasDecodedFrames());
+                            final LongPredicate keep = keepValue != null ? FrameBuilds.keepByValue(configuration, frames, 1, keepValue) : null;
+                            FrozenHashJoinBuild.IntKeyed frozen = FrameBuilds.buildIntSerial(configuration, build, frames, 0, keep, order, tracker, NOOP);
+                            FrameBuilds.assertIntChains(frozen, intChains, -1, 9);
+                            build.close();
+
+                            // A SYMBOL key keeps the build's own symbol keys, which the probe translates into.
+                            frozen = FrameBuilds.buildIntSerial(configuration, build, frames, 2, keep, order, tracker, NOOP);
+                            FrameBuilds.assertTranslatedSymbolChains(frozen, symbolChains, probeDictionary,
+                                    (StaticSymbolTable) frames.getSymbolTableSource().getSymbolTable(2), tracker);
+                            build.close();
+                            frames.clear();
+                            Assert.assertEquals(label, 0, tracker.getUsed());
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
     public void testHashCollisionsZeroNegativeAndNullKeys() throws Exception {
         assertMemoryLeak(() -> {
             try (IntHashJoinBuild build = new IntHashJoinBuild(true, 16, 16)) {
@@ -1613,6 +2140,66 @@ public class IntHashJoinBuildTest extends AbstractCairoTest {
     }
 
     // The address of the serial key table's slots: the build's key table, its slots buffer, its block.
+    // Walks the cursor twice: each walk yields the expected keys, each once, as many as the frozen build
+    // counts, and checks the breaker as many times.
+    private static void assertKeyCursor(
+            String label,
+            SymbolKeyTranslator.BuildKeyCursor cursor,
+            FrozenHashJoinBuild frozen,
+            Set<Integer> expected,
+            int checkCount
+    ) {
+        Assert.assertEquals(label, expected.size(), frozen.getKeyCount());
+        Assert.assertEquals(label, expected.size(), cursor.getKeyCount());
+        for (int walk = 0; walk < 2; walk++) {
+            final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(NOOP);
+            final Set<Integer> yielded = new HashSet<>();
+            cursor.toTop(counting);
+            while (cursor.hasNext()) {
+                final int key = cursor.next();
+                Assert.assertTrue(label + ", key " + key + " again", yielded.add(key));
+            }
+            Assert.assertFalse(label, cursor.hasNext());
+            Assert.assertEquals(label, expected, yielded);
+            Assert.assertEquals(label, checkCount, counting.getCheckCount());
+        }
+    }
+
+    // Walks the cursor twice: each walk yields exactly the expected keys, in their order, as many as the cursor
+    // counts, and checks the breaker as many times.
+    private static void assertKeySequence(String label, SymbolKeyTranslator.BuildKeyCursor cursor, int[] expected, int checkCount) {
+        Assert.assertEquals(label, expected.length, cursor.getKeyCount());
+        for (int walk = 0; walk < 2; walk++) {
+            final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(NOOP);
+            cursor.toTop(counting);
+            for (int i = 0; i < expected.length; i++) {
+                if (!cursor.hasNext() || cursor.next() != expected[i]) {
+                    Assert.fail(label + ": key " + i + " is not " + expected[i]);
+                }
+            }
+            Assert.assertFalse(label, cursor.hasNext());
+            Assert.assertEquals(label, checkCount, counting.getCheckCount());
+        }
+    }
+
+    // True when a frame of the exception's stack is the method of the join package's class.
+    private static boolean isThrownIn(Throwable e, String className, String methodName) {
+        for (StackTraceElement frame : e.getStackTrace()) {
+            if (frame.getClassName().equals("io.questdb.griffin.engine.join." + className) && frame.getMethodName().equals(methodName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Set<Integer> keySet(int... keys) {
+        final Set<Integer> set = new HashSet<>();
+        for (int key : keys) {
+            set.add(key);
+        }
+        return set;
+    }
+
     private static long keySlotsAddress(IntHashJoinBuild build) throws ReflectiveOperationException {
         Field keysField = IntHashJoinBuild.class.getDeclaredField("keys");
         keysField.setAccessible(true);
@@ -1699,6 +2286,24 @@ public class IntHashJoinBuildTest extends AbstractCairoTest {
             super.statefulThrowExceptionIfTrippedTimeThrottled();
             if (walker.walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("countChains")))
                     && ++countChecks == tripAt) {
+                throw CairoException.queryCancelled(1);
+            }
+        }
+    }
+
+    // Cancels at the given check, counting from one.
+    private static class TripAtCheckBreaker extends CountingSqlExecutionCircuitBreaker {
+        private final long tripAt;
+
+        private TripAtCheckBreaker(long tripAt) {
+            super(NOOP);
+            this.tripAt = tripAt;
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedTimeThrottled() {
+            super.statefulThrowExceptionIfTrippedTimeThrottled();
+            if (getCheckCount() == tripAt) {
                 throw CairoException.queryCancelled(1);
             }
         }

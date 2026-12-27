@@ -41,6 +41,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.function.IntUnaryOperator;
@@ -77,6 +78,15 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
             {"DECIMAL(38, 4)", "'1.0625'::DECIMAL(38, 4)", "'-1.0625'::DECIMAL(38, 4)", "'12345678901234567890.1234'::DECIMAL(38, 4)"},
             {"DECIMAL(76, 5)", "'1.03125'::DECIMAL(76, 5)", "'-1.03125'::DECIMAL(76, 5)", "'123456789012345678901234567890.12345'::DECIMAL(76, 5)"},
     };
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests pin the plans of the serial join factories, which the parallel hash join, on by
+        // default, would replace; the AsyncHashJoin tests cover the parallel join.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testArrayColumnKeysNoMemo() throws Exception {

@@ -398,6 +398,25 @@ public final class PhysicalProperties {
     }
 
     /**
+     * Whether the factory of the first {@code inputCount} ordered inputs of the join follows the order advice of the
+     * scans under it, see {@link #followsOrderAdvice}, without the filter over the rows the last of those steps joins
+     * when {@code isLastFilterExcluded}: the answer of the parallel hash join that runs those steps in place of the
+     * serial joins, and applies that filter itself or leaves it to a filter over it.
+     */
+    public static Capability masterFollowsOrderAdvice(JoinPlan join, int inputCount, boolean isLastFilterExcluded) {
+        return capability(join(join, inputCount, isLastFilterExcluded), ORDER_ADVICE);
+    }
+
+    /**
+     * The order the factory of the first {@code inputCount} ordered inputs of the join emits its rows in, see
+     * {@link #masterScanDirection}, without the filter over the rows the last of those steps joins when
+     * {@code isLastFilterExcluded}, see {@link #masterFollowsOrderAdvice(JoinPlan, int, boolean)}.
+     */
+    public static ScanDirection masterScanDirection(JoinPlan join, int inputCount, boolean isLastFilterExcluded) {
+        return direction(join(join, inputCount, isLastFilterExcluded));
+    }
+
+    /**
      * Whether the cursor of the factory the join step at ordered position {@code inputCount} reads as its master, the
      * first {@code inputCount} ordered inputs of the join, supports random access: that of the copy of the master the
      * step reads, see {@link JoinInput#getMasterCopy()}, or else that of the master's own factory.
@@ -849,6 +868,45 @@ public final class PhysicalProperties {
     }
 
     /**
+     * Whether the cursor of the factory tells how many rows it holds as it opens, see
+     * {@link io.questdb.cairo.sql.RecordCursor#sizeEstimate}: YES when it does at every open, whatever the tables hold
+     * then, as that of a scan of every row of a table, a live view or a file; NO when it does at none, unless it knows
+     * itself to be empty, as that of a scan of timestamp intervals and that of a filter that evaluates its predicate on
+     * each row. A projection, a sort that keeps its input's order and a filter folded to true tell what their input
+     * does, and so does a gate, whose cursor knows itself to be empty when the gate is shut. UNKNOWN for a guarded read
+     * whose two reads differ, a scan read for its last rows and any other plan.
+     */
+    public static Capability tellsSize(LogicalPlan plan) {
+        return switch (plan) {
+            case FilterPlan filter -> {
+                final ScanPlan scan = PlanToFactoryRules.fusedScan(filter);
+                if (scan != null && (scan.getAccessPath() != ScanPlan.AccessPath.PAGE_FRAMES || scan.getResidual() == null)) {
+                    yield tellsSize(scan);
+                }
+                yield switch (scan != null ? scan.getResidualAlgorithm() : filter.getAlgorithm()) {
+                    case FOLDED_TRUE, GATE -> tellsSize(filter.getChild());
+                    case PARALLEL, SERIAL -> Capability.NO;
+                    case null, default -> Capability.UNKNOWN;
+                };
+            }
+            case FunctionSourcePlan source -> source.isPageFrameSupported() ? Capability.YES : Capability.UNKNOWN;
+            case GuardedReadPlan read -> {
+                final Capability open = tellsSize(read.getOpen());
+                yield open == tellsSize(read.getFiltered()) ? open : Capability.UNKNOWN;
+            }
+            case ProjectPlan project -> tellsSize(project.getChild());
+            case ScanPlan scan ->
+                    scan.getAccessPath() != ScanPlan.AccessPath.PAGE_FRAMES || scan.isLastRowsRead() ? Capability.UNKNOWN
+                            : Capability.of(!scan.isIntervalScan());
+            case SortPlan sort ->
+                    sort.getAlgorithm() != null && sort.getAlgorithm().isInputOrder() ? tellsSize(sort.getChild()) : Capability.UNKNOWN;
+            case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, HorizonJoinPlan _, JoinPlan _,
+                 LatestByPlan _, LimitPlan _, SampleByPlan _, SetOperationPlan _, SourceReadPlan _, WindowJoinPlan _,
+                 WindowPlan _ -> Capability.UNKNOWN;
+        };
+    }
+
+    /**
      * The index of the designated timestamp in the metadata of the factory, -1 for none, or {@link #UNKNOWN_TIMESTAMP}.
      */
     public static int timestampIndex(LogicalPlan plan) {
@@ -1288,6 +1346,14 @@ public final class PhysicalProperties {
      * Folds the steps of the join, returning the properties of its factory.
      */
     private static int join(JoinPlan join, int inputCount) {
+        return join(join, inputCount, false);
+    }
+
+    /**
+     * Folds the steps of the join, returning the properties of its factory, without the filter over the rows the last
+     * step joins when {@code isLastFilterExcluded}.
+     */
+    private static int join(JoinPlan join, int inputCount, boolean isLastFilterExcluded) {
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
         int properties = derive(ordered.getQuick(0).getInput(), null);
         for (int i = 1; i < inputCount; i++) {
@@ -1313,7 +1379,7 @@ public final class PhysicalProperties {
             if (step.getAlgorithm() == null) {
                 return unknown(ScanDirection.UNKNOWN);
             }
-            if (step.getFilterAlgorithm() != null) {
+            if (step.getFilterAlgorithm() != null && (!isLastFilterExcluded || i < inputCount - 1)) {
                 properties = filtered(step.getFilterAlgorithm(), properties, false);
             }
         }

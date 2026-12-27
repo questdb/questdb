@@ -416,6 +416,9 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
 
     @Test
     public void testHashJoinsReleaseCachesOnCursorClose() throws Exception {
+        // The test targets the serial join, which the parallel hash join would replace. setUp()
+        // copies the configuration's flag into the context, and the next setUp() restores it.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             createTables(engine, sqlExecutionContext);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
@@ -626,7 +629,10 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
                         ('c', 'c', '2025-01-01T00:00:07Z')
                     """);
             final boolean isHashJoinGroupByEnabled = sqlExecutionContext.isParallelHashJoinGroupByEnabled();
+            final boolean isHashJoinEnabled = sqlExecutionContext.isParallelHashJoinEnabled();
             sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+            // The HASH JOIN below targets the serial join's symbol key translation.
+            sqlExecutionContext.setParallelHashJoinEnabled(false);
             sqlExecutionContext.setParallelHorizonJoinEnabled(false);
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 // m.sym keys against three slave columns in four letter cases. The ASOF and HORIZON joins filter the
@@ -661,6 +667,7 @@ public class SymbolTranslatingRecordTest extends AbstractCairoTest {
                 }
             } finally {
                 sqlExecutionContext.setParallelHashJoinGroupByEnabled(isHashJoinGroupByEnabled);
+                sqlExecutionContext.setParallelHashJoinEnabled(isHashJoinEnabled);
             }
         });
     }

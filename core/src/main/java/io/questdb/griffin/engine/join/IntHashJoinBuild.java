@@ -41,6 +41,8 @@ import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 
+import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
+import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
 import static io.questdb.griffin.engine.join.IntHashJoinKeyTable.SLOT_SIZE;
 
 /**
@@ -70,7 +72,10 @@ import static io.questdb.griffin.engine.join.IntHashJoinKeyTable.SLOT_SIZE;
  * caller bounds the distinct keys up front; a key count hint buys the whole table before
  * the first row. Only the caller can bound them: a row count bounds them too, but a table
  * sized by the rows of a key that repeats holds mostly empty slots, costs memory and scatters
- * every lookup over them.
+ * every lookup over them. A build with key lists also lists the keys of each table that a hint
+ * grows before its first row, up to one per 16 slots, at 1/32 of the table's bytes, so that a walk
+ * of the keys, see {@link #newKeyCursor()}, reads the keys of a table that the hint left mostly
+ * empty rather than its slots.
  * <p>
  * A parallel build splits the rows by the top bits of their key's hash into up to
  * {@link #MAX_PARTITIONS} partitions, each with a key table of its own, so that each worker
@@ -85,6 +90,14 @@ import static io.questdb.griffin.engine.join.IntHashJoinKeyTable.SLOT_SIZE;
  * rows land in one partition in input order, so its chain is the one a serial build makes.
  * The owner frees the chunks once the partitions are built. A probe of such a build takes
  * the partition from the key's hash, then the partition's table; see {@link #freezePartitioned}.
+ * <p>
+ * Either build meets each frame's rows in the order of the build input's scan, which the caller
+ * passes as the frame's row order: {@code ORDER_ASC} from the frame's first row, {@code ORDER_DESC}
+ * from its last, as a backward scan meets them. A descending build walks a frame's filtered row
+ * list from its end too. The caller hands the frames over in the scan's order, so each key's chain
+ * lists its rows as the serial hash join's {@link LongChain} lists them for the same cursor: from
+ * the row the cursor meets last to the one it meets first. The counts of a parallel build's frame
+ * task do not depend on the order; only the loops that place the rows walk them in it.
  * <p>
  * A parallel build whose frames keep every row skips the chunks: the owner knows each frame's
  * rows before the first round, so it sizes the heap for all of them up front and gives each frame
@@ -108,6 +121,8 @@ public final class IntHashJoinBuild implements Closeable {
     // A partition task checks the breaker once per this many rows; a power of two.
     private static final int ROWS_PER_CHECK = 64 * 1024;
     private final HashJoinBuffer directory = new HashJoinBuffer(MAX_BUFFER_SIZE);
+    // True when a presized table lists its keys, for a key cursor that walks them.
+    private final boolean hasKeyLists;
     private final HashJoinRowHeap heap;
     private final int initialSlots;
     // The serial build's table, and a parallel build's first partition.
@@ -132,14 +147,27 @@ public final class IntHashJoinBuild implements Closeable {
     }
 
     /**
+     * A build whose presized tables list no keys.
+     */
+    @TestOnly
+    public IntHashJoinBuild(boolean hasPayload, int initialSlots, long initialRowCapacity, boolean isReusable) {
+        this(hasPayload, initialSlots, initialRowCapacity, isReusable, false);
+    }
+
+    /**
      * Reusable mode is for a factory that drains all consumers before reopening.
      * Its snapshot is a flyweight; retained probes must explicitly reopen for each
      * execution. The ordinary constructor keeps execution-specific snapshots.
+     *
+     * @param hasKeyLists true when each table that a key count hint grows before its first key lists
+     *                    its keys, so that {@link #newKeyCursor()} reads the list of a table that holds
+     *                    few keys in many slots rather than its slots; see the class docs
      */
-    public IntHashJoinBuild(boolean hasPayload, int initialSlots, long initialRowCapacity, boolean isReusable) {
+    public IntHashJoinBuild(boolean hasPayload, int initialSlots, long initialRowCapacity, boolean isReusable, boolean hasKeyLists) {
         if (initialSlots < 2 || initialSlots > IntHashJoinKeyTable.MAX_SLOTS || Integer.bitCount(initialSlots) != 1) {
             throw new IllegalArgumentException("invalid hash join build capacity");
         }
+        this.hasKeyLists = hasKeyLists;
         this.initialSlots = initialSlots;
         heap = new HashJoinRowHeap(hasPayload, initialRowCapacity);
         reusableFrozen = isReusable ? new Frozen() : null;
@@ -161,14 +189,16 @@ public final class IntHashJoinBuild implements Closeable {
     }
 
     /**
-     * Appends every row of the page frame the record is bound to, keyed by the INT key column.
-     * The caller checks cancellation at frame boundaries. On failure all execution allocations
-     * are released.
+     * Appends every row of the page frame the record is bound to, keyed by the INT key column, in
+     * the given row order: {@code ORDER_ASC} from the frame's first row, {@code ORDER_DESC} from its
+     * last; see the class docs. The caller checks cancellation at frame boundaries. On failure all
+     * execution allocations are released.
      */
-    public void appendFrame(PageFrameMemoryRecord record, int keyColumn, long rowCount) {
+    public void appendFrame(PageFrameMemoryRecord record, int keyColumn, long rowCount, int order) {
         requireBuilding();
         try {
-            for (long r = 0; r < rowCount; r++) {
+            final long step = rowStep(order);
+            for (long i = 0, r = firstRow(rowCount, order); i < rowCount; i++, r += step) {
                 record.setRowIndex(r);
                 appendRow(record.getInt(keyColumn), record.getRowId());
             }
@@ -179,12 +209,15 @@ public final class IntHashJoinBuild implements Closeable {
     }
 
     /**
-     * The filtered twin of {@link #appendFrame(PageFrameMemoryRecord, int, long)}: appends the listed rows only.
+     * The filtered twin of {@link #appendFrame(PageFrameMemoryRecord, int, long, int)}: appends the
+     * listed rows only, the list walked from its end in {@code ORDER_DESC}.
      */
-    public void appendFrame(PageFrameMemoryRecord record, int keyColumn, DirectLongList rows) {
+    public void appendFrame(PageFrameMemoryRecord record, int keyColumn, DirectLongList rows, int order) {
         requireBuilding();
         try {
-            for (long p = 0, n = rows.size(); p < n; p++) {
+            final long n = rows.size();
+            final long step = rowStep(order);
+            for (long i = 0, p = firstRow(n, order); i < n; i++, p += step) {
                 record.setRowIndex(rows.get(p));
                 appendRow(record.getInt(keyColumn), record.getRowId());
             }
@@ -281,7 +314,7 @@ public final class IntHashJoinBuild implements Closeable {
         table.open(memoryTracker, circuitBreaker, initialSlots);
         final long keyCountHint = partitions.getPartitionKeyHint(partition);
         if (keyCountHint > 0) {
-            table.reserve(keyCountHint);
+            table.reserve(keyCountHint, hasKeyLists);
         }
         final long bucketLo = partitions.getPartitionBucketLo(partition);
         final long bucketHi = partitions.getPartitionBucketLo(partition + 1);
@@ -314,7 +347,7 @@ public final class IntHashJoinBuild implements Closeable {
                     Unsafe.putInt(slot, key);
                     Unsafe.putInt(slot + 4, CompressedOffsets.compressBiased8(offset));
                     if (previous == 0) {
-                        table.keyCount++;
+                        table.addKey(key);
                     }
                 }
                 continue;
@@ -333,7 +366,7 @@ public final class IntHashJoinBuild implements Closeable {
                 Unsafe.putInt(slot, key);
                 Unsafe.putInt(slot + 4, CompressedOffsets.compressBiased8(offset));
                 if (previous == 0) {
-                    table.keyCount++;
+                    table.addKey(key);
                 }
             }
         }
@@ -501,11 +534,40 @@ public final class IntHashJoinBuild implements Closeable {
 
     /**
      * Heap ordinal of the first row that this frame of a parallel build keeps in this partition.
-     * The frame's rows of the partition follow it in the frame's order; see
+     * The frame's rows of the partition follow it in the row order its frame task walked; see
      * {@link #getSegmentRowCount(int, int)}. Valid from the partition's build until close.
      */
     public long getSegmentStart(int frameIndex, int partition) {
         return partitions.getSegmentStart(frameIndex, partition);
+    }
+
+    /**
+     * Times the open build's key tables grew as keys filled them, past the size that the build's
+     * key count hint gave them, each a rehash of every key the table held.
+     */
+    @TestOnly
+    public int getKeyTableGrowCount() {
+        int growCount = 0;
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            growCount += tables.getQuick(i).growCount;
+        }
+        return growCount;
+    }
+
+    /**
+     * Keys of the open build's tables whose list holds every key of the table, which a walk of the
+     * build's keys reads from the list rather than from the slots; see {@link #newKeyCursor()}.
+     */
+    @TestOnly
+    public long getListedKeyCount() {
+        long listedKeyCount = 0;
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            final IntHashJoinKeyTable table = tables.getQuick(i);
+            if (table.isEveryKeyListed()) {
+                listedKeyCount += table.keyCount;
+            }
+        }
+        return listedKeyCount;
     }
 
     public long getSizeInBytes() {
@@ -526,7 +588,21 @@ public final class IntHashJoinBuild implements Closeable {
     }
 
     /**
-     * Reopens a closed skeleton for a fresh execution.
+     * A cursor over the distinct keys of the frozen build, each once, for a SYMBOL key's translation;
+     * see {@link SymbolKeyTranslator.BuildKeyCursor}. It reads each table's list of keys when the list
+     * holds them all, in the order the keys took their slots, and the table's slots otherwise. It reads
+     * the frozen build of whichever execution is open when it rewinds, so the caller keeps one for the
+     * build's life. It allocates no native memory.
+     */
+    public SymbolKeyTranslator.BuildKeyCursor newKeyCursor() {
+        return new KeyCursor();
+    }
+
+    /**
+     * Reopens a closed skeleton for a fresh execution. The tracker charges every allocation of the
+     * execution, and the breaker cancels the build, on the thread that opens it; a step on the frozen
+     * build that may run on another thread, such as
+     * {@link FrozenHashJoinBuild#indexChainLengths(SqlExecutionCircuitBreaker)}, checks its caller's.
      */
     public void open(@Nullable MemoryTracker memoryTracker, SqlExecutionCircuitBreaker circuitBreaker) {
         if (isOpen) {
@@ -547,27 +623,45 @@ public final class IntHashJoinBuild implements Closeable {
     }
 
     /**
-     * Sorts the rows of one page frame of a parallel build into the frame's chunk, or its region of
-     * the heap, grouped by bucket: every row of the frame, keyed by the INT key column. Runs on any
-     * thread, once per frame, concurrently with the other frames. On failure the caller closes the
-     * build once every frame task has stopped.
+     * {@link #partitionFrame(int, PageFrameMemoryRecord, int, long, int)} in {@code ORDER_ASC}.
      */
+    @TestOnly
     public void partitionFrame(int frameIndex, PageFrameMemoryRecord record, int keyColumn, long rowCount) {
-        if (partitions.hasFrameRegions() && rowCount != partitions.getFrameRegionRowCount(frameIndex)) {
-            throw new IllegalStateException("hash join build frame does not match its region");
-        }
-        partitionFrame(frameIndex, record, keyColumn, null, rowCount);
+        partitionFrame(frameIndex, record, keyColumn, rowCount, ORDER_ASC);
     }
 
     /**
-     * The filtered twin of {@link #partitionFrame(int, PageFrameMemoryRecord, int, long)}: sorts the
-     * listed rows only. A build that {@link #beginUnfilteredPartitioning} started rejects it.
+     * Sorts the rows of one page frame of a parallel build into the frame's chunk, or its region of
+     * the heap, grouped by bucket: every row of the frame, keyed by the INT key column, each bucket's
+     * rows in the given row order, see {@link #appendFrame(PageFrameMemoryRecord, int, long, int)}.
+     * Runs on any thread, once per frame, concurrently with the other frames. On failure the caller
+     * closes the build once every frame task has stopped.
      */
+    public void partitionFrame(int frameIndex, PageFrameMemoryRecord record, int keyColumn, long rowCount, int order) {
+        if (partitions.hasFrameRegions() && rowCount != partitions.getFrameRegionRowCount(frameIndex)) {
+            throw new IllegalStateException("hash join build frame does not match its region");
+        }
+        partitionFrame(frameIndex, record, keyColumn, null, rowCount, order);
+    }
+
+    /**
+     * {@link #partitionFrame(int, PageFrameMemoryRecord, int, DirectLongList, int)} in {@code ORDER_ASC}.
+     */
+    @TestOnly
     public void partitionFrame(int frameIndex, PageFrameMemoryRecord record, int keyColumn, DirectLongList rows) {
+        partitionFrame(frameIndex, record, keyColumn, rows, ORDER_ASC);
+    }
+
+    /**
+     * The filtered twin of {@link #partitionFrame(int, PageFrameMemoryRecord, int, long, int)}: sorts
+     * the listed rows only, the list walked from its end in {@code ORDER_DESC}. A build that
+     * {@link #beginUnfilteredPartitioning} started rejects it.
+     */
+    public void partitionFrame(int frameIndex, PageFrameMemoryRecord record, int keyColumn, DirectLongList rows, int order) {
         if (partitions.hasFrameRegions()) {
             throw new IllegalStateException("hash join build keeps every row of its frames");
         }
-        partitionFrame(frameIndex, record, keyColumn, rows, rows.size());
+        partitionFrame(frameIndex, record, keyColumn, rows, rows.size(), order);
     }
 
     /**
@@ -607,12 +701,23 @@ public final class IntHashJoinBuild implements Closeable {
                 heap.reserve(rowCountHint);
             }
             if (keyCountHint > 0) {
-                keys.reserve(keyCountHint);
+                keys.reserve(keyCountHint, hasKeyLists);
             }
         } catch (Throwable th) {
             close();
             throw th;
         }
+    }
+
+    // The index a walk of this many rows in this row order starts at; see rowStep().
+    private static long firstRow(long rowCount, int order) {
+        return order == ORDER_DESC ? rowCount - 1 : 0;
+    }
+
+    // What a walk in this row order adds to the index of each row to reach the next one.
+    private static long rowStep(int order) {
+        assert order == ORDER_ASC || order == ORDER_DESC;
+        return order == ORDER_DESC ? -1 : 1;
     }
 
     private static long toRowLink(int head) {
@@ -627,7 +732,7 @@ public final class IntHashJoinBuild implements Closeable {
         Unsafe.putInt(slot, key);
         Unsafe.putInt(slot + 4, CompressedOffsets.compressBiased8(offset));
         if (previous == 0) {
-            keys.keyCount++;
+            keys.addKey(key);
         }
     }
 
@@ -651,13 +756,21 @@ public final class IntHashJoinBuild implements Closeable {
         return heap.hasRowId() ? 2 * Integer.BYTES : Integer.BYTES;
     }
 
-    private void partitionFrame(int frameIndex, PageFrameMemoryRecord record, int keyColumn, @Nullable DirectLongList rows, long rowCount) {
+    private void partitionFrame(
+            int frameIndex,
+            PageFrameMemoryRecord record,
+            int keyColumn,
+            @Nullable DirectLongList rows,
+            long rowCount,
+            int order
+    ) {
         assert isOpen && frozen == null && frameIndex >= 0 && frameIndex < partitions.getFrameCount();
         final long counts = partitions.getBucketStarts(frameIndex);
         final int bucketCount = partitions.getBucketCount();
         final int shift = partitions.getBucketShift();
         // Each bucket counts one int to the right of its own, so that the running sums leave each
-        // bucket's start in its own int and the frame's row count in the last one.
+        // bucket's start in its own int and the frame's row count in the last one. The counts do not
+        // depend on the row order, so this pass walks the rows from the first.
         for (long i = 0; i < rowCount; i++) {
             record.setRowIndex(rows != null ? rows.get(i) : i);
             final long counter = counts + (long) Integer.BYTES * (HashJoinPartitions.bucketOf(Hash.hashInt64(record.getInt(keyColumn)), shift) + 1);
@@ -672,11 +785,14 @@ public final class IntHashJoinBuild implements Closeable {
             return;
         }
         // Each bucket's start serves as its write cursor, which leaves it at the next bucket's start.
+        // The rows go in in the given order, which each bucket's rows keep.
+        final long first = firstRow(rowCount, order);
+        final long step = rowStep(order);
         if (partitions.hasFrameRegions()) {
             // Every row is kept, and goes straight to the heap, with its key in its link.
             final long regionStart = partitions.getFrameRegionStart(frameIndex);
             final int rowSize = heap.getRowSize();
-            for (long row = 0; row < rowCount; row++) {
+            for (long i = 0, row = first; i < rowCount; i++, row += step) {
                 record.setRowIndex(row);
                 final int key = record.getInt(keyColumn);
                 final long cursor = counts + (long) Integer.BYTES * HashJoinPartitions.bucketOf(Hash.hashInt64(key), shift);
@@ -690,8 +806,8 @@ public final class IntHashJoinBuild implements Closeable {
             final int entrySize = getChunkEntrySize();
             final long chunk = partitions.allocateChunk(frameIndex, (long) keptCount * entrySize);
             final boolean hasRowId = heap.hasRowId();
-            for (long i = 0; i < rowCount; i++) {
-                final long row = rows != null ? rows.get(i) : i;
+            for (long i = 0, p = first; i < rowCount; i++, p += step) {
+                final long row = rows != null ? rows.get(p) : p;
                 assert row <= Integer.MAX_VALUE;
                 record.setRowIndex(row);
                 final int key = record.getInt(keyColumn);
@@ -750,6 +866,11 @@ public final class IntHashJoinBuild implements Closeable {
         }
 
         @Override
+        public long getMaxChainHead() {
+            return heap.getMaxLink(rowsCount);
+        }
+
+        @Override
         public long getRowCount() {
             return rowsCount;
         }
@@ -763,6 +884,20 @@ public final class IntHashJoinBuild implements Closeable {
         @Override
         public long getSizeInBytes() {
             return size;
+        }
+
+        @Override
+        public boolean hasChainLengthIndex() {
+            return heap.hasChainLengthIndex();
+        }
+
+        @Override
+        public void indexChainLengths(SqlExecutionCircuitBreaker circuitBreaker) {
+            if (frozen != this) {
+                throw new IllegalStateException("hash join build has expired");
+            }
+            // A failure leaves the links as they are, and the build to its owner to close.
+            heap.indexChainLengths(circuitBreaker);
         }
 
         void ofHeap(HashJoinPayloadSource payloads, long keysCount) {
@@ -878,6 +1013,82 @@ public final class IntHashJoinBuild implements Closeable {
                 }
                 return head;
             }
+        }
+    }
+
+    // Walks the keys of each partition's key table, a parallel build's, or the serial build's one
+    // table: the table's list, when it holds every key of the table, see IntHashJoinKeyTable, and its
+    // used slots otherwise. A slot holds its key once, and its chain head, which counting the key rows
+    // leaves in place, is non-zero. A build with key lists walks the slots of a table that outgrew its
+    // list, more than one key per 16 slots, or that no presize grew before its first key, which only
+    // its keys grew, but a build without them may walk few keys in the many slots of a presized
+    // table, so either walk checks the breaker once per MiB it reads, as a rehash does.
+    private final class KeyCursor implements SymbolKeyTranslator.BuildKeyCursor {
+        private SqlExecutionCircuitBreaker circuitBreaker;
+        private int key;
+        private long keyListAddress;
+        private int listedKeyCount;
+        private int partition;
+        private int position;
+        private int slot;
+        private int slotCount;
+        private long slotsAddress;
+
+        @Override
+        public long getKeyCount() {
+            assert frozen != null;
+            return frozen.getKeyCount();
+        }
+
+        @Override
+        public boolean hasNext() {
+            while (true) {
+                if (position < listedKeyCount) {
+                    if ((position & (IntHashJoinKeyTable.LISTED_KEYS_PER_CHECK - 1)) == 0) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
+                    key = Unsafe.getInt(keyListAddress + (long) position++ * Integer.BYTES);
+                    return true;
+                }
+                while (slot < slotCount) {
+                    if ((slot & (IntHashJoinKeyTable.KEY_SLOTS_PER_CHECK - 1)) == 0) {
+                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
+                    }
+                    final long address = slotsAddress + (long) slot++ * SLOT_SIZE;
+                    if (Unsafe.getInt(address + 4) != 0) {
+                        key = Unsafe.getInt(address);
+                        return true;
+                    }
+                }
+                if (partition + 1 >= partitions.getPartitionCount()) {
+                    return false;
+                }
+                final IntHashJoinKeyTable table = tables.getQuick(++partition);
+                position = slot = 0;
+                if (table.isEveryKeyListed()) {
+                    keyListAddress = table.keyList.address;
+                    listedKeyCount = table.keyCount;
+                    slotCount = 0;
+                } else {
+                    listedKeyCount = 0;
+                    slotsAddress = table.slots.address;
+                    slotCount = table.slotCount;
+                }
+            }
+        }
+
+        @Override
+        public int next() {
+            return key;
+        }
+
+        @Override
+        public void toTop(SqlExecutionCircuitBreaker circuitBreaker) {
+            assert frozen != null;
+            this.circuitBreaker = circuitBreaker;
+            partition = -1;
+            position = slot = 0;
+            listedKeyCount = slotCount = 0;
         }
     }
 

@@ -235,7 +235,7 @@ public class OuterJoinShapeCoverageTest extends AbstractCairoTest {
         }
         final ObjList<GeneratedQuery> corpus = new ObjList<>();
         for (int i = 0; i < size; i++) {
-            corpus.add(QueryGenerator.generate(rnd, tables, null, false, true, true, true, true, true, true, true, config));
+            corpus.add(QueryGenerator.generate(rnd, tables, null, false, true, true, true, true, true, true, true, false, config));
         }
         return corpus;
     }
