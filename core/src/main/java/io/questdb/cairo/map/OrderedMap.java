@@ -49,6 +49,7 @@ import io.questdb.std.Long256;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
@@ -108,6 +109,8 @@ public class OrderedMap implements Map, Reopenable {
     private static final int MIN_KEY_CAPACITY = 16;
 
     private final OrderedMapCursor cursor;
+    // Direct single-column fixed key width (4 or 8 bytes), or 0 when unsupported.
+    private final int directKeyWidth;
     private final int heapMemoryTag;
     private final Key key;
     private final long keyOffset;
@@ -277,6 +280,18 @@ public class OrderedMap implements Map, Reopenable {
                 }
             }
             this.keySize = keySize;
+            if (keyColumnCount == 1 && keySize > 0) {
+                final int singleKeyType = keyTypes.getColumnType(0);
+                if (Unordered4Map.isSupportedKeyType(singleKeyType)) {
+                    directKeyWidth = Integer.BYTES;
+                } else if (Unordered8Map.isSupportedKeyType(singleKeyType)) {
+                    directKeyWidth = Long.BYTES;
+                } else {
+                    directKeyWidth = 0;
+                }
+            } else {
+                directKeyWidth = 0;
+            }
 
             // Reserve 4 bytes for key length in case of var-size keys.
             keyOffset = keySize != -1 ? 0 : Integer.BYTES;
@@ -339,6 +354,24 @@ public class OrderedMap implements Map, Reopenable {
     }
 
     @Override
+    public void aggregateSharded(
+            PageFrameMemoryRecord record,
+            long rowCount,
+            long rowIdsAddr,
+            long baseRowId,
+            GroupByFunctionsUpdater functionUpdater,
+            ObjList<Map> shards,
+            int shardShift,
+            RecordSink mapSink
+    ) {
+        if (keySize != -1) {
+            aggregateShardedFixedSize(record, rowCount, rowIdsAddr, baseRowId, functionUpdater, shards, shardShift, mapSink);
+        } else {
+            aggregateShardedVarSize(record, rowCount, rowIdsAddr, baseRowId, functionUpdater, shards, shardShift, mapSink);
+        }
+    }
+
+    @Override
     public void clear() {
         kPos = heapAddr;
         free = (int) (keyCapacity * loadFactor);
@@ -370,8 +403,22 @@ public class OrderedMap implements Map, Reopenable {
         }
     }
 
+    @Override
+    public int freeBatchCapacity() {
+        if (keySize <= 0) {
+            return Integer.MAX_VALUE;
+        }
+        final long alignedEntrySize = Bytes.align8b(keySize + valueSize);
+        return (int) Math.min(Integer.MAX_VALUE, (heapLimit - kPos) / alignedEntrySize);
+    }
+
     public long getAppendOffset() {
         return kPos;
+    }
+
+    @Override
+    public long getBatchEmptyValueAddress() {
+        return batchEmptyValueStart;
     }
 
     @Override
@@ -482,12 +529,13 @@ public class OrderedMap implements Map, Reopenable {
             long rowIdsAddr,
             long batchStart,
             long batchEnd,
-            long batchAddr
+            long batchAddr,
+            long emptyValueAddress
     ) {
         if (keySize != -1) {
-            return probeBatchFilteredFixedSize(record, mapSink, rowIdsAddr, batchStart, batchEnd, batchAddr);
+            return probeBatchFilteredFixedSize(record, mapSink, rowIdsAddr, batchStart, batchEnd, batchAddr, emptyValueAddress);
         }
-        return probeBatchFilteredVarSize(record, mapSink, rowIdsAddr, batchStart, batchEnd, batchAddr);
+        return probeBatchFilteredVarSize(record, mapSink, rowIdsAddr, batchStart, batchEnd, batchAddr, emptyValueAddress);
     }
 
     /**
@@ -537,6 +585,47 @@ public class OrderedMap implements Map, Reopenable {
                 throw t;
             }
         }
+    }
+
+    @Override
+    public boolean scatterShards(
+            PageFrameMemoryRecord record,
+            RecordSink mapSink,
+            long batchStart,
+            long batchEnd,
+            long rowIdsAddr,
+            ShardScatterBuffer buffer
+    ) {
+        if (directKeyWidth == 0) {
+            return false;
+        }
+        final int directColumnIndex = mapSink.getDirectColumnIndex();
+        final long columnAddr = directColumnIndex >= 0 ? record.getPageAddress(directColumnIndex) : 0;
+        if (columnAddr == 0) {
+            return false;
+        }
+        final int count = (int) (batchEnd - batchStart);
+        buffer.begin(count);
+        final int shardShift = buffer.getShardShift();
+        final int[] shardEnds = buffer.getShardEnds();
+        final byte[] rowShardIds = buffer.getRowShardIds();
+        final long keyWidth = directKeyWidth;
+        if (rowIdsAddr == 0) {
+            for (int i = 0; i < count; i++) {
+                final int shard = (int) (Hash.hashMem64(columnAddr + (batchStart + i) * keyWidth, keyWidth) >>> shardShift);
+                rowShardIds[i] = (byte) shard;
+                shardEnds[shard]++;
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                final long r = Unsafe.getLong(rowIdsAddr + ((batchStart + i) << 3));
+                final int shard = (int) (Hash.hashMem64(columnAddr + r * keyWidth, keyWidth) >>> shardShift);
+                rowShardIds[i] = (byte) shard;
+                shardEnds[shard]++;
+            }
+        }
+        buffer.finish(batchStart, count, rowIdsAddr);
+        return true;
     }
 
     @Override
@@ -671,6 +760,87 @@ public class OrderedMap implements Map, Reopenable {
                     .put("OrderedMap heap size exceeds compressed offset addressable range [heapBytes=").put(sizeBytes)
                     .put(", maxAddressable=").put(MAX_HEAP_SIZE)
                     .put(']');
+        }
+    }
+
+    private void aggregateShardedFixedSize(
+            PageFrameMemoryRecord record,
+            long rowCount,
+            long rowIdsAddr,
+            long baseRowId,
+            GroupByFunctionsUpdater functionUpdater,
+            ObjList<Map> shards,
+            int shardShift,
+            RecordSink mapSink
+    ) {
+        final FixedSizeKey lookupKey = (FixedSizeKey) key;
+        for (long p = 0; p < rowCount; p++) {
+            final long r;
+            if (rowIdsAddr == 0) {
+                r = p;
+                record.setRowIndex(r);
+            } else {
+                r = Unsafe.getLong(rowIdsAddr + (p << 3));
+                record.setFilteredRowIndex(r, p);
+            }
+            lookupKey.init();
+            mapSink.copy(record, lookupKey);
+            final long hashCode = Hash.hashMem64(lookupKey.startAddr, keySize);
+            final OrderedMap shard = (OrderedMap) shards.getQuick((int) (hashCode >>> shardShift));
+            final FixedSizeKey shardKey;
+            if (shard != this) {
+                shardKey = ((FixedSizeKey) shard.key).init();
+                shardKey.copyFromRawKey(lookupKey.startAddr, keySize);
+            } else {
+                shardKey = lookupKey;
+            }
+            final MapValue shardValue = shardKey.createValue(hashCode);
+            if (shardValue.isNew()) {
+                functionUpdater.updateNew(shardValue, record, baseRowId + r);
+            } else {
+                functionUpdater.updateExisting(shardValue, record, baseRowId + r);
+            }
+        }
+    }
+
+    private void aggregateShardedVarSize(
+            PageFrameMemoryRecord record,
+            long rowCount,
+            long rowIdsAddr,
+            long baseRowId,
+            GroupByFunctionsUpdater functionUpdater,
+            ObjList<Map> shards,
+            int shardShift,
+            RecordSink mapSink
+    ) {
+        final VarSizeKey lookupKey = (VarSizeKey) key;
+        for (long p = 0; p < rowCount; p++) {
+            final long r;
+            if (rowIdsAddr == 0) {
+                r = p;
+                record.setRowIndex(r);
+            } else {
+                r = Unsafe.getLong(rowIdsAddr + (p << 3));
+                record.setFilteredRowIndex(r, p);
+            }
+            lookupKey.init();
+            mapSink.copy(record, lookupKey);
+            lookupKey.commit();
+            final long hashCode = lookupKey.hash();
+            final OrderedMap shard = (OrderedMap) shards.getQuick((int) (hashCode >>> shardShift));
+            final VarSizeKey shardKey;
+            if (shard != this) {
+                shardKey = (VarSizeKey) shard.key.init();
+                shardKey.copyFrom(lookupKey);
+            } else {
+                shardKey = lookupKey;
+            }
+            final MapValue shardValue = shardKey.createValue(hashCode);
+            if (shardValue.isNew()) {
+                functionUpdater.updateNew(shardValue, record, baseRowId + r);
+            } else {
+                functionUpdater.updateExisting(shardValue, record, baseRowId + r);
+            }
         }
     }
 
@@ -841,13 +1011,44 @@ public class OrderedMap implements Map, Reopenable {
         return asNew(keyWriter, index, hashCodeLo, value);
     }
 
+    private long probeBatchDirect(
+            FixedSizeKey k,
+            long columnAddr,
+            long rowIdsAddr,
+            long batchStart,
+            long batchEnd,
+            long batchAddr,
+            long emptyValueAddress
+    ) {
+        final int width = directKeyWidth;
+        for (long p = batchStart; p < batchEnd; p++) {
+            final long r = rowIdsAddr == 0 ? p : Unsafe.getLong(rowIdsAddr + (p << 3));
+            k.startAddr = kPos;
+            if (width == Integer.BYTES) {
+                Unsafe.putInt(kPos, Unsafe.getInt(columnAddr + r * Integer.BYTES));
+                k.appendAddr = kPos + Integer.BYTES;
+            } else {
+                Unsafe.putLong(kPos, Unsafe.getLong(columnAddr + r * Long.BYTES));
+                k.appendAddr = kPos + Long.BYTES;
+            }
+            final FlyweightPackedMapValue v = (FlyweightPackedMapValue) k.createValue();
+            if (v.isNew() && emptyValueAddress != 0) {
+                v.copyRawValue(emptyValueAddress);
+            }
+            Unsafe.putLong(batchAddr, Map.encodeBatchEntry(r, v.getValueAddress() - heapAddr, v.isNew()));
+            batchAddr += Long.BYTES;
+        }
+        return heapAddr;
+    }
+
     private long probeBatchFilteredFixedSize(
             PageFrameMemoryRecord record,
             RecordSink mapSink,
             long rowIdsAddr,
             long batchStart,
             long batchEnd,
-            long batchAddr
+            long batchAddr,
+            long emptyValueAddress
     ) {
         final long alignedEntrySize = Bytes.align8b(keySize + valueSize);
         final long requiredBytes = (batchEnd - batchStart) * alignedEntrySize;
@@ -855,7 +1056,14 @@ public class OrderedMap implements Map, Reopenable {
             resize(requiredBytes, kPos);
         }
 
-        final Key k = key;
+        final FixedSizeKey k = (FixedSizeKey) key;
+        if (directKeyWidth != 0) {
+            final int directColumnIndex = mapSink.getDirectColumnIndex();
+            final long columnAddr = directColumnIndex >= 0 ? record.getPageAddress(directColumnIndex) : 0;
+            if (columnAddr != 0) {
+                return probeBatchDirect(k, columnAddr, rowIdsAddr, batchStart, batchEnd, batchAddr, emptyValueAddress);
+            }
+        }
         for (long p = batchStart; p < batchEnd; p++) {
             final long r = Unsafe.getLong(rowIdsAddr + (p << 3));
             record.setRowIndex(r);
@@ -863,8 +1071,8 @@ public class OrderedMap implements Map, Reopenable {
             k.appendAddr = kPos;
             mapSink.copy(record, k);
             final FlyweightPackedMapValue v = (FlyweightPackedMapValue) k.createValue();
-            if (v.isNew() && batchEmptyValueStart != 0) {
-                v.copyRawValue(batchEmptyValueStart);
+            if (v.isNew() && emptyValueAddress != 0) {
+                v.copyRawValue(emptyValueAddress);
             }
             long encoded = Map.encodeBatchEntry(r, v.getValueAddress() - heapAddr, v.isNew());
             Unsafe.putLong(batchAddr, encoded);
@@ -879,7 +1087,8 @@ public class OrderedMap implements Map, Reopenable {
             long rowIdsAddr,
             long batchStart,
             long batchEnd,
-            long batchAddr
+            long batchAddr,
+            long emptyValueAddress
     ) {
         for (long p = batchStart; p < batchEnd; p++) {
             final long r = Unsafe.getLong(rowIdsAddr + (p << 3));
@@ -887,8 +1096,8 @@ public class OrderedMap implements Map, Reopenable {
             final MapKey k = withKey();
             mapSink.copy(record, k);
             final FlyweightPackedMapValue v = (FlyweightPackedMapValue) k.createValue();
-            if (v.isNew() && batchEmptyValueStart != 0) {
-                v.copyRawValue(batchEmptyValueStart);
+            if (v.isNew() && emptyValueAddress != 0) {
+                v.copyRawValue(emptyValueAddress);
             }
             long encoded = Map.encodeBatchEntry(r, v.getValueAddress() - heapAddr, v.isNew());
             Unsafe.putLong(batchAddr, encoded);
@@ -913,7 +1122,14 @@ public class OrderedMap implements Map, Reopenable {
             resize(requiredBytes, kPos);
         }
 
-        final Key k = key;
+        final FixedSizeKey k = (FixedSizeKey) key;
+        if (directKeyWidth != 0) {
+            final int directColumnIndex = mapSink.getDirectColumnIndex();
+            final long columnAddr = directColumnIndex >= 0 ? record.getPageAddress(directColumnIndex) : 0;
+            if (columnAddr != 0) {
+                return probeBatchDirect(k, columnAddr, 0, batchStart, batchEnd, batchAddr, batchEmptyValueStart);
+            }
+        }
         for (long r = batchStart; r < batchEnd; r++) {
             record.setRowIndex(r);
             // Inline Key.init(): reset startAddr/appendAddr, skip checkCapacity (pre-reserved above).

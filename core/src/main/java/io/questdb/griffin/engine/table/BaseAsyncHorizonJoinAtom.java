@@ -212,10 +212,19 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
                     asOfJoinKeyTypes,
                     keyCheck.getFunction()
             );
+
+            // Keep each slot's record and iterator near its cursor and time frame helper.
+            // A copying GC can change that order, so each hot object also carries its own padding.
+            this.ownerCombinedRecord = new PaddedRecord(columnSources, columnIndexes);
+            this.ownerHorizonIterator = new PaddedIterator(offsets);
+            this.perWorkerCombinedRecords = new ObjList<>(workerCount);
+            this.perWorkerHorizonIterators = new ObjList<>(workerCount);
             this.perWorkerSlaveTimeFrameCursors = new ObjList<>(workerCount);
             this.perWorkerSlaveTimeFrameHelpers = new ObjList<>(workerCount);
             for (int i = 0; i < workerCount; i++) {
                 perWorkerSlaveTimeFrameCursors.add(slaveFactory.newTimeFrameCursor());
+                perWorkerCombinedRecords.add(new PaddedRecord(columnSources, columnIndexes));
+                perWorkerHorizonIterators.add(new PaddedIterator(offsets));
                 perWorkerSlaveTimeFrameHelpers.add(new HorizonJoinTimeFrameHelper(
                         configuration,
                         lookahead,
@@ -284,23 +293,6 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
                 }
             } else {
                 perWorkerAllocators = null;
-            }
-
-            // Per-worker combined records
-            this.ownerCombinedRecord = new HorizonJoinRecord();
-            ownerCombinedRecord.init(columnSources, columnIndexes);
-            this.perWorkerCombinedRecords = new ObjList<>(workerCount);
-            for (int i = 0; i < workerCount; i++) {
-                HorizonJoinRecord record = new HorizonJoinRecord();
-                record.init(columnSources, columnIndexes);
-                perWorkerCombinedRecords.add(record);
-            }
-
-            // Per-worker horizon timestamp iterators for sorted processing
-            this.ownerHorizonIterator = new AsyncHorizonTimestampIterator(offsets);
-            this.perWorkerHorizonIterators = new ObjList<>(workerCount);
-            for (int i = 0; i < workerCount; i++) {
-                perWorkerHorizonIterators.add(new AsyncHorizonTimestampIterator(offsets));
             }
         } catch (Throwable th) {
             Misc.free(this, th);
@@ -674,5 +666,24 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
     // package-private to make linter happy
     HorizonJoinSymbolTableSource getSymbolTableSource() {
         return horizonJoinSymbolTableSource;
+    }
+
+    // Trailing padding reduces false sharing between adjacent worker slots.
+    @SuppressWarnings("unused")
+    private static final class PaddedIterator extends AsyncHorizonTimestampIterator {
+        private long p1, p2, p3, p4, p5, p6, p7, p8;
+
+        private PaddedIterator(long[] offsets) {
+            super(offsets, Misc.CACHE_LINE_SIZE);
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class PaddedRecord extends HorizonJoinRecord {
+        private long p1, p2, p3, p4, p5, p6, p7, p8;
+
+        private PaddedRecord(int[] columnSources, int[] columnIndexes) {
+            init(columnSources, columnIndexes);
+        }
     }
 }

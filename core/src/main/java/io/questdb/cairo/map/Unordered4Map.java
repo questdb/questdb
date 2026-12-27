@@ -244,6 +244,16 @@ public class Unordered4Map implements Map, Reopenable {
     }
 
     @Override
+    public int freeBatchCapacity() {
+        return Math.max(0, free - 1);
+    }
+
+    @Override
+    public long getBatchEmptyValueAddress() {
+        return batchEmptyValueStart;
+    }
+
+    @Override
     public MapRecordCursor getCursor() {
         if (hasZero) {
             return cursor.init(memStart, memLimit, zeroMemStart, size + 1);
@@ -434,7 +444,8 @@ public class Unordered4Map implements Map, Reopenable {
             long rowIdsAddr,
             long batchStart,
             long batchEnd,
-            long batchAddr
+            long batchAddr,
+            long emptyValueAddress
     ) {
         assert free > batchEnd - batchStart;
 
@@ -443,7 +454,7 @@ public class Unordered4Map implements Map, Reopenable {
             // Zero page address means a column top; fall through to the sink-based path.
             final long columnAddr = record.getPageAddress(directColumnIndex);
             if (columnAddr != 0) {
-                return probeBatchFilteredUnsafe(columnAddr, rowIdsAddr, batchStart, batchEnd, batchAddr);
+                return probeBatchFilteredUnsafe(columnAddr, rowIdsAddr, batchStart, batchEnd, batchAddr, emptyValueAddress);
             }
         }
 
@@ -464,8 +475,8 @@ public class Unordered4Map implements Map, Reopenable {
                         Unsafe.putInt(startAddress, k);
                         free--;
                         size++;
-                        if (batchEmptyValueStart != 0) {
-                            Unsafe.copyMemory(batchEmptyValueStart, startAddress + KEY_SIZE, valueSize);
+                        if (emptyValueAddress != 0) {
+                            Unsafe.copyMemory(emptyValueAddress, startAddress + KEY_SIZE, valueSize);
                         }
                         isNew = true;
                         break;
@@ -480,8 +491,8 @@ public class Unordered4Map implements Map, Reopenable {
                 isNew = !hasZero;
                 if (isNew) {
                     hasZero = true;
-                    if (batchEmptyValueStart != 0) {
-                        Unsafe.copyMemory(batchEmptyValueStart, startAddress + KEY_SIZE, valueSize);
+                    if (emptyValueAddress != 0) {
+                        Unsafe.copyMemory(emptyValueAddress, startAddress + KEY_SIZE, valueSize);
                     }
                 }
             }
@@ -540,6 +551,45 @@ public class Unordered4Map implements Map, Reopenable {
         }
 
         clear();
+    }
+
+    @Override
+    public boolean scatterShards(
+            PageFrameMemoryRecord record,
+            RecordSink mapSink,
+            long batchStart,
+            long batchEnd,
+            long rowIdsAddr,
+            ShardScatterBuffer buffer
+    ) {
+        final int directColumnIndex = mapSink.getDirectColumnIndex();
+        final long columnAddr = directColumnIndex >= 0 ? record.getPageAddress(directColumnIndex) : 0;
+        if (columnAddr == 0) {
+            return false;
+        }
+        final int count = (int) (batchEnd - batchStart);
+        buffer.begin(count);
+        final int shardShift = buffer.getShardShift();
+        final int[] shardEnds = buffer.getShardEnds();
+        final byte[] rowShardIds = buffer.getRowShardIds();
+        if (rowIdsAddr == 0) {
+            for (int i = 0; i < count; i++) {
+                final int k = Unsafe.getInt(columnAddr + (batchStart + i) * Integer.BYTES);
+                final int shard = (int) (Hash.hashInt64(k) >>> shardShift);
+                rowShardIds[i] = (byte) shard;
+                shardEnds[shard]++;
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                final long r = Unsafe.getLong(rowIdsAddr + ((batchStart + i) << 3));
+                final int k = Unsafe.getInt(columnAddr + r * Integer.BYTES);
+                final int shard = (int) (Hash.hashInt64(k) >>> shardShift);
+                rowShardIds[i] = (byte) shard;
+                shardEnds[shard]++;
+            }
+        }
+        buffer.finish(batchStart, count, rowIdsAddr);
+        return true;
     }
 
     @Override
@@ -668,7 +718,7 @@ public class Unordered4Map implements Map, Reopenable {
         return getStartAddress(memStart, index);
     }
 
-    private long probeBatchFilteredUnsafe(long columnAddr, long rowIdsAddr, long batchStart, long batchEnd, long batchAddr) {
+    private long probeBatchFilteredUnsafe(long columnAddr, long rowIdsAddr, long batchStart, long batchEnd, long batchAddr, long emptyValueAddress) {
         for (long p = batchStart; p < batchEnd; p++) {
             final long r = Unsafe.getLong(rowIdsAddr + (p << 3));
             final int k = Unsafe.getInt(columnAddr + r * Integer.BYTES);
@@ -684,8 +734,8 @@ public class Unordered4Map implements Map, Reopenable {
                         Unsafe.putInt(startAddress, k);
                         free--;
                         size++;
-                        if (batchEmptyValueStart != 0) {
-                            Unsafe.copyMemory(batchEmptyValueStart, startAddress + KEY_SIZE, valueSize);
+                        if (emptyValueAddress != 0) {
+                            Unsafe.copyMemory(emptyValueAddress, startAddress + KEY_SIZE, valueSize);
                         }
                         isNew = true;
                         break;
@@ -700,8 +750,8 @@ public class Unordered4Map implements Map, Reopenable {
                 isNew = !hasZero;
                 if (isNew) {
                     hasZero = true;
-                    if (batchEmptyValueStart != 0) {
-                        Unsafe.copyMemory(batchEmptyValueStart, startAddress + KEY_SIZE, valueSize);
+                    if (emptyValueAddress != 0) {
+                        Unsafe.copyMemory(emptyValueAddress, startAddress + KEY_SIZE, valueSize);
                     }
                 }
             }

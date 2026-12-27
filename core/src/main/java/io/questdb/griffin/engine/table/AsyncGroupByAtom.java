@@ -33,6 +33,7 @@ import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.map.Map;
+import io.questdb.cairo.map.ShardScatterBuffer;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
@@ -85,6 +86,8 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
     // Initialized lazily.
     private final ObjList<DirectLongLongSortedList> perWorkerLongTopKLists;
     private final ObjList<RecordSink> perWorkerMapSinks;
+    // Initialized lazily.
+    private final ObjList<ShardScatterBuffer> perWorkerScatterBuffers;
     private final GroupByShardingContext shardingCtx;
     // True from init() until clear() releases what the functions' init() built
     private boolean isFunctionsInitialized;
@@ -94,6 +97,8 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
     private MemoryTracker memoryTracker;
     // Initialized lazily.
     private DirectLongLongSortedList ownerLongTopKList;
+    // Initialized lazily.
+    private ShardScatterBuffer ownerScatterBuffer;
 
     public AsyncGroupByAtom(
             @Transient @NotNull BytecodeAssembler asm,
@@ -214,6 +219,8 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
             ownerBatchMapValue = new FlyweightPackedMapValue(valueTypes);
             perWorkerBatchLists = new ObjList<>(workerCount);
             perWorkerBatchMapValues = new ObjList<>(workerCount);
+            perWorkerScatterBuffers = new ObjList<>(workerCount);
+            perWorkerScatterBuffers.setAll(workerCount, null);
             for (int i = 0; i < workerCount; i++) {
                 perWorkerBatchLists.extendAndSet(i, new DirectLongList(batchSize, MemoryTag.NATIVE_DEFAULT, true));
                 perWorkerBatchMapValues.extendAndSet(i, new FlyweightPackedMapValue(valueTypes));
@@ -249,6 +256,8 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         Misc.clearObjList(perWorkerLongTopKLists);
         Misc.free(ownerBatchList);
         Misc.freeObjListAndKeepObjects(perWorkerBatchLists);
+        Misc.free(ownerScatterBuffer);
+        Misc.freeObjListAndKeepObjects(perWorkerScatterBuffers);
         memoryTracker = null;
         cleanupFailure = Misc.clearBestEffort(cleanupFailure, filterCtx);
         CairoException.rethrowCleanupFailure(cleanupFailure);
@@ -281,6 +290,8 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
         cleanupFailure = PerWorkerFunctionList.closePerWorker(cleanupFailure, perWorkerGroupByFunctions);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, ownerBatchList);
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, perWorkerBatchLists);
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, ownerScatterBuffer);
+        cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, perWorkerScatterBuffers);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, filterCtx);
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
@@ -395,6 +406,21 @@ public class AsyncGroupByAtom implements StatefulAtom, PerWorkerLockOwner, Close
     // thread-unsafe
     public ObjList<DirectLongLongSortedList> getPerWorkerLongTopKLists() {
         return perWorkerLongTopKLists;
+    }
+
+    public ShardScatterBuffer getScatterBuffer(int slotId) {
+        if (slotId == -1) {
+            if (ownerScatterBuffer == null) {
+                ownerScatterBuffer = new ShardScatterBuffer(GroupByMapFragment.NUM_SHARDS);
+            }
+            return ownerScatterBuffer;
+        }
+        ShardScatterBuffer buffer = perWorkerScatterBuffers.getQuick(slotId);
+        if (buffer == null) {
+            buffer = new ShardScatterBuffer(GroupByMapFragment.NUM_SHARDS);
+            perWorkerScatterBuffers.setQuick(slotId, buffer);
+        }
+        return buffer;
     }
 
     public GroupByShardingContext getShardingContext() {

@@ -1130,6 +1130,30 @@ public class OrderedMapTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFreeBatchCapacity() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            SingleColumnType fixedKey = new SingleColumnType(ColumnType.INT);
+            SingleColumnType varKey = new SingleColumnType(ColumnType.VARCHAR);
+            SingleColumnType valueTypes = new SingleColumnType(ColumnType.LONG);
+
+            try (OrderedMap map = new OrderedMap(4096, fixedKey, valueTypes, 16, 0.7, 10)) {
+                // alignedEntrySize = align8b(4 + 8) = 16 -> 4096 / 16 = 256
+                Assert.assertEquals(256, map.freeBatchCapacity());
+                MapKey key = map.withKey();
+                key.putInt(1);
+                key.createValue();
+                Assert.assertEquals(255, map.freeBatchCapacity());
+                map.close();
+                Assert.assertEquals(0, map.freeBatchCapacity());
+            }
+
+            try (OrderedMap map = new OrderedMap(4096, varKey, valueTypes, 16, 0.7, 10)) {
+                Assert.assertEquals(Integer.MAX_VALUE, map.freeBatchCapacity());
+            }
+        });
+    }
+
+    @Test
     public void testFuzz() throws Exception {
         final Rnd rnd = TestUtils.generateRandom(LOG);
         TestUtils.assertMemoryLeak(() -> {

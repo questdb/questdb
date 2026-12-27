@@ -116,8 +116,20 @@ public class GroupByUtils {
         final long baseAddress = rowIdsAddress == 0
                 ? map.probeBatch(record, sink, lo, hi, batchAddress)
                 : map.probeBatchFiltered(record, sink, rowIdsAddress, lo, hi, batchAddress);
+        computeKeyedBatch(record, functions, value, baseAddress, batchAddress, hi - lo, baseRowId);
+    }
+
+    public static void computeKeyedBatch(
+            PageFrameMemoryRecord record,
+            ObjList<GroupByFunction> functions,
+            FlyweightPackedMapValue value,
+            long baseAddress,
+            long batchAddress,
+            long rowCount,
+            long baseRowId
+    ) {
         for (int i = 0, n = functions.size(); i < n; i++) {
-            functions.getQuick(i).computeKeyedBatch(record, value, baseAddress, batchAddress, hi - lo, baseRowId);
+            functions.getQuick(i).computeKeyedBatch(record, value, baseAddress, batchAddress, rowCount, baseRowId);
         }
     }
 

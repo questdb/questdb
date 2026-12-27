@@ -67,11 +67,18 @@ public class AsyncHorizonTimestampIterator implements QuietCloseable {
     private long tupleCount;
 
     public AsyncHorizonTimestampIterator(long[] offsets) {
+        this(offsets, 0);
+    }
+
+    AsyncHorizonTimestampIterator(long[] offsets, int paddingBytes) {
         this.offsets = offsets;
-        int k = offsets.length;
-        this.heapTs = new long[k];
-        this.heapPos = new long[k];
-        this.heapOffsetIdx = new int[k];
+        // The GC can move any of the three arrays next to another slot's hot state.
+        // Only offsets.length entries participate in the merge.
+        final int k = offsets.length;
+        final int longCapacity = Math.addExact(k, paddingBytes / Long.BYTES);
+        this.heapTs = new long[longCapacity];
+        this.heapPos = new long[longCapacity];
+        this.heapOffsetIdx = new int[Math.addExact(k, paddingBytes / Integer.BYTES)];
     }
 
     @Override

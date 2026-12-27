@@ -455,6 +455,25 @@ public class UnorderedVarcharMapTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFreeBatchCapacity() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            SingleColumnType valueTypes = new SingleColumnType(ColumnType.LONG);
+            try (UnorderedVarcharMap map = new UnorderedVarcharMap(valueTypes, 16, 0.7, 10, 4096, 4096)) {
+                int initial = map.freeBatchCapacity();
+                Assert.assertEquals((int) (map.getKeyCapacity() * 0.7) - 1, initial);
+
+                MapKey key = map.withKey();
+                key.putVarchar("k1");
+                key.createValue();
+                Assert.assertEquals(initial - 1, map.freeBatchCapacity());
+
+                map.close();
+                Assert.assertEquals(0, map.freeBatchCapacity());
+            }
+        });
+    }
+
+    @Test
     public void testHashPacking() {
         long hash = Integer.MAX_VALUE;
         long packed = UnorderedVarcharMap.packHashSizeFlags(hash, 0, (byte) 0);
