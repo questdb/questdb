@@ -369,15 +369,6 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                             }
                             return super.truncate(fd, size);
                         }
-
-                        private boolean isCalledFrom(String methodName) {
-                            for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
-                                if (methodName.equals(frame.getMethodName())) {
-                                    return true;
-                                }
-                            }
-                            return false;
-                        }
                     };
                     final CairoConfiguration moveCfg = new DefaultTestCairoConfiguration(root) {
                         @Override
@@ -522,32 +513,7 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
         final AtomicBoolean armed = new AtomicBoolean();
         final AtomicBoolean task0Faulted = new AtomicBoolean();
         final AtomicBoolean task1Faulted = new AtomicBoolean();
-        final Map<Long, String> fdToPath = new HashMap<>();
-        final List<long[]> mappings = new ArrayList<>();
-        final FilesFacade ff = new TestFilesFacadeImpl() {
-            @Override
-            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
-                final long addr = super.mmap(fd, len, offset, flags, memoryTag);
-                if (addr > 0) {
-                    synchronized (mappings) {
-                        mappings.add(new long[]{addr, addr + len, fd});
-                    }
-                }
-                return addr;
-            }
-
-            @Override
-            public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
-                final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
-                synchronized (mappings) {
-                    removeMapping(addr);
-                    if (newAddr > 0) {
-                        mappings.add(new long[]{newAddr, newAddr + newSize, fd});
-                    }
-                }
-                return newAddr;
-            }
-
+        final FilesFacade ff = new PathTrackingFilesFacade() {
             @Override
             public void msync(long addr, long len, boolean async) {
                 if (!async && armed.get()) {
@@ -562,60 +528,6 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                     }
                 }
                 super.msync(addr, len, async);
-            }
-
-            @Override
-            public void munmap(long address, long size, int memoryTag) {
-                synchronized (mappings) {
-                    removeMapping(address);
-                }
-                super.munmap(address, size, memoryTag);
-            }
-
-            @Override
-            public long openCleanRW(LPSZ name, long size) {
-                return remember(super.openCleanRW(name, size), name);
-            }
-
-            @Override
-            public long openRW(LPSZ name, int opts) {
-                return remember(super.openRW(name, opts), name);
-            }
-
-            @Override
-            public long openRWExisting(LPSZ name) {
-                return remember(super.openRWExisting(name), name);
-            }
-
-            private String pathOfAddress(long addr) {
-                synchronized (mappings) {
-                    for (int i = mappings.size() - 1; i >= 0; i--) {
-                        final long[] m = mappings.get(i);
-                        if (addr >= m[0] && addr < m[1]) {
-                            final String p = fdToPath.get(m[2]);
-                            return p == null ? "" : p;
-                        }
-                    }
-                }
-                return "";
-            }
-
-            private long remember(long fd, LPSZ name) {
-                if (fd > -1) {
-                    synchronized (mappings) {
-                        fdToPath.put(fd, name.asAsciiCharSequence().toString());
-                    }
-                }
-                return fd;
-            }
-
-            private void removeMapping(long addr) {
-                for (int i = mappings.size() - 1; i >= 0; i--) {
-                    if (mappings.get(i)[0] == addr) {
-                        mappings.remove(i);
-                        return;
-                    }
-                }
             }
         };
 
@@ -669,32 +581,7 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
         final AtomicBoolean task1Faulted = new AtomicBoolean();
         final CountDownLatch task0AtRename = new CountDownLatch(1);
         final CountDownLatch task1Poisoned = new CountDownLatch(1);
-        final Map<Long, String> fdToPath = new HashMap<>();
-        final List<long[]> mappings = new ArrayList<>();
-        final FilesFacade ff = new TestFilesFacadeImpl() {
-            @Override
-            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
-                final long addr = super.mmap(fd, len, offset, flags, memoryTag);
-                if (addr > 0) {
-                    synchronized (mappings) {
-                        mappings.add(new long[]{addr, addr + len, fd});
-                    }
-                }
-                return addr;
-            }
-
-            @Override
-            public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
-                final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
-                synchronized (mappings) {
-                    removeMapping(addr);
-                    if (newAddr > 0) {
-                        mappings.add(new long[]{newAddr, newAddr + newSize, fd});
-                    }
-                }
-                return newAddr;
-            }
-
+        final FilesFacade ff = new PathTrackingFilesFacade() {
             @Override
             public void msync(long addr, long len, boolean async) {
                 if (!async && armed.get()) {
@@ -717,29 +604,6 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
             }
 
             @Override
-            public void munmap(long address, long size, int memoryTag) {
-                synchronized (mappings) {
-                    removeMapping(address);
-                }
-                super.munmap(address, size, memoryTag);
-            }
-
-            @Override
-            public long openCleanRW(LPSZ name, long size) {
-                return remember(super.openCleanRW(name, size), name);
-            }
-
-            @Override
-            public long openRW(LPSZ name, int opts) {
-                return remember(super.openRW(name, opts), name);
-            }
-
-            @Override
-            public long openRWExisting(LPSZ name) {
-                return remember(super.openRWExisting(name), name);
-            }
-
-            @Override
             public int rename(LPSZ from, LPSZ to) {
                 if (armed.get()) {
                     final String dst = to.asAsciiCharSequence().toString();
@@ -757,37 +621,6 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                     }
                 }
                 return super.rename(from, to);
-            }
-
-            private String pathOfAddress(long addr) {
-                synchronized (mappings) {
-                    for (int i = mappings.size() - 1; i >= 0; i--) {
-                        final long[] m = mappings.get(i);
-                        if (addr >= m[0] && addr < m[1]) {
-                            final String p = fdToPath.get(m[2]);
-                            return p == null ? "" : p;
-                        }
-                    }
-                }
-                return "";
-            }
-
-            private long remember(long fd, LPSZ name) {
-                if (fd > -1) {
-                    synchronized (mappings) {
-                        fdToPath.put(fd, name.asAsciiCharSequence().toString());
-                    }
-                }
-                return fd;
-            }
-
-            private void removeMapping(long addr) {
-                for (int i = mappings.size() - 1; i >= 0; i--) {
-                    if (mappings.get(i)[0] == addr) {
-                        mappings.remove(i);
-                        return;
-                    }
-                }
             }
         };
 
@@ -4323,6 +4156,15 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
         }
     }
 
+    private static boolean isCalledFrom(String methodName) {
+        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+            if (methodName.equals(frame.getMethodName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean stackContains(String klass) {
         return Arrays.stream(new Exception().getStackTrace())
                 .anyMatch(stackTraceElement -> stackTraceElement.getClassName().endsWith(klass));
@@ -5073,6 +4915,89 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                     "path='" + path + '\'' +
                     ", data=" + Arrays.toString(data) +
                     '}';
+        }
+    }
+
+    private static class PathTrackingFilesFacade extends TestFilesFacadeImpl {
+        private final Map<Long, String> fdToPath = new HashMap<>();
+        private final List<long[]> mappings = new ArrayList<>();
+
+        @Override
+        public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+            final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+            if (addr > 0) {
+                synchronized (mappings) {
+                    mappings.add(new long[]{addr, addr + len, fd});
+                }
+            }
+            return addr;
+        }
+
+        @Override
+        public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+            final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            if (newAddr > 0) {
+                synchronized (mappings) {
+                    removeMapping(addr, fd);
+                    mappings.add(new long[]{newAddr, newAddr + newSize, fd});
+                }
+            }
+            return newAddr;
+        }
+
+        @Override
+        public void munmap(long address, long size, int memoryTag) {
+            synchronized (mappings) {
+                removeMapping(address, -1);
+            }
+            super.munmap(address, size, memoryTag);
+        }
+
+        @Override
+        public long openCleanRW(LPSZ name, long size) {
+            return remember(super.openCleanRW(name, size), name);
+        }
+
+        @Override
+        public long openRW(LPSZ name, int opts) {
+            return remember(super.openRW(name, opts), name);
+        }
+
+        @Override
+        public long openRWExisting(LPSZ name) {
+            return remember(super.openRWExisting(name), name);
+        }
+
+        protected String pathOfAddress(long addr) {
+            synchronized (mappings) {
+                for (int i = mappings.size() - 1; i >= 0; i--) {
+                    final long[] m = mappings.get(i);
+                    if (addr >= m[0] && addr < m[1]) {
+                        final String p = fdToPath.get(m[2]);
+                        return p == null ? "" : p;
+                    }
+                }
+            }
+            return "";
+        }
+
+        private long remember(long fd, LPSZ name) {
+            if (fd > -1) {
+                synchronized (mappings) {
+                    fdToPath.put(fd, name.asAsciiCharSequence().toString());
+                }
+            }
+            return fd;
+        }
+
+        private void removeMapping(long addr, long fd) {
+            for (int i = mappings.size() - 1; i >= 0; i--) {
+                final long[] m = mappings.get(i);
+                if (m[0] == addr && (fd == -1 || m[2] == fd)) {
+                    mappings.remove(i);
+                    return;
+                }
+            }
         }
     }
 }

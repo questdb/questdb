@@ -625,15 +625,6 @@ public class CairoEngineTest extends AbstractCairoTest {
                         }
                         return super.unlinkOrRemove(path, log);
                     }
-
-                    private boolean isCalledFrom(String methodName) {
-                        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
-                            if (methodName.equals(frame.getMethodName())) {
-                                return true;
-                            }
-                        }
-                        return false;
-                    }
                 };
 
                 assertMemoryLeak(ff, () -> {
@@ -737,15 +728,6 @@ public class CairoEngineTest extends AbstractCairoTest {
                             postPoisonTruncates.incrementAndGet();
                         }
                         return super.truncate(fd, size);
-                    }
-
-                    private boolean isCalledFrom(String methodName) {
-                        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
-                            if (methodName.equals(frame.getMethodName())) {
-                                return true;
-                            }
-                        }
-                        return false;
                     }
                 };
 
@@ -1934,6 +1916,15 @@ public class CairoEngineTest extends AbstractCairoTest {
             sink.put(metadata.getColumnName(i)).put(':').put(ColumnType.nameOf(metadata.getColumnType(i)));
         }
         return sink.toString();
+    }
+
+    private static boolean isCalledFrom(String methodName) {
+        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+            if (methodName.equals(frame.getMethodName())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isPresentInTableDir(TableToken tableToken, String fileName) {

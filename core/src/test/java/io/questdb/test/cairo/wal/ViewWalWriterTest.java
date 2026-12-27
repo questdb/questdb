@@ -1112,6 +1112,15 @@ public class ViewWalWriterTest extends AbstractCairoTest {
         return dependencies;
     }
 
+    private static boolean isCalledFrom(String methodName) {
+        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+            if (methodName.equals(frame.getMethodName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void assertCloseFailsAndReleasesWalLock(TableToken viewToken, String expectedError, Runnable armFault) {
         final WalLocker walLocker = engine.getWalLocker();
         final ViewWalWriter writer = new ViewWalWriter(
@@ -1471,14 +1480,5 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_SIZE, 0);
             }
         }
-    }
-
-    private static boolean isCalledFrom(String methodName) {
-        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
-            if (methodName.equals(frame.getMethodName())) {
-                return true;
-            }
-        }
-        return false;
     }
 }
