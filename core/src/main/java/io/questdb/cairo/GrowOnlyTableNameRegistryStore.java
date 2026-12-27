@@ -62,14 +62,14 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
     }
 
     /**
-     * Records a table swap: drops {@code oldToken} and registers {@code newToken} under the same name in one
-     * durable step. Both records are appended and then made durable by one {@code sync}, so a crash cannot
-     * persist the drop without the add. REMOVE is written first so replay folds it before the ADD, matching
-     * {@code reloadFromTablesFile}'s same-name repoint order.
+     * Records a table swap or rename: drops {@code oldToken} and registers {@code newToken} in one
+     * durable step. Both records are pre-allocated and appended before offset 0 advances once, and
+     * then made durable by one {@code sync}, so neither an {@code ENOSPC} failure nor a crash can
+     * leave the drop recorded without the add. REMOVE is written first so replay folds it before
+     * the ADD, matching {@code reloadFromTablesFile}'s same-name repoint order.
      */
     public synchronized void logSwapTable(final TableToken oldToken, final TableToken newToken) {
-        writeEntry(oldToken, OPERATION_REMOVE);
-        writeEntry(newToken, OPERATION_ADD);
+        writeSwapEntries(oldToken, newToken);
         tableNameMemory.sync(false);
     }
 
@@ -80,7 +80,17 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
         return this;
     }
 
-    protected void writeEntry(TableToken tableToken, int operation) {
+    private static long entrySize(TableToken tableToken, int operation) {
+        long size = 3L * Integer.BYTES
+                + Vm.getStorageLength(tableToken.getTableName())
+                + Vm.getStorageLength(tableToken.getDirName());
+        if (operation != OPERATION_REMOVE) {
+            size += TABLE_NAME_ENTRY_RESERVED_LONGS * Long.BYTES;
+        }
+        return size;
+    }
+
+    private void appendEntry(TableToken tableToken, int operation) {
         tableNameMemory.putInt(operation);
         tableNameMemory.putStr(tableToken.getTableName());
         tableNameMemory.putStr(tableToken.getDirName());
@@ -98,6 +108,33 @@ public class GrowOnlyTableNameRegistryStore implements Closeable {
                 tableNameMemory.putLong(0);
             }
         }
+    }
+
+    protected void checkLocked() {
+    }
+
+    protected void writeEntry(TableToken tableToken, int operation) {
+        checkLocked();
+        final long startOffset = tableNameMemory.getAppendOffset();
+        final long size = entrySize(tableToken, operation);
+        tableNameMemory.extend(startOffset + size);
+        appendEntry(tableToken, operation);
+        assert tableNameMemory.getAppendOffset() == startOffset + size;
+        tableNameMemory.putLong(0L, tableNameMemory.getAppendOffset());
+    }
+
+    synchronized void sync() {
+        tableNameMemory.sync(false);
+    }
+
+    synchronized void writeSwapEntries(final TableToken oldToken, final TableToken newToken) {
+        checkLocked();
+        final long startOffset = tableNameMemory.getAppendOffset();
+        final long totalSize = entrySize(oldToken, OPERATION_REMOVE) + entrySize(newToken, OPERATION_ADD);
+        tableNameMemory.extend(startOffset + totalSize);
+        appendEntry(oldToken, OPERATION_REMOVE);
+        appendEntry(newToken, OPERATION_ADD);
+        assert tableNameMemory.getAppendOffset() == startOffset + totalSize;
         tableNameMemory.putLong(0L, tableNameMemory.getAppendOffset());
     }
 }

@@ -6528,10 +6528,12 @@ public class CairoEngine implements Closeable, WriterSource {
             } catch (Throwable th) {
                 try {
                     // Discard the half-built new dir ONLY while the old table is still intact. Once the swap
-                    // has oldTableDropped (old dropped), the new dir IS the table - its hard links are the only
+                    // has oldTableDropped (or swapTable committed tables.d offset 0 and registered newDirName
+                    // before its sync() threw), the new dir IS the table - its hard links are the only
                     // surviving copy of the data - so leave it on disk for startup to adopt; deleting it here
-                    // would destroy the table.
-                    if (!oldTableDropped) {
+                    // would destroy the table. Check newDirName (not oldToken's dropped status) so a
+                    // concurrent DROP of oldToken that made swapTable return null still removes the orphan.
+                    if (!oldTableDropped && tableNameRegistry.getReverseMapItemByDirName(newDirName) == null) {
                         try (Path p = new Path()) {
                             if (renamed) {
                                 p.of(root).concat(newToken).$();

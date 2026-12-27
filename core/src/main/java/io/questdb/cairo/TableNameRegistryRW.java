@@ -173,9 +173,14 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
                 }
             }
 
-            // Single durable step: DROP old + ADD new (see GrowOnlyTableNameRegistryStore.logSwapTable).
-            nameStore.logSwapTable(oldToken, newToken);
-            durablyCommitted = true;
+            // Single-header-advance durable step: DROP old + ADD new, then msync.
+            // Once writeSwapEntries advances tables.d offset 0, the swap is committed in tables.d
+            // and must not be rolled back in memory even if sync() throws.
+            synchronized (nameStore) {
+                nameStore.writeSwapEntries(oldToken, newToken);
+                durablyCommitted = true;
+                nameStore.sync();
+            }
 
             // Reverse map: old dir marked dropped so the purge job reclaims it; new dir is live.
             dirNameToTableTokenMap.put(oldToken.getDirName(), ReverseTableMapItem.ofDropped(oldToken));
@@ -187,7 +192,7 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
             return newToken;
         } finally {
             if (!published && !durablyCommitted) {
-                // A failure before the durable commit: the registry on disk still describes the old table, so
+                // A failure before tables.d offset 0 advanced: the registry on disk still describes the old table, so
                 // undo every in-memory effect, newest first. dropTable(oldToken) has run by the time
                 // hydrateTable(newToken) can throw, so the metadata cache is rolled back too. That rollback is
                 // best-effort and must not mask the original failure: the name restore below keeps the table
@@ -207,11 +212,15 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
                 // Restore the name to the old table so it is not stranded as LOCKED_DROP_TOKEN
                 // (mirrors registerName's finally-unlock intent).
                 tableNameToTableTokenMap.replace(tableName, LOCKED_DROP_TOKEN, oldToken);
+            } else if (!published) {
+                // writeSwapEntries already advanced tables.d offset 0, so the durable registry already reads
+                // "old dropped, new registered". Finish publishing in memory even if sync() threw; otherwise
+                // tableName stays stranded as LOCKED_DROP_TOKEN and memory contradicts the next reload().
+                dirNameToTableTokenMap.put(oldToken.getDirName(), ReverseTableMapItem.ofDropped(oldToken));
+                dirNameToTableTokenMap.put(newDirName, ReverseTableMapItem.of(newToken));
+                published = tableNameToTableTokenMap.replace(tableName, LOCKED_DROP_TOKEN, newToken);
+                assert published;
             }
-            // A failure after logSwapTable is not rolled back: the durable registry already reads "old
-            // dropped, new registered", and restoring the old name in memory would contradict what the next
-            // reload() produces. Only the publish replace() remains, and it cannot fail while
-            // this thread holds LOCKED_DROP_TOKEN.
         }
     }
 
@@ -264,24 +273,30 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
         // Mark the old name as about to be released, do not release the old name or publish
         // the new name in the map before the change is logged in the name store file.
         if (tableNameToTableTokenMap.replace(oldToken.getTableName(), oldToken, LOCKED_DROP_TOKEN)) {
+            boolean metadataRenamed = false;
             boolean committed = false;
             try {
-                // Log the change in the name store file.
-                nameStore.logDropTable(oldToken);
-                nameStore.logAddTable(newToken);
-                committed = true;
-
-                // Update the metadata cache before publishing the new token so a concurrent
+                // Update the metadata cache before logging/publishing so a concurrent
                 // dropTable(newToken) cannot run metadataRW.dropTable(newToken) ahead of
                 // metadataRW.renameTable(oldToken, newToken) and leave a stale cache entry.
                 try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
                     metadataRW.renameTable(oldToken, newToken);
+                    metadataRenamed = true;
+                }
+
+                // Single-header-advance durable step: REMOVE old + ADD new, then msync.
+                // Once writeSwapEntries advances tables.d offset 0, the rename is committed
+                // in tables.d and must not be rolled back in memory even if sync() throws.
+                synchronized (nameStore) {
+                    nameStore.writeSwapEntries(oldToken, newToken);
+                    committed = true;
+                    nameStore.sync();
                 }
             } finally {
                 if (committed) {
-                    // The durable registry already records oldName dropped and newName added,
-                    // so finish updating the in-memory maps even if metadataRW.renameTable threw;
-                    // otherwise oldName, newName, and dirNameToTableTokenMap stay stranded.
+                    // tables.d offset 0 already records oldName dropped and newName added,
+                    // so finish updating the in-memory maps even if sync() threw; otherwise
+                    // memory contradicts reload() and retries would log a duplicate ADD.
                     dirNameToTableTokenMap.put(newToken.getDirName(), ReverseTableMapItem.of(newToken));
 
                     if (publishNewName) {
@@ -293,11 +308,21 @@ public class TableNameRegistryRW extends AbstractTableNameRegistry {
                     boolean removed = tableNameToTableTokenMap.remove(oldToken.getTableName(), LOCKED_DROP_TOKEN);
                     assert removed;
                 } else {
-                    // Failed before the durable rename committed: restore oldName and release
-                    // newName's reservation so neither name is stranded in a locked state.
+                    // Failed before tables.d offset 0 advanced: tables.d still describes oldToken,
+                    // so undo the metadata cache rename (best-effort), restore oldName, and release
+                    // newName so neither name stays stranded or aliased.
+                    if (metadataRenamed) {
+                        try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
+                            metadataRW.renameTable(newToken, oldToken);
+                        } catch (Throwable ignored) {
+                            // Rollback is advisory; the authoritative state is restored below.
+                        }
+                    }
                     tableNameToTableTokenMap.replace(oldToken.getTableName(), LOCKED_DROP_TOKEN, oldToken);
                     if (publishNewName) {
                         tableNameToTableTokenMap.remove(newToken.getTableName(), LOCKED_TOKEN);
+                    } else {
+                        tableNameToTableTokenMap.remove(newToken.getTableName(), newToken);
                     }
                 }
             }

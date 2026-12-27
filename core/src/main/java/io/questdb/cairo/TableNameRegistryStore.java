@@ -154,10 +154,14 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
     }
 
     @Override
-    public void writeEntry(TableToken tableToken, int operation) {
+    protected void checkLocked() {
         if (!isLocked()) {
             throw CairoException.critical(0).put("table registry is not locked");
         }
+    }
+
+    @Override
+    public void writeEntry(TableToken tableToken, int operation) {
         super.writeEntry(tableToken, operation);
     }
 

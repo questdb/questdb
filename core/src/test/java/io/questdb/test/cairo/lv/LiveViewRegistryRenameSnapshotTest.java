@@ -432,6 +432,62 @@ public class LiveViewRegistryRenameSnapshotTest {
     }
 
     @Test
+    public void testRenameRefusesDroppedInstanceStillInNameMapAcrossAllBranches() {
+        // Kills mutations removing any of the three instance.isDropped() checks in renameView
+        // (fast path before getDefinition(), stub synchronized re-check, and non-stub synchronized re-check)
+        // when markAsDropped() runs before removeView() removes the old name from viewsByName.
+        final LiveViewRegistry registry = new LiveViewRegistry();
+
+        // 1. Pre-dropped non-stub instance still present in viewsByName (fast path + non-stub re-check).
+        final TableToken preDroppedTok = tokenOf("lv_predropped", 1);
+        final TestInstance preDropped = new TestInstance(definitionOf("lv_predropped", "base_drop"), preDroppedTok, null);
+        registry.registerView(preDropped);
+        preDropped.markAsDropped();
+        preDropped.resetGetDefinitionCalled();
+        Assert.assertNull(
+                "renameView must refuse an already-dropped view still in viewsByName",
+                registry.renameView("lv_predropped", preDroppedTok.renamed("lv_predropped_new"))
+        );
+        Assert.assertFalse(
+                "fast-path isDropped() check must short-circuit before getDefinition()",
+                preDropped.wasGetDefinitionCalled()
+        );
+        Assert.assertNull(registry.getViewInstance("lv_predropped_new"));
+        Assert.assertSame(preDropped, registry.getViewInstance("lv_predropped"));
+
+        // 2. Normal view marked dropped AFTER fast-path isDropped() check but BEFORE synchronized re-check
+        //    (hooked inside getDefinition(), mirroring WalEvents.dropTable between markAsDropped and removeView).
+        final TableToken racingTok = tokenOf("lv_racing_drop", 2);
+        final TestInstance racingView = new TestInstance(definitionOf("lv_racing_drop", "base_drop"), racingTok, null);
+        racingView.dropOnGetDefinition();
+        registry.registerView(racingView);
+        Assert.assertNull(
+                "renameView must refuse a non-stub view marked dropped before acquiring locks",
+                registry.renameView("lv_racing_drop", racingTok.renamed("lv_racing_drop_new"))
+        );
+        Assert.assertTrue(racingView.isDropped());
+        Assert.assertNull("dropped view must not be moved to newName", registry.getViewInstance("lv_racing_drop_new"));
+        Assert.assertSame(racingView, registry.getViewInstance("lv_racing_drop"));
+        Assert.assertEquals("lv_racing_drop", racingView.getLiveViewToken().getTableName());
+
+        // 3. Definition-less stub marked dropped AFTER fast-path isDropped() check but BEFORE stub synchronized re-check.
+        final TableToken racingStubTok = tokenOf("lv_racing_stub_drop", 3);
+        final TestInstance racingStub = new TestInstance(racingStubTok, null);
+        racingStub.dropOnGetDefinition();
+        registry.registerStubView(racingStub);
+        Assert.assertNull(
+                "renameView must refuse a stub view marked dropped before acquiring monitor",
+                registry.renameView("lv_racing_stub_drop", racingStubTok.renamed("lv_racing_stub_drop_new"))
+        );
+        Assert.assertTrue(racingStub.isDropped());
+        Assert.assertNull("dropped stub must not be moved to newName", registry.getViewInstance("lv_racing_stub_drop_new"));
+        Assert.assertSame(racingStub, registry.getViewInstance("lv_racing_stub_drop"));
+        Assert.assertEquals("lv_racing_stub_drop", racingStub.getLiveViewToken().getTableName());
+
+        registry.clear();
+    }
+
+    @Test
     public void testSingleThreadedRenameKeepsSnapshotConsistentWithNameMap() {
         // The uncontended baseline the old reasoning covered: it must keep working.
         final LiveViewRegistry registry = new LiveViewRegistry();
@@ -543,6 +599,8 @@ public class LiveViewRegistryRenameSnapshotTest {
 
     private static final class TestInstance extends LiveViewInstance {
         private final Runnable inGapHook;
+        private volatile boolean dropOnNextGetDefinition;
+        private volatile boolean getDefinitionCalled;
         private volatile boolean hasBeenClosed;
         private volatile boolean hasHookFired;
 
@@ -565,6 +623,16 @@ public class LiveViewRegistryRenameSnapshotTest {
         }
 
         @Override
+        public LiveViewDefinition getDefinition() {
+            getDefinitionCalled = true;
+            if (dropOnNextGetDefinition) {
+                dropOnNextGetDefinition = false;
+                markAsDropped();
+            }
+            return super.getDefinition();
+        }
+
+        @Override
         public void updateToken(TableToken updatedToken) {
             // renameView calls this between viewsByName.remove(oldName) and
             // viewsByName.put(newName, this), in both of its branches. Parking here parks the
@@ -576,8 +644,20 @@ public class LiveViewRegistryRenameSnapshotTest {
             super.updateToken(updatedToken);
         }
 
+        private void dropOnGetDefinition() {
+            dropOnNextGetDefinition = true;
+        }
+
         private boolean hasBeenClosed() {
             return hasBeenClosed;
+        }
+
+        private void resetGetDefinitionCalled() {
+            getDefinitionCalled = false;
+        }
+
+        private boolean wasGetDefinitionCalled() {
+            return getDefinitionCalled;
         }
     }
 }
