@@ -3036,8 +3036,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         assert txWriter.getPartitionTimestampByIndex(partitionIndex) == partitionTimestamp;
 
         // SQL refuses a read-only partition before WAL. A seal sequenced between the statement's compile and its apply
-        // makes the partition read-only too late for that check; WAL apply tolerates it and skips the statement, as
-        // every node that applies the seal first does.
+        // makes the partition read-only too late for that check; WAL apply tolerates it and stops the statement at the
+        // refused partition while keeping earlier partitions in the list converted, as every node that applies the seal
+        // first does.
         if (txWriter.isPartitionReadOnly(partitionIndex)) {
             formatPartitionForTimestamp(partitionTimestamp, -1);
             throw CairoException.partitionManipulationRecoverable().put("cannot convert read-only partition to native [table=")
@@ -4743,6 +4744,42 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return txWriter.isPartitionParquet(partitionIndex);
     }
 
+    /**
+     * Returns true when any logical partition is split across at least one read-only physical part and at least one
+     * writable physical part. {@link #removeWritablePartitions()} keeps the writable parts of such a logical
+     * partition, so WAL apply cannot skip earlier data transactions before a {@code TRUNCATE} when this is true.
+     */
+    public boolean hasPartlyReadOnlyPartition() {
+        int i = 0;
+        final int n = txWriter.getPartitionCount();
+        while (i < n) {
+            final long logicalTs = txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i));
+            boolean hasReadOnly = false;
+            boolean hasWritable = false;
+            while (i < n && txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(i)) == logicalTs) {
+                if (txWriter.isPartitionReadOnly(i)) {
+                    hasReadOnly = true;
+                } else {
+                    hasWritable = true;
+                }
+                i++;
+            }
+            if (hasReadOnly && hasWritable) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean hasReadOnlyPartition() {
+        for (int i = 0, n = txWriter.getPartitionCount(); i < n; i++) {
+            if (txWriter.isPartitionReadOnly(i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public boolean isPartitionReadOnly(int partitionIndex) {
         return txWriter.isPartitionReadOnly(partitionIndex);
     }
@@ -5294,11 +5331,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * read-only part, which skips them.
      */
     public void removeWritablePartitions() {
-        boolean hasReadOnlyPartition = false;
-        for (int i = 0, n = txWriter.getPartitionCount(); i < n && !hasReadOnlyPartition; i++) {
-            hasReadOnlyPartition = txWriter.isPartitionReadOnly(i);
-        }
-        if (!hasReadOnlyPartition) {
+        if (!hasReadOnlyPartition()) {
             removeAllPartitions();
             return;
         }

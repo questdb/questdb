@@ -300,6 +300,11 @@ public class MatViewState implements QuietCloseable {
     // Whether parkedRangeRefreshes holds a range, so that a release of the view lock with none parked, the usual one,
     // skips its monitor. Written under the monitor.
     private volatile boolean hasParkedRangeRefreshes;
+    // True when refreshIntervals may hold pre-truncate changes kept across a parent materialized view's TRUNCATE
+    // cut (or loaded from disk after a restart/restore with non-empty cached intervals). Only then does a child
+    // view's refresh or cache cap enforce parent partition barriers, keeping sparse views over views at maxClusters.
+    // Protected by this.latch (and cleared with refreshIntervals).
+    private volatile boolean hasTruncateKeptIntervals;
     private volatile boolean invalid;
     private volatile String invalidationReason;
     // Set under this.latch while REFRESH MATERIALIZED VIEW ... RESUME recovers the view. An invalidation published
@@ -922,6 +927,7 @@ public class MatViewState implements QuietCloseable {
     public void clearRefreshIntervals() {
         synchronized (refreshIntervals) {
             refreshIntervals.clear();
+            hasTruncateKeptIntervals = false;
         }
     }
 
@@ -1581,6 +1587,10 @@ public class MatViewState implements QuietCloseable {
      * base table's changes in its refresh-interval cache, and holds back base WAL purging at its cache position, see
      * {@link MatViewBacklog}.
      */
+    public boolean hasTruncateKeptIntervals() {
+        return hasTruncateKeptIntervals;
+    }
+
     public boolean hasTrackedBacklog() {
         return lastRefreshBaseTxn != -1 && baseTableId != BASE_TABLE_ID_UNKNOWN && backlogLostReason == null;
     }
@@ -1605,6 +1615,9 @@ public class MatViewState implements QuietCloseable {
         this.lastPeriodHi = reader.getLastPeriodHi();
         this.refreshIntervalsBaseTxn = reader.getRefreshIntervalsBaseTxn();
         setRefreshIntervals(reader.getRefreshIntervals());
+        // After a restart or checkpoint restore, persisted intervals may include pre-truncate changes kept
+        // across a parent view's TRUNCATE cut; keep partition barriers active until this cache drains.
+        this.hasTruncateKeptIntervals = reader.getRefreshIntervals().size() > 0;
         // Restore the frozen-zone runtime state. Defaults (MIN_VALUE / LONG_NULL) when the
         // state file predates the frozen-zone feature or no backfill/refresh has persisted it.
         final long frontier = reader.getBackfillFrontier();
@@ -3031,10 +3044,17 @@ public class MatViewState implements QuietCloseable {
         this.isRecordCopyPositional = isRecordCopyPositional;
     }
 
+    public void setHasTruncateKeptIntervals(boolean hasTruncateKeptIntervals) {
+        this.hasTruncateKeptIntervals = hasTruncateKeptIntervals;
+    }
+
     public void setRefreshIntervals(LongList refreshIntervals) {
         synchronized (this.refreshIntervals) {
             this.refreshIntervals.clear();
             this.refreshIntervals.addAll(refreshIntervals);
+            if (this.refreshIntervals.size() == 0) {
+                hasTruncateKeptIntervals = false;
+            }
         }
     }
 

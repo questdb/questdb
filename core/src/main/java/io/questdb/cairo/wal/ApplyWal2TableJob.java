@@ -186,7 +186,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
         close();
     }
 
-    private static long calculateSkipTransactionCount(TableToken tableToken, long initialSeqTxn, WalTxnDetails walTxnDetails) {
+    private static long calculateSkipTransactionCount(TableWriter writer, TableToken tableToken, long initialSeqTxn, WalTxnDetails walTxnDetails) {
         // Check all future transactions to see if any fully replace this transaction's range or table is truncated
         final long lastSeqTxn = walTxnDetails.getLastSeqTxn();
         // Loop-invariant for the whole scan; hoisted out of the inner loop below.
@@ -228,6 +228,16 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 long futureTypeAndFlags = futureWalId > 0 ? walTxnDetails.getWalTxnTypeAndFlags(futureSeqTxn) : 0L;
                 byte futureType = futureWalId > 0 ? walTxnTypeOf(futureTypeAndFlags) : NONE;
                 if (futureType == TRUNCATE) {
+                    // A mat view's TRUNCATE runs TableWriter.removeWritablePartitions(), which keeps every logical
+                    // partition that has a read-only part (including its writable parts in a split day). Whole
+                    // read-only partitions ignore writes and whole writable partitions are dropped, so skipping
+                    // before TRUNCATE only diverges when a logical partition has both read-only and writable parts.
+                    // No downstream event sits between seqTxn and futureSeqTxn (the check below breaks at any
+                    // downstream event), so writer.hasPartlyReadOnlyPartition() reflects the exact state at
+                    // futureSeqTxn.
+                    if (isMatView && writer.hasPartlyReadOnlyPartition()) {
+                        break;
+                    }
                     // Truncate fully removes any prior data, no point applying it first. Skip straight to the
                     // truncate, but not past a non-skippable transaction recorded before it. For a regular table
                     // firstNonSkippableTxn stays MAX (we break at the first barrier below before ever reaching a
@@ -1058,7 +1068,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 long skipTxnCount = 0;
                 // A transaction into a Delta-active partition is never skipped, so the O(pending) scan would be wasted.
                 if (!writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn)) {
-                    skipTxnCount = calculateSkipTransactionCount(tableToken, seqTxn, txnDetails);
+                    skipTxnCount = calculateSkipTransactionCount(writer, tableToken, seqTxn, txnDetails);
                     if (skipTxnCount > 0 && writer.walTxnRangeOverlapsDeltaActivePartition(seqTxn, seqTxn + skipTxnCount)) {
                         skipTxnCount = 0;
                     }

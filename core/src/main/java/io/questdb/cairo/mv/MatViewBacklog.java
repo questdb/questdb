@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TxReader;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.model.IntervalUtils;
@@ -184,15 +185,29 @@ public final class MatViewBacklog {
 
     /**
      * Unions the intervals, sorted and disjoint, with the view's cached refresh intervals into the cache. Past
-     * {@code cairo.mat.view.max.refresh.intervals} intervals, the newest ones merge into one, so the cache stays
-     * bounded however long the view stays invalid. The caller holds the view latch.
+     * {@code cairo.mat.view.max.refresh.intervals} intervals, the newest ones merge into one while preserving
+     * parent-view partition boundaries when the cache holds changes kept across a parent {@code TRUNCATE} cut.
+     * The caller holds the view latch.
      */
     public static void mergeIntoCachedIntervals(
             @NotNull CairoConfiguration configuration,
+            @NotNull TableToken baseTableToken,
             @NotNull MatViewState viewState,
-            @NotNull LongList intervals
+            @NotNull LongList intervals,
+            @Nullable LongList scratchBarriers
     ) {
-        unionCapped(configuration, intervals, viewState.getRefreshIntervals());
+        final LongList cached = viewState.getRefreshIntervals();
+        if (cached.size() > 0) {
+            final int dividerIndex = intervals.size();
+            intervals.addAll(cached);
+            IntervalUtils.unionInPlace(intervals, dividerIndex);
+        }
+        final int cacheCapacity = configuration.getMatViewMaxRefreshIntervals() << 1;
+        if (intervals.size() > cacheCapacity && baseTableToken.isMatView() && viewState.hasTruncateKeptIntervals()) {
+            capIntervalsWithBaseViewBarriers(configuration, baseTableToken, intervals, scratchBarriers);
+        } else {
+            capIntervals(configuration, intervals, null);
+        }
         viewState.setRefreshIntervals(intervals);
     }
 
@@ -273,11 +288,28 @@ public final class MatViewBacklog {
                             .I$();
                 }
                 txnRangeLoader.unionCachedIntervals(intervals, viewState.getRefreshIntervals());
-                capIntervals(engine.getConfiguration(), intervals);
+                final CairoConfiguration configuration = engine.getConfiguration();
+                final boolean hasTruncate = txnRangeLoader.hasTruncate();
+                if (hasTruncate) {
+                    capIntervals(
+                            configuration,
+                            intervals,
+                            txnRangeLoader.hasTruncateKeptChanges() ? txnRangeLoader.getTruncateBarriers() : null
+                    );
+                } else if (intervals.size() > (configuration.getMatViewMaxRefreshIntervals() << 1)
+                        && baseTableToken.isMatView()
+                        && viewState.hasTruncateKeptIntervals()) {
+                    capIntervalsWithBaseViewBarriers(configuration, baseTableToken, intervals, null);
+                } else {
+                    capIntervals(configuration, intervals, null);
+                }
                 if (isCachePersisted) {
                     persist(engine, walWriter, viewState, intervals, scanToTxn);
                 }
                 viewState.setRefreshIntervals(intervals);
+                if (hasTruncate) {
+                    viewState.setHasTruncateKeptIntervals(txnRangeLoader.hasTruncateKeptChanges());
+                }
                 viewState.setRefreshIntervalsBaseTxn(scanToTxn);
                 LOG.info().$("updated materialized view backlog [view=").$(viewToken)
                         .$(", baseTable=").$(baseTableToken)
@@ -315,25 +347,80 @@ public final class MatViewBacklog {
         );
     }
 
-    // Caps sorted, disjoint intervals to cairo.mat.view.max.refresh.intervals by squashing the newest ones into one.
-    static void capIntervals(CairoConfiguration configuration, LongList intervals) {
-        final int cacheCapacity = configuration.getMatViewMaxRefreshIntervals() << 1;
-        if (intervals.size() > cacheCapacity) {
+    /**
+     * Caps sorted, disjoint intervals to {@code cairo.mat.view.max.refresh.intervals} by squashing the newest
+     * adjacent intervals into one, without ever merging two intervals across a sorted exclusive barrier timestamp in
+     * {@code barriers} (matching {@link MatViewRefreshJob#clusterIntervals}).
+     */
+    public static void capIntervals(
+            @NotNull CairoConfiguration configuration,
+            @NotNull LongList intervals,
+            @Nullable LongList barriers
+    ) {
+        final int maxIntervals = Math.max(1, configuration.getMatViewMaxRefreshIntervals());
+        final int cacheCapacity = maxIntervals << 1;
+        final int size = intervals.size();
+        if (size <= cacheCapacity) {
+            return;
+        }
+        assert (size & 1) == 0 : "intervals must contain [lo, hi] pairs";
+        if (barriers == null || barriers.size() == 0) {
             // Squash the latest intervals into a single one.
-            intervals.setQuick(cacheCapacity - 1, intervals.getQuick(intervals.size() - 1));
+            intervals.setQuick(cacheCapacity - 1, intervals.getQuick(size - 1));
             intervals.setPos(cacheCapacity);
+            return;
+        }
+        // Walk backwards, squashing adjacent pairs from the newest end whenever no barrier lies between them,
+        // until the count reaches maxIntervals (or every remaining gap crosses a barrier).
+        int excess = (size >> 1) - maxIntervals;
+        int write = size - 2;
+        long curLo = intervals.getQuick(write);
+        long curHi = intervals.getQuick(write + 1);
+        int barrierIndex = barriers.size() - 1;
+        for (int read = size - 4; read >= 0; read -= 2) {
+            final long prevLo = intervals.getQuick(read);
+            final long prevHi = intervals.getQuick(read + 1);
+            boolean isBarrierCrossed = false;
+            if (excess > 0) {
+                while (barrierIndex >= 0 && barriers.getQuick(barrierIndex) > curLo) {
+                    barrierIndex--;
+                }
+                isBarrierCrossed = barrierIndex >= 0 && barriers.getQuick(barrierIndex) > prevHi;
+            }
+            if (excess > 0 && !isBarrierCrossed) {
+                curLo = prevLo;
+                excess--;
+            } else {
+                intervals.setQuick(write, curLo);
+                intervals.setQuick(write + 1, curHi);
+                write -= 2;
+                curLo = prevLo;
+                curHi = prevHi;
+            }
+        }
+        intervals.setQuick(write, curLo);
+        intervals.setQuick(write + 1, curHi);
+        if (write > 0) {
+            final int newSize = size - write;
+            for (int i = 0; i < newSize; i++) {
+                intervals.setQuick(i, intervals.getQuick(write + i));
+            }
+            intervals.setPos(newSize);
         }
     }
 
-    // Unions the intervals, sorted and disjoint, with the cached ones, when given, in place. Past
-    // cairo.mat.view.max.refresh.intervals intervals, the newest ones merge into one.
-    private static void unionCapped(CairoConfiguration configuration, LongList intervals, @Nullable LongList cached) {
-        if (cached != null) {
-            final int dividerIndex = intervals.size();
-            intervals.addAll(cached);
-            IntervalUtils.unionInPlace(intervals, dividerIndex);
+    private static void capIntervalsWithBaseViewBarriers(
+            @NotNull CairoConfiguration configuration,
+            @NotNull TableToken baseTableToken,
+            @NotNull LongList intervals,
+            @Nullable LongList scratchBarriers
+    ) {
+        final LongList barriers = scratchBarriers != null ? scratchBarriers : new LongList();
+        try (TxReader viewTxReader = new TxReader(configuration.getFilesFacade())) {
+            MatViewRefreshJob.loadViewTxn(configuration, viewTxReader, baseTableToken);
+            MatViewRefreshJob.collectBaseViewClusterBarriers(viewTxReader, intervals, barriers);
         }
-        capIntervals(configuration, intervals);
+        capIntervals(configuration, intervals, barriers);
     }
 
     // A base table the view cannot refresh from: not a WAL table, or a regular or live view.

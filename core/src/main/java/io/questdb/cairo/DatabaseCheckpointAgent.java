@@ -34,6 +34,7 @@ import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.mv.DependentViewGraph;
 import io.questdb.cairo.mv.MatViewBacklog;
 import io.questdb.cairo.mv.MatViewDefinition;
+import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateReader;
 import io.questdb.cairo.mv.WalTxnRangeLoader;
@@ -359,9 +360,9 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                             WalTxnRangeLoader walTxnRangeLoader = new WalTxnRangeLoader(configuration)
                     ) {
                         MatViewStateReader matViewStateReader = null;
-                        // Map to track base table seqTxns for mat view interval updates
-                        // Key: base table name, Value: seqTxn included in checkpoint
-                        final CharSequenceObjHashMap<Long> baseTableSeqTxns = new CharSequenceObjHashMap<>();
+                        // Map to track checkpointed base table metadata and seqTxn for mat view interval updates
+                        // Key: base table name
+                        final CharSequenceObjHashMap<CheckpointedBaseTable> baseTableCheckpoints = new CharSequenceObjHashMap<>();
                         // List of mat views that need their refresh intervals updated, and the base table name of the
                         // definition each one's checkpoint holds
                         final ObjList<TableToken> matViewsToUpdate = new ObjList<>();
@@ -747,8 +748,16 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                 // Add entry to table name registry copy.
                                                 tableNameRegistryStore.logAddTable(tableToken);
 
-                                                // Record the seqTxn for this table (may be a base table for mat views)
-                                                baseTableSeqTxns.put(tableToken.getTableName(), seqTxn);
+                                                // Record the checkpointed state for this table (may be a base table for mat views)
+                                                baseTableCheckpoints.put(
+                                                        tableToken.getTableName(),
+                                                        new CheckpointedBaseTable(
+                                                                tableToken,
+                                                                seqTxn,
+                                                                reader.getMetadata().getTimestampType(),
+                                                                reader.getMetadata().getPartitionBy()
+                                                        )
+                                                );
 
                                                 if (isIncrementalBackup) {
                                                     BackupSeqPartLock seqPartLock = engine.getBackupSeqPartLock();
@@ -871,7 +880,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                 engine.getBackupSeqPartLock().onLocked();
                             }
                             checkpointSeqTxns.clear();
-                            baseTableSeqTxns.clear();
+                            baseTableCheckpoints.clear();
                             matViewsToUpdate.clear();
                             matViewBaseTableNames.clear();
                             recreateCheckpointDbDir(checkpointRoot, checkpointDbLen);
@@ -886,7 +895,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                     checkpointRoot,
                                     matViewsToUpdate,
                                     matViewBaseTableNames,
-                                    baseTableSeqTxns,
+                                    baseTableCheckpoints,
                                     matViewFileReader,
                                     matViewFileWriter,
                                     walTxnRangeLoader
@@ -1025,157 +1034,177 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
             CharSequence checkpointRoot,
             ObjList<TableToken> matViewsToUpdate,
             ObjList<String> matViewBaseTableNames,
-            CharSequenceObjHashMap<Long> baseTableSeqTxns,
+            CharSequenceObjHashMap<CheckpointedBaseTable> baseTableCheckpoints,
             BlockFileReader matViewFileReader,
             BlockFileWriter matViewFileWriter,
             WalTxnRangeLoader walTxnRangeLoader
     ) {
         final LongList intervals = new LongList();
+        final LongList barriers = new LongList();
         MatViewStateReader matViewStateReader = null;
 
-        for (int m = 0, n = matViewsToUpdate.size(); m < n; m++) {
-            TableToken matViewToken = matViewsToUpdate.get(m);
-            final DependentViewGraph dependentViewGraph = engine.getDependentViewGraph();
-            if (dependentViewGraph.getViewDefinition(matViewToken) == null) {
-                continue;
-            }
-
-            // The base table of the definition the checkpoint holds: the checkpointed state is positioned on it. A base
-            // change of ALTER MATERIALIZED VIEW ... WITH BASE that applied since would otherwise merge another table's
-            // intervals and transaction number into that state.
-            final String baseTableName = matViewBaseTableNames.getQuick(m);
-            final Long checkpointBaseSeqTxn = baseTableSeqTxns.get(baseTableName);
-            if (checkpointBaseSeqTxn == null) {
-                // Base table not in checkpoint (might be non-WAL or dropped)
-                continue;
-            }
-
-            // Re-read the mat view state from checkpoint
-            path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(matViewToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
-            if (!ff.exists(path.$())) {
-                continue;
-            }
-
-            matViewFileReader.of(path.$());
-            if (matViewStateReader == null) {
-                matViewStateReader = new MatViewStateReader();
-            }
-            matViewStateReader.of(matViewFileReader, matViewToken);
-
-            // An invalid view keeps a backlog while it is tracked, see MatViewBacklog: the gap's intervals join it as
-            // they join a valid view's cache. A lost backlog, or a state without a base table id, tracks nothing.
-            final boolean isBacklog = matViewStateReader.isInvalid();
-            if (isBacklog && (matViewStateReader.getBacklogLostReason() != null
-                    || matViewStateReader.getBaseTableId() == MatViewState.BASE_TABLE_ID_UNKNOWN)) {
-                continue;
-            }
-
-            // Check if we need to update intervals
-            final long mvLastRefreshTxn = Math.max(
-                    matViewStateReader.getLastRefreshBaseTxn(),
-                    matViewStateReader.getRefreshIntervalsBaseTxn()
-            );
-
-            if (mvLastRefreshTxn < 0) {
-                // Mat view never refreshed: it tracks no backlog, and its first refresh after the restore builds it
-                continue;
-            }
-
-            if (isBacklog && !MatViewBacklog.isSameBaseTable(matViewStateReader.getBaseTableId(), engine.getTableTokenIfExists(baseTableName))) {
-                // The backlog belongs to one base table. A table under the base's name with another id replaced it, and
-                // the backlog's transaction numbers are not that table's: the backlog is lost, also when the view's
-                // position is not behind the replacing table's last transaction.
-                LOG.info().$("base table was replaced, materialized view backlog is lost in the checkpoint [view=").$(matViewToken)
-                        .$(", baseTable=").$safe(baseTableName)
-                        .$(", stateBaseTableId=").$(matViewStateReader.getBaseTableId())
-                        .I$();
-                markCheckpointedBacklogLost(checkpointRoot, matViewToken, matViewStateReader, matViewFileWriter, MatViewBacklog.LOST_BASE_TABLE_REPLACED);
-                continue;
-            }
-
-            if (mvLastRefreshTxn >= checkpointBaseSeqTxn) {
-                // Mat view is up to date with checkpoint base table txn
-                continue;
-            }
-            // Load missing intervals from WAL transactions
-            try {
-                TableToken baseTableToken = engine.verifyTableName(baseTableName);
-                final int baseTableId = matViewStateReader.getBaseTableId();
-                if (baseTableId != MatViewState.BASE_TABLE_ID_UNKNOWN && baseTableId != baseTableToken.getTableId()) {
-                    // The view's refresh position belongs to a base table that another table replaced. Its
-                    // transactions are not the view's to merge; the restored view's first refresh finds the
-                    // replaced base and invalidates the view.
-                    LOG.info().$("base table was replaced, not merging its refresh intervals into materialized view state [view=").$(matViewToken)
-                            .$(", baseTable=").$(baseTableToken)
-                            .$(", stateBaseTableId=").$(baseTableId)
-                            .I$();
+        try (TxReader checkpointTxReader = new TxReader(ff)) {
+            for (int m = 0, n = matViewsToUpdate.size(); m < n; m++) {
+                TableToken matViewToken = matViewsToUpdate.get(m);
+                final DependentViewGraph dependentViewGraph = engine.getDependentViewGraph();
+                if (dependentViewGraph.getViewDefinition(matViewToken) == null) {
                     continue;
                 }
-                intervals.clear();
-                try {
-                    walTxnRangeLoader.load(engine, Path.PATH.get(), baseTableToken, intervals, mvLastRefreshTxn, checkpointBaseSeqTxn);
-                } catch (CairoException e) {
-                    if (!isBacklog) {
-                        throw e;
-                    }
-                    // The restored view could not catch up on the gap, so its backlog is lost in the checkpoint.
-                    LOG.error().$("could not load missing refresh intervals for materialized view backlog [view=").$(matViewToken)
-                            .$(", baseTable=").$safe(baseTableName)
-                            .$(", error=").$safe(e.getFlyweightMessage())
-                            .I$();
-                    markCheckpointedBacklogLost(checkpointRoot, matViewToken, matViewStateReader, matViewFileWriter, MatViewBacklog.LOST_BASE_TABLE_WAL_MISSING);
+
+                // The base table of the definition the checkpoint holds: the checkpointed state is positioned on it. A base
+                // change of ALTER MATERIALIZED VIEW ... WITH BASE that applied since would otherwise merge another table's
+                // intervals and transaction number into that state.
+                final String baseTableName = matViewBaseTableNames.getQuick(m);
+                final CheckpointedBaseTable checkpointedBase = baseTableCheckpoints.get(baseTableName);
+                if (checkpointedBase == null) {
+                    // Base table not in checkpoint (might be non-WAL or dropped)
                     continue;
                 }
-                // The TRUNCATE cut, as in the refresh: when the gap holds a base TRUNCATE, unionCachedIntervals()
-                // keeps pre-truncate cached intervals only where they overlap partitions the truncate kept (none
-                // for a full truncate). Otherwise the restored view would recompute removed ranges against a base
-                // that no longer holds their rows, and delete the view's rows there.
-                final boolean hasTruncate = walTxnRangeLoader.hasTruncate();
+                final long checkpointBaseSeqTxn = checkpointedBase.seqTxn;
 
-                if (intervals.size() > 0 || hasTruncate) {
-                    walTxnRangeLoader.unionCachedIntervals(intervals, matViewStateReader.getRefreshIntervals());
-
-                    // Cap the number of intervals
-                    final int cacheCapacity = configuration.getMatViewMaxRefreshIntervals() << 1;
-                    if (intervals.size() > cacheCapacity) {
-                        intervals.setQuick(cacheCapacity - 1, intervals.getQuick(intervals.size() - 1));
-                        intervals.setPos(cacheCapacity);
-                    }
-                }
-
-                // Rewrite the mat view state with updated intervals
+                // Re-read the mat view state from checkpoint
                 path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(matViewToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
-                matViewFileWriter.of(path.$());
-                MatViewState.append(
-                        matViewStateReader.getLastRefreshTimestampUs(),
+                if (!ff.exists(path.$())) {
+                    continue;
+                }
+
+                matViewFileReader.of(path.$());
+                if (matViewStateReader == null) {
+                    matViewStateReader = new MatViewStateReader();
+                }
+                matViewStateReader.of(matViewFileReader, matViewToken);
+
+                // An invalid view keeps a backlog while it is tracked, see MatViewBacklog: the gap's intervals join it as
+                // they join a valid view's cache. A lost backlog, or a state without a base table id, tracks nothing.
+                final boolean isBacklog = matViewStateReader.isInvalid();
+                if (isBacklog && (matViewStateReader.getBacklogLostReason() != null
+                        || matViewStateReader.getBaseTableId() == MatViewState.BASE_TABLE_ID_UNKNOWN)) {
+                    continue;
+                }
+
+                // Check if we need to update intervals
+                final long mvLastRefreshTxn = Math.max(
                         matViewStateReader.getLastRefreshBaseTxn(),
-                        matViewStateReader.isInvalid(),
-                        matViewStateReader.getInvalidationReason(),
-                        matViewStateReader.getLastPeriodHi(),
-                        intervals.size() > 0 || hasTruncate ? intervals : matViewStateReader.getRefreshIntervals(),
-                        checkpointBaseSeqTxn,
-                        matViewStateReader.getBackfillFrontier(),
-                        matViewStateReader.getFrozenBoundaryFloor(),
-                        matViewStateReader.getFrozenBoundaryLimitHoursOrMonths(),
-                        matViewStateReader.getBackfillBucketEnd(),
-                        baseTableId,
-                        matViewStateReader.getBacklogLostReason(),
-                        matViewFileWriter
+                        matViewStateReader.getRefreshIntervalsBaseTxn()
                 );
 
-                LOG.info().$("updated materialized view state with missing refresh intervals [view=").$(matViewToken)
-                        .$(", fromTxn=").$(mvLastRefreshTxn)
-                        .$(", toTxn=").$(checkpointBaseSeqTxn)
-                        .$(", intervalCount=").$(intervals.size() / 2)
-                        .I$();
-            } catch (CairoException e) {
-                // Log warning but don't fail the checkpoint - the mat view will do a full refresh on restore
-                LOG.error().$("could not load missing refresh intervals for mat view [view=").$(matViewToken)
-                        .$(", baseTable=").$(baseTableName)
-                        .$(", error=").$(e.getFlyweightMessage())
-                        .I$();
+                if (mvLastRefreshTxn < 0) {
+                    // Mat view never refreshed: it tracks no backlog, and its first refresh after the restore builds it
+                    continue;
+                }
+
+                if (isBacklog && !MatViewBacklog.isSameBaseTable(matViewStateReader.getBaseTableId(), engine.getTableTokenIfExists(baseTableName))) {
+                    // The backlog belongs to one base table. A table under the base's name with another id replaced it, and
+                    // the backlog's transaction numbers are not that table's: the backlog is lost, also when the view's
+                    // position is not behind the replacing table's last transaction.
+                    LOG.info().$("base table was replaced, materialized view backlog is lost in the checkpoint [view=").$(matViewToken)
+                            .$(", baseTable=").$safe(baseTableName)
+                            .$(", stateBaseTableId=").$(matViewStateReader.getBaseTableId())
+                            .I$();
+                    markCheckpointedBacklogLost(checkpointRoot, matViewToken, matViewStateReader, matViewFileWriter, MatViewBacklog.LOST_BASE_TABLE_REPLACED);
+                    continue;
+                }
+
+                if (mvLastRefreshTxn >= checkpointBaseSeqTxn) {
+                    // Mat view is up to date with checkpoint base table txn
+                    continue;
+                }
+                // Load missing intervals from WAL transactions
+                try {
+                    TableToken baseTableToken = engine.verifyTableName(baseTableName);
+                    final int baseTableId = matViewStateReader.getBaseTableId();
+                    if (baseTableId != MatViewState.BASE_TABLE_ID_UNKNOWN && baseTableId != baseTableToken.getTableId()) {
+                        // The view's refresh position belongs to a base table that another table replaced. Its
+                        // transactions are not the view's to merge; the restored view's first refresh finds the
+                        // replaced base and invalidates the view.
+                        LOG.info().$("base table was replaced, not merging its refresh intervals into materialized view state [view=").$(matViewToken)
+                                .$(", baseTable=").$(baseTableToken)
+                                .$(", stateBaseTableId=").$(baseTableId)
+                                .I$();
+                        continue;
+                    }
+                    // For a parent materialized view, read its _txn from the checkpoint rather than the live db:
+                    // concurrent partition drops or seals on the live parent after Phase 1 must not alter which
+                    // pre-truncate changes survive in the checkpoint.
+                    TxReader baseTxReader = null;
+                    if (checkpointedBase.token.isMatView()) {
+                        path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(checkpointedBase.token).concat(TXN_FILE_NAME);
+                        checkpointTxReader.ofRO(path.$(), checkpointedBase.timestampType, checkpointedBase.partitionBy);
+                        TableUtils.safeReadTxn(checkpointTxReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
+                        baseTxReader = checkpointTxReader;
+                    }
+                    intervals.clear();
+                    try {
+                        walTxnRangeLoader.load(engine, Path.PATH.get(), baseTableToken, intervals, mvLastRefreshTxn, checkpointBaseSeqTxn, baseTxReader);
+                    } catch (CairoException e) {
+                        if (!isBacklog) {
+                            throw e;
+                        }
+                        // The restored view could not catch up on the gap, so its backlog is lost in the checkpoint.
+                        LOG.error().$("could not load missing refresh intervals for materialized view backlog [view=").$(matViewToken)
+                                .$(", baseTable=").$safe(baseTableName)
+                                .$(", error=").$safe(e.getFlyweightMessage())
+                                .I$();
+                        markCheckpointedBacklogLost(checkpointRoot, matViewToken, matViewStateReader, matViewFileWriter, MatViewBacklog.LOST_BASE_TABLE_WAL_MISSING);
+                        continue;
+                    }
+                    // The TRUNCATE cut, as in the refresh: when the gap holds a base TRUNCATE, unionCachedIntervals()
+                    // keeps pre-truncate cached intervals only where they overlap partitions the truncate kept (none
+                    // for a full truncate). Otherwise the restored view would recompute removed ranges against a base
+                    // that no longer holds their rows, and delete the view's rows there.
+                    final boolean hasTruncate = walTxnRangeLoader.hasTruncate();
+
+                    if (intervals.size() > 0 || hasTruncate) {
+                        walTxnRangeLoader.unionCachedIntervals(intervals, matViewStateReader.getRefreshIntervals());
+                        final LongList capBarriers;
+                        if (hasTruncate) {
+                            capBarriers = walTxnRangeLoader.hasTruncateKeptChanges() ? walTxnRangeLoader.getTruncateBarriers() : null;
+                        } else if (baseTxReader != null && intervals.size() > (configuration.getMatViewMaxRefreshIntervals() << 1)) {
+                            MatViewRefreshJob.collectBaseViewClusterBarriers(baseTxReader, intervals, barriers);
+                            capBarriers = barriers;
+                        } else {
+                            capBarriers = null;
+                        }
+                        MatViewBacklog.capIntervals(configuration, intervals, capBarriers);
+                    }
+
+                    // Rewrite the mat view state with updated intervals
+                    path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(matViewToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
+                    matViewFileWriter.of(path.$());
+                    MatViewState.append(
+                            matViewStateReader.getLastRefreshTimestampUs(),
+                            matViewStateReader.getLastRefreshBaseTxn(),
+                            matViewStateReader.isInvalid(),
+                            matViewStateReader.getInvalidationReason(),
+                            matViewStateReader.getLastPeriodHi(),
+                            intervals.size() > 0 || hasTruncate ? intervals : matViewStateReader.getRefreshIntervals(),
+                            checkpointBaseSeqTxn,
+                            matViewStateReader.getBackfillFrontier(),
+                            matViewStateReader.getFrozenBoundaryFloor(),
+                            matViewStateReader.getFrozenBoundaryLimitHoursOrMonths(),
+                            matViewStateReader.getBackfillBucketEnd(),
+                            baseTableId,
+                            matViewStateReader.getBacklogLostReason(),
+                            matViewFileWriter
+                    );
+
+                    LOG.info().$("updated materialized view state with missing refresh intervals [view=").$(matViewToken)
+                            .$(", fromTxn=").$(mvLastRefreshTxn)
+                            .$(", toTxn=").$(checkpointBaseSeqTxn)
+                            .$(", intervalCount=").$(intervals.size() / 2)
+                            .I$();
+                } catch (CairoException e) {
+                    // Log warning but don't fail the checkpoint - the mat view will do a full refresh on restore
+                    LOG.error().$("could not load missing refresh intervals for mat view [view=").$(matViewToken)
+                            .$(", baseTable=").$(baseTableName)
+                            .$(", error=").$(e.getFlyweightMessage())
+                            .I$();
+                }
             }
         }
+    }
+
+    private record CheckpointedBaseTable(TableToken token, long seqTxn, int timestampType, int partitionBy) {
     }
 
     void checkpointCreate(SqlExecutionCircuitBreaker circuitBreaker, boolean isLegacy, boolean incrementalBackup) throws SqlException {

@@ -136,10 +136,10 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     // lossy clusters on the next cache write and survive across restarts.
     private final LongList clusteredIntervals = new LongList();
     private final long busyRetryTimeoutUs;
-    // Reads the timestamps of the view's composite partitions for the partition clip's gap check, see hasViewRows().
     // Scratch list for the sorted exclusive partition boundaries that clusterIntervals() must not merge across
     // when refreshing a view over another view, see collectBaseViewClusterBarriers().
     private final LongList clusterBarriers = new LongList();
+    // Reads the timestamps of the view's composite partitions for the partition clip's gap check, see hasViewRows().
     private final CompositeTimestampFinder compositeTimestampFinder = new CompositeTimestampFinder();
     private final CairoConfiguration configuration;
     private final CairoEngine engine;
@@ -1459,7 +1459,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
         intervals.clear();
         intervals.add(refreshTask.rangeFrom, refreshTask.rangeTo);
-        mergeIntoCachedIntervals(viewState, intervals);
+        mergeIntoCachedIntervals(baseTableToken, viewState, intervals);
         // The cache covers the base's WAL up to the refresh position at least, which is where the next scan starts.
         if (viewState.getRefreshIntervalsBaseTxn() < viewState.getLastRefreshBaseTxn()) {
             viewState.setRefreshIntervalsBaseTxn(viewState.getLastRefreshBaseTxn());
@@ -2035,8 +2035,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         // refresh-limit adjustments operate on the scratch, not the cache.
                         final long gapThresholdTsUnits = viewState.getCommitGapThresholdTsUnits();
                         final LongList barriers;
-                        if (baseTableToken.isMatView() && cachedIntervals.size() > 2) {
-                            collectBaseViewClusterBarriers(baseTableReader, cachedIntervals, clusterBarriers);
+                        if (baseTableToken.isMatView() && viewState.hasTruncateKeptIntervals() && cachedIntervals.size() > 2) {
+                            collectBaseViewClusterBarriers(baseTableReader.getTxFile(), cachedIntervals, clusterBarriers);
                             barriers = clusterBarriers;
                         } else {
                             barriers = null;
@@ -4430,8 +4430,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
     // Unions the intervals, sorted and disjoint, with the view's cached refresh intervals into the cache. Past
     // cairo.mat.view.max.refresh.intervals intervals, the newest ones merge into one.
-    private void mergeIntoCachedIntervals(MatViewState viewState, LongList intervals) {
-        MatViewBacklog.mergeIntoCachedIntervals(configuration, viewState, intervals);
+    private void mergeIntoCachedIntervals(TableToken baseTableToken, MatViewState viewState, LongList intervals) {
+        MatViewBacklog.mergeIntoCachedIntervals(configuration, baseTableToken, viewState, intervals, clusterBarriers);
     }
 
     // Persists the view's cached refresh intervals with a view state event. An invalid view's event, the one of a view
@@ -6004,10 +6004,15 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                             .$(", toTxn=").$(lastBaseTxn)
                             .I$();
                     txnRangeLoader.unionCachedIntervals(intervals, viewState.getRefreshIntervals());
-                    MatViewBacklog.capIntervals(configuration, intervals);
+                    MatViewBacklog.capIntervals(
+                            configuration,
+                            intervals,
+                            txnRangeLoader.hasTruncateKeptChanges() ? txnRangeLoader.getTruncateBarriers() : null
+                    );
                     viewState.setRefreshIntervals(intervals);
+                    viewState.setHasTruncateKeptIntervals(txnRangeLoader.hasTruncateKeptChanges());
                 } else if (intervals.size() > 0) {
-                    mergeIntoCachedIntervals(viewState, intervals);
+                    mergeIntoCachedIntervals(baseTableToken, viewState, intervals);
                 }
                 viewState.setRefreshIntervalsBaseTxn(lastBaseTxn);
                 if (isPersisted) {
@@ -6165,7 +6170,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         ) - 1;
     }
 
-    private static void addClusterBarrier(LongList barriers, long timestamp) {
+    static void addClusterBarrier(LongList barriers, long timestamp) {
         final int size = barriers.size();
         assert size == 0 || barriers.getQuick(size - 1) <= timestamp;
         if (size == 0 || barriers.getQuick(size - 1) < timestamp) {
@@ -6174,18 +6179,18 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     }
 
     // Collects sorted exclusive partition boundary timestamps of a parent materialized view that clusterIntervals()
-    // must not merge across: both edges of every logical partition with a read-only part, and the outer edges of
-    // every contiguous run of existing logical partitions (which bracket missing/dropped partitions). When a parent
-    // view's FULL refresh keeps a sealed partition and rebuilds a coarser writable partition starting after days
-    // dropped from the base table, merging the sealed partition's pre-truncate interval with the post-truncate
-    // rebuild would pull those dropped days into the child's refresh and delete the child's rows there.
-    private static void collectBaseViewClusterBarriers(
-            @NotNull TableReader baseTableReader,
+    // and capIntervals() must not merge across: both edges of every logical partition with a read-only part, and the
+    // outer edges of every contiguous run of existing logical partitions (which bracket missing/dropped partitions).
+    // When a parent view's FULL refresh keeps a sealed partition and rebuilds a coarser writable partition starting
+    // after days dropped from the base table, merging the sealed partition's pre-truncate interval with the
+    // post-truncate rebuild would pull those dropped days into the child's refresh and delete the child's rows there.
+    public static void collectBaseViewClusterBarriers(
+            @NotNull TxReader txFile,
             @NotNull LongList cachedIntervals,
             @NotNull LongList barriers
     ) {
         barriers.clear();
-        final TxReader txFile = baseTableReader.getTxFile();
+        assert cachedIntervals.size() > 0;
         final int partitionCount = txFile.getPartitionCount();
         if (partitionCount == 0) {
             return;
@@ -6193,7 +6198,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         final long firstLo = cachedIntervals.getQuick(0);
         final long lastHi = cachedIntervals.getQuick(cachedIntervals.size() - 1);
         final long scanStartLo = txFile.getLogicalPartitionTimestamp(firstLo);
-        int i = Math.max(0, baseTableReader.getPartitionIndexByTimestamp(scanStartLo));
+        final int lookup = txFile.findAttachedPartitionIndexByLoTimestamp(scanStartLo);
+        int i = Math.max(0, lookup < 0 ? -lookup - 2 : lookup);
         long prevLogicalHi = Long.MIN_VALUE;
         while (i < partitionCount) {
             final long partTs = txFile.getPartitionTimestampByIndex(i);
