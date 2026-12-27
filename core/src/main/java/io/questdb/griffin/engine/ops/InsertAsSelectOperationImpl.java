@@ -330,6 +330,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
 
         @Override
         public void close() {
+            committedIntermediateBatch = false;
             writer = Misc.free(writer);
         }
 
@@ -340,13 +341,20 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                 // The fence checks the role again.
                 writer.commitWithRoleFence(engine, false);
             } catch (EntryUnavailableException e) {
+                rollbackFailedCopy();
                 if (committedIntermediateBatch) {
                     throw nonRetryableBusyAfterPartialCommit(e);
                 }
                 throw e;
+            } catch (TableReferenceOutOfDateException e) {
+                rollbackFailedCopy();
+                if (committedIntermediateBatch) {
+                    throw nonRetryableOutOfDateAfterPartialCommit(e);
+                }
+                throw e;
             } catch (CairoException e) {
                 if (e.isReadOnlyAccessRefusal()) {
-                    writer.rollback();
+                    rollbackFailedCopy();
                 }
                 throw e;
             }
@@ -444,6 +452,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
         public TableWriterAPI popWriter() {
             TableWriterAPI w = writer;
             this.writer = null;
+            committedIntermediateBatch = false;
             return w;
         }
 
@@ -451,6 +460,8 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
         private void rollbackFailedCopy() {
             try {
                 writer.rollback();
+            } catch (Error e) {
+                throw e;
             } catch (Throwable e) {
                 // Writer is distressed, exception already logged, the pool will handle it when writer is returned
                 LOG.error().$("could not rollback, writer must be distressed [table=").$(tableToken).I$();
