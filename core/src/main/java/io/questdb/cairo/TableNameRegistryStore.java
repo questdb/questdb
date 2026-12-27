@@ -28,8 +28,10 @@ import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.vm.api.MemoryMR;
+import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.CharSequenceIntHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.Files;
@@ -327,6 +329,18 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
         return findLastTablesFileVersion(ff, path, nameSink);
     }
 
+    private boolean isDroppedDeltaTable(Path path, int plimit, CharSequence dirName, FilesFacade ff) {
+        final long fd = ff.openRO(path.trimTo(plimit).concat(dirName).concat(SEQ_DIR).concat(TXNLOG_FILE_NAME).$());
+        if (fd < 0) {
+            return false;
+        }
+        try {
+            return ff.readNonNegativeLong(fd, TableTransactionLogFile.PACK_START_TXN_OFFSET_64) > 0;
+        } finally {
+            ff.close(fd);
+        }
+    }
+
     // The low 32 bits hold the table ID; the high bits hold WAL and Delta flags.
     private long readTableIdAndFlags(Path path, CharSequence dirName, FilesFacade ff) {
         path.of(configuration.getDbRoot()).concat(dirName);
@@ -513,6 +527,8 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
 
         int tableToCompact = 0;
         ObjList<TableToken> legacyWalTokens = new ObjList<>();
+        // Per-dirName mode seen in non-zero ADD flags: -1 (absent) unknown, 0 non-delta, 1 delta.
+        CharSequenceIntHashMap tableModeByDirName = new CharSequenceIntHashMap();
         while (currentOffset < mapMem) {
             int operation = memory.getInt(currentOffset);
             currentOffset += Integer.BYTES;
@@ -555,6 +571,15 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                         String dbLogName = configuration.getDbLogName();
                         token = new TableToken(tableName, dirName, dbLogName, tableId, type, isWal, isSystem, isProtected, isPublic);
                     }
+                    final int recordedMode = tableModeByDirName.get(dirName);
+                    if (tableType == TABLE_TYPE_WAL
+                            && token.isWal()
+                            && token.getType() == TableToken.Type.TABLE
+                            && !token.isDelta()
+                            && (recordedMode == 1
+                            || (recordedMode == CharSequenceIntHashMap.NO_ENTRY_VALUE && isDroppedDeltaTable(path, plimit, dirName, ff)))) {
+                        token = token.withDelta();
+                    }
                     dirNameToTableTokenMap.put(dirName, ReverseTableMapItem.ofDropped(token));
                 }
             } else {
@@ -563,6 +588,10 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                 if (flags != 0 && ((flags & ~TABLE_NAME_ENTRY_FLAG_DELTA) != TABLE_NAME_ENTRY_FLAGS_VERSION
                         || ((flags & TABLE_NAME_ENTRY_FLAG_DELTA) != 0 && tableType != TABLE_TYPE_WAL))) {
                     throw CairoException.critical(0).put("invalid table registry flags [table=").put(tableName).put(", flags=").put(flags).put(']');
+                }
+                final boolean isDelta = (flags & TABLE_NAME_ENTRY_FLAG_DELTA) != 0;
+                if (flags != 0) {
+                    tableModeByDirName.put(dirName, isDelta ? 1 : 0);
                 }
                 if (TableUtils.exists(ff, path, configuration.getDbRoot(), dirName) != TABLE_EXISTS) {
                     // This can be BAU, remove record will follow
@@ -588,7 +617,6 @@ public class TableNameRegistryStore extends GrowOnlyTableNameRegistryStore {
                     boolean isWal = tableType == TABLE_TYPE_WAL || type.isImplicitlyWal();
                     String dbLogName = configuration.getDbLogName();
                     TableToken token = new TableToken(tableName, dirName, dbLogName, tableId, type, isWal, isSystem, isProtected, isPublic);
-                    boolean isDelta = (flags & TABLE_NAME_ENTRY_FLAG_DELTA) != 0;
                     if (flags == 0) {
                         if (tableType == TABLE_TYPE_WAL) {
                             legacyWalTokens.add(token);

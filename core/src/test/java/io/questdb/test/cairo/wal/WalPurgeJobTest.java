@@ -26,7 +26,10 @@ package io.questdb.test.cairo.wal;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GrowOnlyTableNameRegistryStore;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TableFlagResolverImpl;
+import io.questdb.cairo.TableNameRegistryStore;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
@@ -328,6 +331,123 @@ public class WalPurgeJobTest extends AbstractCairoTest {
                     assertSegmentLocked(tableName, 2, 1);  // wal2/1 locked
                 }
             }
+        });
+    }
+
+    @Test
+    public void testDroppedDeltaTablePurgesDespitePendingMarkers() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        assertMemoryLeak(() -> {
+            // 1a. Sequencer-only pending marker: dropped Delta table purges completely while regular WAL stays pinned.
+            // 1b. Segment-only pending marker (wal1/0/.pending/test.pending): dropped Delta table purges wal1 and dir
+            //     completely while regular WAL keeps wal1/0 and its directory pinned (exercises segmentHasPendingTasks).
+            execute("CREATE TABLE wal_seq_pinned (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO wal_seq_pinned VALUES (1, '2024-01-01')");
+            execute("CREATE TABLE delta_seq_unpinned (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO delta_seq_unpinned VALUES (1, '2024-01-01')");
+            execute("CREATE TABLE wal_seg_pinned (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO wal_seg_pinned VALUES (1, '2024-01-01')");
+            execute("CREATE TABLE delta_seg_unpinned (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO delta_seg_unpinned VALUES (1, '2024-01-01')");
+            drainWalQueue();
+            engine.releaseAllWalWriters();
+
+            final TableToken walSeqToken = engine.verifyTableName("wal_seq_pinned");
+            final TableToken deltaSeqToken = engine.verifyTableName("delta_seq_unpinned");
+            final TableToken walSegToken = engine.verifyTableName("wal_seg_pinned");
+            final TableToken deltaSegToken = engine.verifyTableName("delta_seg_unpinned");
+
+            execute("DROP TABLE wal_seq_pinned");
+            execute("DROP TABLE delta_seq_unpinned");
+            execute("DROP TABLE wal_seg_pinned");
+            execute("DROP TABLE delta_seg_unpinned");
+            drainWalQueue();
+
+            try (Path p = new Path()) {
+                for (TableToken tt : new TableToken[]{walSeqToken, deltaSeqToken}) {
+                    p.of(configuration.getDbRoot()).concat(tt).concat(SEQ_DIR).concat(".pending");
+                    Assert.assertEquals(0, ff.mkdirs(p.slash(), configuration.getMkDirMode()));
+                    Assert.assertTrue(ff.touch(p.concat("test.pending").$()));
+                }
+                for (TableToken tt : new TableToken[]{walSegToken, deltaSegToken}) {
+                    p.of(configuration.getDbRoot()).concat(tt).concat(WalUtils.WAL_NAME_BASE).put(1).slash().put(0);
+                    Assert.assertTrue("expected wal1/0 segment directory to exist", ff.exists(p.$()));
+                    p.concat(".pending");
+                    Assert.assertEquals(0, ff.mkdirs(p.slash(), configuration.getMkDirMode()));
+                    Assert.assertTrue(ff.touch(p.concat("test.pending").$()));
+                }
+            }
+
+            engine.closeNameRegistry();
+            try (TableNameRegistryStore store = new TableNameRegistryStore(
+                    configuration,
+                    new TableFlagResolverImpl(configuration.getSystemTableNamePrefix().toString())
+            )) {
+                store.resetMemory();
+                store.writeEntry(walSeqToken, GrowOnlyTableNameRegistryStore.OPERATION_ADD);
+                store.writeEntry(walSeqToken, GrowOnlyTableNameRegistryStore.OPERATION_REMOVE);
+                store.writeEntry(deltaSeqToken.withDelta(), GrowOnlyTableNameRegistryStore.OPERATION_ADD);
+                store.writeEntry(deltaSeqToken.withDelta(), GrowOnlyTableNameRegistryStore.OPERATION_REMOVE);
+                store.writeEntry(walSegToken, GrowOnlyTableNameRegistryStore.OPERATION_ADD);
+                store.writeEntry(walSegToken, GrowOnlyTableNameRegistryStore.OPERATION_REMOVE);
+                store.writeEntry(deltaSegToken.withDelta(), GrowOnlyTableNameRegistryStore.OPERATION_ADD);
+                store.writeEntry(deltaSegToken.withDelta(), GrowOnlyTableNameRegistryStore.OPERATION_REMOVE);
+            }
+            engine.reloadTableNames();
+            Assert.assertTrue(engine.getTableNameRegistry().getReverseMapItemByDirName(deltaSeqToken.getDirName()).getToken().isDelta());
+            Assert.assertTrue(engine.getTableNameRegistry().getReverseMapItemByDirName(deltaSegToken.getDirName()).getToken().isDelta());
+            drainPurgeJob();
+
+            assertExistence(true, walSeqToken);
+            assertExistence(false, deltaSeqToken);
+            assertExistence(true, walSegToken);
+            assertExistence(false, deltaSegToken);
+
+            // 2. Live V2 Delta table old sequencer parts purge even when walDirectoryPolicy.isSeqPartInUse returns true.
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 2);
+            engine.setWalDirectoryPolicy(new DefaultWalDirectoryPolicy() {
+                @Override
+                public boolean isInUse(Path path) {
+                    return true;
+                }
+
+                @Override
+                public boolean isSeqPartInUse(Path seqDirPath, long partId) {
+                    return true;
+                }
+            });
+            execute("CREATE TABLE v2_wal (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE v2_delta (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int i = 0; i < 6; i++) {
+                execute("INSERT INTO v2_wal VALUES (" + i + ", '2024-01-01')");
+                execute("INSERT INTO v2_delta VALUES (" + i + ", '2024-01-01')");
+            }
+            drainWalQueue();
+            final TableToken v2WalToken = engine.verifyTableName("v2_wal");
+            final TableToken v2DeltaToken = engine.verifyTableName("v2_delta");
+            assertSeqPartExistence(true, v2WalToken, 0);
+            assertSeqPartExistence(true, v2DeltaToken, 0);
+
+            engine.closeNameRegistry();
+            try (Path p = new Path()) {
+                for (int v = 0; v < 10; v++) {
+                    ff.removeQuiet(p.of(configuration.getDbRoot()).concat(WalUtils.TABLE_REGISTRY_NAME_FILE).put('.').put(v).$());
+                }
+            }
+            try (TableNameRegistryStore store = new TableNameRegistryStore(
+                    configuration,
+                    new TableFlagResolverImpl(configuration.getSystemTableNamePrefix().toString())
+            )) {
+                store.resetMemory();
+                store.writeEntry(v2WalToken, GrowOnlyTableNameRegistryStore.OPERATION_ADD);
+                store.writeEntry(v2DeltaToken.withDelta(), GrowOnlyTableNameRegistryStore.OPERATION_ADD);
+            }
+            engine.reloadTableNames();
+            Assert.assertTrue(engine.verifyTableName("v2_delta").isDelta());
+            drainPurgeJob();
+
+            assertSeqPartExistence(true, v2WalToken, 0);
+            assertSeqPartExistence(false, v2DeltaToken, 0);
         });
     }
 
