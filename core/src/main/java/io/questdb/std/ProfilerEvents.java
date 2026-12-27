@@ -69,7 +69,6 @@ public final class ProfilerEvents {
 
     private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
     private static final String LIB_SUFFIX = "/libasyncProfiler.so";
-    private static final String LIB_NAME = "libasyncProfiler.so";
     // Linux glibc/musl dlopen(3) flags.
     private static final int RTLD_LAZY = 1;
     private static final int RTLD_NOLOAD = 4;
@@ -166,18 +165,6 @@ public final class ProfilerEvents {
 
     public static void emitWalTxn(
             @Nullable CharSequence tableName,
-            int walId,
-            long seqFrom,
-            long seqTo,
-            long walRows,
-            long physRows,
-            long durNs
-    ) {
-        emitWalTxn(tableName, -1, walId, seqFrom, seqTo, 0, walRows, physRows, durNs);
-    }
-
-    public static void emitWalTxn(
-            @Nullable CharSequence tableName,
             int tableId,
             int walId,
             long seqFrom,
@@ -193,9 +180,7 @@ public final class ProfilerEvents {
         final PayloadBuffer buf = BUFFERS.get();
         buf.reset();
         buf.put("table", tableName);
-        if (tableId >= 0) {
-            buf.putInt("table_id", tableId);
-        }
+        buf.putInt("table_id", tableId);
         buf.putInt("wal", walId);
         buf.putLong("seq_from", seqFrom);
         buf.putLong("seq_to", seqTo);
@@ -245,28 +230,8 @@ public final class ProfilerEvents {
 
     @TestOnly
     public static @Nullable String extractAsprofPath(@NotNull String mapsLine) {
-        // /proc/self/maps line format:
-        // addr-addr perms offset dev inode   pathname
-        if (mapsLine.endsWith(" (deleted)")) {
-            return null;
-        }
-        final int slash = mapsLine.indexOf('/');
-        if (slash >= 0) {
-            final String path = mapsLine.substring(slash).trim();
-            if (path.endsWith(LIB_SUFFIX)) {
-                return path;
-            }
-            return null;
-        }
-        // Fallback for relative pathname without leading slash
-        final String trimmed = mapsLine.trim();
-        if (trimmed.endsWith(LIB_NAME)) {
-            final int lastSpace = trimmed.lastIndexOf(' ');
-            if (lastSpace >= 0 && trimmed.substring(lastSpace + 1).equals(LIB_NAME)) {
-                return LIB_NAME;
-            }
-        }
-        return null;
+        // Linux reports the absolute path after the inode in /proc/self/maps.
+        return mapsLine.endsWith(LIB_SUFFIX) ? mapsLine.substring(mapsLine.indexOf('/')) : null;
     }
 
     private static void emit(int eventTypeId, @NotNull String eventName, @NotNull PayloadBuffer buf) {
@@ -291,11 +256,9 @@ public final class ProfilerEvents {
         try (BufferedReader reader = java.nio.file.Files.newBufferedReader(Path.of("/proc/self/maps"), StandardCharsets.UTF_8)) {
             String line;
             while ((line = reader.readLine()) != null) {
-                if (line.contains(LIB_NAME)) {
-                    final String path = extractAsprofPath(line);
-                    if (path != null) {
-                        return path;
-                    }
+                final String path = extractAsprofPath(line);
+                if (path != null) {
+                    return path;
                 }
             }
         } catch (IOException ignored) {

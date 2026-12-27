@@ -77,7 +77,7 @@ public class ProfilerEventsTest extends AbstractTest {
 
         Assert.assertTrue(
                 "expected wal payload in:\n" + jfrOut,
-                jfrOut.contains("data = \"table=trades wal=3 seq_from=10 seq_to=15 rows=500 phys_rows=480 dur_ns=123456\"")
+                jfrOut.contains("data = \"table=trades table_id=7 wal=3 seq_from=10 seq_to=15 rows=500 phys_rows=480 dur_ns=123456\"")
         );
         Assert.assertTrue(
                 "expected split payload in:\n" + jfrOut,
@@ -91,8 +91,7 @@ public class ProfilerEventsTest extends AbstractTest {
                 "/app/lib/libasyncProfiler.so",
                 ProfilerEvents.extractAsprofPath("7f1234000000-7f1234080000 r-xp 00000000 08:01 12345 /app/lib/libasyncProfiler.so")
         );
-        Assert.assertEquals(
-                "libasyncProfiler.so",
+        Assert.assertNull(
                 ProfilerEvents.extractAsprofPath("7f1234000000-7f1234080000 r-xp 00000000 08:01 12345 libasyncProfiler.so")
         );
         Assert.assertNull(
@@ -127,28 +126,28 @@ public class ProfilerEventsTest extends AbstractTest {
         );
 
         // Quoting & escaping: null, empty, spaces, quotes, backslashes, equals, control chars, multi-byte & 4-byte UTF-8
-        ProfilerEvents.emitWalTxn(null, 1, 1, 1, 0, 0, 10);
-        Assert.assertEquals("questdb.wal.txn|table=\"\" wal=1 seq_from=1 seq_to=1 rows=0 phys_rows=0 dur_ns=10", payloads.get(2));
+        ProfilerEvents.emitWalTxn(null, 7, 1, 1, 1, 1, 0, 0, 10);
+        Assert.assertEquals("questdb.wal.txn|table=\"\" table_id=7 wal=1 seq_from=1 seq_to=1 rows=0 phys_rows=0 dur_ns=10", payloads.get(2));
 
-        ProfilerEvents.emitWalTxn("", 1, 1, 1, 0, 0, 10);
-        Assert.assertEquals("questdb.wal.txn|table=\"\" wal=1 seq_from=1 seq_to=1 rows=0 phys_rows=0 dur_ns=10", payloads.get(3));
+        ProfilerEvents.emitWalTxn("", 7, 1, 1, 1, 2, 0, 0, 10);
+        Assert.assertEquals("questdb.wal.txn|table=\"\" table_id=7 wal=1 seq_from=1 seq_to=1 attempt=2 rows=0 phys_rows=0 dur_ns=10", payloads.get(3));
 
-        ProfilerEvents.emitWalTxn("a b\"c\\d=e\nf\tg\u0001", 2, 1, 2, 3, 4, 5);
+        ProfilerEvents.emitWalTxn("a b\"c\\d=e\nf\tg\u0001", 7, 2, 1, 2, 1, 3, 4, 5);
         Assert.assertEquals(
-                "questdb.wal.txn|table=\"a b\\\"c\\\\d=e\\nf\\tg?\" wal=2 seq_from=1 seq_to=2 rows=3 phys_rows=4 dur_ns=5",
+                "questdb.wal.txn|table=\"a b\\\"c\\\\d=e\\nf\\tg?\" table_id=7 wal=2 seq_from=1 seq_to=2 rows=3 phys_rows=4 dur_ns=5",
                 payloads.get(4)
         );
 
         // Multi-byte UTF-8 (2-byte, 3-byte, 4-byte emoji) and unpaired surrogate
-        ProfilerEvents.emitWalTxn("café_日本_🚀_\uD800", 1, 1, 1, 1, 1, 1);
+        ProfilerEvents.emitWalTxn("café_日本_🚀_\uD800", 7, 1, 1, 1, 1, 1, 1, 1);
         Assert.assertEquals(
-                "questdb.wal.txn|table=café_日本_🚀_? wal=1 seq_from=1 seq_to=1 rows=1 phys_rows=1 dur_ns=1",
+                "questdb.wal.txn|table=café_日本_🚀_? table_id=7 wal=1 seq_from=1 seq_to=1 rows=1 phys_rows=1 dur_ns=1",
                 payloads.get(5)
         );
 
         // Truncation: unquoted > 2048 bytes stays <= 2048 bytes and valid UTF-8 (no split 4-byte code point)
         final String hugeEmoji = "🚀".repeat(600); // 2400 UTF-8 bytes
-        ProfilerEvents.emitWalTxn(hugeEmoji, 9, 1, 2, 3, 4, 5);
+        ProfilerEvents.emitWalTxn(hugeEmoji, 7, 9, 1, 2, 1, 3, 4, 5);
         final String truncUnquoted = payloads.get(6).substring("questdb.wal.txn|".length());
         final byte[] unquotedBytes = truncUnquoted.getBytes(StandardCharsets.UTF_8);
         Assert.assertTrue("must not exceed MAX_PAYLOAD_LEN: " + unquotedBytes.length, unquotedBytes.length <= ProfilerEvents.MAX_PAYLOAD_LEN);
@@ -157,7 +156,7 @@ public class ProfilerEventsTest extends AbstractTest {
 
         // Truncation: quoted > 2048 bytes must always close its trailing quote
         final String hugeQuoted = "a " + "x".repeat(2500);
-        ProfilerEvents.emitWalTxn(hugeQuoted, 9, 1, 2, 3, 4, 5);
+        ProfilerEvents.emitWalTxn(hugeQuoted, 7, 9, 1, 2, 1, 3, 4, 5);
         final String truncQuoted = payloads.get(7).substring("questdb.wal.txn|".length());
         final byte[] quotedBytes = truncQuoted.getBytes(StandardCharsets.UTF_8);
         Assert.assertEquals(ProfilerEvents.MAX_PAYLOAD_LEN, quotedBytes.length);
@@ -399,7 +398,7 @@ public class ProfilerEventsTest extends AbstractTest {
             Assert.assertNull(ProfilerSpans.switchTo("q:42:reduce"));
             Assert.assertNull(ProfilerSpans.switchTo(null));
             ProfilerEvents.emitQuery(42, 0, 0, false);
-            ProfilerEvents.emitWalTxn("inactive", 1, 1, 1, 1, 1, 1);
+            ProfilerEvents.emitWalTxn("inactive", 7, 1, 1, 1, 1, 1, 1, 1);
             ProfilerEvents.emitPartitionSplit("inactive", 0, 10, 2, 1, 1);
             ProfilerEvents.emitMmap(MemoryTag.MMAP_TABLE_WRITER, 4096, 0, Files.MAP_RW, 1, 0, 100);
             ProfilerEvents.emitMremap(MemoryTag.MMAP_TABLE_WRITER, 4096, 8192, 0, 0, 100);
@@ -456,7 +455,7 @@ public class ProfilerEventsTest extends AbstractTest {
             }
             final String previous = ProfilerSpans.switchTo("wal:7:10:apply");
             try {
-                ProfilerEvents.emitWalTxn("trades", 3, 10, 15, 500, 480, 123_456L);
+                ProfilerEvents.emitWalTxn("trades", 7, 3, 10, 15, 1, 500, 480, 123_456L);
             } finally {
                 ProfilerSpans.switchTo(previous);
             }

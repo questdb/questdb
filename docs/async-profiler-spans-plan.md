@@ -128,10 +128,15 @@ switching between existing tags allocates zero bytes after warmup.
 
 ## 4. Make the workflow usable in ap-query
 
-The existing CLI already supports the first investigation. With these
-tags, an operator can run these commands after finding the ID in the log.
+Use `--operation-min` to select whole queries or batches by elapsed
+time. Use `--span` to drill into a particular ID or phase.
+The CLI matches tasks across chunks of the same recording. If a query or
+batch started before capture, the CLI warns and shows the work it saw.
 
 ```sh
+ap-query hot recording.jfr -e cpu --operation questdb.query --operation-min 100ms
+ap-query threads recording.jfr --operation questdb.wal.txn --operation-min 10ms
+ap-query user-events recording.jfr --type questdb.mmap --operation questdb.wal.txn --operation-min 10ms
 ap-query user-events recording.jfr --type questdb.query --list --sort elapsed_ns --top 10
 ap-query spans recording.jfr -e cpu --span 'q:.*:reduce'
 ap-query threads recording.jfr -e cpu --span 'q:1842:reduce'
@@ -142,18 +147,23 @@ ap-query hot recording.jfr -e cpu --span 'wal:9:1837:.*'
 ap-query user-events recording.jfr --type questdb.mmap --span 'wal:9:1837:.*'
 ```
 
-- [ ] Document that `--span-min` tests individual intervals. A 336 ms
+- [x] Document that `--span-min` tests individual intervals. A 336 ms
   query in the experiment had 60 reduction tasks, all shorter than 4 ms.
   Likewise, combining `--during questdb.wal.txn` with a batch span filter
   intersects the selections and excludes helpers on other threads.
-- [ ] Once completion events exist, add a separate operation-duration
-  selection in `ap-query`. First select completed IDs by elapsed time,
-  then match their task spans across threads. Preserve existing filter
-  semantics, count nested matches once and flag incomplete recordings.
-  Keep the raw tag filter usable without completion events.
-- [ ] Test cross-chunk spans, missing completions, overlapping operations,
+- [x] Select completed query IDs by `elapsed_ns` or WAL batches by
+  `dur_ns`. Match their task spans across threads and chunks. Count
+  nested matches once and warn about missing or invalid completions.
+  The raw tag filter remains available without completion events.
+- [x] Test cross-chunk selection, missing completions, overlapping operations,
   zero samples and thread/time filters. Update CLI help, README and
-  `skill_template.md` together. Verify against a real QuestDB JFR.
+  `skill_template.md` together. Run the Go tests, race detector and vet.
+
+On the recordings from steps 1–3, the JDK reader and `ap-query` agreed on
+2,041 CPU samples across 120 reducer spans for the two queries taking at
+least 100 ms. Five WAL batches taking at least 10 ms accounted for 490
+CPU samples across 332 spans. Explicit tag filters selected the same CPU
+and wall stacks with the same weights in both recordings.
 
 ## Release checks
 
