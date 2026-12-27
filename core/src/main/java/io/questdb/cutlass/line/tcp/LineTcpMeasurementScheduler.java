@@ -49,6 +49,7 @@ import io.questdb.mp.SCSequence;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.network.IODispatcher;
+import io.questdb.std.ConcurrentIntHashMap;
 import io.questdb.std.IntList;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.MemoryTag;
@@ -70,6 +71,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReadWriteLock;
 
 public class LineTcpMeasurementScheduler implements Closeable {
@@ -95,6 +97,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
     private final LineTcpReceiverConfiguration configuration;
     private final MemoryMARW ddlMem = Vm.getCMARWInstance();
     private final DefaultColumnTypes defaultColumnTypes;
+    private final ConcurrentIntHashMap<AtomicLong> deferredBytesByTableId = new ConcurrentIntHashMap<>();
     private final Object deferredClosingLock = new Object();
     private final ObjList<TableUpdateDetails> deferredClosingWalTuds = new ObjList<>();
     private final CairoEngine engine;
@@ -699,14 +702,9 @@ public class LineTcpMeasurementScheduler implements Closeable {
         }
         long deferredBytes = 0;
         if (deferredClosingCount > 0) {
-            final int tableId = tud.getTableToken().getTableId();
-            synchronized (deferredClosingLock) {
-                for (int i = 0, n = deferredClosingWalTuds.size(); i < n; i++) {
-                    final TableUpdateDetails deferred = deferredClosingWalTuds.getQuick(i);
-                    if (deferred.getTableToken().getTableId() == tableId) {
-                        deferredBytes += deferred.getDeferredBytes();
-                    }
-                }
+            final AtomicLong counter = deferredBytesByTableId.get(tud.getTableToken().getTableId());
+            if (counter != null) {
+                deferredBytes = Math.max(0L, counter.get());
             }
         }
         if ((deferredBytes == 0 && writer.getUncommittedRowCount() == 0) || !writer.isUncommittedBytesLimitNear(deferredBytes)) {
@@ -762,9 +760,19 @@ public class LineTcpMeasurementScheduler implements Closeable {
         }
         synchronized (deferredClosingLock) {
             if (shutdownDeadlineMillis == Long.MAX_VALUE) {
-                tud.setDeferredBytes(tud.getWriter().getUncommittedBytes());
+                final long bytes = tud.getWriter().getUncommittedBytes();
+                tud.setDeferredBytes(bytes);
                 tud.setNextDeferredCommitMillis(clock.getTicks() + DEFERRED_CLOSE_RETRY_DELAY_MS);
                 deferredClosingWalTuds.add(tud);
+                if (bytes > 0) {
+                    final int tableId = tud.getTableToken().getTableId();
+                    final AtomicLong counter = deferredBytesByTableId.get(tableId);
+                    if (counter == null) {
+                        deferredBytesByTableId.put(tableId, new AtomicLong(bytes));
+                    } else {
+                        counter.addAndGet(bytes);
+                    }
+                }
                 deferredClosingCount = deferredClosingWalTuds.size();
                 return CLOSE_TUD_DEFERRED;
             }
@@ -828,8 +836,17 @@ public class LineTcpMeasurementScheduler implements Closeable {
     private void onDeferredCommitAttempt(TableUpdateDetails tud, boolean isDone, long retryAtMillis) {
         synchronized (deferredClosingLock) {
             if (isDone) {
-                deferredClosingWalTuds.remove(tud);
-                deferredClosingCount = deferredClosingWalTuds.size();
+                if (deferredClosingWalTuds.remove(tud) >= 0) {
+                    final long bytes = tud.getDeferredBytes();
+                    if (bytes > 0) {
+                        final int tableId = tud.getTableToken().getTableId();
+                        final AtomicLong counter = deferredBytesByTableId.get(tableId);
+                        if (counter != null && counter.addAndGet(-bytes) <= 0) {
+                            deferredBytesByTableId.remove(tableId);
+                        }
+                    }
+                    deferredClosingCount = deferredClosingWalTuds.size();
+                }
                 return;
             }
             tud.setNextDeferredCommitMillis(retryAtMillis);

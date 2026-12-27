@@ -1990,9 +1990,14 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 }
                 // A run for the idle save point alone has nothing to apply, so any holder of the writer is a
                 // normal one: the request is asked again at a later purge pass.
-                final boolean idleRunOnly = txnTracker.isIdleEpochRequested() && txnTracker.getSeqTxn() <= txnTracker.getWriterTxn();
+                final boolean idleRunOnly = txnTracker.isIdleEpochRequested()
+                        && txnTracker.isInitialised()
+                        && txnTracker.getSeqTxn() <= txnTracker.getWriterTxn()
+                        && !txnTracker.isDurableEpochOwed()
+                        && !txnTracker.isDurableEpochCompletionRequired();
                 TableWriterPressureControlImpl pressureControl = txnTracker.getMemPressureControl();
                 final boolean isDeltaReady = updatedToken.isDelta();
+                boolean deltaRecoverySkippedPaced = false;
                 if (isDeltaReady) {
                     final TableSequencerAPI sequencer = engine.getTableSequencerAPI();
                     if (txnTracker.isSuspended() || (!txnTracker.isInitialised() && sequencer.isSuspended(updatedToken))) {
@@ -2002,8 +2007,12 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         // Publish Delta commits accepted before their publication failed.
                         // DeltaTableWriter.recover() updates SeqTxnTracker under the exclusive TableWriter lock.
                         final long recoveredTxn = engine.getWalTxnTypeHandler().recoverDeltaTable(engine, updatedToken);
-                        if (recoveredTxn > -1 && txnTracker.getWriterTxn() < txnTracker.getSeqTxn()) {
-                            engine.notifyWalTxnCommitted(updatedToken);
+                        if (recoveredTxn >= 0) {
+                            if (txnTracker.getWriterTxn() < txnTracker.getSeqTxn()) {
+                                engine.notifyWalTxnCommitted(updatedToken);
+                            }
+                        } else if (recoveredTxn == WalTxnTypeHandler.DELTA_RECOVERY_SKIPPED) {
+                            deltaRecoverySkippedPaced = true;
                         }
                     }
                     if (txnTracker.isSuspended()
@@ -2115,7 +2124,10 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                     Misc.free(writer);
                 }
                 if (isDeltaReady) {
-                    if (queueDriven && txnTracker.isIdleEpochRequested()) {
+                    if (queueDriven && (txnTracker.isIdleEpochRequested()
+                            || (!deltaRecoverySkippedPaced
+                            && txnTracker.isInitialised()
+                            && txnTracker.getWriterTxn() < txnTracker.getSeqTxn()))) {
                         engine.notifyWalTxnCommitted(updatedToken);
                     }
                     return;

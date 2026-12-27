@@ -132,7 +132,8 @@ public class CheckWalTransactionsJob extends SynchronizedJob implements QuietClo
                     // only seqTxn is read, so _meta is not needed: it may be missing until the writer repairs it
                     try (TxReader txReader = this.txReader.ofRO(txnPath, ColumnType.TIMESTAMP, PartitionBy.NONE)) {
                         TableUtils.safeReadTxn(this.txReader, millisecondClock, spinLockTimeout);
-                        if (engine.getTableSequencerAPI().initTxnTracker(tableToken, txReader.getSeqTxn(), seqTxn)) {
+                        if (engine.getTableSequencerAPI().initTxnTracker(tableToken, txReader.getSeqTxn(), seqTxn)
+                                || hasPendingDeltaSavePoint(tableToken)) {
                             notificationQueueIsFull = !engine.notifyWalTxnCommitted(tableToken);
                         }
                     } catch (CairoException e) {

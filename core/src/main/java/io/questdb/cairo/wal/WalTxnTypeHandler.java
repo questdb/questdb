@@ -30,6 +30,9 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 
 public interface WalTxnTypeHandler {
+    long DELTA_RECOVERY_SKIPPED = -1;
+    long DELTA_RECOVERY_WRITER_BUSY = -2;
+
     int applyUnknownWalTxn(byte walTxnType, TableWriter writer, WalEventCursor cursor, long seqTxn);
 
     /**
@@ -39,7 +42,11 @@ public interface WalTxnTypeHandler {
     }
 
     /**
-     * Publishes accepted but unpublished Delta transactions. Returns the applied seqTxn, or -1 when skipped.
+     * Publishes accepted but unpublished Delta transactions. Returns the applied seqTxn ({@code >= 0}),
+     * {@link #DELTA_RECOVERY_WRITER_BUSY} when skipped because the exclusive {@code TableWriter} is held by
+     * a Delta publication or WAL-apply worker that will re-notify on release, or {@link #DELTA_RECOVERY_SKIPPED}
+     * when skipped for another reason (read-only mode, or paced retry already scheduled via
+     * {@code notifyWalTxnRepublisher()}).
      * Implementations that return a non-negative seqTxn must advance the table's {@code SeqTxnTracker}
      * (under the exclusive {@code TableWriter} lock) before returning so {@code ApplyWal2TableJob} does not
      * re-notify the table in a loop.
