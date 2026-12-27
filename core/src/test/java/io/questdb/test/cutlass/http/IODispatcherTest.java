@@ -119,6 +119,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.ProfilerEvents;
 import io.questdb.std.Rnd;
 import io.questdb.std.StationaryMillisClock;
 import io.questdb.std.Unsafe;
@@ -163,6 +164,8 @@ import org.junit.Test;
 import org.junit.rules.Timeout;
 
 import java.io.InputStream;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -7703,6 +7706,48 @@ public class IODispatcherTest extends AbstractTest {
                 00\r
                 \r
                 """);
+    }
+
+    @Test
+    public void testProfilerReportsProjectionFailure() throws Exception {
+        getSimpleTester().run((_, _) -> {
+            final List<String> outcomes = new CopyOnWriteArrayList<>();
+            ProfilerEvents.setTestListener((name, data) -> {
+                if (ProfilerEvents.EVENT_NAME_QUERY.equals(name)) {
+                    outcomes.add(data.substring(data.lastIndexOf(' ') + 1));
+                }
+            });
+            try {
+                final String sql = "SELECT (x * 10_000)::DECIMAL(4,0) AS v FROM long_sequence(2)";
+                testHttpClient.assertGet(
+                        "{\"query\":\"" + sql + "\",\"columns\":[{\"name\":\"v\",\"type\":\"DECIMAL(4,0)\"}],"
+                                + "\"timestamp\":-1,\"dataset\":[[]],\"count\":1,\"error\":\"inconvertible value: 10000 [LONG -> DECIMAL(4,0)]\", \"errorPos\":10}",
+                        sql
+                );
+                // CSV has already sent the headers when the projection fails.
+                final HttpClient client = testHttpClient.getHttpClient();
+                try {
+                    final HttpClientException error = Assert.assertThrows(HttpClientException.class, () -> {
+                        final HttpClient.Request request = client.newRequest("localhost", 9001);
+                        request.GET().url("/exp").query("query", sql);
+                        try (HttpClient.ResponseHeaders response = request.send()) {
+                            response.await();
+                            response.getResponse().copyTextTo(new StringSink());
+                        }
+                    });
+                    TestUtils.assertContains(error.getMessage(), "peer disconnect");
+                } finally {
+                    client.disconnect();
+                }
+                testHttpClient.assertGet(
+                        "{\"query\":\"SELECT 1\",\"columns\":[{\"name\":\"1\",\"type\":\"INT\"}],\"timestamp\":-1,\"dataset\":[[1]],\"count\":1}",
+                        "SELECT 1"
+                );
+                Assert.assertEquals(List.of("outcome=error", "outcome=error", "outcome=ok"), outcomes);
+            } finally {
+                ProfilerEvents.setTestListener(null);
+            }
+        });
     }
 
     @Test

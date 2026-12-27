@@ -73,6 +73,8 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.ProfilerEvents;
+import io.questdb.std.ProfilerSpans;
 import io.questdb.std.Transient;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.microtime.Micros;
@@ -692,7 +694,7 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                         operationExecutor,
                                         seqTxn,
                                         commitTimestamp,
-                                        pressureControl
+                                        seqTxnTracker
                                 );
                                 assert txnCommitted != 0;
 
@@ -995,11 +997,13 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
             OperationExecutor operationExecutor,
             long seqTxn,
             long commitTimestamp,
-            TableWriterPressureControl pressureControl
+            SeqTxnTracker seqTxnTracker
     ) {
         WalTxnDetails txnDetails = writer.getWalTnxDetails();
         final byte walTxnType = txnDetails.getWalTxnType(seqTxn);
         final long start = microClock.getTicks();
+        final boolean isProfiling = ProfilerEvents.isEnabled();
+        final long startNs = isProfiling ? System.nanoTime() : 0;
 
         // Reset per iteration: branches that don't internally reset (skip, no-op SQL, mat view
         // invalidate, view def, truncate) would otherwise re-read the prior iter's count.
@@ -1054,39 +1058,57 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                         skipTxnCount = 0;
                     }
                 }
-                // Ask TableWriter to skip applying transactions entirely when possible
-                boolean skipped = false;
-                if (skipTxnCount > 0) {
-                    skipped = writer.trySkipWalTransactions(seqTxn, skipTxnCount);
-                }
-
-                // Cannot skip, possibly there are rows in LAG that need to be committed
-                if (!skipped) {
-                    writer.commitWalInsertTransactions(
-                            walPath,
-                            seqTxn,
-                            pressureControl,
-                            commitTimestamp
-                    );
-                }
-
-                final long latency = microClock.getTicks() - start;
-                long totalPhysicalRowCount = writer.getPhysicallyWrittenRowsSinceLastCommit();
-                long lastCommittedSeqTxn = writer.getAppliedSeqTxn();
-                // a writer that dropped its WAL lag applies the lag's transactions again; their rows left the
-                // pending WAL row count when they first entered the lag
-                final RecentWriteTracker.WriteStats writeStats = engine.getRecentWriteTracker().getWriteStats(tableToken);
-                final long pendingFloorSeqTxn = writeStats != null ? writeStats.getFloorSeqTxn() : 0;
+                final int attempt = ProfilerSpans.isEnabled() ? seqTxnTracker.nextWalProfileAttempt(seqTxn, writer.getSeqTxn()) : 0;
+                final String previous = attempt > 0 ? ProfilerSpans.switchTo(writer.beginWalProfile(seqTxn, attempt)) : null;
+                final boolean skipped;
+                final long lastCommittedSeqTxn;
                 long pendingRowsProcessed = 0;
-                lastCommittedRows = 0;
-                for (long s = seqTxn; s <= lastCommittedSeqTxn; s++) {
-                    long walRowCount = txnDetails.getSegmentRowHi(s) - txnDetails.getSegmentRowLo(s);
-                    long commitPhRowCount = s == lastCommittedSeqTxn ? totalPhysicalRowCount : 0;
-                    metrics.addApplyRowsWritten(walRowCount, commitPhRowCount, latency);
-                    walTelemetryFacade.store(WAL_TXN_DATA_APPLIED, writer.getTableToken(), walId, s, walRowCount, commitPhRowCount, latency, txnDetails.getMinTimestamp(s), txnDetails.getMaxTimestamp(s));
-                    lastCommittedRows += walRowCount;
-                    if (s > pendingFloorSeqTxn) {
-                        pendingRowsProcessed += walRowCount;
+                try {
+                    skipped = skipTxnCount > 0 && writer.trySkipWalTransactions(seqTxn, skipTxnCount);
+                    if (!skipped) {
+                        writer.commitWalInsertTransactions(
+                                walPath,
+                                seqTxn,
+                                seqTxnTracker.getMemPressureControl(),
+                                commitTimestamp
+                        );
+                    }
+
+                    final long latency = microClock.getTicks() - start;
+                    long totalPhysicalRowCount = writer.getPhysicallyWrittenRowsSinceLastCommit();
+                    lastCommittedSeqTxn = writer.getAppliedSeqTxn();
+                    // a writer that dropped its WAL lag applies the lag's transactions again; their rows left the
+                    // pending WAL row count when they first entered the lag
+                    final RecentWriteTracker.WriteStats writeStats = engine.getRecentWriteTracker().getWriteStats(tableToken);
+                    final long pendingFloorSeqTxn = writeStats != null ? writeStats.getFloorSeqTxn() : 0;
+                    lastCommittedRows = 0;
+                    for (long s = seqTxn; s <= lastCommittedSeqTxn; s++) {
+                        long walRowCount = txnDetails.getSegmentRowHi(s) - txnDetails.getSegmentRowLo(s);
+                        long commitPhRowCount = s == lastCommittedSeqTxn ? totalPhysicalRowCount : 0;
+                        metrics.addApplyRowsWritten(walRowCount, commitPhRowCount, latency);
+                        walTelemetryFacade.store(WAL_TXN_DATA_APPLIED, writer.getTableToken(), walId, s, walRowCount, commitPhRowCount, latency, txnDetails.getMinTimestamp(s), txnDetails.getMaxTimestamp(s));
+                        lastCommittedRows += walRowCount;
+                        if (s > pendingFloorSeqTxn) {
+                            pendingRowsProcessed += walRowCount;
+                        }
+                    }
+                    if (isProfiling && lastCommittedSeqTxn >= seqTxn) {
+                        ProfilerEvents.emitWalTxn(
+                                tableToken.getTableName(),
+                                tableToken.getTableId(),
+                                walId,
+                                seqTxn,
+                                lastCommittedSeqTxn,
+                                attempt,
+                                lastCommittedRows,
+                                totalPhysicalRowCount,
+                                System.nanoTime() - startNs
+                        );
+                    }
+                } finally {
+                    if (attempt > 0) {
+                        writer.clearWalProfile();
+                        ProfilerSpans.switchTo(previous);
                     }
                 }
 

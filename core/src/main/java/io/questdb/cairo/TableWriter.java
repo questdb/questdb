@@ -135,6 +135,8 @@ import io.questdb.std.ObjectPool;
 import io.questdb.std.ObjectStackPool;
 import io.questdb.std.Os;
 import io.questdb.std.PagedDirectLongList;
+import io.questdb.std.ProfilerEvents;
+import io.questdb.std.ProfilerSpans;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.Unsafe;
@@ -701,6 +703,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private double walBlockCopyRatioRewrite = WAL_BLOCK_COPY_RATIO_REWRITE;
     // Row limit of WAL apply blocks grown above cairo.wal.apply.block.size, 0 until the first growth.
     private long walBlockRows;
+    private String walCopyTag;
+    private String walOpenTag;
+    private String walPartitionTag;
     private long walRowsProcessed;
     private WalTxnDetails walTxnDetails;
 
@@ -2348,6 +2353,19 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             syncColumns(effectiveCommitMode);
         }
         commitTxWriterAndPublishPendingPostingSealPurges(effectiveCommitMode);
+    }
+
+    public String beginWalProfile(long seqTxn, int attempt) {
+        final String prefix = "wal:" + tableToken.getTableId() + ":" + seqTxn
+                + (attempt > 1 ? ":retry" + attempt : "");
+        walCopyTag = prefix + ":copy";
+        walOpenTag = prefix + ":open";
+        walPartitionTag = prefix + ":partition";
+        return prefix + ":apply";
+    }
+
+    public void clearWalProfile() {
+        walCopyTag = walOpenTag = walPartitionTag = null;
     }
 
     public void commitWalInsertTransactions(
@@ -4425,6 +4443,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     @TestOnly
     public long getUpsertIdentityCheckDecodedColumnCount() {
         return upsertIdentityCheckDecodedColumnCount.sum();
+    }
+
+    public @Nullable String getWalCopyTag() {
+        return walCopyTag;
+    }
+
+    public @Nullable String getWalOpenTag() {
+        return walOpenTag;
+    }
+
+    public @Nullable String getWalPartitionTag() {
+        return walPartitionTag;
     }
 
     public WalTxnDetails getWalTnxDetails() {
@@ -15159,34 +15189,39 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             );
             messageBus.getO3PartitionPubSeq().done(cursor);
         } else {
-            O3PartitionJob.processPartition(
-                    path,
-                    partitionBy,
-                    columns,
-                    o3Columns,
-                    srcOooLo,
-                    srcOooHi,
-                    srcOooMax,
-                    oooTimestampMin,
-                    partitionTimestamp,
-                    maxTimestamp,
-                    srcDataMax,
-                    srcNameTxn,
-                    last,
-                    getTxn(),
-                    partitionSeqTxn,
-                    sortedTimestampsAddr,
-                    this,
-                    columnCounter,
-                    o3Basket,
-                    newPartitionSize,
-                    oldPartitionSize,
-                    partitionUpdateSinkAddr,
-                    dedupColSinkAddr,
-                    isParquet,
-                    o3TimestampLo,
-                    o3TimestampHi
-            );
+            final String previous = ProfilerSpans.switchTo(walPartitionTag);
+            try {
+                O3PartitionJob.processPartition(
+                        path,
+                        partitionBy,
+                        columns,
+                        o3Columns,
+                        srcOooLo,
+                        srcOooHi,
+                        srcOooMax,
+                        oooTimestampMin,
+                        partitionTimestamp,
+                        maxTimestamp,
+                        srcDataMax,
+                        srcNameTxn,
+                        last,
+                        getTxn(),
+                        partitionSeqTxn,
+                        sortedTimestampsAddr,
+                        this,
+                        columnCounter,
+                        o3Basket,
+                        newPartitionSize,
+                        oldPartitionSize,
+                        partitionUpdateSinkAddr,
+                        dedupColSinkAddr,
+                        isParquet,
+                        o3TimestampLo,
+                        o3TimestampHi
+                );
+            } finally {
+                ProfilerSpans.switchTo(previous);
+            }
         }
     }
 
@@ -15323,6 +15358,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         .I$();
 
                 if (newPartitionTimestamp != partitionTimestamp) {
+                    if (ProfilerEvents.isEnabled()) {
+                        ProfilerEvents.emitPartitionSplit(
+                                tableToken.getTableName(),
+                                partitionTimestamp,
+                                newPartitionTimestamp,
+                                srcDataOldPartitionSize,
+                                srcDataNewPartitionSize,
+                                o3SplitPartitionSize
+                        );
+                    }
                     LOG.info()
                             .$("o3 split partition [table=").$(tableToken)
                             .$(", part1=").$(
@@ -15702,6 +15747,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         long newSplitPartitionTimestamp = attachMaxTimestamp;
 
                         assert newSplitPartitionTimestamp < partitionTimestamp || (newPrevPartitionSize == 0 && newSplitPartitionTimestamp == partitionTimestamp);
+
+                        if (ProfilerEvents.isEnabled()) {
+                            ProfilerEvents.emitPartitionSplit(
+                                    tableToken.getTableName(),
+                                    prevPartitionTimestamp,
+                                    newSplitPartitionTimestamp,
+                                    prevPartitionSize,
+                                    newPrevPartitionSize,
+                                    prevPartitionSize - newPrevPartitionSize
+                            );
+                        }
 
                         // This logging should be quite rare, we can afford info level.
                         LOG.info().$("splitting last line of the partition [table=").$(tableToken)

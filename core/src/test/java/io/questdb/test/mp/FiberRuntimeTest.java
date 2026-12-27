@@ -39,6 +39,8 @@ import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.SourceRegistrationResult;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.ObjList;
+import io.questdb.std.ProfilerEvents;
+import io.questdb.std.ProfilerSpans;
 import io.questdb.test.tools.TestUtils;
 import jdk.internal.vm.Continuation;
 import org.junit.Assert;
@@ -47,7 +49,10 @@ import org.junit.Test;
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -307,6 +312,46 @@ public class FiberRuntimeTest {
                         threads.getQuick(i).join();
                     }
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testProfilerSpansFollowFiberAcrossCarriers() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final FiberRuntime runtime = new FiberRuntime(1);
+            final List<String> spans = new ArrayList<>();
+            final Thread first = Thread.currentThread();
+            final FiberTask task = new FiberTask() {
+                @Override
+                protected boolean runStep() {
+                    final String previous = ProfilerSpans.switchTo("q:0:reduce");
+                    try {
+                        Assert.assertTrue(Fiber.yieldCooperatively());
+                    } finally {
+                        ProfilerSpans.switchTo(previous);
+                    }
+                    return true;
+                }
+            };
+            try (RuntimeGuard ignored = new RuntimeGuard(runtime)) {
+                ProfilerEvents.setTestListener((name, tag) -> {
+                    if ("profiler.Span".equals(name)) {
+                        spans.add((Thread.currentThread() == first ? "first " : "second ") + tag);
+                    }
+                });
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(task));
+                Assert.assertEquals(1, runtime.drain(1));
+                Assert.assertEquals(List.of("first q:0:reduce"), spans);
+                String previous = ProfilerSpans.switchTo("q:1:reduce");
+                Assert.assertNull(previous);
+                ProfilerSpans.switchTo(previous);
+                Assert.assertEquals(1, (int) CompletableFuture.supplyAsync(() -> runtime.drain(1)).get(10, TimeUnit.SECONDS));
+                Assert.assertTrue(task.isDone());
+                Assert.assertEquals(List.of("first q:0:reduce", "first q:1:reduce", "second q:0:reduce"), spans);
+            } finally {
+                ProfilerSpans.switchTo(null);
+                ProfilerEvents.setTestListener(null);
             }
         });
     }

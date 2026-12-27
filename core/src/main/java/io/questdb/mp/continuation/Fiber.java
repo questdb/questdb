@@ -27,6 +27,7 @@ package io.questdb.mp.continuation;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.ProfilerSpans;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.MicrosecondClock;
@@ -102,6 +103,7 @@ public final class Fiber implements FiberWaitCoordinator.Target {
     private int outcomeType;
     private long pendingDispatchEpoch;
     private @Nullable FiberDispatchTicket pendingDispatchTicket;
+    private @Nullable String profilerTag;
     private int registryIndex = -1;
     private volatile long reservationEpoch;
     @SuppressWarnings("unused")
@@ -1107,10 +1109,14 @@ public final class Fiber implements FiberWaitCoordinator.Target {
         scope.supplementalCancellationSignal = assignedSupplementalCancellationSignal;
         scope.supplementalCancellationSignalGeneration = assignedSupplementalCancellationSignalGeneration;
         scope.timerShards = assignedTimerShards;
+        // The continuation can resume on another carrier. Leave its start tick here.
+        final String previousTag = ProfilerSpans.switchTo(profilerTag);
         try {
             continuation.run();
         } finally {
             try {
+                final String activeTag = ProfilerSpans.switchTo(previousTag);
+                profilerTag = assignedTask != null ? activeTag : null;
                 if (assignedTask != null) {
                     assignedCancellationSignal = scope.cancellationSignal;
                     assignedCancellationSignalGeneration = scope.cancellationSignalGeneration;

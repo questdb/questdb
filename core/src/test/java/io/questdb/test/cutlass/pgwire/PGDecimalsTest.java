@@ -25,6 +25,7 @@
 package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.std.Decimal256;
+import io.questdb.std.ProfilerEvents;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -34,8 +35,36 @@ import java.math.BigDecimal;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 public class PGDecimalsTest extends BasePGTest {
+
+    @Test
+    public void testProfilerReportsProjectionFailure() throws Exception {
+        assertWithPgServerExtendedBinaryOnly((connection, _, _, _) -> {
+            final List<String> outcomes = new CopyOnWriteArrayList<>();
+            try (Statement statement = connection.createStatement()) {
+                ProfilerEvents.setTestListener((name, data) -> {
+                    if (ProfilerEvents.EVENT_NAME_QUERY.equals(name)) {
+                        outcomes.add(data.substring(data.lastIndexOf(' ') + 1));
+                    }
+                });
+                final PSQLException error = Assert.assertThrows(PSQLException.class, () ->
+                        statement.executeQuery("SELECT (x * 10_000)::DECIMAL(4,0) AS v FROM long_sequence(2)")
+                );
+                TestUtils.assertContains(error.getMessage(), "inconvertible value: 10000 [LONG -> DECIMAL(4,0)]");
+                try (ResultSet rs = statement.executeQuery("SELECT 1")) {
+                    Assert.assertTrue(rs.next());
+                    Assert.assertEquals(1, rs.getInt(1));
+                    Assert.assertFalse(rs.next());
+                }
+                Assert.assertEquals(List.of("outcome=error", "outcome=ok"), outcomes);
+            } finally {
+                ProfilerEvents.setTestListener(null);
+            }
+        });
+    }
 
     @Test
     public void testBinaryResultSpansSendBuffer() throws Exception {

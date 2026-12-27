@@ -68,6 +68,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.ProfilerSpans;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
@@ -4519,6 +4520,16 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
             long cursor,
             Sequence subSeq
     ) {
+        // The consumer releases the queue slot before processing the task.
+        final String previous = ProfilerSpans.switchTo(task.getProfilerTag());
+        try {
+            processPartitionTask(task, cursor, subSeq);
+        } finally {
+            ProfilerSpans.switchTo(previous);
+        }
+    }
+
+    private static void processPartitionTask(O3PartitionTask task, long cursor, Sequence subSeq) {
         // find "current" partition boundary in the out-of-order data
         // once we know the boundary we can move on to calculating another one
         // srcOooHi is index inclusive of value
@@ -7219,53 +7230,58 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
                     columnNameTxn
             );
         } else {
-            O3OpenColumnJob.openColumn(
-                    openColumnMode,
-                    pathToTable,
-                    columnName,
-                    columnCounter,
-                    partCounter,
-                    columnType,
-                    timestampMergeIndexAddr,
-                    timestampMergeIndexSize,
-                    srcOooFixAddr,
-                    srcOooVarAddr,
-                    srcOooLo,
-                    srcOooHi,
-                    srcOooMax,
-                    oooTimestampMin,
-                    partitionTimestamp,
-                    oldPartitionTimestamp,
-                    srcDataTop,
-                    srcDataMax,
-                    srcNameTxn,
-                    txn,
-                    prefixType,
-                    prefixLo,
-                    prefixHi,
-                    mergeType,
-                    mergeOOOLo,
-                    mergeOOOHi,
-                    mergeDataLo,
-                    mergeDataHi,
-                    suffixType,
-                    suffixLo,
-                    suffixHi,
-                    srcTimestampFd,
-                    srcTimestampAddr,
-                    srcTimestampSize,
-                    indexBlockCapacity,
-                    activeFixFd,
-                    activeVarFd,
-                    srcDataNewPartitionSize,
-                    srcDataOldPartitionSize,
-                    o3SplitPartitionSize,
-                    tableWriter,
-                    indexWriter,
-                    partitionUpdateSinkAddr,
-                    columnIndex,
-                    columnNameTxn
-            );
+            final String previous = ProfilerSpans.switchTo(tableWriter.getWalOpenTag());
+            try {
+                O3OpenColumnJob.openColumn(
+                        openColumnMode,
+                        pathToTable,
+                        columnName,
+                        columnCounter,
+                        partCounter,
+                        columnType,
+                        timestampMergeIndexAddr,
+                        timestampMergeIndexSize,
+                        srcOooFixAddr,
+                        srcOooVarAddr,
+                        srcOooLo,
+                        srcOooHi,
+                        srcOooMax,
+                        oooTimestampMin,
+                        partitionTimestamp,
+                        oldPartitionTimestamp,
+                        srcDataTop,
+                        srcDataMax,
+                        srcNameTxn,
+                        txn,
+                        prefixType,
+                        prefixLo,
+                        prefixHi,
+                        mergeType,
+                        mergeOOOLo,
+                        mergeOOOHi,
+                        mergeDataLo,
+                        mergeDataHi,
+                        suffixType,
+                        suffixLo,
+                        suffixHi,
+                        srcTimestampFd,
+                        srcTimestampAddr,
+                        srcTimestampSize,
+                        indexBlockCapacity,
+                        activeFixFd,
+                        activeVarFd,
+                        srcDataNewPartitionSize,
+                        srcDataOldPartitionSize,
+                        o3SplitPartitionSize,
+                        tableWriter,
+                        indexWriter,
+                        partitionUpdateSinkAddr,
+                        columnIndex,
+                        columnNameTxn
+                );
+            } finally {
+                ProfilerSpans.switchTo(previous);
+            }
         }
     }
 

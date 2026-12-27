@@ -42,6 +42,7 @@ import org.jetbrains.annotations.TestOnly;
 public final class SqlExecutionResources implements QuietCloseable {
     private final ObjList<AbstractPageFrameSequence> activePageFrameSequences = new ObjList<>();
     private final ObjList<SqlExecutionResource> resources = new ObjList<>();
+    private long queryId = -1;
 
     @TestOnly
     public int activePageFrameSequenceCount() {
@@ -87,7 +88,12 @@ public final class SqlExecutionResources implements QuietCloseable {
             }
         }
         resources.clear();
+        queryId = -1;
         CairoException.rethrowCleanupFailure(failure);
+    }
+
+    public long getQueryId() {
+        return queryId;
     }
 
     @TestOnly
@@ -133,5 +139,9 @@ public final class SqlExecutionResources implements QuietCloseable {
 
     void add(SqlExecutionResource resource) {
         resources.add(resource);
+    }
+
+    void setQueryId(long queryId) {
+        this.queryId = queryId;
     }
 }

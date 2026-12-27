@@ -36,6 +36,7 @@ import io.questdb.mp.Sequence;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.ProfilerSpans;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.std.str.LPSZ;
@@ -1729,6 +1730,16 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
     }
 
     public static void openColumn(O3OpenColumnTask task, long cursor, Sequence subSeq) {
+        // The consumer releases the queue slot before processing the task.
+        final String previous = ProfilerSpans.switchTo(task.getProfilerTag());
+        try {
+            openColumnTask(task, cursor, subSeq);
+        } finally {
+            ProfilerSpans.switchTo(previous);
+        }
+    }
+
+    private static void openColumnTask(O3OpenColumnTask task, long cursor, Sequence subSeq) {
         final int openColumnMode = task.getOpenColumnMode();
         final Path pathToTable = task.getPathToTable();
         final int columnType = task.getColumnType();
@@ -3104,58 +3115,63 @@ public class O3OpenColumnJob extends AbstractQueueConsumerJob<O3OpenColumnTask> 
         }
 
         if (cursor == -1) {
-            O3CopyJob.copy(
-                    columnCounter,
-                    partCounter,
-                    columnType,
-                    blockType,
-                    timestampMergeIndexAddr,
-                    timestampMergeIndexSize,
-                    srcDataFixFd,
-                    srcDataFixAddr,
-                    srcDataFixSize,
-                    srcDataVarFd,
-                    srcDataVarAddr,
-                    srcDataVarSize,
-                    srcDataLo,
-                    srcDataHi,
-                    srcDataTop,
-                    srcDataMax,
-                    srcOooFixAddr,
-                    srcOooVarAddr,
-                    srcOooLo,
-                    srcOooHi,
-                    srcOooMax,
-                    srcOooPartitionLo,
-                    srcOooPartitionHi,
-                    timestampMin,
-                    partitionTimestamp,
-                    dstFixFd,
-                    dstFixAddr,
-                    dstFixOffset,
-                    dstFixFileOffset,
-                    dstFixSize,
-                    dstVarFd,
-                    dstVarAddr,
-                    dstVarOffset,
-                    dstVarAdjust,
-                    dstVarSize,
-                    dstKFd,
-                    dstVFd,
-                    dstIndexOffset,
-                    dstIndexAdjust,
-                    indexBlockCapacity,
-                    srcTimestampFd,
-                    srcTimestampAddr,
-                    srcTimestampSize,
-                    partitionMutates,
-                    srcDataNewPartitionSize,
-                    srcDataOldPartitionSize,
-                    o3SplitPartitionSize,
-                    tableWriter,
-                    indexWriter,
-                    partitionUpdateSinkAddr
-            );
+            final String previous = ProfilerSpans.switchTo(tableWriter.getWalCopyTag());
+            try {
+                O3CopyJob.copy(
+                        columnCounter,
+                        partCounter,
+                        columnType,
+                        blockType,
+                        timestampMergeIndexAddr,
+                        timestampMergeIndexSize,
+                        srcDataFixFd,
+                        srcDataFixAddr,
+                        srcDataFixSize,
+                        srcDataVarFd,
+                        srcDataVarAddr,
+                        srcDataVarSize,
+                        srcDataLo,
+                        srcDataHi,
+                        srcDataTop,
+                        srcDataMax,
+                        srcOooFixAddr,
+                        srcOooVarAddr,
+                        srcOooLo,
+                        srcOooHi,
+                        srcOooMax,
+                        srcOooPartitionLo,
+                        srcOooPartitionHi,
+                        timestampMin,
+                        partitionTimestamp,
+                        dstFixFd,
+                        dstFixAddr,
+                        dstFixOffset,
+                        dstFixFileOffset,
+                        dstFixSize,
+                        dstVarFd,
+                        dstVarAddr,
+                        dstVarOffset,
+                        dstVarAdjust,
+                        dstVarSize,
+                        dstKFd,
+                        dstVFd,
+                        dstIndexOffset,
+                        dstIndexAdjust,
+                        indexBlockCapacity,
+                        srcTimestampFd,
+                        srcTimestampAddr,
+                        srcTimestampSize,
+                        partitionMutates,
+                        srcDataNewPartitionSize,
+                        srcDataOldPartitionSize,
+                        o3SplitPartitionSize,
+                        tableWriter,
+                        indexWriter,
+                        partitionUpdateSinkAddr
+                );
+            } finally {
+                ProfilerSpans.switchTo(previous);
+            }
         } else {
             publishCopyTaskHarmonized(
                     columnCounter,

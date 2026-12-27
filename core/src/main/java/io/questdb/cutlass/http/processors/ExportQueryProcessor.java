@@ -1094,6 +1094,11 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                     info(state).$("Response buffer is too small, state=").$(state.queryState).$();
                     throw PeerDisconnectedException.INSTANCE;
                 }
+            } catch (CairoException | CairoError | ImplicitCastException e) {
+                if (state.cursor != null) {
+                    state.cursor.markResultError();
+                }
+                throw e;
             }
         }
         // reached the end naturally?

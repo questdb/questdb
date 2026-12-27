@@ -33,6 +33,7 @@ import io.questdb.mp.Sequence;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.ProfilerSpans;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import io.questdb.tasks.O3CopyTask;
@@ -260,6 +261,16 @@ public class O3CopyJob extends AbstractQueueConsumerJob<O3CopyTask> {
     }
 
     public static void copy(O3CopyTask task, long cursor, Sequence subSeq) {
+        // The consumer releases the queue slot before processing the task.
+        final String previous = ProfilerSpans.switchTo(task.getProfilerTag());
+        try {
+            copyTask(task, cursor, subSeq);
+        } finally {
+            ProfilerSpans.switchTo(previous);
+        }
+    }
+
+    private static void copyTask(O3CopyTask task, long cursor, Sequence subSeq) {
         final AtomicInteger columnCounter = task.getColumnCounter();
         final AtomicInteger partCounter = task.getPartCounter();
         final int columnType = task.getColumnType();

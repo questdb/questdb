@@ -417,6 +417,14 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
     }
 
     /**
+     * The consumer reports a terminal error while reading a result column.
+     * A projection can fail after {@link #hasNext()} has returned successfully.
+     * The consumer still owns the cursor and closes it as usual.
+     */
+    default void markResultError() {
+    }
+
+    /**
      * Notifies the cursor that the consumer stops pulling rows for reasons
      * unrelated to query execution, such as network backpressure or a
      * suspended PGWire portal. Timing-aware cursors exclude the interval

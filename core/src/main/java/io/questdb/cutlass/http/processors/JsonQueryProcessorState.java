@@ -1351,6 +1351,9 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     // An error in the variables the client declared reports the position in the variables parameter, see
     // QueryVariablesParameter.locateError().
     private void setError(int errorPosition, CharSequence errorMessage) {
+        if (cursor != null) {
+            cursor.markResultError();
+        }
         this.errorPosition = queryVariables.locateError(errorPosition);
         this.errorMessage.clear();
         this.errorMessage.put(errorMessage);

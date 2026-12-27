@@ -647,6 +647,7 @@ public class QueryRegistry {
                 executionContext.setMemoryTracker(tracker);
                 e.memoryTracker = tracker;
             }
+            e.resources.setQueryId(queryId);
             executionContext.setExecutionResources(e.resources);
             if (deferQueryText) {
                 bindOwner(queryId, e);

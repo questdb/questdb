@@ -40,6 +40,7 @@ import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
+import io.questdb.std.ProfilerSpans;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -275,14 +276,19 @@ public class UnorderedPageFrameReduceJob implements Job, QuietCloseable {
         if (cbState == SqlExecutionCircuitBreaker.STATE_OK) {
             record.of(frameSequence.getSymbolTableSource());
             frameSequence.getReduceStartedCounter().incrementAndGet();
-            frameSequence.getReducer().reduce(
-                    workerId,
-                    record,
-                    frameIndex,
-                    circuitBreaker,
-                    frameSequence,
-                    stealingFrameSequence
-            );
+            final String previous = ProfilerSpans.switchTo(frameSequence.getProfilerTag());
+            try {
+                frameSequence.getReducer().reduce(
+                        workerId,
+                        record,
+                        frameIndex,
+                        circuitBreaker,
+                        frameSequence,
+                        stealingFrameSequence
+                );
+            } finally {
+                ProfilerSpans.switchTo(previous);
+            }
         } else {
             frameSequence.cancel(cbState);
         }

@@ -296,9 +296,14 @@ public final class MmapCache {
     }
 
     private static long mmap0(int fd, long len, long offset, int flags, int memoryTag) {
+        final boolean prof = ProfilerEvents.isEnabled();
+        final long startNs = prof ? System.nanoTime() : 0;
         long address = Files.mmap0(fd, len, offset, flags, 0);
         if (address != FilesFacade.MAP_FAILED) {
             Unsafe.recordMemAlloc(len, memoryTag);
+            if (prof) {
+                ProfilerEvents.emitMmap(memoryTag, len, offset, flags, fd, address, System.nanoTime() - startNs);
+            }
         }
         return address;
     }
@@ -308,7 +313,13 @@ public final class MmapCache {
         // still takes the process-wide mmap_lock for write to find that out. Other platforms
         // emulate the remap with a fresh mapping, so they keep the call.
         if (!Os.isLinux() || Files.ceilPageSize(previousSize) != Files.ceilPageSize(newSize)) {
+            final boolean prof = ProfilerEvents.isEnabled();
+            final long startNs = prof ? System.nanoTime() : 0;
+            final long oldAddress = address;
             address = Files.mremap0(fd, address, previousSize, newSize, offset, flags);
+            if (prof && address != -1) {
+                ProfilerEvents.emitMremap(memoryTag, previousSize, newSize, oldAddress, address, System.nanoTime() - startNs);
+            }
         }
         if (address != -1) {
             if (oldMemoryTag == memoryTag) {
@@ -322,9 +333,14 @@ public final class MmapCache {
     }
 
     private static void munmapOrLog(long address, long len, int memoryTag) {
+        final boolean prof = ProfilerEvents.isEnabled();
+        final long startNs = prof ? System.nanoTime() : 0;
         int result = Files.munmap0(address, len);
         if (result != -1) {
             Unsafe.recordMemAlloc(-len, memoryTag);
+            if (prof) {
+                ProfilerEvents.emitMunmap(memoryTag, len, address, true, System.nanoTime() - startNs);
+            }
         } else {
             int errno = Os.errno();
             LOG.critical().$("munmap failed [address=").$(address)
@@ -548,9 +564,14 @@ public final class MmapCache {
                 LOG.info().$("async munmap queue is full").$();
             }
         }
+        final boolean prof = ProfilerEvents.isEnabled();
+        final long startNs = prof ? System.nanoTime() : 0;
         int result = Files.munmap0(address, len);
         if (result != -1) {
             Unsafe.recordMemAlloc(-len, memoryTag);
+            if (prof) {
+                ProfilerEvents.emitMunmap(memoryTag, len, address, false, System.nanoTime() - startNs);
+            }
         } else {
             throw CairoException.critical(Os.errno())
                     .put("munmap failed [address=").put(address)

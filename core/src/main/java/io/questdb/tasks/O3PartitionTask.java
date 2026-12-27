@@ -52,6 +52,7 @@ public class O3PartitionTask {
     private long partitionTimestamp;
     private long partitionUpdateSinkAddr;
     private Path pathToTable;
+    private String profilerTag;
     // WAL apply-time seqTxn that scheduled this task. Threaded into the
     // parquet writer so the produced _pm's SEQ_TXN section identifies
     // the WAL transaction that produced it.
@@ -123,6 +124,10 @@ public class O3PartitionTask {
 
     public Path getPathToTable() {
         return pathToTable;
+    }
+
+    public String getProfilerTag() {
+        return profilerTag;
     }
 
     public long getSeqTxn() {
@@ -213,6 +218,7 @@ public class O3PartitionTask {
         this.partitionBy = partitionBy;
         this.columns = columns;
         this.o3Columns = o3Columns;
+        this.profilerTag = tableWriter.getWalPartitionTag();
         this.tableWriter = tableWriter;
         this.columnCounter = columnCounter;
         this.o3Basket = o3Basket;

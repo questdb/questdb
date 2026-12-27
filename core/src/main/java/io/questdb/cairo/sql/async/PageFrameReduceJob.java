@@ -40,6 +40,7 @@ import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
+import io.questdb.std.ProfilerSpans;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rnd;
 import org.jetbrains.annotations.NotNull;
@@ -437,7 +438,12 @@ public class PageFrameReduceJob implements Job, QuietCloseable {
             frameSequence.getReduceStartedCounter().incrementAndGet();
             // One task is a whole row-group run; runReduce drives the per-frame reducer over its sub-frames. A
             // completion-tracked sequence reduces into the task's result slot instead of the queued task.
-            frameSequence.getReduceTarget(task).runReduce(workerId, record, circuitBreaker, stealingFrameSequence);
+            final String previous = ProfilerSpans.switchTo(frameSequence.getProfilerTag());
+            try {
+                frameSequence.getReduceTarget(task).runReduce(workerId, record, circuitBreaker, stealingFrameSequence);
+            } finally {
+                ProfilerSpans.switchTo(previous);
+            }
         } else {
             frameSequence.cancel(cbState);
         }

@@ -55,6 +55,7 @@ public class O3OpenColumnTask {
     private long prefixHi;
     private long prefixLo;
     private int prefixType;
+    private String profilerTag;
     private long srcDataMax;
     private long srcDataNewPartitionSize;
     private long srcDataOldPartitionSize;
@@ -171,6 +172,10 @@ public class O3OpenColumnTask {
 
     public int getPrefixType() {
         return prefixType;
+    }
+
+    public String getProfilerTag() {
+        return profilerTag;
     }
 
     public long getSrcDataMax() {
@@ -341,6 +346,7 @@ public class O3OpenColumnTask {
         this.indexBlockCapacity = indexBlockCapacity;
         this.activeFixFd = activeFixFd;
         this.activeVarFd = activeVarFd;
+        this.profilerTag = tableWriter.getWalOpenTag();
         this.tableWriter = tableWriter;
         this.indexWriter = indexWriter;
         this.partitionUpdateSinkAddr = partitionUpdateSinkAddr;

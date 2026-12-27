@@ -35,6 +35,7 @@ import io.questdb.mp.continuation.FiberWalWaitQueue;
 import io.questdb.mp.continuation.FiberWalWaitRegistration;
 import io.questdb.mp.continuation.SourceRegistrationResult;
 import io.questdb.std.IntList;
+import io.questdb.std.LongIntHashMap;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
@@ -196,6 +197,10 @@ public class SeqTxnTracker {
     private volatile int suspendedState = 0;
     @SuppressWarnings("FieldMayBeFinal")
     private volatile long waiterRegistrationCount;
+    // Only the worker holding the table writer updates these. A replacement writer
+    // can replay several transactions when it discards uncommitted WAL lag.
+    private LongIntHashMap walProfileAttempts;
+    private long walProfileMaxSeqTxn = UNINITIALIZED_TXN;
     // Live-view skip signal: the highest seqTxn a RESUME WAL FROM TXN skipped in this process, or
     // LONG_NULL. The table never applies a skipped commit, so a live view that drained one from the
     // raw WAL holds rows the table does not. In memory only, like the dedup signal.
@@ -454,6 +459,29 @@ public class SeqTxnTracker {
             }
             stxn = seqTxn;
         }
+    }
+
+    public int nextWalProfileAttempt(long seqFrom, long committedTxn) {
+        if (committedTxn >= walProfileMaxSeqTxn) {
+            // After a full commit no previous batch can replay. Keep the common
+            // case of one outstanding batch allocation-free.
+            if (walProfileAttempts != null && walProfileAttempts.size() > 0) {
+                walProfileAttempts.clear();
+            }
+            walProfileMaxSeqTxn = seqFrom;
+            return 1;
+        }
+        if (walProfileAttempts == null) {
+            walProfileAttempts = new LongIntHashMap();
+        }
+        if (walProfileAttempts.size() == 0) {
+            walProfileAttempts.put(walProfileMaxSeqTxn, 1);
+        }
+        walProfileMaxSeqTxn = Math.max(walProfileMaxSeqTxn, seqFrom);
+        final int index = walProfileAttempts.keyIndex(seqFrom);
+        final int attempt = index < 0 ? walProfileAttempts.valueAt(index) + 1 : 1;
+        walProfileAttempts.putAt(index, seqFrom, attempt);
+        return attempt;
     }
 
     public boolean notifyOnCheck(long newSeqTxn) {

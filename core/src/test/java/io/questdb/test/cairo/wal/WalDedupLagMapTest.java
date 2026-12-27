@@ -35,6 +35,7 @@ import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.ProfilerEvents;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
@@ -45,6 +46,8 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -249,6 +252,62 @@ public class WalDedupLagMapTest extends AbstractCairoTest {
 
             TestUtils.assertContains(engine.getTableSequencerAPI().getTxnTracker(token).getErrorMessage(), "injected munmap failure");
             Assert.assertTrue("the commit leaked LAG mappings [address=len]: " + facade.liveMaps, facade.liveMaps.isEmpty());
+        });
+    }
+
+    @Test
+    public void testProfilerDistinguishesReplayedLagTransactions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k LONG, v VARCHAR, s STRING, val INT, ts TIMESTAMP)"
+                    + " TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, k, v, s)");
+            final TableToken token = engine.verifyTableName("t");
+            insertKeyRows("t", "2024-01-01T00:00:00", 1_000, 10, 0, 1);
+            applyOneWalTxn(token);
+            insertLagRound("t", 1);
+            final String prefix = "wal:" + token.getTableId() + ":";
+            final List<String> batches = new ArrayList<>();
+            final List<String> tags = new ArrayList<>();
+            ProfilerEvents.setTestListener((name, data) -> {
+                if (ProfilerEvents.EVENT_NAME_WAL_TXN.equals(name)) {
+                    batches.add(data.substring(data.indexOf("seq_from="), data.indexOf(" rows=")));
+                } else if ("profiler.Span".equals(name) && data.endsWith(":apply")) {
+                    tags.add(data);
+                }
+            });
+            try {
+                for (int i = 0; i < 2; i++) {
+                    applyOneWalTxn(token);
+                    applyOneWalTxn(token);
+                    Assert.assertEquals(11, lagRowCount(token));
+                    engine.releaseAllWriters();
+                }
+                applyOneWalTxn(token);
+                applyOneWalTxn(token);
+                applyOneWalTxn(token);
+                Assert.assertEquals(0, lagRowCount(token));
+                insertKeyRows("t", "2024-01-03T00:00:00", 1_000, 1, 0, 1);
+                applyOneWalTxn(token);
+                insertKeyRows("t", "2024-01-03T00:00:01", 1_000, 1, 1, 1);
+                applyOneWalTxn(token);
+            } finally {
+                ProfilerEvents.setTestListener(null);
+            }
+            Assert.assertEquals(List.of(
+                    "seq_from=2 seq_to=2", "seq_from=3 seq_to=3",
+                    "seq_from=2 seq_to=2 attempt=2", "seq_from=3 seq_to=3 attempt=2",
+                    "seq_from=2 seq_to=2 attempt=3", "seq_from=3 seq_to=3 attempt=3",
+                    "seq_from=4 seq_to=4", "seq_from=5 seq_to=5", "seq_from=6 seq_to=6"
+            ), batches);
+            for (int txn = 2; txn <= 3; txn++) {
+                Assert.assertTrue(tags.contains(prefix + txn + ":apply"));
+                Assert.assertTrue(tags.contains(prefix + txn + ":retry2:apply"));
+                Assert.assertTrue(tags.contains(prefix + txn + ":retry3:apply"));
+            }
+            Assert.assertTrue(tags.contains(prefix + "4:apply"));
+            Assert.assertTrue(tags.contains(prefix + "5:apply"));
+            Assert.assertTrue(tags.contains(prefix + "6:apply"));
+            Assert.assertEquals(0, lagRowCount(token));
+            assertQuery("SELECT count() FROM t").noRandomAccess().expectSize().returns("count\n32\n");
         });
     }
 

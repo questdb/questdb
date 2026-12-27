@@ -54,6 +54,7 @@ public class O3CopyTask {
     private boolean partitionMutates;
     private long partitionTimestamp;
     private long partitionUpdateSinkAddr;
+    private String profilerTag;
     private long srcDataFixAddr;
     private long srcDataFixFd;
     private long srcDataFixSize;
@@ -171,6 +172,10 @@ public class O3CopyTask {
 
     public long getPartitionUpdateSinkAddr() {
         return partitionUpdateSinkAddr;
+    }
+
+    public String getProfilerTag() {
+        return profilerTag;
     }
 
     public long getSrcDataFixAddr() {
@@ -380,6 +385,7 @@ public class O3CopyTask {
         this.srcDataNewPartitionSize = srcDataNewPartitionSize;
         this.srcDataOldPartitionSize = srcDataOldPartitionSize;
         this.o3SplitPartitionSize = o3NewPartitionSize;
+        this.profilerTag = tableWriter.getWalCopyTag();
         this.tableWriter = tableWriter;
         this.indexWriter = indexWriter;
         this.partitionUpdateSinkAddr = partitionUpdateSinkAddr;

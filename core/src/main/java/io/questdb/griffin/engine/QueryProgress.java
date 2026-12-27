@@ -65,6 +65,7 @@ import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.ProfilerEvents;
 import io.questdb.std.datetime.NanosecondClock;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -87,6 +88,7 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
     private SqlExecutionContext executionContext;
     private SqlExecutionResources executionResources;
     private long firstRowNanos;
+    private boolean hasResultError;
     private final boolean jit;
     private RegisteredPageFrameCursor pageFrameCursor;
     private final QueryTrace queryTrace = new QueryTrace();
@@ -535,6 +537,7 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         clientWaitAccumNanos = 0;
         clientWaitStartNanos = -1;
         firstRowNanos = -1;
+        hasResultError = false;
         logStart(sqlId, sqlText, executionContext, jit);
         final ExecutionState executionState = executionContext.getExecutionState();
         if (executionState != null) {
@@ -564,6 +567,9 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
                 // A close during suspension (client disconnect, abandoned portal) ends
                 // the terminal wait interval here so it is counted.
                 onConsumerResume();
+                if (ProfilerEvents.isEnabled() && !executionContext.isValidationOnly()) {
+                    ProfilerEvents.emitQuery(sqlId, clock.getTicks() - beginNanos, clientWaitAccumNanos, th != null || hasResultError);
+                }
                 queryTrace.clientWaitNanos = clientWaitAccumNanos;
                 queryTrace.firstRowNanos = firstRowNanos;
                 // The scheduler counter belongs to the logical statement owner and starts at zero.
@@ -886,6 +892,11 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         @Override
         public boolean isUsingIndex() {
             return base.isUsingIndex();
+        }
+
+        @Override
+        public void markResultError() {
+            hasResultError = true;
         }
 
         @Override

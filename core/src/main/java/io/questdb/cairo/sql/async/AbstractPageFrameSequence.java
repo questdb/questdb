@@ -36,6 +36,7 @@ import io.questdb.mp.continuation.FiberEventWaitQueue;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.Os;
+import io.questdb.std.ProfilerSpans;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -51,6 +52,7 @@ public abstract class AbstractPageFrameSequence {
     private final FiberEventWaitQueue progressWaitQueue =
             new FiberEventWaitQueue(FiberWaitCoordinator.REASON_PROGRESS);
     private FiberDispatchContext dispatchContext;
+    private String profilerTag;
     private SqlExecutionResources registeredResources;
 
     public abstract void await();
@@ -91,6 +93,10 @@ public abstract class AbstractPageFrameSequence {
 
     public @Nullable FiberDispatchContext getDispatchContext() {
         return dispatchContext;
+    }
+
+    final @Nullable String getProfilerTag() {
+        return profilerTag;
     }
 
     public long getProgressVersion() {
@@ -310,6 +316,10 @@ public abstract class AbstractPageFrameSequence {
 
     protected final void registerExecutionResources(SqlExecutionContext executionContext) {
         final SqlExecutionResources resources = executionContext.getExecutionResources();
+        // Take the dispatching query's ID before publishing tasks. A stealer can own a different query.
+        profilerTag = resources != null && resources.getQueryId() >= 0 && ProfilerSpans.isEnabled()
+                ? "q:" + resources.getQueryId() + ":reduce"
+                : null;
         if (resources != null) {
             if (registeredResources == resources) {
                 return;
@@ -331,6 +341,7 @@ public abstract class AbstractPageFrameSequence {
     }
 
     protected final void unregisterExecutionResources() {
+        profilerTag = null;
         final SqlExecutionResources resources = registeredResources;
         if (resources != null) {
             registeredResources = null;
