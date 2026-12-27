@@ -1267,6 +1267,24 @@ public class TableSnapshotRestore implements QuietCloseable {
                 && IndexType.isPosting(tableMetadata.getColumnIndexType(colIdx));
     }
 
+    private static boolean isStaleRestoredSeqTxn(long pmSeqTxn, long tableSeqTxn) {
+        return pmSeqTxn > tableSeqTxn || (tableSeqTxn <= 0 && pmSeqTxn >= 0);
+    }
+
+    private boolean isSoftLinkWithReadOnlyParquetMeta(Path path, int partitionDirLen) {
+        path.trimTo(partitionDirLen);
+        if (!ff.isSoftLink(path.$())) {
+            return false;
+        }
+        final long fd = ff.openRW(path.concat(TableUtils.PARQUET_METADATA_FILE_NAME).$(), CairoConfiguration.O_NONE);
+        path.trimTo(partitionDirLen);
+        if (fd < 0) {
+            return true;
+        }
+        ff.close(fd);
+        return false;
+    }
+
     /**
      * Removes every index file of a POSTING column that has no rows in the partition, and the marker of an
      * interrupted rebuild. The .pk goes after the value and sidecar files, so a removal that fails leaves the
@@ -1527,6 +1545,22 @@ public class TableSnapshotRestore implements QuietCloseable {
                 if (addr != 0) {
                     size = taskReader.getFileSize();
                     resolved = taskReader.resolveFooter(parquetFileSize);
+                    if (resolved && tableMetadata.isWalEnabled()) {
+                        final long resolvedSeqTxn = taskReader.getResolvedSeqTxn();
+                        final long restoredSeqTxn = txWriter.getSeqTxn();
+                        if (isStaleRestoredSeqTxn(resolvedSeqTxn, restoredSeqTxn)) {
+                            // Concurrent ALTER/SEAL/DELTA_SWITCH during backup can stamp _pm past _txn,
+                            // and SET TYPE WAL leaves a non-WAL 0 stamp at seqTxn == 0. Keep RO soft links.
+                            if (isSoftLinkWithReadOnlyParquetMeta(path, partitionDirLen)) {
+                                LOG.info().$("keeping foreign _pm stamp on read-only soft-linked parquet partition [path=").$(path)
+                                        .$(", pmSeqTxn=").$(resolvedSeqTxn).$(", tableSeqTxn=").$(restoredSeqTxn).I$();
+                            } else {
+                                LOG.info().$("restored _pm seqTxn is past restored table seqTxn, regenerating [path=").$(path)
+                                        .$(", pmSeqTxn=").$(resolvedSeqTxn).$(", tableSeqTxn=").$(restoredSeqTxn).I$();
+                                resolved = false;
+                            }
+                        }
+                    }
                 }
             } catch (CairoException e) {
                 // A torn copy whose header over-claims the length throws instead
@@ -1572,6 +1606,37 @@ public class TableSnapshotRestore implements QuietCloseable {
         try {
             if (addr == 0 || !taskReader.resolveFooter(parquetFileSize)) {
                 throw CairoException.critical(0).put("regenerated _pm does not resolve at committed parquet size [path=").put(path).put(']');
+            }
+            if (tableMetadata.isWalEnabled()) {
+                final long regeneratedSeqTxn = taskReader.getResolvedSeqTxn();
+                final long restoredSeqTxn = txWriter.getSeqTxn();
+                if (isStaleRestoredSeqTxn(regeneratedSeqTxn, restoredSeqTxn)) {
+                    // data.parquet carried a foreign seqTxn (ATTACH/REBASE) or non-WAL 0 stamp (SET TYPE WAL).
+                    final long clampedSeqTxn = restoredSeqTxn > 0 ? restoredSeqTxn : -1L;
+                    final long prevSize = taskReader.getFileSize();
+                    taskReader.clear();
+                    ff.munmap(addr, prevSize, MemoryTag.MMAP_PARQUET_METADATA_READER);
+                    addr = 0;
+
+                    path.trimTo(partitionDirLen).concat(TableUtils.PARQUET_METADATA_FILE_NAME).$();
+                    final long pmFd = ff.openRW(path.$(), CairoConfiguration.O_NONE);
+                    if (pmFd < 0) {
+                        throw CairoException.critical(ff.errno())
+                                .put("cannot open regenerated _pm file to clamp seqTxn [path=").put(path).put(']');
+                    }
+                    try {
+                        ParquetMetadataWriter.setBaseSeqTxn(Files.toOsFd(pmFd), parquetFileSize, clampedSeqTxn, true);
+                    } finally {
+                        ff.close(pmFd);
+                    }
+                    LOG.info().$("clamped regenerated _pm seqTxn to restored table seqTxn [path=").$(path)
+                            .$(", regeneratedSeqTxn=").$(regeneratedSeqTxn).$(", clampedSeqTxn=").$(clampedSeqTxn).I$();
+
+                    addr = ParquetMetaFileReader.openAndMapRO(ff, path.$(), taskReader);
+                    if (addr == 0 || !taskReader.resolveFooter(parquetFileSize)) {
+                        throw CairoException.critical(0).put("clamped _pm does not resolve at committed parquet size [path=").put(path).put(']');
+                    }
+                }
             }
         } catch (Throwable t) {
             long size = taskReader.getFileSize();

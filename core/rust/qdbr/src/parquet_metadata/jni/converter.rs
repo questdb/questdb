@@ -196,9 +196,9 @@ where
     Ok(new_size as i64)
 }
 
-/// Stamps `seq_txn` as the base seqTxn of the `_pm` footer that describes `parquet_file_size`,
-/// appending a footer and committing it through the header (skipping fsync barriers when `sync` is
-/// `0`). Throws a `CairoException` on error.
+/// Stamps `seq_txn` as the base seqTxn of the `_pm` footer that describes `parquet_file_size`
+/// (or clears `SEQ_TXN_BIT` when `seq_txn == -1`), appending a footer and committing it through
+/// the header (skipping fsync barriers when `sync` is `0`). Throws a `CairoException` on error.
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetMetadataWriter_setBaseSeqTxn(
     mut env: JNIEnv,
@@ -209,7 +209,7 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetMetad
     sync: jboolean,
 ) {
     let env = &mut env;
-    if parquet_file_size < 0 || seq_txn < 0 {
+    if parquet_file_size < 0 || seq_txn < -1 {
         let err = parquet_meta_err!(
             ParquetMetaErrorKind::InvalidValue,
             "invalid base seqTxn stamp [parquetFileSize={}, seqTxn={}]",
@@ -233,12 +233,17 @@ fn set_base_seq_txn(
     seq_txn: i64,
     sync: bool,
 ) -> ParquetResult<()> {
-    let seq_txn = SeqTxn::new(seq_txn);
+    let seq_txn = if seq_txn < 0 {
+        SeqTxn::UNSET
+    } else {
+        SeqTxn::new(seq_txn)
+    };
+    let expected = seq_txn.is_set().then_some(seq_txn);
     append_footer_with_sync(
         file,
         parquet_file_size,
         sync,
-        |reader| reader.seq_txn() == Some(seq_txn),
+        |reader| reader.seq_txn() == expected,
         |update| {
             update.seq_txn(seq_txn);
         },
@@ -868,6 +873,22 @@ mod tests {
             set_base_seq_txn(&mut file, parquet_size, new, true).unwrap();
             assert_eq!(std::fs::metadata(pm.path()).unwrap().len(), len);
         }
+    }
+
+    #[test]
+    fn set_base_seq_txn_unsets_stamp_when_negative_one() {
+        let (pm, parquet_size) = write_pm(42);
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .open(pm.path())
+            .unwrap();
+        set_base_seq_txn(&mut file, parquet_size, -1, true).unwrap();
+        assert_eq!(stamp(&pm, parquet_size), None);
+        // Replaying unset finds SEQ_TXN_BIT already cleared and appends nothing.
+        let len = std::fs::metadata(pm.path()).unwrap().len();
+        set_base_seq_txn(&mut file, parquet_size, -1, false).unwrap();
+        assert_eq!(std::fs::metadata(pm.path()).unwrap().len(), len);
     }
 
     #[test]

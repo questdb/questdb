@@ -70,13 +70,14 @@ public class ParquetMetadataWriter {
 
     /**
      * Stamps {@code seqTxn} as the base seqTxn of the {@code _pm} footer that describes a parquet
-     * file of {@code parquetFileSize} bytes. It appends a footer and commits it through the header
-     * (fsyncing before and after the header patch when {@code sync} is true); a replay that finds
-     * the stamp already in place appends nothing.
+     * file of {@code parquetFileSize} bytes (or clears the stamp when {@code seqTxn == -1}). It
+     * appends a footer and commits it through the header (fsyncing before and after the header
+     * patch when {@code sync} is true); a replay that finds the stamp already in place appends
+     * nothing.
      *
      * @param parquetMetaFd   file descriptor of the {@code _pm} file (read-write)
      * @param parquetFileSize size of the parquet file the footer describes
-     * @param seqTxn          the base seqTxn, at least 0
+     * @param seqTxn          the base seqTxn (at least 0), or -1 to clear the stamp
      * @param sync            whether to fsync the appended footer and published header
      * @throws io.questdb.cairo.CairoException on error
      */

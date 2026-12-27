@@ -96,6 +96,7 @@ import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.table.parquet.ParquetMetadataWriter;
 import io.questdb.metrics.MetricsConfiguration;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.mp.WorkerPoolConfiguration;
@@ -1638,6 +1639,245 @@ public class CheckpointTest extends AbstractCairoTest {
                     .expectSize()
                     .noRandomAccess()
                     .returns(expectedCount);
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreRegeneratesParquetMetaStampedPastRestoredSeqTxn() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00', 10), ('2024-01-02T00:00:00', 20)");
+            drainWalQueue();
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+
+            final TableToken tt = engine.verifyTableName("t");
+            final String dbRoot = engine.getConfiguration().getDbRoot();
+            final long restoredSeqTxn;
+            final long parquetFileSize;
+            final long origPmSeqTxn;
+            try (TableWriter writer = getWriter("t")) {
+                final TxWriter tx = writer.getTxWriter();
+                tx.setPartitionRemote(0, true);
+                tx.setPartitionSealStamped(0, true);
+                tx.bumpPartitionTableVersion();
+                writer.commit();
+                restoredSeqTxn = tx.getSeqTxn();
+                parquetFileSize = tx.getPartitionParquetFileSize(0);
+            }
+            final File partDir = findParquetPartitionDir(new File(dbRoot, tt.getDirName()), "2024-01-01");
+            final File pmFile = new File(partDir, TableUtils.PARQUET_METADATA_FILE_NAME);
+            try (Path pmPath = new Path().of(pmFile.getAbsolutePath())) {
+                origPmSeqTxn = TestUtils.readSeqTxnForVersion(configuration.getFilesFacade(), pmPath.$(), parquetFileSize);
+                Assert.assertTrue(origPmSeqTxn <= restoredSeqTxn);
+            }
+            engine.clear();
+
+            // Simulate a concurrent ALTER COLUMN TYPE or PARTITION_SEAL stamping _pm past the captured _txn.
+            try (Path pmPath = new Path().of(pmFile.getAbsolutePath())) {
+                final long fd = configuration.getFilesFacade().openRW(pmPath.$(), CairoConfiguration.O_NONE);
+                Assert.assertTrue(fd >= 0);
+                try {
+                    ParquetMetadataWriter.setBaseSeqTxn(Files.toOsFd(fd), parquetFileSize, restoredSeqTxn + 10, true);
+                } finally {
+                    configuration.getFilesFacade().close(fd);
+                }
+                Assert.assertEquals(restoredSeqTxn + 10, TestUtils.readSeqTxnForVersion(configuration.getFilesFacade(), pmPath.$(), parquetFileSize));
+            }
+
+            try (
+                    Path tablePath = new Path().of(dbRoot).concat(tt).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
+            }
+
+            try (Path pmPath = new Path().of(pmFile.getAbsolutePath())) {
+                Assert.assertEquals(origPmSeqTxn, TestUtils.readSeqTxnForVersion(configuration.getFilesFacade(), pmPath.$(), parquetFileSize));
+            }
+            try (TableReader reader = getReader("t")) {
+                final TxReader tx = reader.getTxFile();
+                Assert.assertFalse("rebuilt _pm must clear REMOTE", tx.isPartitionRemote(0));
+                Assert.assertFalse("rebuilt _pm must clear SEAL_STAMP", tx.isPartitionSealStamped(0));
+            }
+            assertQuery("SELECT ts, x FROM t ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tx
+                            2024-01-01T00:00:00.000000Z\t10
+                            2024-01-02T00:00:00.000000Z\t20
+                            """);
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreClampsForeignParquetFooterAndUnsetsAtZeroSeqTxn() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Foreign ATTACHed data.parquet whose qdb_meta.seq_txn > restored table seqTxn:
+            //    regeneration copies qdb_meta.seq_txn and must clamp it down to restoredSeqTxn.
+            execute("CREATE TABLE src (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int i = 1; i <= 8; i++) {
+                execute("INSERT INTO src VALUES ('2024-01-02T00:00:0" + i + "', " + i + ")");
+            }
+            execute("INSERT INTO src VALUES ('2024-01-01T00:00:00', 100)");
+            drainWalQueue();
+            execute("ALTER TABLE src CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+            execute("ALTER TABLE src DETACH PARTITION LIST '2024-01-01'");
+            drainWalQueue();
+
+            execute("CREATE TABLE dst (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO dst VALUES ('2024-01-02T00:00:00', 200)");
+            drainWalQueue();
+            final TableToken srcTt = engine.verifyTableName("src");
+            final TableToken dstTt = engine.verifyTableName("dst");
+            final File srcDetached = new File(new File(configuration.getDbRoot(), srcTt.getDirName()), "2024-01-01" + TableUtils.DETACHED_DIR_MARKER);
+            final File dstAttach = new File(new File(configuration.getDbRoot(), dstTt.getDirName()), "2024-01-01" + configuration.getAttachPartitionSuffix());
+            Assert.assertTrue(srcDetached.renameTo(dstAttach));
+            Assert.assertTrue(new File(dstAttach, TableUtils.META_FILE_NAME).delete());
+            execute("ALTER TABLE dst ATTACH PARTITION LIST '2024-01-01'");
+            drainWalQueue();
+
+            final long dstSeqTxn;
+            final long dstParquetSize;
+            try (TableReader reader = getReader("dst")) {
+                final TxReader tx = reader.getTxFile();
+                Assert.assertTrue("attached partition must be parquet", tx.isPartitionParquet(0));
+                dstSeqTxn = tx.getSeqTxn();
+                dstParquetSize = tx.getPartitionParquetFileSize(0);
+            }
+            Assert.assertTrue("dstSeqTxn must be smaller than src's footer seqTxn", dstSeqTxn < 8);
+            final File dstPartDir = findParquetPartitionDir(new File(configuration.getDbRoot(), dstTt.getDirName()), "2024-01-01");
+            final File dstPm = new File(dstPartDir, TableUtils.PARQUET_METADATA_FILE_NAME);
+            engine.clear();
+            Assert.assertTrue(dstPm.delete());
+
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(dstTt).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
+            }
+            try (Path pmPath = new Path().of(dstPm.getAbsolutePath())) {
+                Assert.assertEquals(dstSeqTxn, TestUtils.readSeqTxnForVersion(configuration.getFilesFacade(), pmPath.$(), dstParquetSize));
+            }
+
+            // 2. WAL table with seqTxn == 0 (via SET TYPE WAL): both an intact 0 stamp and a
+            //    future stamp must be cleared to -1 (not left at 0).
+            execute("CREATE TABLE zero_wal (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO zero_wal VALUES ('2024-01-01T00:00:00', 1), ('2024-01-02T00:00:00', 2)");
+            execute("ALTER TABLE zero_wal CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            execute("ALTER TABLE zero_wal SET TYPE WAL");
+            engine.releaseInactive();
+            engine.load();
+            final TableToken zeroTt = engine.verifyTableName("zero_wal");
+            Assert.assertTrue(zeroTt.isWal());
+            final File zeroPartDir = findParquetPartitionDir(new File(configuration.getDbRoot(), zeroTt.getDirName()), "2024-01-01");
+            final File zeroPm = new File(zeroPartDir, TableUtils.PARQUET_METADATA_FILE_NAME);
+            final long zeroParquetSize;
+            try (TableReader reader = getReader("zero_wal")) {
+                final TxReader tx = reader.getTxFile();
+                Assert.assertEquals(0L, tx.getSeqTxn());
+                zeroParquetSize = tx.getPartitionParquetFileSize(0);
+            }
+            engine.clear();
+            // Intact non-WAL 0 stamp at seqTxn == 0 is cleared symmetrically to -1.
+            try (Path pmPath = new Path().of(zeroPm.getAbsolutePath())) {
+                Assert.assertEquals(0L, TestUtils.readSeqTxnForVersion(configuration.getFilesFacade(), pmPath.$(), zeroParquetSize));
+            }
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(zeroTt).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
+            }
+            try (Path pmPath = new Path().of(zeroPm.getAbsolutePath())) {
+                Assert.assertEquals(-1L, TestUtils.readSeqTxnForVersion(configuration.getFilesFacade(), pmPath.$(), zeroParquetSize));
+            }
+            // A future stamp (5) at seqTxn == 0 is also cleared to -1.
+            try (Path pmPath = new Path().of(zeroPm.getAbsolutePath())) {
+                final long fd = configuration.getFilesFacade().openRW(pmPath.$(), CairoConfiguration.O_NONE);
+                Assert.assertTrue(fd >= 0);
+                try {
+                    ParquetMetadataWriter.setBaseSeqTxn(Files.toOsFd(fd), zeroParquetSize, 5, true);
+                } finally {
+                    configuration.getFilesFacade().close(fd);
+                }
+            }
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(zeroTt).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(configuration)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
+            }
+            try (Path pmPath = new Path().of(zeroPm.getAbsolutePath())) {
+                Assert.assertEquals(-1L, TestUtils.readSeqTxnForVersion(configuration.getFilesFacade(), pmPath.$(), zeroParquetSize));
+            }
+        });
+    }
+
+    @Test
+    public void testCheckpointRestoreKeepsForeignStampOnReadOnlySoftLinkedParquet() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00', 10), ('2024-01-02T00:00:00', 20)");
+            drainWalQueue();
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+
+            final TableToken tt = engine.verifyTableName("t");
+            final long parquetFileSize;
+            final long futureSeqTxn;
+            try (TableReader reader = getReader("t")) {
+                parquetFileSize = reader.getTxFile().getPartitionParquetFileSize(0);
+                futureSeqTxn = reader.getTxFile().getSeqTxn() + 50;
+            }
+            final File partDir = findParquetPartitionDir(new File(configuration.getDbRoot(), tt.getDirName()), "2024-01-01");
+            final File pmFile = new File(partDir, TableUtils.PARQUET_METADATA_FILE_NAME);
+            engine.clear();
+            try (Path pmPath = new Path().of(pmFile.getAbsolutePath())) {
+                final long fd = configuration.getFilesFacade().openRW(pmPath.$(), CairoConfiguration.O_NONE);
+                Assert.assertTrue(fd >= 0);
+                try {
+                    ParquetMetadataWriter.setBaseSeqTxn(Files.toOsFd(fd), parquetFileSize, futureSeqTxn, true);
+                } finally {
+                    configuration.getFilesFacade().close(fd);
+                }
+            }
+
+            final String partDirPath = partDir.getAbsolutePath();
+            final String pmAbsPath = pmFile.getAbsolutePath();
+            final FilesFacade roSoftLinkFf = new TestFilesFacadeImpl() {
+                @Override
+                public boolean isSoftLink(LPSZ path) {
+                    return Utf8s.equalsAscii(partDirPath, path) || super.isSoftLink(path);
+                }
+
+                @Override
+                public long openRW(LPSZ name, int opts) {
+                    if (Utf8s.equalsAscii(pmAbsPath, name)) {
+                        return -1;
+                    }
+                    return super.openRW(name, opts);
+                }
+            };
+            final CairoConfiguration roCfg = new CairoConfigurationWrapper(configuration) {
+                @Override
+                public FilesFacade getFilesFacade() {
+                    return roSoftLinkFf;
+                }
+            };
+            try (
+                    Path tablePath = new Path().of(configuration.getDbRoot()).concat(tt).slash();
+                    TableSnapshotRestore restoreAgent = new TableSnapshotRestore(roCfg)
+            ) {
+                restoreAgent.rebuildTableFiles(tablePath, new AtomicInteger(), true);
+            }
+            try (Path pmPath = new Path().of(pmAbsPath)) {
+                Assert.assertEquals(futureSeqTxn, TestUtils.readSeqTxnForVersion(configuration.getFilesFacade(), pmPath.$(), parquetFileSize));
+            }
         });
     }
 
