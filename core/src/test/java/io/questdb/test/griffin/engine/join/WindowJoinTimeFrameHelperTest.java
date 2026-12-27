@@ -412,6 +412,42 @@ public class WindowJoinTimeFrameHelperTest {
     }
 
     @Test
+    public void testFindRowLoPrevailingCandidateTieContinuesInNextFrameWithScale() {
+        // Microsecond slave, nanosecond master. The window lies between two microsecond ticks, right
+        // after frame1's last row, and the rows tied with that row continue in frame2. Both frames
+        // belong to one partition, so they share its estimate.
+        FrameData frame1 = frame(new long[]{10, 20, 30}, 10, 100);
+        FrameData frame2 = frame(new long[]{30, 30, 40}, 10, 100);
+        MockTimeFrameCursor cursor = new MockTimeFrameCursor(Arrays.asList(frame1, frame2), 0);
+        WindowJoinTimeFrameHelper helper = new WindowJoinTimeFrameHelper(2, 1_000);
+        helper.of(cursor);
+
+        long row = helper.findRowLo(30_500, 30_900, true);
+
+        Assert.assertEquals(Long.MIN_VALUE, row);
+        Assert.assertEquals(1, helper.getPrevailingFrameIndex());
+        Assert.assertEquals(1, helper.getPrevailingRowIndex());
+    }
+
+    @Test
+    public void testFindRowLoPrevailingCandidateTieContinuesInNextFrameWithScaleFromBookmark() {
+        // As above, but an earlier lookup left the bookmark in frame1, so the search starts from
+        // the bookmarked row instead of choosing a frame.
+        FrameData frame1 = frame(new long[]{10, 20, 30}, 10, 100);
+        FrameData frame2 = frame(new long[]{30, 30, 40}, 10, 100);
+        MockTimeFrameCursor cursor = new MockTimeFrameCursor(Arrays.asList(frame1, frame2), 0);
+        WindowJoinTimeFrameHelper helper = new WindowJoinTimeFrameHelper(2, 1_000);
+        helper.of(cursor);
+
+        Assert.assertEquals(1, helper.findRowLo(20_000, 20_500, true));
+        long row = helper.findRowLo(30_500, 30_900, true);
+
+        Assert.assertEquals(Long.MIN_VALUE, row);
+        Assert.assertEquals(1, helper.getPrevailingFrameIndex());
+        Assert.assertEquals(1, helper.getPrevailingRowIndex());
+    }
+
+    @Test
     public void testFindRowLoPrevailingCandidateWithBinarySearch() {
         long[] timestamps = new long[100];
         for (int i = 0; i < 100; i++) {
@@ -673,6 +709,61 @@ public class WindowJoinTimeFrameHelperTest {
     }
 
     @Test
+    public void testFindRowLoWithPrevailingExactMatchAfterEmptyFrame() {
+        // A frame that decodes empty sits between the frame the window follows and the frame it
+        // starts on: the helper steps over it.
+        FrameData frame1 = frame(new long[]{10, 20, 30}, 10, 100);
+        FrameData frame2 = frame(new long[0], 10, 100);
+        FrameData frame3 = frame(new long[]{31, 40, 50}, 10, 100);
+        MockTimeFrameCursor cursor = new MockTimeFrameCursor(Arrays.asList(frame1, frame2, frame3), 0);
+        WindowJoinTimeFrameHelper helper = new WindowJoinTimeFrameHelper(2, 1);
+        helper.of(cursor);
+
+        long row = helper.findRowLoWithPrevailing(31, 35);
+        helper.recordAtRowIndex(row);
+
+        Assert.assertEquals(2, helper.getTimeFrameIndex());
+        Assert.assertEquals(0, row);
+        Assert.assertEquals(31, helper.getRecord().getTimestamp(0));
+    }
+
+    @Test
+    public void testFindRowLoWithPrevailingExactMatchAtNextFrameStart() {
+        // The window starts one tick after frame1's last row, exactly on frame2's first row: that
+        // row is an exact match, so frame1's last row is not the prevailing row.
+        FrameData frame1 = frame(new long[]{10, 20, 30}, 10, 100);
+        FrameData frame2 = frame(new long[]{31, 40, 50}, 10, 100);
+        MockTimeFrameCursor cursor = new MockTimeFrameCursor(Arrays.asList(frame1, frame2), 0);
+        WindowJoinTimeFrameHelper helper = new WindowJoinTimeFrameHelper(2, 1);
+        helper.of(cursor);
+
+        long row = helper.findRowLoWithPrevailing(31, 35);
+        helper.recordAtRowIndex(row);
+
+        Assert.assertEquals(1, helper.getTimeFrameIndex());
+        Assert.assertEquals(0, row);
+        Assert.assertEquals(31, helper.getRecord().getTimestamp(0));
+    }
+
+    @Test
+    public void testFindRowLoWithPrevailingExactMatchAtNextFrameStartFromBookmark() {
+        FrameData frame1 = frame(new long[]{10, 20, 30}, 10, 100);
+        FrameData frame2 = frame(new long[]{31, 40, 50}, 10, 100);
+        MockTimeFrameCursor cursor = new MockTimeFrameCursor(Arrays.asList(frame1, frame2), 0);
+        WindowJoinTimeFrameHelper helper = new WindowJoinTimeFrameHelper(2, 1);
+        helper.of(cursor);
+
+        // leaves the bookmark in frame1
+        Assert.assertEquals(1, helper.findRowLoWithPrevailing(20, 25));
+        long row = helper.findRowLoWithPrevailing(31, 35);
+        helper.recordAtRowIndex(row);
+
+        Assert.assertEquals(1, helper.getTimeFrameIndex());
+        Assert.assertEquals(0, row);
+        Assert.assertEquals(31, helper.getRecord().getTimestamp(0));
+    }
+
+    @Test
     public void testFindRowLoWithPrevailingFuzz() {
         final int N = 10_000;
         Rnd rnd = TestUtils.generateRandom(null);
@@ -764,6 +855,79 @@ public class WindowJoinTimeFrameHelperTest {
     }
 
     @Test
+    public void testFindRowLoWithPrevailingMultiFrameFuzz() {
+        // Sorted timestamps with ties, cut into frames of one partition: every frame carries the
+        // partition's estimate, so only an opened frame's bounds tell it from its neighbours. The
+        // lookups run in ascending order, as master rows do, so they also go through the bookmark.
+        final Rnd rnd = TestUtils.generateRandom(null);
+        for (int scale : new int[]{1, 1_000}) {
+            final WindowJoinTimeFrameHelper helper = new WindowJoinTimeFrameHelper(2, scale);
+            for (int i = 0; i < 2_000; i++) {
+                final int n = rnd.nextInt(60) + 2;
+                final long[] ts = new long[n];
+                long t = 10 + rnd.nextInt(10);
+                for (int j = 0; j < n; j++) {
+                    ts[j] = t;
+                    t += rnd.nextInt(3); // 0 continues a tie
+                }
+                final int[] frameOf = new int[n];
+                final int[] rowOf = new int[n];
+                final List<FrameData> frames = new ArrayList<>();
+                for (int lo = 0; lo < n; ) {
+                    final int hi = Math.min(n, lo + 1 + rnd.nextInt(8));
+                    for (int j = lo; j < hi; j++) {
+                        frameOf[j] = frames.size();
+                        rowOf[j] = j - lo;
+                    }
+                    frames.add(frame(Arrays.copyOfRange(ts, lo, hi), ts[0], ts[n - 1] + 1));
+                    lo = hi;
+                }
+                final long[] los = new long[8];
+                for (int k = 0; k < los.length; k++) {
+                    // on a row, one tick before or after it, or between two slave ticks
+                    los[k] = ts[rnd.nextInt(n)] * scale + (rnd.nextBoolean() ? rnd.nextInt(3) - 1 : rnd.nextInt(scale + 1));
+                }
+                Arrays.sort(los);
+
+                try (var cursor = new MockTimeFrameCursor(frames, 0)) {
+                    helper.of(cursor);
+                    for (long timestampLo : los) {
+                        final long timestampHi = timestampLo + rnd.nextInt(3 * scale);
+                        int expected = -1;
+                        // the first row at timestampLo, else the last row before it, else the first row in the window
+                        for (int j = 0; j < n && expected == -1; j++) {
+                            if (ts[j] * scale == timestampLo) {
+                                expected = j;
+                            }
+                        }
+                        for (int j = n - 1; j >= 0 && expected == -1; j--) {
+                            if (ts[j] * scale < timestampLo) {
+                                expected = j;
+                            }
+                        }
+                        for (int j = 0; j < n && expected == -1; j++) {
+                            if (ts[j] * scale > timestampLo && ts[j] * scale <= timestampHi) {
+                                expected = j;
+                            }
+                        }
+
+                        final long row = helper.findRowLoWithPrevailing(timestampLo, timestampHi);
+
+                        final String message = "scale=" + scale + ", iteration=" + i + ", timestamps=" + Arrays.toString(ts)
+                                + ", frames=" + Arrays.toString(frameOf) + ", timestampLo=" + timestampLo + ", timestampHi=" + timestampHi;
+                        if (expected == -1) {
+                            Assert.assertEquals(message, Long.MIN_VALUE, row);
+                        } else {
+                            Assert.assertEquals(message, rowOf[expected], row);
+                            Assert.assertEquals(message, frameOf[expected], helper.getTimeFrameIndex());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     public void testFindRowLoWithPrevailingMultiFrameSequentialBookmark() {
         FrameData frame1 = frame(new long[]{10, 20, 30}, 10, 30);
         FrameData frame2 = frame(new long[]{40, 50, 60}, 40, 60);
@@ -834,6 +998,26 @@ public class WindowJoinTimeFrameHelperTest {
     }
 
     @Test
+    public void testFindRowLoWithPrevailingNextFrameStartsLater() {
+        // The window starts one tick after frame1's last row and frame2 starts later: the helper
+        // looks at frame2 and returns to frame1's last row, the prevailing row.
+        FrameData frame1 = frame(new long[]{10, 20, 30}, 10, 100);
+        FrameData frame2 = frame(new long[]{40, 50, 60}, 10, 100);
+        MockTimeFrameCursor cursor = new MockTimeFrameCursor(Arrays.asList(frame1, frame2), 0);
+        WindowJoinTimeFrameHelper helper = new WindowJoinTimeFrameHelper(2, 1);
+        helper.of(cursor);
+
+        long row = helper.findRowLoWithPrevailing(31, 45);
+        helper.recordAtRowIndex(row);
+
+        Assert.assertEquals(0, helper.getTimeFrameIndex());
+        Assert.assertEquals(2, row);
+        Assert.assertEquals(30, helper.getRecord().getTimestamp(0));
+        // one look at frame2 tells the helper that it starts later
+        Assert.assertEquals(1, cursor.getOpenCount(1));
+    }
+
+    @Test
     public void testFindRowLoWithPrevailingSeekToEmptyFrame() {
         // The middle frame decodes empty, as dedup on read can leave a frame; a seek to the gap lands on it.
         FrameData frame1 = frame(new long[]{10, 20}, 10, 21);
@@ -847,6 +1031,55 @@ public class WindowJoinTimeFrameHelperTest {
 
         Assert.assertEquals(1, row);
         Assert.assertEquals(20, helper.getRecord().getTimestamp(0));
+    }
+
+    @Test
+    public void testFindRowLoWithPrevailingTieContinuesInNextFrame() {
+        // The rows tied with frame1's last row continue in frame2: the prevailing row is the last
+        // of them, not frame1's last row.
+        FrameData frame1 = frame(new long[]{10, 20, 30}, 10, 100);
+        FrameData frame2 = frame(new long[]{30, 30, 40}, 10, 100);
+        MockTimeFrameCursor cursor = new MockTimeFrameCursor(Arrays.asList(frame1, frame2), 0);
+        WindowJoinTimeFrameHelper helper = new WindowJoinTimeFrameHelper(2, 1);
+        helper.of(cursor);
+
+        long row = helper.findRowLoWithPrevailing(31, 35);
+        helper.recordAtRowIndex(row);
+
+        Assert.assertEquals(1, helper.getTimeFrameIndex());
+        Assert.assertEquals(1, row);
+        Assert.assertEquals(30, helper.getRecord().getTimestamp(0));
+    }
+
+    @Test
+    public void testFindRowLoWithPrevailingTieContinuesInNextFrameWithScale() {
+        FrameData frame1 = frame(new long[]{10, 20, 30}, 10, 100);
+        FrameData frame2 = frame(new long[]{30, 30, 40}, 10, 100);
+        MockTimeFrameCursor cursor = new MockTimeFrameCursor(Arrays.asList(frame1, frame2), 0);
+        WindowJoinTimeFrameHelper helper = new WindowJoinTimeFrameHelper(2, 1_000);
+        helper.of(cursor);
+
+        long row = helper.findRowLoWithPrevailing(30_500, 30_900);
+        helper.recordAtRowIndex(row);
+
+        Assert.assertEquals(1, helper.getTimeFrameIndex());
+        Assert.assertEquals(1, row);
+        Assert.assertEquals(30, helper.getRecord().getTimestamp(0));
+    }
+
+    @Test
+    public void testFindRowLoWithPrevailingWindowEndsBeforeBookmarkedRowZeroLookahead() {
+        // With a zero lookahead the linear scan reads no row, so the binary search finds the
+        // bookmarked row past the window: the helper stops in frame1 and never opens frame2.
+        FrameData frame1 = frame(new long[]{40, 50, 60}, 10, 100);
+        FrameData frame2 = frame(new long[]{70, 80, 90}, 10, 100);
+        MockTimeFrameCursor cursor = new MockTimeFrameCursor(Arrays.asList(frame1, frame2), 0);
+        WindowJoinTimeFrameHelper helper = new WindowJoinTimeFrameHelper(0, 1);
+        helper.of(cursor);
+
+        Assert.assertEquals(Long.MIN_VALUE, helper.findRowLoWithPrevailing(10, 20));
+        Assert.assertEquals(Long.MIN_VALUE, helper.findRowLoWithPrevailing(25, 30));
+        Assert.assertEquals(0, cursor.getOpenCount(1));
     }
 
     @Test
