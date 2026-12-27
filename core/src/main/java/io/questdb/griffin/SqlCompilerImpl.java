@@ -6846,7 +6846,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             try {
                 Misc.free(writerAPI);
             } catch (Throwable closeEx) {
-                th.addSuppressed(closeEx);
+                if (closeEx != th && (th.getClass() == CairoException.class || th instanceof CairoError || !(th instanceof FlyweightMessageContainer))) {
+                    th.addSuppressed(closeEx);
+                }
             } finally {
                 writerAPI = null;
                 writer = null;

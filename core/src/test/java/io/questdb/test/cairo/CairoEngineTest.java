@@ -576,7 +576,6 @@ public class CairoEngineTest extends AbstractCairoTest {
                 final AtomicBoolean armed = new AtomicBoolean();
                 final AtomicBoolean faultFired = new AtomicBoolean();
                 final AtomicBoolean targetDeleted = new AtomicBoolean();
-                final AtomicInteger openRwInCopy = new AtomicInteger();
                 final AtomicInteger postPoisonTruncates = new AtomicInteger();
                 final AtomicReference<String> targetDirRef = new AtomicReference<>();
                 final FilesFacade ff = new TestFilesFacadeImpl() {
@@ -591,9 +590,10 @@ public class CairoEngineTest extends AbstractCairoTest {
                     }
 
                     @Override
-                    public long openRW(LPSZ name, int opts) {
-                        if ((mode == 0 || mode == 2 || mode == 3) && armed.get() && isCalledFrom("copyTableData")
-                                && openRwInCopy.incrementAndGet() >= 2 && armed.compareAndSet(true, false)) {
+                    public long openRO(LPSZ name) {
+                        if ((mode == 0 || mode == 2 || mode == 3) && armed.get()
+                                && name.asAsciiCharSequence().toString().contains("2024-01-02")
+                                && isCalledFrom("copyTableData") && armed.compareAndSet(true, false)) {
                             faultFired.set(true);
                             if (mode == 2 || mode == 3) {
                                 final CairoError poisoned = engine.poisonOnDataSyncFailure(
@@ -606,7 +606,7 @@ public class CairoEngineTest extends AbstractCairoTest {
                             }
                             throw CairoException.nonCritical().put("injected CTAS non-sync failure");
                         }
-                        return super.openRW(name, opts);
+                        return super.openRO(name);
                     }
 
                     @Override
@@ -630,7 +630,7 @@ public class CairoEngineTest extends AbstractCairoTest {
                 assertMemoryLeak(ff, () -> {
                     execute("CREATE TABLE IF NOT EXISTS src (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
                     execute("TRUNCATE TABLE src");
-                    execute("INSERT INTO src VALUES (1, '2024-01-01T00:00:00.000000Z')");
+                    execute("INSERT INTO src VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-02T00:00:00.000000Z')");
                     final String dstName = "ctas_dst_" + (legacyPlanner ? "legacy_" : "new_") + mode;
                     targetDirRef.set(dstName);
 

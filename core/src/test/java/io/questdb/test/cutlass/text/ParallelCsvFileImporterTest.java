@@ -332,112 +332,6 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                             engine.resetDurabilityFailure();
                         }
                     }
-                    // Case 3: non-CairoError failure (movePartitions rename error) after sibling poisons engine
-                    // on an EXISTING empty table (TABLE_EXISTS) with work-dir rmdir also failing:
-                    // must skip cleanUp() (never calling writer.truncate()), surface CairoError, and attach cleanupEx.
-                    final AtomicBoolean failMoveRename = new AtomicBoolean();
-                    final AtomicBoolean failMoveWorkDir = new AtomicBoolean();
-                    final AtomicBoolean poisonedBeforeMove = new AtomicBoolean();
-                    final AtomicInteger existingTableTruncates = new AtomicInteger();
-                    final AtomicReference<CairoEngine> moveEngineRef = new AtomicReference<>();
-                    final FilesFacade moveFailFf = new TestFilesFacadeImpl() {
-                        @Override
-                        public int rename(LPSZ from, LPSZ to) {
-                            if (failMoveRename.compareAndSet(true, false)) {
-                                Assert.assertNotNull(moveEngineRef.get().poisonOnDataSyncFailure(
-                                        CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison during move")
-                                ));
-                                poisonedBeforeMove.set(true);
-                                return Files.FILES_RENAME_ERR_OTHER;
-                            }
-                            return super.rename(from, to);
-                        }
-
-                        @Override
-                        public boolean rmdir(Path path, boolean lazy) {
-                            if (failMoveWorkDir.get() && path.toString().startsWith(inputWorkRoot)) {
-                                return false;
-                            }
-                            return super.rmdir(path, lazy);
-                        }
-
-                        @Override
-                        public boolean truncate(long fd, long size) {
-                            if (poisonedBeforeMove.get() && moveEngineRef.get().isDurabilityFailed()
-                                    && isCalledFrom("cleanUp")) {
-                                existingTableTruncates.incrementAndGet();
-                            }
-                            return super.truncate(fd, size);
-                        }
-                    };
-                    final CairoConfiguration moveCfg = new DefaultTestCairoConfiguration(root) {
-                        @Override
-                        public int getCommitMode() {
-                            return CommitMode.SYNC;
-                        }
-
-                        @Override
-                        public @NotNull FilesFacade getFilesFacade() {
-                            return moveFailFf;
-                        }
-
-                        @Override
-                        public CharSequence getSqlCopyInputRoot() {
-                            return ParallelCsvFileImporterTest.inputRoot;
-                        }
-
-                        @Override
-                        public CharSequence getSqlCopyInputWorkRoot() {
-                            return ParallelCsvFileImporterTest.inputWorkRoot;
-                        }
-                    };
-                    try (CairoEngine moveEngine = new CairoEngine(moveCfg)) {
-                        moveEngineRef.set(moveEngine);
-                        try (SqlCompiler moveCompiler = moveEngine.getSqlCompiler()) {
-                            execute(
-                                    moveCompiler,
-                                    """
-                                            create table existing_move_poison (
-                                              bo boolean, by byte, sh short, ch char, in_ int, lo long,
-                                              dat date, tstmp timestamp, ft float, db double, str string,
-                                              sym symbol, l256 long256, ge geohash(4c), dec decimal(6, 3)
-                                            ) timestamp(tstmp) partition by DAY BYPASS WAL
-                                            """,
-                                    new SqlExecutionContextImpl(moveEngine, 1).with(AllowAllSecurityContext.INSTANCE, null)
-                            );
-                        }
-                        try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(moveEngine, 1)) {
-                            importer.setStatusReporter((phase, status, msg, rowsHandled, rowsImported, errors) -> {
-                                if (phase == CopyImportTask.PHASE_MOVE_PARTITIONS && status == CopyImportTask.STATUS_STARTED) {
-                                    failMoveRename.set(true);
-                                    failMoveWorkDir.set(true);
-                                }
-                            });
-                            importer.of("existing_move_poison", "test-alltypes-with-gaps.csv", 4, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
-                            try {
-                                importer.process(AllowAllSecurityContext.INSTANCE);
-                                Assert.fail("expected CairoError when movePartitions fails on poisoned engine");
-                            } catch (CairoError expected) {
-                                TestUtils.assertContains(expected.getFlyweightMessage(), "engine is poisoned by a failed durability barrier");
-                                Assert.assertEquals(1, expected.getSuppressed().length);
-                                TestUtils.assertContains(expected.getSuppressed()[0].getMessage(), "could not remove import work directory");
-                            } finally {
-                                failMoveRename.set(false);
-                                failMoveWorkDir.set(false);
-                                moveEngine.resetDurabilityFailure();
-                            }
-                        }
-                        Assert.assertTrue(poisonedBeforeMove.get());
-                        Assert.assertEquals("poisoned TABLE_EXISTS failure must not call writer.truncate()", 0, existingTableTruncates.get());
-
-                        // Positive control: full successful SYNC import reaches post-flush durability check.
-                        try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(moveEngine, 1)) {
-                            importer.of("new_sync_ok", "test-alltypes-with-gaps.csv", 5, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
-                            importer.process(AllowAllSecurityContext.INSTANCE);
-                        }
-                        Assert.assertNotNull(moveEngine.getTableTokenIfExists("new_sync_ok"));
-                    }
-
                     // Case 3b: non-CairoError failure (openRO fails -> TextImportException) after sibling poisons
                     // engine BEFORE target table or writer exists (writer == null && !targetTableCreated, so
                     // cleanUp() would be a no-op): process() must still upgrade to CairoError and unlock table name.
@@ -478,6 +372,92 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                         }
                     }
                     Assert.assertNotNull(engine.getTableTokenIfExists("new_rmdir_nonpoison"));
+                }
+        );
+
+        // Case 3: non-CairoError failure (movePartitions rename error) after sibling poisons engine
+        // on an EXISTING empty table (TABLE_EXISTS) with work-dir rmdir also failing:
+        // must skip cleanUp() (never calling writer.truncate()), surface CairoError, and attach cleanupEx.
+        final AtomicBoolean failMoveRename = new AtomicBoolean();
+        final AtomicBoolean failMoveWorkDir = new AtomicBoolean();
+        final AtomicBoolean poisonedBeforeMove = new AtomicBoolean();
+        final AtomicInteger existingTableTruncates = new AtomicInteger();
+        final AtomicReference<CairoEngine> moveEngineRef = new AtomicReference<>();
+        final FilesFacade moveFailFf = new TestFilesFacadeImpl() {
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (failMoveRename.compareAndSet(true, false)) {
+                    Assert.assertNotNull(moveEngineRef.get().poisonOnDataSyncFailure(
+                            CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison during move")
+                    ));
+                    poisonedBeforeMove.set(true);
+                    return Files.FILES_RENAME_ERR_OTHER;
+                }
+                return super.rename(from, to);
+            }
+
+            @Override
+            public boolean rmdir(Path path, boolean lazy) {
+                if (failMoveWorkDir.get() && path.toString().startsWith(inputWorkRoot)) {
+                    return false;
+                }
+                return super.rmdir(path, lazy);
+            }
+
+            @Override
+            public boolean truncate(long fd, long size) {
+                if (poisonedBeforeMove.get() && moveEngineRef.get().isDurabilityFailed()
+                        && isCalledFrom("cleanUp")) {
+                    existingTableTruncates.incrementAndGet();
+                }
+                return super.truncate(fd, size);
+            }
+        };
+        executeWithPool(
+                1, 8, moveFailFf, CommitMode.SYNC,
+                (CairoEngine moveEngine, SqlCompiler moveCompiler, SqlExecutionContext moveCtx) -> {
+                    moveEngineRef.set(moveEngine);
+                    execute(
+                            moveCompiler,
+                            """
+                                    create table existing_move_poison (
+                                      bo boolean, by byte, sh short, ch char, in_ int, lo long,
+                                      dat date, tstmp timestamp, ft float, db double, str string,
+                                      sym symbol, l256 long256, ge geohash(4c), dec decimal(6, 3)
+                                    ) timestamp(tstmp) partition by DAY BYPASS WAL
+                                    """,
+                            moveCtx
+                    );
+                    try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(moveEngine, 1)) {
+                        importer.setStatusReporter((phase, status, msg, rowsHandled, rowsImported, errors) -> {
+                            if (phase == CopyImportTask.PHASE_MOVE_PARTITIONS && status == CopyImportTask.STATUS_STARTED) {
+                                failMoveRename.set(true);
+                                failMoveWorkDir.set(true);
+                            }
+                        });
+                        importer.of("existing_move_poison", "test-alltypes-with-gaps.csv", 4, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
+                        try {
+                            importer.process(AllowAllSecurityContext.INSTANCE);
+                            Assert.fail("expected CairoError when movePartitions fails on poisoned engine");
+                        } catch (CairoError expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "engine is poisoned by a failed durability barrier");
+                            Assert.assertEquals(1, expected.getSuppressed().length);
+                            TestUtils.assertContains(expected.getSuppressed()[0].getMessage(), "could not remove import work directory");
+                        } finally {
+                            failMoveRename.set(false);
+                            failMoveWorkDir.set(false);
+                            moveEngine.resetDurabilityFailure();
+                        }
+                    }
+                    Assert.assertTrue(poisonedBeforeMove.get());
+                    Assert.assertEquals("poisoned TABLE_EXISTS failure must not call writer.truncate()", 0, existingTableTruncates.get());
+
+                    // Positive control: full successful SYNC import reaches post-flush durability check.
+                    try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(moveEngine, 1)) {
+                        importer.of("new_sync_ok", "test-alltypes-with-gaps.csv", 5, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
+                        importer.process(AllowAllSecurityContext.INSTANCE);
+                    }
+                    Assert.assertNotNull(moveEngine.getTableTokenIfExists("new_sync_ok"));
                 }
         );
 
@@ -699,8 +679,8 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                 1, 8, ff, CommitMode.SYNC,
                 (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) -> {
                     engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
-                        if (factoryType == io.questdb.cairo.pool.PoolListener.SRC_WRITER
-                                && event == io.questdb.cairo.pool.PoolListener.EV_RETURN
+                        if (factoryType == PoolListener.SRC_WRITER
+                                && event == PoolListener.EV_RETURN
                                 && tableToken != null && "new_cleanup_err".equals(tableToken.getTableName())
                                 && poisonOnCleanUpReturn.compareAndSet(true, false)) {
                             Assert.assertNotNull(engine.poisonOnDataSyncFailure(
