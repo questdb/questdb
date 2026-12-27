@@ -453,6 +453,23 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2026-01-30T22:00:00.000000Z\t83\t4969708.0
                             2026-01-30T21:00:00.000000Z\t84\t5022570.0
                             """);
+
+            // Non-timestamp ASC sort and ASC NULLS LAST still require reading all buckets, so parallel stream GROUP BY runs.
+            assertQuery("SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h ORDER BY s ASC LIMIT 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async Stream Group By")
+                    .returns("""
+                            ts\ts
+                            2026-01-01T00:00:00.000000Z\t3570.0
+                            2026-01-01T01:00:00.000000Z\t10458.0
+                            2026-01-01T02:00:00.000000Z\t17347.0
+                            """);
+            assertQuery("SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h ORDER BY ts ASC NULLS LAST LIMIT 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("Async Stream Group By")
+                    .returns(expectedSum3.replace("sum", "s"));
         });
     }
 
@@ -955,6 +972,18 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2026-12-09T11:00:00.000000Z\t22222222-2222-2222-2222-222222222222
                             """
             );
+            // Without FILL, UUID aggregates are not restricted by prev-slot eligibility and still stream in parallel.
+            assertQuery("SELECT ts, last(id) l FROM (SELECT ts, id FROM orders) SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Async Stream Group By")
+                    .withPlanNotContaining("Sample By\n")
+                    .returns("""
+                            ts\tl
+                            2026-12-09T09:00:00.000000Z\t11111111-1111-1111-1111-111111111111
+                            2026-12-09T11:00:00.000000Z\t22222222-2222-2222-2222-222222222222
+                            """);
         });
     }
 
@@ -1201,7 +1230,8 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                         WHERE l.c >= 1""";
 
                 for (String sql : new String[]{maxSubquery, selfJoin, perGroupMax, lateralOverFiltered}) {
-                    assertQuery(sql).noLeakCheck().withEngine(engine).withContext(ctx).assertsPlanContaining("Async");
+                    assertQuery(sql).noLeakCheck().withEngine(engine).withContext(ctx).assertsPlanContaining("Group By workers: 4");
+                    assertQuery(sql).noLeakCheck().withEngine(engine).withContext(ctx).assertsPlanNotContaining("Async Filter", "Async JIT Filter");
                 }
 
                 for (int i = 0; i < 6; i++) {
@@ -1695,6 +1725,36 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             ts\ts
                             2026-12-09T09:00:00.000000Z\t1
                             """);
+
+            // Covering SYMBOL_PATTERN keeps the Sample By cursor when parallel filter is disabled, while parallel
+            // filter enabled (default) continues to run Async Stream Group By.
+            execute("CREATE VIEW v_pat AS (SELECT ts, qty FROM ticks WHERE sym LIKE 'A%')");
+            assertQuery("SELECT ts, sum(qty) s FROM v_pat SAMPLE BY 1h")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Async Stream Group By", "AdaptiveSymbolPattern")
+                    .returns("""
+                            ts\ts
+                            2026-12-09T09:00:00.000000Z\t1
+                            2026-12-09T10:00:00.000000Z\t4
+                            """);
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            try {
+                assertQuery("SELECT ts, sum(qty) s FROM v_pat SAMPLE BY 1h")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Sample By\n", "AdaptiveSymbolPattern")
+                        .withPlanNotContaining("Async Stream Group By")
+                        .returns("""
+                                ts\ts
+                                2026-12-09T09:00:00.000000Z\t1
+                                2026-12-09T10:00:00.000000Z\t4
+                                """);
+            } finally {
+                sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
+            }
         });
     }
 

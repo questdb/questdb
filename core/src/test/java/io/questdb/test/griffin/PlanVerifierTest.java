@@ -2711,6 +2711,13 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 sample.setAlgorithm(SampleByPlan.Algorithm.STREAM_GROUP_BY);
                 sample.setPreAggregation(AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER);
             }, PlanVerifier.SAMPLE_BY_ALGORITHM);
+            assertAlgorithmContradicts("SELECT k, sum(x) s FROM (SELECT ts, k, x FROM sampled WHERE x > 0) SAMPLE BY 1h", SampleByPlan.class, sample -> {
+                Assert.assertEquals(SampleByPlan.Algorithm.FILL_NONE, sample.getAlgorithm());
+                Assert.assertEquals(1, sample.getGroupingExpressions().size());
+                Assert.assertEquals(-1, sample.getBucketKeyIndex());
+                sample.setAlgorithm(SampleByPlan.Algorithm.STREAM_GROUP_BY);
+                sample.setPreAggregation(AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER);
+            }, PlanVerifier.SAMPLE_BY_ALGORITHM);
         });
     }
 

@@ -840,9 +840,12 @@ public final class AggregateFactoryGenerator {
             assert keys.size() == 0 || (keys.size() == 1 && plan.getBucketKeyIndex() == 0);
             final boolean hasBucketKey = keys.size() == 1;
 
-            final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
-            final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
-            final ListColumnFilter columnFilter = new ListColumnFilter();
+            final ArrayColumnTypes keyTypes = frame.keyTypes;
+            final ArrayColumnTypes valueTypes = frame.valueTypes;
+            final ListColumnFilter columnFilter = frame.listColumnFilterA;
+            keyTypes.clear();
+            valueTypes.clear();
+            columnFilter.clear();
             final ObjList<GroupByFunction> aggregates = new ObjList<>(calls.size());
             final ObjList<Function> recordFunctions = frame.ownList(new ObjList<>(output.getColumnCount()));
             instantiateAggregates(plan, input, baseMetadata, functionInstantiator, executionContext, aggregates, recordFunctions, valueTypes);

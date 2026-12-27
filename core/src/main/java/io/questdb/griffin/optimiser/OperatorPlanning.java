@@ -1513,8 +1513,9 @@ final class OperatorPlanning implements Mutable {
         }
         final ScanPlan scan = LogicalPlans.scanUnderChain(base);
         if (scan != null
-                && scan.getAccessPath() == ScanPlan.AccessPath.SYMBOL_INDEX
-                && scan.getIndexRead() == ScanPlan.IndexRead.COVERING) {
+                && scan.getIndexRead() == ScanPlan.IndexRead.COVERING
+                && (scan.getAccessPath() == ScanPlan.AccessPath.SYMBOL_INDEX
+                || !context.isParallelFilterEnabled())) {
             return null;
         }
         if (LogicalPlans.expiringScan(base) != null) {

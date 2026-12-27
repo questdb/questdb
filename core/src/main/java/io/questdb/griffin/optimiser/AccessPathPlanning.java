@@ -190,6 +190,32 @@ final class AccessPathPlanning implements Mutable {
         withinOutput = null;
     }
 
+    private static boolean isAscendingTimestampSort(SortPlan sort) {
+        if (sort.getColumnIds().size() != 1
+                || sort.getDirections().getQuick(0) != SortDirection.ASCENDING
+                || sort.getNullPlacement(0) != null) {
+            return false;
+        }
+        int columnId = sort.getColumnIds().getQuick(0);
+        LogicalPlan plan = sort.getChild();
+        while (true) {
+            if (plan instanceof ProjectPlan project) {
+                final int index = project.getOutput().getColumnIndexById(columnId);
+                if (index < 0 || !(project.getExpressions().getQuick(index) instanceof ColumnExpression column) || !column.isDirectReference()) {
+                    return false;
+                }
+                columnId = column.getColumnId();
+                plan = project.getChild();
+            } else if (plan instanceof FilterPlan || plan instanceof FillPlan) {
+                plan = plan.inputAt(0);
+            } else {
+                final OutputSchema output = plan.getOutput();
+                final int tsIndex = output.getTimestampIndex();
+                return tsIndex >= 0 && output.getColumnId(tsIndex) == columnId;
+            }
+        }
+    }
+
     private static int keyPosition(BoundExpression expression, IntList keyIds) {
         return expression instanceof ColumnExpression column && column.isDirectReference()
                 ? keyIds.indexOf(column.getColumnId(), 0, keyIds.size()) : -1;
@@ -933,32 +959,6 @@ final class AccessPathPlanning implements Mutable {
      * {@link OperatorPlanning#requiresInputTimestamp} decides from {@code isTimestampRequired}, the requirement of the
      * node's consumer, then the operators of the node.
      */
-    private static boolean isAscendingTimestampSort(SortPlan sort) {
-        if (sort.getColumnIds().size() != 1
-                || sort.getDirections().getQuick(0) != SortDirection.ASCENDING
-                || sort.getNullPlacement(0) != null) {
-            return false;
-        }
-        int columnId = sort.getColumnIds().getQuick(0);
-        LogicalPlan plan = sort.getChild();
-        while (true) {
-            if (plan instanceof ProjectPlan project) {
-                final int index = project.getOutput().getColumnIndexById(columnId);
-                if (index < 0 || !(project.getExpressions().getQuick(index) instanceof ColumnExpression column) || !column.isDirectReference()) {
-                    return false;
-                }
-                columnId = column.getColumnId();
-                plan = project.getChild();
-            } else if (plan instanceof FilterPlan || plan instanceof FillPlan) {
-                plan = plan.inputAt(0);
-            } else {
-                final OutputSchema output = plan.getOutput();
-                final int tsIndex = output.getTimestampIndex();
-                return tsIndex >= 0 && output.getColumnId(tsIndex) == columnId;
-            }
-        }
-    }
-
     private void walk(LogicalPlan plan, boolean isTimestampRequired) throws SqlException {
         walk(plan, isTimestampRequired, false);
     }

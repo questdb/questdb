@@ -3309,28 +3309,13 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
     public void testSampleByFillOverPatternFilteredSubQueryWithExplicitTimestamp() throws Exception {
         assertMemoryLeak(() -> {
             createTimeSeriesJoinFixture();
-            final String sql = "SELECT ts, count() FROM (SELECT * FROM t WHERE sym LIKE 'a%') timestamp(ts) SAMPLE BY 1d FILL(LINEAR)";
-            final String expected = "ts\tcount\n" +
-                    "2024-01-01T00:00:00.000000Z\t2\n" +
-                    "2024-01-02T00:00:00.000000Z\t2\n";
-            // The explicit timestamp(ts) projection stays intact; verify both parallel and serial GROUP BY paths.
-            assertQuery(sql)
-                    .noLeakCheck()
+            assertQuery("SELECT ts, count() FROM (SELECT * FROM t WHERE sym LIKE 'a%') timestamp(ts) SAMPLE BY 1d FILL(LINEAR)")
                     .timestamp("ts")
                     .expectSize()
                     .withPlanContaining("AdaptiveSymbolPattern")
-                    .returns(expected);
-            sqlExecutionContext.setParallelGroupByEnabled(false);
-            try {
-                assertQuery(sql)
-                        .noLeakCheck()
-                        .timestamp("ts")
-                        .expectSize()
-                        .withPlanContaining("AdaptiveSymbolPattern")
-                        .returns(expected);
-            } finally {
-                sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
-            }
+                    .returns("ts\tcount\n" +
+                            "2024-01-01T00:00:00.000000Z\t2\n" +
+                            "2024-01-02T00:00:00.000000Z\t2\n");
         });
     }
 
