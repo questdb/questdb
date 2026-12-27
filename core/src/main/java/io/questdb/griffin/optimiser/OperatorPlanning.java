@@ -1476,6 +1476,49 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * The SAMPLE BY factory: the interpolating one for FILL(LINEAR), the one that reads first and last values from
+     * the index of its base, see {@link #isFirstLastIndexScan}, or the SAMPLE BY cursor, without a fill or filling
+     * with constants.
+     */
+    private SampleByPlan.Algorithm sampleByAlgorithm(SampleByPlan sample, LogicalPlan base) {
+        if (isLinearFill(sample)) {
+            return SampleByPlan.Algorithm.INTERPOLATE;
+        }
+        if (isFirstLastIndexScan(sample, base)) {
+            return SampleByPlan.Algorithm.FIRST_LAST_INDEX;
+        }
+        return isFillNone(sample) ? SampleByPlan.Algorithm.FILL_NONE : SampleByPlan.Algorithm.FILL_VALUE;
+    }
+
+    /**
+     * The sort of an input that does not deliver the sort's order: the light sort, which reads the rows back by row id,
+     * over an input with random access, else the sort of copies of the rows, or the light sort over a copy that gives
+     * the input random access under a column no copy holds, see {@link RowCopyPlanning#copyFallback}, which the
+     * consumer reads, see {@link RowCopyPlanning#copyInput}.
+     */
+    private SortPlan.Algorithm sortAlgorithm(LogicalPlan input) throws SqlException {
+        return RowCopyPlanning.isRandomAccess(input) ? SortPlan.Algorithm.LIGHT
+                : RowCopyPlanning.copyFallback(input, SortPlan.Algorithm.MATERIALIZED, SortPlan.Algorithm.LIGHT, "sort");
+    }
+
+    /**
+     * The aggregate whose rows the source read will read through a shared cursor once {@link #planSourceRead} plans
+     * it, as far as the shape of the plan decides it: the read's source under column projections, when its factory may
+     * serve shared cursors, see {@link PlanToFactoryRules#mayServeSharedCursors}, or the head of the source's set
+     * operations, when the generator also builds the source again for the read, see
+     * {@link SourceReadPlan.Shape#isRebuilt()}, and reads the head through a shared cursor. Null otherwise, as for a
+     * read of a copy of the source's rows.
+     */
+    private @Nullable AggregatePlan sourceReadTarget(SourceReadPlan read) {
+        final LogicalPlan input = read.getTarget();
+        final AggregatePlan target = LogicalPlans.sharedReadTarget(input);
+        if (target == null || !PlanToFactoryRules.mayServeSharedCursors(target)) {
+            return null;
+        }
+        return LogicalPlans.leadingBranch(input) == input || read.getShape().isRebuilt() ? target : null;
+    }
+
+    /**
      * How a forward parallel stream GROUP BY executes an unkeyed calendar-aligned SAMPLE BY directly, see
      * {@link SampleByPlan.Algorithm#STREAM_GROUP_BY}; null when the lazy O(1)-memory SAMPLE BY cursor handles it
      * instead: under a LIMIT, a covering index scan, or an expiring scan.
@@ -1525,49 +1568,6 @@ final class OperatorPlanning implements Mutable {
             return AggregatePlan.Algorithm.PARALLEL;
         }
         return isStolenFilter(base, FilterConsumer.FRAME_REDUCER) ? AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER : null;
-    }
-
-    /**
-     * The SAMPLE BY factory: the interpolating one for FILL(LINEAR), the one that reads first and last values from
-     * the index of its base, see {@link #isFirstLastIndexScan}, or the SAMPLE BY cursor, without a fill or filling
-     * with constants.
-     */
-    private SampleByPlan.Algorithm sampleByAlgorithm(SampleByPlan sample, LogicalPlan base) {
-        if (isLinearFill(sample)) {
-            return SampleByPlan.Algorithm.INTERPOLATE;
-        }
-        if (isFirstLastIndexScan(sample, base)) {
-            return SampleByPlan.Algorithm.FIRST_LAST_INDEX;
-        }
-        return isFillNone(sample) ? SampleByPlan.Algorithm.FILL_NONE : SampleByPlan.Algorithm.FILL_VALUE;
-    }
-
-    /**
-     * The sort of an input that does not deliver the sort's order: the light sort, which reads the rows back by row id,
-     * over an input with random access, else the sort of copies of the rows, or the light sort over a copy that gives
-     * the input random access under a column no copy holds, see {@link RowCopyPlanning#copyFallback}, which the
-     * consumer reads, see {@link RowCopyPlanning#copyInput}.
-     */
-    private SortPlan.Algorithm sortAlgorithm(LogicalPlan input) throws SqlException {
-        return RowCopyPlanning.isRandomAccess(input) ? SortPlan.Algorithm.LIGHT
-                : RowCopyPlanning.copyFallback(input, SortPlan.Algorithm.MATERIALIZED, SortPlan.Algorithm.LIGHT, "sort");
-    }
-
-    /**
-     * The aggregate whose rows the source read will read through a shared cursor once {@link #planSourceRead} plans
-     * it, as far as the shape of the plan decides it: the read's source under column projections, when its factory may
-     * serve shared cursors, see {@link PlanToFactoryRules#mayServeSharedCursors}, or the head of the source's set
-     * operations, when the generator also builds the source again for the read, see
-     * {@link SourceReadPlan.Shape#isRebuilt()}, and reads the head through a shared cursor. Null otherwise, as for a
-     * read of a copy of the source's rows.
-     */
-    private @Nullable AggregatePlan sourceReadTarget(SourceReadPlan read) {
-        final LogicalPlan input = read.getTarget();
-        final AggregatePlan target = LogicalPlans.sharedReadTarget(input);
-        if (target == null || !PlanToFactoryRules.mayServeSharedCursors(target)) {
-            return null;
-        }
-        return LogicalPlans.leadingBranch(input) == input || read.getShape().isRebuilt() ? target : null;
     }
 
     /**

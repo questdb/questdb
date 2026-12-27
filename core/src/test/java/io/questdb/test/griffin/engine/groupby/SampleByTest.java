@@ -12080,31 +12080,29 @@ public class SampleByTest extends AbstractCairoTest {
                             """
             );
             // a zero and a positive offset keep the buckets at the month start and 10 minutes after it
-            final String noOffset = """
-                    ts\tc\ts
-                    2024-01-01T00:00:00.000000Z\t3\t19.0
-                    2024-02-01T00:00:00.000000Z\t1\t4.0
-                    2024-03-01T00:00:00.000000Z\tnull\tnull
-                    2024-04-01T00:00:00.000000Z\t1\t8.0
-                    """;
             assertSampleByNegativeOffset(
                     notKeyed,
                     sampleBy + " FILL(NULL) ALIGN TO CALENDAR",
                     "Sample By Fill\n",
-                    noOffset
+                    """
+                            ts\tc\ts
+                            2024-01-01T00:00:00.000000Z\t3\t19.0
+                            2024-02-01T00:00:00.000000Z\t1\t4.0
+                            2024-03-01T00:00:00.000000Z\tnull\tnull
+                            2024-04-01T00:00:00.000000Z\t1\t8.0
+                            """
             );
-            final String positiveOffset = """
-                    ts\tc\ts
-                    2024-01-01T00:10:00.000000Z\t3\t19.0
-                    2024-02-01T00:10:00.000000Z\t1\t4.0
-                    2024-03-01T00:10:00.000000Z\tnull\tnull
-                    2024-04-01T00:10:00.000000Z\t1\t8.0
-                    """;
             assertSampleByNegativeOffset(
                     notKeyed,
                     sampleBy + " FILL(NULL) ALIGN TO CALENDAR WITH OFFSET '00:10'",
                     "Sample By Fill\n",
-                    positiveOffset
+                    """
+                            ts\tc\ts
+                            2024-01-01T00:10:00.000000Z\t3\t19.0
+                            2024-02-01T00:10:00.000000Z\t1\t4.0
+                            2024-03-01T00:10:00.000000Z\tnull\tnull
+                            2024-04-01T00:10:00.000000Z\t1\t8.0
+                            """
             );
         });
     }

@@ -71,10 +71,10 @@ public final class SampleByPlan extends GroupingPlan {
     }
 
     /**
-     * The bucket a stream GROUP BY under a FILL(LINEAR) groups the rows by after the keys, see
-     * {@link #getPreAggregation()}: timestamp_floor of the stride over the timestamp, which the binder binds where the
-     * clause samples by a literal stride of a fixed width on the UTC calendar at no offset, without FROM or TO, so the
-     * floor puts every row in the bucket the interpolation puts it in; null otherwise.
+     * The bucket expression a stream GROUP BY groups rows by for {@link Algorithm#INTERPOLATE} or
+     * {@link Algorithm#STREAM_GROUP_BY}, see {@link #getPreAggregation()}: {@code timestamp_floor} of the stride over
+     * the timestamp, which the binder binds for FILL(LINEAR) or lowering retains for calendar-aligned clauses; null
+     * otherwise.
      */
     public BoundExpression getBucket() {
         return bucket;
@@ -100,9 +100,10 @@ public final class SampleByPlan extends GroupingPlan {
     }
 
     /**
-     * How the stream GROUP BY that aggregates the buckets of a FILL(LINEAR) runs, which operator planning records when
-     * one does, see {@link #getBucket()}: serially, or in parallel over the page frames of the base, stealing the filter
-     * over them or not; null when the interpolating factory aggregates the rows itself.
+     * How the stream GROUP BY runs for {@link Algorithm#INTERPOLATE} or {@link Algorithm#STREAM_GROUP_BY}, which
+     * operator planning records when one does, see {@link #getBucket()}: serially (for interpolation only), or in
+     * parallel over the page frames of the base, stealing the filter over them or not; null when the SAMPLE BY cursor
+     * or interpolating factory aggregates the rows itself.
      */
     public AggregatePlan.Algorithm getPreAggregation() {
         checkPhysicalRead("SampleByPlan.preAggregation");
@@ -214,8 +215,9 @@ public final class SampleByPlan extends GroupingPlan {
     /**
      * How the generator samples: interpolating a FILL(LINEAR); reading the first and last values of each bucket
      * straight from the bitmap index of the single symbol key a table scan filters on, which operator planning never
-     * picks over a table whose parquet partitions store a column under a converted type; or aggregating each bucket
-     * in the SAMPLE BY cursor, without a fill or filling keyless buckets with constants.
+     * picks over a table whose parquet partitions store a column under a converted type; running a forward parallel
+     * stream GROUP BY directly for an unkeyed calendar-aligned clause ({@link #STREAM_GROUP_BY}); or aggregating each
+     * bucket in the SAMPLE BY cursor, without a fill or filling keyless buckets with constants.
      */
     public enum Algorithm {
         FILL_NONE, FILL_VALUE, FIRST_LAST_INDEX, INTERPOLATE, STREAM_GROUP_BY

@@ -987,15 +987,15 @@ final class AccessPathPlanning implements Mutable {
             case SampleByPlan sample ->
                     walk(PlanToFactoryRules.sampleByBase(sample), operatorPlanning.requiresInputTimestamp(sample, 0, isTimestampRequired), isLimited);
             default -> {
-                final boolean childLimited = switch (plan) {
+                final boolean isChildLimited = switch (plan) {
                     case LimitPlan _ -> true;
                     case FillPlan _, FilterPlan _, ProjectPlan _, DistinctPlan _ -> isLimited;
                     case SetOperationPlan setOp when setOp.getOperation() == SetOperationKind.UNION_ALL -> isLimited;
-                    case SortPlan sort when isAscendingTimestampSort(sort) -> isLimited;
+                    case SortPlan sort when isLimited && isAscendingTimestampSort(sort) -> true;
                     default -> false;
                 };
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
-                    walk(plan.inputAt(i), operatorPlanning.requiresInputTimestamp(plan, i, isTimestampRequired), childLimited);
+                    walk(plan.inputAt(i), operatorPlanning.requiresInputTimestamp(plan, i, isTimestampRequired), isChildLimited);
                 }
             }
         }

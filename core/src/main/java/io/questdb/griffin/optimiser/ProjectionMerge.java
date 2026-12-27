@@ -97,9 +97,9 @@ final class ProjectionMerge implements OptimiserPass {
 
     /**
      * A column projection that only selects uncast columns without qualifiers or a timestamp declaration.
-     * When {@code allowRename} is true, renamed columns are accepted only directly over a scan or filtered scan.
+     * When {@code isRenameAllowed} is true, accepts renamed columns only directly over a scan or filtered scan.
      */
-    private static ProjectPlan absorbableProject(LogicalPlan input, boolean allowRename) {
+    private static ProjectPlan absorbableProject(LogicalPlan input, boolean isRenameAllowed) {
         if (!(input instanceof ProjectPlan inner) || !LogicalPlans.isColumnProjection(inner) || inner.hasTimestampDeclaration()) {
             return null;
         }
@@ -115,7 +115,7 @@ final class ProjectionMerge implements OptimiserPass {
                 return null;
             }
             if (!Chars.equals(inner.getOutput().getColumnName(i), innerInput.getColumnName(index))) {
-                if (!allowRename) {
+                if (!isRenameAllowed) {
                     return null;
                 }
                 isRenamed = true;

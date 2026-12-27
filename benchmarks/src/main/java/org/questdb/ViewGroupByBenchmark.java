@@ -202,11 +202,11 @@ public class ViewGroupByBenchmark {
                 final String line = plan.getLine(i).toString();
                 isParallel |= line.contains("Async") && line.contains("Group By");
             }
-            final boolean expectParallel = parallel
+            final boolean isParallelExpected = parallel
                     && !workload.startsWith("keyed_sample_by")
                     && !workload.startsWith("sample_by_limit");
-            if (isParallel != expectParallel) {
-                throw new IllegalStateException("unexpected plan [parallel=" + isParallel + ", expected=" + expectParallel + "]: " + plan.getSink());
+            if (isParallel != isParallelExpected) {
+                throw new IllegalStateException("unexpected plan [parallel=" + isParallel + ", expected=" + isParallelExpected + "]: " + plan.getSink());
             }
             columnTypes = new int[factory.getMetadata().getColumnCount()];
             for (int i = 0; i < columnTypes.length; i++) {
