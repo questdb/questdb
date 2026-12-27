@@ -265,12 +265,14 @@ public class ConvertOperatorImpl implements Closeable {
             boolean hasAnyPartitionConverted = false;
             final int partitionCount = tableWriter.getPartitionCount();
             invalidatedByPrepass.setAll(partitionCount, false);
+            // Parquet partitions left in place are stamped with the ALTER's seqTxn by
+            // TableWriter.changeColumnType after native conversion succeeds and before
+            // _meta/_txn commit, so an aborted conversion never mutates live _pm sidecars.
             for (int pi = 0; pi < partitionCount; pi++) {
                 if (tableWriter.getPartitionFormat(pi) != PartitionFormat.PARQUET) {
                     continue;
                 }
                 if (!hasPriorConversion && !isTargetSymbol && isLazyDecodeSupported) {
-                    tableWriter.markParquetPartitionTypeChanged(pi);
                     continue;
                 }
                 int parquetColType = tableWriter.getParquetColumnType(pi, existingColIndex);
@@ -294,7 +296,6 @@ public class ConvertOperatorImpl implements Closeable {
                     invalidatedByPrepass.setQuick(pi, true);
                     hasAnyPartitionConverted = true;
                 } else {
-                    tableWriter.markParquetPartitionTypeChanged(pi);
                     long pts = tableWriter.getPartitionTimestamp(pi);
                     LOG.debug()
                             .$("skipping parquet partition conversion [partition=").$ts(pts)

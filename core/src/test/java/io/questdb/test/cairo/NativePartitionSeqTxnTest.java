@@ -25,6 +25,7 @@
 package io.questdb.test.cairo;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ParquetMetaFileReader;
@@ -43,6 +44,7 @@ import io.questdb.cairo.wal.WalUtils;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.table.parquet.ParquetMetadataWriter;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
@@ -1694,6 +1696,122 @@ public class NativePartitionSeqTxnTest extends AbstractCairoTest {
                             "2024-01-01T00:00:00.000000Z\t101\n" +
                             "2024-01-02T00:00:00.000000Z\t102\n" +
                             "2024-01-03T00:00:00.000000Z\t3\n");
+        });
+    }
+
+    @Test
+    public void testFailedAlterColumnTypeLeavesParquetPmUnstamped() throws Exception {
+        final AtomicBoolean failNativeConvertOpen = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (failNativeConvertOpen.get()
+                        && Utf8s.containsAscii(name, "2024-01-02")
+                        && Utf8s.containsAscii(name, "x.d")) {
+                    return -1;
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00', 10), ('2024-01-02T00:00:00', 20)");
+            drainWalQueue();
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+            drainWalQueue();
+
+            final TableToken tt = engine.verifyTableName("t");
+            try (TableWriter writer = getWriter("t")) {
+                writer.getTxWriter().setPartitionRemote(0, true);
+                writer.getTxWriter().bumpPartitionTableVersion();
+                writer.commit();
+            }
+            final long origPmSeqTxn = readPmSeqTxn("t", 0);
+
+            failNativeConvertOpen.set(true);
+            try {
+                execute("ALTER TABLE t ALTER COLUMN x TYPE LONG");
+                drainWalQueue();
+            } finally {
+                failNativeConvertOpen.set(false);
+            }
+
+            Assert.assertTrue("failed ALTER must suspend the WAL table", engine.getTableSequencerAPI().isSuspended(tt));
+            Assert.assertEquals("failed ALTER must not stamp untouched parquet _pm ahead of commit", origPmSeqTxn, readPmSeqTxn("t", 0));
+            try (TableReader reader = getReader("t")) {
+                Assert.assertTrue("failed ALTER must keep REMOTE on untouched parquet partition", reader.getTxFile().isPartitionRemote(0));
+            }
+        });
+    }
+
+    @Test
+    public void testSkipWalTransactionsClearsRemoteWhenParquetPmStampedInSkippedRange() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t VALUES ('2024-01-01T00:00:00', 10), ('2024-01-02T00:00:00', 20), ('2024-01-03T00:00:00', 30)");
+            drainWalQueue();
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01', '2024-01-02'");
+            drainWalQueue();
+
+            final TableToken tt = engine.verifyTableName("t");
+            final long appliedSeqTxn;
+            final long day1Size;
+            final long day2Size;
+            final long day1Ts;
+            final long day2Ts;
+            final long day1NameTxn;
+            final long day2NameTxn;
+            final int tsType;
+            try (TableWriter writer = getWriter("t")) {
+                final TxWriter tx = writer.getTxWriter();
+                tx.setPartitionRemote(0, true);
+                tx.setPartitionRemote(1, true);
+                tx.bumpPartitionTableVersion();
+                writer.commit();
+                appliedSeqTxn = tx.getSeqTxn();
+                day1Size = tx.getPartitionParquetFileSize(0);
+                day2Size = tx.getPartitionParquetFileSize(1);
+                day1Ts = tx.getPartitionTimestampByIndex(0);
+                day2Ts = tx.getPartitionTimestampByIndex(1);
+                day1NameTxn = tx.getPartitionNameTxn(0);
+                day2NameTxn = tx.getPartitionNameTxn(1);
+                tsType = tx.getTimestampType();
+            }
+
+            // Stamp day1 inside the skipped range (applied, applied + 3] and day2 past it (e.g. foreign RO stamp).
+            try (Path p = new Path()) {
+                p.of(configuration.getDbRoot()).concat(tt);
+                int rootLen = p.size();
+                TableUtils.setPathForParquetPartitionMetadata(p, tsType, PartitionBy.DAY, day1Ts, day1NameTxn);
+                long fd1 = configuration.getFilesFacade().openRW(p.$(), CairoConfiguration.O_NONE);
+                Assert.assertTrue(fd1 >= 0);
+                try {
+                    ParquetMetadataWriter.setBaseSeqTxn(io.questdb.std.Files.toOsFd(fd1), day1Size, appliedSeqTxn + 1, true);
+                } finally {
+                    configuration.getFilesFacade().close(fd1);
+                }
+
+                p.trimTo(rootLen);
+                TableUtils.setPathForParquetPartitionMetadata(p, tsType, PartitionBy.DAY, day2Ts, day2NameTxn);
+                long fd2 = configuration.getFilesFacade().openRW(p.$(), CairoConfiguration.O_NONE);
+                Assert.assertTrue(fd2 >= 0);
+                try {
+                    ParquetMetadataWriter.setBaseSeqTxn(io.questdb.std.Files.toOsFd(fd2), day2Size, appliedSeqTxn + 50, true);
+                } finally {
+                    configuration.getFilesFacade().close(fd2);
+                }
+            }
+
+            try (TableWriter writer = getWriter("t")) {
+                writer.skipWalTransactions(appliedSeqTxn + 3);
+            }
+
+            try (TableReader reader = getReader("t")) {
+                final TxReader tx = reader.getTxFile();
+                Assert.assertEquals(appliedSeqTxn + 3, tx.getSeqTxn());
+                Assert.assertFalse("partition stamped in skipped range must clear REMOTE", tx.isPartitionRemote(0));
+                Assert.assertTrue("partition stamped past skipped range must keep REMOTE", tx.isPartitionRemote(1));
+            }
         });
     }
 

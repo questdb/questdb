@@ -1989,6 +1989,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         .put(tableToken.getTableName()).put(", column=").put(columnName)
                         .put(", partition=").put(utf8Sink).put(']');
             }
+            if (txWriter.isPartitionRemotelyServed(i)) {
+                formatPartitionForTimestamp(txWriter.getPartitionTimestampByIndex(i), -1);
+                throw CairoException.nonCritical().put("cannot invalidate remotely-served parquet partition [table=")
+                        .put(tableToken.getTableName()).put(", column=").put(columnName)
+                        .put(", partition=").put(utf8Sink).put(']');
+            }
         }
 
         ConvertOperatorImpl convertOperator = getConvertOperator();
@@ -2024,6 +2030,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
             byte existingIndexType = ColumnType.isSymbol(existingType) ? metadata.getColumnIndexType(existingColIndex) : IndexType.NONE;
             convertOperator.convertColumn(columnName, existingColIndex, existingType, existingIndexType, columnIndex, newType);
+
+            // Stamp remaining parquet partitions only after native conversion succeeds, so an
+            // aborted conversion does not mutate live _pm sidecars ahead of _meta/_txn.
+            for (int i = 0, n = txWriter.getPartitionCount(); i < n; i++) {
+                if (txWriter.isPartitionParquet(i)) {
+                    markParquetPartitionTypeChanged(i);
+                }
+            }
 
             // Column converted, add new one to _meta file and remove the existing column
             metadata.removeColumn(existingColIndex);
@@ -6050,11 +6064,24 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     public void skipWalTransactions(long seqTxn) {
+        final long appliedSeqTxn = txWriter.getSeqTxn();
         for (int i = 0, n = getPartitionCount(); i < n; i++) {
             if (isPartitionDeltaActive(i)) {
                 final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
-                if (deltaWriter != null && deltaWriter.rollback(this, i, getSeqTxn()) && !txWriter.getPartitionHasDelta(i)) {
+                if (deltaWriter != null && deltaWriter.rollback(this, i, appliedSeqTxn) && !txWriter.getPartitionHasDelta(i)) {
                     txWriter.setPartitionHasDelta(i, true);
+                    txWriter.bumpPartitionTableVersion();
+                }
+            } else if (txWriter.isPartitionParquet(i)
+                    && !txWriter.isPartitionRemotelyServed(i)
+                    && txWriter.isPartitionRemote(i)
+                    && !txWriter.getPartitionHasDelta(i)) {
+                // A failed ALTER COLUMN TYPE or PARTITION_SEAL in the skipped range may have stamped
+                // _pm before aborting while _txn kept REMOTE=true. Clear REMOTE atomically with the
+                // skipped seqTxn commit so cold storage re-uploads or dedups under that stamp.
+                final long pmSeqTxn = readParquetPartitionSeqTxnQuiet(i);
+                if (pmSeqTxn > appliedSeqTxn && pmSeqTxn <= seqTxn) {
+                    txWriter.setPartitionRemote(i, false);
                     txWriter.bumpPartitionTableVersion();
                 }
             }
@@ -19958,6 +19985,46 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             if (parquetAddr != 0) {
                 ff.munmap(parquetAddr, parquetSize, MemoryTag.MMAP_PARQUET_PARTITION_DECODER);
             }
+        }
+    }
+
+    private long readParquetPartitionSeqTxnQuiet(int partitionIndex) {
+        final long parquetFileSize = getPartitionParquetFileSize(partitionIndex);
+        if (parquetFileSize <= 0) {
+            return -1L;
+        }
+        other.trimTo(pathSize);
+        setPathForNativePartition(
+                other,
+                timestampType,
+                partitionBy,
+                txWriter.getPartitionTimestampByIndex(partitionIndex),
+                txWriter.getPartitionNameTxn(partitionIndex)
+        );
+        other.concat(PARQUET_METADATA_FILE_NAME);
+        long addr = 0;
+        long fileSize = 0;
+        try {
+            addr = ParquetMetaFileReader.openAndMapRO(ff, other.$(), parquetMetaReader);
+            if (addr == 0) {
+                return -1L;
+            }
+            fileSize = parquetMetaReader.getFileSize();
+            if (!parquetMetaReader.resolveFooter(parquetFileSize)) {
+                return -1L;
+            }
+            return parquetMetaReader.getResolvedSeqTxn();
+        } catch (CairoException e) {
+            LOG.info().$("could not read _pm seqTxn during WAL skip [path=").$(other)
+                    .$(", msg=").$safe(e.getFlyweightMessage())
+                    .I$();
+            return -1L;
+        } finally {
+            parquetMetaReader.clear();
+            if (addr != 0) {
+                ff.munmap(addr, fileSize, MemoryTag.MMAP_PARQUET_METADATA_READER);
+            }
+            other.trimTo(pathSize);
         }
     }
 
