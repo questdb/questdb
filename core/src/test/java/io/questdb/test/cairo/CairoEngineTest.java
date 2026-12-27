@@ -45,6 +45,7 @@ import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.pool.WalWriterPool;
 import io.questdb.cairo.pool.WriterPool;
 import io.questdb.cairo.pool.ex.EntryLockedException;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
@@ -557,6 +558,188 @@ public class CairoEngineTest extends AbstractCairoTest {
             }
             Assert.assertEquals(0, engine.getBusyWriterCount());
             Assert.assertEquals(0, engine.getBusyWalWriterCount());
+        });
+    }
+
+    @Test
+    public void testCtasRollbackPreservesTableAndPropagatesCairoErrorWhenPoisoned() throws Exception {
+        for (boolean legacyPlanner : new boolean[]{false, true}) {
+            node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+            node1.setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, legacyPlanner);
+            // Case 0: normal non-poisoned CTAS failure rolls back and drops the newly created table.
+            // Case 1: copyTableDataAndUnlock fails with CairoError (durability failure during insert).
+            // Case 2: sibling poisons engine and copyTableData fails with non-CairoError CairoException while reading source.
+            for (int scenario = 0; scenario < 3; scenario++) {
+                final int mode = scenario;
+                final AtomicBoolean armed = new AtomicBoolean();
+                final AtomicBoolean faultFired = new AtomicBoolean();
+                final AtomicBoolean targetDeleted = new AtomicBoolean();
+                final AtomicReference<String> targetDirRef = new AtomicReference<>();
+                final FilesFacade ff = new TestFilesFacadeImpl() {
+                    @Override
+                    public void msync(long addr, long len, boolean async) {
+                        if (mode == 1 && !async && armed.get() && isCalledFromCopyTableData() && armed.compareAndSet(true, false)) {
+                            faultFired.set(true);
+                            throw CairoException.dataSyncFailure(this, 5, "msync", "injected CTAS msync EIO");
+                        }
+                        super.msync(addr, len, async);
+                    }
+
+                    @Override
+                    public long openRW(LPSZ name, int opts) {
+                        if ((mode == 0 || mode == 2) && armed.get() && isCalledFromCopyTableData() && armed.compareAndSet(true, false)) {
+                            faultFired.set(true);
+                            if (mode == 2) {
+                                final CairoError poisoned = engine.poisonOnDataSyncFailure(
+                                        CairoException.dataSyncFailureCarry(5, "msync").put("sibling EIO during CTAS")
+                                );
+                                Assert.assertNotNull(poisoned);
+                            }
+                            throw CairoException.nonCritical().put("injected CTAS non-sync failure");
+                        }
+                        return super.openRW(name, opts);
+                    }
+
+                    @Override
+                    public boolean unlinkOrRemove(Path path, io.questdb.log.Log log) {
+                        final String dir = targetDirRef.get();
+                        if (dir != null && path.toString().contains(dir)) {
+                            targetDeleted.set(true);
+                        }
+                        return super.unlinkOrRemove(path, log);
+                    }
+
+                    private boolean isCalledFromCopyTableData() {
+                        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+                            if ("copyTableData".equals(frame.getMethodName()) || "copyTableDataAndUnlock".equals(frame.getMethodName())) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                };
+
+                assertMemoryLeak(ff, () -> {
+                    execute("CREATE TABLE IF NOT EXISTS src (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("TRUNCATE TABLE src");
+                    execute("INSERT INTO src VALUES (1, '2024-01-01T00:00:00.000000Z')");
+                    final String dstName = "ctas_dst_" + (legacyPlanner ? "legacy_" : "new_") + mode;
+                    targetDirRef.set(dstName);
+
+                    armed.set(true);
+                    try {
+                        execute("CREATE TABLE " + dstName + " AS (SELECT a, ts FROM src) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                        Assert.fail("expected CTAS failure for scenario=" + mode);
+                    } catch (CairoError expected) {
+                        Assert.assertTrue("unexpected CairoError in non-poisoned scenario=0", mode != 0);
+                        Assert.assertTrue(faultFired.get());
+                        Assert.assertTrue(engine.isDurabilityFailed());
+                        if (mode == 2) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "engine is poisoned by a failed durability barrier");
+                        } else {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                        }
+                    } catch (CairoException expected) {
+                        Assert.assertEquals("only non-poisoned scenario=0 may throw CairoException", 0, mode);
+                        Assert.assertTrue(faultFired.get());
+                        Assert.assertFalse(engine.isDurabilityFailed());
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "injected CTAS non-sync failure");
+                    } finally {
+                        armed.set(false);
+                        engine.releaseAllWriters();
+                        engine.resetDurabilityFailure();
+                    }
+
+                    if (mode == 0) {
+                        Assert.assertTrue("non-poisoned CTAS rollback must drop target directory", targetDeleted.get());
+                        Assert.assertNull(engine.getTableTokenIfExists(dstName));
+                    } else {
+                        Assert.assertFalse("poisoned CTAS rollback must not delete target directory", targetDeleted.get());
+                        final TableToken tok = engine.getTableTokenIfExists(dstName);
+                        Assert.assertNotNull("CTAS target must remain registered after poisoned rollback", tok);
+                        try (Path p = new Path()) {
+                            p.of(configuration.getDbRoot()).concat(tok).$();
+                            Assert.assertTrue("CTAS target dir must remain on disk", ff.exists(p.$()));
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    @Test
+    public void testDropOperationsFailClosedWhenDurabilityPoisoned() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_wal (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE t_nonwal (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("CREATE VIEW v_drop AS (SELECT a, ts FROM t_wal)");
+            execute("CREATE MATERIALIZED VIEW mv_drop AS (SELECT ts, count() cnt FROM t_wal SAMPLE BY 1h) PARTITION BY DAY");
+            execute("""
+                    CREATE LIVE VIEW lv_drop FLUSH EVERY 1s START FROM NOW AS
+                    SELECT ts, a, row_number() OVER w AS rn FROM t_wal
+                    WINDOW w AS (PARTITION BY a ORDER BY ts ANCHOR DAILY '00:00')
+                    """);
+            execute("CREATE TABLE t_dropped (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken droppedToken = engine.verifyTableName("t_dropped");
+            execute("DROP TABLE t_dropped");
+            drainViewQueue();
+
+            final TableToken walToken = engine.verifyTableName("t_wal");
+            final TableToken nonWalToken = engine.verifyTableName("t_nonwal");
+            final TableToken viewToken = engine.verifyTableName("v_drop");
+            final TableToken matViewToken = engine.verifyTableName("mv_drop");
+            final TableToken liveViewToken = engine.verifyTableName("lv_drop");
+
+            final CairoError poisoned = engine.poisonOnDataSyncFailure(
+                    CairoException.dataSyncFailureCarry(5, "fsync").put("injected drop EIO")
+            );
+            Assert.assertNotNull(poisoned);
+            try (Path path = new Path()) {
+                // Direct engine dropTableOrViewOrMatView refuses every kind + beats verifyTableToken on dropped token.
+                for (TableToken tok : new TableToken[]{walToken, nonWalToken, viewToken, matViewToken, liveViewToken, droppedToken}) {
+                    assertDurabilityPoisonedAction(() -> engine.dropTableOrViewOrMatView(path, tok));
+                }
+                // Direct engine dropLiveView refuses before writing _lv.drop sentinel, mutating registry, or validating kind.
+                assertDurabilityPoisonedAction(() -> engine.dropLiveView("lv_drop", AllowAllSecurityContext.INSTANCE));
+                assertDurabilityPoisonedAction(() -> engine.dropLiveView("t_wal", AllowAllSecurityContext.INSTANCE));
+                assertDurabilityPoisonedAction(() -> engine.dropLiveView("does_not_exist", AllowAllSecurityContext.INSTANCE));
+
+                // SQL DROP statements all fail closed with CairoError.
+                assertDurabilityPoisonedAction(() -> execute("DROP TABLE t_wal"));
+                assertDurabilityPoisonedAction(() -> execute("DROP TABLE t_nonwal"));
+                assertDurabilityPoisonedAction(() -> execute("DROP VIEW v_drop"));
+                assertDurabilityPoisonedAction(() -> execute("DROP MATERIALIZED VIEW mv_drop"));
+                assertDurabilityPoisonedAction(() -> execute("DROP LIVE VIEW lv_drop"));
+                assertDurabilityPoisonedAction(() -> execute("DROP ALL TABLES"));
+
+                // Nothing was dropped, marked dropped, unregistered, or stamped with _lv.drop on disk.
+                for (TableToken tok : new TableToken[]{walToken, nonWalToken, viewToken, matViewToken, liveViewToken}) {
+                    Assert.assertFalse("must not be marked dropped: " + tok, engine.isTableDropped(tok));
+                    Assert.assertEquals(tok, engine.getTableTokenIfExists(tok.getTableName()));
+                    path.of(configuration.getDbRoot()).concat(tok).$();
+                    Assert.assertTrue("directory must still exist: " + tok, configuration.getFilesFacade().exists(path.$()));
+                }
+                Assert.assertNotNull(engine.getLiveViewRegistry().getViewInstance("lv_drop"));
+                Assert.assertFalse(
+                        "_lv.drop sentinel must not be written when poisoned",
+                        TableUtils.isLiveViewDropSentinelFileExists(configuration, path, liveViewToken.getDirName())
+                );
+            } finally {
+                engine.resetDurabilityFailure();
+            }
+
+            // Positive control after reset: drops succeed normally.
+            execute("DROP LIVE VIEW lv_drop");
+            execute("DROP MATERIALIZED VIEW mv_drop");
+            execute("DROP VIEW v_drop");
+            execute("DROP TABLE t_nonwal");
+            execute("DROP TABLE t_wal");
+            Assert.assertNull(engine.getTableTokenIfExists("t_wal"));
+            Assert.assertNull(engine.getTableTokenIfExists("t_nonwal"));
+            Assert.assertNull(engine.getTableTokenIfExists("v_drop"));
+            Assert.assertNull(engine.getTableTokenIfExists("mv_drop"));
+            Assert.assertNull(engine.getTableTokenIfExists("lv_drop"));
         });
     }
 
@@ -1731,6 +1914,15 @@ public class CairoEngineTest extends AbstractCairoTest {
                         1\t2024-01-01T00:00:00.000000Z
                         2\t2024-01-02T00:00:00.000000Z
                         """);
+    }
+
+    private static void assertDurabilityPoisonedAction(TestUtils.LeakProneCode action) throws Exception {
+        try {
+            action.run();
+            Assert.fail("expected CairoError on durability-poisoned engine");
+        } catch (CairoError expected) {
+            TestUtils.assertContains(expected.getMessage(), "engine is poisoned by a failed durability barrier");
+        }
     }
 
     private void assertReader(CairoEngine engine, TableToken name) {

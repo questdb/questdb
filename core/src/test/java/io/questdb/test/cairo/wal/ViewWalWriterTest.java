@@ -27,6 +27,7 @@ package io.questdb.test.cairo.wal;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.file.BlockFileWriter;
@@ -35,7 +36,9 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
 import io.questdb.cairo.wal.DefaultWalListener;
+import io.questdb.cairo.wal.LocalDurabilityPolicy;
 import io.questdb.cairo.wal.ViewWalWriter;
+import io.questdb.cairo.wal.WalDirectoryPolicy;
 import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalEventReader;
 import io.questdb.cairo.wal.WalListener;
@@ -44,6 +47,7 @@ import io.questdb.cairo.wal.WalTxnType;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.LowerCaseCharSequenceObjHashMap;
+import io.questdb.std.Os;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
@@ -51,7 +55,11 @@ import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Test;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static org.junit.Assert.*;
@@ -166,6 +174,185 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                 engine.setWalListener(prevListener);
             }
         });
+    }
+
+    @Test
+    public void testCloseSkipsTruncateWhenDurabilityPoisoned() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicBoolean failTruncate = new AtomicBoolean();
+        final AtomicInteger truncateCalls = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean truncate(long fd, long size) {
+                if (failTruncate.get()) {
+                    truncateCalls.incrementAndGet();
+                }
+                return super.truncate(fd, size);
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            execute("create table base_table (id int, name string)");
+            execute("create view test_view as select * from base_table");
+            final TableToken viewToken = engine.verifyTableName("test_view");
+
+            final ViewWalWriter writer = new ViewWalWriter(
+                    configuration,
+                    viewToken,
+                    engine.getTableSequencerAPI(),
+                    DefaultWalDirectoryPolicy.INSTANCE,
+                    engine.getWalLocker()
+            );
+            final int walId = writer.getWalId();
+            writer.replaceViewDefinition("select * from base_table where id > 1", getDependencies(), ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+
+            final CairoError poisoned = engine.poisonOnDataSyncFailure(
+                    CairoException.dataSyncFailureCarry(5, "fsync").put("sibling EIO")
+            );
+            assertNotNull(poisoned);
+            failTruncate.set(true);
+            try {
+                writer.close();
+                assertEquals("close on a durability-poisoned engine must skip truncate", 0, truncateCalls.get());
+                // WAL lock must be released despite skipping truncate.
+                engine.getWalLocker().lockWriter(viewToken, walId, 0);
+                engine.getWalLocker().unlockWriter(viewToken, walId);
+            } finally {
+                failTruncate.set(false);
+                engine.resetDurabilityFailure();
+            }
+            // Positive control: walDirectoryPolicy.truncateFilesOnClose() == false skips truncate on healthy close.
+            final WalDirectoryPolicy noTruncatePolicy = new DefaultWalDirectoryPolicy() {
+                @Override
+                public boolean truncateFilesOnClose() {
+                    return false;
+                }
+            };
+            failTruncate.set(true);
+            truncateCalls.set(0);
+            try (ViewWalWriter noTruncWriter = new ViewWalWriter(
+                    configuration,
+                    viewToken,
+                    engine.getTableSequencerAPI(),
+                    noTruncatePolicy,
+                    engine.getWalLocker()
+            )) {
+                noTruncWriter.replaceViewDefinition("select * from base_table where id > 2", getDependencies(), ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+            } finally {
+                failTruncate.set(false);
+            }
+            assertEquals("truncateFilesOnClose()==false must skip truncate", 0, truncateCalls.get());
+        });
+    }
+
+    @Test
+    public void testConstructorDataSyncFailureConvertsToCairoErrorAndBeatsConcurrentDrop() throws Exception {
+        // Test SYNC, ADAPTIVE (ALWAYS_ON, W>0 and W=0), ADAPTIVE (REPLICA_SKIP), ASYNC, and NOSYNC.
+        assertConstructorSyncFailure("sync", LocalDurabilityPolicy.ALWAYS_ON, true, false);
+        assertConstructorSyncFailure("adaptive", LocalDurabilityPolicy.ALWAYS_ON, true, false);
+        setProperty(PropertyKey.CAIRO_ADAPTIVE_COMMIT_GROUP_WINDOW, 0);
+        try {
+            assertConstructorSyncFailure("adaptive", LocalDurabilityPolicy.ALWAYS_ON, true, false);
+        } finally {
+            setProperty(PropertyKey.CAIRO_ADAPTIVE_COMMIT_GROUP_WINDOW, 1000);
+        }
+        assertConstructorSyncFailure("adaptive", LocalDurabilityPolicy.REPLICA_SKIP, false, false);
+        assertConstructorSyncFailure("async", LocalDurabilityPolicy.ALWAYS_ON, false, false);
+        assertConstructorSyncFailure("nosync", LocalDurabilityPolicy.ALWAYS_ON, false, false);
+        // Concurrent drop during ViewWalWriter.<init> must not mask fatal CairoError as tableDropped/viewDoesNotExist.
+        assertConstructorSyncFailure("sync", LocalDurabilityPolicy.ALWAYS_ON, true, true);
+        assertConstructorSyncFailure("adaptive", LocalDurabilityPolicy.ALWAYS_ON, true, true);
+    }
+
+    @Test
+    public void testConstructorDataSyncFailurePreservesCairoErrorWhenDoCloseAlsoThrows() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        final AtomicBoolean failMsync = new AtomicBoolean();
+        final AtomicBoolean failRollback = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async && isCalledFrom("openNewSegment") && failMsync.compareAndSet(true, false)) {
+                    throw CairoException.dataSyncFailure(this, 5, "msync", "injected ctor msync EIO");
+                }
+                super.msync(addr, len, async);
+            }
+        };
+        final WalDirectoryPolicy policy = new DefaultWalDirectoryPolicy() {
+            @Override
+            public void rollbackDirectory(Path path) {
+                if (failRollback.compareAndSet(true, false)) {
+                    throw CairoException.critical(0).put("injected rollback failure");
+                }
+            }
+        };
+
+        assertMemoryLeak(ff, () -> {
+            execute("create table base_table (id int, name string)");
+            execute("create view test_view as select * from base_table");
+            final TableToken viewToken = engine.verifyTableName("test_view");
+
+            // Case 1: fatal data-sync failure + secondary doClose failure => CairoError wins with suppressed cleanup error.
+            failMsync.set(true);
+            failRollback.set(true);
+            try {
+                new ViewWalWriter(
+                        configuration,
+                        viewToken,
+                        engine.getTableSequencerAPI(),
+                        policy,
+                        engine.getWalLocker()
+                );
+                fail("expected CairoError");
+            } catch (CairoError e) {
+                assertTrue(CairoException.isDataSyncFailure(e));
+                assertTrue(engine.isDurabilityFailed());
+                assertEquals(1, e.getSuppressed().length);
+                TestUtils.assertContains(e.getSuppressed()[0].getMessage(), "injected rollback failure");
+            } finally {
+                failMsync.set(false);
+                failRollback.set(false);
+                engine.resetDurabilityFailure();
+            }
+
+            // Case 2: non-sync constructor error + doClose failure => cleanup error propagates without poisoning engine.
+            final AtomicBoolean failMkdir = new AtomicBoolean(true);
+            final WalDirectoryPolicy failingInitAndRollback = new DefaultWalDirectoryPolicy() {
+                @Override
+                public void initDirectory(Path path, TableToken tableToken) {
+                    if (failMkdir.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected non-sync init failure");
+                    }
+                }
+
+                @Override
+                public void rollbackDirectory(Path path) {
+                    throw CairoException.critical(0).put("injected non-sync rollback failure");
+                }
+            };
+            try {
+                new ViewWalWriter(
+                        configuration,
+                        viewToken,
+                        engine.getTableSequencerAPI(),
+                        failingInitAndRollback,
+                        engine.getWalLocker()
+                );
+                fail("expected CairoException");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "injected non-sync rollback failure");
+                assertFalse(engine.isDurabilityFailed());
+            }
+        });
+    }
+
+    @Test
+    public void testReplaceViewDefinitionAndRollSegmentConvertFatalDataSyncFailure() throws Exception {
+        assertReplaceAndRollSyncFailure("sync", LocalDurabilityPolicy.ALWAYS_ON, true);
+        assertReplaceAndRollSyncFailure("adaptive", LocalDurabilityPolicy.ALWAYS_ON, true);
+        assertReplaceAndRollSyncFailure("adaptive", LocalDurabilityPolicy.REPLICA_SKIP, false);
+        assertReplaceAndRollSyncFailure("async", LocalDurabilityPolicy.ALWAYS_ON, false);
+        assertReplaceAndRollSyncFailure("nosync", LocalDurabilityPolicy.ALWAYS_ON, false);
     }
 
     @Test
@@ -928,5 +1115,349 @@ public class ViewWalWriterTest extends AbstractCairoTest {
         }
         walLocker.lockWriter(viewToken, walId, 0);
         walLocker.unlockWriter(viewToken, walId);
+    }
+
+    private void assertConstructorSyncFailure(
+            String commitMode,
+            LocalDurabilityPolicy durabilityPolicy,
+            boolean expectFatal,
+            boolean dropViewConcurrently
+    ) throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, commitMode);
+        final int mode = CommitMode.fromString(commitMode);
+        final boolean expectMsync = mode == CommitMode.SYNC
+                || (mode == CommitMode.ADAPTIVE && configuration.getAdaptiveCommitGroupWindowUs() == 0);
+        final boolean expectDirFsync = !Os.isWindows() && mode != CommitMode.NOSYNC;
+        final boolean expectParentDirFsync = !Os.isWindows() && CommitMode.isPowerLossDurable(mode);
+
+        // 0 = msync in openNewSegment, 1 = fsyncAndClose on segment dir, 2 = fsyncSegmentDirEntries,
+        // 3 = msync in getNextWalId (super WalWriterBase.<init>)
+        for (int site = 0; site < 4; site++) {
+            final boolean expectFault = switch (site) {
+                case 0 -> expectMsync;
+                case 1 -> expectDirFsync;
+                case 2 -> expectParentDirFsync;
+                case 3 -> mode != CommitMode.NOSYNC;
+                default -> false;
+            };
+            if (site == 0 && !expectMsync && dropViewConcurrently) {
+                continue;
+            }
+            if (site == 1 && !expectDirFsync) {
+                continue;
+            }
+            if (site == 2 && !expectParentDirFsync) {
+                continue;
+            }
+            if (site == 3 && !expectFault && dropViewConcurrently) {
+                continue;
+            }
+            final int faultSite = site;
+            final String suffix = commitMode + "_"
+                    + (durabilityPolicy == LocalDurabilityPolicy.ALWAYS_ON ? "on" : "skip") + "_"
+                    + configuration.getAdaptiveCommitGroupWindowUs() + "_"
+                    + site + "_" + dropViewConcurrently;
+            final String baseTableName = "base_" + suffix;
+            final String viewName = "view_" + suffix;
+            final AtomicBoolean armed = new AtomicBoolean();
+            final AtomicInteger faultHits = new AtomicInteger();
+            final AtomicInteger fsyncCalls = new AtomicInteger();
+            final AtomicBoolean doDrop = new AtomicBoolean(dropViewConcurrently);
+            final AtomicReference<Thread> dropperThread = new AtomicReference<>();
+            final AtomicReference<Throwable> dropperError = new AtomicReference<>();
+            final FilesFacade ff = new TestFilesFacadeImpl() {
+                @Override
+                public void fsyncAndClose(long fd) {
+                    if (armed.get() && (faultSite == 1 || faultSite == 2) && isCalledFrom("openNewSegment")) {
+                        final int hit = fsyncCalls.incrementAndGet();
+                        if ((faultSite == 1 && hit == 1) || (faultSite == 2 && hit == 2)) {
+                            armed.set(false);
+                            faultHits.incrementAndGet();
+                            super.close(fd);
+                            if (doDrop.compareAndSet(true, false)) {
+                                dropViewBeforePoison();
+                            }
+                            throw CairoException.dataSyncFailure(this, 5, "fsyncAndClose", "injected ctor fsync EIO");
+                        }
+                    }
+                    super.fsyncAndClose(fd);
+                }
+
+                @Override
+                public void msync(long addr, long len, boolean async) {
+                    if (armed.get()) {
+                        final boolean match = (faultSite == 0 && isCalledFrom("openNewSegment"))
+                                || (faultSite == 3 && isCalledFrom("getNextWalId"));
+                        if (match) {
+                            armed.set(false);
+                            faultHits.incrementAndGet();
+                            if (doDrop.compareAndSet(true, false)) {
+                                dropViewBeforePoison();
+                            }
+                            throw CairoException.dataSyncFailure(this, 5, "msync", "injected ctor msync EIO");
+                        }
+                    }
+                    super.msync(addr, len, async);
+                }
+
+                private void dropViewBeforePoison() {
+                    final TableToken token = engine.verifyTableName(viewName);
+                    if (faultSite == 3) {
+                        // getNextWalId holds the sequencer read lock on this thread, so drop on a second thread:
+                        // notifyDropped runs before tableSequencerAPI.dropTable blocks on the sequencer write lock.
+                        final CountDownLatch started = new CountDownLatch(1);
+                        final Thread t = new Thread(() -> {
+                            started.countDown();
+                            try (Path dropPath = new Path()) {
+                                engine.dropTableOrViewOrMatView(dropPath, token);
+                            } catch (Throwable th) {
+                                dropperError.set(th);
+                            }
+                        }, "view-dropper");
+                        dropperThread.set(t);
+                        t.start();
+                        try {
+                            assertTrue(started.await(5, TimeUnit.SECONDS));
+                            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                            while (!engine.isTableDropped(token) && System.nanoTime() < deadline) {
+                                Thread.yield();
+                            }
+                            assertTrue("concurrent drop must mark view dropped before EIO", engine.isTableDropped(token));
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(ie);
+                        }
+                    } else {
+                        try (Path dropPath = new Path()) {
+                            engine.dropTableOrViewOrMatView(dropPath, token);
+                        }
+                    }
+                }
+            };
+
+            assertMemoryLeak(ff, () -> {
+                engine.setLocalDurabilityPolicy(durabilityPolicy);
+                try {
+                    execute("create table " + baseTableName + " (id int, name string)");
+                    execute("create view " + viewName + " as select * from " + baseTableName);
+                    final TableToken viewToken = engine.verifyTableName(viewName);
+
+                    armed.set(true);
+                    try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                        assertFalse("expected fault at site=" + faultSite + " mode=" + commitMode, expectFault);
+                        assertNotNull(writer);
+                    } catch (CairoError e) {
+                        assertTrue("unexpected CairoError in mode=" + commitMode + " policy=" + durabilityPolicy, expectFatal);
+                        assertTrue(CairoException.isDataSyncFailure(e));
+                        assertTrue(engine.isDurabilityFailed());
+                    } catch (CairoException e) {
+                        assertFalse("expected CairoError, got CairoException in mode=" + commitMode + ": " + e, expectFatal);
+                        assertFalse(engine.isDurabilityFailed());
+                    } finally {
+                        armed.set(false);
+                        final Thread t = dropperThread.get();
+                        if (t != null) {
+                            t.join(10_000);
+                            assertFalse("concurrent dropper thread must finish", t.isAlive());
+                        }
+                        if (dropperError.get() != null) {
+                            fail("concurrent dropper threw: " + dropperError.get());
+                        }
+                        engine.resetDurabilityFailure();
+                    }
+                    assertEquals(expectFault ? 1 : 0, faultHits.get());
+
+                    // Positive control after reset (when view was not dropped): writer acquires and commits cleanly.
+                    if (!dropViewConcurrently) {
+                        try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                            assertTrue(writer.replaceViewDefinition(
+                                    "select id from " + baseTableName,
+                                    getDependencies(),
+                                    ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION
+                            ) >= 1);
+                        }
+                    }
+                } finally {
+                    engine.setLocalDurabilityPolicy(LocalDurabilityPolicy.ALWAYS_ON);
+                    engine.resetDurabilityFailure();
+                }
+            });
+        }
+    }
+
+    private void assertReplaceAndRollSyncFailure(
+            String commitMode,
+            LocalDurabilityPolicy durabilityPolicy,
+            boolean expectFatal
+    ) throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, commitMode);
+        final int mode = CommitMode.fromString(commitMode);
+        final boolean expectMsync = mode == CommitMode.SYNC
+                || (mode == CommitMode.ADAPTIVE && configuration.getAdaptiveCommitGroupWindowUs() == 0);
+        final boolean expectDirFsync = !Os.isWindows() && mode != CommitMode.NOSYNC;
+        final boolean expectBarrierFsync = mode == CommitMode.ADAPTIVE;
+
+        // 0 = replaceViewDefinition syncIfRequired msync (or barrierFsync in adaptive W>0),
+        // 1 = rollSegment msync, 2 = rollSegment fsyncAndClose,
+        // 3 = replaceViewDefinition triggering automatic rollSegment rollover (msync/fsyncAndClose)
+        for (int site = 0; site < 4; site++) {
+            final boolean expectFault = switch (site) {
+                case 0 -> expectMsync || expectBarrierFsync;
+                case 1 -> expectMsync;
+                case 2 -> expectDirFsync;
+                case 3 -> expectMsync || expectDirFsync;
+                default -> false;
+            };
+            if (site == 2 && !expectDirFsync) {
+                continue;
+            }
+            final int faultSite = site;
+            final String suffix = commitMode + "_" + (durabilityPolicy == LocalDurabilityPolicy.ALWAYS_ON ? "on" : "skip") + "_" + site;
+            final String baseTableName = "rbase_" + suffix;
+            final String viewName = "rview_" + suffix;
+            final AtomicBoolean armed = new AtomicBoolean();
+            final AtomicInteger faultHits = new AtomicInteger();
+            final AtomicBoolean trackTruncate = new AtomicBoolean();
+            final AtomicInteger truncateCalls = new AtomicInteger();
+            final FilesFacade ff = new TestFilesFacadeImpl() {
+                @Override
+                public void barrierFsync(long fd) {
+                    if (armed.get() && faultSite == 0 && isCalledFrom("replaceViewDefinition")) {
+                        armed.set(false);
+                        faultHits.incrementAndGet();
+                        throw CairoException.dataSyncFailure(this, 5, "fdatasync", "injected replace barrierFsync EIO");
+                    }
+                    super.barrierFsync(fd);
+                }
+
+                @Override
+                public void fsyncAndClose(long fd) {
+                    if (armed.get() && ((faultSite == 2 && isCalledFrom("rollSegment"))
+                            || (faultSite == 3 && isCalledFrom("rollSegment") && isCalledFrom("replaceViewDefinition")))) {
+                        armed.set(false);
+                        faultHits.incrementAndGet();
+                        super.close(fd);
+                        throw CairoException.dataSyncFailure(this, 5, "fsyncAndClose", "injected rollSegment fsync EIO");
+                    }
+                    super.fsyncAndClose(fd);
+                }
+
+                @Override
+                public void msync(long addr, long len, boolean async) {
+                    if (armed.get()) {
+                        final boolean match = switch (faultSite) {
+                            case 0 -> isCalledFrom("syncIfRequired") && !isCalledFrom("openNewSegment");
+                            case 1 -> isCalledFrom("rollSegment");
+                            case 3 -> isCalledFrom("rollSegment") && isCalledFrom("replaceViewDefinition");
+                            default -> false;
+                        };
+                        if (match) {
+                            armed.set(false);
+                            faultHits.incrementAndGet();
+                            throw CairoException.dataSyncFailure(this, 5, "msync", "injected replace/roll msync EIO");
+                        }
+                    }
+                    super.msync(addr, len, async);
+                }
+
+                @Override
+                public boolean truncate(long fd, long size) {
+                    if (trackTruncate.get()) {
+                        truncateCalls.incrementAndGet();
+                    }
+                    return super.truncate(fd, size);
+                }
+            };
+
+            if (faultSite == 3) {
+                setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_SIZE, 1024);
+            } else {
+                setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_SIZE, 0);
+            }
+            try {
+                assertMemoryLeak(ff, () -> {
+                    engine.setLocalDurabilityPolicy(durabilityPolicy);
+                    try {
+                        execute("create table " + baseTableName + " (id int, name string)");
+                        execute("create view " + viewName + " as select * from " + baseTableName);
+                        final TableToken viewToken = engine.verifyTableName(viewName);
+
+                        ViewWalWriter captured = null;
+                        try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                            captured = writer;
+                            if (faultSite == 3) {
+                                // Exceed 1024-byte rollover threshold so the next replaceViewDefinition calls rollSegment().
+                                final StringBuilder largeSql = new StringBuilder("select id from ").append(baseTableName).append(" where id in (");
+                                for (int i = 0; i < 400; i++) {
+                                    if (i > 0) {
+                                        largeSql.append(", ");
+                                    }
+                                    largeSql.append(i);
+                                }
+                                largeSql.append(')');
+                                writer.replaceViewDefinition(
+                                        largeSql.toString(),
+                                        getDependencies(),
+                                        ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION
+                                );
+                            }
+                            armed.set(true);
+                            if (faultSite == 1 || faultSite == 2) {
+                                writer.rollSegment();
+                            } else {
+                                writer.replaceViewDefinition(
+                                        "select id from " + baseTableName + " where id > 200",
+                                        getDependencies(),
+                                        ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION
+                                );
+                            }
+                            assertFalse("expected fault at site=" + faultSite + " mode=" + commitMode, expectFault);
+                        } catch (CairoError e) {
+                            assertTrue("unexpected CairoError in mode=" + commitMode + " policy=" + durabilityPolicy, expectFatal);
+                            assertTrue(CairoException.isDataSyncFailure(e));
+                            assertTrue(engine.isDurabilityFailed());
+                            assertNotNull(captured);
+                            assertTrue("writer must be distressed after fatal failure", captured.isDistressed());
+                            trackTruncate.set(true);
+                        } catch (CairoException e) {
+                            assertFalse("expected CairoError, got CairoException in mode=" + commitMode + ": " + e, expectFatal);
+                            assertFalse(engine.isDurabilityFailed());
+                            assertNotNull(captured);
+                            assertTrue("writer must be distressed after failure", captured.isDistressed());
+                        } finally {
+                            armed.set(false);
+                            trackTruncate.set(false);
+                            engine.resetDurabilityFailure();
+                        }
+
+                        assertEquals(expectFault ? 1 : 0, faultHits.get());
+                        assertEquals("distressed writer close must not truncate", 0, truncateCalls.get());
+
+                        // Positive control: a fresh writer works after recovery/reset.
+                        try (ViewWalWriter writer = engine.getViewWalWriter(viewToken)) {
+                            assertTrue(writer.replaceViewDefinition(
+                                    "select name from " + baseTableName,
+                                    getDependencies(),
+                                    ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION
+                            ) >= 1);
+                        }
+                    } finally {
+                        engine.setLocalDurabilityPolicy(LocalDurabilityPolicy.ALWAYS_ON);
+                        engine.resetDurabilityFailure();
+                    }
+                });
+            } finally {
+                setProperty(PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_SIZE, 0);
+            }
+        }
+    }
+
+    private static boolean isCalledFrom(String methodName) {
+        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+            if (methodName.equals(frame.getMethodName())) {
+                return true;
+            }
+        }
+        return false;
     }
 }

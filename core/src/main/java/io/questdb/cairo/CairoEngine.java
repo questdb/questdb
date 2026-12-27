@@ -2324,6 +2324,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public void dropLiveView(CharSequence name, SecurityContext securityContext) {
+        throwIfDurabilityFailed();
         // Stamp the _lv.drop sentinel before tearing anything down. A crash
         // between any of the steps below leaves a queryable-but-no-longer-
         // registered LV directory; the sentinel lets the startup loader tell
@@ -2426,6 +2427,7 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public void dropTableOrViewOrMatView(@Transient Path path, TableToken tableToken) {
+        throwIfDurabilityFailed();
         verifyTableToken(tableToken);
         if (tableToken.isWal()) {
             if (notifyDropped(tableToken)) {

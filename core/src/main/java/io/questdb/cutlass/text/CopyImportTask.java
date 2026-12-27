@@ -109,6 +109,7 @@ public class CopyImportTask {
     private final PhaseUpdateSymbolKeys phaseUpdateSymbolKeys = new PhaseUpdateSymbolKeys();
     private int chunkIndex;
     private @Nullable ExecutionCircuitBreaker circuitBreaker;
+    private @Nullable Throwable error;
     private @Nullable CharSequence errorMessage;
     private byte phase;
     private byte status;
@@ -122,6 +123,8 @@ public class CopyImportTask {
     }
 
     public void clear() {
+        this.error = null;
+        this.errorMessage = null;
         if (phase == PHASE_BOUNDARY_CHECK) {
             phaseBoundaryCheck.clear();
         } else if (phase == PHASE_INDEXING) {
@@ -149,6 +152,10 @@ public class CopyImportTask {
 
     public PhaseBoundaryCheck getCountQuotesPhase() {
         return phaseBoundaryCheck;
+    }
+
+    public @Nullable Throwable getError() {
+        return error;
     }
 
     public @Nullable CharSequence getErrorMessage() {
@@ -292,6 +299,7 @@ public class CopyImportTask {
             LOG.debug().$("starting [phase=").$(getPhaseName(phase)).$(",index=").$(chunkIndex).I$();
 
             this.status = STATUS_STARTED;
+            this.error = null;
             this.errorMessage = null;
 
             throwIfCancelled();
@@ -324,6 +332,7 @@ public class CopyImportTask {
                     .$(", ex=").$(t)
                     .I$();
             this.status = STATUS_FAILED;
+            this.error = t;
             this.errorMessage = Misc.getMessageOrClassName(t);
             return false;
         }

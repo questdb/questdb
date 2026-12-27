@@ -25,6 +25,7 @@
 package io.questdb.cairo.wal;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.TableToken;
@@ -75,7 +76,24 @@ public class ViewWalWriter extends WalWriterBase {
 
             openNewSegment();
         } catch (Throwable e) {
-            doClose(false);
+            CairoError fatal = null;
+            if (sequencer.isDataSyncFailureFatal(e)) {
+                distressed = true;
+                // Poison now, throw after doClose(): fail-stop must not strand the WAL lock, fds and memory.
+                fatal = sequencer.poisonOnDataSyncFailure(e);
+            }
+            try {
+                doClose(false);
+            } catch (Throwable closeEx) {
+                if (fatal != null) {
+                    fatal.addSuppressed(closeEx);
+                    throw fatal;
+                }
+                throw closeEx;
+            }
+            if (fatal != null) {
+                throw fatal;
+            }
             throw e;
         }
     }
@@ -90,7 +108,7 @@ public class ViewWalWriter extends WalWriterBase {
     @Override
     public void close() {
         if (open) {
-            doClose(walDirectoryPolicy.truncateFilesOnClose());
+            doClose(!distressed && !sequencer.isDurabilityFailed() && walDirectoryPolicy.truncateFilesOnClose());
         }
     }
 
@@ -119,6 +137,7 @@ public class ViewWalWriter extends WalWriterBase {
             return seqTxn;
         } catch (Throwable th) {
             distressed = true;
+            sequencer.handleDataSyncFailure(th);
             throw th;
         }
     }
@@ -128,6 +147,7 @@ public class ViewWalWriter extends WalWriterBase {
             openNewSegment();
         } catch (Throwable e) {
             distressed = true;
+            sequencer.handleDataSyncFailure(e);
             throw e;
         }
     }
@@ -198,22 +218,16 @@ public class ViewWalWriter extends WalWriterBase {
     }
 
     private long getSequencerTxn() {
-        try {
-            long seqTxn = nextSeqTxn(0L, Long.MAX_VALUE, -1L, 0L);
-            assert seqTxn != NO_TXN;
-            // Group commit leaves the log's flush to a batch that only table WAL writers run.
-            // Local view commits keep the configured grade; the object store does not hold them.
-            if (configuration.getCommitMode() == CommitMode.ADAPTIVE && configuration.getAdaptiveCommitGroupWindowUs() > 0) {
-                final SeqTxnTracker tracker = sequencer.getTxnTracker(tableToken);
-                final long orphanSweepMark = tracker.snapshotOrphanSweepMark();
-                tracker.markWriterDurable(walId, orphanSweepMark, sequencer.fdatasyncTxnLog(tableToken));
-            }
-            return lastSeqTxn = seqTxn;
-        } catch (CairoException e) {
-            // The log is flushed in the append or right after it. A failed flush stops the engine, as on the commit path.
-            sequencer.handleDataSyncFailure(e);
-            throw e;
+        long seqTxn = nextSeqTxn(0L, Long.MAX_VALUE, -1L, 0L);
+        assert seqTxn != NO_TXN;
+        // Group commit leaves the log's flush to a batch that only table WAL writers run.
+        // Local view commits keep the configured grade; the object store does not hold them.
+        if (configuration.getCommitMode() == CommitMode.ADAPTIVE && configuration.getAdaptiveCommitGroupWindowUs() > 0) {
+            final SeqTxnTracker tracker = sequencer.getTxnTracker(tableToken);
+            final long orphanSweepMark = tracker.snapshotOrphanSweepMark();
+            tracker.markWriterDurable(walId, orphanSweepMark, sequencer.fdatasyncTxnLog(tableToken));
         }
+        return lastSeqTxn = seqTxn;
     }
 
     private void mayRollSegmentOnNextRow() {

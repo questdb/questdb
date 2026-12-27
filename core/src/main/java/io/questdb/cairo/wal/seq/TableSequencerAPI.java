@@ -281,6 +281,9 @@ public class TableSequencerAPI implements QuietCloseable {
                 tableSequencer.unlockRead();
             }
             return walId;
+        } catch (Throwable th) {
+            handleDataSyncFailure(th);
+            throw th;
         }
     }
 
