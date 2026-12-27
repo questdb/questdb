@@ -1301,17 +1301,7 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                     final TableToken sqlOldToken = localEngine.verifyTableName("t_sql_old");
 
                     // Pad tables.d.0 close to the next page boundary so the next rename requires an extend().
-                    final long pageSize = ff.getPageSize();
-                    int padIdx = 0;
-                    while (true) {
-                        final long curLen = readTablesDHeader(localConfig, ff);
-                        final long rem = pageSize - (curLen % pageSize);
-                        if (rem < 220) {
-                            break;
-                        }
-                        Assert.assertTrue("unexpectedly large tables.d page size", padIdx < 200);
-                        localEngine.execute("create table pad_" + padIdx++ + " (ts timestamp, x int) timestamp(ts) partition by day wal");
-                    }
+                    padTablesDNearPageBoundary(localEngine, localConfig, ff);
 
                     final long headerBefore = readTablesDHeader(localConfig, ff);
                     failTablesDAlloc.set(true);
@@ -1580,16 +1570,7 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                 localEngine.execute("drop table t_swap_target_long_dir_to_cross_page_boundary");
 
                 // Pad tables.d.0 close to the page boundary.
-                final long pageSize = ff.getPageSize();
-                int padIdx = 0;
-                while (true) {
-                    final long curLen = readTablesDHeader(localConfig, ff);
-                    if (pageSize - (curLen % pageSize) < 220) {
-                        break;
-                    }
-                    Assert.assertTrue("unexpectedly large tables.d page size", padIdx < 200);
-                    localEngine.execute("create table swap_pad_" + padIdx++ + " (ts timestamp, x int) timestamp(ts) partition by day wal");
-                }
+                padTablesDNearPageBoundary(localEngine, localConfig, ff);
 
                 // 1. ENOSPC during swapTable must roll back cleanly without advancing tables.d offset 0.
                 final long headerBefore = readTablesDHeader(localConfig, ff);
@@ -1752,6 +1733,37 @@ public class TableNameRegistryTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    private static void padTablesDNearPageBoundary(CairoEngine localEngine, CairoConfiguration cfg, FilesFacade ff) throws Exception {
+        // Use a single table renamed back and forth so padding works quickly on any OS page size
+        // (4 KiB Linux, 16 KiB Apple Silicon macOS, 64 KiB Windows dwAllocationGranularity) without
+        // creating hundreds of table directories on disk.
+        localEngine.execute("create table t_pad (ts timestamp, x int) timestamp(ts) partition by day wal");
+        TableToken padToken = localEngine.verifyTableName("t_pad");
+        final long pageSize = ff.getPageSize();
+        final String longNameA = "pad_a_" + "a".repeat(94);
+        final String longNameB = "pad_b_" + "b".repeat(94);
+        boolean toggle = false;
+        while (true) {
+            final long curLen = readTablesDHeader(cfg, ff);
+            final long rem = pageSize - (curLen % pageSize);
+            if (rem < 218) {
+                return;
+            }
+            String nextName;
+            if (rem > 1000) {
+                nextName = toggle ? longNameA : longNameB;
+            } else {
+                nextName = toggle ? "p0" : "p1";
+            }
+            toggle = !toggle;
+            if (Chars.equals(padToken.getTableName(), nextName)) {
+                nextName = rem > 1000 ? (toggle ? longNameA : longNameB) : (toggle ? "p0" : "p1");
+                toggle = !toggle;
+            }
+            padToken = localEngine.getTableNameRegistry().rename(padToken.getTableName(), nextName, padToken);
+        }
     }
 
     private static long readTablesDHeader(CairoConfiguration cfg, FilesFacade ff) {
