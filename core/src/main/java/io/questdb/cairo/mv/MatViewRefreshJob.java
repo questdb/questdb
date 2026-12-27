@@ -137,6 +137,9 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
     private final LongList clusteredIntervals = new LongList();
     private final long busyRetryTimeoutUs;
     // Reads the timestamps of the view's composite partitions for the partition clip's gap check, see hasViewRows().
+    // Scratch list for the sorted exclusive partition boundaries that clusterIntervals() must not merge across
+    // when refreshing a view over another view, see collectBaseViewClusterBarriers().
+    private final LongList clusterBarriers = new LongList();
     private final CompositeTimestampFinder compositeTimestampFinder = new CompositeTimestampFinder();
     private final CairoConfiguration configuration;
     private final CairoEngine engine;
@@ -710,6 +713,23 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             long gapThresholdTsUnits,
             int maxClusters
     ) {
+        return clusterIntervals(src, dst, gapThresholdTsUnits, maxClusters, null);
+    }
+
+    /**
+     * Variant of {@link #clusterIntervals(LongList, LongList, long, int)} that never merges two adjacent intervals
+     * {@code [prevLo, prevHi]} and {@code [lo, hi]} when a sorted exclusive boundary timestamp {@code b} in
+     * {@code barriers} satisfies {@code prevHi < b <= lo}, even if the gap is below {@code gapThresholdTsUnits} or
+     * {@code maxClusters} has been reached.
+     */
+    // kept public for testing
+    public static int clusterIntervals(
+            @NotNull LongList src,
+            @NotNull LongList dst,
+            long gapThresholdTsUnits,
+            int maxClusters,
+            @Nullable LongList barriers
+    ) {
         dst.clear();
         dst.addAll(src);
         final int initialSize = dst.size();
@@ -725,25 +745,36 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         }
         int write = 2;
         long prevHi = dst.getQuick(1);
+        int barrierIndex = 0;
+        final int barrierCount = barriers != null ? barriers.size() : 0;
         for (int read = 2; read < initialSize; read += 2) {
             final long lo = dst.getQuick(read);
             final long hi = dst.getQuick(read + 1);
             assert lo >= prevHi : "intervals must be sorted and disjoint";
-            // Compute gap via subtractExact; a positive gap that overflows is
-            // by definition larger than any possible threshold, so we treat
-            // it as not mergeable.
-            boolean isMergeable;
-            try {
-                final long gapTsUnits = Math.subtractExact(lo, prevHi);
-                isMergeable = gapTsUnits < gapThresholdTsUnits;
-            } catch (ArithmeticException overflow) {
-                isMergeable = false;
+            boolean isBarrierCrossed = false;
+            if (barrierIndex < barrierCount) {
+                while (barrierIndex < barrierCount && barriers.getQuick(barrierIndex) <= prevHi) {
+                    barrierIndex++;
+                }
+                isBarrierCrossed = barrierIndex < barrierCount && barriers.getQuick(barrierIndex) <= lo;
             }
-            // Force a merge if we've already produced maxClusters clusters --
-            // the safety cap prevents pathological refreshes from producing
-            // hundreds of tiny commits.
-            if (!isMergeable && (write / 2) >= maxClusters) {
-                isMergeable = true;
+            boolean isMergeable = false;
+            if (!isBarrierCrossed) {
+                // Compute gap via subtractExact; a positive gap that overflows is
+                // by definition larger than any possible threshold, so we treat
+                // it as not mergeable.
+                try {
+                    final long gapTsUnits = Math.subtractExact(lo, prevHi);
+                    isMergeable = gapTsUnits < gapThresholdTsUnits;
+                } catch (ArithmeticException overflow) {
+                    isMergeable = false;
+                }
+                // Force a merge if we've already produced maxClusters clusters --
+                // the safety cap prevents pathological refreshes from producing
+                // hundreds of tiny commits.
+                if (!isMergeable && (write / 2) >= maxClusters) {
+                    isMergeable = true;
+                }
             }
             if (isMergeable) {
                 if (hi > prevHi) {
@@ -2003,7 +2034,14 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         // unprocessed WAL ranges stays pristine -- downstream period and
                         // refresh-limit adjustments operate on the scratch, not the cache.
                         final long gapThresholdTsUnits = viewState.getCommitGapThresholdTsUnits();
-                        clusterIntervals(cachedIntervals, clusteredIntervals, gapThresholdTsUnits, configuration.getMatViewRefreshMaxClusters());
+                        final LongList barriers;
+                        if (baseTableToken.isMatView() && cachedIntervals.size() > 2) {
+                            collectBaseViewClusterBarriers(baseTableReader, cachedIntervals, clusterBarriers);
+                            barriers = clusterBarriers;
+                        } else {
+                            barriers = null;
+                        }
+                        clusterIntervals(cachedIntervals, clusteredIntervals, gapThresholdTsUnits, configuration.getMatViewRefreshMaxClusters(), barriers);
                         refreshIntervals = clusteredIntervals;
                         // BAU incremental refresh.
                         minTs = refreshIntervals.getQuick(0);
@@ -4878,8 +4916,8 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                             rangeFrom,
                             rangeTo
                     );
-                    final boolean refreshed = insertAsSelect(viewDefinition, viewState, walWriter, refreshContext, refreshTriggerTimestamp, refreshTask, true, failureMode);
-                    if (!refreshed) {
+                    final boolean isRefreshed = insertAsSelect(viewDefinition, viewState, walWriter, refreshContext, refreshTriggerTimestamp, refreshTask, true, failureMode);
+                    if (!isRefreshed) {
                         // the compile may have stopped on the invalidation
                         parkRangeRefreshStoppedUnderLock(viewToken, viewState, rangeFrom, rangeTo);
                     }
@@ -5955,19 +5993,20 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                 intervals.clear();
                 txnRangeLoader.load(engine, Path.PATH.get(), baseTableToken, intervals, lastRefreshTxn, lastBaseTxn);
                 if (txnRangeLoader.hasTruncate()) {
-                    // The TRUNCATE cut. The scan met a base TRUNCATE and kept only the intervals of the
-                    // transactions after it. The cached intervals all predate the truncate too, so they go as
-                    // well. Recomputing them against a base that no longer holds their rows would delete the
-                    // view's rows there; the view keeps them instead, and follows the rows written after the
-                    // truncate. The scan reports no truncate of a parent view that may still hold their rows.
-                    LOG.info().$("base table was truncated, dropping refresh intervals queued before the truncate [view=").$(viewToken)
+                    // The TRUNCATE cut. The scan met a base TRUNCATE and kept pre-truncate intervals only where
+                    // they overlap logical partitions the truncate kept (none for a regular table or a view with
+                    // no read-only partition). Apply the same cut to the cached intervals, which all predate the
+                    // truncate: recomputing removed ranges against a base that no longer holds their rows would
+                    // delete the view's rows there.
+                    LOG.info().$("base table was truncated, trimming refresh intervals queued before the truncate [view=").$(viewToken)
                             .$(", baseTable=").$(baseTableToken)
                             .$(", fromTxn=").$(lastRefreshTxn)
                             .$(", toTxn=").$(lastBaseTxn)
                             .I$();
-                    viewState.clearRefreshIntervals();
-                }
-                if (intervals.size() > 0) {
+                    txnRangeLoader.unionCachedIntervals(intervals, viewState.getRefreshIntervals());
+                    MatViewBacklog.capIntervals(configuration, intervals);
+                    viewState.setRefreshIntervals(intervals);
+                } else if (intervals.size() > 0) {
                     mergeIntoCachedIntervals(viewState, intervals);
                 }
                 viewState.setRefreshIntervalsBaseTxn(lastBaseTxn);
@@ -6124,6 +6163,65 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
         return driver.fromMicros(
                 MatViewPeriods.periodStart(periodSampler, viewDefinition.getTimerTzRulesUs(), driver.toMicros(now) - delayUs)
         ) - 1;
+    }
+
+    private static void addClusterBarrier(LongList barriers, long timestamp) {
+        final int size = barriers.size();
+        assert size == 0 || barriers.getQuick(size - 1) <= timestamp;
+        if (size == 0 || barriers.getQuick(size - 1) < timestamp) {
+            barriers.add(timestamp);
+        }
+    }
+
+    // Collects sorted exclusive partition boundary timestamps of a parent materialized view that clusterIntervals()
+    // must not merge across: both edges of every logical partition with a read-only part, and the outer edges of
+    // every contiguous run of existing logical partitions (which bracket missing/dropped partitions). When a parent
+    // view's FULL refresh keeps a sealed partition and rebuilds a coarser writable partition starting after days
+    // dropped from the base table, merging the sealed partition's pre-truncate interval with the post-truncate
+    // rebuild would pull those dropped days into the child's refresh and delete the child's rows there.
+    private static void collectBaseViewClusterBarriers(
+            @NotNull TableReader baseTableReader,
+            @NotNull LongList cachedIntervals,
+            @NotNull LongList barriers
+    ) {
+        barriers.clear();
+        final TxReader txFile = baseTableReader.getTxFile();
+        final int partitionCount = txFile.getPartitionCount();
+        if (partitionCount == 0) {
+            return;
+        }
+        final long firstLo = cachedIntervals.getQuick(0);
+        final long lastHi = cachedIntervals.getQuick(cachedIntervals.size() - 1);
+        final long scanStartLo = txFile.getLogicalPartitionTimestamp(firstLo);
+        int i = Math.max(0, baseTableReader.getPartitionIndexByTimestamp(scanStartLo));
+        long prevLogicalHi = Long.MIN_VALUE;
+        while (i < partitionCount) {
+            final long partTs = txFile.getPartitionTimestampByIndex(i);
+            final long logicalLo = txFile.getLogicalPartitionTimestamp(partTs);
+            if (logicalLo > lastHi) {
+                break;
+            }
+            final long logicalHi = txFile.getNextLogicalPartitionTimestamp(logicalLo);
+            boolean isReadOnly = false;
+            while (i < partitionCount && txFile.getLogicalPartitionTimestamp(txFile.getPartitionTimestampByIndex(i)) == logicalLo) {
+                isReadOnly |= txFile.isPartitionReadOnly(i);
+                i++;
+            }
+            if (prevLogicalHi == Long.MIN_VALUE) {
+                addClusterBarrier(barriers, logicalLo);
+            } else if (prevLogicalHi < logicalLo) {
+                addClusterBarrier(barriers, prevLogicalHi);
+                addClusterBarrier(barriers, logicalLo);
+            }
+            if (isReadOnly) {
+                addClusterBarrier(barriers, logicalLo);
+                addClusterBarrier(barriers, logicalHi);
+            }
+            prevLogicalHi = logicalHi;
+        }
+        if (prevLogicalHi != Long.MIN_VALUE) {
+            addClusterBarrier(barriers, prevLogicalHi);
+        }
     }
 
     /**

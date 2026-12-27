@@ -263,17 +263,17 @@ public final class MatViewBacklog {
                 // failed write leaves the view's state as it was. A caller that persists the state itself handles
                 // its own failed write.
                 if (txnRangeLoader.hasTruncate()) {
-                    // The TRUNCATE cut: the base table no longer holds the rows of the cached intervals, and
-                    // recomputing them would delete the view's rows there.
-                    LOG.info().$("base table was truncated, dropping materialized view backlog queued before the truncate [view=").$(viewToken)
+                    // The TRUNCATE cut: the base table no longer holds the rows of the removed partitions, so
+                    // unionCachedIntervals() keeps only the parts overlapping partitions the truncate kept (none
+                    // for a full truncate).
+                    LOG.info().$("base table was truncated, trimming materialized view backlog queued before the truncate [view=").$(viewToken)
                             .$(", baseTable=").$(baseTableToken)
                             .$(", fromTxn=").$(cachePosition)
                             .$(", toTxn=").$(scanToTxn)
                             .I$();
-                    unionCapped(engine.getConfiguration(), intervals, null);
-                } else {
-                    unionCapped(engine.getConfiguration(), intervals, viewState.getRefreshIntervals());
                 }
+                txnRangeLoader.unionCachedIntervals(intervals, viewState.getRefreshIntervals());
+                capIntervals(engine.getConfiguration(), intervals);
                 if (isCachePersisted) {
                     persist(engine, walWriter, viewState, intervals, scanToTxn);
                 }
@@ -315,6 +315,16 @@ public final class MatViewBacklog {
         );
     }
 
+    // Caps sorted, disjoint intervals to cairo.mat.view.max.refresh.intervals by squashing the newest ones into one.
+    static void capIntervals(CairoConfiguration configuration, LongList intervals) {
+        final int cacheCapacity = configuration.getMatViewMaxRefreshIntervals() << 1;
+        if (intervals.size() > cacheCapacity) {
+            // Squash the latest intervals into a single one.
+            intervals.setQuick(cacheCapacity - 1, intervals.getQuick(intervals.size() - 1));
+            intervals.setPos(cacheCapacity);
+        }
+    }
+
     // Unions the intervals, sorted and disjoint, with the cached ones, when given, in place. Past
     // cairo.mat.view.max.refresh.intervals intervals, the newest ones merge into one.
     private static void unionCapped(CairoConfiguration configuration, LongList intervals, @Nullable LongList cached) {
@@ -323,12 +333,7 @@ public final class MatViewBacklog {
             intervals.addAll(cached);
             IntervalUtils.unionInPlace(intervals, dividerIndex);
         }
-        final int cacheCapacity = configuration.getMatViewMaxRefreshIntervals() << 1;
-        if (intervals.size() > cacheCapacity) {
-            // Squash the latest intervals into a single one.
-            intervals.setQuick(cacheCapacity - 1, intervals.getQuick(intervals.size() - 1));
-            intervals.setPos(cacheCapacity);
-        }
+        capIntervals(configuration, intervals);
     }
 
     // A base table the view cannot refresh from: not a WAL table, or a regular or live view.

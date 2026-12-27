@@ -8209,9 +8209,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      * partition, DETACH PARTITION of a read-only one, soft links included, and CONVERT PARTITION
      * TO NATIVE of a read-only parquet one. TableWriter refuses the delta-active ones too, and WAL
      * apply would skip the whole ALTER. Read-only can be local, as a soft link's is, so the writer
-     * detaches it. The writer refuses a read-only conversion, which would suspend WAL apply. A
-     * partition already in the target format stays the usual no-op. Checks the partitions that
-     * {@code filter} selects, or else the one at {@code listedTimestamp}.
+     * detaches it. The writer refuses a read-only conversion, and WAL apply stops the statement
+     * at that partition. A partition already in the target format stays the usual no-op. Checks
+     * the partitions that {@code filter} selects, or else the one at {@code listedTimestamp}.
      */
     private void rejectPartitionChange(
             TableReader reader,

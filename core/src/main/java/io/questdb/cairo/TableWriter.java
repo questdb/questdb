@@ -2848,8 +2848,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         final int partitionIndex = txWriter.getLogicalPartitionFirstIndex(partitionTimestamp);
         if (partitionIndex < 0) {
-            // SQL does not check that a WAL table's partition exists, the WAL apply does: it skips the statement, as
-            // it skips a DROP PARTITION of a missing partition, instead of suspending the table.
+            // SQL does not check that a WAL table's partition exists, the WAL apply does: it stops the statement at
+            // this partition (leaving earlier listed ones converted), as it does for DROP PARTITION of a missing
+            // partition, instead of suspending the table.
             formatPartitionForTimestamp(partitionTimestamp, -1);
             throw CairoException.partitionManipulationRecoverable().put("cannot convert partition to parquet, partition does not exist [table=").put(tableToken.getTableName())
                     .put(", partition=").put(utf8Sink).put(']');

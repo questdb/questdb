@@ -92,6 +92,41 @@ public class MatViewRefreshJobClusterTest {
     }
 
     @Test
+    public void testClusterBarriersBlockMergeAcrossThresholdAndMaxClusters() {
+        // Barriers at 100 and 200 split [10, 50], [60, 99] from [100, 120], [130, 150]
+        // and from [210, 220], [230, 240], even with a huge threshold and maxClusters=1.
+        final LongList intervals = list(
+                10, 50,
+                60, 99,
+                100, 120,
+                130, 150,
+                210, 220,
+                230, 240
+        );
+        final LongList barriers = list(100, 200);
+        final LongList clustered = new LongList();
+        final int clusters = MatViewRefreshJob.clusterIntervals(intervals, clustered, 1_000_000, 1, barriers);
+        Assert.assertEquals(3, clusters);
+        Assert.assertEquals(list(10, 99, 100, 150, 210, 240), clustered);
+    }
+
+    @Test
+    public void testClusterBarriersEdgeCases() {
+        // Empty barriers behave identically to null barriers.
+        final LongList intervals = list(10, 20, 25, 30, 35, 40);
+        final LongList clustered = new LongList();
+        Assert.assertEquals(1, MatViewRefreshJob.clusterIntervals(intervals, clustered, 1_000, 8, new LongList()));
+        Assert.assertEquals(list(10, 40), clustered);
+
+        // A barrier equal to prevHi (20) does not satisfy prevHi < b <= lo, so [10, 20] and [25, 30] merge;
+        // multiple barriers before prevHi (5, 10, 15) are skipped; multiple barriers inside one gap (32, 34)
+        // still split [25, 30] from [35, 40]; a trailing barrier (100) after the last interval has no effect.
+        final LongList barriers = list(5, 10, 15, 20, 32, 34, 100);
+        Assert.assertEquals(2, MatViewRefreshJob.clusterIntervals(intervals, clustered, 1_000, 1, barriers));
+        Assert.assertEquals(list(10, 30, 35, 40), clustered);
+    }
+
+    @Test
     public void testClusterEmptyAndSingleAreNoOps() {
         final LongList empty = new LongList();
         final LongList clustered = new LongList();

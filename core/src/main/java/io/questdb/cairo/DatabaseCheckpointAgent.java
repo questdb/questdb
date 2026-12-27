@@ -46,7 +46,6 @@ import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriterMetadata;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
@@ -1127,19 +1126,14 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                     markCheckpointedBacklogLost(checkpointRoot, matViewToken, matViewStateReader, matViewFileWriter, MatViewBacklog.LOST_BASE_TABLE_WAL_MISSING);
                     continue;
                 }
-                // The TRUNCATE cut, as in the refresh: when the gap holds a base TRUNCATE, the loader keeps only
-                // the intervals after it, and the view's cached intervals, which all predate it, go too. Otherwise
-                // the restored view would recompute pre-truncate intervals against a base that no longer holds
-                // their rows, and delete the view's rows there.
+                // The TRUNCATE cut, as in the refresh: when the gap holds a base TRUNCATE, unionCachedIntervals()
+                // keeps pre-truncate cached intervals only where they overlap partitions the truncate kept (none
+                // for a full truncate). Otherwise the restored view would recompute removed ranges against a base
+                // that no longer holds their rows, and delete the view's rows there.
                 final boolean hasTruncate = walTxnRangeLoader.hasTruncate();
 
-                if (intervals.size() > 0) {
-                    if (!hasTruncate) {
-                        // Merge with existing intervals
-                        final int dividerIndex = intervals.size();
-                        intervals.addAll(matViewStateReader.getRefreshIntervals());
-                        IntervalUtils.unionInPlace(intervals, dividerIndex);
-                    }
+                if (intervals.size() > 0 || hasTruncate) {
+                    walTxnRangeLoader.unionCachedIntervals(intervals, matViewStateReader.getRefreshIntervals());
 
                     // Cap the number of intervals
                     final int cacheCapacity = configuration.getMatViewMaxRefreshIntervals() << 1;

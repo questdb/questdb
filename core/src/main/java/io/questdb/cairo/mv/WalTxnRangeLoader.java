@@ -52,6 +52,10 @@ public class WalTxnRangeLoader implements QuietCloseable {
     // and drops a larger buffer for one of this capacity after the load, so that a scan over a long backlog does not
     // hold its buffer until restart.
     public static final int TXN_INTERVALS_RETAINED_CAPACITY = 3 * 1024;
+    // Sorted, disjoint inclusive [lo, hi] ranges of the base view's logical partitions that have a read-only part
+    // and that the last load()'s TRUNCATE cut kept. Empty for a full cut (a regular table, or a view with no
+    // read-only partition) or when hasTruncate is false.
+    private final LongList truncateKeptIntervals = new LongList();
     // the data intervals of the scanned transactions as triples: min timestamp, max timestamp, transaction index
     private final LongList txnIntervals = new LongList(TXN_INTERVALS_RETAINED_CAPACITY);
     private final WalEventReader walEventReader;
@@ -77,6 +81,15 @@ public class WalTxnRangeLoader implements QuietCloseable {
         return minTimestamp;
     }
 
+    /**
+     * Returns the sorted, disjoint inclusive {@code [lo, hi]} ranges of the base view's logical partitions that have
+     * a read-only part and that the last {@link #load} scan's TRUNCATE cut kept. Empty when {@link #hasTruncate()} is
+     * false or when the cut dropped every partition.
+     */
+    public @NotNull LongList getTruncateKeptIntervals() {
+        return truncateKeptIntervals;
+    }
+
     @TestOnly
     public int getTxnIntervalsCapacity() {
         return txnIntervals.capacity();
@@ -97,18 +110,18 @@ public class WalTxnRangeLoader implements QuietCloseable {
         return !load(engine, tempPath, tableToken, null, txnLo, txnHi, false);
     }
 
-    // True when the last load() scan saw a base-table TRUNCATE in the scanned (txnLo, txnHi] range. The scan
-    // then keeps only the intervals of the transactions after the last truncate (the TRUNCATE cut), and the
-    // caller must drop the intervals it collected before the scan too, since they all predate the truncate.
-    // False when the base is a materialized view whose truncate may have kept rows, see isTruncateCut().
+    // True when the last load() scan applied a base-table TRUNCATE cut in the scanned (txnLo, txnHi] range.
+    // The scan drops pre-truncate intervals outside getTruncateKeptIntervals() (all of them for a regular table
+    // or a view without read-only partitions), and the caller must apply the same cut to intervals it cached
+    // before the scan via unionCachedIntervals(). False when a base view's truncate has not applied to _txn yet.
     public boolean hasTruncate() {
         return hasTruncate;
     }
 
     /**
      * Loads the data intervals of the base table's transactions in {@code (txnLo, txnHi]} into {@code intervals},
-     * which the caller passes empty. A TRUNCATE drops the intervals of the transactions sequenced before it, unless it
-     * is a materialized view's and may have kept their rows, see {@link #hasTruncate()}.
+     * which the caller passes empty. A TRUNCATE drops the intervals of the transactions sequenced before it outside
+     * {@link #getTruncateKeptIntervals()}, see {@link #hasTruncate()}.
      */
     public void load(
             @NotNull CairoEngine engine,
@@ -142,13 +155,61 @@ public class WalTxnRangeLoader implements QuietCloseable {
         return load(engine, tempPath, tableToken, intervals, txnLo, txnHi, true);
     }
 
-    // Whether the base table's last TRUNCATE in the scanned range removed the rows of every transaction before it. A
-    // table's does. A materialized view's, which its full refresh writes, keeps the partitions that are read-only when
-    // it applies, and the full refresh leaves them alone: no transaction after the TRUNCATE carries the changes they got
-    // before it, so a cut would lose these changes for the views over this one. A view's TRUNCATE cuts only when the
-    // view's _txn, the TRUNCATE applied, has no read-only partition. An older _txn does not tell what the TRUNCATE will
-    // keep.
-    private static boolean isTruncateCut(CairoEngine engine, TableToken tableToken, long truncateSeqTxn) {
+    /**
+     * Unions the caller's pre-scan cached intervals into {@code intervals} (sorted and disjoint), applying the last
+     * {@link #load} scan's TRUNCATE cut to them first: when {@link #hasTruncate()} is true, only the parts overlapping
+     * {@link #getTruncateKeptIntervals()} survive (empty for a full cut). Leaves {@code cached} untouched.
+     */
+    public void unionCachedIntervals(@NotNull LongList intervals, @Nullable LongList cached) {
+        if (cached == null || cached.size() == 0) {
+            return;
+        }
+        if (!hasTruncate) {
+            final int divider = intervals.size();
+            intervals.addAll(cached);
+            IntervalUtils.unionInPlace(intervals, divider);
+            return;
+        }
+        if (truncateKeptIntervals.size() == 0) {
+            return;
+        }
+        txnIntervals.clear();
+        try {
+            txnIntervals.addAll(cached);
+            final int divider = txnIntervals.size();
+            txnIntervals.addAll(truncateKeptIntervals);
+            IntervalUtils.intersectInPlace(txnIntervals, divider);
+            if (txnIntervals.size() > 0) {
+                final int unionDivider = intervals.size();
+                intervals.addAll(txnIntervals);
+                IntervalUtils.unionInPlace(intervals, unionDivider);
+            }
+        } finally {
+            clearRetained(txnIntervals);
+        }
+    }
+
+    private static void clearRetained(LongList list) {
+        if (list.capacity() > TXN_INTERVALS_RETAINED_CAPACITY) {
+            list.restoreInitialCapacity();
+        } else {
+            list.clear();
+        }
+    }
+
+    // Computes the TRUNCATE cut for the base table's last TRUNCATE in the scanned range, filling
+    // truncateKeptIntervals with the sorted, disjoint inclusive [lo, hi] ranges of the logical partitions
+    // that the TRUNCATE kept. Returns true when the cut applies, and false when it cannot be decided yet.
+    //
+    // A regular table's TRUNCATE removes every partition, so truncateKeptIntervals stays empty (full cut).
+    // A materialized view's TRUNCATE (TableWriter.removeWritablePartitions()) keeps every logical partition
+    // that has a read-only physical part, and the full refresh skips those read-only parts: no transaction
+    // after the TRUNCATE carries the changes they got before it, while writable logical partitions were
+    // removed (so pre-truncate intervals over them must be dropped to avoid deleting child rows on days
+    // the base table dropped). When the view's _txn has not applied the TRUNCATE yet, what it will keep
+    // is not known, so the cut does not apply and the scan keeps every pre-truncate interval.
+    private boolean loadTruncateKeptIntervals(CairoEngine engine, TableToken tableToken, long truncateSeqTxn) {
+        truncateKeptIntervals.clear();
         if (!tableToken.isMatView()) {
             return true;
         }
@@ -159,8 +220,18 @@ public class WalTxnRangeLoader implements QuietCloseable {
                 return false;
             }
             for (int i = 0, n = viewTxReader.getPartitionCount(); i < n; i++) {
-                if (viewTxReader.isPartitionReadOnly(i)) {
-                    return false;
+                if (!viewTxReader.isPartitionReadOnly(i)) {
+                    continue;
+                }
+                final long logicalLo = viewTxReader.getLogicalPartitionTimestamp(viewTxReader.getPartitionTimestampByIndex(i));
+                final long logicalHi = viewTxReader.getNextLogicalPartitionTimestamp(logicalLo) - 1;
+                final int size = truncateKeptIntervals.size();
+                if (size > 0 && logicalLo <= truncateKeptIntervals.getQuick(size - 1) + 1) {
+                    if (logicalHi > truncateKeptIntervals.getQuick(size - 1)) {
+                        truncateKeptIntervals.setQuick(size - 1, logicalHi);
+                    }
+                } else {
+                    truncateKeptIntervals.add(logicalLo, logicalHi);
                 }
             }
         }
@@ -203,6 +274,7 @@ public class WalTxnRangeLoader implements QuietCloseable {
         minTimestamp = Long.MAX_VALUE;
         maxTimestamp = Long.MIN_VALUE;
         hasTruncate = false;
+        clearRetained(truncateKeptIntervals);
         txnIntervals.clear();
         // WalTxnDetails.loadTxns() sorts the transactions by WAL and segment, so the scan reads them out of their
         // sequencer order, and the TRUNCATE cut compares transaction indexes instead of reading order.
@@ -266,10 +338,11 @@ public class WalTxnRangeLoader implements QuietCloseable {
                             // Skip non-inserts for interval computation. A TRUNCATE cuts: the base no longer
                             // holds the rows of the transactions before it, and recomputing their intervals
                             // would delete the view's rows there, so the scan drops them. A base that is a
-                            // materialized view may still hold them, see isTruncateCut() below. DROP / DETACH
-                            // PARTITION get no cut: the partition clip keeps a refresh out of the removed
-                            // range while it stays removed. ATTACH PARTITION and UPDATE reach the view's cache
-                            // through the range tasks of the WAL apply job instead.
+                            // materialized view keeps its read-only logical partitions, see
+                            // loadTruncateKeptIntervals() above. DROP / DETACH PARTITION get no cut: the
+                            // partition clip keeps a refresh out of the removed range while it stays
+                            // removed. ATTACH PARTITION and UPDATE reach the view's cache through the range
+                            // tasks of the WAL apply job instead.
                             if (txnType == WalTxnType.TRUNCATE) {
                                 hasTruncate = true;
                                 lastTruncateTxnIndex = Math.max(lastTruncateTxnIndex, txnIndex);
@@ -298,9 +371,23 @@ public class WalTxnRangeLoader implements QuietCloseable {
                     return true;
                 }
                 // the scan's first transaction, at index 0, follows txnLo
-                if (hasTruncate && !isTruncateCut(engine, tableToken, txnLo + 1 + lastTruncateTxnIndex)) {
+                if (hasTruncate && !loadTruncateKeptIntervals(engine, tableToken, txnLo + 1 + lastTruncateTxnIndex)) {
                     hasTruncate = false;
                     lastTruncateTxnIndex = -1;
+                }
+                if (hasTruncate && truncateKeptIntervals.size() > 0) {
+                    // Pre-truncate intervals survive only where they overlap a logical partition the truncate kept.
+                    for (int i = 0, n = txnIntervals.size(); i < n; i += 3) {
+                        if (txnIntervals.getQuick(i + 2) < lastTruncateTxnIndex) {
+                            intervals.add(txnIntervals.getQuick(i), txnIntervals.getQuick(i + 1));
+                            IntervalUtils.unionInPlace(intervals, intervals.size() - 2);
+                        }
+                    }
+                    if (intervals.size() > 0) {
+                        final int divider = intervals.size();
+                        intervals.addAll(truncateKeptIntervals);
+                        IntervalUtils.intersectInPlace(intervals, divider);
+                    }
                 }
                 for (int i = 0, n = txnIntervals.size(); i < n; i += 3) {
                     if (txnIntervals.getQuick(i + 2) > lastTruncateTxnIndex) {
@@ -316,11 +403,7 @@ public class WalTxnRangeLoader implements QuietCloseable {
             }
         } finally {
             txnDetails.resetCapacity();
-            if (txnIntervals.capacity() > TXN_INTERVALS_RETAINED_CAPACITY) {
-                txnIntervals.restoreInitialCapacity();
-            } else {
-                txnIntervals.clear();
-            }
+            clearRetained(txnIntervals);
         }
         return true;
     }
