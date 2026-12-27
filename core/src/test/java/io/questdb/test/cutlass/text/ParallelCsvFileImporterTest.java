@@ -92,7 +92,9 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -306,9 +308,12 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                         }
                     }
                     // Case 3: non-CairoError failure (movePartitions rename error) after sibling poisons engine
-                    // must still skip cleanUp() and surface CairoError instead of TextImportException.
+                    // on an EXISTING empty table (TABLE_EXISTS) with work-dir rmdir also failing:
+                    // must skip cleanUp() (never calling writer.truncate()), surface CairoError, and attach cleanupEx.
                     final AtomicBoolean failMoveRename = new AtomicBoolean();
+                    final AtomicBoolean failMoveWorkDir = new AtomicBoolean();
                     final AtomicBoolean poisonedBeforeMove = new AtomicBoolean();
+                    final AtomicInteger existingTableTruncates = new AtomicInteger();
                     final AtomicReference<CairoEngine> moveEngineRef = new AtomicReference<>();
                     final FilesFacade moveFailFf = new TestFilesFacadeImpl() {
                         @Override
@@ -321,6 +326,32 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                                 return Files.FILES_RENAME_ERR_OTHER;
                             }
                             return super.rename(from, to);
+                        }
+
+                        @Override
+                        public boolean rmdir(Path path, boolean lazy) {
+                            if (failMoveWorkDir.get() && path.toString().startsWith(inputWorkRoot)) {
+                                return false;
+                            }
+                            return super.rmdir(path, lazy);
+                        }
+
+                        @Override
+                        public boolean truncate(long fd, long size) {
+                            if (poisonedBeforeMove.get() && moveEngineRef.get().isDurabilityFailed()
+                                    && isCalledFrom("cleanUp")) {
+                                existingTableTruncates.incrementAndGet();
+                            }
+                            return super.truncate(fd, size);
+                        }
+
+                        private boolean isCalledFrom(String methodName) {
+                            for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+                                if (methodName.equals(frame.getMethodName())) {
+                                    return true;
+                                }
+                            }
+                            return false;
                         }
                     };
                     final CairoConfiguration moveCfg = new DefaultTestCairoConfiguration(root) {
@@ -346,25 +377,42 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                     };
                     try (CairoEngine moveEngine = new CairoEngine(moveCfg)) {
                         moveEngineRef.set(moveEngine);
+                        try (SqlCompiler moveCompiler = moveEngine.getSqlCompiler()) {
+                            execute(
+                                    moveCompiler,
+                                    """
+                                            create table existing_move_poison (
+                                              bo boolean, by byte, sh short, ch char, in_ int, lo long,
+                                              dat date, tstmp timestamp, ft float, db double, str string,
+                                              sym symbol, l256 long256, ge geohash(4c), dec decimal(6, 3)
+                                            ) timestamp(tstmp) partition by DAY BYPASS WAL
+                                            """,
+                                    new SqlExecutionContextImpl(moveEngine, 1).with(AllowAllSecurityContext.INSTANCE, null)
+                            );
+                        }
                         try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(moveEngine, 1)) {
                             importer.setStatusReporter((phase, status, msg, rowsHandled, rowsImported, errors) -> {
                                 if (phase == CopyImportTask.PHASE_MOVE_PARTITIONS && status == CopyImportTask.STATUS_STARTED) {
                                     failMoveRename.set(true);
+                                    failMoveWorkDir.set(true);
                                 }
                             });
-                            importer.of("new_move_poison", "test-alltypes-with-gaps.csv", 4, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
+                            importer.of("existing_move_poison", "test-alltypes-with-gaps.csv", 4, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
                             try {
                                 importer.process(AllowAllSecurityContext.INSTANCE);
                                 Assert.fail("expected CairoError when movePartitions fails on poisoned engine");
                             } catch (CairoError expected) {
                                 TestUtils.assertContains(expected.getFlyweightMessage(), "engine is poisoned by a failed durability barrier");
+                                Assert.assertEquals(1, expected.getSuppressed().length);
+                                TestUtils.assertContains(expected.getSuppressed()[0].getMessage(), "could not remove import work directory");
                             } finally {
                                 failMoveRename.set(false);
+                                failMoveWorkDir.set(false);
                                 moveEngine.resetDurabilityFailure();
                             }
                         }
                         Assert.assertTrue(poisonedBeforeMove.get());
-                        Assert.assertNotNull(moveEngine.getTableTokenIfExists("new_move_poison"));
+                        Assert.assertEquals("poisoned TABLE_EXISTS failure must not call writer.truncate()", 0, existingTableTruncates.get());
 
                         // Positive control: full successful SYNC import reaches post-flush durability check.
                         try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(moveEngine, 1)) {
@@ -420,34 +468,108 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
 
     @Test
     public void testWorkerFatalDataSyncErrorWinsOverEarlierNonFatalTaskFailure() throws Exception {
-        // Inject a normal failure in one worker task and a fatal data-sync CairoException in another
-        // during PHASE_PARTITION_IMPORT under SYNC; fatalError must win over STATUS_FAILED, poison the
-        // engine, skip cleanUp() (preserving the newly created table), and propagate CairoError.
+        // Deterministically fail task 0 (_0) with a non-fatal CairoException and task 1 (_1) with
+        // dataSyncFailureCarry (which does NOT pre-poison the engine via recordDataSyncFailure).
+        // Because collectSeq consumes ring slots in strict FIFO order (task 0 then task 1),
+        // updateStatus(task 1) runs with cancelledOrFailed == true and is the sole path that can
+        // poison the engine and capture fatalError.
         final AtomicBoolean armed = new AtomicBoolean();
-        final AtomicInteger partitionWorkerOpen = new AtomicInteger();
+        final AtomicBoolean task0Faulted = new AtomicBoolean();
+        final AtomicBoolean task1Faulted = new AtomicBoolean();
+        final Map<Long, String> fdToPath = new HashMap<>();
+        final List<long[]> mappings = new ArrayList<>();
         final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
-            public void msync(long addr, long len, boolean async) {
-                if (!async && armed.get() && isCalledFrom("PhasePartitionImport")) {
-                    final int n = partitionWorkerOpen.incrementAndGet();
-                    if (n == 1) {
-                        throw CairoException.nonCritical().put("injected first worker non-fatal error");
+            public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+                final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+                if (addr > 0) {
+                    synchronized (mappings) {
+                        mappings.add(new long[]{addr, addr + len, fd});
                     }
-                    if (n == 2) {
-                        armed.set(false);
-                        throw CairoException.dataSyncFailure(this, 5, "msync", "injected second worker fatal msync EIO");
+                }
+                return addr;
+            }
+
+            @Override
+            public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+                final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+                synchronized (mappings) {
+                    removeMapping(addr);
+                    if (newAddr > 0) {
+                        mappings.add(new long[]{newAddr, newAddr + newSize, fd});
+                    }
+                }
+                return newAddr;
+            }
+
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                if (!async && armed.get()) {
+                    final String path = pathOfAddress(addr);
+                    if (path.contains("new_worker_race_0") && task0Faulted.compareAndSet(false, true)) {
+                        throw CairoException.nonCritical().put("injected worker 0 non-fatal error");
+                    }
+                    if (path.contains("new_worker_race_1") && task1Faulted.compareAndSet(false, true)) {
+                        // Use dataSyncFailureCarry so engine.isDurabilityFailed() stays false until
+                        // ParallelCsvFileImporter.updateStatus() calls poisonOnDataSyncFailure(taskError).
+                        throw CairoException.dataSyncFailureCarry(5, "msync").put("injected worker 1 fatal msync EIO");
                     }
                 }
                 super.msync(addr, len, async);
             }
 
-            private boolean isCalledFrom(String classNameFragment) {
-                for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
-                    if (frame.getClassName().contains(classNameFragment)) {
-                        return true;
+            @Override
+            public void munmap(long address, long size, int memoryTag) {
+                synchronized (mappings) {
+                    removeMapping(address);
+                }
+                super.munmap(address, size, memoryTag);
+            }
+
+            @Override
+            public long openCleanRW(LPSZ name, long size) {
+                return remember(super.openCleanRW(name, size), name);
+            }
+
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                return remember(super.openRW(name, opts), name);
+            }
+
+            @Override
+            public long openRWExisting(LPSZ name) {
+                return remember(super.openRWExisting(name), name);
+            }
+
+            private String pathOfAddress(long addr) {
+                synchronized (mappings) {
+                    for (int i = mappings.size() - 1; i >= 0; i--) {
+                        final long[] m = mappings.get(i);
+                        if (addr >= m[0] && addr < m[1]) {
+                            final String p = fdToPath.get(m[2]);
+                            return p == null ? "" : p;
+                        }
                     }
                 }
-                return false;
+                return "";
+            }
+
+            private long remember(long fd, LPSZ name) {
+                if (fd > -1) {
+                    synchronized (mappings) {
+                        fdToPath.put(fd, name.asAsciiCharSequence().toString());
+                    }
+                }
+                return fd;
+            }
+
+            private void removeMapping(long addr) {
+                for (int i = mappings.size() - 1; i >= 0; i--) {
+                    if (mappings.get(i)[0] == addr) {
+                        mappings.remove(i);
+                        return;
+                    }
+                }
             }
         };
 
@@ -463,16 +585,208 @@ public class ParallelCsvFileImporterTest extends AbstractCairoTest {
                         importer.of("new_worker_race", "test-alltypes-with-gaps.csv", 1, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
                         try {
                             importer.process(AllowAllSecurityContext.INSTANCE);
-                            Assert.fail("expected CairoError from second worker task");
+                            Assert.fail("expected CairoError from task 1");
                         } catch (CairoError expected) {
+                            Assert.assertTrue("must preserve fatal data-sync cause", CairoException.isDataSyncFailure(expected));
+                            TestUtils.assertContains(expected.getMessage(), "injected worker 1 fatal msync EIO");
                             Assert.assertTrue(engine.isDurabilityFailed());
                         } finally {
                             armed.set(false);
                             engine.resetDurabilityFailure();
                         }
                     }
-                    Assert.assertTrue("both worker fault sites must have fired", partitionWorkerOpen.get() >= 2);
+                    Assert.assertTrue("task 0 non-fatal fault must have fired", task0Faulted.get());
+                    Assert.assertTrue("task 1 fatal sync fault must have fired", task1Faulted.get());
                     Assert.assertNotNull("newly created table must not be dropped", engine.getTableTokenIfExists("new_worker_race"));
+                }
+        );
+    }
+
+    @Test
+    public void testCleanUpCairoErrorSurvivesRemoveWorkDirFailure() throws Exception {
+        // Non-fatal movePartitions failure enters cleanUp() on a newly created table with fatal == null.
+        // While cleanUp() returns the writer to WriterPool (right before dropTableOrViewOrMatView),
+        // a sibling durability failure poisons the engine, so dropTableOrViewOrMatView throws CairoError
+        // inside cleanUp() while removeWorkDir() in finally also fails. CairoError must propagate with
+        // the removeWorkDir TextException suppressed (not downgraded to TextImportException), and the
+        // table must remain intact.
+        final AtomicBoolean failMoveRename = new AtomicBoolean();
+        final AtomicBoolean poisonOnCleanUpReturn = new AtomicBoolean();
+        final AtomicBoolean failWorkDirRmdir = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                if (failMoveRename.compareAndSet(true, false)) {
+                    poisonOnCleanUpReturn.set(true);
+                    failWorkDirRmdir.set(true);
+                    return Files.FILES_RENAME_ERR_OTHER;
+                }
+                return super.rename(from, to);
+            }
+
+            @Override
+            public boolean rmdir(Path path, boolean lazy) {
+                if (failWorkDirRmdir.get() && path.toString().startsWith(inputWorkRoot)) {
+                    return false;
+                }
+                return super.rmdir(path, lazy);
+            }
+        };
+
+        executeWithPool(
+                1, 8, ff, CommitMode.SYNC,
+                (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) -> {
+                    engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                        if (factoryType == io.questdb.cairo.pool.PoolListener.SRC_WRITER
+                                && event == io.questdb.cairo.pool.PoolListener.EV_RETURN
+                                && tableToken != null && "new_cleanup_err".equals(tableToken.getTableName())
+                                && poisonOnCleanUpReturn.compareAndSet(true, false)) {
+                            Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                    CairoException.dataSyncFailureCarry(5, "fsync").put("injected cleanUp sibling EIO")
+                            ));
+                        }
+                    });
+                    try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 1)) {
+                        importer.setStatusReporter((phase, status, msg, rowsHandled, rowsImported, errors) -> {
+                            if (phase == CopyImportTask.PHASE_MOVE_PARTITIONS && status == CopyImportTask.STATUS_STARTED) {
+                                failMoveRename.set(true);
+                            }
+                        });
+                        importer.of("new_cleanup_err", "test-alltypes-with-gaps.csv", 1, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
+                        try {
+                            importer.process(AllowAllSecurityContext.INSTANCE);
+                            Assert.fail("expected CairoError from cleanUp dropTableOrViewOrMatView");
+                        } catch (CairoError expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "engine is poisoned by a failed durability barrier");
+                            Assert.assertEquals(1, expected.getSuppressed().length);
+                            TestUtils.assertContains(expected.getSuppressed()[0].getMessage(), "could not remove import work directory");
+                            Assert.assertTrue(engine.isDurabilityFailed());
+                        } finally {
+                            failMoveRename.set(false);
+                            poisonOnCleanUpReturn.set(false);
+                            failWorkDirRmdir.set(false);
+                            engine.setPoolListener(null);
+                            engine.resetDurabilityFailure();
+                        }
+                    }
+                    Assert.assertFalse("sibling poison must have fired during cleanUp()", poisonOnCleanUpReturn.get());
+                    Assert.assertNotNull("poisoned cleanUp must not drop the newly created table", engine.getTableTokenIfExists("new_cleanup_err"));
+                }
+        );
+    }
+
+    @Test
+    public void testPostFlushDurabilityBarrierPreventsReportingFinishedOnPoisonedEngine() throws Exception {
+        // Poison the engine after PHASE_ATTACH_PARTITIONS completes under ADAPTIVE (where flushImportedTable
+        // is a no-op for a new non-WAL table): post-flush throwIfDurabilityFailed() must fail closed with
+        // CairoError and must NOT report STATUS_FINISHED or drop the table.
+        executeWithPool(
+                1, 8, TestFilesFacadeImpl.INSTANCE, CommitMode.ADAPTIVE,
+                (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) -> {
+                    final AtomicBoolean reportedImportFinished = new AtomicBoolean();
+                    final AtomicBoolean poisonedAfterAttach = new AtomicBoolean();
+                    try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 1)) {
+                        importer.setStatusReporter((phase, status, msg, rowsHandled, rowsImported, errors) -> {
+                            if (phase == CopyImportTask.PHASE_ATTACH_PARTITIONS && status == CopyImportTask.STATUS_FINISHED
+                                    && poisonedAfterAttach.compareAndSet(false, true)) {
+                                Assert.assertNotNull(engine.poisonOnDataSyncFailure(
+                                        CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison after attach")
+                                ));
+                            } else if (phase == CopyImportTask.NO_PHASE && status == CopyImportTask.STATUS_FINISHED) {
+                                reportedImportFinished.set(true);
+                            }
+                        });
+                        importer.of("new_post_flush_poison", "test-alltypes-with-gaps.csv", 1, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
+                        try {
+                            importer.process(AllowAllSecurityContext.INSTANCE);
+                            Assert.fail("expected CairoError from post-flush durability check");
+                        } catch (CairoError expected) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "engine is poisoned by a failed durability barrier");
+                        } finally {
+                            engine.resetDurabilityFailure();
+                        }
+                    }
+                    Assert.assertTrue(poisonedAfterAttach.get());
+                    Assert.assertFalse("must not report STATUS_FINISHED on a poisoned engine", reportedImportFinished.get());
+                    Assert.assertNotNull(engine.getTableTokenIfExists("new_post_flush_poison"));
+                }
+        );
+    }
+
+    @Test
+    public void testNonDurabilityStagingCairoErrorReportsFailedInImportLog() throws Exception {
+        // A non-durability CairoError on a throwaway staging table (e.g., PhaseBuildSymbolIndex w.addIndex()
+        // hitting _meta rename failure in NOSYNC) must remain a TextImportException so CopyImportRequestJob
+        // records terminal STATUS_FAILED in sys.text_import_log instead of leaking an unhandled CairoError.
+        final AtomicInteger renameFaults = new AtomicInteger();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public int rename(LPSZ from, LPSZ to) {
+                final String dst = to.asAsciiCharSequence().toString();
+                if (dst.startsWith(inputWorkRoot) && dst.endsWith("_meta")) {
+                    renameFaults.incrementAndGet();
+                    return Files.FILES_RENAME_ERR_OTHER;
+                }
+                return super.rename(from, to);
+            }
+        };
+
+        executeWithPool(
+                1, 8, ff, CommitMode.NOSYNC,
+                (CairoEngine engine, SqlCompiler compiler, SqlExecutionContext sqlExecutionContext) -> {
+                    execute(
+                            compiler,
+                            """
+                                    create table tab_idx_direct (
+                                      bo boolean, by byte, sh short, ch char, in_ int, lo long,
+                                      dat date, tstmp timestamp, ft float, db double, str string,
+                                      sym symbol index, l256 long256, ge geohash(4c), dec decimal(6, 3)
+                                    ) timestamp(tstmp) partition by DAY BYPASS WAL
+                                    """,
+                            sqlExecutionContext
+                    );
+                    try (ParallelCsvFileImporter importer = new ParallelCsvFileImporter(engine, 1)) {
+                        importer.of("tab_idx_direct", "test-alltypes-with-gaps.csv", 1, PartitionBy.DAY, (byte) ',', "tstmp", "yyyy-MM-ddTHH:mm:ss.SSSUUUZ", true);
+                        try {
+                            importer.process(AllowAllSecurityContext.INSTANCE);
+                            Assert.fail("expected TextImportException on staging non-durability CairoError");
+                        } catch (TextImportException expected) {
+                            Assert.assertFalse(engine.isDurabilityFailed());
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "build_symbol_index");
+                        }
+                    }
+                    Assert.assertTrue("staging _meta rename fault must have fired", renameFaults.get() > 0);
+
+                    execute(
+                            compiler,
+                            """
+                                    create table tab_idx_job (
+                                      bo boolean, by byte, sh short, ch char, in_ int, lo long,
+                                      dat date, tstmp timestamp, ft float, db double, str string,
+                                      sym symbol index, l256 long256, ge geohash(4c), dec decimal(6, 3)
+                                    ) timestamp(tstmp) partition by DAY BYPASS WAL
+                                    """,
+                            sqlExecutionContext
+                    );
+                    try (CopyImportRequestJob job = new CopyImportRequestJob(engine, 1)) {
+                        final CompiledQuery cq = compiler.compile(
+                                "COPY tab_idx_job FROM 'test-alltypes-with-gaps.csv' WITH HEADER true TIMESTAMP 'tstmp' DELIMITER ',' FORMAT 'yyyy-MM-ddTHH:mm:ss.SSSUUUZ' PARTITION BY DAY",
+                                sqlExecutionContext
+                        );
+                        try (var factory = cq.getRecordCursorFactory();
+                             var cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue("COPY must return an import id", cursor.hasNext());
+                        }
+                        job.drain(0);
+                    }
+                    Assert.assertFalse(engine.isDurabilityFailed());
+                    final String statusTable = engine.getConfiguration().getSystemTableNamePrefix() + "text_import_log";
+                    try (var factory = compiler.compile("SELECT phase, status FROM \"" + statusTable + "\" WHERE table_name = 'tab_idx_job' ORDER BY ts DESC LIMIT 1", sqlExecutionContext).getRecordCursorFactory();
+                         var cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue("terminal status row must be recorded", cursor.hasNext());
+                        Assert.assertNull(cursor.getRecord().getSymA(0));
+                        TestUtils.assertEquals("failed", cursor.getRecord().getSymA(1));
+                    }
                 }
         );
     }

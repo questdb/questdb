@@ -567,37 +567,54 @@ public class CairoEngineTest extends AbstractCairoTest {
             node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
             node1.setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, legacyPlanner);
             // Case 0: normal non-poisoned CTAS failure rolls back and drops the newly created table.
-            // Case 1: copyTableDataAndUnlock fails with CairoError (durability failure during insert).
-            // Case 2: sibling poisons engine and copyTableData fails with non-CairoError CairoException while reading source.
-            for (int scenario = 0; scenario < 3; scenario++) {
+            // Case 1: copyTableData -> TableWriter.commit() hits fatal msync EIO (distressed writer must NOT park in WriterPool).
+            // Case 2: sibling poisons engine and copyTableData fails with non-CairoError CairoException after writer opens.
+            // Case 3: sibling poisons engine mid-copy after a row is appended and copyTableData fails with CairoError
+            //         (non-distressed uncommitted writer must be marked distressed, closed without truncation, and NOT parked).
+            for (int scenario = 0; scenario < 4; scenario++) {
                 final int mode = scenario;
                 final AtomicBoolean armed = new AtomicBoolean();
                 final AtomicBoolean faultFired = new AtomicBoolean();
                 final AtomicBoolean targetDeleted = new AtomicBoolean();
+                final AtomicInteger openRwInCopy = new AtomicInteger();
+                final AtomicInteger postPoisonTruncates = new AtomicInteger();
                 final AtomicReference<String> targetDirRef = new AtomicReference<>();
                 final FilesFacade ff = new TestFilesFacadeImpl() {
                     @Override
                     public void msync(long addr, long len, boolean async) {
-                        if (mode == 1 && !async && armed.get() && isCalledFromCopyTableData() && armed.compareAndSet(true, false)) {
+                        if (mode == 1 && !async && armed.get() && isCalledFrom("commit") && isCalledFrom("copyTableData")
+                                && armed.compareAndSet(true, false)) {
                             faultFired.set(true);
-                            throw CairoException.dataSyncFailure(this, 5, "msync", "injected CTAS msync EIO");
+                            throw CairoException.dataSyncFailure(this, 5, "msync", "injected CTAS commit msync EIO");
                         }
                         super.msync(addr, len, async);
                     }
 
                     @Override
                     public long openRW(LPSZ name, int opts) {
-                        if ((mode == 0 || mode == 2) && armed.get() && isCalledFromCopyTableData() && armed.compareAndSet(true, false)) {
+                        if ((mode == 0 || mode == 2 || mode == 3) && armed.get() && isCalledFrom("copyTableData")
+                                && openRwInCopy.incrementAndGet() >= 2 && armed.compareAndSet(true, false)) {
                             faultFired.set(true);
-                            if (mode == 2) {
+                            if (mode == 2 || mode == 3) {
                                 final CairoError poisoned = engine.poisonOnDataSyncFailure(
                                         CairoException.dataSyncFailureCarry(5, "msync").put("sibling EIO during CTAS")
                                 );
                                 Assert.assertNotNull(poisoned);
                             }
+                            if (mode == 3) {
+                                throw new CairoError("injected non-distressed cursor CairoError after poison");
+                            }
                             throw CairoException.nonCritical().put("injected CTAS non-sync failure");
                         }
                         return super.openRW(name, opts);
+                    }
+
+                    @Override
+                    public boolean truncate(long fd, long size) {
+                        if (faultFired.get() && mode != 0 && engine.isDurabilityFailed() && isCalledFrom("freeColumns")) {
+                            postPoisonTruncates.incrementAndGet();
+                        }
+                        return super.truncate(fd, size);
                     }
 
                     @Override
@@ -609,9 +626,9 @@ public class CairoEngineTest extends AbstractCairoTest {
                         return super.unlinkOrRemove(path, log);
                     }
 
-                    private boolean isCalledFromCopyTableData() {
+                    private boolean isCalledFrom(String methodName) {
                         for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
-                            if ("copyTableData".equals(frame.getMethodName()) || "copyTableDataAndUnlock".equals(frame.getMethodName())) {
+                            if (methodName.equals(frame.getMethodName())) {
                                 return true;
                             }
                         }
@@ -626,6 +643,8 @@ public class CairoEngineTest extends AbstractCairoTest {
                     final String dstName = "ctas_dst_" + (legacyPlanner ? "legacy_" : "new_") + mode;
                     targetDirRef.set(dstName);
 
+                    // Release src writer so any writer remaining in WriterPool after CTAS belongs to dstName.
+                    engine.releaseAllWriters();
                     armed.set(true);
                     try {
                         execute("CREATE TABLE " + dstName + " AS (SELECT a, ts FROM src) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
@@ -634,10 +653,12 @@ public class CairoEngineTest extends AbstractCairoTest {
                         Assert.assertTrue("unexpected CairoError in non-poisoned scenario=0", mode != 0);
                         Assert.assertTrue(faultFired.get());
                         Assert.assertTrue(engine.isDurabilityFailed());
-                        if (mode == 2) {
+                        if (mode == 1) {
+                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                        } else if (mode == 2) {
                             TestUtils.assertContains(expected.getFlyweightMessage(), "engine is poisoned by a failed durability barrier");
                         } else {
-                            Assert.assertTrue(CairoException.isDataSyncFailure(expected));
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "injected non-distressed cursor CairoError after poison");
                         }
                     } catch (CairoException expected) {
                         Assert.assertEquals("only non-poisoned scenario=0 may throw CairoException", 0, mode);
@@ -646,7 +667,15 @@ public class CairoEngineTest extends AbstractCairoTest {
                         TestUtils.assertContains(expected.getFlyweightMessage(), "injected CTAS non-sync failure");
                     } finally {
                         armed.set(false);
-                        engine.releaseAllWriters();
+                    }
+
+                    try {
+                        // Before any releaseAllWriters(), verify NO distressed or uncommitted TableWriter was parked in WriterPool
+                        // and NO post-poison column file truncation occurred.
+                        Assert.assertEquals("failed CTAS must not leave any busy writer", 0, engine.getBusyWriterCount());
+                        Assert.assertTrue("failed CTAS must not park a TableWriter in WriterPool", engine.getWriterPoolEntries().isEmpty());
+                        Assert.assertEquals("poisoned CTAS close must not truncate column files", 0, postPoisonTruncates.get());
+                    } finally {
                         engine.resetDurabilityFailure();
                     }
 
@@ -1622,6 +1651,15 @@ public class CairoEngineTest extends AbstractCairoTest {
 
     // Runs the code and asserts that the thread requests no writer of the named table and that
     // nothing starts a table repair
+    private static void assertDurabilityPoisonedAction(TestUtils.LeakProneCode action) throws Exception {
+        try {
+            action.run();
+            Assert.fail("expected CairoError on durability-poisoned engine");
+        } catch (CairoError expected) {
+            TestUtils.assertContains(expected.getMessage(), "engine is poisoned by a failed durability barrier");
+        }
+    }
+
     private static void assertNoRepair(
             CairoEngine engine,
             long threadId,
@@ -1914,15 +1952,6 @@ public class CairoEngineTest extends AbstractCairoTest {
                         1\t2024-01-01T00:00:00.000000Z
                         2\t2024-01-02T00:00:00.000000Z
                         """);
-    }
-
-    private static void assertDurabilityPoisonedAction(TestUtils.LeakProneCode action) throws Exception {
-        try {
-            action.run();
-            Assert.fail("expected CairoError on durability-poisoned engine");
-        } catch (CairoError expected) {
-            TestUtils.assertContains(expected.getMessage(), "engine is poisoned by a failed durability barrier");
-        }
     }
 
     private void assertReader(CairoEngine engine, TableToken name) {

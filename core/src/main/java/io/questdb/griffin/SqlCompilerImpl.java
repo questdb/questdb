@@ -6837,11 +6837,21 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     reporter,
                     configuration.getParquetExportCopyReportFrequencyLines()
             );
-        } catch (CairoException e) {
-            // Close writer, the table will be removed
-            writerAPI = Misc.free(writerAPI);
-            writer = null;
-            throw e;
+        } catch (Throwable th) {
+            if (!isWalEnabled && writer != null && engine.isDurabilityFailed()) {
+                // Keep TableWriter.doClose from truncating column files on a durability-poisoned engine.
+                writer.markDistressed();
+            }
+            // Close writer; the table will be removed, or preserved without an open writer if poisoned.
+            try {
+                Misc.free(writerAPI);
+            } catch (Throwable closeEx) {
+                th.addSuppressed(closeEx);
+            } finally {
+                writerAPI = null;
+                writer = null;
+            }
+            throw th;
         } finally {
             if (isWalEnabled) {
                 Misc.free(writerAPI);

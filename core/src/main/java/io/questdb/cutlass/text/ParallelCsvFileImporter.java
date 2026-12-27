@@ -706,23 +706,40 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                             throw cairoError;
                         }
                     }
-                    cleanUp();
+                    try {
+                        cleanUp();
+                    } catch (CairoError cairoError) {
+                        abortOnDurabilityFailure();
+                        fatal = cairoError;
+                        throw cairoError;
+                    }
                     throw t;
                 } finally {
+                    Throwable cleanupEx = null;
                     try {
+                        closeWriter();
+                    } catch (Throwable ex) {
+                        if (fatal != null) {
+                            fatal.addSuppressed(ex);
+                        } else {
+                            cleanupEx = ex;
+                        }
+                    }
+                    if (createdWorkDir) {
                         try {
-                            closeWriter();
-                        } finally {
-                            if (createdWorkDir) {
-                                removeWorkDir();
+                            removeWorkDir();
+                        } catch (Throwable ex) {
+                            if (fatal != null) {
+                                fatal.addSuppressed(ex);
+                            } else if (cleanupEx != null) {
+                                cleanupEx.addSuppressed(ex);
+                            } else {
+                                cleanupEx = ex;
                             }
                         }
-                    } catch (Throwable cleanupEx) {
-                        if (fatal != null) {
-                            fatal.addSuppressed(cleanupEx);
-                        } else {
-                            throw cleanupEx;
-                        }
+                    }
+                    if (cleanupEx != null) {
+                        CairoException.rethrowCleanupFailure(cleanupEx);
                     }
                 }
                 // these are the leftovers that also need to be converted
@@ -1585,10 +1602,10 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
     private void updateStatus(final CopyImportTask task) {
         final Throwable taskError = task.getError();
         if (taskError != null && fatalError == null) {
-            if (taskError instanceof CairoError cairoError) {
-                fatalError = cairoError;
-            } else if (cairoEngine.isDataSyncFailureFatal(taskError)) {
+            if (cairoEngine.isDataSyncFailureFatal(taskError)) {
                 fatalError = cairoEngine.poisonOnDataSyncFailure(taskError);
+            } else if (taskError instanceof CairoError cairoError && cairoEngine.isDurabilityFailed()) {
+                fatalError = cairoError;
             }
         }
         boolean cancelledOrFailed = status == CopyImportTask.STATUS_FAILED || status == CopyImportTask.STATUS_CANCELLED;

@@ -1325,6 +1325,7 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                     if (armed.get() && faultSite == 0 && isCalledFrom("replaceViewDefinition")) {
                         armed.set(false);
                         faultHits.incrementAndGet();
+                        trackTruncate.set(true);
                         throw CairoException.dataSyncFailure(this, 5, "fdatasync", "injected replace barrierFsync EIO");
                     }
                     super.barrierFsync(fd);
@@ -1336,6 +1337,7 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                             || (faultSite == 3 && isCalledFrom("rollSegment") && isCalledFrom("replaceViewDefinition")))) {
                         armed.set(false);
                         faultHits.incrementAndGet();
+                        trackTruncate.set(true);
                         super.close(fd);
                         throw CairoException.dataSyncFailure(this, 5, "fsyncAndClose", "injected rollSegment fsync EIO");
                     }
@@ -1354,6 +1356,7 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                         if (match) {
                             armed.set(false);
                             faultHits.incrementAndGet();
+                            trackTruncate.set(true);
                             throw CairoException.dataSyncFailure(this, 5, "msync", "injected replace/roll msync EIO");
                         }
                     }
@@ -1418,7 +1421,6 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                             assertTrue(engine.isDurabilityFailed());
                             assertNotNull(captured);
                             assertTrue("writer must be distressed after fatal failure", captured.isDistressed());
-                            trackTruncate.set(true);
                         } catch (CairoException e) {
                             assertFalse("expected CairoError, got CairoException in mode=" + commitMode + ": " + e, expectFatal);
                             assertFalse(engine.isDurabilityFailed());
