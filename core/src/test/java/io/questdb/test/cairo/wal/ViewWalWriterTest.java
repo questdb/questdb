@@ -221,6 +221,25 @@ public class ViewWalWriterTest extends AbstractCairoTest {
                 failTruncate.set(false);
                 engine.resetDurabilityFailure();
             }
+            // Pooled ViewWalWriterTenant closed after sibling durability poison must be evicted (not parked)
+            // and must skip truncate on close.
+            final ViewWalWriter pooledWriter = engine.getViewWalWriter(viewToken);
+            final int pooledWalId = pooledWriter.getWalId();
+            pooledWriter.replaceViewDefinition("select * from base_table where id > 3", getDependencies(), ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION);
+            assertNotNull(engine.poisonOnDataSyncFailure(
+                    CairoException.dataSyncFailureCarry(5, "fsync").put("sibling EIO for pooled ViewWalWriter")
+            ));
+            failTruncate.set(true);
+            truncateCalls.set(0);
+            try {
+                pooledWriter.close();
+                assertEquals("pooled close on a durability-poisoned engine must skip truncate", 0, truncateCalls.get());
+                assertFalse("pooled ViewWalWriter must be evicted and release WAL lock when poisoned",
+                        engine.getWalLocker().isWalLocked(viewToken, pooledWalId));
+            } finally {
+                failTruncate.set(false);
+                engine.resetDurabilityFailure();
+            }
             // Positive control: walDirectoryPolicy.truncateFilesOnClose() == false skips truncate on healthy close.
             final WalDirectoryPolicy noTruncatePolicy = new DefaultWalDirectoryPolicy() {
                 @Override

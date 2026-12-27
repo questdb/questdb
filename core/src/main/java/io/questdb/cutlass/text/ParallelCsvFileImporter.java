@@ -695,10 +695,6 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
                     }
                     if (cairoEngine.isDurabilityFailed()) {
                         abortOnDurabilityFailure();
-                        if (t instanceof CairoError cairoError) {
-                            fatal = cairoError;
-                            throw cairoError;
-                        }
                         try {
                             cairoEngine.throwIfDurabilityFailed();
                         } catch (CairoError cairoError) {
@@ -1601,12 +1597,8 @@ public class ParallelCsvFileImporter implements Closeable, Mutable {
 
     private void updateStatus(final CopyImportTask task) {
         final Throwable taskError = task.getError();
-        if (taskError != null && fatalError == null) {
-            if (cairoEngine.isDataSyncFailureFatal(taskError)) {
-                fatalError = cairoEngine.poisonOnDataSyncFailure(taskError);
-            } else if (taskError instanceof CairoError cairoError && cairoEngine.isDurabilityFailed()) {
-                fatalError = cairoError;
-            }
+        if (taskError != null && fatalError == null && cairoEngine.isDataSyncFailureFatal(taskError)) {
+            fatalError = cairoEngine.poisonOnDataSyncFailure(taskError);
         }
         boolean cancelledOrFailed = status == CopyImportTask.STATUS_FAILED || status == CopyImportTask.STATUS_CANCELLED;
         if (!cancelledOrFailed && (task.isFailed() || task.isCancelled())) {

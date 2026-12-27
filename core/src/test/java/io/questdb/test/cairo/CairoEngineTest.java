@@ -697,6 +697,108 @@ public class CairoEngineTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWalCtasRollbackPreservesTableEvictsWalWriterAndSkipsTruncateWhenPoisoned() throws Exception {
+        // Exercises WAL CTAS rollback across both current and legacy planners:
+        // scenario 0: non-poisoned copy failure -> rolls back by dropping target table and evicting WalWriter
+        // scenario 1: sibling poisons engine mid-copy + cursor CairoException -> preserves target, evicts WalWriter,
+        //             skips post-poison WAL truncations, unlocks table name, throws CairoError
+        // scenario 2: sibling poisons engine mid-copy + CairoError -> same guarantees
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        for (boolean legacyPlanner : new boolean[]{false, true}) {
+            node1.setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, legacyPlanner);
+            for (int scenario = 0; scenario < 3; scenario++) {
+                final int mode = scenario;
+                final AtomicBoolean armed = new AtomicBoolean();
+                final AtomicBoolean faultFired = new AtomicBoolean();
+                final AtomicInteger postPoisonTruncates = new AtomicInteger();
+                final FilesFacade ff = new TestFilesFacadeImpl() {
+                    @Override
+                    public long openRO(LPSZ name) {
+                        if (armed.get() && name.asAsciiCharSequence().toString().contains("2024-01-02")
+                                && isCalledFrom("copyTableData") && armed.compareAndSet(true, false)) {
+                            faultFired.set(true);
+                            if (mode != 0) {
+                                final CairoError poisoned = engine.poisonOnDataSyncFailure(
+                                        CairoException.dataSyncFailureCarry(5, "msync").put("sibling EIO during WAL CTAS")
+                                );
+                                Assert.assertNotNull(poisoned);
+                            }
+                            if (mode == 2) {
+                                throw new CairoError("injected non-distressed cursor CairoError in WAL CTAS");
+                            }
+                            throw CairoException.nonCritical().put("injected WAL CTAS non-sync failure");
+                        }
+                        return super.openRO(name);
+                    }
+
+                    @Override
+                    public boolean truncate(long fd, long size) {
+                        if (faultFired.get() && mode != 0 && engine.isDurabilityFailed()) {
+                            postPoisonTruncates.incrementAndGet();
+                        }
+                        return super.truncate(fd, size);
+                    }
+
+                    private boolean isCalledFrom(String methodName) {
+                        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+                            if (methodName.equals(frame.getMethodName())) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                };
+
+                assertMemoryLeak(ff, () -> {
+                    execute("CREATE TABLE IF NOT EXISTS src_wal (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                    execute("TRUNCATE TABLE src_wal");
+                    execute("INSERT INTO src_wal VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, '2024-01-02T00:00:00.000000Z')");
+                    final String dstName = "ctas_wal_dst_" + (legacyPlanner ? "legacy_" : "new_") + mode;
+
+                    armed.set(true);
+                    try {
+                        execute("CREATE TABLE " + dstName + " AS (SELECT a, ts FROM src_wal) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                        Assert.fail("expected WAL CTAS failure for scenario=" + mode);
+                    } catch (CairoError expected) {
+                        Assert.assertTrue("unexpected CairoError in non-poisoned scenario=0", mode != 0);
+                        Assert.assertTrue(faultFired.get());
+                        Assert.assertTrue(engine.isDurabilityFailed());
+                        if (mode == 1) {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "engine is poisoned by a failed durability barrier");
+                        } else {
+                            TestUtils.assertContains(expected.getFlyweightMessage(), "injected non-distressed cursor CairoError in WAL CTAS");
+                        }
+                    } catch (CairoException expected) {
+                        Assert.assertEquals("only non-poisoned scenario=0 may throw CairoException", 0, mode);
+                        Assert.assertTrue(faultFired.get());
+                        Assert.assertFalse(engine.isDurabilityFailed());
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "injected WAL CTAS non-sync failure");
+                    } finally {
+                        armed.set(false);
+                    }
+
+                    try {
+                        Assert.assertEquals("failed WAL CTAS must not leave any busy WalWriter", 0, engine.getBusyWalWriterCount());
+                        if (mode == 0) {
+                            Assert.assertNull("non-poisoned WAL CTAS rollback must drop target table", engine.getTableTokenIfExists(dstName));
+                        } else {
+                            final TableToken tok = engine.getTableTokenIfExists(dstName);
+                            Assert.assertNotNull("poisoned WAL CTAS target must remain registered", tok);
+                            Assert.assertFalse("poisoned WAL CTAS target must not be marked dropped", engine.isTableDropped(tok));
+                            Assert.assertFalse("poisoned WAL CTAS must evict WalWriterTenant instead of parking it in WalWriterPool",
+                                    engine.getWalLocker().isWalLocked(tok, 1));
+                            engine.releaseAllWalWriters();
+                            Assert.assertEquals("poisoned WAL CTAS close must not truncate WAL files", 0, postPoisonTruncates.get());
+                        }
+                    } finally {
+                        engine.resetDurabilityFailure();
+                    }
+                });
+            }
+        }
+    }
+
+    @Test
     public void testDropOperationsFailClosedWhenDurabilityPoisoned() throws Exception {
         node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
         assertMemoryLeak(() -> {
@@ -1649,8 +1751,6 @@ public class CairoEngineTest extends AbstractCairoTest {
         }
     }
 
-    // Runs the code and asserts that the thread requests no writer of the named table and that
-    // nothing starts a table repair
     private static void assertDurabilityPoisonedAction(TestUtils.LeakProneCode action) throws Exception {
         try {
             action.run();
@@ -1660,6 +1760,8 @@ public class CairoEngineTest extends AbstractCairoTest {
         }
     }
 
+    // Runs the code and asserts that the thread requests no writer of the named table and that
+    // nothing starts a table repair
     private static void assertNoRepair(
             CairoEngine engine,
             long threadId,

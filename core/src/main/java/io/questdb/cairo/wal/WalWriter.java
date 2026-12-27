@@ -418,7 +418,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             try {
                 cleanupBeforeClose();
             } finally {
-                doClose(walDirectoryPolicy.truncateFilesOnClose());
+                doClose(!sequencer.isDurabilityFailed() && walDirectoryPolicy.truncateFilesOnClose());
             }
         }
     }
