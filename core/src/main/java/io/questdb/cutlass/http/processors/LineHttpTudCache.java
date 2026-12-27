@@ -136,6 +136,7 @@ public class LineHttpTudCache implements QuietCloseable {
     private long fd = -1;
     private NanosecondClock nanosecondClock = System::nanoTime;
     private boolean stagedBatchHasWalWriter = false;
+    private int stagedWriterCount;
     // How long the current request has waited for busy tables.
     private long waitedNanos;
 
@@ -167,6 +168,7 @@ public class LineHttpTudCache implements QuietCloseable {
         }
         if (distressed) {
             tableUpdateDetails.clear();
+            stagedWriterCount = 0;
             distressed = false;
         }
         stagedBatch.clear();
@@ -185,6 +187,7 @@ public class LineHttpTudCache implements QuietCloseable {
             Misc.free(tud);
         }
         tableUpdateDetails.clear();
+        stagedWriterCount = 0;
         stagedBatch.clear();
         droppedTuds.clear();
         Misc.free(ddlMem);
@@ -194,12 +197,14 @@ public class LineHttpTudCache implements QuietCloseable {
     public void commitAll() throws Throwable {
         committedAnyInLastBatch = false;
         validatePreCommit();
-        if (hasDirectStagedWriter()) {
-            commitAllWithStagedWriters();
-            return;
+        if (stagedWriterCount > 0) {
+            if (shouldUseStagedBatch()) {
+                commitAllWithStagedWriters();
+                return;
+            }
+            // Commit buffered staged tables before WAL tables so full-buffer busy refusals happen first.
+            commitLoop(true);
         }
-        // Commit buffered staged tables before WAL tables so full-buffer busy refusals happen first.
-        commitLoop(true);
         commitLoop(false);
     }
 
@@ -227,6 +232,7 @@ public class LineHttpTudCache implements QuietCloseable {
             } else {
                 // Table was renamed, we need to evict this TUD from cache
                 tableUpdateDetails.removeAt(key);
+                onEntryRemoved(tud);
                 Misc.free(tud);
                 // continue and re-create the tud
                 key = -key - 1;
@@ -259,6 +265,9 @@ public class LineHttpTudCache implements QuietCloseable {
         );
 
         tableUpdateDetails.putAt(key, nameUtf8, tud);
+        if (writer instanceof StagedTableWriter) {
+            stagedWriterCount++;
+        }
         return tud;
     }
 
@@ -281,6 +290,7 @@ public class LineHttpTudCache implements QuietCloseable {
             Misc.free(tud);
         }
         tableUpdateDetails.clear();
+        stagedWriterCount = 0;
         stagedBatch.clear();
         droppedTuds.clear();
     }
@@ -369,6 +379,7 @@ public class LineHttpTudCache implements QuietCloseable {
 
                 if (tud.isDropped()) {
                     tableUpdateDetails.remove(tableName);
+                    onEntryRemoved(tud);
                     Misc.free(tud);
                     droppedTableFound = true;
                     break;
@@ -447,18 +458,30 @@ public class LineHttpTudCache implements QuietCloseable {
         return tableToken;
     }
 
-    private boolean hasDirectStagedWriter() {
+    private void onEntryRemoved(WalTableUpdateDetails tud) {
+        if (tud.getWriter() instanceof StagedTableWriter) {
+            stagedWriterCount--;
+            assert stagedWriterCount >= 0;
+        }
+    }
+
+    private boolean shouldUseStagedBatch() {
         final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        int bufferedCount = 0;
+        int stagedCount = 0;
+        boolean anyPrefersStaged = false;
         for (int i = 0, n = keys.size(); i < n; i++) {
             final WalTableUpdateDetails tud = tableUpdateDetails.get(keys.getQuick(i));
-            if (!tud.isDropped()
-                    && tud.getWriter() instanceof StagedTableWriter sw
-                    && tud.getWriter().getUncommittedRowCount() > 0
-                    && sw.prefersStagedCommit()) {
-                return true;
+            final TableWriterAPI writer = tud.getWriter();
+            if (!tud.isDropped() && writer != null && writer.getUncommittedRowCount() > 0) {
+                bufferedCount++;
+                if (writer instanceof StagedTableWriter sw) {
+                    stagedCount++;
+                    anyPrefersStaged |= sw.prefersStagedCommit();
+                }
             }
         }
-        return false;
+        return stagedCount > 0 && (bufferedCount > 1 || anyPrefersStaged);
     }
 
     private void markErrorIfTableRenamed(WalTableUpdateDetails tud) {
@@ -494,6 +517,7 @@ public class LineHttpTudCache implements QuietCloseable {
                     droppedTuds.add(tud);
                 }
             } else if (writer instanceof WalWriter) {
+                tud.authorizeCommit();
                 hasWalWriter = true;
             }
         }
@@ -508,6 +532,7 @@ public class LineHttpTudCache implements QuietCloseable {
             final Utf8Sequence tableName = tud.getTableNameUtf8();
             if (tableUpdateDetails.get(tableName) == tud) {
                 tableUpdateDetails.remove(tableName);
+                onEntryRemoved(tud);
                 Misc.free(tud);
             }
         }

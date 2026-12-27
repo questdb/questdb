@@ -90,6 +90,7 @@ public class TableUpdateDetails implements Closeable {
     private final long writerTickRowsCountMod;
     protected TableWriterAPI writerAPI;
     private boolean assignedToJob = false;
+    private long deferredBytes;
     // Number of rows processed since the last reshuffle, this is an estimate because it is incremented by
     // multiple threads without synchronisation
     private long eventsProcessedSinceReshuffle = 0;
@@ -99,6 +100,7 @@ public class TableUpdateDetails implements Closeable {
     private MetadataService metadataService;
     private int networkIOOwnerCount = 0;
     private long nextCommitTime;
+    private long nextDeferredCommitMillis;
     // Set only for WAL tables, i.e. when writerThreadId == -1. Identifies who the commit is
     // authorized as; rebound by updateSecurityContext() on paths where one cached entry can
     // serve requests that authenticate separately (ILP over HTTP).
@@ -199,12 +201,8 @@ public class TableUpdateDetails implements Closeable {
 
     @Override
     public void close() {
-        close(0L);
-    }
-
-    public void close(long shutdownDeadlineNanos) {
         synchronized (this) {
-            closeNoLock(shutdownDeadlineNanos);
+            closeNoLock();
         }
     }
 
@@ -216,10 +214,6 @@ public class TableUpdateDetails implements Closeable {
     }
 
     public void closeNoLock() {
-        closeNoLock(0L);
-    }
-
-    public void closeNoLock(long shutdownDeadlineNanos) {
         if (writerThreadId != Integer.MIN_VALUE) {
             LOG.info().$("closing table writer [tableName=").$(tableToken).$(']').$();
             closeLocals();
@@ -227,16 +221,6 @@ public class TableUpdateDetails implements Closeable {
                 try {
                     if (commitOnClose && writerAPI.hasPendingDataToCommit()) {
                         if (!engine.isReadOnlyMode()) {
-                            if (tableToken.isDelta()) {
-                                followRename();
-                                final long deadline = shutdownDeadlineNanos != 0L
-                                        ? shutdownDeadlineNanos
-                                        : (engine.isClosing() ? System.nanoTime() + 2_000_000_000L : 0L);
-                                if (deadline != 0L) {
-                                    writerAPI.setWaitLimit(writerDeadlineNanos ->
-                                            deadline - writerDeadlineNanos < 0 ? deadline : writerDeadlineNanos);
-                                }
-                            }
                             authorizeCommit();
                             writerAPI.commitWithRoleFence(engine, false);
                         }
@@ -345,7 +329,7 @@ public class TableUpdateDetails implements Closeable {
      * {@link #closeNoLock()}. Returns {@code false} only when the commit is contended or hit
      * a retryable condition and the caller should keep or defer closing this entry.
      */
-    boolean tryCommitOnClose() {
+    boolean tryCommitOnClose(boolean allowInlineFlush) {
         // A refused line marks the entry in error, but leaves the rows before it valid in a Delta writer.
         if (writerAPI == null || !commitOnClose || (writerInError && !tableToken.isDelta()) || !writerAPI.hasPendingDataToCommit()) {
             return true;
@@ -358,7 +342,7 @@ public class TableUpdateDetails implements Closeable {
                 followRename();
             }
             authorizeCommit();
-            if (writerAPI.tryCommitWithRoleFence(engine, false)) {
+            if (writerAPI.tryCommitWithRoleFence(engine, false, allowInlineFlush)) {
                 return true;
             }
             if (tableToken.isDelta()
@@ -446,12 +430,31 @@ public class TableUpdateDetails implements Closeable {
         return lastMeasurementMillis;
     }
 
+    /**
+     * The bytes that this entry's rows held when its close was deferred.
+     */
+    long getDeferredBytes() {
+        return deferredBytes;
+    }
+
+    long getNextDeferredCommitMillis() {
+        return nextDeferredCommitMillis;
+    }
+
     SecurityContext getOwnSecurityContext() {
         return ownSecurityContext;
     }
 
+    void setDeferredBytes(long deferredBytes) {
+        this.deferredBytes = deferredBytes;
+    }
+
     void setLastMeasurementMillis(long lastMeasurementMillis) {
         this.lastMeasurementMillis = lastMeasurementMillis;
+    }
+
+    void setNextDeferredCommitMillis(long nextDeferredCommitMillis) {
+        this.nextDeferredCommitMillis = nextDeferredCommitMillis;
     }
 
     /**

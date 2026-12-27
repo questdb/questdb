@@ -65,7 +65,6 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
     private final long commitInterval;
     private final LineTcpReceiverConfiguration configuration;
     private final boolean disconnectOnError;
-    private final long disconnectCommitTimeoutMillis;
     private final long idleTimeout;
     private final boolean logMessageOnError;
     private final Metrics metrics;
@@ -76,8 +75,6 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
     private final Utf8StringObjHashMap<TableUpdateDetails> tableUpdateDetailsUtf8 = new Utf8StringObjHashMap<>();
     protected boolean peerDisconnected;
     protected SecurityContext securityContext = DenyAllSecurityContext.INSTANCE;
-    private long disconnectStartMillis;
-    private boolean disconnecting;
     private boolean goodMeasurement;
     private long lastQueueFullLogMillis = 0;
     private long lastTableBusyLogMillis = 0;
@@ -110,7 +107,6 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             this.nextCheckIdleTime = now + checkIdleInterval;
             this.nextCommitTime = now + commitInterval;
             this.idleTimeout = configuration.getWriterIdleTimeout();
-            this.disconnectCommitTimeoutMillis = Math.max(idleTimeout, 30_000L);
         } catch (Throwable t) {
             close();
             throw t;
@@ -122,11 +118,14 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             final Utf8String tableNameUtf8 = tableUpdateDetailsUtf8.keys().get(n);
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
             if (millis - tud.getLastMeasurementMillis() >= idleTimeout) {
-                if (tud.isWal() && !tud.tryCommitOnClose()) {
+                final int action = scheduler.prepareWalTudForClose(tud, false);
+                if (action == LineTcpMeasurementScheduler.CLOSE_TUD_KEEP) {
                     continue;
                 }
                 tableUpdateDetailsUtf8.remove(tableNameUtf8);
-                tud.close();
+                if (action == LineTcpMeasurementScheduler.CLOSE_TUD_NOW) {
+                    tud.close();
+                }
             }
         }
     }
@@ -138,18 +137,18 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         authenticator.clear();
         Misc.free(recvBuffer);
         peerDisconnected = false;
-        disconnecting = false;
-        disconnectStartMillis = 0;
         goodMeasurement = true;
-        final long closeDeadlineNanos = scheduler.getCloseDeadlineNanos();
         tableBusyRetryAfterMillis = 0;
         lastTableBusyLogMillis = 0;
         ObjList<Utf8String> keys = tableUpdateDetailsUtf8.keys();
         for (int n = keys.size() - 1; n >= 0; --n) {
             final Utf8String tableNameUtf8 = keys.get(n);
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
+            final int action = scheduler.prepareWalTudForClose(tud, true);
             tableUpdateDetailsUtf8.remove(tableNameUtf8);
-            tud.close(closeDeadlineNanos);
+            if (action == LineTcpMeasurementScheduler.CLOSE_TUD_NOW) {
+                tud.close();
+            }
         }
     }
 
@@ -223,15 +222,10 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
 
     public IOContextResult handleIO(NetworkIOJob netIoJob) {
         if (authenticator.isAuthenticated()) {
-            if (disconnecting) {
-                return tryCommitDeltaTablesOnDisconnect() ? IOContextResult.NEEDS_DISCONNECT : IOContextResult.TABLE_BUSY;
-            }
             read();
             try {
                 IOContextResult parseResult = parseMeasurements(netIoJob);
-                if (!disconnecting) {
-                    doMaintenance(milliClock.getTicks());
-                }
+                doMaintenance(milliClock.getTicks());
                 return parseResult;
             } finally {
                 netIoJob.releaseWalTableDetails();
@@ -249,14 +243,6 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             return true;
         }
         return false;
-    }
-
-    private IOContextResult disconnectAfterDeltaCommit() {
-        if (!disconnecting) {
-            disconnecting = true;
-            disconnectStartMillis = milliClock.getTicks();
-        }
-        return tryCommitDeltaTablesOnDisconnect() ? IOContextResult.NEEDS_DISCONNECT : IOContextResult.TABLE_BUSY;
     }
 
     private void doHandleDisconnectEvent() {
@@ -351,28 +337,6 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         recvBuffer.setBufStartOfMeasurement(pos);
     }
 
-    private boolean tryCommitDeltaTablesOnDisconnect() {
-        final boolean timedOut = milliClock.getTicks() - disconnectStartMillis >= disconnectCommitTimeoutMillis;
-        boolean allCommitted = true;
-        final ObjList<Utf8String> keys = tableUpdateDetailsUtf8.keys();
-        for (int n = keys.size() - 1; n >= 0; n--) {
-            final Utf8String tableNameUtf8 = keys.getQuick(n);
-            final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
-            if (tud.isWal() && tud.getTableToken().isDelta()) {
-                if (!tud.tryCommitOnClose()) {
-                    if (!timedOut) {
-                        allCommitted = false;
-                        continue;
-                    }
-                    tud.dropRows("disconnect commit timed out");
-                }
-                tableUpdateDetailsUtf8.remove(tableNameUtf8);
-                tud.close();
-            }
-        }
-        return allCommitted;
-    }
-
     private IOContextResult unhandledAuthenticationError(Throwable th) {
         // The authenticator and the security context factory are both pluggable, so they can throw
         // anything. Letting it escape strands the connection: the dispatcher takes the context out
@@ -448,7 +412,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                     case ERROR: {
                         if (disconnectOnError) {
                             logParseError();
-                            return disconnectAfterDeltaCommit();
+                            return IOContextResult.NEEDS_DISCONNECT;
                         }
                         goodMeasurement = false;
                         continue;
@@ -457,11 +421,11 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                     case BUFFER_UNDERFLOW: {
                         if (!recvBuffer.tryCompactOrGrowBuffer()) {
                             doHandleDisconnectEvent();
-                            return disconnectAfterDeltaCommit();
+                            return IOContextResult.NEEDS_DISCONNECT;
                         }
 
                         if (peerDisconnected) {
-                            return disconnectAfterDeltaCommit();
+                            return IOContextResult.NEEDS_DISCONNECT;
                         }
                         return IOContextResult.NEEDS_READ;
                     }
@@ -477,7 +441,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                     if (!ex.isAuthorizationError()) {
                         logParseError();
                     }
-                    return disconnectAfterDeltaCommit();
+                    return IOContextResult.NEEDS_DISCONNECT;
                 }
                 goodMeasurement = false;
             } catch (Throwable ex) {
@@ -487,7 +451,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                         .I$();
                 // This is a critical error, so we treat it as an unhandled one.
                 metrics.healthMetrics().incrementUnhandledErrors();
-                return disconnectAfterDeltaCommit();
+                return IOContextResult.NEEDS_DISCONNECT;
             }
         }
     }
@@ -550,7 +514,7 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             final Utf8String tableNameUtf8 = keys.getQuick(n);
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
             if (tud.getTableToken().getTableId() == tableToken.getTableId() && tud.getWriter() != null && tud.isTableRenamed()) {
-                if (!tud.tryCommitOnClose()) {
+                if (scheduler.prepareWalTudForClose(tud, false) == LineTcpMeasurementScheduler.CLOSE_TUD_KEEP) {
                     return false;
                 }
                 tableUpdateDetailsUtf8.remove(tableNameUtf8);

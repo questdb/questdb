@@ -89,6 +89,24 @@ public class WriterPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGetBusyReasonReturnsLockReasonWhenHeldAndNullWhenFree() throws Exception {
+        assertWithPool(pool -> {
+            Assert.assertNull(pool.getBusyReason(zTableToken));
+            try (TableWriter ignored = pool.get(zTableToken, "custom-lock-reason")) {
+                Assert.assertEquals("custom-lock-reason", pool.getBusyReason(zTableToken));
+            }
+            Assert.assertNull(pool.getBusyReason(zTableToken));
+        });
+        assertMemoryLeak(() -> {
+            Assert.assertNull(engine.getWriterBusyReason(zTableToken));
+            try (TableWriter ignored = engine.getWriter(zTableToken, "engine-lock-reason")) {
+                Assert.assertEquals("engine-lock-reason", engine.getWriterBusyReason(zTableToken));
+            }
+            Assert.assertNull(engine.getWriterBusyReason(zTableToken));
+        });
+    }
+
+    @Test
     public void testAllocateAndClear() throws Exception {
         assertWithPool(pool -> {
             int n = 2;

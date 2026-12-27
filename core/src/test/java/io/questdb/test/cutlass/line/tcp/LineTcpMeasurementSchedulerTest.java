@@ -92,6 +92,132 @@ public class LineTcpMeasurementSchedulerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDeferredContextsRetriedInFifoOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            final io.questdb.std.IntList retryOrder = new io.questdb.std.IntList();
+            final java.util.concurrent.atomic.AtomicBoolean busyFlag = new java.util.concurrent.atomic.AtomicBoolean(true);
+            final java.util.concurrent.atomic.AtomicLong nowMillis = new java.util.concurrent.atomic.AtomicLong(1_000L);
+            final io.questdb.std.ObjList<Job> capturedJobs = new io.questdb.std.ObjList<>();
+            final WorkerPool networkPool = new TestWorkerPool(1) {
+                @Override
+                public void assign(int worker, Job job) {
+                    capturedJobs.add(job);
+                    super.assign(worker, job);
+                }
+            };
+            final WorkerPool writePool = new TestWorkerPool(1);
+            final DefaultLineTcpReceiverConfiguration cfg = new DefaultLineTcpReceiverConfiguration(configuration) {
+                @Override
+                public io.questdb.std.datetime.millitime.MillisecondClock getMillisecondClock() {
+                    return nowMillis::get;
+                }
+            };
+            final io.questdb.std.ObjList<LineTcpConnectionContext> pendingIo = new io.questdb.std.ObjList<>();
+            final IODispatcher<LineTcpConnectionContext> fakeDispatcher = new IODispatcher<>() {
+                @Override
+                public void close() {
+                }
+
+                @Override
+                public void disconnect(LineTcpConnectionContext context, int reason) {
+                }
+
+                @Override
+                public int getConnectionCount() {
+                    return 0;
+                }
+
+                @Override
+                public int getPort() {
+                    return 0;
+                }
+
+                @Override
+                public boolean isListening() {
+                    return true;
+                }
+
+                @Override
+                public boolean processIOQueue(io.questdb.network.IORequestProcessor<LineTcpConnectionContext> processor) {
+                    if (pendingIo.size() == 0) {
+                        return false;
+                    }
+                    for (int i = 0, n = pendingIo.size(); i < n; i++) {
+                        processor.onRequest(io.questdb.network.IOOperation.READ, pendingIo.getQuick(i), this);
+                    }
+                    pendingIo.clear();
+                    return true;
+                }
+
+                @Override
+                public void registerChannel(LineTcpConnectionContext context, int operation) {
+                }
+
+                @Override
+                public boolean run(@org.jetbrains.annotations.NotNull Job.WorkerContext workerContext) {
+                    return false;
+                }
+            };
+            final io.questdb.std.ObjList<IODispatcher<LineTcpConnectionContext>> dispatchers = new io.questdb.std.ObjList<>();
+            dispatchers.add(fakeDispatcher);
+            try (LineTcpMeasurementScheduler scheduler = new LineTcpMeasurementScheduler(cfg, engine, networkPool, dispatchers, writePool);
+                 LineTcpConnectionContext ctx1 = new OrderRecordingContext(cfg, scheduler, 1, busyFlag, retryOrder);
+                 LineTcpConnectionContext ctx2 = new OrderRecordingContext(cfg, scheduler, 2, busyFlag, retryOrder)) {
+                pendingIo.add(ctx1);
+                pendingIo.add(ctx2);
+                final Job netIoJob = capturedJobs.getQuick(0);
+                // Pass 1: both contexts return TABLE_BUSY and enter deferredContexts in FIFO order [1, 2].
+                netIoJob.run(Job.RUNNING_STATUS);
+                Assert.assertEquals(0, retryOrder.size());
+
+                // Pass 2: advance clock past TABLE_BUSY_RETRY_DELAY_MS and release busyFlag -> must retry [1, 2] FIFO.
+                busyFlag.set(false);
+                nowMillis.addAndGet(10L);
+                netIoJob.run(Job.RUNNING_STATUS);
+                Assert.assertEquals(2, retryOrder.size());
+                Assert.assertEquals(1, retryOrder.getQuick(0));
+                Assert.assertEquals(2, retryOrder.getQuick(1));
+            } finally {
+                networkPool.halt();
+                writePool.halt();
+            }
+        });
+    }
+
+    private static final class OrderRecordingContext extends LineTcpConnectionContext {
+        private final java.util.concurrent.atomic.AtomicBoolean busyFlag;
+        private final int id;
+        private final io.questdb.std.IntList order;
+
+        private OrderRecordingContext(
+                io.questdb.cutlass.line.tcp.LineTcpReceiverConfiguration configuration,
+                LineTcpMeasurementScheduler scheduler,
+                int id,
+                java.util.concurrent.atomic.AtomicBoolean busyFlag,
+                io.questdb.std.IntList order
+        ) {
+            super(configuration, scheduler);
+            this.id = id;
+            this.busyFlag = busyFlag;
+            this.order = order;
+        }
+
+        @Override
+        public IOContextResult handleIO(NetworkIOJob netIoJob) {
+            if (busyFlag.get()) {
+                return IOContextResult.TABLE_BUSY;
+            }
+            order.add(id);
+            return IOContextResult.NEEDS_READ;
+        }
+
+        @Override
+        public boolean invalid() {
+            return false;
+        }
+    }
+
+    @Test
     public void testSharedPoolsUseTwoIlpJobs() throws Exception {
         assertMemoryLeak(() -> {
             assertSharedPoolsUseExpectedIlpJobs(8, 2);

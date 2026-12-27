@@ -272,6 +272,229 @@ public class QwpIngressReadOnlyRefusalShapeTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testRoleChangeRefusalDoesNotEscalateToSchemaMismatchAfterStagedCommit() throws Exception {
+        // After a staged table commits within an unacked frame or deferred group, a transient
+        // role-derived read-only refusal (roleChangeClosePending == true) must remain
+        // NOT_ACCEPTING_WRITES + roleChangeClosePending=true so store-and-forward reconnects,
+        // while genuine ACL SECURITY_ERROR stays SECURITY_ERROR and non-demote retriable failures
+        // escalate to terminal SCHEMA_MISMATCH.
+        assertMemoryLeak(() -> {
+            final DefaultTestCairoConfiguration fakeConfig = new DefaultTestCairoConfiguration(temp.newFolder().getAbsolutePath());
+            final LineHttpProcessorConfiguration lineConfig =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(fakeConfig);
+            final java.util.concurrent.atomic.AtomicBoolean isReadOnly = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicLong stagedCommits = new java.util.concurrent.atomic.AtomicLong(1);
+            final io.questdb.cairo.CairoEngine fakeEngine = new io.questdb.cairo.CairoEngine(fakeConfig) {
+                @Override
+                public io.questdb.cairo.TableWriterAPI getTableWriterAPI(io.questdb.cairo.TableToken tableToken, String lockReason) {
+                    final io.questdb.cairo.TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                    return new StagedDelegateWriter(delegate, stagedCommits);
+                }
+
+                @Override
+                public boolean isReadOnlyMode() {
+                    return isReadOnly.get();
+                }
+            };
+            final byte[] msg = oneRowMessage("staged_t");
+            try {
+                fakeEngine.execute("CREATE TABLE staged_t (v LONG, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+                final QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, fakeEngine, lineConfig);
+                try {
+                    // 1. Dynamic PRIMARY -> REPLICA demote after a staged commit must NOT escalate to SCHEMA_MISMATCH.
+                    state.of(1, AllowAllSecurityContext.INSTANCE);
+                    addNativeData(state, msg);
+                    state.processMessage();
+                    Assert.assertTrue("unexpected status: " + state.getStatus() + " " + state.getErrorText(), state.isOk());
+                    stagedCommits.incrementAndGet();
+                    isReadOnly.set(true);
+                    final boolean roleChangeClose = driveBatch(state, zeroTableMessage());
+                    Assert.assertTrue("dynamic demote must keep roleChangeClosePending=true", roleChangeClose);
+                    Assert.assertEquals(
+                            "dynamic demote must not escalate to terminal SCHEMA_MISMATCH",
+                            QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES,
+                            state.getStatus()
+                    );
+
+                    // 2. Non-demote retriable failure after a staged commit MUST still escalate to SCHEMA_MISMATCH.
+                    isReadOnly.set(false);
+                    state.clear();
+                    state.of(2, AllowAllSecurityContext.INSTANCE);
+                    addNativeData(state, msg);
+                    state.processMessage();
+                    Assert.assertTrue(state.isOk());
+                    stagedCommits.incrementAndGet();
+                    state.reject(QwpIngressProcessorState.Status.NOT_ACCEPTING_WRITES, "table busy", 2);
+                    Assert.assertEquals(QwpIngressProcessorState.Status.SCHEMA_MISMATCH, state.getStatus());
+
+                    // 3. Genuine SECURITY_ERROR must never be overwritten to SCHEMA_MISMATCH.
+                    state.clear();
+                    state.of(3, AllowAllSecurityContext.INSTANCE);
+                    addNativeData(state, msg);
+                    state.processMessage();
+                    Assert.assertTrue(state.isOk());
+                    stagedCommits.incrementAndGet();
+                    state.reject(QwpIngressProcessorState.Status.SECURITY_ERROR, "access denied", 3);
+                    Assert.assertEquals(QwpIngressProcessorState.Status.SECURITY_ERROR, state.getStatus());
+                } finally {
+                    state.onDisconnected();
+                    state.close();
+                }
+            } finally {
+                fakeEngine.close();
+            }
+        });
+    }
+
+    private static final class StagedDelegateWriter implements io.questdb.cairo.TableWriterAPI, io.questdb.cairo.StagedTableWriter {
+        private final io.questdb.cairo.TableWriterAPI delegate;
+        private final java.util.concurrent.atomic.AtomicLong stagedCommitCount;
+
+        private StagedDelegateWriter(
+                io.questdb.cairo.TableWriterAPI delegate,
+                java.util.concurrent.atomic.AtomicLong stagedCommitCount
+        ) {
+            this.delegate = delegate;
+            this.stagedCommitCount = stagedCommitCount;
+        }
+
+        @Override
+        public void acceptAndPublishStagedCommit() {
+        }
+
+        @Override
+        public void addColumn(CharSequence name, int type, io.questdb.cairo.SecurityContext securityContext) {
+            delegate.addColumn(name, type, securityContext);
+        }
+
+        @Override
+        public void addColumn(CharSequence name, int type, int symbolCapacity, boolean symbolCacheFlag, byte indexType, int indexCapacity, boolean sequential, io.questdb.cairo.SecurityContext securityContext) {
+            delegate.addColumn(name, type, symbolCapacity, symbolCacheFlag, indexType, indexCapacity, sequential, securityContext);
+        }
+
+        @Override
+        public long apply(io.questdb.griffin.engine.ops.AlterOperation alterOp, boolean contextAllowsAnyStructureChanges) {
+            return delegate.apply(alterOp, contextAllowsAnyStructureChanges);
+        }
+
+        @Override
+        public long apply(io.questdb.griffin.engine.ops.UpdateOperation operation) {
+            return delegate.apply(operation);
+        }
+
+        @Override
+        public void awaitStagedPublicationRetry(long deadlineNanos) {
+        }
+
+        @Override
+        public void close() {
+            delegate.close();
+        }
+
+        @Override
+        public void commit() {
+            delegate.commit();
+        }
+
+        @Override
+        public void finishStagedCommit(Throwable failure) {
+        }
+
+        @Override
+        public io.questdb.cairo.ColumnarRowAppender getColumnarRowAppender() {
+            return delegate.getColumnarRowAppender();
+        }
+
+        @Override
+        public io.questdb.cairo.sql.TableRecordMetadata getMetadata() {
+            return delegate.getMetadata();
+        }
+
+        @Override
+        public long getMetadataVersion() {
+            return delegate.getMetadataVersion();
+        }
+
+        @Override
+        public int getSymbolCountWatermark(int columnIndex) {
+            return delegate.getSymbolCountWatermark(columnIndex);
+        }
+
+        @Override
+        public long getStagedCommitCount() {
+            return stagedCommitCount.get();
+        }
+
+        @Override
+        public io.questdb.cairo.TableToken getTableToken() {
+            return delegate.getTableToken();
+        }
+
+        @Override
+        public long getUncommittedRowCount() {
+            return delegate.getUncommittedRowCount();
+        }
+
+        @Override
+        public void ic() {
+            delegate.ic();
+        }
+
+        @Override
+        public void ic(long o3MaxLag) {
+            delegate.ic(o3MaxLag);
+        }
+
+        @Override
+        public io.questdb.cairo.TableWriter.Row newRow() {
+            return delegate.newRow();
+        }
+
+        @Override
+        public io.questdb.cairo.TableWriter.Row newRow(long timestamp) {
+            return delegate.newRow(timestamp);
+        }
+
+        @Override
+        public io.questdb.cairo.TableToken prepareForStagedCommit() {
+            return delegate.getTableToken();
+        }
+
+        @Override
+        public void releaseAcquiredStagedPublication() {
+        }
+
+        @Override
+        public void rollback() {
+            delegate.rollback();
+        }
+
+        @Override
+        public void stagePreparedCommit() {
+        }
+
+        @Override
+        public boolean supportsMultipleWriters() {
+            return delegate.supportsMultipleWriters();
+        }
+
+        @Override
+        public void truncate() {
+            delegate.truncate();
+        }
+
+        @Override
+        public void truncateSoft() {
+            delegate.truncateSoft();
+        }
+
+        @Override
+        public boolean tryAcquireStagedPublication() {
+            return true;
+        }
+    }
+
     private static void addNativeData(QwpIngressProcessorState state, byte[] data) {
         long ptr = Unsafe.malloc(data.length, MemoryTag.NATIVE_HTTP_CONN);
         try {

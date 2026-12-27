@@ -76,10 +76,15 @@ public class LineTcpMeasurementScheduler implements Closeable {
     public static final int SCHEDULE_OK = 0;
     public static final int SCHEDULE_QUEUE_FULL = 1;
     public static final int SCHEDULE_TABLE_BUSY = 2;
+    static final int CLOSE_TUD_DEFERRED = 1;
+    static final int CLOSE_TUD_KEEP = 2;
+    static final int CLOSE_TUD_NOW = 0;
     static final long DEFERRED_CLOSE_RETRY_DELAY_MS = 25L;
     private static final int DEFAULT_SHARED_JOB_COUNT = 2;
     // An ILP/TCP worker serves many connections, so it retries a line for a busy table instead of waiting.
     private static final TableWriterAPI.WaitLimit NO_WAIT = _ -> System.nanoTime();
+    private static final long SHUTDOWN_COMMIT_RETRY_SLEEP_MS = 10L;
+    private static final long SHUTDOWN_COMMIT_WAIT_CAP_MS = 2_000L;
     // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
     @SuppressWarnings("FieldMayBeFinal")
     private static Log LOG = LogFactory.getLog(LineTcpMeasurementScheduler.class);
@@ -90,6 +95,8 @@ public class LineTcpMeasurementScheduler implements Closeable {
     private final LineTcpReceiverConfiguration configuration;
     private final MemoryMARW ddlMem = Vm.getCMARWInstance();
     private final DefaultColumnTypes defaultColumnTypes;
+    private final Object deferredClosingLock = new Object();
+    private final ObjList<TableUpdateDetails> deferredClosingWalTuds = new ObjList<>();
     private final CairoEngine engine;
     private final LowerCaseCharSequenceObjHashMap<TableUpdateDetails> idleTableUpdateDetailsUtf16;
     private final long[] loadByWriterThread;
@@ -107,7 +114,9 @@ public class LineTcpMeasurementScheduler implements Closeable {
     // hence one appender per network IO worker, indexed by the worker id
     private final ObjList<LineWalAppender> walAppenders;
     private final long writerIdleTimeout;
-    private volatile long closeDeadlineNanos;
+    private volatile int deferredClosingCount;
+    // Set once, when the scheduler closes: all tables share the time that their last rows can wait for.
+    private volatile long shutdownDeadlineMillis = Long.MAX_VALUE;
 
     /**
      * @param dispatchers one dispatcher per worker group of {@code sharedPoolNetwork}, or null for
@@ -238,16 +247,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
 
     @Override
     public void close() {
-        long deadline = System.nanoTime() + 2_000_000_000L;
-        if (deadline == 0L) {
-            deadline = 1L;
-        }
-        closeDeadlineNanos = deadline;
         CairoException.rethrowCleanupFailure(closeResources(null));
-    }
-
-    long getCloseDeadlineNanos() {
-        return closeDeadlineNanos;
     }
 
     public boolean doMaintenance(
@@ -340,7 +340,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
                 }
             } else if (tud.isWriterInError() || tud.getWriter() == null
                     || (tud.isWal() && tud.getWriter().getUncommittedRowCount() == 0 && tud.isTableRenamed())) {
-                if (tud.getTableToken().isDelta() && !tud.tryCommitOnClose()) {
+                if (tud.getTableToken().isDelta() && prepareWalTudForClose(tud, false) == CLOSE_TUD_KEEP) {
                     // The rows before a refused line are valid and wait for the busy table.
                     return SCHEDULE_TABLE_BUSY;
                 }
@@ -412,6 +412,36 @@ public class LineTcpMeasurementScheduler implements Closeable {
             return SCHEDULE_OK;
         }
         return dispatchEvent(securityContext, netIoJob, parser, tud) ? SCHEDULE_QUEUE_FULL : SCHEDULE_OK;
+    }
+
+    boolean drainDeferredClosingWalTuds() {
+        return deferredClosingCount > 0 && drainDeferredClosingWalTuds(clock.getTicks(), false);
+    }
+
+    boolean hasDeferredClosingWalTuds() {
+        return deferredClosingCount > 0;
+    }
+
+    int prepareWalTudForClose(TableUpdateDetails tud, boolean disconnect) {
+        if (!tud.isWal() || commitOrDropOnClose(tud, shutdownDeadlineMillis != Long.MAX_VALUE)) {
+            return CLOSE_TUD_NOW;
+        }
+        if (!disconnect) {
+            return CLOSE_TUD_KEEP;
+        }
+        synchronized (deferredClosingLock) {
+            if (shutdownDeadlineMillis == Long.MAX_VALUE) {
+                tud.setDeferredBytes(tud.getWriter().getUncommittedBytes());
+                tud.setNextDeferredCommitMillis(clock.getTicks() + DEFERRED_CLOSE_RETRY_DELAY_MS);
+                deferredClosingWalTuds.add(tud);
+                deferredClosingCount = deferredClosingWalTuds.size();
+                return CLOSE_TUD_DEFERRED;
+            }
+        }
+        while (!commitOrDropOnClose(tud, true)) {
+            Os.sleep(SHUTDOWN_COMMIT_RETRY_SLEEP_MS);
+        }
+        return CLOSE_TUD_NOW;
     }
 
     private static Throwable chainFailure(Throwable primary, Throwable failure) {
@@ -506,6 +536,7 @@ public class LineTcpMeasurementScheduler implements Closeable {
             }
         }
 
+        failure = closeDeferredClosingWalTuds(failure);
         failure = Misc.freeBestEffort(failure, path);
         failure = Misc.freeBestEffort(failure, ddlMem);
         if (assignedTables != null) {
@@ -689,22 +720,139 @@ public class LineTcpMeasurementScheduler implements Closeable {
     }
 
     /**
-     * Whether the table can take one more line. At the row limit or near the transaction/write-buffer
-     * byte budget, hand off before appending so the connection stays bounded and never stalls the worker.
+     * Whether the table can take one more line. Newer rows of a table with DEDUP keys must not commit before the rows
+     * of a closed connection, which would then replace them. The buffered rows of a table share its byte limit. At the
+     * row limit the append would commit, and wait for a table that another operation holds.
      */
     private boolean canAppendToDelta(TableUpdateDetails tud) throws CommitFailedException {
         final TableWriterAPI writer = tud.getWriter();
         if (writer.getUncommittedRowCount() >= tud.getMetaMaxUncommittedRows() && writer.isCommitContended(engine)) {
             return false;
         }
-        if (writer.getUncommittedRowCount() == 0 || !writer.isUncommittedBytesLimitNear()) {
+        long deferredBytes = 0;
+        if (deferredClosingCount > 0) {
+            final int tableId = tud.getTableToken().getTableId();
+            boolean isDeferred = false;
+            synchronized (deferredClosingLock) {
+                for (int i = 0, n = deferredClosingWalTuds.size(); i < n; i++) {
+                    final TableUpdateDetails deferred = deferredClosingWalTuds.getQuick(i);
+                    if (deferred.getTableToken().getTableId() == tableId) {
+                        isDeferred = true;
+                        deferredBytes += deferred.getDeferredBytes();
+                    }
+                }
+            }
+            if (isDeferred && TableUtils.hasDedupKeys(writer.getMetadata())) {
+                return false;
+            }
+        }
+        if ((deferredBytes == 0 && writer.getUncommittedRowCount() == 0) || !writer.isUncommittedBytesLimitNear(deferredBytes)) {
             return true;
         }
-        return tud.tryCommitBeforeLine();
+        return tud.tryCommitBeforeLine() && (deferredBytes == 0 || !writer.isUncommittedBytesLimitNear(deferredBytes));
+    }
+
+    private Throwable closeDeferredClosingWalTuds(Throwable failure) {
+        if (clock == null) {
+            return failure;
+        }
+        try {
+            final long timeoutMs = Math.min(SHUTDOWN_COMMIT_WAIT_CAP_MS, Math.max(0L, engine.getConfiguration().getWriterAsyncCommandMaxTimeout()));
+            synchronized (deferredClosingLock) {
+                shutdownDeadlineMillis = Math.min(shutdownDeadlineMillis, clock.getTicks() + timeoutMs);
+            }
+            while (deferredClosingCount > 0) {
+                synchronized (deferredClosingLock) {
+                    for (int i = 0, n = deferredClosingWalTuds.size(); i < n; i++) {
+                        final TableUpdateDetails tud = deferredClosingWalTuds.getQuick(i);
+                        if (tud.getNextDeferredCommitMillis() != Long.MAX_VALUE) {
+                            tud.setNextDeferredCommitMillis(0L);
+                        }
+                    }
+                }
+                if (!drainDeferredClosingWalTuds(0L, true)) {
+                    Os.sleep(SHUTDOWN_COMMIT_RETRY_SLEEP_MS);
+                }
+            }
+        } catch (Throwable th) {
+            failure = chainFailure(failure, th);
+        }
+        return failure;
+    }
+
+    private boolean commitOrDropOnClose(TableUpdateDetails tud, boolean allowInlineFlush) {
+        if (tud.tryCommitOnClose(allowInlineFlush)) {
+            return true;
+        }
+        if (clock.getTicks() < shutdownDeadlineMillis) {
+            return false;
+        }
+        tud.dropRows("scheduler shutting down");
+        return true;
+    }
+
+    private boolean drainDeferredClosingWalTuds(long now, boolean allowInlineFlush) {
+        boolean closedAny = false;
+        TableUpdateDetails tud;
+        while ((tud = nextDeferredClosingWalTud(now)) != null) {
+            boolean isDone = true;
+            try {
+                isDone = commitOrDropOnClose(tud, allowInlineFlush);
+            } catch (Throwable th) {
+                LOG.error().$("could not commit deferred WAL writer [table=").$(tud.getTableToken())
+                        .$(", ex=").$(th).I$();
+            } finally {
+                onDeferredCommitAttempt(tud, isDone, now + DEFERRED_CLOSE_RETRY_DELAY_MS);
+            }
+            if (isDone) {
+                Misc.free(tud);
+                closedAny = true;
+            }
+        }
+        return closedAny;
     }
 
     private boolean isOpen() {
         return pubSeq != null;
+    }
+
+    private TableUpdateDetails nextDeferredClosingWalTud(long now) {
+        synchronized (deferredClosingLock) {
+            outer:
+            for (int i = 0, n = deferredClosingWalTuds.size(); i < n; i++) {
+                final TableUpdateDetails tud = deferredClosingWalTuds.getQuick(i);
+                if (tud.getNextDeferredCommitMillis() > now) {
+                    continue;
+                }
+                final int tableId = tud.getTableToken().getTableId();
+                for (int j = 0; j < i; j++) {
+                    if (deferredClosingWalTuds.getQuick(j).getTableToken().getTableId() == tableId) {
+                        continue outer;
+                    }
+                }
+                tud.setNextDeferredCommitMillis(Long.MAX_VALUE);
+                return tud;
+            }
+        }
+        return null;
+    }
+
+    private void onDeferredCommitAttempt(TableUpdateDetails tud, boolean isDone, long retryAtMillis) {
+        synchronized (deferredClosingLock) {
+            if (isDone) {
+                deferredClosingWalTuds.remove(tud);
+                deferredClosingCount = deferredClosingWalTuds.size();
+                return;
+            }
+            tud.setNextDeferredCommitMillis(retryAtMillis);
+            // The table's other entries would meet the same busy writer.
+            for (int i = 0, n = deferredClosingWalTuds.size(); i < n; i++) {
+                final TableUpdateDetails other = deferredClosingWalTuds.getQuick(i);
+                if (other.getTableToken().getTableId() == tud.getTableToken().getTableId() && other.getNextDeferredCommitMillis() != Long.MAX_VALUE) {
+                    other.setNextDeferredCommitMillis(retryAtMillis);
+                }
+            }
+        }
     }
 
     @NotNull

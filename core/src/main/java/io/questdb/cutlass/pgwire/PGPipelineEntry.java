@@ -850,7 +850,8 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         // shared ReadOnlyStatementGate predicate, not a second hand-built case list.
                         // TRUNCATE fences each table individually inside SqlCompilerImpl.compileTruncate
                         // so a multi-table TRUNCATE can retry table B without re-truncating table A;
-                        // RENAME_TABLE owns its own role-switch fence and retry barrier inside CairoEngine.rename.
+                        // RENAME_TABLE owns its own role-switch fence and retry barrier inside the Enterprise
+                        // EntCairoEngine.rename override (OSS CairoEngine.rename does not need one).
                         if (this.sqlType != CompiledQuery.TRUNCATE
                                 && this.sqlType != CompiledQuery.RENAME_TABLE
                                 && ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine.getConfiguration())) {

@@ -192,6 +192,13 @@ public interface TableWriterAPI extends Closeable {
     @NotNull
     TableToken getTableToken();
 
+    /**
+     * Returns the native bytes that the uncommitted rows hold, or 0 for a writer without a byte limit.
+     */
+    default long getUncommittedBytes() {
+        return 0;
+    }
+
     long getUncommittedRowCount();
 
     /**
@@ -231,9 +238,10 @@ public interface TableWriterAPI extends Closeable {
 
     /**
      * Returns whether one more row may take the uncommitted rows over the writer's transaction or
-     * write-buffer byte/row limit. A commit past the limit fails and loses the rows.
+     * write-buffer byte/row limit, shared with {@code otherBytes} held by other deferred writers of
+     * the table. A commit past the limit fails and loses the rows.
      */
-    default boolean isUncommittedBytesLimitNear() {
+    default boolean isUncommittedBytesLimitNear(long otherBytes) {
         return false;
     }
 
@@ -313,6 +321,15 @@ public interface TableWriterAPI extends Closeable {
     default boolean tryCommitWithRoleFence(CairoEngine engine, boolean withLag) {
         commitWithRoleFence(engine, withLag);
         return true;
+    }
+
+    /**
+     * Non-blocking variant of {@link #commitWithRoleFence(CairoEngine, boolean)} that optionally
+     * allows a zero-wait inline flush attempt when background flush workers have already halted
+     * (e.g. during scheduler shutdown).
+     */
+    default boolean tryCommitWithRoleFence(CairoEngine engine, boolean withLag, boolean allowInlineFlush) {
+        return tryCommitWithRoleFence(engine, withLag);
     }
 
     /**

@@ -2049,12 +2049,14 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     public void reject(Status status, CharSequence errorText, long fd) {
-        if ((status == Status.INTERNAL_ERROR || status == Status.NOT_ACCEPTING_WRITES || status == Status.DICTIONARY_GAP)
+        if (!roleChangeClosePending
+                && (status == Status.INTERNAL_ERROR || status == Status.NOT_ACCEPTING_WRITES || status == Status.DICTIONARY_GAP)
                 && tudCache != null && tudCache.hasCommittedAnyInLastBatch()) {
             // An earlier staged table in this unacked frame or deferred group already committed;
             // escalate retriable statuses to terminal SCHEMA_MISMATCH to prevent replay duplication.
+            // Never escalate transient role-change refusals (roleChangeClosePending == true):
+            // store-and-forward clients must reconnect on failover rather than permanently halting.
             status = Status.SCHEMA_MISMATCH;
-            roleChangeClosePending = false;
             tudCache.setDistressed();
         }
         currentStatus = status;
@@ -2911,20 +2913,6 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     private void rejectCommitError(Throwable th) {
-        if (tudCache.hasCommittedAnyInLastBatch()) {
-            // Earlier table(s) in this multi-table commit crossed acceptance; answer terminally to prevent replay duplication.
-            if (th instanceof CairoException e) {
-                reject(Status.SCHEMA_MISMATCH, e.getFlyweightMessage(), fd);
-            } else {
-                rejectMsg.clear();
-                rejectMsg.put("partial commit error: ");
-                if (th != null && th.getMessage() != null) {
-                    rejectMsg.put(th.getMessage(), 0, Math.min(th.getMessage().length(), maxResponseErrorMessageLength));
-                }
-                reject(Status.SCHEMA_MISMATCH, rejectMsg, fd);
-            }
-            return;
-        }
         if (th instanceof CairoException e) {
             rejectCairoError(e);
             return;

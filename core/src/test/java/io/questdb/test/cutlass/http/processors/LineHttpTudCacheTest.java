@@ -73,6 +73,253 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
             + "which falls in or past the managed zone of the materialized view";
 
     @Test
+    public void testStagedWriterMultiTableUsesStagedBatchAndTracksAcceptedCommit() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE st_a (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE st_b (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final AtomicInteger stagedPrepareCalls = new AtomicInteger();
+            final AtomicInteger stagedAcceptCalls = new AtomicInteger();
+            final java.util.concurrent.atomic.AtomicBoolean failSecondAccept = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicBoolean firstAcceptedFlag = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+            // Verify StagedTableWriter multi-table commit routing via StagedTableWriterBatch even when prefersStagedCommit()==false,
+            // AND single-table post-acceptance failure latching hasCommittedAny()==true.
+            final io.questdb.cairo.CairoEngine stagedEngine = new io.questdb.cairo.CairoEngine(configuration) {
+                @Override
+                public io.questdb.cairo.TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                    final io.questdb.cairo.TableWriterAPI delegate = super.getTableWriterAPI(tableToken, lockReason);
+                    return new TestStagedWriter(delegate, stagedPrepareCalls, stagedAcceptCalls, failSecondAccept, firstAcceptedFlag);
+                }
+            };
+            final LineHttpProcessorConfiguration lineCfg =
+                    new DefaultHttpServerConfiguration.DefaultLineHttpProcessorConfiguration(configuration);
+            try (LineHttpTudCache cache = new LineHttpTudCache(
+                    stagedEngine,
+                    true,
+                    true,
+                    new DefaultColumnTypes(lineCfg),
+                    PartitionBy.DAY
+            );
+                 WeakClosableObjectPool<SymbolCache> symPool = new WeakClosableObjectPool<>(
+                         () -> new SymbolCache(configuration.getMicrosecondClock(), 100), 2)) {
+                final LineTcpParser parser = new LineTcpParser();
+                final LineWalAppender appender = new LineWalAppender(true, false, CommonUtils.TIMESTAMP_UNIT_NANOS, 127, 10);
+                try {
+                    for (String line : new String[]{
+                            "st_a x=1i 1725926400000000000\n",
+                            "st_b x=2i 1725926400000000000\n"
+                    }) {
+                        final long lo = TestUtils.toMemory(line);
+                        try {
+                            Assert.assertEquals(LineTcpParser.ParseResult.MEASUREMENT_COMPLETE, parser.of(lo).parseMeasurement(lo + line.length()));
+                            final WalTableUpdateDetails tud = cache.getTableUpdateDetails(AllowAllSecurityContext.INSTANCE, parser, symPool);
+                            appender.appendToWal(AllowAllSecurityContext.INSTANCE, parser, tud);
+                        } finally {
+                            Unsafe.free(lo, line.length(), MemoryTag.NATIVE_DEFAULT);
+                        }
+                    }
+                    // Multi-table batch with prefersStagedCommit()==false must STILL use StagedTableWriterBatch.
+                    try {
+                        cache.commitAll();
+                    } catch (Throwable th) {
+                        throw new AssertionError(th);
+                    }
+                    Assert.assertEquals(2, stagedPrepareCalls.get());
+                    Assert.assertEquals(2, stagedAcceptCalls.get());
+                    Assert.assertTrue(cache.hasCommittedAny());
+
+                    // Single-table buffered path: when commit() throws AFTER hasAcceptedStagedCommit() flips true,
+                    // LineHttpTudCache must latch hasCommittedAny()==true.
+                    failSecondAccept.set(true);
+                    final String lineA = "st_a x=3i 1725926401000000000\n";
+                    final long lo = TestUtils.toMemory(lineA);
+                    try {
+                        Assert.assertEquals(LineTcpParser.ParseResult.MEASUREMENT_COMPLETE, parser.of(lo).parseMeasurement(lo + lineA.length()));
+                        final WalTableUpdateDetails tud = cache.getTableUpdateDetails(AllowAllSecurityContext.INSTANCE, parser, symPool);
+                        appender.appendToWal(AllowAllSecurityContext.INSTANCE, parser, tud);
+                    } finally {
+                        Unsafe.free(lo, lineA.length(), MemoryTag.NATIVE_DEFAULT);
+                    }
+                    Assert.assertThrows(CairoException.class, cache::commitAll);
+                    Assert.assertTrue("post-acceptance failure must latch hasCommittedAny()", cache.hasCommittedAny());
+                } finally {
+                    appender.close();
+                    parser.close();
+                }
+            } finally {
+                stagedEngine.close();
+            }
+        });
+    }
+
+    private static final class TestStagedWriter implements io.questdb.cairo.TableWriterAPI, io.questdb.cairo.StagedTableWriter {
+        private final AtomicInteger acceptCalls;
+        private final io.questdb.cairo.TableWriterAPI delegate;
+        private final java.util.concurrent.atomic.AtomicBoolean failCommitAfterAccept;
+        private final java.util.concurrent.atomic.AtomicBoolean acceptedFlag;
+        private final AtomicInteger prepareCalls;
+
+        private TestStagedWriter(
+                io.questdb.cairo.TableWriterAPI delegate,
+                AtomicInteger prepareCalls,
+                AtomicInteger acceptCalls,
+                java.util.concurrent.atomic.AtomicBoolean failCommitAfterAccept,
+                java.util.concurrent.atomic.AtomicBoolean acceptedFlag
+        ) {
+            this.delegate = delegate;
+            this.prepareCalls = prepareCalls;
+            this.acceptCalls = acceptCalls;
+            this.failCommitAfterAccept = failCommitAfterAccept;
+            this.acceptedFlag = acceptedFlag;
+        }
+
+        @Override
+        public void acceptAndPublishStagedCommit() {
+            acceptCalls.incrementAndGet();
+            delegate.commit();
+        }
+
+        @Override
+        public void addColumn(CharSequence name, int type, SecurityContext securityContext) {
+            delegate.addColumn(name, type, securityContext);
+        }
+
+        @Override
+        public void addColumn(CharSequence name, int type, int symbolCapacity, boolean symbolCacheFlag, byte indexType, int indexCapacity, boolean sequential, SecurityContext securityContext) {
+            delegate.addColumn(name, type, symbolCapacity, symbolCacheFlag, indexType, indexCapacity, sequential, securityContext);
+        }
+
+        @Override
+        public long apply(io.questdb.griffin.engine.ops.AlterOperation alterOp, boolean contextAllowsAnyStructureChanges) {
+            return delegate.apply(alterOp, contextAllowsAnyStructureChanges);
+        }
+
+        @Override
+        public long apply(io.questdb.griffin.engine.ops.UpdateOperation operation) {
+            return delegate.apply(operation);
+        }
+
+        @Override
+        public void awaitStagedPublicationRetry(long deadlineNanos) {
+        }
+
+        @Override
+        public void close() {
+            delegate.close();
+        }
+
+        @Override
+        public void commit() {
+            if (failCommitAfterAccept.get()) {
+                acceptedFlag.set(true);
+                throw CairoException.nonCritical().put("injected post-acceptance commit failure");
+            }
+            delegate.commit();
+        }
+
+        @Override
+        public void finishStagedCommit(Throwable failure) {
+            if (failure != null) {
+                delegate.rollback();
+            }
+        }
+
+        @Override
+        public io.questdb.cairo.sql.TableRecordMetadata getMetadata() {
+            return delegate.getMetadata();
+        }
+
+        @Override
+        public long getMetadataVersion() {
+            return delegate.getMetadataVersion();
+        }
+
+        @Override
+        public int getSymbolCountWatermark(int columnIndex) {
+            return delegate.getSymbolCountWatermark(columnIndex);
+        }
+
+        @Override
+        public TableToken getTableToken() {
+            return delegate.getTableToken();
+        }
+
+        @Override
+        public long getUncommittedRowCount() {
+            return delegate.getUncommittedRowCount();
+        }
+
+        @Override
+        public boolean hasAcceptedStagedCommit() {
+            return acceptedFlag.get();
+        }
+
+        @Override
+        public void ic() {
+            delegate.ic();
+        }
+
+        @Override
+        public void ic(long o3MaxLag) {
+            delegate.ic(o3MaxLag);
+        }
+
+        @Override
+        public io.questdb.cairo.TableWriter.Row newRow() {
+            return delegate.newRow();
+        }
+
+        @Override
+        public io.questdb.cairo.TableWriter.Row newRow(long timestamp) {
+            return delegate.newRow(timestamp);
+        }
+
+        @Override
+        public boolean prefersStagedCommit() {
+            return false;
+        }
+
+        @Override
+        public TableToken prepareForStagedCommit() {
+            prepareCalls.incrementAndGet();
+            return delegate.getTableToken();
+        }
+
+        @Override
+        public void releaseAcquiredStagedPublication() {
+        }
+
+        @Override
+        public void rollback() {
+            delegate.rollback();
+        }
+
+        @Override
+        public void stagePreparedCommit() {
+        }
+
+        @Override
+        public boolean supportsMultipleWriters() {
+            return delegate.supportsMultipleWriters();
+        }
+
+        @Override
+        public void truncate() {
+            delegate.truncate();
+        }
+
+        @Override
+        public void truncateSoft() {
+            delegate.truncateSoft();
+        }
+
+        @Override
+        public boolean tryAcquireStagedPublication() {
+            return true;
+        }
+    }
+
+    @Test
     public void testAppendAuthorizesViewLineWithoutTimestampFirst() throws Exception {
         // The appender refuses a view line without a timestamp after the insert authorization that the view's commit
         // runs first: an identity without INSERT on the view gets its authorization refusal, as it does for a view
