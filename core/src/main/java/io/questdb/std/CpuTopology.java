@@ -140,6 +140,20 @@ public final class CpuTopology {
     }
 
     /**
+     * The root of the {@code /proc} tree this topology reads.
+     */
+    public Path getProcRoot() {
+        return procRoot;
+    }
+
+    /**
+     * The root of the {@code /sys} tree this topology reads.
+     */
+    public Path getSysRoot() {
+        return sysRoot;
+    }
+
+    /**
      * Reads the topology and runs the layout checks, returning the per-socket CPU lists or the
      * reason for refusing them.
      */
@@ -177,6 +191,14 @@ public final class CpuTopology {
             nodes[i] = readNode(dir);
         }
         return checkLayout(cpus, sockets, nodes);
+    }
+
+    /**
+     * The kernel's socket id of an online CPU, whether this process may use it or not, or -1 when
+     * the kernel lists none, as for an offline CPU.
+     */
+    public int readSocket(int cpu) {
+        return readSocket(sysRoot.resolve("devices/system/cpu/cpu" + cpu));
     }
 
     // sockets[i] and nodes[i] are the socket and the NUMA node of allowed CPU allowed[i], with
