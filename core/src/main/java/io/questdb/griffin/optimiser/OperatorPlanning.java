@@ -275,6 +275,13 @@ final class OperatorPlanning implements Mutable {
         return step.isAlgorithmDecided() && step.getBuildSide() == BuildSide.MASTER;
     }
 
+    private static boolean isSerialStolenFilter(LogicalPlan base) {
+        final FilterPlan filter = PlanToFactoryRules.stolenFilter(base);
+        return filter != null
+                && PlanToFactoryRules.isFusedFilter(filter)
+                && ((ScanPlan) filter.getChild()).getResidualAlgorithm() == FilterPlan.Algorithm.SERIAL;
+    }
+
     /**
      * Whether the cursor of the join finds its row count only by reading its rows: a step other than an ASOF or LT join,
      * which emits one row for each master row, or a CROSS join without a filter over its slave.
@@ -983,7 +990,7 @@ final class OperatorPlanning implements Mutable {
      * {@link LogicalPlans#hasTableOrderAggregate}, pins the steps the direction of the base relies on, and a stream
      * GROUP BY those the order of its key relies on, see {@link OrderProof#pin}; any other GROUP BY reads no order.
      */
-    private void planAggregate(AggregatePlan aggregate) throws SqlException {
+    private void planAggregate(AggregatePlan aggregate, boolean isLimited) throws SqlException {
         final PlanToFactoryRules.AggregateFactory factory = PlanToFactoryRules.derivedAggregateFactory(aggregate);
         aggregate.setFactory(factory);
         if (factory == PlanToFactoryRules.AggregateFactory.HORIZON) {
@@ -1017,7 +1024,7 @@ final class OperatorPlanning implements Mutable {
         }
         proof.pin();
         aggregate.setAlgorithm(aggregateAlgorithm(aggregate, base));
-        planStream(aggregate, base);
+        planStream(aggregate, base, isLimited);
     }
 
     /**
@@ -1386,7 +1393,7 @@ final class OperatorPlanning implements Mutable {
      * their tables keep the choice, see {@link JoinOperatorPlanning#keepBuildSides}. A consumer that reads its rows again
      * or by row id reads a copy of them, see {@link RowCopyPlanning#copyRows}.
      */
-    private void planStream(AggregatePlan aggregate, LogicalPlan base) throws SqlException {
+    private void planStream(AggregatePlan aggregate, LogicalPlan base, boolean isLimited) throws SqlException {
         final OrderProof proof = this.proof.open();
         final int keyIndex = streamKeyIndex(aggregate, base, proof);
         final int keyColumnId = keyIndex < 0 ? -1 : aggregate.getOutput().getColumnId(keyIndex);
@@ -1403,6 +1410,11 @@ final class OperatorPlanning implements Mutable {
         final AggregatePlan.Algorithm algorithm = aggregate.getAlgorithm();
         final boolean isBackward = requestedColumnId == keyColumnId && aggregate.getRequestedDirection() == SortDirection.DESCENDING
                 && algorithm.isParallel();
+        if (isLimited && !isBackward && algorithm == AggregatePlan.Algorithm.PARALLEL_STOLEN_FILTER
+                && isSerialStolenFilter(base)
+                && PhysicalProperties.isAscendingKey(aggregate, aggregate.getGroupingExpressions().getQuick(keyIndex), false, OrderProof.NONE)) {
+            aggregate.setAlgorithm(AggregatePlan.Algorithm.SERIAL);
+        }
         aggregate.setStreaming(keyIndex, isBackward);
         joinPlanning.keepBuildSides(proof, false);
         proof.pin();
@@ -1689,7 +1701,7 @@ final class OperatorPlanning implements Mutable {
             }
             case WindowJoinPlan windowJoin -> joinPlanning.planWindowJoin(windowJoin);
             case HorizonJoinPlan horizon -> joinPlanning.planHorizon(horizon);
-            case AggregatePlan aggregate -> planAggregate(aggregate);
+            case AggregatePlan aggregate -> planAggregate(aggregate, isLimited);
             case DomainReadPlan read -> planDomainRead(read);
             case SourceReadPlan read -> planSourceRead(read);
             case SampleByPlan sample -> planSampleBy(sample, isLimited);

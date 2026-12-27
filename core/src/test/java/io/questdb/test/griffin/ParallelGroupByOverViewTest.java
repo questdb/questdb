@@ -1491,6 +1491,95 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                             2026-01-01T01:00:00.000000Z\t10458.0
                             2026-01-01T02:00:00.000000Z\t17347.0
                             """);
+
+            // D1: streaming window functions over view SAMPLE BY under LIMIT keep lazy Sample By cursor (1/30 partitions).
+            assertQuery("SELECT ts, s, sum(s) OVER (ORDER BY ts) r FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) LIMIT 3")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Sample By\n")
+                    .withPlanNotContaining("Async Stream Group By")
+                    .returns("""
+                            ts\ts\tr
+                            2026-01-01T00:00:00.000000Z\t3570.0\t3570.0
+                            2026-01-01T01:00:00.000000Z\t10458.0\t14028.0
+                            2026-01-01T02:00:00.000000Z\t17347.0\t31375.0
+                            """);
+            for (String sql : new String[]{
+                    "SELECT ts, s, sum(s) OVER (ORDER BY ts) r FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) LIMIT 3",
+                    "SELECT ts, s, row_number() OVER () r FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) LIMIT 3",
+                    "SELECT ts, s, lag(s) OVER (ORDER BY ts) r FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) LIMIT 3"
+            }) {
+                assertLazySampleByPlanAndPartitions(sql, "multi_p", 1);
+            }
+            // Blocking windows (non-timestamp ORDER BY or MULTI_PASS) still drain all rows, so parallel SAMPLE BY runs.
+            assertQuery("SELECT ts, s, sum(s) OVER (ORDER BY s) r FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) LIMIT 3")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Async Stream Group By");
+            assertQuery("SELECT ts, s, sum(s) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) r FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) LIMIT 3")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Async Stream Group By");
+
+            // D2: ASOF/LT joins over view SAMPLE BY under LIMIT keep lazy Sample By cursor (1/30 partitions).
+            execute("CREATE TABLE rates AS ("
+                    + "SELECT timestamp_sequence('2026-01-01', 43_200_000L) ts, (x % 10)::DOUBLE rate "
+                    + "FROM long_sequence(60_000)"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY");
+            for (String sql : new String[]{
+                    "SELECT a.ts, a.s, b.rate FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) a ASOF JOIN rates b LIMIT 3",
+                    "SELECT a.ts, a.s, b.rate FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) a ASOF JOIN rates b TOLERANCE 2h LIMIT 3",
+                    "SELECT a.ts, a.s, b.rate FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) a LT JOIN rates b LIMIT 3",
+                    "SELECT a.ts, a.rate, b.s FROM rates a ASOF JOIN (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) b LIMIT 3",
+                    "SELECT a.ts, a.rate, b.s FROM rates a LT JOIN (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) b LIMIT 3"
+            }) {
+                assertLazySampleByPlanAndPartitions(sql, "multi_p", 1);
+            }
+            // Relational hash join slave drains its input, so parallel SAMPLE BY runs on the hashed slave.
+            assertQuery("SELECT a.ts, a.rate, b.s FROM rates a INNER JOIN (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) b ON a.ts = b.ts LIMIT 3")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Async Stream Group By");
+
+            // D4: multi-key ORDER BY starting with ascending designated timestamp keeps lazy Sample By cursor (1/30 partitions).
+            for (String sql : new String[]{
+                    "SELECT ts, count(*) c, sum(d) s FROM v_multi_p SAMPLE BY 1h ORDER BY ts ASC, s DESC LIMIT 3",
+                    "(SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) UNION ALL (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) ORDER BY ts ASC, s DESC LIMIT 3"
+            }) {
+                assertLazySampleByPlanAndPartitions(sql, "multi_p", 1);
+            }
+
+            // Siblings: WINDOW JOIN, HORIZON JOIN, UNION, EXCEPT left branch, and nested stream GROUP BY under LIMIT.
+            assertLazySampleByPlanAndPartitions(
+                    "SELECT a.ts, a.s, sum(b.rate) r FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) a WINDOW JOIN rates b RANGE BETWEEN 1 HOUR PRECEDING AND CURRENT ROW LIMIT 3",
+                    "multi_p",
+                    1
+            );
+            // INTERSECT left branch streams lazily (Sample By, 1/30 partitions) while right branch hashes in parallel (Async Stream Group By).
+            final String intersectSql = "SELECT ts, s FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) INTERSECT SELECT ts, sum(d) s FROM v_multi_p WHERE ts < '2026-01-01T06:00:00Z' SAMPLE BY 1h LIMIT 3";
+            assertQuery(intersectSql).noLeakCheck().assertsPlanContaining("Sample By\n", "Hash\n            Async Stream Group By");
+            engine.releaseInactive();
+            Assert.assertTrue(countRows(intersectSql) > 0);
+            try (var reader = engine.getReader("multi_p")) {
+                Assert.assertEquals(1, reader.getOpenPartitionCount());
+            }
+            assertLazySampleByPlanAndPartitions(
+                    "(SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) UNION (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) LIMIT 3",
+                    "multi_p",
+                    1
+            );
+            assertLazySampleByPlanAndPartitions(
+                    "SELECT ts, s FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) EXCEPT SELECT ts, rate FROM rates WHERE ts < '2026-01-01T00:00:00Z' LIMIT 3",
+                    "multi_p",
+                    1
+            );
+            assertLazySampleByPlanAndPartitions(
+                    "SELECT timestamp_floor('1d', ts) day_ts, sum(s) FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) LIMIT 1",
+                    "multi_p",
+                    2
+            );
+            // EXCEPT right branch builds a hash set, so parallel SAMPLE BY still runs on the right branch.
+            assertQuery("SELECT ts, rate FROM rates WHERE ts < '2026-01-01T01:00:00Z' EXCEPT SELECT ts, s FROM (SELECT ts, sum(d) s FROM v_multi_p SAMPLE BY 1h) LIMIT 3")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Async Stream Group By");
         });
     }
 
@@ -2026,6 +2115,42 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStreamGroupByLimitWithParallelFilterDisabledOpensSinglePartition() throws Exception {
+        assertMemoryLeak(() -> {
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            try {
+                execute("CREATE TABLE events AS ("
+                        + "SELECT timestamp_sequence('2026-01-01', 43_200_000L) ts, x::DOUBLE v, (x % 10)::LONG extra "
+                        + "FROM long_sequence(60_000)"
+                        + ") TIMESTAMP(ts) PARTITION BY DAY");
+                execute("CREATE VIEW v_renamed_filtered AS (SELECT ts event_ts, v volume FROM events WHERE extra >= 0)");
+
+                // D3: limited stream GROUP BY over filtered renaming view stays on serial Stream Group By (1/30 partitions).
+                final String d3Sql = "SELECT timestamp_floor('1h', event_ts) b, sum(volume) s FROM v_renamed_filtered LIMIT 3";
+                assertQuery(d3Sql).noLeakCheck().assertsPlanContaining("Stream Group By");
+                assertQuery(d3Sql).noLeakCheck().assertsPlanNotContaining("Async Stream Group By");
+                engine.releaseInactive();
+                Assert.assertTrue(countRows(d3Sql) > 0);
+                try (var reader = engine.getReader("events")) {
+                    Assert.assertEquals(1, reader.getOpenPartitionCount());
+                }
+
+                // Unlimited stream GROUP BY still steals the serial filter and runs in parallel.
+                assertQuery("SELECT timestamp_floor('1h', event_ts) b, sum(volume) s FROM v_renamed_filtered")
+                        .noLeakCheck()
+                        .assertsPlanContaining("Async Stream Group By");
+
+                // Hash GROUP BY under LIMIT still drains all rows, so it still steals the serial filter and runs in parallel.
+                assertQuery("SELECT volume % 5 k, sum(volume) s FROM v_renamed_filtered LIMIT 3")
+                        .noLeakCheck()
+                        .assertsPlanContaining("Async Group By");
+            } finally {
+                sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
+            }
+        });
+    }
+
+    @Test
     public void testSubQueryInAggregateArgumentAndKey() throws Exception {
         assertMemoryLeak(() -> {
             createTrades();
@@ -2169,6 +2294,17 @@ public class ParallelGroupByOverViewTest extends AbstractCairoTest {
                         .failsWith("Access denied to table trades");
             }
         });
+    }
+
+    private void assertLazySampleByPlanAndPartitions(String sql, String tableName, int maxOpenPartitions) throws Exception {
+        assertQuery(sql).noLeakCheck().assertsPlanContaining("Sample By\n");
+        assertQuery(sql).noLeakCheck().assertsPlanNotContaining("Async Stream Group By");
+        engine.releaseInactive();
+        Assert.assertTrue("expected at least 1 row for: " + sql, countRows(sql) > 0);
+        try (var reader = engine.getReader(tableName)) {
+            final int open = reader.getOpenPartitionCount();
+            Assert.assertTrue(sql + ": expected <= " + maxOpenPartitions + " open partitions, got " + open, open <= maxOpenPartitions);
+        }
     }
 
     private void assertSampleByCursor(String sql, String expected) throws Exception {
