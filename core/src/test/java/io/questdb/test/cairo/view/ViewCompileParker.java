@@ -51,6 +51,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * table after it left the park before, see {@link #moveOnToNextPark}. The engine passes its pool
  * events to {@link #onEvent}: a test sets the parker, or a listener that calls it, with
  * {@link CairoEngine#setPoolListener}.
+ * <p>
+ * A test class that ends a run once a DDL logs its wait must enable guaranteed logging for
+ * {@link CairoEngine}. The async log drops the line while its ring is full, and the DDL and the run
+ * then wait for each other.
  */
 public class ViewCompileParker implements PoolListener {
     // the start of the line that DROP, RENAME or TRUNCATE of a non-WAL table logs when it waits for

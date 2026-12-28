@@ -50,6 +50,7 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.BindVariableTestSetter;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -62,6 +63,8 @@ import java.util.Arrays;
  * pattern, Parquet row groups). A reference query, whose LIMIT keeps the whole filter above the join, gives the rows.
  */
 public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
+    // the stack of the threads that compile expressions nested past the default cairo.sql.expression.max.depth
+    private static final long DEEP_NESTING_STACK_SIZE = 16 * 1024 * 1024;
     private static final String EXPECTED_ASYNC_FILTER = JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter";
 
     @Test
@@ -2121,14 +2124,8 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     node1.setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 4_000);
                 }
                 try {
-                    assertQuery(sql)
-                            .noLeakCheck()
-                            .returns("id\tk\n1\t1\n");
-                    final String deepCoalescePlan = explainPlan(sql);
-                    final int deepCoalesceHjIdx = deepCoalescePlan.indexOf("Hash Join Light");
-                    Assert.assertTrue(deepCoalescePlan, deepCoalesceHjIdx >= 0);
-                    Assert.assertFalse(deepCoalescePlan, deepCoalescePlan.substring(0, deepCoalesceHjIdx).contains("Filter"));
-                    Assert.assertTrue(deepCoalescePlan, deepCoalescePlan.substring(deepCoalesceHjIdx).contains("Filter"));
+                    // a limit past the default takes a stack past the default
+                    TestUtils.runOnStack(n > 1_000 ? DEEP_NESTING_STACK_SIZE : 0, () -> assertFilterBelowJoin(sql, "id\tk\n1\t1\n"));
                 } finally {
                     node1.setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 1_000);
                 }
@@ -2150,14 +2147,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     node1.setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 4_000);
                 }
                 try {
-                    assertQuery(deepAddSql)
-                            .noLeakCheck()
-                            .returns("id\tk\n1\t1\n2\t2\n");
-                    final String deepAddPlan = explainPlan(deepAddSql);
-                    final int deepAddHjIdx = deepAddPlan.indexOf("Hash Join Light");
-                    Assert.assertTrue(deepAddPlan, deepAddHjIdx >= 0);
-                    Assert.assertFalse(deepAddPlan, deepAddPlan.substring(0, deepAddHjIdx).contains("Filter"));
-                    Assert.assertTrue(deepAddPlan, deepAddPlan.substring(deepAddHjIdx).contains("Filter"));
+                    TestUtils.runOnStack(addDepth > 1_000 ? DEEP_NESTING_STACK_SIZE : 0, () -> assertFilterBelowJoin(deepAddSql, "id\tk\n1\t1\n2\t2\n"));
                 } finally {
                     node1.setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 1_000);
                 }
@@ -2344,7 +2334,6 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
 
     @Test
     public void testDeepConjunctChains() throws Exception {
-        node1.setProperty(PropertyKey.CAIRO_SQL_EXPRESSION_MAX_DEPTH, 4_000);
         assertMemoryLeak(() -> {
             createRichTables();
 
@@ -2393,7 +2382,7 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
 
                 // 3. Verify deep NOT (a.id = ... OR ...) De Morgan rewrite + VIEW holding K-1 ANDs
                 final String deepNotOr = "SELECT a.id, b.k FROM a RIGHT JOIN b ON a.id = b.k WHERE a.v > 0 AND NOT ("
-                        + buildLeftDeepEqOr("a.id", 1_000) + ") ORDER BY a.id, b.k";
+                        + buildLeftDeepEqOr("a.id", 1_500) + ") ORDER BY a.id, b.k";
                 assertQuery(deepNotOr)
                         .noLeakCheck()
                         .returns("""
@@ -4216,16 +4205,16 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             // the guarded copy of the filter over 2 * width conjuncts splits where they go: into the inputs of the
             // inner join, below the grouping keys of the aggregate, and below the plain columns of the projection;
             // finding where each conjunct goes binds no node, and each pair of conjuncts binds the same nodes
-            final int[] slopes = {28, 27, 27};
-            final int[] offsets = {-5, -3, -4};
+            final int slope = 22;
+            final int[] offsets = {3, 3, 2};
             final int origJit = sqlExecutionContext.getJitMode();
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
                     sqlExecutionContext.setJitMode(jitMode);
-                    for (int shape = 0; shape < slopes.length; shape++) {
+                    for (int shape = 0; shape < offsets.length; shape++) {
                         for (int width : new int[]{16, 32, 64}) {
                             final String sql = guardSplitSql(shape, width);
-                            Assert.assertEquals(sql, slopes[shape] * width + offsets[shape], boundFunctionCount(compiler, sql));
+                            Assert.assertEquals(sql, slope * width + offsets[shape], boundFunctionCount(compiler, sql));
                         }
                     }
                 }
@@ -5216,6 +5205,20 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
         final int idx = plan.indexOf(marker);
         Assert.assertTrue("Marker '" + marker + "' not found in plan for: " + sql + '\n' + plan, idx >= 0);
         return plan.substring(idx);
+    }
+
+    /**
+     * Asserts the rows of the join, and that its filter runs below the hash join alone.
+     */
+    private void assertFilterBelowJoin(String sql, String expected) throws Exception {
+        assertQuery(sql)
+                .noLeakCheck()
+                .returns(expected);
+        final String plan = explainPlan(sql);
+        final int joinIndex = plan.indexOf("Hash Join Light");
+        Assert.assertTrue(plan, joinIndex >= 0);
+        Assert.assertFalse(plan, plan.substring(0, joinIndex).contains("Filter"));
+        Assert.assertTrue(plan, plan.substring(joinIndex).contains("Filter"));
     }
 
     /**

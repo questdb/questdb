@@ -1135,6 +1135,17 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
             assertReads(false, mergedFilterViewSql, "{x=[a, b, k]}", "SELECT * FROM v", "DECLARE @m := 0 SELECT * FROM v", "DECLARE @c := b SELECT * FROM v");
             assertOverrideDenied(mergedFilterViewSql, "DECLARE @c := ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
 
+            // A conjunct that folds to true leaves its sub-query with the conjuncts around it.
+            final String longViewSql = "DECLARE OVERRIDABLE @c := a, OVERRIDABLE @m := 0 SELECT k, @c AS v FROM x WHERE "
+                    + "a != 1001 AND a != 1004 AND (@m = 0 OR a < (SELECT max(u.b) FROM x u)) AND a != 1002 AND a != 1003";
+            assertReads(false, longViewSql, "{x=[a, b, k]}", "SELECT * FROM v", "DECLARE @m := 1 SELECT * FROM v", "DECLARE @c := b SELECT * FROM v");
+            assertOverrideDenied(longViewSql, "DECLARE @c := ts SELECT * FROM v", "permission denied [table=x, columns=ts]");
+            // So does one that leaves a single conjunct beside the interval of the scan.
+            for (String alone : new String[]{"a != 1001", "a <= (SELECT max(u.a) FROM x u)", "(a != 1001 OR a != 1002)"}) {
+                assertReads(false, "DECLARE OVERRIDABLE @m := 0 SELECT k, a FROM x WHERE ts > '1970-01-01' AND " + alone
+                        + " AND (@m = 0 OR a < (SELECT max(u.b) FROM x u))", "{x=[a, b, k, ts]}", "SELECT * FROM v", "DECLARE @m := 1 SELECT * FROM v");
+            }
+
             // Outer constant-false WHERE merged with an inner sub-query filter keeps the inner sub-query dependency
             // (exercises right-hand false conjunction folding in BoundExpressionRewriter).
             final String outerFalseMergedViewSql = """
