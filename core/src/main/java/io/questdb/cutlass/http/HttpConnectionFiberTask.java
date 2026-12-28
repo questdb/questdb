@@ -431,6 +431,26 @@ public final class HttpConnectionFiberTask extends SqlConnectionFiberTask<HttpCo
         return launchReservedEvent(runtime, fiber, reservationEpoch, operation, true);
     }
 
+    boolean returnToHomeRead() {
+        if (!returnToHomeRuntime()) {
+            return false;
+        }
+        readForQueryAdmission = false;
+        assert stagedEvent == 0;
+        stagedEvent = (getIncarnation() << EVENT_SHIFT) | EVENT_READ | EVENT_READY;
+        return true;
+    }
+
+    boolean returnToHomeWrite() {
+        if (!returnToHomeRuntime()) {
+            return false;
+        }
+        readForQueryAdmission = false;
+        assert stagedEvent == 0;
+        stagedEvent = (getIncarnation() << EVENT_SHIFT) | EVENT_WRITE | EVENT_READY;
+        return true;
+    }
+
     @Override
     protected void onAbandoned() {
         clearTaskWait();

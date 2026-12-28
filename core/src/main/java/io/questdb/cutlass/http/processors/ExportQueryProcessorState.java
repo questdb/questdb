@@ -48,6 +48,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlExecutionOwner;
 import io.questdb.griffin.batch.BatchProtocolEncoder;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.model.ExportModel;
@@ -395,6 +396,18 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         } else if (serialParquetExporter != null) {
             serialParquetExporter.suspendCursorTimer();
         }
+    }
+
+    boolean hasActiveBatchExecutionWork() {
+        if (!hasActiveSqlExecutionWork()) {
+            return false;
+        }
+        if (resultBatch != null) {
+            return true;
+        }
+        return exportModel.isParquetFormat()
+                && (parquetExportMode == ParquetExportMode.BATCH_COLUMNS
+                || (recordCursorFactory != null && ParquetExportMode.unwrapFactory(recordCursorFactory) instanceof BatchRecordCursorFactory));
     }
 
     boolean hasActiveSqlExecutionWork() {

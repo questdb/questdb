@@ -185,6 +185,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     private int bufferRemainingSize = 0;
     private PGConnectionFiberTask fiberTask;
     private boolean freezeRecvBuffer;
+    private boolean isMessageQueryEngineResolved;
     private boolean isQueryEnginePinned;
     private int namedStatementLimit;
     // PG wire protocol has two phases:
@@ -207,6 +208,8 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     private boolean tlsSessionStarting = false;
     private long totalReceived = 0;
     private int transactionState = IMPLICIT_TRANSACTION;
+    private QueryEngine unnamedStatementCompiledEngine;
+    private QueryEngine unnamedStatementQueryEngine;
     private CharSequence unnamedStatementSql;
     private final PGResumeCallback msgSyncRef = this::msgSync0;
 
@@ -329,6 +332,8 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         freePipelineEntriesFrom(namedStatements, true);
         freePipelineEntriesFrom(namedPortals, false);
 
+        unnamedStatementCompiledEngine = null;
+        unnamedStatementQueryEngine = null;
         unnamedStatementSql = null;
         unnamedParameterTypes.clear();
         this.recvBuffer = Unsafe.free(recvBuffer, recvBufferSize, MemoryTag.NATIVE_PGW_CONN);
@@ -346,6 +351,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         Misc.clear(responseUtf8Sink);
         Misc.clear(pendingWriters);
         Misc.clear(authenticator);
+        isMessageQueryEngineResolved = false;
         isQueryEnginePinned = false;
         if (sqlExecutionContext != null) {
             sqlExecutionContext.setQueryEngine(engine.getConfiguration().getSqlQueryEngine());
@@ -445,12 +451,21 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
         flushRemainingBuffer();
         if (resumeCallback != null) {
-            try {
-                if (fiberTask != null && hasPipelineExecution() && fiberTask.deferQueryProcessing(engine)) {
-                    return;
+            if (fiberTask != null) {
+                final PGPipelineEntry nextExec = nextResumeExecutableEntry();
+                if (nextExec != null) {
+                    if (nextExec.hasBatchCursor()) {
+                        try {
+                            if (fiberTask.deferQueryProcessing(engine)) {
+                                return;
+                            }
+                        } catch (QueryHostUnavailableException e) {
+                            failPendingQueryHostWork(e);
+                        }
+                    } else if (nextExec.hasLegacyCursor() && fiberTask.returnQueryProcessingToHome()) {
+                        return;
+                    }
                 }
-            } catch (QueryHostUnavailableException e) {
-                failPendingQueryHostWork(e);
             }
             if (pipelineCurrentEntry != null) {
                 pipelineCurrentEntry.resumeCursorTimer();
@@ -528,6 +543,13 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         }
     }
 
+    private static long findStringEnd(long lo, long limit) {
+        if (lo >= limit) {
+            return -1;
+        }
+        return Unsafe.getByte(lo) == 0 ? lo : getStringLengthTedious(lo, limit);
+    }
+
     private static void sendErrorResponseAndReset(PGResponseSink sink, CharSequence message) throws PeerIsSlowToReadException, PeerDisconnectedException {
         sink.put(MESSAGE_TYPE_ERROR_RESPONSE);
         long addr = sink.skipInt();
@@ -561,6 +583,26 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     private void clearRecvBuffer() {
         recvBufferWriteOffset = 0;
         recvBufferReadOffset = 0;
+    }
+
+    private void compilePortalWithEngine(
+            PGPipelineEntry portal,
+            CharSequence sql,
+            IntList parameterTypes,
+            QueryEngine portalEngine
+    ) throws PGMessageProcessingException {
+        final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+        final boolean isEngineSwitched = portalEngine != previousEngine;
+        if (isEngineSwitched) {
+            sqlExecutionContext.setQueryEngine(portalEngine);
+        }
+        try {
+            compilePortal(portal, sql, parameterTypes);
+        } finally {
+            if (isEngineSwitched) {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+            }
+        }
     }
 
     private void deallocateNamedStatement(Utf8Sequence statementName) {
@@ -601,6 +643,18 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             }
             throw PeerIsSlowToReadException.INSTANCE;
         }
+    }
+
+    private @Nullable PGPipelineEntry firstExecutableEntry() {
+        for (PGPipelineEntry entry : pipeline) {
+            if (entry.isStateExec() && !entry.isError()) {
+                return entry;
+            }
+        }
+        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isStateExec() && !pipelineCurrentEntry.isError()) {
+            return pipelineCurrentEntry;
+        }
+        return null;
     }
 
     private void flushRemainingBuffer() throws PeerDisconnectedException, PeerIsSlowToReadException {
@@ -764,7 +818,12 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 releaseToPoolIfAbandoned(pipelineCurrentEntry);
             }
             pipelineCurrentEntry = entryPool.next();
-            compilePortal(pipelineCurrentEntry, unnamedStatementSql, unnamedParameterTypes);
+            compilePortalWithEngine(
+                    pipelineCurrentEntry,
+                    unnamedStatementSql,
+                    unnamedParameterTypes,
+                    unnamedStatementQueryEngine != null ? unnamedStatementQueryEngine : sqlExecutionContext.getQueryEngine()
+            );
         }
     }
 
@@ -893,7 +952,12 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 // as the portal, so we are making a new entry
                 PGPipelineEntry pe = entryPool.next();
                 try {
-                    compilePortal(pe, pipelineCurrentEntry.getSqlText(), pipelineCurrentEntry.getParseParameterTypes());
+                    compilePortalWithEngine(
+                            pe,
+                            pipelineCurrentEntry.getSqlText(),
+                            pipelineCurrentEntry.getParseParameterTypes(),
+                            pipelineCurrentEntry.getSelectCacheKey().getQueryEngine()
+                    );
                 } catch (PGMessageProcessingException error) {
                     final PGMessageProcessingException failure = msgKaput().put(error.getFlyweightMessage());
                     pipelineCurrentEntry.setErrorMessagePosition(pe.getErrorMessagePosition());
@@ -956,6 +1020,8 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 lo = lo + 1;
                 final long hi = getUtf8StrSize(lo, msgLimit, "bad prepared statement name length", pipelineCurrentEntry);
                 if (lo == hi) {
+                    unnamedStatementCompiledEngine = null;
+                    unnamedStatementQueryEngine = null;
                     unnamedStatementSql = null;
                 }
                 lookedUpPipelineEntry = removeNamedStatementFromCache(getUtf8NamedStatement(lo, hi));
@@ -1194,6 +1260,8 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         // parsed SQL as short and sweet statement name.
         final Utf8Sequence namedStatement = getUtf8NamedStatement(lo, hi);
         if (namedStatement == null) {
+            unnamedStatementCompiledEngine = null;
+            unnamedStatementQueryEngine = null;
             unnamedStatementSql = null;
         }
 
@@ -1237,12 +1305,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         // If they are defined, the pipeline entry
         // will have the supplied parameter types.
 
-        if (!isQueryEnginePinned) {
-            sqlExecutionContext.setQueryEngine(
-                    engine.getConfiguration().resolveSqlQueryEngine(sqlExecutionContext.getQueryEngine())
-            );
-        }
-
         int cachedStatus = CACHE_MISS;
         final TypesAndInsert tai = taiCache.poll(insertCacheKey(pipelineCurrentEntry, utf16SqlText));
         if (tai != null) {
@@ -1279,6 +1341,10 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             pipelineCurrentEntry.compileNewSQL(utf16SqlText, engine, sqlExecutionContext, taiPool, false);
         }
         if (namedStatement == null) {
+            unnamedStatementQueryEngine = pipelineCurrentEntry.isEmpty()
+                    ? null
+                    : pipelineCurrentEntry.getSelectCacheKey().getQueryEngine();
+            unnamedStatementCompiledEngine = pipelineCurrentEntry.getCompiledQueryEngine();
             unnamedStatementSql = utf16SqlText;
             unnamedParameterTypes.clear();
             unnamedParameterTypes.addAll(pipelineCurrentEntry.getParseParameterTypes());
@@ -1312,6 +1378,8 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             return;
         }
 
+        unnamedStatementCompiledEngine = null;
+        unnamedStatementQueryEngine = null;
         unnamedStatementSql = null;
         CharacterStoreEntry e = sqlTextCharacterStore.newEntry();
         if (!Utf8s.utf8ToUtf16(lo, limit - 1, e)) {
@@ -1320,11 +1388,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         sqlExecutionContext.initNow();
         if (!circuitBreaker.isTimerSet()) {
             circuitBreaker.resetTimer();
-        }
-        if (!isQueryEnginePinned) {
-            sqlExecutionContext.setQueryEngine(
-                    engine.getConfiguration().resolveSqlQueryEngine(sqlExecutionContext.getQueryEngine())
-            );
         }
         CharSequence activeSqlText = sqlTextCharacterStore.toImmutable();
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
@@ -1393,6 +1456,18 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         prepareForNewQuery();
     }
 
+    private @Nullable PGPipelineEntry nextResumeExecutableEntry() {
+        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isStateExec() && !pipelineCurrentEntry.isError()) {
+            return pipelineCurrentEntry;
+        }
+        for (PGPipelineEntry entry : pipeline) {
+            if (entry.isStateExec() && !entry.isError()) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
     private void outReadForNewQuery() {
         responseUtf8Sink.put(MESSAGE_TYPE_READY_FOR_QUERY);
         responseUtf8Sink.putNetworkInt(Integer.BYTES + Byte.BYTES);
@@ -1407,26 +1482,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 responseUtf8Sink.put(STATUS_IDLE);
                 break;
         }
-    }
-
-    private boolean hasPipelineExecution() {
-        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isStateExec() && !pipelineCurrentEntry.isError()) {
-            return true;
-        }
-        for (PGPipelineEntry entry : pipeline) {
-            if (entry.isStateExec() && !entry.isError()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean needsQueryHost(byte type) {
-        return switch (type) {
-            case 'P', 'B', 'E', 'Q' -> pipelineCurrentEntry == null || !pipelineCurrentEntry.isError();
-            case 'S', 'H' -> hasPipelineExecution();
-            default -> false;
-        };
     }
 
     private boolean parseMessage(
@@ -1461,26 +1516,34 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             return true;
         }
 
-
-        try {
-            if (fiberTask != null && needsQueryHost(type) && fiberTask.deferQueryProcessing(engine)) {
+        final long msgLimit = address + msgLen + 1;
+        final long msgLo = address + PREFIXED_MESSAGE_HEADER_LEN; // 8 is offset where name value pairs begin
+        final QueryEngine messageEngine = resolveMessageQueryEngine(type, msgLo, msgLimit);
+        if (fiberTask != null) {
+            if (messageEngine == QueryEngine.BATCH) {
+                try {
+                    if (fiberTask.deferQueryProcessing(engine)) {
+                        return false;
+                    }
+                } catch (QueryHostUnavailableException e) {
+                    isMessageQueryEngineResolved = false;
+                    recvBufferReadOffset += msgLen + 1;
+                    failPendingQueryHostWork(e);
+                    if (type == 'Q' || type == 'S') {
+                        msgSync();
+                    } else if (type == 'H') {
+                        msgFlush();
+                    }
+                    return true;
+                }
+            } else if (messageEngine == QueryEngine.LEGACY && fiberTask.returnQueryProcessingToHome()) {
                 return false;
             }
-        } catch (QueryHostUnavailableException e) {
-            recvBufferReadOffset += msgLen + 1;
-            failPendingQueryHostWork(e);
-            if (type == 'Q' || type == 'S') {
-                msgSync();
-            } else if (type == 'H') {
-                msgFlush();
-            }
-            return true;
         }
 
         // we have enough to read entire message
+        isMessageQueryEngineResolved = false;
         recvBufferReadOffset += msgLen + 1;
-        final long msgLimit = address + msgLen + 1;
-        final long msgLo = address + PREFIXED_MESSAGE_HEADER_LEN; // 8 is offset where name value pairs begin
 
         // this check is exactly the same as the one run inside security context on every permission checks.
         // however, this will run even if the command to be executed does not require permission checks.
@@ -1534,6 +1597,48 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         return true;
     }
 
+    private @Nullable QueryEngine peekBindQueryEngine(long msgLo, long msgLimit) {
+        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isError()) {
+            return null;
+        }
+        final long portalHi = findStringEnd(msgLo, msgLimit);
+        if (portalHi < 0 || portalHi + 1 >= msgLimit) {
+            return null;
+        }
+        final long stmtLo = portalHi + 1;
+        final long stmtHi = findStringEnd(stmtLo, msgLimit);
+        if (stmtHi < 0) {
+            return null;
+        }
+        final Utf8Sequence namedStatement = getUtf8NamedStatement(stmtLo, stmtHi);
+        if (namedStatement != null) {
+            final PGPipelineEntry entry = namedStatements.get(namedStatement);
+            return entry == null ? null : entry.getCompiledQueryEngine();
+        }
+        if (unnamedStatementSql == null) {
+            return null;
+        }
+        if (pipelineCurrentEntry != null && !pipelineCurrentEntry.isPortal()
+                && !pipelineCurrentEntry.isPreparedStatement()
+                && pipelineCurrentEntry.getSqlText() == unnamedStatementSql) {
+            return pipelineCurrentEntry.getCompiledQueryEngine();
+        }
+        return unnamedStatementCompiledEngine;
+    }
+
+    private @Nullable QueryEngine peekExecuteQueryEngine(long msgLo, long msgLimit) {
+        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isError()) {
+            return null;
+        }
+        final long portalHi = findStringEnd(msgLo, msgLimit);
+        if (portalHi < 0) {
+            return null;
+        }
+        final Utf8Sequence namedPortal = getUtf8NamedPortal(msgLo, portalHi);
+        final PGPipelineEntry entry = namedPortal != null ? namedPortals.get(namedPortal) : pipelineCurrentEntry;
+        return entry == null ? null : entry.getCompiledQueryEngine();
+    }
+
     private void prepareForNewQuery() {
         LOG.debug().$("prepare for new query").$();
         // Reset the connection breaker between queries so neither a prior cancel sentinel
@@ -1542,6 +1647,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         circuitBreaker.unsetTimer();
         Misc.clear(bindVariableService);
         freezeRecvBuffer = false;
+        isMessageQueryEngineResolved = false;
         sqlExecutionContext.setCacheHit(false);
         sqlExecutionContext.containsSecret(false);
         Misc.clear(sqlTextCharacterStore);
@@ -1610,6 +1716,32 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         pipelineCurrentEntry = nextEntry.copyIfExecuted(entryPool);
     }
 
+    private @Nullable QueryEngine resolveMessageQueryEngine(byte type, long msgLo, long msgLimit) {
+        return switch (type) {
+            case 'P', 'Q' -> {
+                if (pipelineCurrentEntry != null && pipelineCurrentEntry.isError()) {
+                    yield null;
+                }
+                if (!isMessageQueryEngineResolved) {
+                    if (!isQueryEnginePinned) {
+                        sqlExecutionContext.setQueryEngine(
+                                engine.getConfiguration().resolveSqlQueryEngine(sqlExecutionContext.getQueryEngine())
+                        );
+                    }
+                    isMessageQueryEngineResolved = true;
+                }
+                yield sqlExecutionContext.getQueryEngine();
+            }
+            case 'B' -> peekBindQueryEngine(msgLo, msgLimit);
+            case 'E' -> peekExecuteQueryEngine(msgLo, msgLimit);
+            case 'S', 'H' -> {
+                final PGPipelineEntry entry = firstExecutableEntry();
+                yield entry == null ? null : entry.getCompiledQueryEngine();
+            }
+            default -> null;
+        };
+    }
+
     private void rollbackAndClosePendingWriters() {
         for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
             final TableWriterAPI m = pendingWriter.value;
@@ -1657,6 +1789,19 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     // Send responses from the pipeline entries we have accumulated so far.
     private void syncPipeline() throws PeerIsSlowToReadException, PeerDisconnectedException {
         while (pipelineCurrentEntry != null || (pipelineCurrentEntry = pipeline.poll()) != null) {
+            if (fiberTask != null && pipelineCurrentEntry.isStateExec() && !pipelineCurrentEntry.isError()) {
+                if (pipelineCurrentEntry.hasBatchCursor()) {
+                    try {
+                        if (fiberTask.deferQueryProcessing(engine)) {
+                            throw PeerIsSlowToReadException.INSTANCE;
+                        }
+                    } catch (QueryHostUnavailableException e) {
+                        failPendingQueryHostWork(e);
+                    }
+                } else if (pipelineCurrentEntry.hasLegacyCursor() && fiberTask.returnQueryProcessingToHome()) {
+                    throw PeerIsSlowToReadException.INSTANCE;
+                }
+            }
             // we need to store stateExec flag now
             // because syncing the entry will clear the flag
             boolean isExec = pipelineCurrentEntry.isStateExec();

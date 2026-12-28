@@ -59,6 +59,7 @@ import io.questdb.cutlass.parquet.HybridColumnMaterializer;
 import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.cutlass.text.CopyExportContext;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -168,7 +169,13 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             ExportQueryProcessorState state
     ) throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
         try {
-            if (context.deferQuery(engine)) {
+            final QueryEngine queryEngine = context.getRequestQueryEngine(engine);
+            if (queryEngine == QueryEngine.BATCH) {
+                if (context.deferQuery(engine)) {
+                    state.handoff = QueryHandoff.EXECUTE;
+                    throw PeerIsSlowToReadException.INSTANCE;
+                }
+            } else if (context.returnToHomeWrite()) {
                 state.handoff = QueryHandoff.EXECUTE;
                 throw PeerIsSlowToReadException.INSTANCE;
             }
@@ -186,7 +193,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                     circuitBreaker.of(context.getFd())
             );
             sqlExecutionContext.initNow();
-            sqlExecutionContext.setQueryEngine(context.getRequestQueryEngine(engine));
+            sqlExecutionContext.setQueryEngine(queryEngine);
             state.recordCursorFactory = SelectCache.poll(context.getSelectCache(), state.getSelectCacheKey(sqlExecutionContext));
             if (state.recordCursorFactory == null) {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
@@ -335,6 +342,13 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         }
                     }
                     state.metadata = state.recordCursorFactory.getMetadata();
+                    if (!state.hasActiveBatchExecutionWork() && context.returnToHomeWrite()) {
+                        state.pausedQuery = true;
+                        state.rnd = sqlExecutionContext.getRandom();
+                        state.parkSqlExecutionOwner();
+                        state.handoff = QueryHandoff.RESUME;
+                        throw PeerIsSlowToReadException.INSTANCE;
+                    }
                     doResumeSend(context);
                 } catch (CairoException e) {
                     if (state.isQueryCacheable()) {
@@ -414,7 +428,12 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                     execute(context, state);
                     return;
                 }
-                if (state.hasActiveSqlExecutionWork() && context.deferQuery(engine)) {
+                if (state.hasActiveBatchExecutionWork()) {
+                    if (context.deferQuery(engine)) {
+                        state.handoff = QueryHandoff.RESUME;
+                        throw PeerIsSlowToReadException.INSTANCE;
+                    }
+                } else if (state.hasActiveSqlExecutionWork() && context.returnToHomeWrite()) {
                     state.handoff = QueryHandoff.RESUME;
                     throw PeerIsSlowToReadException.INSTANCE;
                 }
@@ -438,14 +457,29 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         } catch (QueryHostUnavailableException e) {
             internalError(context.getChunkedResponse(), context.getLastRequestBytesSent(), e, LV.get(context));
             readyForNextRequest(context);
-        } catch (CairoError | CairoException e) {
-            // this is something we didn't expect
-            // log the exception and disconnect
-            ExportQueryProcessorState state = LV.get(context);
+        } catch (ImplicitCastException e) {
+            final ExportQueryProcessorState state = LV.get(context);
             if (state != null) {
+                state.setQueryCacheable(false);
+                if (context.getLastRequestBytesSent() == 0) {
+                    syntaxError(context.getChunkedResponse(), state, e);
+                    state.clear();
+                    readyForNextRequest(context);
+                    return;
+                }
                 logInternalError(e, state);
             }
             throw ServerDisconnectException.INSTANCE;
+        } catch (CairoException e) {
+            final ExportQueryProcessorState state = LV.get(context);
+            if (state != null && state.isQueryCacheable()) {
+                state.setQueryCacheable(e.isCacheable());
+            }
+            internalError(context.getChunkedResponse(), context.getLastRequestBytesSent(), e, state);
+            readyForNextRequest(context);
+        } catch (CairoError e) {
+            internalError(context.getChunkedResponse(), context.getLastRequestBytesSent(), e, LV.get(context));
+            readyForNextRequest(context);
         }
     }
 

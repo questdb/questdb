@@ -135,13 +135,14 @@ public class HttpQueryRuntimeHandoffTest extends AbstractBootstrapTest {
         TestUtils.assertMemoryLeak(() -> {
             try (TestServerMain main = startDedicated(); TestHttpClient client = new TestHttpClient()) {
                 final var queryHost = main.getWorkerPoolManager().getSharedPoolQuery().getFiberRuntime();
+                final AtomicBoolean isQueryHostExpected = new AtomicBoolean();
                 final AtomicInteger batchRows = new AtomicInteger();
                 final AtomicInteger legacyRows = new AtomicInteger();
                 final AtomicInteger wrongHost = new AtomicInteger();
                 TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                     @Override
                     public boolean onGet(Record row, int count) {
-                        if (!queryHost.isCurrentFiberOwned()) {
+                        if (queryHost.isCurrentFiberOwned() != isQueryHostExpected.get()) {
                             wrongHost.incrementAndGet();
                         }
                         (row instanceof BatchRecord ? batchRows : legacyRows).incrementAndGet();
@@ -157,6 +158,7 @@ public class HttpQueryRuntimeHandoffTest extends AbstractBootstrapTest {
                     for (int pass = 0; pass < 2; pass++) {
                         for (String path : new String[]{"/exec", "/exp"}) {
                             final boolean batch = (pass == 0) == path.equals("/exec");
+                            isQueryHostExpected.set(batch);
                             batchRows.set(0);
                             legacyRows.set(0);
                             wrongHost.set(0);
@@ -178,7 +180,7 @@ public class HttpQueryRuntimeHandoffTest extends AbstractBootstrapTest {
                                     Assert.assertEquals(Integer.toString(n), lines[n]);
                                 }
                             }
-                            Assert.assertEquals(path + " evaluated on the network runtime", 0, wrongHost.get());
+                            Assert.assertEquals(path + " ran on unexpected runtime [batch=" + batch + ']', 0, wrongHost.get());
                             Assert.assertEquals(batch ? rows : 0, batchRows.get());
                             Assert.assertEquals(batch ? 0 : rows, legacyRows.get());
                         }

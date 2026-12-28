@@ -171,11 +171,12 @@ public class PGBatchPlanCacheTest extends AbstractBootstrapTest {
                     Assert.assertTrue("Parse", prepared > before);
                     client.closeUnnamedStatement();
                     Assert.assertEquals("Close/Sync", prepared, host.getRuntime().getMountCount());
+                    final AtomicBoolean isQueryHostExpected = new AtomicBoolean(true);
                     final AtomicInteger wrongHost = new AtomicInteger();
                     TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
                         @Override
                         public boolean onGet(Record record, int count) {
-                            if (!host.isCurrentFiberOwned()) {
+                            if (host.isCurrentFiberOwned() != isQueryHostExpected.get()) {
                                 wrongHost.incrementAndGet();
                             }
                             return true;
@@ -184,6 +185,7 @@ public class PGBatchPlanCacheTest extends AbstractBootstrapTest {
                     try {
                         Assert.assertEquals(1, client.query("select test_latched_counter()", new short[0]).size());
                         for (String engine : new String[]{"batch", "legacy"}) {
+                            isQueryHostExpected.set(engine.equals("batch"));
                             try (Connection connection = DriverManager.getConnection(getPgConnectionUri(server.getPgWireServerPort())
                                     + "?preferQueryMode=simple&options=-cquery_engine%3D" + engine, "admin", "quest");
                                  Statement statement = connection.createStatement();
@@ -193,6 +195,7 @@ public class PGBatchPlanCacheTest extends AbstractBootstrapTest {
                                 Assert.assertFalse(result.next());
                             }
                         }
+                        isQueryHostExpected.set(true);
                         try (Connection connection = getConnection("admin", "quest", server.getPgWireServerPort());
                              PreparedStatement statement = connection.prepareStatement("select x from long_sequence(2500) where test_latched_counter()")) {
                             connection.setAutoCommit(false);
@@ -623,7 +626,9 @@ public class PGBatchPlanCacheTest extends AbstractBootstrapTest {
 
     private static void assertCancelOneOfTwoSuspendedPortals(String readMode) throws Exception {
         assertMemoryLeak(() -> {
-            createDummyConfiguration("pg.worker.count=1", "shared.query.worker.count=2",
+            // LEGACY portals run directly on the PG worker pool; OpenStage.hold parks the second portal's
+            // worker while the concurrent BATCH portal still needs a PG worker to read its next message.
+            createDummyConfiguration("pg.worker.count=2", "shared.query.worker.count=2",
                     "pg.select.cache.enabled=true", "cairo.sql.query.engine=batch", "cairo.sql.batch.read.mode=" + readMode);
             final OpenStage stage = new OpenStage();
             try (ServerMain server = createWithManualWalRun(stage)) {

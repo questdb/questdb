@@ -50,7 +50,9 @@ public abstract class SqlConnectionFiberTask<C extends IOContext<C>> extends Fib
     private FiberRuntime.HandoffGrant handoffGrant;
     private Fiber handoffReservation;
     private FiberRuntime handoffTarget;
+    private FiberRuntime homeRuntime;
     private volatile TaskWait pendingWait;
+    private FiberRuntime queryHostRuntime;
     private FiberRuntime waitRuntime;
 
     protected SqlConnectionFiberTask(C context, IODispatcher<C> dispatcher) {
@@ -65,6 +67,11 @@ public abstract class SqlConnectionFiberTask<C extends IOContext<C>> extends Fib
         pendingWait = wait;
     }
 
+    public final void cancelDeferredQuery() {
+        closeAdmissionWait();
+        handoffGrant = Misc.free(handoffGrant);
+    }
+
     public final void clearTaskWait() {
         final TaskWait wait;
         synchronized (this) {
@@ -76,6 +83,8 @@ public abstract class SqlConnectionFiberTask<C extends IOContext<C>> extends Fib
                 handoffReservation = null;
             }
             handoffTarget = null;
+            homeRuntime = null;
+            queryHostRuntime = null;
             waitRuntime = null;
         }
         if (wait != null) {
@@ -87,28 +96,22 @@ public abstract class SqlConnectionFiberTask<C extends IOContext<C>> extends Fib
         return pendingWait != null;
     }
 
-    public final void cancelDeferredQuery() {
-        closeAdmissionWait();
-        handoffGrant = Misc.free(handoffGrant);
-    }
-
-    private void closeAdmissionWait() {
-        if (admissionWakeup != null) {
-            admissionWakeup.close();
-            admissionWakeup = null;
-        }
-        if (admissionWait != null) {
-            admissionWait.close();
-            if (admissionWait.getReason() == FiberWaitCoordinator.REASON_CAPACITY) {
-                admissionRuntime.signalAvailableCapacity();
-            }
-            admissionWait = null;
-        }
-        admissionRuntime = null;
-    }
-
     public final boolean isQueryAdmissionPending() {
         return admissionWait != null || handoffGrant != null && handoffTarget == null;
+    }
+
+    protected final boolean armTaskWait() {
+        final TaskWait wait = pendingWait;
+        if (wait == null) {
+            return false;
+        }
+        final FiberRuntime runtime = waitRuntime;
+        wait.arm(() -> {
+            if (runtime == null || !runtime.submitControl(() -> resumeTaskWait(wait))) {
+                resumeTaskWait(wait);
+            }
+        });
+        return true;
     }
 
     protected final boolean deferQuery(CairoEngine engine) {
@@ -160,8 +163,26 @@ public abstract class SqlConnectionFiberTask<C extends IOContext<C>> extends Fib
         } else {
             cancelDeferredQuery();
         }
+        homeRuntime = current;
+        queryHostRuntime = target;
         handoffTarget = target;
         closeAdmissionWait();
+        return true;
+    }
+
+    protected final boolean returnToHomeRuntime() {
+        final FiberRuntime current = Fiber.currentRuntime();
+        if (current == null || current != queryHostRuntime) {
+            return false;
+        }
+        final FiberRuntime target = homeRuntime;
+        if (target == null || target == current || target.state() != FiberRuntimeState.OPEN) {
+            return false;
+        }
+        assert getScheduleState() == STATE_OWNED;
+        assert handoffReservation == null;
+        cancelDeferredQuery();
+        handoffTarget = target;
         return true;
     }
 
@@ -185,18 +206,19 @@ public abstract class SqlConnectionFiberTask<C extends IOContext<C>> extends Fib
         return handoffTarget;
     }
 
-    protected final boolean armTaskWait() {
-        final TaskWait wait = pendingWait;
-        if (wait == null) {
-            return false;
+    private void closeAdmissionWait() {
+        if (admissionWakeup != null) {
+            admissionWakeup.close();
+            admissionWakeup = null;
         }
-        final FiberRuntime runtime = waitRuntime;
-        wait.arm(() -> {
-            if (runtime == null || !runtime.submitControl(() -> resumeTaskWait(wait))) {
-                resumeTaskWait(wait);
+        if (admissionWait != null) {
+            admissionWait.close();
+            if (admissionWait.getReason() == FiberWaitCoordinator.REASON_CAPACITY) {
+                admissionRuntime.signalAvailableCapacity();
             }
-        });
-        return true;
+            admissionWait = null;
+        }
+        admissionRuntime = null;
     }
 
     private synchronized void resumeTaskWait(TaskWait wait) {

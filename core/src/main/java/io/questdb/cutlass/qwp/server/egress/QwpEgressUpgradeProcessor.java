@@ -1633,6 +1633,12 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                         columnCount, decoder.initialCredit, cacheKey, compiledQueryType, queryCacheable);
             }
             streamingHandedOff = true;     // ownership of factory + cursor passed to state
+            if (state.getStreamingResultBatch() == null && context.returnToHomeWrite()) {
+                if (hasRowWindow) {
+                    state.setRowWindowStartPending(decoder.skipRows);
+                }
+                throw PeerIsSlowToReadException.INSTANCE;
+            }
             if (hasRowWindow) {
                 if (state.getStreamingResultBatch() == null) {
                     skipRowWindowStart(state, cursor, decoder.skipRows, decoder.maxRows);
@@ -1733,6 +1739,10 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         }
     }
 
+    private boolean isBatchQueryEngine() {
+        return engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH;
+    }
+
     private boolean isSecureConnection(HttpConnectionContext context) {
         return context.getSocket().isTlsSessionStarted() || isBrowserTlsTerminationEnabled;
     }
@@ -1805,11 +1815,15 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                     if (kind == QwpEgressMsgKind.QUERY_REQUEST && frameParser.isFin() && payloadLen >= 9
                             && state.deferredQuerySize == 0 && !state.isStreamingActive() && !state.cancelReplyPending) {
                         try {
-                            if (context.deferQueryOrRead(engine)) {
-                                if (!context.isQueryAdmissionPending()) {
-                                    throw PeerIsSlowToReadException.INSTANCE;
+                            if (isBatchQueryEngine()) {
+                                if (context.deferQueryOrRead(engine)) {
+                                    if (!context.isQueryAdmissionPending()) {
+                                        throw PeerIsSlowToReadException.INSTANCE;
+                                    }
+                                    saveQuery = true;
                                 }
-                                saveQuery = true;
+                            } else if (context.returnToHomeWrite()) {
+                                throw PeerIsSlowToReadException.INSTANCE;
                             }
                         } catch (QueryHostUnavailableException e) {
                             unavailable = e;
@@ -1984,7 +1998,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         final int size = state.deferredQuerySize;
         if (size > 0) {
             try {
-                if (context.deferQueryOrRead(engine)) {
+                if (isBatchQueryEngine()) {
+                    if (context.deferQueryOrRead(engine)) {
+                        throw PeerIsSlowToReadException.INSTANCE;
+                    }
+                } else if (context.returnToHomeWrite()) {
                     throw PeerIsSlowToReadException.INSTANCE;
                 }
             } catch (QueryHostUnavailableException e) {
@@ -2007,7 +2025,13 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         boolean deferred = false;
         try {
             // a stream without credit suspends before it reads a row, and needs no query host for that
-            deferred = state.hasStreamingCredit() && context.deferQueryOrRead(engine);
+            if (state.hasStreamingCredit()) {
+                if (state.getStreamingResultBatch() != null) {
+                    deferred = context.deferQueryOrRead(engine);
+                } else {
+                    deferred = context.returnToHomeWrite();
+                }
+            }
             if (deferred) {
                 throw PeerIsSlowToReadException.INSTANCE;
             }
@@ -2526,6 +2550,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
         final ResultBatch resultBatch = state.getStreamingResultBatch();
         final RecordCursor cursor = isPageFrame ? null : state.getStreamingCursor();
         final NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
+        if (state.hasRowWindowStartPending()) {
+            final long skipRows = state.getRowWindowToSkip();
+            state.clearRowWindowStartPending();
+            skipRowWindowStart(state, cursor, skipRows, state.getRowWindowRemaining());
+        }
 
         while (true) {
             // Test-only: when the global counter is armed, fire a simulated

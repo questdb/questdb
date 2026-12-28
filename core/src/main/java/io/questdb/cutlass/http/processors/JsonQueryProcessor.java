@@ -53,6 +53,7 @@ import io.questdb.cutlass.http.LocalValue;
 import io.questdb.cutlass.http.ex.RetryOperationException;
 import io.questdb.cutlass.text.Utf8Exception;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.SqlCompiler;
@@ -177,7 +178,13 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
         OperationFuture fut = state.getOperationFuture();
         final HttpConnectionContext context = state.getHttpConnectionContext();
         try {
-            if (context.deferQuery(engine)) {
+            final QueryEngine queryEngine = context.getRequestQueryEngine(engine);
+            if (queryEngine == QueryEngine.BATCH) {
+                if (context.deferQuery(engine)) {
+                    state.handoff = QueryHandoff.EXECUTE;
+                    throw PeerIsSlowToReadException.INSTANCE;
+                }
+            } else if (context.returnToHomeWrite()) {
                 state.handoff = QueryHandoff.EXECUTE;
                 throw PeerIsSlowToReadException.INSTANCE;
             }
@@ -207,7 +214,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                 return;
             }
 
-            sqlExecutionContext.setQueryEngine(context.getRequestQueryEngine(engine));
+            sqlExecutionContext.setQueryEngine(queryEngine);
             final RecordCursorFactory factory = SelectCache.poll(context.getSelectCache(), state.getSelectCacheKey(sqlExecutionContext));
             if (factory != null) {
                 // queries with sensitive info are not cached, doLog = true
@@ -360,7 +367,12 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                 return;
             }
             try {
-                if (state.hasActiveSqlExecutionWork() && context.deferQuery(engine)) {
+                if (state.hasActiveBatchExecutionWork()) {
+                    if (context.deferQuery(engine)) {
+                        state.handoff = QueryHandoff.RESUME;
+                        throw PeerIsSlowToReadException.INSTANCE;
+                    }
+                } else if (state.hasActiveSqlExecutionWork() && context.returnToHomeWrite()) {
                     state.handoff = QueryHandoff.RESUME;
                     throw PeerIsSlowToReadException.INSTANCE;
                 }
@@ -377,6 +389,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
                 state.resumeSqlExecutionOwner();
                 doResumeSend(state, context);
             } catch (CairoException e) {
+                state.setQueryCacheable(state.isQueryCacheable() && e.isCacheable());
                 internalError(
                         getStatusCode(e),
                         e,
@@ -386,6 +399,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             } catch (PeerIsSlowToReadException | PeerDisconnectedException e) {
                 throw e;
             } catch (Throwable e) {
+                state.setQueryCacheable(false);
                 internalError(
                         HTTP_INTERNAL_ERROR,
                         e,
@@ -830,6 +844,13 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
 
         try {
             state.setCursor(cursor);
+            if (!state.hasActiveBatchExecutionWork() && context.returnToHomeWrite()) {
+                state.setPausedQuery(true);
+                state.setRnd(sqlExecutionContext.getRandom());
+                state.parkSqlExecutionOwner();
+                state.handoff = QueryHandoff.RESUME;
+                throw PeerIsSlowToReadException.INSTANCE;
+            }
             doResumeSend(state, context);
             metrics.jsonQueryMetrics().markComplete();
         } catch (CairoException ex) {

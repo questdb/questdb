@@ -164,6 +164,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     // Whether the current query's filter is JIT-compiled, for QUERY_FLAG_STATS.
     // Kept and cleared with the per-query details below.
     private boolean isQueryJitCompiled;
+    private boolean isRowWindowStartPending;
     // True while a page-frame stream reads its frames backward; see beginStreamingPageFrame.
     private boolean isStreamingPageFrameBackward;
     // Effective per-batch row cap for this connection: the minimum of the
@@ -611,6 +612,11 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return failure;
     }
 
+    public void clearRowWindowStartPending() {
+        isRowWindowStartPending = false;
+        rowWindowToSkip = 0;
+    }
+
     public void clearStreamingCreditSuspended() {
         streamingCreditSuspended = false;
     }
@@ -1040,6 +1046,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return hasQueryTimeout;
     }
 
+    public boolean hasRowWindowStartPending() {
+        return isRowWindowStartPending;
+    }
+
     /**
      * Whether the stream may read its next rows: its client set no limit, or granted credit the stream has not spent.
      */
@@ -1344,6 +1354,11 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         this.isQueryJitCompiled = isJitCompiled;
     }
 
+    public void setRowWindowStartPending(long skipRows) {
+        this.isRowWindowStartPending = true;
+        this.rowWindowToSkip = skipRows;
+    }
+
     public void setRowWindowToSkip(long skipRows) {
         this.rowWindowToSkip = skipRows;
     }
@@ -1474,5 +1489,6 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         rowWindowRemaining = Long.MAX_VALUE;
         rowWindowSkipped = 0;
         rowWindowToSkip = 0;
+        isRowWindowStartPending = false;
     }
 }

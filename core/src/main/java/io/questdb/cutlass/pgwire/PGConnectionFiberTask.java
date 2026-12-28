@@ -137,6 +137,15 @@ public final class PGConnectionFiberTask extends SqlConnectionFiberTask<PGConnec
         return false;
     }
 
+    boolean returnQueryProcessingToHome() {
+        if (returnToHomeRuntime()) {
+            assert stagedEvent == 0;
+            stagedEvent = (getIncarnation() << EVENT_SHIFT) | EVENT_WRITE | EVENT_READY;
+            return true;
+        }
+        return false;
+    }
+
     private LaunchResult launchEvent(
             FiberRuntime runtime,
             @Nullable Fiber fiber,

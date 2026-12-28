@@ -446,6 +446,10 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         return fiberTask != null && fiberTask.deferQueryWrite(engine, true);
     }
 
+    public boolean returnToHomeWrite() {
+        return fiberTask != null && fiberTask.returnToHomeWrite();
+    }
+
     /**
      * Whether the dispatcher watches this connection for input while it waits to write, so that a resumed send may
      * find input to read. A send resumed after a plain write registration leaves the input to the next read.
@@ -1748,6 +1752,9 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         do {
             if (!keepConnectionAlive()) {
                 throw disconnectOnceSent();
+            }
+            if (fiberTask != null && fiberTask.returnToHomeRead()) {
+                return;
             }
             if (!hasRecvTurnTimeLeft()) {
                 throw registerDispatcherRead();

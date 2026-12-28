@@ -46,6 +46,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cutlass.SelectCacheKey;
+import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
@@ -59,6 +60,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionOwner;
 import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.griffin.batch.BatchProtocolEncoder;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.batch.kernel.NativeEncode;
 import io.questdb.griffin.engine.QueryProgress;
@@ -110,6 +112,7 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.locks.Lock;
@@ -3896,8 +3899,38 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         sqlExecutionOwner.end();
     }
 
+    @Nullable QueryEngine getCompiledQueryEngine() {
+        if (error || empty) {
+            return null;
+        }
+        if (resultBatch != null) {
+            return QueryEngine.BATCH;
+        }
+        if (cursor != null) {
+            return QueryEngine.LEGACY;
+        }
+        if (factory != null) {
+            return ParquetExportMode.unwrapFactory(factory) instanceof BatchRecordCursorFactory
+                    ? QueryEngine.BATCH
+                    : QueryEngine.LEGACY;
+        }
+        return selectCacheKey.getQueryEngine();
+    }
+
+    boolean hasBatchCursor() {
+        return resultBatch != null;
+    }
+
+    boolean hasLegacyCursor() {
+        return cursor != null && resultBatch == null;
+    }
+
     boolean hasSqlExecutionOwner() {
         return sqlExecutionOwner.isStarted();
+    }
+
+    boolean isEmpty() {
+        return empty;
     }
 
     void mountSqlExecutionOwner() {

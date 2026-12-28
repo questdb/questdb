@@ -399,8 +399,8 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         return pausedQuery;
     }
 
-    boolean hasActiveSqlExecutionWork() {
-        return cursor != null && queryState != QUERY_ERROR;
+    public boolean isQueryCacheable() {
+        return queryCacheable;
     }
 
     public boolean isSqlExecutionOwnerStarted() {
@@ -1549,6 +1549,14 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         columnIndex = 0;
         columnValueFullySent = true;
         record = cursor.getRecord();
+    }
+
+    boolean hasActiveBatchExecutionWork() {
+        return hasActiveSqlExecutionWork() && resultBatch != null;
+    }
+
+    boolean hasActiveSqlExecutionWork() {
+        return cursor != null && queryState != QUERY_ERROR;
     }
 
     boolean of(RecordCursorFactory factory, boolean queryCacheable)
