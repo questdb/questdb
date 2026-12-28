@@ -1315,10 +1315,10 @@ public class GroupByTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .returns("""
-                        id\tk
-                        2\t8
-                        1\t7
-                        """);
+                                id\tk
+                                2\t8
+                                1\t7
+                                """);
             }
             assertQuery("SELECT DISTINCT a.*, count() c" + join + "GROUP BY a.id, a.k ORDER BY -sum(b.z)")
                     .noLeakCheck()
@@ -1361,12 +1361,12 @@ public class GroupByTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .returns("""
-                    id\ty\tz\tts\ts
-                    2\t3\t1\t1970-01-01T00:00:04.000000Z\t300
-                    1\t2\t5\t1970-01-01T00:00:03.000000Z\t500
-                    1\t1\t10\t1970-01-01T00:00:01.000000Z\t600
-                    1\t1\t20\t1970-01-01T00:00:02.000000Z\t700
-                    """);
+                            id\ty\tz\tts\ts
+                            2\t3\t1\t1970-01-01T00:00:04.000000Z\t300
+                            1\t2\t5\t1970-01-01T00:00:03.000000Z\t500
+                            1\t1\t10\t1970-01-01T00:00:01.000000Z\t600
+                            1\t1\t20\t1970-01-01T00:00:02.000000Z\t700
+                            """);
         });
     }
 
