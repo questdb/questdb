@@ -65,6 +65,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 import java.util.Arrays;
@@ -271,6 +272,20 @@ public class LineTcpMeasurementScheduler implements Closeable {
             }
         }
         return false;
+    }
+
+    @TestOnly
+    public int getAssignedTableCount() {
+        int count = 0;
+        if (assignedTables != null) {
+            for (int i = 0, n = assignedTables.length; i < n; i++) {
+                final ObjList<TableUpdateDetails> tables = assignedTables[i];
+                if (tables != null) {
+                    count += tables.size();
+                }
+            }
+        }
+        return count;
     }
 
     public void processWriterReleaseEvent(LineTcpMeasurementEvent event, int workerId) {

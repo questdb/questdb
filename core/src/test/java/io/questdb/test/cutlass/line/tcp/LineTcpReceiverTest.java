@@ -234,8 +234,30 @@ public class LineTcpReceiverTest extends AbstractLineTcpReceiverTest {
         };
 
         try {
-            runInContext(customFf, receiver -> {
+            assertMemoryLeak(customFf, () -> {
                 execute("CREATE TABLE ilp_rel_eio (v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                final LineTcpReceiverConfiguration part1Config = new DefaultLineTcpReceiverConfiguration(configuration) {
+                    @Override
+                    public int getBindPort() {
+                        return bindPort;
+                    }
+
+                    @Override
+                    public long getCommitIntervalDefault() {
+                        return 60_000;
+                    }
+
+                    @Override
+                    public long getMaintenanceInterval() {
+                        return 25;
+                    }
+
+                    @Override
+                    public long getWriterIdleTimeout() {
+                        return 50;
+                    }
+                };
+                final WorkerPool workerPool = new TestWorkerPool(getWorkerCount(), engine.getMetrics());
                 final SOCountDownLatch firstReleaseLatch = new SOCountDownLatch(1);
                 final SOCountDownLatch secondReleaseLatch = new SOCountDownLatch(1);
                 final AtomicInteger releaseCount = new AtomicInteger();
@@ -250,25 +272,36 @@ public class LineTcpReceiverTest extends AbstractLineTcpReceiverTest {
                         }
                     }
                 });
-                try {
-                    // Arm commit failure before sending row 1 so idle release cannot race past it.
-                    failCommitSync.set(true);
-                    send("ilp_rel_eio", WAIT_NO_WAIT, () -> sendToSocket("ilp_rel_eio v=1i 1000000000\n"));
-                    Assert.assertTrue("row 1 must open column v.d", rowWrittenLatch.await(TimeUnit.SECONDS.toNanos(10)));
-                    // Wait for idle release (minIdleMsBeforeWriterRelease = 50ms) to call releaseWriter(true).
-                    Assert.assertTrue("idle release must close TableWriter", firstReleaseLatch.await(TimeUnit.SECONDS.toNanos(10)));
-                    Assert.assertTrue("rollback msync EIO must have fired on idle release", msyncFired.get());
-                    Assert.assertTrue(engine.isDurabilityFailed());
-                } finally {
-                    failCommitSync.set(false);
-                    failRollbackMsync.set(false);
-                    engine.resetDurabilityFailure();
-                }
+                try (LineTcpReceiver receiver = createLineTcpReceiver(part1Config, engine, workerPool)) {
+                    workerPool.start(LOG);
+                    try {
+                        try {
+                            // Arm commit failure before sending row 1 so idle release cannot race past it.
+                            failCommitSync.set(true);
+                            send("ilp_rel_eio", WAIT_NO_WAIT, () -> sendToSocket("ilp_rel_eio v=1i 1000000000\n"));
+                            Assert.assertTrue("row 1 must open column v.d", rowWrittenLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                            // Wait for idle release (writerIdleTimeout = 50ms) to call releaseWriter(true).
+                            Assert.assertTrue("idle release must close TableWriter", firstReleaseLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                            Assert.assertTrue("rollback msync EIO must have fired on idle release", msyncFired.get());
+                            Assert.assertTrue(engine.isDurabilityFailed());
+                        } finally {
+                            failCommitSync.set(false);
+                            failRollbackMsync.set(false);
+                            engine.resetDurabilityFailure();
+                        }
 
-                // Send a 2nd line to the same table; fails if releaseWriter() retained the closed TableWriter.
-                send("ilp_rel_eio", WAIT_NO_WAIT, () -> sendToSocket("ilp_rel_eio v=99i 2000000000\n"));
-                Assert.assertTrue("subsequent idle release must commit row 2", secondReleaseLatch.await(TimeUnit.SECONDS.toNanos(10)));
-                engine.setPoolListener(null);
+                        // Send a 2nd line to the same table; fails if releaseWriter() retained the closed TableWriter.
+                        send("ilp_rel_eio", WAIT_NO_WAIT, () -> sendToSocket("ilp_rel_eio v=99i 2000000000\n"));
+                        Assert.assertTrue("subsequent idle release must commit row 2", secondReleaseLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                    } finally {
+                        workerPool.halt();
+                        Path.clearThreadLocals();
+                        engine.setPoolListener(null);
+                    }
+                    // After workerPool.halt() joins all writer threads, assignedTables must be empty
+                    // (fails if LineTcpWriterJob.drainQueue()'s finally is reverted and leaks the failed TUD).
+                    Assert.assertEquals("failed release must remove TUD from assignedTables", 0, receiver.getAssignedTableCount());
+                }
                 assertQuery("SELECT v FROM ilp_rel_eio").noLeakCheck().expectSize().returns("""
                         v
                         99
@@ -310,7 +343,7 @@ public class LineTcpReceiverTest extends AbstractLineTcpReceiverTest {
                 Assert.assertNull("closeNoLock must null writerAPI even when close throws", tud.getWriter());
                 Assert.assertEquals(Integer.MIN_VALUE, tud.getWriterThreadId());
                 tud.close();
-            }, false, 50);
+            });
 
             // Part 3a: Multi-table WAL LineTcpConnectionContext.clear() on client disconnect (30s idle timeout
             // so checkIdle() cannot race the disconnect) closes all remaining WAL writers when the 1st throws.
@@ -345,10 +378,12 @@ public class LineTcpReceiverTest extends AbstractLineTcpReceiverTest {
                         try (Socket sock = getSocket()) {
                             sendToSocket(sock, "ilp_wal_ctx_1 v=1i 1000000000\nilp_wal_ctx_2 v=2i 2000000000\n");
                             Assert.assertTrue("both WAL writers must open on the connection", walBothOpenedLatch.await(TimeUnit.SECONDS.toNanos(10)));
+                            // Arm failWalCloseMsync before poisoning so even if the live IO worker hits checkDistressed()
+                            // during appendToWal() and disconnects before sock.close(), msync EIO is already armed.
+                            failWalCloseMsync.set(true);
                             Assert.assertNotNull(engine.poisonOnDataSyncFailure(
                                     CairoException.dataSyncFailureCarry(5, "fsync").put("sibling poison before tcp wal disconnect")
                             ));
-                            failWalCloseMsync.set(true);
                         }
                         assertEventually(() -> {
                             Assert.assertTrue("WAL close msync EIO must have fired", walMsyncFired.get());
